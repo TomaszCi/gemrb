@@ -1,0 +1,41 @@
+# WS-10 GUI on Blood `ui`
+
+**Depends on:** WS-09, WS-06 (CHU) · **Unblocks:** 15, 16
+
+## Scope
+
+| Source | Lines |
+|---|---|
+| `GUI/View`, `Window`, `WindowManager`, `Control`, `Button`, `Label`, `TextArea`, `TextEdit`, `ScrollBar`, `ScrollView`, `Slider`, `Progressbar`, `Tooltip`, `GUIAnimation`, `GUIFactory`, `Console`, `ViewInterfaces.h` | ~9k |
+| `GUI/TextSystem/*` (Font, GemMarkup, TextContainer) | ~2.5k |
+| `FontManager.*`, plugin `TTFImporter` | ~0.7k |
+| `GUI/GUIScriptInterface.*` (control handles for scripts) | small |
+
+`GameControl`, `MapControl`, `WorldMapControl` are in WS-16.
+
+## Design notes (see [01-strategy.md](01-strategy.md#ui-kit-mapping))
+
+- Immediate-mode style: each frame `draw(state, mut v)` builds the view tree from
+  GUI state; GemRB's retained `Window`/`Control` objects become plain data
+  (`WindowState`, `ControlState`) owned by `Gui`.
+- Callbacks (`Control::SetAction`, script callbacks) become `Msg` variants:
+  `Msg.Control { window, control, event }`. WS-15 handles them.
+- CHU controls: custom leaves drawn from BAM/MOS sprites at CHU rects.
+  Engine-own windows (Console, GemRB options): stock `ui.kit`.
+- Fonts: BAM bitmap fonts drawn by the GemRB text system on top of `v.canvas`;
+  TTF fonts through `ui` text (FreeType/HarfBuzz) with `v.measure_text`.
+- `GemMarkup` (`[color=..]`, `[p]`, images inline) → `ui` rich text or own
+  layout in `TextContainer` port.
+- Modal stack, focus, tooltip delay, drag & drop of items (inventory) must
+  match the C++ behavior.
+
+## Tests
+
+New: load every CHU in `demo/` and check rects/ids; TextArea tests from
+`GUIScripts/demo/Tests.py` (`RunTextAreaTests`) ported to Blood; markup layout
+tests (line breaks, colors); headless render goldens of demo windows.
+
+## Split
+
+10a view tree + window manager + events · 10b controls · 10c text system and
+fonts · 10d console and engine-own windows (`ui.kit`).

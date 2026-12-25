@@ -1,0 +1,105 @@
+# GemRB → Blood migration plan
+
+Plan to port GemRB (C++14 engine + embedded Python GUI scripts) to the
+[Blood](https://github.com/anomalyco/blood) language, using Blood's native `ui`
+package for windowing, rendering, input and GUI.
+
+Toolchain observed on the dev machine: Blood **v0.0.23** (`~/.blood`). Blood is
+pre-alpha with no backward compatibility before 1.0, so the toolchain is pinned
+(see [WS-00](ws-00-bootstrap.md)).
+
+## Documents
+
+| File | Content |
+|---|---|
+| [00-architecture.md](00-architecture.md) | Current GemRB architecture and main concepts |
+| [01-strategy.md](01-strategy.md) | Migration strategy, C++/Blood bridge, UI kit mapping, risks |
+| [02-test-parity.md](02-test-parity.md) | Existing tests and how they gate each workstream |
+| `ws-NN-*.md` | One file per workstream: scope, inputs, deliverables, acceptance tests |
+
+## Size of the work
+
+| Area | Lines |
+|---|---|
+| C++ `gemrb/core` | ~94k (core 49k, GameScript 23k, Scriptable 19k, GUI 16k, misc 8k) |
+| C++ `gemrb/plugins` | ~55k (GUIScript 14k, opcodes 13k, SDLVideo 5k, players 6k, importers ~17k) |
+| C++ `gemrb/includes` | ~19k (constants, bundled `fmt`) |
+| Python `gemrb/GUIScripts` | ~42k (shared + bg1, bg2, iwd, iwd2, pst, demo) |
+| Tests (GoogleTest) | 24 files, ~240 test cases |
+
+## Workstreams
+
+| WS | Name | Depends on | Parallel wave |
+|---|---|---|---|
+| [00](ws-00-bootstrap.md) | Bootstrap: workspace, CI, C ABI bridge, test harness | – | 0 |
+| [01](ws-01-foundations.md) | Foundations: strings, logging, geometry, hashing, RNG, constants | 00 | 1 |
+| [02](ws-02-streams-vfs.md) | Streams, VFS, file cache | 01 | 2 |
+| [03](ws-03-resources.md) | Resource manager, archives (KEY/BIF/SAV), plugin registry → services | 02 | 3 |
+| [04](ws-04-text-tables.md) | Text tables: 2DA, IDS, INI, TLK, GameData tables | 03 | 4 |
+| [05](ws-05-images.md) | Palette, sprites, image formats, BAM animations | 03 | 4 |
+| [07](ws-07-audio.md) | Audio backend, decoders, ambients, music | 02 | 3 |
+| [06](ws-06-game-formats.md) | Game data formats: CRE ITM SPL EFF STO DLG PRO ARE WED WMP GAM CHU | 04, 05 | 5 |
+| [09](ws-09-host-render.md) | Window host, renderer, input (replaces SDLVideo) | 01, 05 | 5 |
+| [10](ws-10-gui.md) | GUI views/controls on `ui`, fonts and text system | 09, 06 (CHU) | 6 |
+| [11](ws-11-world.md) | World model: map, pathfinding, actors, inventory, spells, projectiles | 04, 06 | 6 |
+| [08](ws-08-movies.md) | Movie players (BIK, MVE) | 05, 07, 09 | 6 |
+| [12](ws-12-effects.md) | Effect queue and opcodes (FX, IWD, PST) | 11 | 7 |
+| [13](ws-13-gamescript.md) | GameScript (BCS actions/triggers/objects), dialogs | 11, 12 | 8 |
+| [14](ws-14-savegame.md) | Save/load, writers | 06, 11 | 7 |
+| [15](ws-15-gui-scripts.md) | GUI scripting: Python API → Blood, port GUIScripts per game | 10, 11, 13, 14 | 9 |
+| [16](ws-16-interface-core.md) | Interface/main loop, GameControl, map controls, config | 10, 11, 13 | 9 |
+| [17](ws-17-platforms-release.md) | Platforms, packaging, tools, C++ removal | all | 10 |
+
+## Dependency graph
+
+```mermaid
+graph TD
+  WS00[00 bootstrap] --> WS01[01 foundations]
+  WS01 --> WS02[02 streams/VFS]
+  WS02 --> WS03[03 resources]
+  WS02 --> WS07[07 audio]
+  WS03 --> WS04[04 text tables]
+  WS03 --> WS05[05 images]
+  WS04 --> WS06[06 game formats]
+  WS05 --> WS06
+  WS01 --> WS09[09 host/render]
+  WS05 --> WS09
+  WS09 --> WS10[10 GUI]
+  WS06 --> WS10
+  WS04 --> WS11[11 world]
+  WS06 --> WS11
+  WS05 --> WS08[08 movies]
+  WS07 --> WS08
+  WS09 --> WS08
+  WS11 --> WS12[12 effects]
+  WS11 --> WS13[13 GameScript]
+  WS12 --> WS13
+  WS06 --> WS14[14 savegame]
+  WS11 --> WS14
+  WS10 --> WS15[15 GUI scripts]
+  WS11 --> WS15
+  WS13 --> WS15
+  WS14 --> WS15
+  WS10 --> WS16[16 interface core]
+  WS11 --> WS16
+  WS13 --> WS16
+  WS15 --> WS17[17 platforms/release]
+  WS16 --> WS17
+  WS08 --> WS17
+```
+
+Critical path: 00 → 01 → 02 → 03 → 04/05 → 06 → 11 → 12 → 13 → 15 → 17.
+Wave 1–5 leaves (parsers, decoders) parallelize well. Waves 6–9 are coupled
+through `Interface`/`Game`/`Map` and need tight coordination (see
+[01-strategy.md](01-strategy.md#phase-b-core-flip)).
+
+## Rules for every workstream
+
+1. Port the existing tests of the module to Blood **first**. They must fail
+   before the port and pass after it.
+2. Until the C++ module is deleted, run the C++ GoogleTest and the Blood test on
+   the same fixtures in CI. Both must pass.
+3. Keep file formats, save games and game data byte-compatible. Differential
+   tests against the C++ implementation are the oracle where no test exists.
+4. Every workstream ends with: Blood tests green, C++ module unlinked (or
+   bridged), `blood lint` clean, `demo/` game boots (`xvfb` run in CI).

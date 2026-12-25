@@ -1,0 +1,41 @@
+# WS-11 World model
+
+**Depends on:** WS-04, WS-06 · **Unblocks:** 12, 13, 14, 15, 16
+
+Largest workstream after scripts. Starts with the data model that all later
+work uses.
+
+## Scope
+
+| Group | Source | Lines |
+|---|---|---|
+| 11a model | ids, `Engine`/`Game`/`Map` ownership layout (see [01-strategy.md](01-strategy.md#ownership)) | new |
+| 11b map | `Map.*`, `TileMap.*`, `TileOverlay.*`, `TileProps.*`, `Tile.h`, `OccupancyBitmap.h`, `AreaAnimation.*`, `MapReverb.*` | ~5k |
+| 11c paths | `PathFinder.*`, `PathFinderScheduler.*`, `PathFinderRequest.h`, `BucketPriorityQueue.h` | ~1.5k |
+| 11d scriptables | `Scriptable/*` (Scriptable, Selectable, Movable, Highlightable, Door, Container, InfoPoint, OverHeadText, TileObject) excl. Actor | ~7k |
+| 11e actor | `Scriptable/Actor.*`, `CombatInfo.*`, `PCStatStruct.*` | ~12k |
+| 11f items/spells | `Inventory.*`, `Item.*`, `ItemMgr.*`, `Spell.*`, `Spellbook.*`, `Store.*` | ~5k |
+| 11g game | `Game.*`, `GlobalTimer.*`, `Calendar.*`, `WorldMap.*`, `IniSpawn.*` | ~4k |
+| 11h anim | `CharAnimations.*`, `PolymorphCache.h`, `ScriptedAnimation.*` | ~4k |
+| 11i vfx | `Projectile.*`, `ProjectileServer.*`, `Particles.*`, `Light.*` | ~3.5k |
+
+## Design notes
+
+- No inheritance: `Scriptable` becomes a struct `ScriptCore` (scripts, action
+  queue, locals, timers) embedded in `Actor`, `Door`, `Container`, `InfoPoint`;
+  an `enum ScriptableRef { Actor(ActorId), Door(DoorId), ... }` addresses them.
+- `Actor` stats: keep the `ie_stats.h` index table (array of stats + modified
+  stats); port formulas exactly (they drive combat and differential traces).
+- Path finding is pure: port first (11c), it has the best tests.
+- Game-type differences (`HasFeature(GFFlags)`) stay data-driven.
+
+## Tests
+
+`Test_PathFinder` (92), `Test_Movement` (24), `Test_BucketPriorityQueue` (8),
+`Test_Map` (4), `Test_GlobalTimer` (8), `Test_CharAnimations` (3),
+`Test_Game` (1). The live ones need `gemrb.testkit.with_demo_game` (finish it
+here, headless, null audio). Then differential traces on demo areas.
+
+## Order
+
+11a → 11c (parallel with 11b) → 11d, 11g → 11e, 11f, 11h → 11i.
