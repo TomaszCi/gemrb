@@ -50,6 +50,23 @@ Set up everything the other workstreams need before they port code.
 - `.Blood` package sources fetch from GitHub at the compiler tag; the build needs
   network or a pre-filled `BLOOD_PKG_CACHE`. Commit `package.lock`.
 
+## Decisions and deviations
+
+Recorded when this workstream was done. The full spec is in `openspec/specs/`.
+
+- `workspace.blood` is at the repository root, not in `blood/`: `members: ["blood/*"]` resolves
+  only from there.
+- All packages start with `caps: []`. The packages for GUI scripts are in `blood/guiscripts-<game>/`.
+- `gemrb/includes/globals.h` got a hook in `GetMilliseconds()`, outside `gemrb/core`. Without a
+  fixed-step clock, two replays of the same input diverge. It is compiled only with
+  `GEMRB_TRACE=ON`, and the user allowed it.
+- No `package.lock` yet: no package has a dependency outside the workspace.
+- `blood test --asan` does not run in `blood-dev-box`: Clang's `compiler-rt` is missing from the
+  image. `blood test --guard` runs instead.
+- Input is recorded for mouse, keyboard and text, not for touch and controllers.
+- How to use the bridge, the trace and the replay is described in
+  [blood/AGENTS.md](../../blood/AGENTS.md).
+
 ## Worker task
 
 The spec given to the Orca worker that runs this step is
