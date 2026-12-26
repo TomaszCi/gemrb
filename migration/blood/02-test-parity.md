@@ -95,6 +95,10 @@ No CI is involved. Run the gates locally in `blood-dev-box` and report the resul
 to the user with the pushed branch (see
 [Branch workflow](README.md#branch-workflow)).
 
+`blood/check.sh full` runs the first five gates, with `--guard` in place of `--asan` and the trace
+tests as the demo smoke run. See "Checks" in [blood/AGENTS.md](../../blood/AGENTS.md) for the
+shorter runs to use while working.
+
 | Gate | When |
 |---|---|
 | `blood check && blood lint` | before every feature branch push |

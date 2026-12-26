@@ -3,11 +3,26 @@
 Rules for the migration are in [migration/blood/README.md](../migration/blood/README.md).
 Blood is pre-alpha: read `blood guide` and `blood guide std` instead of guessing.
 
-Run the checks from the repository root:
+## Checks
 
-```sh
-blood check && blood lint && blood test
-```
+| Command | Runs | Use it |
+|---|---|---|
+| `blood/check.sh` | the Blood checks | after every edit |
+| `blood/check.sh bridge` | and the C++ tests of the build with `USE_BLOOD` | if the change touches C++, `blood/cabi/` or a package it exports |
+| `blood/check.sh full` | and the builds without it, the vectors and the traces | once at the end of a round, and before the branch is pushed |
+
+Most of the time goes into the C++ builds, so:
+
+- Keep `build/blood-check/`. The three builds take 15 minutes in empty folders. In kept folders an
+  edit of Blood code rebuilds one of them in 2 minutes, nearly all of it for linking.
+- Leave `USE_LTO` on. Without it a first build takes longer, and `bridge_e2e.py` fails, because
+  it looks for symbols that the compiler then inlines.
+- In a review loop, one role runs `full` per round. The others read its result and run only
+  what they need for their own findings.
+- Break code on purpose only where the round changed it. Try mutants of Blood code with
+  `blood test`, and build the C++ engine only for mutants of the bridge.
+- To show that a test hangs without the fix, use a limit of a few times its normal duration, and
+  a few runs.
 
 ## Layout and names
 
