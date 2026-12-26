@@ -1,0 +1,185 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace gemrb.res
+
+const SAVE: str = "saves/0 - bg1/baldur.sav"
+
+priv fn inflated(bytes: [u8]) -> Vec<u8> fails { BadArchive } {
+    try { std.compress.deflate.inflate_zlib(bytes, std.compress.deflate.Options.default())? } catch {
+        _ => fail BadArchive {},
+    }
+}
+
+/// The content of the area that starts with its sizes at this position.
+priv fn area_at(archive: [u8], position: u64) -> Vec<u8> fails { gemrb.streams.OutOfBounds, BadArchive } {
+    let r = gemrb.streams.Reader.new(archive)
+    r.seek(position)?
+    let size = r.read_u32()?.to_u64()
+    let count = r.read_u32()?.to_u64()
+    let bytes = inflated(r.read(count)?)?
+    if bytes.len() != size { fail BadArchive {} }
+    bytes
+}
+
+priv fn push_member(mut w: gemrb.streams.Writer, name: str, bytes: [u8]) {
+    w.push_u32((name.len() + 1).to_u32())
+    w.push_name(std.bytes.of_str(name), name.len() + 1)
+    let packed = std.compress.deflate.deflate_zlib(bytes)
+    w.push_u32(bytes.len().to_u32())
+    w.push_u32(packed.len().to_u32())
+    w.push_name(packed, packed.len())
+}
+
+priv fn unpacks(archive: [u8], cache: str) -> bool needs { std.sys.Fs } {
+    try {
+        let r = gemrb.streams.Reader.new(archive)
+        let _ = unpack(mut r, cache)?
+        true
+    } catch {
+        BadArchive {} => false,
+        std.sys.IoError { .. } => false,
+    }
+}
+
+test "T102 unpacking a saved game" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        std.sys.Fs.write(t.join("friend.sto")?, std.bytes.of_str("old"))?
+        let archive = std.sys.Fs.read(gemrb.testkit.fixture_path(SAVE))?
+        let r = gemrb.streams.Reader.new(archive)
+        let areas = unpack(mut r, t.path())?
+
+        // walk over the members to know what to expect
+        let members = gemrb.streams.Reader.new(archive)
+        members.seek(8)?
+        let area_count: u64 = 0
+        let file_count: u64 = 0
+        while members.remaining() > 0 {
+            let length = members.read_u32()?.to_u64()
+            let name = std.text.ascii_lower_str(std.text.from_utf8_slice(members.read_name(length)?)?)
+            let position = members.position()
+            let size = members.read_u32()?.to_u64()
+            let count = members.read_u32()?.to_u64()
+            members.seek(members.position() + count)?
+            if name.ends_with(".are") {
+                let area = areas[area_count]
+                assert area.name == name[..name.len() - 4]
+                assert area.position == position
+                assert area_at(archive, area.position)?.len() == size
+                area_count += 1
+            } else {
+                assert std.sys.Fs.read(t.join(name)?)?.len() == size
+                file_count += 1
+            }
+        }
+        assert area_count == 141 && areas.len() == 141
+        assert file_count == 20 && std.sys.Fs.list(t.path())?.len() == 20
+    }
+}
+
+/// Writes the members of the archive argv[1] to the directory argv[2].
+const PYTHON: str = """
+    import struct, sys, zlib
+    data = open(sys.argv[1], "rb").read()
+    assert data[:8] == b"SAV V1.0"
+    at = 8
+    while at < len(data):
+        length, = struct.unpack_from("<I", data, at)
+        name = data[at + 4:at + 4 + length]
+        assert name[-1:] == b"\\0"
+        at += 4 + length
+        size, count = struct.unpack_from("<2I", data, at)
+        member = zlib.decompress(data[at + 8:at + 8 + count])
+        assert len(member) == size
+        open(sys.argv[2] + "/" + name[:-1].decode(), "xb").write(member)
+        at += 8 + count
+    """
+
+test "T103 writing a saved game" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        assert SaveArchive.new().into_vec() == std.bytes.of_str("SAV V1.0")
+
+        // the first member of the other archive with its name, 8 + 4 + 11 + 8 bytes before its data
+        let other = std.sys.Fs.read(gemrb.testkit.fixture_path(SAVE))?
+        let taken = other.slice(8, 31 + 8312)
+        let taken_content = area_at(other, 23)?
+        let big: Vec<u8> = []
+        let numbers = gemrb.testkit.Inputs.new(103)
+        for i in 0u64..100000 { big.push(if i < 50000 { numbers.pick(0, 255).to_u8() } else { (i % 7).to_u8() }) }
+        let area = std.bytes.of_str("AREAV1.0")
+
+        let archive = SaveArchive.new()
+        archive.add("Empty.sto", [])
+        archive.add("BIG.tot", big)
+        archive.add("AR0001.ARE", area)
+        archive.add_compressed(taken)
+        let packed = archive.into_vec()
+
+        let cache = new_dir(t, "cache")?
+        let r = gemrb.streams.Reader.new(packed)
+        let areas = unpack(mut r, cache)?
+        assert std.sys.Fs.list(cache)?.len() == 2
+        assert std.sys.Fs.read("$cache/empty.sto")?.is_empty()
+        assert std.sys.Fs.read("$cache/big.tot")? == big
+        assert areas.len() == 2
+        assert areas[0].name == "ar0001" && areas[1].name == "ar0100"
+        assert area_at(packed, areas[0].position)? == area
+        assert area_at(packed, areas[1].position)? == taken_content
+
+        let path = t.join("packed.sav")?
+        let out = new_dir(t, "python")?
+        std.sys.Fs.write(path, packed)?
+        let python = std.sys.command("python3")
+        python.args = ["-I", "-c", PYTHON, path, out.clone()]
+        let _ = std.sys.Process.run(python)?
+        assert std.sys.Fs.list(out)?.len() == 4
+        assert std.sys.Fs.read("$out/Empty.sto")?.is_empty()
+        assert std.sys.Fs.read("$out/BIG.tot")? == big
+        assert std.sys.Fs.read("$out/AR0001.ARE")? == area
+        assert std.sys.Fs.read("$out/AR0100.ARE")? == taken_content
+    }
+}
+
+test "T104 damaged saved games" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let cache = new_dir(t, "cache")?
+        let w = gemrb.streams.Writer.new()
+        w.push_name(std.bytes.of_str("SAV V1.0"), 8)
+        let ends: Vec<u64> = []
+        for name in ["a.sto", "b.are", "c.sto"] {
+            push_member(mut w, name, std.bytes.of_str("content of $name"))
+            ends.push(w.view_of().len())
+        }
+        let whole = w.into_vec()
+        for count in 0..=whole.len() { assert unpacks(whole.slice(0, count), cache) == ends.contains(count) }
+
+        assert !unpacks(patched(whole, 0, std.u32.MAX), cache)
+        assert !unpacks(patched(whole, 4, std.u32.MAX), cache)
+        assert !unpacks(patched(whole, 8, 0), cache)
+        assert !unpacks(patched(whole, 8, std.u32.MAX), cache)
+    }
+}
+
+test "T104 names with directories" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let cache = new_dir(t, "cache")?
+        let w = gemrb.streams.Writer.new()
+        w.push_name(std.bytes.of_str("SAV V1.0"), 8)
+        push_member(mut w, "../Evil.sto", std.bytes.of_str("evil"))
+        push_member(mut w, "missing/dir/b.sto", std.bytes.of_str("b"))
+        assert unpacks(w.view_of(), cache)
+        assert std.sys.Fs.list(t.path())?.len() == 1
+        assert std.sys.Fs.list(cache)?.len() == 2
+        assert std.sys.Fs.read("$cache/evil.sto")? == std.bytes.of_str("evil")
+        assert std.sys.Fs.read("$cache/b.sto")? == std.bytes.of_str("b")
+    }
+}

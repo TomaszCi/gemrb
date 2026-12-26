@@ -15,7 +15,11 @@ decompressed members (WS-02). `std.compress.deflate` has zlib.
 - `gemrb/tests/resources/archives/`: a small game with `chitin.key` and one archive of each form, and `make.py`, which wrote it.
 - `blood/AGENTS.md`: D18 to D24 and the replacements of the plugin classes. `migration/blood/ws-03-resources.md`: the deviations.
 
-No C++ file changes.
+- `blood/e2e/Vectors.cpp`: the files `resources.txt` and `known_differences_resources.txt`, made with the plugins of the
+  engine that the program already starts. `blood/e2e/vectors_e2e.py` compares them.
+- `gemrb/tests/resources/archives/blood.sav`: an archive written by Blood, which the C++ code unpacks.
+
+No file of the C++ engine changes.
 
 ## Interface
 
@@ -48,7 +52,7 @@ or `std.sys.IoError`. The lookups never fail: like C++ they log the error and go
 
 ## Risks
 
-- Real commercial archives are not on this machine. The fixtures follow the structures that the C++ code reads.
+- Real commercial archives are not on this machine. The C++ code reads the same fixtures, which confirms their format.
 - If Blood cannot return a linear value from a service or keep a closure as planned, the names stay and the change is reported.
 
 ## How to run
@@ -57,6 +61,13 @@ The Blood checks, which take about 25 seconds:
 
 ```sh
 blood/check.sh
+```
+
+The vectors, which compile one file and do not build the engine again:
+
+```sh
+cmake --build build/blood-check/cpp --target blood_vectors
+python3 blood/e2e/vectors_e2e.py build/blood-check/cpp/gemrb/blood_vectors
 ```
 
 The C++ tests, once, on the build that is made once:

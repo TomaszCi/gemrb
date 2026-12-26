@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-// Prints the test vectors of WS-01 and WS-02 from the C++ code. blood/e2e/vectors_e2e.py runs it (scenarios T59, T93).
+// Prints the test vectors of WS-01 to WS-03 from the C++ code. blood/e2e/vectors_e2e.py runs it (scenarios T59, T93, T114).
 // Usage, from a directory in which ../../tester.cfg exists: blood_vectors <output directory>
 // The format and the inputs must stay in step with Vectors and Inputs in blood/testkit/testkit.blood.
 
@@ -11,6 +11,7 @@
 #endif
 
 #include "Cache.h"
+#include "Compressor.h"
 #include "LRUCache.h"
 #include "Polygon.h"
 #include "Region.h"
@@ -22,12 +23,23 @@
 #include "RNG.h"
 #undef private
 
+#include "Resource.h"
+#include "SaveGame.h"
+// the positions of the areas in a saved game are only visible to the game
+#define private public
+#include "SaveGameAREExtractor.h"
+#undef private
+
+#include "ArchiveImporter.h"
 #include "BucketPriorityQueue.h"
 #include "Geometry.h"
 #include "Orientation.h"
+#include "ResourceManager.h"
+#include "ResourceSource.h"
 
 #include "../../gemrb/tests/core/LiveGameFixture.h"
 #include "Logging/Loggers/Stdio.h"
+#include "Streams/FileCache.h"
 #include "Streams/FileStream.h"
 #include "Streams/MemoryStream.h"
 #include "Strings/StringConversion.h"
@@ -38,9 +50,13 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <map>
 #include <memory>
 #include <string>
+#include <sys/resource.h>
+#include <sys/wait.h>
 #include <thread>
+#include <unistd.h>
 #include <vector>
 
 using namespace GemRB;
@@ -696,6 +712,388 @@ static void KnownStreams()
 	}
 }
 
+static std::string RepoPath(const std::string& path)
+{
+	const std::string file = __FILE__;
+	return file.substr(0, file.rfind('/')) + "/../../" + path;
+}
+
+static std::string ReadAll(const path_t& path)
+{
+	std::string bytes;
+	FILE* f = fopen(path.c_str(), "rb");
+	if (!f) return bytes;
+	char buffer[4096];
+	while (size_t count = fread(buffer, 1, sizeof(buffer), f)) bytes.append(buffer, count);
+	fclose(f);
+	return bytes;
+}
+
+static void WriteAll(const path_t& path, const std::string& bytes)
+{
+	FILE* f = fopen(path.c_str(), "wb");
+	if (!f || fwrite(bytes.data(), 1, bytes.size(), f) != bytes.size() || fclose(f)) {
+		perror(path.c_str());
+		exit(1);
+	}
+}
+
+static std::string Number(uint32_t value, int size = 4)
+{
+	std::string bytes;
+	for (int i = 0; i < size; ++i) bytes += char(value >> (8 * i) & 0xff);
+	return bytes;
+}
+
+static std::string SizeAndHash(const std::string& bytes)
+{
+	return fmt::format("{} {:016x}", bytes.size(), Fnv(FNV_START, bytes));
+}
+
+static std::string Content(DataStream& stream)
+{
+	std::string bytes(stream.Size(), '\0');
+	stream.Seek(0, GEM_STREAM_START);
+	if (!bytes.empty()) stream.Read(&bytes[0], bytes.size());
+	return bytes;
+}
+
+// The file name, size and hash of a resource.
+static std::string Load(const ResourceManager& manager, const std::string& name, SClass_ID type, bool withName = true)
+{
+	std::unique_ptr<DataStream> stream(manager.GetResourceStream(name, type, true));
+	if (!stream) return "nothing";
+	return (withName ? std::string(stream->filename.c_str()) + " " : "") + SizeAndHash(Content(*stream));
+}
+
+// Like Load, in a process of its own, because it can crash.
+static std::string TryLoad(const ResourceManager& manager, const std::string& name, SClass_ID type)
+{
+	int ends[2];
+	if (pipe(ends)) exit(1);
+	const pid_t child = fork();
+	if (child == 0) {
+		const rlimit none {};
+		setrlimit(RLIMIT_CORE, &none);
+		const std::string text = Load(manager, name, type);
+		_exit(write(ends[1], text.data(), text.size()) < 0);
+	}
+	close(ends[1]);
+	char buffer[256];
+	const ssize_t count = read(ends[0], buffer, sizeof(buffer));
+	close(ends[0]);
+	int status = 0;
+	if (child < 0 || waitpid(child, &status, 0) != child || count < 0) exit(1);
+	return WIFSIGNALED(status) ? "crash" : std::string(buffer, count);
+}
+
+// The engine, whose paths lead to a directory of our own.
+struct TempGame {
+	path_t dir;
+
+	TempGame()
+	{
+		const char* base = getenv("TMPDIR");
+		std::string name = std::string(base ? base : "/tmp") + "/gemrb_vectors_XXXXXX";
+		if (!mkdtemp(&name[0])) {
+			perror(name.c_str());
+			exit(1);
+		}
+		dir = name;
+		for (auto& paths : core->config.CD) paths.clear();
+		core->config.GamePath = Dir("game");
+		Dir("game/data");
+		Cache("cache");
+	}
+	TempGame(const TempGame&) = delete;
+	TempGame& operator=(const TempGame&) = delete;
+	~TempGame()
+	{
+		if (system(("rm -rf '" + dir + "'").c_str())) perror(dir.c_str());
+	}
+	path_t Dir(const std::string& name) const
+	{
+		const path_t path = dir + "/" + name;
+		if (!MakeDirectories(path)) exit(1);
+		return path;
+	}
+	path_t Cache(const std::string& name) const
+	{
+		core->config.CachePath = Dir(name);
+		return core->config.CachePath;
+	}
+};
+
+static const std::string archives = "gemrb/tests/resources/archives/";
+
+static std::string Zlib(const std::string& bytes)
+{
+	const path_t path = core->config.CachePath + "/zlib";
+	FileStream out;
+	if (!out.Create(path) || MakePluginHolder<Compressor>(PLUGIN_COMPRESSION_ZLIB)->Compress(&out, Memory(bytes).get()) != GEM_OK) exit(1);
+	out.Close();
+	const std::string packed = ReadAll(path);
+	UnlinkFile(path);
+	return packed;
+}
+
+static std::string Blocks(const std::string& bytes, size_t size)
+{
+	std::string out = "BIFCV1.0" + Number(bytes.size());
+	for (size_t at = 0; at < bytes.size(); at += size) {
+		const std::string block = bytes.substr(at, size);
+		const std::string packed = Zlib(block);
+		out += Number(block.size()) + Number(packed.size()) + packed;
+	}
+	return out;
+}
+
+static std::string Bytes(Inputs& in, int count)
+{
+	std::string bytes;
+	for (; count > 0; --count) bytes += char(in.pick(0, 255));
+	return bytes;
+}
+
+static std::string RandomBif(Inputs& in)
+{
+	const int files = in.pick(0, 5);
+	const int tiles = in.pick(0, 3);
+	uint32_t at = 20 + files * 16 + tiles * 20;
+	std::string table = "BIFFV1  " + Number(files) + Number(tiles) + Number(20);
+	std::string data;
+	for (int i = 0; i < files; ++i) {
+		const int index = in.pick(0, 7);
+		const int high = in.pick(0, 3);
+		const std::string bytes = Bytes(in, in.pick(0, 50));
+		table += Number(high << 20 | index) + Number(at + data.size()) + Number(bytes.size()) + Number(0x3F4, 2) + Number(0, 2);
+		data += bytes;
+	}
+	for (int i = 0; i < tiles; ++i) {
+		const int index = in.pick(0, 3);
+		const int count = in.pick(0, 3);
+		const int size = in.pick(0, 20);
+		const std::string bytes = Bytes(in, count * size);
+		table += Number(index << 14) + Number(at + data.size()) + Number(count) + Number(size) + Number(0x3EB, 2) + Number(0, 2);
+		data += bytes;
+	}
+	return table + data;
+}
+
+static void RandomGames(VectorFile& file)
+{
+	const std::vector<std::string> names = { "a", "B", "name", "LONGNAME", "longnamex" };
+	const std::vector<SClass_ID> types = { IE_2DA_CLASS_ID, IE_TIS_CLASS_ID, IE_BMP_CLASS_ID, IE_BCS_CLASS_ID, 0x999 };
+	Section s(file, "random");
+	Inputs in { 60 };
+	for (int round = 0; round < 100; ++round) {
+		TempGame game;
+		const int count = in.pick(1, 3);
+		std::string table;
+		std::string paths;
+		for (int i = 0; i < count; ++i) {
+			const int form = in.pick(0, 2);
+			const std::string bif = RandomBif(in);
+			const std::string path = fmt::format("{}/data/r{}.{}", core->config.GamePath, i, form == 1 ? "cbf" : "bif");
+			const std::string name = fmt::format("data\\R{}.bif", i) + '\0';
+			if (form == 0) {
+				WriteAll(path, bif);
+			} else if (form == 1) {
+				const std::string packed = Zlib(bif);
+				WriteAll(path, "BIF V1.0" + Number(name.size()) + name + Number(bif.size()) + Number(packed.size()) + packed);
+			} else {
+				WriteAll(path, Blocks(bif, 64));
+			}
+			table += Number(0) + Number(24 + count * 12 + paths.size()) + Number(name.size(), 2) + Number(1, 2);
+			paths += name;
+		}
+		const int resources = in.pick(0, 12);
+		std::string key = "KEY V1  " + Number(count) + Number(resources) + Number(24) + Number(24 + table.size() + paths.size());
+		key += table + paths;
+		for (int i = 0; i < resources; ++i) {
+			std::string name = names[in.pick(0, 4)];
+			name.resize(8);
+			const SClass_ID type = types[in.pick(0, 4)];
+			// one number more than there are archives
+			const int archive = in.pick(0, count);
+			const int index = in.pick(0, 7);
+			key += name + Number(type, 2) + Number(archive << 20 | in.pick(0, 3) << 14 | index);
+		}
+		WriteAll(core->config.GamePath + "/chitin.key", key);
+
+		const path_t override = game.Dir("override");
+		std::string used;
+		for (int left = in.pick(0, 3); left > 0; --left) {
+			const int name = in.pick(0, 4);
+			const int type = in.pick(0, 3);
+			const std::string bytes = Bytes(in, in.pick(1, 20));
+			const std::string id = fmt::format("{}{} ", name, type);
+			if (used.find(id) != std::string::npos) continue;
+			used += id;
+			WriteAll(PathJoinExt<false>(override, names[name], TypeExt(types[type])), bytes);
+		}
+		const PluginID kind = in.pick(0, 1) ? PLUGIN_RESOURCE_CACHEDDIRECTORY : PLUGIN_RESOURCE_DIRECTORY;
+		const bool keyFirst = in.pick(0, 1);
+		ResourceManager manager;
+		manager.AddSource("", "null", PLUGIN_RESOURCE_NULL);
+		if (!keyFirst) manager.AddSource(override, "override", kind, RM_USE_EMPTY_SOURCE);
+		if (!manager.AddSource(core->config.GamePath + "/chitin.key", "chitin.key", PLUGIN_RESOURCE_KEY)) exit(1);
+		if (keyFirst) manager.AddSource(override, "override", kind, RM_USE_EMPTY_SOURCE);
+		for (int i = 0; i < 20; ++i) {
+			const std::string& name = names[in.pick(0, 4)];
+			const SClass_ID type = types[in.pick(0, 4)];
+			s.Line("{} {} {:x} {} {}", round, name, type, int(manager.Exists(name, type, true)), Load(manager, name, type, false));
+		}
+	}
+}
+
+// Unpacks a saved game: the areas with their positions, then the files in the cache.
+static void Unpack(VectorFile& file, const char* title, const path_t& path)
+{
+	Section s(file, title, Section::ALL);
+	std::unique_ptr<FileStream> stream(FileStream::OpenFile(path));
+	if (!stream) {
+		// blood.sav is written by the Blood code, which has to exist first
+		s.Line("missing");
+		fprintf(stderr, "%s is missing\n", path.c_str());
+		return;
+	}
+	TempGame game;
+	SaveGameAREExtractor extractor;
+	s.Line("{}", MakePluginHolder<ArchiveImporter>(IE_SAV_CLASS_ID)->DecompressSaveGame(stream.get(), extractor));
+	DirectoryIterator dir(core->config.CachePath);
+	std::map<std::string, std::string> files;
+	if (dir) {
+		do {
+			files[dir.GetName()] = SizeAndHash(ReadAll(dir.GetFullPath()));
+		} while (++dir);
+	}
+	std::map<unsigned long, std::string> areas;
+	for (const auto& area : extractor.areLocations) areas[area.second] = area.first.c_str();
+	game.Cache("areas");
+	for (const auto& area : areas) {
+		ieDword size;
+		ieDword packed;
+		stream->Seek(area.first, GEM_STREAM_START);
+		stream->ReadDword(size);
+		stream->ReadDword(packed);
+		std::unique_ptr<DataStream> content(CacheCompressedStream(stream.get(), area.second, packed, true));
+		s.Line("{}@{} {}", area.second, area.first, SizeAndHash(Content(*content)));
+	}
+	for (const auto& entry : files) s.Line("{} {}", entry.first, entry.second);
+}
+
+// The inputs avoid the defects D18 to D24, which KnownResources shows.
+static void Resources()
+{
+	VectorFile file("resources.txt");
+	{
+		Section s(file, "fixture game", Section::ALL);
+		TempGame game;
+		core->config.GamePath = RepoPath(archives);
+		core->config.CD[0] = { RepoPath(archives + "cd1") };
+		ResourceManager manager;
+		if (!manager.AddSource(core->config.GamePath + "chitin.key", "chitin.key", PLUGIN_RESOURCE_KEY)) exit(1);
+		for (const std::string name : { "plainA", "PlainT", "packeda", "packedt", "blocksa", "blockst", "losta", "nomember", "twice", "AI", "longname", "longnamex", "longnam" }) {
+			for (SClass_ID type : { IE_2DA_CLASS_ID, IE_TIS_CLASS_ID, IE_BCS_CLASS_ID, IE_BMP_CLASS_ID }) {
+				s.Line("{} {:x} {} {}", name, type, int(manager.Exists(name, type, true)), Load(manager, name, type));
+			}
+		}
+		// C++ names it ai.bcs, see D20
+		s.Line("AI bs {}", Load(manager, "AI", IE_BS_CLASS_ID, false));
+		for (const char* name : { "packed.cbf", "blocks.bif" }) {
+			s.Line("{} {}", name, SizeAndHash(ReadAll(core->config.CachePath + "/" + name)));
+		}
+	}
+	{
+		Section s(file, "demo", Section::ALL);
+		TempGame game;
+		ResourceManager key;
+		ResourceManager directory;
+		ResourceManager cached;
+		if (!key.AddSource(RepoPath("demo/chitin.key"), "key", PLUGIN_RESOURCE_KEY)) exit(1);
+		if (!directory.AddSource(RepoPath("demo/override"), "directory", PLUGIN_RESOURCE_DIRECTORY)) exit(1);
+		if (!cached.AddSource(RepoPath("demo/override"), "cached", PLUGIN_RESOURCE_CACHEDDIRECTORY)) exit(1);
+		const std::string bytes = ReadAll(RepoPath("demo/chitin.key"));
+		for (size_t at = 24; at + 14 <= bytes.size(); at += 14) {
+			std::string name = bytes.substr(at, 8).c_str();
+			StringToLower(name);
+			const SClass_ID type = uint8_t(bytes[at + 8]) | uint8_t(bytes[at + 9]) << 8;
+			std::string line = fmt::format("{} {:x}", name, type);
+			for (const ResourceManager* manager : { &key, &directory, &cached }) {
+				line += fmt::format(" | {} {}", int(manager->Exists(name, type, true)), Load(*manager, name, type));
+			}
+			s.Line("{}", line);
+		}
+	}
+	RandomGames(file);
+	Unpack(file, "baldur.sav", RepoPath("gemrb/tests/resources/saves/0 - bg1/baldur.sav"));
+	Unpack(file, "blood.sav", RepoPath(archives + "blood.sav"));
+}
+
+static void KnownResources()
+{
+	VectorFile file("known_differences_resources.txt");
+	const path_t keyFile = RepoPath(archives + "chitin.key");
+	{
+		Section s(file, "damaged block (D18)", Section::ALL);
+		TempGame game;
+		// the first block ends behind the tiles
+		std::string bytes = Blocks(ReadAll(RepoPath(archives + "data/plain.bif")), 206);
+		bytes.back() ^= 1;
+		WriteAll(core->config.GamePath + "/data/blocks.bif", bytes);
+		ResourceManager manager;
+		manager.AddSource(keyFile, "chitin.key", PLUGIN_RESOURCE_KEY);
+		s.Line("{}", Load(manager, "blockst", IE_TIS_CLASS_ID));
+		s.Line("cache {}", ReadAll(core->config.CachePath + "/blocks.bif").size());
+		s.Line("{}", Load(manager, "blockst", IE_TIS_CLASS_ID));
+	}
+	{
+		Section s(file, "replace a missing source (D19)", Section::ALL);
+		TempGame game;
+		const path_t dir = game.Dir("x");
+		WriteAll(dir + "/a.2da", "a");
+		ResourceManager manager;
+		s.Line("{}", int(manager.AddSource(dir, "x", PLUGIN_RESOURCE_CACHEDDIRECTORY, RM_REPLACE_SAME_SOURCE)));
+		s.Line("{}", int(manager.Exists("a", IE_2DA_CLASS_ID, true)));
+	}
+	{
+		Section s(file, "a bs script in a KEY file (D20)", Section::ALL);
+		TempGame game;
+		core->config.GamePath = RepoPath(archives);
+		ResourceManager manager;
+		manager.AddSource(keyFile, "chitin.key", PLUGIN_RESOURCE_KEY);
+		s.Line("{}", int(manager.Exists("ai", IE_BS_CLASS_ID, true)));
+		s.Line("{}", Load(manager, "ai", IE_BS_CLASS_ID));
+	}
+	for (bool twice : { false, true }) {
+		Section s(file, twice ? "merge twice (D23)" : "merge an empty directory (D22)", Section::ALL);
+		TempGame game;
+		core->config.GamePath = RepoPath(archives);
+		ResourceManager manager;
+		manager.AddSource(keyFile, "chitin.key", PLUGIN_RESOURCE_KEY);
+		s.Line("{}", Load(manager, "plaina", IE_2DA_CLASS_ID));
+		if (twice) {
+			manager.AddPathToSource(RepoPath(archives + "lang"), "chitin.key");
+			s.Line("{}", Load(manager, "plaina", IE_2DA_CLASS_ID));
+			WriteAll(game.Dir("other") + "/Plain.bif", ReadAll(RepoPath(archives + "cd1/data/PLAIN.BIF")));
+		}
+		manager.AddPathToSource(game.Dir("other"), "chitin.key");
+		s.Line("{}", TryLoad(manager, "plaina", IE_2DA_CLASS_ID));
+	}
+	{
+		Section s(file, "a lua script in a directory (D24)", Section::ALL);
+		TempGame game;
+		const path_t dir = game.Dir("x");
+		WriteAll(dir + "/a.lua", "with extension");
+		WriteAll(dir + "/b", "without");
+		ResourceManager manager;
+		manager.AddSource(dir, "x", PLUGIN_RESOURCE_DIRECTORY);
+		s.Line("{}", Load(manager, "a", IE_LUA_CLASS_ID));
+		s.Line("{}", Load(manager, "b", IE_LUA_CLASS_ID));
+	}
+}
+
 int main(int argc, char** argv)
 {
 	if (argc != 2) {
@@ -722,6 +1120,8 @@ int main(int argc, char** argv)
 	KnownWideText();
 	Streams();
 	KnownStreams();
+	Resources();
+	KnownResources();
 	fflush(nullptr);
 	// the engine has no window to shut down in order
 	_Exit(0);

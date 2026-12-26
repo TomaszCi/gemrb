@@ -1,0 +1,129 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace gemrb.res
+
+test "T96 KEY files of the repository" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture, gemrb.log.Stdout(.Warning) } {
+            let demo = Key.open("demo/chitin.key", ["demo"], "demo")?
+            let minimal = Key.open("gemrb/tests/minimal/chitin.key", [], "demo")?
+            assert demo.count() == 212
+            assert minimal.count() == 0
+            for name in ["AR0100", "ar0100"] {
+                assert demo.has(name, ResType.Are.format())
+                assert !minimal.has(name, ResType.Are.format())
+                assert text_of(demo.get(name, ResType.Are.format())) == "nothing"
+                assert text_of(minimal.get(name, ResType.Are.format())) == "nothing"
+            }
+            assert std.sys.Stdio.Capture.stdout_text()? == ""
+        }
+    }
+}
+
+test "T97 finding archives" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        provide { std.sys.Stdio.Capture, gemrb.log.Stdout(.Error) } {
+            let table = ResType.TwoDa.format()
+            let key = Key.open(game("chitin.key"), [game(""), game("cd1")], t.path())?
+            assert text_of(key.get("plaina", table)) == "plain file"
+            assert text_of(key.get("packeda", table)) == "packed file"
+            assert text_of(key.get("blocksa", table)) == "blocks file"
+            std.sys.Stdio.Capture.clear_stdout()
+            assert key.has("losta", table)
+            assert text_of(key.get("losta", table)) == "nothing"
+            let log = std.sys.Stdio.Capture.stdout_text()?
+            assert log.contains("/ERROR]: ") && log.contains("Missing.bif")
+
+            let other = Key.open(game("chitin.key"), [game("cd1"), game("")], t.path())?
+            assert text_of(other.get("plaina", table)) == "cd1 file"
+            assert text_of(other.get("packeda", table)) == "packed file"
+        }
+    }
+}
+
+test "T98 names and types of a KEY file" {
+    provide { std.sys.Host, std.Log.Null } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let table = ResType.TwoDa.format()
+        let key = Key.open(game("chitin.key"), [game("")], t.path())?
+        // 14 entries, one without a name and one twice
+        assert key.count() == 12
+        assert text_of(key.get("tWICE", table)) == "packed file"
+        assert !key.has("", table)
+        assert text_of(key.get("", table)) == "nothing"
+        assert text_of(key.get("PlainA", table)) == "plain file"
+        assert !key.has("PlainA", ResType.Bmp.format())
+        assert key.has("longnamex", table)
+        assert text_of(key.get("longnamex", table)) == "plain file"
+        assert !key.has("longnam", table)
+        for kind in [ResType.Bcs, ResType.Bs] {
+            assert key.has("AI", kind.format())
+            assert text_of(key.get("AI", kind.format())) == "plain file"
+        }
+        // these numbers do not fit into the file, so no resource has them
+        assert !key.has("plaina", ResType.Bif.format())
+    }
+}
+
+test "T99 archives of a language" {
+    provide { std.sys.Host, std.Log.Null } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let table = ResType.TwoDa.format()
+        let cache = new_dir(t, "cache")?
+        let lower = new_dir(t, "lower")?
+        let other = new_dir(t, "other")?
+        std.sys.Fs.write("$lower/plain.bif", std.sys.Fs.read(game("lang/Plain.bif"))?)?
+        std.sys.Fs.write("$other/Plain.bif", std.sys.Fs.read(game("cd1/data/PLAIN.BIF"))?)?
+        let key = Key.open(game("chitin.key"), [game("")], cache)?
+        assert text_of(key.get("plaina", table)) == "plain file"
+        for (dir, want) in [
+            (new_dir(t, "empty")?, "plain file"),
+            (t.join("missing")?, "plain file"),
+            (lower, "plain file"),
+            (game("lang"), "lang file"),
+            (other, "cd1 file"),
+        ] {
+            key.merge(dir)
+            assert text_of(key.get("plaina", table)) == want
+            assert text_of(key.get("packeda", table)) == "packed file"
+        }
+    }
+}
+
+priv fn opens(path: str) -> bool needs { std.Log, std.sys.Fs } {
+    try {
+        let _ = Key.open(path, [game("")], "demo")?
+        true
+    } catch {
+        BadArchive {} => false,
+        std.sys.IoError { .. } => false,
+    }
+}
+
+test "T101 damaged KEY files (D21)" {
+    provide { std.sys.Host, std.Log.Null } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let path = t.join("chitin.key")?
+        let whole = std.sys.Fs.read(game("chitin.key"))?
+        std.sys.Fs.write(path, whole)?
+        assert opens(path)
+        for count in 0..whole.len() {
+            std.sys.Fs.write(path, whole.slice(0, count))?
+            assert !opens(path)
+        }
+        // the signature, the numbers of archives and resources, their positions, and the name of the first archive
+        for at in [0u64, 4, 8, 12, 16, 20, 28, 32] {
+            std.sys.Fs.write(path, patched(whole, at, std.u32.MAX))?
+            assert !opens(path)
+        }
+        assert !opens(t.join("missing")?)
+        assert !opens(t.path())
+    }
+}
