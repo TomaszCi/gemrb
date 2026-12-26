@@ -10,8 +10,10 @@
 - [x] 2.3 01c random numbers, hash, collections (T28 to T31, T40 to T47)
 - [x] 2.4 01d constants (T48 to T50)
 - [x] 2.5 Bridge under `USE_BLOOD` (T54 to T58)
-- [x] 2.6 D1 to D6 and the replaced headers documented in `blood/AGENTS.md`
+- [x] 2.6 D1 to D8 and the replaced headers documented in `blood/AGENTS.md`
 - [x] 2.7 Whole suite of `design.md` green
+
+- [ ] 2.8 Findings of review 1 (T62 to T67)
 
 ## 3. Review
 

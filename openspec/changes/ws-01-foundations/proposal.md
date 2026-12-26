@@ -21,7 +21,8 @@ like the C++ code, because later engine traces are compared with it draw by draw
 ## Known differences from C++
 
 D1 to D4 were confirmed on 2026-12-26 with a throwaway C++ program linked to `gemrb_core`.
-D5 and D6 were found by reading the code and confirmed by the vector generator.
+D5 and D6 were found by reading the code and confirmed by the vector generator, D7 was
+confirmed in review, and D8 was only read.
 Blood has the correct behaviour. The C++ code keeps the defect.
 
 | Id | C++ behaviour, as observed | Blood behaviour |
@@ -32,13 +33,19 @@ Blood has the correct behaviour. The C++ code keeps the defect.
 | D4 | `LRUCache::Touch` on the only entry loses it for eviction: a cache of size 1 grew to 4 entries, and a cache of size 2 evicted the wrong entry and then read freed memory (AddressSanitizer) | the least recently used entry is evicted, and the size limit holds |
 | D5 | `PlotEllipse` of a region of 1 by 1 wraps the radius to 65535 and gives the points of a huge circle | all points are the one pixel of the region |
 | D6 | `FlipOrientation(S)` gives 16, the invalid orientation | S |
+| D7 | text in CP1255 and CP1258 loses its last character, because `iconv` is never told that the text ends: CP1255 `E0` gives "" | the character is kept |
+| D8 | `LRUCache::SetAt` of a key that exists evicts an entry first if the cache is full | nothing is evicted |
+
+One more difference has no defined C++ result: if more than 16 edges of a polygon cross one row,
+`std::sort` leaves the order of equal edges open, and single pixels may differ.
 
 No engine code calls `LRUCache::Touch` or `SetMainLogLevel` today; only tests set the main level.
 D1 affects file lookup of names with non-ASCII characters. D3 affects Chinese, Japanese and Korean games.
 
 ## Out of scope
 
-- Any change of C++ behaviour in a build without `USE_BLOOD`, including fixes of D1 to D4.
+- Any change of C++ behaviour in a build without `USE_BLOOD`, including fixes of D1 to D8.
+  The only exception is the hang of the logger on exit (R21).
 - Engine calls into Blood for anything but random numbers, Murmur hash and text conversion.
 - The `log` package. This deviates from the plan, which names `std.Log` and `log`.
 - Coloured log output, the log file and the message window as log targets (WS-10, WS-16).
@@ -68,12 +75,18 @@ Answers of the user:
   row that starts left of the point, so the right arm of a "U" is outside, and `IntersectsRect`
   is false for a rectangle that encloses the polygon.
 - **Ellipse of 1 by 1 and flipped S:** the user chose the correct behaviour in Blood (D5, D6).
+- **Lost last characters:** Blood flushes `iconv` (D7), so builds with `USE_BLOOD` keep them.
+- **Logger hang:** the review found that `Logger::~Logger` can lose its wake-up, so that the engine
+  hangs on exit. This is the one C++ fix of this change that applies to every build.
 - **Memory checks:** `blood test --guard` is the gate. `blood test --asan` cannot run in the
   development environment and is reported as not done.
 
 Planner defaults, not decided by the user:
 
-- C++ behaviour other than D1 to D6 is reproduced.
+- C++ behaviour other than D1 to D8 is reproduced.
+- A history buffer of size 0 stays empty; in C++ it has undefined behaviour. A message sent directly to
+  `std.Log` gets the label of its level.
+- Polygons with corners that C++ computes with integer overflow work, or are refused as invalid.
 - Bounded draws follow libstdc++, the library of the Linux builds. Other C++ libraries may
   draw other numbers.
 - The generator gets its seed from the caller. Blood code does not read the clock for it.

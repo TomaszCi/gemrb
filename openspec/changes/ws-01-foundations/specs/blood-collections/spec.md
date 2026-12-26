@@ -15,6 +15,12 @@ same order as C++.
 - **WHEN** a Blood test makes the same calls
 - **THEN** the ten cells come out as 8, 9, 4, 7, 6, 5, 0, 3, 2, 1, and the mixed calls give the C++ order
 
+#### Scenario: T65 A lower cost within a bucket counts
+- **GIVEN** cell 1 pushed at cost 63 and cell 2 at cost 50, and then cell 1 at cost 0
+- **WHEN** a Blood test takes both cells
+- **THEN** it gets 1 and then 2
+- **AND** the calls of T41 include many cost changes within a bucket that change the order
+
 #### Scenario: T42 Invalid use of the queue
 - **GIVEN** a queue for 4 cells
 - **WHEN** a Blood test takes from the empty queue, and pushes cell 4

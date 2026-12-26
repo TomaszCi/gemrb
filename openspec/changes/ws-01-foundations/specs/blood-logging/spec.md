@@ -16,6 +16,6 @@ the uncoloured C++ log, and SHALL keep the messages of the chosen level and all 
 - **AND** the C++ vectors record ERROR, WARN, the message without label, COMBAT and DEBUG, without FATAL, for the level `ERROR`
 
 #### Scenario: T53 No logger
-- **GIVEN** a Blood test that provides no log layer
+- **GIVEN** a Blood test that provides `std.Log.Null`
 - **WHEN** it logs a message
 - **THEN** nothing is written and nothing fails

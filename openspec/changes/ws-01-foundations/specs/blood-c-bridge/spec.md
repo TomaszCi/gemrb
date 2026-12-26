@@ -11,6 +11,11 @@ the C++ code.
 - **THEN** all runs exit with 0, the traces hold random draws, and for each input the traces of both engines are identical byte for byte
 - **AND** the traces of the two seeds differ
 
+#### Scenario: T66 Bridged random numbers equal libstdc++
+- **GIVEN** `Test_blood_bridge` with a Blood generator and a `std::mt19937_64` of the same seed
+- **WHEN** both make 1000 draws each of 1 to 6, of a range above 32 bits, and of the chances 0.5 and 0.05
+- **THEN** all results are equal
+
 #### Scenario: T55 The C interface converts text
 - **GIVEN** a build with `USE_BLOOD=ON` and `USE_TESTS=ON`
 - **WHEN** `Test_blood_bridge` converts through `gemrb_blood.h` the GBK bytes `C4 E3 61`, the GBK byte `C4`, the byte `61` from the encoding `NOPE`, no bytes, and `C4 E3 61` into a buffer of 1 unit
@@ -21,6 +26,11 @@ the C++ code.
 - **WHEN** the C++ function `StringFromTLK` converts `C4 E3`, `C4 E3 BA C3 61` and `61 C4 E3 BA C3`
 - **THEN** the results are the units `4F60`, `4F60 597D 0061` and `0061 4F60 597D`
 - **AND** the vectors of the build without `USE_BLOOD` record "", `4F60 597D` and ""
+
+#### Scenario: T68 Text in an encoding with shift sequences fits
+- **GIVEN** a build with `USE_BLOOD=ON`
+- **WHEN** the C++ function that converts text to an encoding converts "ああ" to ISO-2022-JP
+- **THEN** the result is the 10 bytes `1B 24 42 24 22 24 22 1B 28 42`, and no error is logged
 
 #### Scenario: T57 Conversion errors stay empty strings in C++
 - **GIVEN** the same test and a log writer that records messages

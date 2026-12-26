@@ -2,22 +2,28 @@
 //
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-// Scenarios T3 and T55 to T57 of openspec/specs/blood-c-bridge.
+// Scenarios T3, T55 to T57, T66 and T68 of openspec/specs/blood-c-bridge.
 // Links only gemrb_core, so the symbols come from there.
 
 #include "gemrb_blood.h"
-
-#include "../../gemrb/tests/core/LiveGameFixture.h"
-#include "Strings/StringConversion.h"
 
 #include <cerrno>
 #include <chrono>
 #include <cstring>
 #include <gtest/gtest.h>
 #include <mutex>
+#include <random>
 #include <string>
 #include <thread>
 #include <vector>
+
+// the engine seeds its generator from the clock, the test needs a fixed seed
+#define private public
+#include "RNG.h"
+#undef private
+
+#include "../../gemrb/tests/core/LiveGameFixture.h"
+#include "Strings/StringConversion.h"
 
 using namespace GemRB;
 
@@ -47,6 +53,25 @@ TEST(BloodBridgeTest, T55_ConvertsText)
 
 	std::vector<uint16_t> one(1);
 	EXPECT_EQ(Decode("GBK", "\xC4\xE3\x61", one), -3);
+}
+
+TEST(BloodBridgeTest, T66_RandomNumbersEqualLibstdcxx)
+{
+	RNG& rng = RNG::getInstance();
+	gemrb_blood_rng_seed(rng.state, 313, 42);
+	std::mt19937_64 engine(42);
+	const int64_t far = int64_t(1) << 40;
+	std::uniform_int_distribution<int> die(1, 6);
+	std::uniform_int_distribution<int64_t> wide(-far, far);
+	std::bernoulli_distribution half(0.5F);
+	std::bernoulli_distribution rare(0.05F);
+	for (int i = 0; i < 1000; ++i) {
+		SCOPED_TRACE(i);
+		ASSERT_EQ(rng.rand<int>(1, 6), die(engine));
+		ASSERT_EQ(rng.rand<int64_t>(-far, far), wide(engine));
+		ASSERT_EQ(rng.randPct(0.5F), half(engine));
+		ASSERT_EQ(rng.randPct(0.05F), rare(engine));
+	}
 }
 
 struct Recorder : Logger::LogWriter {
@@ -92,12 +117,13 @@ TEST_F(BloodTextTest, T57_ConversionErrorsStayEmptyStrings)
 	auto recorder = std::make_shared<Recorder>();
 	AddLogWriter(recorder);
 
-	auto expectError = [&](const std::string& encoding) {
+	auto expectError = [&](const std::string& encoding, const char* kind) {
 		SCOPED_TRACE(encoding);
 		const auto messages = recorder->Take();
 		ASSERT_EQ(messages.size(), size_t(1));
 		EXPECT_EQ(messages[0].level, ERROR);
 		EXPECT_NE(messages[0].message.find(encoding), std::string::npos) << messages[0].message;
+		EXPECT_NE(messages[0].message.find(kind), std::string::npos) << messages[0].message;
 		// Only the C++ branch reports errno, so its text means that the engine did not call Blood.
 		for (int code : { EINVAL, EILSEQ, E2BIG }) {
 			EXPECT_EQ(messages[0].message.find(strerror(code)), std::string::npos) << messages[0].message;
@@ -106,13 +132,23 @@ TEST_F(BloodTextTest, T57_ConversionErrorsStayEmptyStrings)
 	EncodingStruct encoding;
 	encoding.encoding = "GBK";
 	EXPECT_TRUE(StringFromEncodedView(StringView("\xC4"), encoding).empty());
-	expectError("GBK");
+	expectError("GBK", "malformed");
 	encoding.encoding = "NOPE";
 	EXPECT_TRUE(StringFromEncodedView(StringView("a"), encoding).empty());
-	expectError("NOPE");
+	expectError("NOPE", "unknown");
+	EXPECT_TRUE(RecodedStringFromWideStringBytes(u"a", 2, "NOPE").empty());
+	expectError("NOPE", "unknown");
 	EXPECT_TRUE(RecodedStringFromWideStringBytes(u"\u0436", 2, "ISO-8859-1").empty());
-	expectError("ISO-8859-1");
+	expectError("ISO-8859-1", "malformed");
 	const char16_t surrogate = 0xD800;
 	EXPECT_TRUE(RecodedStringFromWideStringBytes(&surrogate, 2, "UTF-8").empty());
-	expectError("UTF-8");
+	expectError("UTF-8", "malformed");
+}
+
+TEST_F(BloodTextTest, T68_ClosingSequenceFits)
+{
+	auto recorder = std::make_shared<Recorder>();
+	AddLogWriter(recorder);
+	EXPECT_EQ(RecodedStringFromWideStringBytes(u"\u3042\u3042", 4, "ISO-2022-JP"), "\x1B$B$\"$\"\x1B(B");
+	EXPECT_TRUE(recorder->Take().empty());
 }

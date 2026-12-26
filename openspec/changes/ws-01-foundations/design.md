@@ -1,6 +1,6 @@
 ## Context
 
-See `proposal.md` for the known differences D1 to D6 and `migration/blood/ws-01-foundations.md`
+See `proposal.md` for the known differences D1 to D8 and `migration/blood/ws-01-foundations.md`
 for the source files. The random numbers were prototyped in Blood: draw 10000 of seed 5489 and
 12 bounded draws of seed 42 were equal to g++.
 
@@ -22,11 +22,12 @@ for the source files. The random numbers were prototyped in Blood: draw 10000 of
   because `RNG.h` is a template header that plugins compile too.
 - `gemrb/core/RNG.{h,cpp}`, `MurmurHash.cpp`, `Strings/StringConversion.cpp`: `#ifdef USE_BLOOD`
   branches. The calls to Blood stay in the `.cpp` files of `gemrb_core`.
+- `gemrb/core/Logging/Logger.cpp`: the destructor holds `queueLock` while it clears `running` (R21).
 - `gemrb/CMakeLists.txt`: the target `blood_vectors`, excluded from `all` and not a CTest, and the
   new sources of `Test_blood_bridge`.
 - `blood/e2e/`: `Vectors.cpp`, `vectors_e2e.py`, `bridge_e2e.py`, `test_generate.py`, `Test_Bridge.cpp`.
 - `gemrb/tests/resources/foundations/`: the vectors, read through `gemrb.testkit`.
-- `blood/AGENTS.md`: the new exports, the table of D1 to D6, and the replacements:
+- `blood/AGENTS.md`: the new exports, the table of D1 to D8, and the replacements:
   `EnumFlags` becomes integer constants, `EnumIndex` an enum with `match` or a `Vec`, `Predicates` a
   closure parameter, `Callback` a message enum, `Holder` an owner with ids.
 
@@ -35,12 +36,13 @@ for the source files. The random numbers were prototyped in Blood: draw 10000 of
 | Case | Default build (C++) | `USE_BLOOD=ON` |
 |---|---|---|
 | Wide text in `StringFromTLK` | cut to a multiple of `sizeof(wchar_t)`; empty if the cut splits a character (D3) | all bytes are decoded; the wide flag is ignored |
+| Last character of CP1255 and CP1258 text | may be lost (D7) | kept |
 | Malformed or unencodable text, unknown encoding | empty string, `ERROR` message of `String` with the text of `errno` | empty string, `ERROR` message of `String` with the encoding and the kind of error |
 | All other conversions, random numbers, Murmur hash | C++ | the same results |
 
 The exports cannot fail, so they return the number of units, or -1 (unknown encoding), -2
 (malformed text), -3 (buffer too small). C++ sizes the buffers as it does today, so -3 means a bug
-and is logged like the others. D1, D2, D4, D5 and D6 are in code that the engine does not call in Blood, so
+and is logged like the others. D1, D2, D4, D5, D6 and D8 are in code that the engine does not call in Blood, so
 they do not change either build.
 
 ## Decisions

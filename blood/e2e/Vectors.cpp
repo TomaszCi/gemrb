@@ -152,6 +152,8 @@ static void Random()
 		draw("u64", [&] { return rng.rand<uint64_t>(0, std::numeric_limits<uint64_t>::max()); });
 		draw("chance 0.5", [&] { return int(rng.randPct(0.5F)); });
 		draw("chance 0.05", [&] { return int(rng.randPct(0.05F)); });
+		// libstdc++ rejects every fourth draw
+		draw("0..3*2^62-1", [&] { return rng.rand<uint64_t>(0, (uint64_t(3) << 62) - 1); });
 	}
 }
 
@@ -337,13 +339,12 @@ static void GeometryVectors()
 	}
 }
 
-static void Polygons()
+static void Polygons(File& file, const std::string& prefix, uint64_t seed, bool bounded)
 {
-	File file("polygons.txt");
 	std::vector<Gem_Polygon> polygons;
 	{
-		Section s(file, "contains");
-		Inputs in { 20 };
+		Section s(file, prefix + "contains");
+		Inputs in { seed };
 		for (int i = 0; i < 100; ++i) {
 			std::vector<Point> corners(in.pick(3, 12));
 			std::string text;
@@ -352,7 +353,12 @@ static void Polygons()
 				p.y = in.pick(0, 60);
 				text += " " + Str(p);
 			}
-			polygons.emplace_back(std::move(corners));
+			if (bounded) {
+				const Region bounds = in.region(30, 1, 90);
+				polygons.emplace_back(std::move(corners), &bounds);
+			} else {
+				polygons.emplace_back(std::move(corners));
+			}
 			const Region& box = polygons.back().BBox;
 			s.Line("polygon{} = {}", text, Str(box));
 			for (int y = box.y - 1; y <= box.y + box.h + 1; ++y) {
@@ -362,8 +368,8 @@ static void Polygons()
 			}
 		}
 	}
-	Section s(file, "intersects");
-	Inputs in { 21 };
+	Section s(file, prefix + "intersects");
+	Inputs in { seed + 1 };
 	for (const Gem_Polygon& polygon : polygons) {
 		for (int i = 0; i < 10; ++i) {
 			const Region r = in.region(60, 0, 40);
@@ -388,7 +394,7 @@ static void Queue()
 	for (int i = 0; i < 20000; ++i) {
 		if (in.pick(0, 2)) {
 			const int cell = in.pick(0, 4095);
-			const int cost = in.pick(0, 30) * 50;
+			const int cost = in.pick(0, 1500);
 			queue.Push(SearchmapPoint(cell, 0), cell, cost);
 			s.Line("push {} {}", cell, cost);
 		} else if (queue.IsEmpty()) {
@@ -487,6 +493,12 @@ static void KnownCache()
 	};
 	present(1, "bcd");
 	present(2, "bc");
+
+	// only b is left, although the cache has room for a (D8)
+	Section existing(file, "set an existing key", Section::ALL);
+	LRUCache<CachedItem, Always> cache(2);
+	for (const char* key : { "a", "b", "b" }) cache.SetAt(StringView(key));
+	existing.Line("{}{}", cache.Lookup(StringView("a")) ? "a" : "", cache.Lookup(StringView("b")) ? "b" : "");
 }
 
 static void LogAll(const char* name, LogLevel level)
@@ -527,6 +539,14 @@ static void KnownWideText()
 	for (const char* bytes : { "\xC4\xE3", "\xC4\xE3\xBA\xC3\x61", "\x61\xC4\xE3\xBA\xC3" }) {
 		s.Line("{} {}", Hex(bytes), Hex(Utf8(StringFromTLK(StringView(bytes)))));
 	}
+
+	Section last(file, "last character", Section::ALL);
+	const char* texts[][2] = { { "CP1255", "\xE0" }, { "CP1258", "abca" } };
+	for (const auto& text : texts) {
+		EncodingStruct encoding;
+		encoding.encoding = text[0];
+		last.Line("{} {} {}", text[0], Hex(text[1]), Hex(Utf8(StringFromEncodedView(StringView(text[1]), encoding))));
+	}
 }
 
 int main(int argc, char** argv)
@@ -539,7 +559,12 @@ int main(int argc, char** argv)
 	setlocale(LC_ALL, "C.utf8");
 	Random();
 	GeometryVectors();
-	Polygons();
+	{
+		File file("polygons.txt");
+		Polygons(file, "", 20, false);
+		// the area files give most polygons their bounds
+		Polygons(file, "bounded ", 22, true);
+	}
 	Queue();
 	Encodings();
 	KnownComparison();
