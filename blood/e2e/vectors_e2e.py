@@ -3,7 +3,7 @@
 #
 # SPDX-License-Identifier: GPL-2.0-or-later
 
-"""Scenario T59 of openspec/specs/blood-c-bridge: the committed vectors come from the C++ code.
+"""Scenarios T59 and T93 of openspec/specs/blood-c-bridge: the committed vectors come from the C++ code.
 
     vectors_e2e.py path/to/blood_vectors [--update]
 

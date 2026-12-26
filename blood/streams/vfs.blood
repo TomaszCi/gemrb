@@ -1,0 +1,191 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+/// Paths, and files and directories whose names may differ in case from the path.
+namespace gemrb.streams
+
+/// Appends a component with one separator between it and the path.
+pub fn append(mut path: str, name: str) {
+    if !name.is_empty() && !path.is_empty() && !path.ends_with("/") && !name.starts_with("/") { path.push("/") }
+    path.push(name)
+}
+
+pub fn join(parts: [str]) -> str {
+    let path = ""
+    for part in parts { append(mut path, part) }
+    path
+}
+
+/// Joins the parts and corrects the case of the path.
+pub fn join_resolved(parts: [str]) -> str needs { std.sys.Fs } { resolve_case(join(parts)) }
+
+pub fn with_extension(name: str, extension: str) -> str {
+    if extension.is_empty() { name.clone() } else { "$name.$extension" }
+}
+
+/// The part behind the last separator, or behind the last colon if there is none.
+pub fn file_name(path: str) -> str {
+    let separator: u8 = if path.contains("/") { '/' } else { ':' }
+    let .Some(at) = std.bytes.rfind_byte(path, separator) else { return path.clone() }
+    path[at + 1..].clone()
+}
+
+/// The path without repeated separators and without one at its end.
+pub fn collapse_separators(path: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for byte in path {
+        if byte != '/' || out.is_empty() || out[out.len() - 1] != '/' { out.push(byte) }
+    }
+    if out.len() > 1 && out[out.len() - 1] == '/' { out.truncate(out.len() - 1) }
+    out
+}
+
+/// Removes superfluous separators and corrects the case of the path.
+pub fn fix_path(path: str) -> str needs { std.sys.Fs } {
+    // only ASCII bytes were removed, so the text is still valid
+    resolve_case(std.Vec.into_str(collapse_separators(path)) ?? path.clone())
+}
+
+/// Like fix_path, with the home directory in place of a "~" at the start.
+pub fn resolve_file_path(path: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    let home = home_path()
+    if !path.starts_with("~") || home.is_empty() { return fix_path(path) }
+    append(mut home, path[1..])
+    fix_path(home)
+}
+
+priv fn stat(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))).ok()
+}
+
+pub fn dir_exists(path: str) -> bool needs { std.sys.Fs } {
+    if stat(path) is .Some(found) { found.kind is .Dir } else { false }
+}
+
+pub fn file_exists(path: str) -> bool needs { std.sys.Fs } {
+    if stat(path) is .Some(found) { found.kind is .File } else { false }
+}
+
+pub fn modified(path: str) -> Option<std.time.Timestamp> needs { std.sys.Fs } {
+    stat(path).map { move found => found.modified }
+}
+
+/// The path with the case that its components have on the disk, up to the first one that is missing.
+/// As in C++, the first component is only corrected if it is the only one.
+pub fn resolve_case(path: str) -> str needs { std.sys.Fs } {
+    if path.is_empty() || stat(path).is_some() { return path.clone() }
+    let at = std.bytes.find_byte(path, 1, path.len(), '/')
+    if at == path.len() { return find_in_dir(".", path) ?? path.clone() }
+    let done = path[..at].clone()
+    while at < path.len() && dir_exists(done) {
+        let next = std.bytes.find_byte(path, at + 1, path.len(), '/')
+        let item = path[at + 1..next]
+        let exact = "$done/$item"
+        if stat(exact).is_none() {
+            let .Some(name) = find_in_dir(done, item) else { break }
+            exact = "$done/$name"
+        }
+        done = exact
+        at = next
+    }
+    done.push(path[at..])
+    done
+}
+
+/// The names in a directory in byte order. Only the layer for the host file system sorts them itself.
+priv fn sorted_names(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let names = (std.sys.Fs.list(dir) ?? []).map { entry => entry.name.clone() }
+    names.sort()
+    names
+}
+
+/// The first name in the directory that is equal without case. Hidden names are not found.
+priv fn find_in_dir(dir: str, name: str) -> Option<str> needs { std.sys.Fs } {
+    for found in sorted_names(dir) {
+        if found.starts_with(".") { continue }
+        if gemrb.strings.eq_ignore_case(.Some(found), .Some(name)) { return .Some(found.clone()) }
+    }
+    .None
+}
+
+/// A name in a directory. A link counts as what it leads to.
+pub struct Entry { pub name: str, pub is_dir: bool }
+
+/// The names in a directory in byte order, or none if it cannot be read.
+pub fn list(path: str, hidden: bool = false) -> Vec<Entry> needs { std.sys.Fs } {
+    let entries: Vec<Entry> = []
+    if path.is_empty() { return entries }
+    let dir = fix_path(path)
+    for name in sorted_names(dir) {
+        if !hidden && name.starts_with(".") { continue }
+        entries.push(Entry { name: name.clone(), is_dir: dir_exists("$dir/$name") })
+    }
+    entries
+}
+
+/// Creates a directory for its owner only. It may exist already.
+pub fn make_dir(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    try { std.sys.Fs.create_dir_mode(path, 0o700)? } catch {
+        e => if !(e.kind is .Exists) || !dir_exists(path) { fail e },
+    }
+}
+
+/// Creates a directory and all missing ones above it.
+pub fn make_dirs(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for end in 1..=path.len() {
+        let is_end = end == path.len() || path.byte(end) == '/'
+        if is_end && path.byte(end - 1) != '/' { make_dir(path[..end])? }
+    }
+}
+
+/// Removes an empty directory. It may be missing.
+pub fn remove_dir(path: str) needs { std.sys.Fs } fails { std.sys.IoError } { remove(path, true)? }
+
+/// Removes a file or a link. It may be missing.
+pub fn remove_file(path: str) needs { std.sys.Fs } fails { std.sys.IoError } { remove(path, false)? }
+
+priv fn remove(path: str, dir: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    try {
+        if (std.sys.Fs.lstat(path)?.kind is .Dir) != dir {
+            fail std.sys.io(if dir { .NotDir } else { .IsDir }, path)
+        }
+        std.sys.Fs.remove_os(std.path.OsPath.from_str(path))?
+    } catch {
+        e => if !(e.kind is .NotFound) { fail e },
+    }
+}
+
+/// Removes the files of a directory whose names meet the condition, but no hidden ones and no directories.
+/// A file that cannot be removed stays, as in C++.
+pub fn remove_files(path: str, condition: |str| -> bool) needs { std.sys.Fs } {
+    let dir = fix_path(path)
+    for entry in list(dir) {
+        if !entry.is_dir && condition(entry.name) { remove_file("$dir/${entry.name}") ?? () }
+    }
+}
+
+/// True if the part behind the last dot is the extension, without regard to ASCII case.
+pub fn has_extension(name: str, extension: str) -> bool {
+    let .Some(dot) = std.bytes.rfind_byte(name, '.') else { return false }
+    std.text.eq_ignore_ascii_case(name[dot + 1..], extension)
+}
+
+/// True if the name without its extension ends with the suffix, without regard to ASCII case.
+/// As in C++, a name without an extension does not end with an empty suffix.
+pub fn has_suffix(name: str, suffix: str) -> bool {
+    let dot = std.bytes.rfind_byte(name, '.')
+    let end = dot ?? name.len()
+    if suffix.is_empty() { return dot.is_some() }
+    suffix.len() <= end && std.bytes.eq_ignore_ascii_case(name, end - suffix.len(), end, suffix)
+}
+
+/// The home directory, or an empty path.
+pub fn home_path() -> str needs { std.sys.Env } { std.sys.Env.var("HOME") ?? "" }
+
+/// The directory for the data of the user, or an empty path without a home directory.
+pub fn user_profile_path() -> str needs { std.sys.Env, std.sys.Fs } {
+    let home = home_path()
+    if home.is_empty() { return home }
+    std.sys.Env.var("XDG_DATA_HOME") ?? join_resolved([home, ".local", "share"])
+}

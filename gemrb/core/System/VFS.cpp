@@ -10,7 +10,11 @@
 #include "Interface.h"
 
 #include "Logging/Logging.h"
-#include "Strings/UTF8Comparison.h"
+#ifdef USE_BLOOD
+	#include "gemrb_blood.h"
+#else
+	#include "Strings/UTF8Comparison.h"
+#endif
 
 #include <cerrno>
 #include <cstring>
@@ -304,6 +308,27 @@ void PathAppend(path_t& target, const path_t& name)
 	target.append(name.begin(), name.end());
 }
 
+#ifdef USE_BLOOD
+// replaces the path, which must not be empty, with the result of a function of gemrb_blood.h
+static void ConvertPath(path_t& path, int64_t (*convert)(const uint8_t*, size_t, uint8_t*, size_t))
+{
+	constexpr int64_t BUFFER_TOO_SMALL = -3;
+
+	path_t buffer(path.length(), '\0');
+	int64_t length;
+	while ((length = convert(reinterpret_cast<const uint8_t*>(path.data()), path.length(),
+				 reinterpret_cast<uint8_t*>(&buffer[0]), buffer.length())) == BUFFER_TOO_SMALL) {
+		buffer.resize(buffer.length() * 2);
+	}
+	if (length > 0) {
+		buffer.resize(length);
+		path.swap(buffer);
+	} else if (length == 0) {
+		// a trap returns 0; other failures mean that the path is not UTF-8
+		Log(ERROR, "VFS", "Cannot process the path {}: {}", path, blood_last_trap_msg());
+	}
+}
+#else
 static bool FindMatchInDir(const char* dir, MutableStringView item)
 {
 	// this is specifically designed over a UTF-8 default, so most things except Win
@@ -355,6 +380,8 @@ static void ResolveCase(MutableStringView path, size_t itempos)
 	}
 }
 
+#endif
+
 path_t& ResolveCase(path_t& filePath)
 {
 	// TODO: we should make this a build time option, it applies to mac and numerous other platforms too
@@ -372,6 +399,15 @@ path_t& ResolveCase(path_t& filePath)
 		return filePath;
 	}
 
+#ifdef USE_BLOOD
+	// KEYImporter keeps the zero byte at the end of BIF names, so only the text before it counts, as for access
+	path_t name = filePath.c_str();
+	const size_t length = name.length();
+	if (length > 0) {
+		ConvertPath(name, gemrb_blood_resolve_case);
+		filePath.replace(0, length, name);
+	}
+#else
 	size_t nextItem = filePath.find_first_of(PathDelimiter, 1);
 	if (nextItem != path_t::npos) {
 		MutableStringView msv(filePath);
@@ -384,6 +420,7 @@ path_t& ResolveCase(path_t& filePath)
 		FindMatchInDir(".", MutableStringView { filePath });
 #endif
 	}
+#endif
 
 	return filePath;
 }
@@ -398,6 +435,9 @@ path_t& FixPath(path_t& path)
 		return path;
 	}
 
+#ifdef USE_BLOOD
+	ConvertPath(path, gemrb_blood_fix_path);
+#else
 	size_t count = 0;
 	size_t last = path.find_first_of(PathDelimiter, 0);
 	size_t cur = 0;
@@ -424,6 +464,7 @@ path_t& FixPath(path_t& path)
 	if (path.back() == PathDelimiter) {
 		path.pop_back();
 	}
+#endif
 
 	return ResolveCase(path);
 }

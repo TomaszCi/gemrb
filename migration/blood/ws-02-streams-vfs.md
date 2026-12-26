@@ -15,8 +15,8 @@
   file) with little-endian helpers and the IE XOR "encrypted" mode.
   Writers: `std.sys.Fs` + a `Writer`.
 - All file access goes through `std.sys.Fs`, so tests can use `MemFs`.
-- VFS: case-insensitive path resolution on case-sensitive file systems; keep a
-  directory listing cache like the C++ code.
+- VFS: case-insensitive path resolution on case-sensitive file systems. The C++ VFS
+  has no directory listing cache; the one of `CachedDirectoryImporter` is part of WS-03.
 - `FileCache`: extracts BIF/compressed members to the cache dir; keep paths and
   naming identical so mixed C++/Blood runs share the cache.
 
@@ -28,4 +28,6 @@ equality (property test with `verify`).
 
 ## Bridge
 
-Export `gemrb_stream_*` so C++ `DataStream` subclasses can delegate in phase A.
+With `USE_BLOOD`, C++ calls Blood for the stateless parts: `gemrb_blood_stream_decrypt`,
+`gemrb_blood_fix_path` and `gemrb_blood_resolve_case`. The C++ stream classes keep their
+file handles and positions, and the C++ code stays for builds without `USE_BLOOD`.
