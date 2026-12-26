@@ -95,7 +95,8 @@ Where C++ has no defined result, single pixels or values can differ:
 - Polygons with more than 16 edges that cross one row: `std::sort` leaves the order of equal edges
   open. Blood keeps them in the order of the corners.
 - Polygons with corners so far apart that C++ overflows: Blood calculates in 64 bits, and refuses
-  polygons that do not fit in `i32` with `InvalidPolygon`.
+  polygons that do not fit in `i32` with `InvalidPolygon`. `Polygon.intersects` cuts off a rectangle
+  at `i32.MAX`, where C++ wraps around. The methods of `Region` trap if a result does not fit.
 
 These headers have no counterpart. Use instead:
 

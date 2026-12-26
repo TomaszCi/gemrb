@@ -14,11 +14,11 @@
 - [x] 2.7 Whole suite of `design.md` green
 
 - [x] 2.8 Findings of review 1 (T62 to T68)
-- [ ] 2.9 Findings of review 2 (T64, T68, T69)
+- [x] 2.9 Findings of review 2 (T64, T68, T69)
 
 ## 3. Review
 
-- [ ] 3.1 Review without open findings
+- [x] 3.1 Review without open findings
 
 ## 4. User verification
 
