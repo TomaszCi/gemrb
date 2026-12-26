@@ -32,7 +32,7 @@ SHALL prefer an exact match.
 - **GIVEN** a memory file system with `case/Dir/File.txt`, `case/.hidden`, `case/Ö.txt`, `both/A` and `both/a`
 - **WHEN** a Blood test resolves `case/dir/file.TXT`, `case/dir/none/x`, `case/dir/`, `CASE`, `CASE/dir`, `case/.HIDDEN`, `case/ö.TXT`, `case/ä.txt`, `both/a` and an empty path
 - **THEN** the results are `case/Dir/File.txt`, `case/Dir/none/x`, `case/Dir/`, `case`, `CASE/dir`, `case/.HIDDEN`, `case/Ö.txt`, `case/ä.txt`, `both/a` and an empty path
-- **AND** with `x/Dir` and `x/dir/File`, the path `x/dir/file` gives `x/dir/File`
+- **AND** with `x/Dir` and `x/dir/File`, the path `x/dir/file` gives `x/dir/File`, and with `A` and `a`, the path `a` stays
 
 #### Scenario: T85 Names whose case changes their length
 - **GIVEN** a directory with a file `ẞ.txt` (3 bytes for the letter)

@@ -14,7 +14,7 @@
 
 ## 3. Review
 
-- [ ] 3.1 Review without open findings
+- [x] 3.1 Review without open findings
 
 ## 4. User verification
 
