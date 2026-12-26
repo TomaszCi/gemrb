@@ -23,7 +23,11 @@ Logger::Logger(std::deque<WriterPtr> writers)
 
 Logger::~Logger()
 {
-	running = false;
+	{
+		// otherwise the thread misses this between checking `running` and going to sleep
+		std::lock_guard<std::mutex> l(queueLock);
+		running = false;
+	}
 	cv.notify_all();
 	if (loggingThread.joinable())
 		loggingThread.join();
