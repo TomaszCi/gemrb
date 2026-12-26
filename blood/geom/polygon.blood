@@ -5,7 +5,7 @@
 /// Polygons of doors, containers, triggers and walls.
 namespace gemrb.geom
 
-/// Fewer than 3 corners, or no width or height.
+/// Fewer than 3 corners, no width or height, or too large for calculations with i32.
 @derive(Copy, Eq, Show)
 pub struct InvalidPolygon {}
 
@@ -23,6 +23,7 @@ pub struct Polygon {
 pub fn Polygon.new(corners: [Point]) -> Polygon fails { InvalidPolygon } {
     if corners.is_empty() { fail InvalidPolygon {} }
     let bounds = Region { x: corners[0].x, y: corners[0].y, w: 0, h: 0 }
+    if !is_representable(corners, bounds) { fail InvalidPolygon {} }
     for corner in corners { bounds.expand_to_point(corner) }
     Polygon.with_bounds(corners, bounds)?
 }
@@ -30,17 +31,35 @@ pub fn Polygon.new(corners: [Point]) -> Polygon fails { InvalidPolygon } {
 /// A polygon with bounds from the game data instead of its own.
 pub fn Polygon.with_bounds(corners: [Point], bounds: Region) -> Polygon fails { InvalidPolygon } {
     if corners.len() < 3 || bounds.w <= 0 || bounds.h <= 0 { fail InvalidPolygon {} }
+    if !is_representable(corners, bounds) { fail InvalidPolygon {} }
     let polygon = Polygon { corners: corners.to_vec(), bounds, rows: [] }
     polygon.rasterize()
     polygon
+}
+
+/// True if the distances between all corners and the edges of the bounds fit in i32.
+priv fn is_representable(corners: [Point], bounds: Region) -> bool {
+    let left = bounds.x
+    let top = bounds.y
+    let right = bounds.x.to_i64() + bounds.w.to_i64()
+    let bottom = bounds.y.to_i64() + bounds.h.to_i64()
+    for corner in corners {
+        left = std.num.min(left, corner.x)
+        top = std.num.min(top, corner.y)
+        right = std.num.max(right, corner.x.to_i64())
+        bottom = std.num.max(bottom, corner.y.to_i64())
+    }
+    let max = std.i32.MAX.to_i64()
+    right <= max && bottom <= max && right - left.to_i64() < max && bottom - top.to_i64() < max
 }
 
 pub fn Polygon.bounds(polygon: Polygon) -> Region { polygon.bounds }
 
 /// As in C++, only the first span that starts left of the point counts.
 pub fn Polygon.contains(polygon: Polygon, p: Point) -> bool {
+    if !polygon.bounds.contains(p) { return false }
     let at = p.sub(polygon.bounds.origin())
-    if at.y < 0 || at.y >= polygon.rows.len().to_i32() { return false }
+    if at.y >= polygon.rows.len().to_i32() { return false }
     for span in polygon.rows[at.y.to_u64()] {
         if at.x >= span.first { return at.x <= span.last }
     }
@@ -54,11 +73,11 @@ pub fn Polygon.intersects(polygon: Polygon, rect: Region) -> bool {
     if polygon.contains(Point { x: end.x, y: rect.y }) { return true }
     if polygon.contains(Point { x: rect.x, y: end.y }) { return true }
 
-    let at = rect.origin().sub(polygon.bounds.origin())
-    if at.y < 0 || at.y + rect.h >= polygon.rows.len().to_i32() { return false }
-    for y in at.y..at.y + rect.h {
-        for span in polygon.rows[y.to_u64()] {
-            if at.x + rect.w >= span.first && at.x <= span.last { return true }
+    let box = polygon.bounds
+    if rect.y < box.y || end.y >= box.y + polygon.rows.len().to_i32() { return false }
+    for y in rect.y..end.y {
+        for span in polygon.rows[(y - box.y).to_u64()] {
+            if end.x >= box.x + span.first && rect.x <= box.x + span.last { return true }
         }
     }
     false
@@ -93,7 +112,7 @@ priv fn Polygon.rasterize(mut polygon: Polygon) {
         let right = polygon.edge(part.right)
         for y in std.num.max(part.top, box.y)..std.num.min(part.bottom, box.y + box.h - 1) {
             let first = std.num.max(edge_at(left, y) - box.x, 0)
-            let last = std.num.min(edge_at(right, y) + 1 - box.x, box.w - 1)
+            let last = std.num.min(edge_at(right, y) - box.x + 1, box.w - 1)
             if first >= last { continue }
             add_span(mut rows[(y - box.y).to_u64()], Span { first, last })
         }
@@ -174,7 +193,7 @@ priv fn Polygon.compare(polygon: Polygon, c: Crossing, d: Crossing) -> Ordering 
     if c.x != d.x { return c.x.cmp(d.x) }
     let first = downwards(polygon.edge(c.edge))
     let second = downwards(polygon.edge(d.edge))
-    (second.x * first.y).cmp(first.x * second.y)
+    (second.x.to_i64() * first.y.to_i64()).cmp(first.x.to_i64() * second.y.to_i64())
 }
 
 /// The direction of the edge towards its lower end, so y is not negative.

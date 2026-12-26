@@ -66,7 +66,7 @@ The engine calls these functions with `USE_BLOOD`:
 |---|---|
 | `gemrb_blood_rng_seed`, `_rng_up_to`, `_rng_chance` | `RNG`, which owns the state of 313 words |
 | `gemrb_blood_murmur3_mix`, `_murmur3_finalize` | `MurmurHash3_32` |
-| `gemrb_blood_decode`, `_encode` | `StringConversion.cpp`; a negative result is an error |
+| `gemrb_blood_decode`, `_encode` | `StringConversion.cpp`; -1 is an unknown encoding, -2 malformed text, -3 a buffer that is too small |
 
 `gemrb.strings` converts encodings with iconv, through a C file. Its `decode` and `encode` need the
 service `Iconv`: call them inside `provide { gemrb.strings.Iconv } { ... }`, and write
@@ -87,6 +87,15 @@ The modules reproduce C++, including its oddities, except for these defects:
 | D4 | `LRUCache::Touch` on the only entry loses it for eviction | the least recently used entry is evicted, and the size limit holds |
 | D5 | `PlotEllipse` of a region of 1 by 1 gives a huge circle | all points are the one pixel |
 | D6 | `FlipOrientation(S)` gives the invalid 16 | S |
+| D7 | text in CP1255 and CP1258 can lose its last character, and ISO-2022-JP its closing shift sequence | both are kept, also in C++ with `USE_BLOOD` |
+| D8 | `LRUCache::SetAt` of a key that exists evicts an entry first if the cache is full | nothing is evicted, and the first value stays |
+
+Where C++ has no defined result, single pixels or values can differ:
+
+- Polygons with more than 16 edges that cross one row: `std::sort` leaves the order of equal edges
+  open. Blood keeps them in the order of the corners.
+- Polygons with corners so far apart that C++ overflows: Blood calculates in 64 bits, and refuses
+  polygons that do not fit in `i32` with `InvalidPolygon`.
 
 These headers have no counterpart. Use instead:
 

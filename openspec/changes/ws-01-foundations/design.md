@@ -41,8 +41,8 @@ for the source files. The random numbers were prototyped in Blood: draw 10000 of
 | All other conversions, random numbers, Murmur hash | C++ | the same results |
 
 The exports cannot fail, so they return the number of units, or -1 (unknown encoding), -2
-(malformed text), -3 (buffer too small). C++ sizes the buffers as it does today, so -3 means a bug
-and is logged like the others. D1, D2, D4, D5, D6 and D8 are in code that the engine does not call in Blood, so
+(malformed text), -3 (buffer too small). C++ doubles its buffer and calls again on -3. A call that
+traps is logged as an `ERROR` and gives an empty string. D1, D2, D4, D5, D6 and D8 are in code that the engine does not call in Blood, so
 they do not change either build.
 
 ## Decisions

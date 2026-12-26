@@ -21,7 +21,15 @@ static const uint8_t* Bytes(const void* data)
 	return static_cast<const uint8_t*>(data);
 }
 
-// for the negative results of the conversions in gemrb_blood.h
+// the output needs more room than usual if the encoding has a byte order mark or shift sequences
+constexpr int64_t BUFFER_TOO_SMALL = -3;
+
+// a trap in Blood returns 0, like an empty text
+static bool ConversionFailed(int64_t result)
+{
+	return result < 0 || (result == 0 && blood_last_trap_code() != 0);
+}
+
 static const char* ConversionError(int64_t result)
 {
 	switch (result) {
@@ -30,7 +38,7 @@ static const char* ConversionError(int64_t result)
 		case -2:
 			return "malformed text";
 		default:
-			return "buffer too small";
+			return blood_last_trap_msg();
 	}
 }
 #endif
@@ -43,9 +51,12 @@ static String StringFromEncodedData(const void* inptr, size_t length, const std:
 
 #ifdef USE_BLOOD
 	std::u16string buffer(length, u'\0');
-	const int64_t ret = gemrb_blood_decode(Bytes(encoding.data()), encoding.size(), Bytes(inptr), length,
-					       reinterpret_cast<uint16_t*>(&buffer[0]), buffer.size());
-	if (ret < 0) {
+	int64_t ret;
+	while ((ret = gemrb_blood_decode(Bytes(encoding.data()), encoding.size(), Bytes(inptr), length,
+					 reinterpret_cast<uint16_t*>(&buffer[0]), buffer.size())) == BUFFER_TOO_SMALL) {
+		buffer.resize(buffer.size() * 2);
+	}
+	if (ConversionFailed(ret)) {
 		Log(ERROR, "String", "Failed to convert string from {} to UTF-16: {}", encoding, ConversionError(ret));
 		return u"";
 	}
@@ -140,9 +151,12 @@ std::string RecodedStringFromWideStringBytes(const char16_t* bytes, size_t bytes
 
 #ifdef USE_BLOOD
 	std::string buffer(bytesLength * 2, '\0');
-	const int64_t ret = gemrb_blood_encode(Bytes(encoding.data()), encoding.size(), reinterpret_cast<const uint16_t*>(bytes),
-					       bytesLength / sizeof(char16_t), reinterpret_cast<uint8_t*>(&buffer[0]), buffer.size());
-	if (ret < 0) {
+	int64_t ret;
+	while ((ret = gemrb_blood_encode(Bytes(encoding.data()), encoding.size(), reinterpret_cast<const uint16_t*>(bytes),
+					 bytesLength / sizeof(char16_t), reinterpret_cast<uint8_t*>(&buffer[0]), buffer.size())) == BUFFER_TOO_SMALL) {
+		buffer.resize(buffer.size() * 2);
+	}
+	if (ConversionFailed(ret)) {
 		Log(ERROR, "String", "Failed to convert string from UTF-16 to {}: {}", encoding, ConversionError(ret));
 		return "";
 	}
