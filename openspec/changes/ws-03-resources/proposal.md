@@ -19,7 +19,7 @@ override directory or a member of an archive. They need the search order and the
 ## Known differences from C++
 
 Blood has the correct behaviour. The C++ code keeps the defect. All were found by reading the C++ code.
-The vectors confirm by a run each one that has a defined result (T115).
+The vectors confirm them by a run (T115), except D21, which has no defined result, and D25.
 
 | Id | C++ behaviour | Blood behaviour |
 |---|---|---|

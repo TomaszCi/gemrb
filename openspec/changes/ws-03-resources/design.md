@@ -1,6 +1,6 @@
 ## Context
 
-See `proposal.md` for the decisions and D18 to D24. `gemrb.streams` has the reader, the paths and the cache of
+See `proposal.md` for the decisions and D18 to D25. `gemrb.streams` has the reader, the paths and the cache of
 decompressed members (WS-02). `std.compress.deflate` has zlib.
 
 ## Code changes
@@ -13,7 +13,7 @@ decompressed members (WS-02). `std.compress.deflate` has zlib.
   - `res.blood`: sources, the manager and the service.
 - `blood/streams/cache.blood`: the parts that decompress and store become usable for the blocks of `BIFCV1.0`.
 - `gemrb/tests/resources/archives/`: a small game with `chitin.key` and one archive of each form, and `make.py`, which wrote it.
-- `blood/AGENTS.md`: D18 to D24 and the replacements of the plugin classes. `migration/blood/ws-03-resources.md`: the deviations.
+- `blood/AGENTS.md`: D18 to D25 and the replacements of the plugin classes. `migration/blood/ws-03-resources.md`: the deviations.
 
 - `blood/e2e/Vectors.cpp`: the files `resources.txt` and `known_differences_resources.txt`, made with the plugins of the
   engine that the program already starts. `blood/e2e/vectors_e2e.py` compares them.
@@ -29,7 +29,7 @@ The tests use these names. All are in `gemrb.res`.
 |---|---|
 | `ResType` with `code() -> u32` and `format(biography_res: bool = false) -> Format` | `SClass_ID`, `TypeExt` |
 | `Format { extension: str, key_type: u16 }` | `ResourceDesc` |
-| `Resource`, linear; `name() -> str`, `reader()`, `Resource.close(move r)` | `DataStream*` |
+| `Resource`, linear; `Resource.open(path, name)`, `name() -> str`, `reader()`, `Resource.close(move r)` | `DataStream*` |
 | `Key.open(path, archive_dirs: [str], cache_dir) -> Key`, `has`, `get`, `merge(dir)`, `count()` | `KEYImporter` |
 | `open_member(path, cache_dir, locator: u32, key_type: u16) -> Option<Resource>` | `BIFImporter` |
 | `Source.directory(path)`, `Source.cached(path)`, `Source.key(move key)`, `Source.null()` | the plugins of these names |

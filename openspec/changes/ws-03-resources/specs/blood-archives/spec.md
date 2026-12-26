@@ -40,6 +40,7 @@ and MUST keep decompressed archives in the cache directory under their file name
 - **GIVEN** a KEY and archives of each form, cut off after every possible number of bytes, with an unknown signature, without entries, with an entry that goes past the end, with the highest numbers in the header, with a total size that is not the one of the content, and with damaged zlib data
 - **WHEN** a Blood test opens each and loads a resource
 - **THEN** each gives a failure or no resource, none traps, none gives wrong bytes, and nothing stays in the cache directory (D18, D21)
+- **AND** as in C++, an entry that goes past the end only affects its own resource, in all three forms, so such an archive is cached; the same goes for a `BIFCV1.0` archive whose total size ends exactly between two blocks
 
 ### Requirement: R32 SAV archives
 The package SHALL unpack and write saved games with the format of `SAVImporter`.
