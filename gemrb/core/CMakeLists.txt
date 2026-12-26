@@ -145,6 +145,10 @@ IF(SUPPORTS_MEMSTREAM)
 	)
 ENDIF()
 
+IF(GEMRB_TRACE)
+	LIST(APPEND gemrb_core_LIB_SRCS Trace.cpp)
+ENDIF()
+
 IF(NOT STATIC_LINK)
 	SET(gemrb_core_LIB_SRCS
 		${gemrb_core_LIB_SRCS}
@@ -178,6 +182,11 @@ endif (STATIC_LINK)
 
 IF(WIN32)
 	TARGET_LINK_LIBRARIES(gemrb_core shlwapi)
+ENDIF()
+
+IF(USE_BLOOD)
+	INCLUDE(Blood)
+	LINK_BLOOD(gemrb_core)
 ENDIF()
 
 IF(USE_TRACY)

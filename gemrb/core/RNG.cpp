@@ -31,6 +31,9 @@ RNG::RNG()
 		seed = seed * (std::numeric_limits<unsigned char>::max() + 2u) + ptr[i];
 	}
 
+#ifdef GEMRB_TRACE
+	seed = Trace::Seed(seed);
+#endif
 	engine.seed(seed);
 }
 
