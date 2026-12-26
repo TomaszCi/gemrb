@@ -1,7 +1,7 @@
 ## 1. E2E tests
 
-- [ ] 1.1 C++ vectors and the zlib fixture (T79, T93)
-- [ ] 1.2 Tests of streams, VFS, cache and bridge written, failing for the right reason
+- [x] 1.1 C++ vectors and the zlib fixture (T79, T93)
+- [x] 1.2 Tests of streams, VFS, cache and bridge written, failing for the right reason
 
 ## 2. Implementation
 

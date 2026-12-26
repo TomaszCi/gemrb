@@ -2,13 +2,15 @@
 //
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-// Scenarios T3, T55 to T57, T66, T68 and T69 of openspec/specs/blood-c-bridge.
+// Scenarios T3, T55 to T57, T66, T68, T69, T92 and T94 of openspec/specs/blood-c-bridge.
 // Links only gemrb_core, so the symbols come from there.
 
 #include "gemrb_blood.h"
 
+#include <algorithm>
 #include <cerrno>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <gtest/gtest.h>
 #include <mutex>
@@ -23,7 +25,9 @@
 #undef private
 
 #include "../../gemrb/tests/core/LiveGameFixture.h"
+#include "Streams/FileStream.h"
 #include "Strings/StringConversion.h"
+#include "System/VFS.h"
 
 using namespace GemRB;
 
@@ -72,6 +76,70 @@ TEST(BloodBridgeTest, T66_RandomNumbersEqualLibstdcxx)
 		ASSERT_EQ(rng.randPct(0.5F), half(engine));
 		ASSERT_EQ(rng.randPct(0.05F), rare(engine));
 	}
+}
+
+static int64_t FixPathInBlood(const std::string& path, size_t space, std::string& out)
+{
+	std::vector<uint8_t> buffer(space);
+	const int64_t length = gemrb_blood_fix_path(reinterpret_cast<const uint8_t*>(path.data()), path.size(), buffer.data(), buffer.size());
+	EXPECT_EQ(blood_last_trap_code(), 0);
+	out.assign(buffer.begin(), buffer.begin() + std::max<int64_t>(length, 0));
+	return length;
+}
+
+TEST(BloodBridgeTest, T92_DecryptsAndCleansPaths)
+{
+	FileStream file;
+	ASSERT_TRUE(file.Open("tests/resources/streams/file_encrypted.bin"));
+	std::vector<uint8_t> bytes(file.Size());
+	ASSERT_EQ(file.Read(bytes.data(), bytes.size()), 66);
+	bytes.erase(bytes.begin(), bytes.begin() + 2);
+	std::vector<uint8_t> part(bytes.begin() + 10, bytes.begin() + 20);
+
+	gemrb_blood_stream_decrypt(bytes.data(), bytes.size(), 0);
+	EXPECT_EQ(blood_last_trap_code(), 0);
+	for (int i = 0; i < 64; ++i) EXPECT_EQ(bytes[i], i);
+	gemrb_blood_stream_decrypt(part.data(), part.size(), 10);
+	EXPECT_EQ(blood_last_trap_code(), 0);
+	for (int i = 0; i < 10; ++i) EXPECT_EQ(part[i], i + 10);
+
+	std::string fixed;
+	EXPECT_EQ(FixPathInBlood("a//b/", 5, fixed), 3);
+	EXPECT_EQ(fixed, "a/b");
+	EXPECT_EQ(FixPathInBlood("a//b/", 1, fixed), -3);
+
+	const std::string path = "a/\xE4";
+	std::vector<uint8_t> out(16);
+	EXPECT_EQ(gemrb_blood_resolve_case(reinterpret_cast<const uint8_t*>(path.data()), path.size(), out.data(), out.size()), -2);
+	EXPECT_EQ(blood_last_trap_code(), 0);
+}
+
+TEST(BloodBridgeTest, T94_PathFunctionsUseBlood)
+{
+	char pattern[] = "/tmp/gemrb_bridge_XXXXXX";
+	ASSERT_NE(mkdtemp(pattern), nullptr);
+	const path_t root = pattern;
+	const path_t dir = root + "/Dir";
+	const std::vector<path_t> names { "/\u00D6.txt", "/\u1E9E.txt", "/n\xE4.txt" };
+	ASSERT_TRUE(MakeDirectory(dir));
+	for (const path_t& name : names) {
+		FileStream file;
+		ASSERT_TRUE(file.Create(dir + name));
+	}
+
+	auto fix = [](path_t path) { return FixPath(path); };
+	auto resolve = [](path_t path) { return ResolveCase(path); };
+	EXPECT_EQ(fix(root + "/a//b//c/"), root + "/a/b/c");
+	EXPECT_EQ(resolve(root + "/dir/\u00F6.TXT"), dir + "/\u00D6.txt");
+	// D1: C++ takes this for the file above
+	EXPECT_EQ(resolve(root + "/dir/\u00E4.txt"), dir + "/\u00E4.txt");
+	EXPECT_EQ(resolve(root + "/dir/\u00DF.txt"), dir + "/\u1E9E.txt");
+	EXPECT_EQ(resolve(dir + "/n\xE4.txt"), dir + "/n\xE4.txt");
+	EXPECT_EQ(fix(dir + "//n\xE4.txt"), dir + "/n\xE4.txt");
+
+	for (const path_t& name : names) EXPECT_TRUE(UnlinkFile(dir + name));
+	EXPECT_TRUE(RemoveDirectory(dir));
+	EXPECT_TRUE(RemoveDirectory(root));
 }
 
 struct Recorder : Logger::LogWriter {

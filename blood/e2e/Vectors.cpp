@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-// Prints the test vectors of WS-01 from the C++ code. blood/e2e/vectors_e2e.py runs it (scenario T59).
+// Prints the test vectors of WS-01 and WS-02 from the C++ code. blood/e2e/vectors_e2e.py runs it (scenarios T59, T93).
 // Usage, from a directory in which ../../tester.cfg exists: blood_vectors <output directory>
 // The format and the inputs must stay in step with Vectors and Inputs in blood/testkit/testkit.blood.
 
@@ -28,14 +28,20 @@
 
 #include "../../gemrb/tests/core/LiveGameFixture.h"
 #include "Logging/Loggers/Stdio.h"
+#include "Streams/FileStream.h"
+#include "Streams/MemoryStream.h"
 #include "Strings/StringConversion.h"
 #include "Strings/UTF8Comparison.h"
+#include "System/FileFilters.h"
 
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <memory>
 #include <string>
 #include <thread>
+#include <vector>
 
 using namespace GemRB;
 
@@ -76,9 +82,9 @@ struct Inputs {
 	}
 };
 
-struct File {
+struct VectorFile {
 	FILE* f;
-	explicit File(const char* name)
+	explicit VectorFile(const char* name)
 		: f(fopen((outDir + "/" + name).c_str(), "wb"))
 	{
 		if (!f) {
@@ -86,18 +92,18 @@ struct File {
 			exit(1);
 		}
 	}
-	~File() { fclose(f); }
+	~VectorFile() { fclose(f); }
 };
 
 // The first lines of a section are written out. All lines count for the hash, which is written every 100 lines.
 struct Section {
 	static constexpr size_t ALL = size_t(-1);
-	File& file;
+	VectorFile& file;
 	size_t head;
 	size_t count = 0;
 	uint64_t hash = FNV_START;
 
-	Section(File& file, const std::string& name, size_t head = 20)
+	Section(VectorFile& file, const std::string& name, size_t head = 20)
 		: file(file), head(head)
 	{
 		fprintf(file.f, "[%s]\n", name.c_str());
@@ -136,7 +142,7 @@ static int Range(int i)
 
 static void Random()
 {
-	File file("rng.txt");
+	VectorFile file("rng.txt");
 	RNG& rng = RNG::getInstance();
 	for (uint64_t seed : { 0, 42, 20260317 }) {
 		rng.engine.seed(seed);
@@ -159,7 +165,7 @@ static void Random()
 
 static void GeometryVectors()
 {
-	File file("geometry.txt");
+	VectorFile file("geometry.txt");
 	constexpr int N = 1000;
 	{
 		Section s(file, "distance");
@@ -339,7 +345,7 @@ static void GeometryVectors()
 	}
 }
 
-static void Polygons(File& file, const std::string& prefix, uint64_t seed, bool bounded)
+static void Polygons(VectorFile& file, const std::string& prefix, uint64_t seed, bool bounded)
 {
 	std::vector<Gem_Polygon> polygons;
 	{
@@ -380,7 +386,7 @@ static void Polygons(File& file, const std::string& prefix, uint64_t seed, bool 
 
 static void Queue()
 {
-	File file("queue.txt");
+	VectorFile file("queue.txt");
 	static BucketPriorityQueue queue;
 	queue.Reserve(4096);
 	{
@@ -433,7 +439,7 @@ static std::string Hex(const std::string& bytes)
 
 static void Encodings()
 {
-	File file("encodings.txt");
+	VectorFile file("encodings.txt");
 	EncodingStruct encoding;
 	auto decode = [&](const std::string& bytes) { return Utf8(StringFromEncodedView(StringView(bytes), encoding)); };
 	for (const char* name : { "CP1250", "CP1251", "CP1252", "ISO-8859-1", "GBK", "BIG5", "SJIS", "EUCKR" }) {
@@ -460,7 +466,7 @@ static void Encodings()
 
 static void KnownComparison()
 {
-	File file("known_differences_comparison.txt");
+	VectorFile file("known_differences_comparison.txt");
 	Section s(file, "UTF8_stricmp", Section::ALL);
 	const char* pairs[][2] = { { "ä", "ö" }, { "ж", "ä" }, { "你", "好" }, { "ä", "Ä" }, { "é", "e" } };
 	for (const auto& pair : pairs) s.Line("{} {} {}", pair[0], pair[1], int(UTF8_stricmp(pair[0], pair[1])));
@@ -475,7 +481,7 @@ struct Always {
 
 static void KnownCache()
 {
-	File file("known_differences_lru.txt");
+	VectorFile file("known_differences_lru.txt");
 	Section s(file, "touch the only entry", Section::ALL);
 	auto present = [&](size_t size, const char* added) {
 		// never freed, because the list is corrupt after Touch
@@ -517,7 +523,7 @@ static void LogAll(const char* name, LogLevel level)
 // The ellipse of 1 by 1 is a circle with radius 65535, so only the number of its points is written.
 static void KnownGeometry()
 {
-	File file("known_differences_geometry.txt");
+	VectorFile file("known_differences_geometry.txt");
 	{
 		Section s(file, "ellipse", Section::ALL);
 		s.Line("7,9 1x1 = {}", PlotEllipse(Region(7, 9, 1, 1)).size());
@@ -532,7 +538,7 @@ static void KnownGeometry()
 static void KnownWideText()
 {
 	LiveGameTest::SetUpTestSuite();
-	File file("known_differences_encodings.txt");
+	VectorFile file("known_differences_encodings.txt");
 	Section s(file, "GBK wide", Section::ALL);
 	core->TLKEncoding.encoding = "GBK";
 	core->TLKEncoding.widechar = true;
@@ -549,6 +555,147 @@ static void KnownWideText()
 	}
 }
 
+static std::unique_ptr<MemoryStream> Memory(const std::string& bytes)
+{
+	void* data = malloc(bytes.size() + 1);
+	memcpy(data, bytes.data(), bytes.size());
+	return std::make_unique<MemoryStream>("memory", data, bytes.size());
+}
+
+static std::string Pick(Inputs& in, const std::vector<std::string>& choices, int least, int most)
+{
+	std::string text;
+	for (int left = in.pick(least, most); left > 0; --left) text += choices[in.pick(0, int(choices.size()) - 1)];
+	return text;
+}
+
+// The inputs avoid the defects D9 to D16, which KnownStreams shows.
+static void Streams()
+{
+	VectorFile file("streams.txt");
+	{
+		Section s(file, "lines");
+		Inputs in { 40 };
+		for (int i = 0; i < 1000; ++i) {
+			std::string bytes = Pick(in, { "a", "b", "\xE4", " ", "\t", "\r", "\n", "\r\n", "cd", "efg" }, 1, 30);
+			if (bytes.back() == '\r') bytes += "a";
+			int limit = in.pick(0, 12);
+			// a limit of 1 never reads anything
+			if (limit == 1) limit = 0;
+			auto stream = Memory(bytes);
+			std::string out = fmt::format("{} {} =", Hex(bytes), limit);
+			std::string line;
+			while (stream->ReadLine(line, limit) != DataStream::Error) {
+				out += fmt::format(" {}@{}", Hex(line), stream->GetPos());
+			}
+			s.Line("{}", out);
+		}
+	}
+	{
+		Section s(file, "decrypt");
+		Inputs in { 41 };
+		for (int i = 0; i < 300; ++i) {
+			std::string bytes;
+			for (int left = in.pick(1, 150); left > 0; --left) bytes += char(in.pick(0, 255));
+			const int at = in.pick(0, int(bytes.size()) - 1);
+			std::string out(in.pick(1, int(bytes.size()) - at), '\0');
+			auto stream = Memory("\xFF\xFF" + bytes);
+			stream->CheckEncrypted();
+			stream->Seek(at, GEM_STREAM_START);
+			stream->Read(&out[0], out.size());
+			s.Line("{} {} = {}", Hex(bytes), at, Hex(out));
+		}
+	}
+	{
+		// none of the names exists, so FixPath finds nothing to correct
+		Section s(file, "fix path");
+		Inputs in { 42 };
+		for (int i = 0; i < 300; ++i) {
+			std::string path = Pick(in, { "/" }, 0, 3);
+			for (int left = in.pick(0, 4); left > 0; --left) {
+				const std::string separators = Pick(in, { "/" }, 1, 3);
+				path += Pick(in, { "zz", "Q q", "x.Y", ":" }, 1, 2) + separators;
+			}
+			path += "end";
+			std::string fixed = path;
+			FixPath(fixed);
+			s.Line("{} = {}", path, fixed);
+		}
+	}
+	{
+		Section s(file, "join");
+		Inputs in { 43 };
+		const std::vector<std::string> pieces { "/", "zz", "x.Y", ":" };
+		for (int i = 0; i < 300; ++i) {
+			const std::string a = Pick(in, pieces, 0, 3);
+			const std::string b = Pick(in, pieces, 0, 3);
+			const std::string c = Pick(in, pieces, 0, 3);
+			const std::string joined = PathJoin<false>(a, b, c);
+			s.Line("{}|{}|{} = {}|{}|{}", a, b, c, joined, PathJoinExt<false>(a, b, c), ExtractFileFromPath(joined));
+		}
+	}
+	{
+		Section s(file, "filters");
+		Inputs in { 44 };
+		const std::vector<std::string> letters { "a", "A", "0", "1", "." };
+		for (int i = 0; i < 1000; ++i) {
+			const std::string name = Pick(in, letters, 0, 6);
+			const std::string extension = Pick(in, letters, 0, 2);
+			const std::string suffix = Pick(in, letters, 0, 3);
+			s.Line("{}|{}|{} = {} {}", name, extension, suffix, int(ExtFilter(extension)(name)), int(EndsWithFilter(suffix)(name)));
+		}
+	}
+}
+
+static void KnownStreams()
+{
+	VectorFile file("known_differences_streams.txt");
+	{
+		Section s(file, "FixPath", Section::ALL);
+		for (path_t path : { "a//b/", "a//b//c/", "/" }) {
+			const path_t before = path;
+			s.Line("{} = {}", before, FixPath(path));
+		}
+	}
+	{
+		Section s(file, "ReadLine with CR as the last byte", Section::ALL);
+		auto stream = Memory("ab\r");
+		for (int i = 0; i < 3; ++i) {
+			std::string line;
+			const strret_t read = stream->ReadLine(line);
+			s.Line("{} {}@{}", read, Hex(line), stream->GetPos());
+		}
+	}
+	// bytes 0 to 63, encrypted
+	const std::string path = __FILE__;
+	const path_t encrypted = path.substr(0, path.rfind('/')) + "/../../gemrb/tests/resources/streams/file_encrypted.bin";
+	{
+		Section s(file, "Seek to 10 in an encrypted file", Section::ALL);
+		FileStream stream;
+		uint8_t byte = 0;
+		if (!stream.Open(encrypted) || !stream.CheckEncrypted()) exit(1);
+		stream.Seek(10, GEM_STREAM_START);
+		stream.Read(&byte, 1);
+		s.Line("{}", int(byte));
+	}
+	{
+		Section s(file, "clone and second check of an encrypted file", Section::ALL);
+		FileStream stream;
+		uint8_t byte = 0;
+		if (!stream.Open(encrypted) || !stream.CheckEncrypted()) exit(1);
+		std::unique_ptr<DataStream> clone(stream.Clone());
+		clone->Read(&byte, 1);
+		s.Line("{} {}", int(byte), clone->Size());
+		s.Line("{}", int(stream.CheckEncrypted()));
+	}
+	{
+		Section s(file, "Seek to 9 in 6 bytes", Section::ALL);
+		auto stream = Memory("abcdef");
+		const strret_t result = stream->Seek(9, GEM_STREAM_START);
+		s.Line("{} {} {}", result, stream->GetPos(), stream->Remains());
+	}
+}
+
 int main(int argc, char** argv)
 {
 	if (argc != 2) {
@@ -560,7 +707,7 @@ int main(int argc, char** argv)
 	Random();
 	GeometryVectors();
 	{
-		File file("polygons.txt");
+		VectorFile file("polygons.txt");
 		Polygons(file, "", 20, false);
 		// the area files give most polygons their bounds
 		Polygons(file, "bounded ", 22, true);
@@ -573,6 +720,8 @@ int main(int argc, char** argv)
 	LogAll("log.txt", FATAL);
 	LogAll("known_differences_log.txt", ERROR);
 	KnownWideText();
+	Streams();
+	KnownStreams();
 	fflush(nullptr);
 	// the engine has no window to shut down in order
 	_Exit(0);
