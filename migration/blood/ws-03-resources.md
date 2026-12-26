@@ -12,22 +12,25 @@
 
 ## Design notes
 
-- Replace dynamic plugin loading with static Blood packages. Define services:
-  `ResourceSource` (lookup by `ResRef` + `ResType`), `Archive`, `Compressor`.
-  Each former plugin is a `layer`. The engine root wires them in one `provide`.
+- Replace dynamic plugin loading with static Blood packages. The one service is
+  `Resources` (lookup by name and `Format`), which the engine root provides from
+  a `Manager`. The sources are values, because the search path is only known at
+  run time. BIF, SAV and zlib are functions, as each has one implementation.
+- The C++ engine does not call this code, also not with `USE_BLOOD`: its archive
+  classes own streams and plugins, and a bridge for them would be thrown away.
 - `SClass_ID` → `enum ResType` with the IE numeric codes (keep the numbers, they
   are on disk in KEY files).
 - Search order (override → saves → cache → BIFs) stays identical; make it data
-  (`Vec<SourceEntry>`), tested.
+  (a `Vec` of sources), tested.
 - zlib → `std.compress` deflate.
 
 ## Tests
 
-New (none exist): read `tests/minimal/chitin.key`, list entries; read `demo/`
+New (none exist), with vectors from the C++ code: read `tests/minimal/chitin.key`, list entries; read `demo/`
 resources through each source; SAV pack → unpack round trip; search order test
 with an override shadowing a BIF entry.
 
 ## Split
 
-03a KEY/BIF/Directory sources · 03b SAV + compression · 03c service registry
-and `ResourceManager` (coordinate with every importer WS).
+03a KEY/BIF/Directory sources · 03b SAV + compression · 03c the `Resources`
+service and `ResourceManager` (coordinate with every importer WS).

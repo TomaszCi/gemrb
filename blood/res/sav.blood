@@ -5,26 +5,63 @@
 /// SAV archives, which hold the changed files of a saved game.
 namespace gemrb.res
 
+const SAVE_SIGNATURE: str = "SAV V1.0"
+
 /// An area in a SAV archive, without extension, and the position of its sizes and compressed bytes.
 @derive(Eq, Show)
 pub struct Area { pub name: str, pub position: u64 }
 
 /// Decompresses the files of a saved game into the cache directory, and lists the areas, which stay packed.
-pub fn unpack(mut _r: gemrb.streams.Reader, _cache_dir: str) -> Vec<Area> needs { std.sys.Fs } fails {
+/// If a member is damaged, the ones before it stay in the cache.
+pub fn unpack(mut r: gemrb.streams.Reader, cache_dir: str) -> Vec<Area> needs { std.sys.Fs } fails {
     BadArchive
     std.sys.IoError
 } {
-    fail BadArchive {}
+    let areas: Vec<Area> = []
+    try {
+        if r.read(8)? != std.bytes.of_str(SAVE_SIGNATURE) || r.remaining() == 0 { fail BadArchive {} }
+        while r.remaining() > 0 {
+            let length = r.read_u32()?.to_u64()
+            let path = std.text.ascii_lower_str(std.text.from_utf8_slice(r.read_name(length)?)?)
+            let name = gemrb.streams.file_name(path)
+            if name.is_empty() || name == "." || name == ".." { fail BadArchive {} }
+            let position = r.position()
+            r.skip(4)?
+            let size = r.read_u32()?.to_u64()
+            if path.ends_with(".are") {
+                areas.push(Area { name: path[..path.len() - 4].clone(), position })
+                r.skip(size.to_i64())?
+            } else {
+                gemrb.streams.File.close(gemrb.streams.cache_compressed(mut r, cache_dir, name, size, true)?)
+            }
+        }
+    } catch {
+        gemrb.streams.OutOfBounds {} | gemrb.streams.CacheError {} | std.Malformed { .. } | BadArchive {} => fail BadArchive {},
+        std.sys.IoError { kind, path } => fail std.sys.io(kind, path),
+    }
+    areas
 }
 
-pub struct SaveArchive { priv out: gemrb.streams.Writer }
+pub struct SaveArchive { priv out: std.bytes.Bytes }
 
-pub fn SaveArchive.new() -> SaveArchive { SaveArchive { out: gemrb.streams.Writer.new() } }
+pub fn SaveArchive.new() -> SaveArchive {
+    let out = std.bytes.Bytes.new()
+    out.push_str(SAVE_SIGNATURE)
+    SaveArchive { out }
+}
 
 /// Compresses a file and appends it.
-pub fn SaveArchive.add(mut _archive: SaveArchive, _name: str, _bytes: [u8]) {}
+pub fn SaveArchive.add(mut archive: SaveArchive, name: str, bytes: [u8]) {
+    let packed = std.compress.deflate.deflate_zlib_level(bytes, 9)
+    archive.out.push_u32_le((name.len() + 1).to_u32())
+    archive.out.push_str(name)
+    archive.out.push_byte(0)
+    archive.out.push_u32_le(bytes.len().to_u32())
+    archive.out.push_u32_le(packed.len().to_u32())
+    archive.out.push_bytes(packed)
+}
 
 /// Appends members of another archive as they are.
-pub fn SaveArchive.add_compressed(mut _archive: SaveArchive, _members: [u8]) {}
+pub fn SaveArchive.add_compressed(mut archive: SaveArchive, members: [u8]) { archive.out.push_bytes(members) }
 
 pub fn SaveArchive.into_vec(move archive: SaveArchive) -> Vec<u8> { archive.out.into_vec() }
