@@ -32,6 +32,7 @@ SHALL prefer an exact match.
 - **GIVEN** a memory file system with `case/Dir/File.txt`, `case/.hidden`, `case/Ö.txt`, `both/A` and `both/a`
 - **WHEN** a Blood test resolves `case/dir/file.TXT`, `case/dir/none/x`, `case/dir/`, `CASE`, `CASE/dir`, `case/.HIDDEN`, `case/ö.TXT`, `case/ä.txt`, `both/a` and an empty path
 - **THEN** the results are `case/Dir/File.txt`, `case/Dir/none/x`, `case/Dir/`, `case`, `CASE/dir`, `case/.HIDDEN`, `case/Ö.txt`, `case/ä.txt`, `both/a` and an empty path
+- **AND** with `x/Dir` and `x/dir/File`, the path `x/dir/file` gives `x/dir/File`
 
 #### Scenario: T85 Names whose case changes their length
 - **GIVEN** a directory with a file `ẞ.txt` (3 bytes for the letter)
@@ -50,6 +51,7 @@ The package SHALL list, create and remove directories and files through `std.sys
 - **GIVEN** a real empty directory
 - **WHEN** a Blood test creates `a/ b /c ` twice, creates a directory where a file is and below that file, removes a directory that is not empty, one that is empty and one that is missing, and removes a directory as a file
 - **THEN** both creations succeed with the exact names and the mode `0700`, the ones at the file fail (D17), only the directory that is not empty is refused, and the directory survives its removal as a file
+- **AND** removing a file as a directory fails, and the file survives
 
 #### Scenario: T88 Removing the files of a directory
 - **GIVEN** a directory with `a.tmp`, `b.sav`, `.hidden` and `sub/c.tmp`
@@ -64,11 +66,13 @@ member, so that C++ and Blood runs share the cache.
 - **GIVEN** a reader with 5 other bytes, a zlib member written by zlib and 3 more bytes, positioned at the member, and an empty cache directory
 - **WHEN** a Blood test caches it as `data/Area.bif`, then again from the start of the member after the cached file was changed, then again with overwrite
 - **THEN** each time the reader stands before the 3 bytes; the file `Area.bif` in the cache directory has the original content, then the changed content is returned, then the original content again
+- **AND** a member of an encrypted reader is decompressed too, and a wrong compressed size does not matter for a member that is not cached
 
 #### Scenario: T90 Damaged members leave no file
 - **GIVEN** a member that is cut off, one with a wrong checksum, and one that is no zlib data
 - **WHEN** a Blood test caches each, and once more over an existing file with overwrite
 - **THEN** each call fails, the cache directory holds no new file, and the existing file keeps its content (D14)
+- **AND** a cached member whose compressed size goes past the end of the reader is refused
 
 #### Scenario: T91 The cache cannot be written
 - **GIVEN** a cache directory that does not exist

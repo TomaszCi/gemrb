@@ -13,6 +13,7 @@ paths in Blood. Without `USE_BLOOD` it MUST use the C++ code.
 - **GIVEN** the same build, and a directory with `Dir/Ö.txt`, `Dir/ẞ.txt` and `Dir/` with a file whose name is not UTF-8
 - **WHEN** C++ calls `FixPath` for `a//b//c/`, and `ResolveCase` for `dir/ö.TXT`, `dir/ä.txt`, `dir/ß.txt`, the exact name that is not UTF-8, and `FixPath` for that name with a doubled separator
 - **THEN** the results are `a/b/c`, `Dir/Ö.txt`, `Dir/ä.txt`, `Dir/ẞ.txt`, the unchanged name, and the name with one separator, each below that directory
+- **AND** `ResolveCase` for `dir/ö.TXT` with a zero byte at its end, as `KEYImporter` passes the names of BIF files, gives a path to `Dir/Ö.txt` as seen by C functions
 
 #### Scenario: T95 The engine runs with Blood paths
 - **GIVEN** the builds with and without `USE_BLOOD=ON`

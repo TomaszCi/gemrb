@@ -46,6 +46,47 @@ test "T89 a member is decompressed once" {
         assert r.read(3)? == std.bytes.of_str("end")
         assert std.sys.Fs.read(cached)? == original
         assert std.sys.Fs.list(t.path())?.len() == 1
+
+        // the end of the zlib data counts, not the size
+        for size in [0u64, 1, std.u64.MAX] {
+            r.seek(5)?
+            assert content(cache_compressed(mut r, t.path(), "Area.bif", size, true)?) == original
+            assert r.remaining() == 3
+        }
+    }
+}
+
+test "T89 a member of an encrypted reader" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let data = std.bytes.of_str("other")
+        for byte in fixture("member.zlib")? { data.push(byte) }
+        for byte in std.bytes.of_str("end") { data.push(byte) }
+        decrypt(mut data, 0)
+        let marked: Vec<u8> = [0xFF, 0xFF]
+        for byte in data { marked.push(byte) }
+        let r = Reader.new(marked)
+        assert r.check_encrypted()
+        r.seek(5)?
+        assert content(cache_compressed(mut r, t.path(), "Area.bif", MEMBER_SIZE, false)?) == fixture("member.txt")?
+        assert r.read(3)? == std.bytes.of_str("end")
+    }
+}
+
+test "T90 a cached member goes past the end of the reader" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        std.sys.Fs.write(t.join("old")?, std.bytes.of_str("kept"))?
+        let r = Reader.new(b"abcdef")
+        r.seek(2)?
+        for size in [5u64, std.u64.MAX] {
+            assert is_cache_error(mut r, t.path(), "old", size, false)
+            assert r.position() == 2
+        }
+        assert content(cache_compressed(mut r, t.path(), "old", 4, false)?) == std.bytes.of_str("kept")
+        assert r.remaining() == 0
     }
 }
 
@@ -62,7 +103,7 @@ test "T90 damaged members leave no file, unlike in C++ (D14)" {
         for bytes in [cut, wrong, std.bytes.of_str("this is no zlib data")] {
             for name in ["new", "old"] {
                 let r = Reader.new(bytes)
-                assert is_cache_error(mut r, t.path(), name)
+                assert is_cache_error(mut r, t.path(), name, 0, true)
             }
             assert std.sys.Fs.list(t.path())?.len() == 1
             assert std.sys.Fs.read(old)? == std.bytes.of_str("kept")
@@ -70,9 +111,9 @@ test "T90 damaged members leave no file, unlike in C++ (D14)" {
     }
 }
 
-priv fn is_cache_error(mut r: Reader, dir: str, name: str) -> bool needs { std.sys.Fs } {
+priv fn is_cache_error(mut r: Reader, dir: str, name: str, size: u64, overwrite: bool) -> bool needs { std.sys.Fs } {
     try {
-        let file = cache_compressed(mut r, dir, name, 0, true)?
+        let file = cache_compressed(mut r, dir, name, size, overwrite)?
         File.close(move file)
         false
     } catch {

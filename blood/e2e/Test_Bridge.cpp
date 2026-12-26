@@ -136,6 +136,12 @@ TEST(BloodBridgeTest, T94_PathFunctionsUseBlood)
 	EXPECT_EQ(resolve(root + "/dir/\u00DF.txt"), dir + "/\u1E9E.txt");
 	EXPECT_EQ(resolve(dir + "/n\xE4.txt"), dir + "/n\xE4.txt");
 	EXPECT_EQ(fix(dir + "//n\xE4.txt"), dir + "/n\xE4.txt");
+	// KEYImporter passes the names of BIF files with their zero byte
+	path_t terminated = root + "/dir/\u00F6.TXT";
+	terminated.push_back('\0');
+	terminated = resolve(terminated);
+	EXPECT_STREQ(terminated.c_str(), (dir + "/\u00D6.txt").c_str());
+	EXPECT_TRUE(FileExists(terminated));
 
 	for (const path_t& name : names) EXPECT_TRUE(UnlinkFile(dir + name));
 	EXPECT_TRUE(RemoveDirectory(dir));

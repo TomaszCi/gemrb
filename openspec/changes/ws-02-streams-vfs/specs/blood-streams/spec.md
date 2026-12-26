@@ -13,16 +13,19 @@ from files, with the results of `DataStream`. A read MUST be complete or fail wi
 - **GIVEN** the 3 bytes `01 02 03` and an empty file
 - **WHEN** a Blood test reads a `u16`, then a `u16`, then a `u8`, then no bytes, and reads a `u8` from the empty file
 - **THEN** the results are `0201`, a failure with the position still 2, `03`, no bytes, and a failure
+- **AND** sizes and regions that are cut off fail and leave the position unchanged
 
 #### Scenario: T72 Seeking
 - **GIVEN** a reader of 6 bytes
 - **WHEN** a Blood test seeks to 6, seeks to 7, skips -2, skips -5, and skips the largest and the smallest `i64`
 - **THEN** seeking to 6 leaves nothing remaining, skipping -2 gives position 4, and all others fail and leave the position unchanged (D15)
+- **AND** skipping back exactly to the start succeeds
 
 #### Scenario: T73 Signed and big-endian numbers
 - **GIVEN** the bytes `FF FE 80 00 00 01`
 - **WHEN** a Blood test reads them as `i8`, `i16`, and from the start as `u16` and `u32` with big-endian set
 - **THEN** the results are -1, -32514, `FFFE` and `80000001`
+- **AND** a slice of a big-endian reader is little-endian, as in C++
 
 #### Scenario: T74 Lines
 - **GIVEN** the bytes `ab CR`, `CR LF x`, `a TAB b LF`, `abcdef` with a limit of 3, and no bytes
@@ -42,6 +45,7 @@ The reader SHALL detect encrypted files by the first bytes `FF FF`, and decrypt 
 - **WHEN** a Blood test checks the encryption twice, seeks to 10 and reads a byte, copies the reader and reads on in both, returns to the start, and reads a slice of 4 bytes at 20
 - **THEN** both checks are true with the size 64, the bytes are 10, 11 and 11, the start is 0, and the slice is 20, 21, 22, 23 (D12, D13)
 - **AND** a check of files with 0, 1 and 2 bytes `FF` gives false, false and true with the size 0
+- **AND** `file_encrypted.bin` as a slice at offset 5 of an unencrypted archive is detected as encrypted and reads 0 to 63, and slices of slices of encrypted data read the same bytes as their parent
 
 ### Requirement: R24 Slices
 A slice SHALL cover a range of its parent, with its own position, and MUST NOT give access outside of it.
