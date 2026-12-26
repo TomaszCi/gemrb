@@ -32,23 +32,22 @@ Set up everything the other workstreams need before they port code.
 4. **C++ trace hooks** for the differential oracle (see
    [02-test-parity.md](02-test-parity.md#differential-oracle)): CMake option
    `GEMRB_TRACE`, trace writer in `core/`, input recorder/replayer.
-5. **CI**: new job `blood` in `.github/workflows/builder.yml`:
-   install toolchain (pinned), Clang 19+, Vulkan loader + `wgpu-native` v29,
-   Wayland/XCB/xkbcommon/FreeType/HarfBuzz/Fontconfig dev packages;
-   run `blood check`, `blood lint`, `blood test`; keep `make test`.
+5. **Local checks**: `blood check`, `blood lint`, `blood test` and `make test` run
+   in `blood-dev-box`, whose image has the pinned toolchain and all dependencies.
+   No CI job.
 6. `blood/AGENTS.md` / contributor notes: naming (`blood guide naming`), test
    layout (`*_tests.blood`), how to add an `@export` to the bridge.
 
 ## Acceptance
 
-- `blood test` runs an empty smoke test in CI.
+- `blood test` runs an empty smoke test locally.
 - C++ build with `USE_BLOOD=ON` links a trivial exported Blood function and
   `make test` passes.
 - C++ build with `GEMRB_TRACE=ON` produces a trace for a 60 s demo session.
 
 ## Notes
 
-- `.Blood` package sources fetch from GitHub at the compiler tag; CI needs
+- `.Blood` package sources fetch from GitHub at the compiler tag; the build needs
   network or a pre-filled `BLOOD_PKG_CACHE`. Commit `package.lock`.
 
 ## Worker task

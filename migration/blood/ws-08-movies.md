@@ -21,4 +21,4 @@
 ## Tests
 
 New: decode first N frames of sample BIK/MVE files → frame hashes vs C++.
-Performance: `blood bench` must hold 30 fps at 640×480 on CI hardware.
+Performance: `blood bench` must hold 30 fps at 640×480 in `blood-dev-box`.

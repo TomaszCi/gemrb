@@ -15,7 +15,6 @@
   dependency, `fmt`, GoogleTest; move `gemrb/tests/resources` to stay as shared
   fixtures for `blood test`.
 - Docs: `INSTALL`, `README.md`, `CONTRIBUTING.md`, `gemrb/docs/`, man page.
-- CI: drop C++ jobs, keep Blood jobs, demo smoke, nightly save diff.
 
 ## Acceptance
 

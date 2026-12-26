@@ -31,7 +31,7 @@ pre-alpha with no backward compatibility before 1.0, so the toolchain is pinned
 
 | WS | Name | Depends on | Parallel wave |
 |---|---|---|---|
-| [00](ws-00-bootstrap.md) | Bootstrap: workspace, CI, C ABI bridge, test harness | – | 0 |
+| [00](ws-00-bootstrap.md) | Bootstrap: workspace, C ABI bridge, test harness | – | 0 |
 | [01](ws-01-foundations.md) | Foundations: strings, logging, geometry, hashing, RNG, constants | 00 | 1 |
 | [02](ws-02-streams-vfs.md) | Streams, VFS, file cache | 01 | 2 |
 | [03](ws-03-resources.md) | Resource manager, archives (KEY/BIF/SAV), plugin registry → services | 02 | 3 |
@@ -93,13 +93,47 @@ Wave 1–5 leaves (parsers, decoders) parallelize well. Waves 6–9 are coupled
 through `Interface`/`Game`/`Map` and need tight coordination (see
 [01-strategy.md](01-strategy.md#phase-b-core-flip)).
 
+## Branch workflow
+
+These rules apply to every operation: workstreams, parts of a workstream, fixes,
+toolchain upgrades and changes to this plan.
+
+1. **Base branch:** `blood-migration` is the base for all migration work. Start
+   from it, compare against it and merge only into it. Never branch from, or
+   merge migration work into, `master`.
+2. **One branch per operation:** create a new feature branch for each operation
+   and never commit directly to `blood-migration`. Name it `blood/<operation>`,
+   for example `blood/ws-01-foundations`. (`blood-migration/<operation>` is not
+   possible: git cannot hold a branch and a folder of the same name.)
+   ```sh
+   git fetch origin
+   git switch -c blood/ws-01-foundations origin/blood-migration
+   ```
+   For an Orca workspace, pass `--base-branch blood-migration`.
+3. **Push, notify, wait:** when the checks pass, push the feature branch and
+   tell the user the scope of the change:
+   - branch name and commits (`git log --oneline origin/blood-migration..HEAD`),
+   - files changed (`git diff --stat origin/blood-migration...HEAD`),
+   - what changed and why, including effects on behavior,
+   - check results, deviations from this plan and open problems.
+
+   Then stop. **The user decides** whether the branch is merged into
+   `blood-migration`. Do not merge without an explicit yes for that branch.
+   Silence, passing checks or an approved plan is not a yes. If the user asks for
+   changes, commit them to the same branch, push and notify again.
+4. **Dependencies:** a workstream starts only after the workstreams it depends on
+   are merged into `blood-migration`.
+5. **No CI:** do not add, change, run or wait for CI (`.github/workflows/`).
+   Run every check locally in the development environment (`blood-dev-box`) and
+   report the results in the notification.
+
 ## Rules for every workstream
 
 1. Port the existing tests of the module to Blood **first**. They must fail
    before the port and pass after it.
 2. Until the C++ module is deleted, run the C++ GoogleTest and the Blood test on
-   the same fixtures in CI. Both must pass.
+   the same fixtures locally. Both must pass.
 3. Keep file formats, save games and game data byte-compatible. Differential
    tests against the C++ implementation are the oracle where no test exists.
 4. Every workstream ends with: Blood tests green, C++ module unlinked (or
-   bridged), `blood lint` clean, `demo/` game boots (`xvfb` run in CI).
+   bridged), `blood lint` clean, `demo/` game boots (local `xvfb` run).

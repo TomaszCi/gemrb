@@ -35,7 +35,7 @@ The Blood port must produce the same call sequence for the same inputs.
 ## Order and split
 
 1. `gemrb.guiapi` (needs 10, 11, 13, 14).
-2. `demo` scripts end to end (smallest, CI-testable).
+2. `demo` scripts end to end (smallest, testable headless).
 3. Shared scripts by area: start/load/save, options, inventory, records/char
    sheet, spellbooks, journal/map, stores/containers, level-up, char-gen.
 4. Per game: bg2 → bg1 → iwd → iwd2 → pst (pst and iwd2 diverge most).

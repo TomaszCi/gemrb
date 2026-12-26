@@ -15,4 +15,4 @@
 `Test_SaveGame` (parametrized by game type from `saveTesting.ini`, diff with
 `saveDiffer.sh` + `iediff`). Port as a Blood test that reads the same ini,
 loads `tests/resources/saves/0 - <game>`, saves, and calls the same diff script.
-Add: load → save → load round trip for the demo game in CI (no install needed).
+Add: load → save → load round trip for the demo game, run locally (no install needed).

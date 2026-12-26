@@ -2,7 +2,7 @@
 
 ## Inventory of existing tests
 
-GoogleTest, built with `-DUSE_TESTS=ON`, run by `make test` (CI: under `xvfb`).
+GoogleTest, built with `-DUSE_TESTS=ON`, run by `make test` (headless: under `xvfb`).
 Counts are `TEST`/`TEST_F`/`TEST_P` macros.
 
 | Test file | Cases | Fixture data | Covers | Gates WS |
@@ -33,7 +33,7 @@ Counts are `TEST`/`TEST_F`/`TEST_P` macros.
 | `core/Test_SaveGame.cpp` | 1 (param.) | `resources/saves/0 - bg1`, `saveTesting.ini`, `saveDiffer.sh` (+ `iediff`) | load → save → diff | 14 |
 
 Other checks:
-- `demo/` game started headless in CI (`run-or-dump.sh`), and the AppImage run
+- `demo/` game started headless (`run-or-dump.sh`), and the AppImage run
   with `-q gemrb/tests/minimal`. These are the end-to-end smoke tests.
 - `GUIScripts/demo/Tests.py` (`RunTests`): in-game TextArea tests run by the demo.
 
@@ -89,14 +89,18 @@ GameScript, Interface), use the C++ engine as the oracle:
 RNG must be bit-identical between engines: WS-01 ports `RNG` first and the trace
 records its draws.
 
-## CI gates
+## Local gates
 
-| Gate | Runs |
+No CI is involved. Run the gates locally in `blood-dev-box` and report the results
+to the user with the pushed branch (see
+[Branch workflow](README.md#branch-workflow)).
+
+| Gate | When |
 |---|---|
-| `blood check && blood lint` | every PR |
-| `blood test` (native) | every PR |
-| `blood test --asan` | nightly |
-| C++ `make test` | every PR until WS-17 deletes C++ |
-| Demo smoke (C++ and Blood executables) | every PR |
-| Differential trace (demo game) | every PR from wave 6 |
-| Save-game round trip with `iediff` | nightly, on machines with game installs |
+| `blood check && blood lint` | before every feature branch push |
+| `blood test` (native) | before every feature branch push |
+| `blood test --asan` | before notifying the user |
+| C++ `make test` | before every feature branch push, until WS-17 deletes C++ |
+| Demo smoke (C++ and Blood executables) | before every feature branch push |
+| Differential trace (demo game) | before every feature branch push, from wave 6 |
+| Save-game round trip with `iediff` | before notifying the user, on machines with game installs |

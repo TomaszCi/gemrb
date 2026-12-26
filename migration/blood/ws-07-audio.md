@@ -18,7 +18,7 @@
 - Device output: Blood's `audio` package covers synthesis, not device output
   (check at start of WS). Plan: `extern service OpenAl` over libopenal
   (positional audio, EFX reverb as today) → `layer AudioBackend.OpenAl`;
-  `layer AudioBackend.Null` for tests/CI (`AudioDriver = none`).
+  `layer AudioBackend.Null` for tests (`AudioDriver = none`).
 - Audio runs on its own thread: use `std.tasks` + `Channel` to feed buffers.
 
 ## Tests

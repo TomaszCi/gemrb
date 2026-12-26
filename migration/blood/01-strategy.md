@@ -34,7 +34,7 @@ Rules:
 - The C++ public interface does not change in phase A, so the C++ GoogleTests
   keep running and keep guarding behavior.
 - The ported tests run in Blood (`blood test`) on the same fixture files.
-- A module is "flipped" when both suites pass and the CI demo run passes.
+- A module is "flipped" when both suites pass and the local demo run passes.
   Then its C++ implementation is deleted; only the shim stays.
 
 Good phase-A candidates: Strings, MurmurHash, RNG, Geometry, Streams, VFS,
@@ -49,7 +49,7 @@ costs more than it saves. Instead:
 
 1. Port them in Blood behind the Blood-side data model built in phase A, as a
    new engine `gemrb.engine` that does not link C++.
-2. Run both engines side by side in CI on the same inputs (differential tests,
+2. Run both engines side by side locally on the same inputs (differential tests,
    see [02-test-parity.md](02-test-parity.md#differential-oracle)).
 3. Switch the executable to the Blood engine when the full parity suite passes.
 
@@ -122,9 +122,9 @@ every later workstream uses them.
 
 | Risk | Mitigation |
 |---|---|
-| Blood is pre-alpha; no compatibility before 1.0 | Pin `toolchain` in `workspace.blood`; upgrade in one dedicated PR with `share/migrations/UPGRADE.md` |
-| Ownership checker has known gaps | Run tests with `--asan` / `--guard` in CI |
-| `ui` on Linux needs Clang 19+, Vulkan, `wgpu-native` v29 in `/usr/local`, Wayland/XCB dev packages | CI image built once in WS-00; headless `ui.Window.headless` for tests |
+| Blood is pre-alpha; no compatibility before 1.0 | Pin `toolchain` in `workspace.blood`; upgrade on one dedicated feature branch with `share/migrations/UPGRADE.md` |
+| Ownership checker has known gaps | Run tests with `--asan` / `--guard` before each push |
+| `ui` on Linux needs Clang 19+, Vulkan, `wgpu-native` v29 in `/usr/local`, Wayland/XCB dev packages | Installed in the `blood-dev-box` image; headless `ui.Window.headless` for tests |
 | No `dyn`, no generic trait methods | Enums + services, decided per workstream (see table above) |
 | Second-class closures | GUI and engine callbacks become message enums |
 | Python GUI scripts (42k lines) must be rewritten | Port per game, after the Blood GUI API is stable; keep a script-call trace as oracle |

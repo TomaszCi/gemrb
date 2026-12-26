@@ -132,6 +132,4 @@ no-RC model (see [01-strategy.md](01-strategy.md#ownership)).
   tests (2DA, IDS, INI, BMP, PVRZ, SDLAudio ring buffer). Fixtures live in
   `gemrb/tests/resources`, a tiny game in `gemrb/tests/minimal`, the demo game in
   `demo/` (used by `LiveGameFixture` through `demo/tester.cfg`).
-- CI (`.github/workflows/builder.yml`): Linux/macOS/Windows builds, `make test`
-  under `xvfb`, a demo run, an AppImage run on `gemrb/tests/minimal`.
 - Platforms: Linux, macOS, Windows, Android, Vita, Amiga (see `platforms/`).
