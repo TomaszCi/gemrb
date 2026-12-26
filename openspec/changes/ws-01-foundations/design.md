@@ -37,6 +37,7 @@ for the source files. The random numbers were prototyped in Blood: draw 10000 of
 |---|---|---|
 | Wide text in `StringFromTLK` | cut to a multiple of `sizeof(wchar_t)`; empty if the cut splits a character (D3) | all bytes are decoded; the wide flag is ignored |
 | Last character of CP1255 and CP1258 text | may be lost (D7) | kept |
+| Text converted to an encoding with shift sequences, such as ISO-2022-JP | lacks the closing sequence (D7); empty if the result does not fit the buffer, such as one "あ" | complete |
 | Malformed or unencodable text, unknown encoding | empty string, `ERROR` message of `String` with the text of `errno` | empty string, `ERROR` message of `String` with the encoding and the kind of error |
 | All other conversions, random numbers, Murmur hash | C++ | the same results |
 

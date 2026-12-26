@@ -13,7 +13,8 @@
 - [x] 2.6 D1 to D8 and the replaced headers documented in `blood/AGENTS.md`
 - [x] 2.7 Whole suite of `design.md` green
 
-- [x] 2.8 Findings of review 1 (T62 to T67)
+- [x] 2.8 Findings of review 1 (T62 to T68)
+- [ ] 2.9 Findings of review 2 (T64, T68, T69)
 
 ## 3. Review
 

@@ -66,9 +66,9 @@ with a distinct error for an unknown encoding and for text that cannot be conver
 - **AND** for the listed D3 rows, converted with the wide flag, C++ has the texts "", "你好" and "" for GBK `C4 E3`, `C4 E3 BA C3 61` and `61 C4 E3 BA C3`, and Blood gives "你", "你好a" and "a你好"
 
 #### Scenario: T62 The last character is kept, unlike in C++ (D7)
-- **GIVEN** the CP1255 byte `E0` and the CP1258 bytes `61 62 63 61`, and the text "あ"
-- **WHEN** a Blood test decodes the bytes and encodes the text to ISO-2022-JP
-- **THEN** the results are "א", "abca", and the bytes `1B 24 42 24 22 1B 28 42`
+- **GIVEN** the CP1255 byte `E0` and the CP1258 bytes `61 62 63 61`, and the texts "あ" and "ж"
+- **WHEN** a Blood test decodes the bytes and encodes the texts to ISO-2022-JP
+- **THEN** the results are "א", "abca", and the bytes `1B 24 42 24 22 1B 28 42` and `1B 24 42 27 58 1B 28 42`
 - **AND** the C++ vectors record "" and "abc" for the first two
 
 ### Requirement: R11 Comparison that ignores case

@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-// Scenarios T3, T55 to T57, T66 and T68 of openspec/specs/blood-c-bridge.
+// Scenarios T3, T55 to T57, T66, T68 and T69 of openspec/specs/blood-c-bridge.
 // Links only gemrb_core, so the symbols come from there.
 
 #include "gemrb_blood.h"
@@ -150,5 +150,17 @@ TEST_F(BloodTextTest, T68_ClosingSequenceFits)
 	auto recorder = std::make_shared<Recorder>();
 	AddLogWriter(recorder);
 	EXPECT_EQ(RecodedStringFromWideStringBytes(u"\u3042\u3042", 4, "ISO-2022-JP"), "\x1B$B$\"$\"\x1B(B");
+	// here only the closing sequence does not fit the first buffer
+	EXPECT_EQ(RecodedStringFromWideStringBytes(u"A\u3042", 4, "ISO-2022-JP"), "A\x1B$B$\"\x1B(B");
+	EXPECT_TRUE(recorder->Take().empty());
+}
+
+TEST_F(BloodTextTest, T69_DecodedTextMayBeLonger)
+{
+	auto recorder = std::make_shared<Recorder>();
+	AddLogWriter(recorder);
+	EncodingStruct encoding;
+	encoding.encoding = "TSCII";
+	EXPECT_EQ(StringFromEncodedView(StringView("\x82"), encoding), u"\u0BB8\u0BCD\u0BB0\u0BC0");
 	EXPECT_TRUE(recorder->Take().empty());
 }

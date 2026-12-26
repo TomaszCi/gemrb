@@ -69,6 +69,8 @@ The package SHALL answer point, rectangle and baseline questions about polygons 
 - **GIVEN** the square of the corners (-32768,-32768) (32767,-32768) (32767,32767) (-32768,32767), the same corners in the self-crossing order, and three corners at the limits of `i32`
 - **WHEN** a Blood test makes a polygon of each
 - **THEN** the first contains (0,0), the second is made without a trap, and the third fails with an invalid-polygon error
+- **AND** a triangle whose given bounds end past the limit of `i32` fails with an invalid-polygon error
+- **AND** the side of a point, collinear points, the crossing of far diagonals and the sum of far points are calculated without a trap, sums wrap around as in C++, and a region at x 2147483647 with size 5 by 5 does not intersect the square (0,0) (10,0) (10,10) (0,10)
 
 #### Scenario: T39 Wall baseline
 - **GIVEN** a wall polygon with the baseline flag and the baseline (20,10)-(0,10), given in this order and in reverse

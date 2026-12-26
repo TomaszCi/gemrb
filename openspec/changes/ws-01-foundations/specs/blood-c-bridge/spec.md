@@ -29,8 +29,13 @@ the C++ code.
 
 #### Scenario: T68 Text in an encoding with shift sequences fits
 - **GIVEN** a build with `USE_BLOOD=ON`
-- **WHEN** the C++ function that converts text to an encoding converts "ああ" to ISO-2022-JP
-- **THEN** the result is the 10 bytes `1B 24 42 24 22 24 22 1B 28 42`, and no error is logged
+- **WHEN** the C++ function that converts text to an encoding converts "ああ" and "Aあ" to ISO-2022-JP
+- **THEN** the results are the 10 bytes `1B 24 42 24 22 24 22 1B 28 42` and the 9 bytes `41 1B 24 42 24 22 1B 28 42`, and no error is logged
+
+#### Scenario: T69 Decoded text may be longer than its bytes
+- **GIVEN** a build with `USE_BLOOD=ON` and a TSCII byte that `iconv` decodes to 4 UTF-16 units
+- **WHEN** the C++ function that decodes text converts this byte
+- **THEN** the result is the 4 units that `iconv` gives, and no error is logged
 
 #### Scenario: T57 Conversion errors stay empty strings in C++
 - **GIVEN** the same test and a log writer that records messages
