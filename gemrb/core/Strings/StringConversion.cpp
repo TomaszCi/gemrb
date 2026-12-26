@@ -4,12 +4,36 @@
 
 #include "StringConversion.h"
 
-#include "Iconv.h"
+#ifdef USE_BLOOD
+	#include "gemrb_blood.h"
+#else
+	#include "Iconv.h"
+#endif
 #include "Interface.h"
 
 #include "Logging/Logging.h"
 
 namespace GemRB {
+
+#ifdef USE_BLOOD
+static const uint8_t* Bytes(const void* data)
+{
+	return static_cast<const uint8_t*>(data);
+}
+
+// for the negative results of the conversions in gemrb_blood.h
+static const char* ConversionError(int64_t result)
+{
+	switch (result) {
+		case -1:
+			return "unknown encoding";
+		case -2:
+			return "malformed text";
+		default:
+			return "buffer too small";
+	}
+}
+#endif
 
 static String StringFromEncodedData(const void* inptr, size_t length, const std::string& encoding)
 {
@@ -17,6 +41,16 @@ static String StringFromEncodedData(const void* inptr, size_t length, const std:
 		return u"";
 	}
 
+#ifdef USE_BLOOD
+	std::u16string buffer(length, u'\0');
+	const int64_t ret = gemrb_blood_decode(Bytes(encoding.data()), encoding.size(), Bytes(inptr), length,
+					       reinterpret_cast<uint16_t*>(&buffer[0]), buffer.size());
+	if (ret < 0) {
+		Log(ERROR, "String", "Failed to convert string from {} to UTF-16: {}", encoding, ConversionError(ret));
+		return u"";
+	}
+	buffer.resize(ret);
+#else
 	iconv_t cd = nullptr;
 	// Must check since UTF-16 may fall back to UTF-16BE, even if platform is LE
 	if (IsBigEndian()) {
@@ -46,15 +80,18 @@ static String StringFromEncodedData(const void* inptr, size_t length, const std:
 	if (outLen) {
 		buffer.resize(buffer.size() - (outLen / sizeof(char16_t)));
 	}
+#endif
 
 	return buffer;
 }
 
+#ifndef USE_BLOOD
 template<typename VIEW>
 String StringFromEncodedView(const VIEW& view, const EncodingStruct& encoding)
 {
 	return StringFromEncodedData(view.c_str(), view.length() * sizeof(typename VIEW::value_type), encoding.encoding);
 }
+#endif
 
 String StringFromEncodedView(const StringView& view, const EncodingStruct& encoding)
 {
@@ -69,6 +106,9 @@ String StringFromASCII(const StringView& asciiview)
 
 String StringFromTLK(const StringView& tlkview)
 {
+#ifdef USE_BLOOD
+	return StringFromEncodedView(tlkview, core->TLKEncoding);
+#else
 	const EncodingStruct& encoding = core->TLKEncoding;
 	if (encoding.widechar) {
 		const wchar_t* str = reinterpret_cast<const wchar_t*>(tlkview.c_str());
@@ -78,6 +118,7 @@ String StringFromTLK(const StringView& tlkview)
 	} else {
 		return StringFromEncodedView(tlkview, core->TLKEncoding);
 	}
+#endif
 }
 
 String StringFromUtf8(const StringView& utf8view)
@@ -93,11 +134,21 @@ String StringFromUtf8(const char* data)
 
 std::string RecodedStringFromWideStringBytes(const char16_t* bytes, size_t bytesLength, const std::string& encoding)
 {
-	char* in = reinterpret_cast<char*>(const_cast<char16_t*>(bytes));
-
 	if (bytesLength == 0) {
 		return "";
 	}
+
+#ifdef USE_BLOOD
+	std::string buffer(bytesLength * 2, '\0');
+	const int64_t ret = gemrb_blood_encode(Bytes(encoding.data()), encoding.size(), reinterpret_cast<const uint16_t*>(bytes),
+					       bytesLength / sizeof(char16_t), reinterpret_cast<uint8_t*>(&buffer[0]), buffer.size());
+	if (ret < 0) {
+		Log(ERROR, "String", "Failed to convert string from UTF-16 to {}: {}", encoding, ConversionError(ret));
+		return "";
+	}
+	buffer.resize(ret);
+#else
+	char* in = reinterpret_cast<char*>(const_cast<char16_t*>(bytes));
 
 	iconv_t cd = nullptr;
 	if (IsBigEndian()) {
@@ -120,6 +171,7 @@ std::string RecodedStringFromWideStringBytes(const char16_t* bytes, size_t bytes
 	}
 
 	buffer.resize(buffer.length() - outLenLeft);
+#endif
 
 	return buffer;
 }

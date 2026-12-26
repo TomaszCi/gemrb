@@ -9,20 +9,179 @@ namespace gemrb.geom
 @derive(Copy, Eq, Show)
 pub struct InvalidPolygon {}
 
-pub struct Polygon { priv corners: Vec<Point> }
+/// A part of a pixel row, both ends included.
+@derive(Copy)
+priv struct Span { first: i32, last: i32 }
 
-pub fn Polygon.new(_corners: [Point]) -> Polygon fails { InvalidPolygon } { missing() }
-
-/// A polygon with bounds from the game data instead of its own.
-pub fn Polygon.with_bounds(_corners: [Point], _bounds: Region) -> Polygon fails { InvalidPolygon } {
-    missing()
+pub struct Polygon {
+    priv corners: Vec<Point>
+    priv bounds: Region
+    /// The covered pixels of each row, relative to the bounds and from left to right.
+    priv rows: Vec<Vec<Span>>
 }
 
-pub fn Polygon.bounds(_polygon: Polygon) -> Region { missing() }
+pub fn Polygon.new(corners: [Point]) -> Polygon fails { InvalidPolygon } {
+    if corners.is_empty() { fail InvalidPolygon {} }
+    let bounds = Region { x: corners[0].x, y: corners[0].y, w: 0, h: 0 }
+    for corner in corners { bounds.expand_to_point(corner) }
+    Polygon.with_bounds(corners, bounds)?
+}
 
-pub fn Polygon.contains(_polygon: Polygon, _p: Point) -> bool { missing() }
+/// A polygon with bounds from the game data instead of its own.
+pub fn Polygon.with_bounds(corners: [Point], bounds: Region) -> Polygon fails { InvalidPolygon } {
+    if corners.len() < 3 || bounds.w <= 0 || bounds.h <= 0 { fail InvalidPolygon {} }
+    let polygon = Polygon { corners: corners.to_vec(), bounds, rows: [] }
+    polygon.rasterize()
+    polygon
+}
 
-pub fn Polygon.intersects(_polygon: Polygon, _region: Region) -> bool { missing() }
+pub fn Polygon.bounds(polygon: Polygon) -> Region { polygon.bounds }
+
+/// As in C++, only the first span that starts left of the point counts.
+pub fn Polygon.contains(polygon: Polygon, p: Point) -> bool {
+    let at = p.sub(polygon.bounds.origin())
+    if at.y < 0 || at.y >= polygon.rows.len().to_i32() { return false }
+    for span in polygon.rows[at.y.to_u64()] {
+        if at.x >= span.first { return at.x <= span.last }
+    }
+    false
+}
+
+/// As in C++, a region that encloses the polygon does not intersect it.
+pub fn Polygon.intersects(polygon: Polygon, rect: Region) -> bool {
+    let end = rect.maximum()
+    if polygon.contains(rect.origin()) || polygon.contains(end) { return true }
+    if polygon.contains(Point { x: end.x, y: rect.y }) { return true }
+    if polygon.contains(Point { x: rect.x, y: end.y }) { return true }
+
+    let at = rect.origin().sub(polygon.bounds.origin())
+    if at.y < 0 || at.y + rect.h >= polygon.rows.len().to_i32() { return false }
+    for y in at.y..at.y + rect.h {
+        for span in polygon.rows[y.to_u64()] {
+            if at.x + rect.w >= span.first && at.x <= span.last { return true }
+        }
+    }
+    false
+}
+
+/// A part between two rows and two edges. An edge is the index of its first corner.
+@derive(Copy)
+priv struct Trapezoid { top: i32, bottom: i32, left: u64, right: u64 }
+
+/// Where an edge crosses a row.
+@derive(Copy)
+priv struct Crossing { x: i32, edge: u64 }
+
+priv fn Polygon.edge(polygon: Polygon, i: u64) -> (Point, Point) {
+    (polygon.corners[i], polygon.corners[(i + 1) % polygon.corners.len()])
+}
+
+/// The x of an edge at a row, rounded towards 0.
+priv fn edge_at(edge: (Point, Point), y: i32) -> i32 {
+    let a = edge.0
+    let b = edge.1
+    let sum = b.x.to_i64() * (y - a.y).to_i64() + a.x.to_i64() * (b.y - y).to_i64()
+    (sum / (b.y - a.y).to_i64()).to_i32()
+}
+
+priv fn Polygon.rasterize(mut polygon: Polygon) {
+    let box = polygon.bounds
+    let rows: Vec<Vec<Span>> = []
+    for _y in 1..box.h { rows.push([]) }
+    for part in polygon.trapezoids() {
+        let left = polygon.edge(part.left)
+        let right = polygon.edge(part.right)
+        for y in std.num.max(part.top, box.y)..std.num.min(part.bottom, box.y + box.h - 1) {
+            let first = std.num.max(edge_at(left, y) - box.x, 0)
+            let last = std.num.min(edge_at(right, y) + 1 - box.x, box.w - 1)
+            if first >= last { continue }
+            add_span(mut rows[(y - box.y).to_u64()], Span { first, last })
+        }
+    }
+    for row in mut rows { row.sort_by_key { span => span.first } }
+    polygon.rows = rows
+}
+
+/// Merges the span with the first one that it touches.
+priv fn add_span(mut row: Vec<Span>, added: Span) {
+    for i in 0..row.len() {
+        let span = row[i]
+        if added.last < span.first || added.first > span.last { continue }
+        row[i] = Span {
+            first: std.num.min(span.first, added.first),
+            last: std.num.max(span.last, added.last),
+        }
+        return
+    }
+    row.push(added)
+}
+
+priv fn Polygon.trapezoids(polygon: Polygon) -> Vec<Trapezoid> {
+    let ys = polygon.break_rows()
+    let parts: Vec<Trapezoid> = []
+    for i in 1..ys.len() {
+        let top = ys[i - 1]
+        let bottom = ys[i]
+        let crossings = polygon.crossings(bottom)
+        for pair in 0..crossings.len() / 2 {
+            let left = crossings[2 * pair].edge
+            let right = crossings[2 * pair + 1].edge
+            let above = parts.find_index { old => old.bottom == top && old.left == left && old.right == right }
+            if above is .Some(old) {
+                parts[old].bottom = bottom
+            } else {
+                parts.push(Trapezoid { top, bottom, left, right })
+            }
+        }
+    }
+    parts
+}
+
+/// The rows with a corner or a crossing of two edges.
+priv fn Polygon.break_rows(polygon: Polygon) -> Vec<i32> {
+    let count = polygon.corners.len()
+    let ys: Vec<i32> = polygon.corners.map { corner => corner.y }
+    for i in 0..count {
+        let a = polygon.edge(i)
+        if a.0.y == a.1.y { continue }
+        for j in i + 2..count {
+            let b = polygon.edge(j)
+            if b.0.y == b.1.y { continue }
+            if segment_intersection(a.0, a.1, b.0, b.1) is .Some(p) { ys.push(p.y) }
+        }
+    }
+    ys.sort()
+    ys.dedup()
+    ys
+}
+
+/// The edges that reach the row from above, from left to right.
+priv fn Polygon.crossings(polygon: Polygon, y: i32) -> Vec<Crossing> {
+    let found: Vec<Crossing> = []
+    for i in 0..polygon.corners.len() {
+        let edge = polygon.edge(i)
+        let a = edge.0
+        let b = edge.1
+        if a.y == b.y || (a.y >= y && b.y >= y) { continue }
+        if row_intersection(a, b, y) is .Some(x) { found.push(Crossing { x, edge: i }) }
+    }
+    found.sort_by { c, d => polygon.compare(c, d) }
+    found
+}
+
+/// Edges that meet in a point are in the order that they have above it.
+priv fn Polygon.compare(polygon: Polygon, c: Crossing, d: Crossing) -> Ordering {
+    if c.x != d.x { return c.x.cmp(d.x) }
+    let first = downwards(polygon.edge(c.edge))
+    let second = downwards(polygon.edge(d.edge))
+    (second.x * first.y).cmp(first.x * second.y)
+}
+
+/// The direction of the edge towards its lower end, so y is not negative.
+priv fn downwards(edge: (Point, Point)) -> Point {
+    let d = edge.0.sub(edge.1)
+    if d.y < 0 { Point { x: -d.x, y: -d.y } } else { d }
+}
 
 /// Flags of a wall polygon.
 pub const WALL_BASELINE: u32 = 1
@@ -37,11 +196,23 @@ pub const WALL_DISABLED: u32 = 0x80
 
 pub struct Wall { pub polygon: Polygon, pub flags: u32 = 0, priv baseline: (Point, Point) }
 
-pub fn Wall.new(move _polygon: Polygon, _flags: u32) -> Wall { missing() }
+pub fn Wall.new(move polygon: Polygon, flags: u32) -> Wall {
+    Wall { polygon, flags, baseline: (Point { x: 0, y: 0 }, Point { x: 0, y: 0 }) }
+}
 
-pub fn Wall.set_baseline(mut _wall: Wall, _a: Point, _b: Point) { missing() }
+pub fn Wall.set_baseline(mut wall: Wall, a: Point, b: Point) {
+    // from right to left, so that the left side is behind the wall
+    let ordered = a.x < b.x || (a.x == b.x && a.y < b.y)
+    wall.baseline = if ordered { (b, a) } else { (a, b) }
+}
 
-pub fn Wall.set_disabled(mut _wall: Wall, _disabled: bool) { missing() }
+pub fn Wall.set_disabled(mut wall: Wall, disabled: bool) {
+    wall.flags = if disabled { wall.flags | WALL_DISABLED } else { wall.flags & ~WALL_DISABLED }
+}
 
 /// True if a point is behind the wall, so that the wall covers it.
-pub fn Wall.is_behind(_wall: Wall, _p: Point) -> bool { missing() }
+pub fn Wall.is_behind(wall: Wall, p: Point) -> bool {
+    if wall.flags & WALL_DISABLED != 0 { return false }
+    if wall.flags & WALL_BASELINE == 0 { return true }
+    is_left(wall.baseline.0, wall.baseline.1, p)
+}
