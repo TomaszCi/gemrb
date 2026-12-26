@@ -50,3 +50,8 @@ Set up everything the other workstreams need before they port code.
 
 - `.Blood` package sources fetch from GitHub at the compiler tag; CI needs
   network or a pre-filled `BLOOD_PKG_CACHE`. Commit `package.lock`.
+
+## Worker task
+
+The spec given to the Orca worker that runs this step is
+[tasks/ws-00-bootstrap.md](tasks/ws-00-bootstrap.md).
