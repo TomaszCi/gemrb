@@ -1,0 +1,311 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace gemrb.res
+
+/// A path in the small game that archives/make.py wrote.
+priv fn game(rel: str) -> str { gemrb.testkit.fixture_path("archives/$rel") }
+
+priv fn new_dir(t: std.r#test.TempDir, rel: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = t.join(rel)?
+    std.sys.Fs.make_dir_all(path)?
+    path
+}
+
+/// The bytes of a resource, which is closed.
+priv fn bytes_of(move found: Option<Resource>) -> Option<Vec<u8>> {
+    let .Some(r) = move found else { return .None }
+    defer Resource.close(move r)
+    let reader = r.reader()
+    .Some(reader.read(reader.size()) ?? [])
+}
+
+/// The bytes of a resource as text.
+priv fn text_of(move found: Option<Resource>) -> str {
+    let .Some(bytes) = bytes_of(move found) else { return "nothing" }
+    std.text.from_utf8_slice(bytes) ?? "no text"
+}
+
+/// The tile set in the archive with this name.
+priv fn tiles(name: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0u8..128 { out.push(i ^ name.byte(name.len() - 1)) }
+    out
+}
+
+const FILE: u32 = 1
+const TILES: u32 = 0x4000
+
+/// The bytes of a member, or `.None` if it is missing or the archive is refused.
+priv fn member(path: str, cache: str, locator: u32) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let kind = if locator == TILES { ResType.Tis } else { ResType.TwoDa }
+    try { bytes_of(open_member(path, cache, locator, kind.format().key_type)?) } catch {
+        BadArchive {} => .None,
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+/// The bytes with a number in place of the 4 bytes at `at`.
+priv fn patched(bytes: [u8], at: u64, value: u32) -> Vec<u8> {
+    let number = std.bytes.Bytes.new()
+    number.push_u32_le(value)
+    let out = bytes.to_vec()
+    for i in 0u64..4 { out[at + i] = number.view_of()[i] }
+    out
+}
+
+test "T100 the three forms" {
+    provide { std.sys.Host, std.Log.Null } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let data = new_dir(t, "game/data")?
+        for name in ["data/plain.bif", "data/packed.cbf", "cd1/data/blocks.bif"] {
+            std.sys.Fs.write("$data/${gemrb.streams.file_name(name)}", std.sys.Fs.read(game(name))?)?
+        }
+        let cache = new_dir(t, "cache")?
+        let key = Key.open(game("chitin.key"), [t.join("game")?], cache)?
+        for removed in [false, true] {
+            for name in ["packed", "blocks", "plain"] {
+                if removed && name == "plain" { continue }
+                for _ in 0..2 {
+                    let file = key.get("${name}A", ResType.TwoDa.format())
+                    let .Some(r) = move file else {
+                        std.test.fail_msg("no file in $name")
+                        return
+                    }
+                    assert r.name() == "${name}a.2da"
+                    assert text_of(.Some(move r)) == "$name file"
+                    let set = key.get("${name}T", ResType.Tis.format())
+                    let .Some(s) = move set else {
+                        std.test.fail_msg("no tiles in $name")
+                        return
+                    }
+                    assert s.name() == "${name}t.tis"
+                    assert bytes_of(.Some(move s)) == .Some(tiles(name))
+                }
+            }
+            assert std.sys.Fs.list(cache)?.len() == 2
+            for name in ["packed.cbf", "blocks.bif"] {
+                assert std.sys.Fs.read("$cache/$name")? == std.sys.Fs.read(game("expected/$name"))?
+            }
+            std.sys.Fs.remove_tree(t.join("game")?)?
+        }
+        assert text_of(key.get("plainA", ResType.TwoDa.format())) == "nothing"
+    }
+}
+
+test "T100 a missing locator" {
+    provide { std.sys.Host, std.Log.Null } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        for name in ["data/plain.bif", "data/packed.cbf", "cd1/data/blocks.bif"] {
+            // the archive is good: it is not refused, it does not have the member
+            assert member(game(name), t.path(), FILE).is_some()
+            for locator in [2u32, 0x3FFF, 0xFFF00002] {
+                assert text_of(open_member(game(name), t.path(), locator, ResType.TwoDa.format().key_type)?) == "nothing"
+            }
+            for locator in [1u32, 0x8001, 0xFFF08000] {
+                assert text_of(open_member(game(name), t.path(), locator, ResType.Tis.format().key_type)?) == "nothing"
+            }
+        }
+        let key = Key.open(game("chitin.key"), [game("")], t.path())?
+        assert key.has("nomember", ResType.TwoDa.format())
+        assert text_of(key.get("nomember", ResType.TwoDa.format())) == "nothing"
+    }
+}
+
+test "T101 archives that are cut off (D18, D21)" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let path = t.join("cut.bif")?
+        let cache = new_dir(t, "cache")?
+        let whole_cache = new_dir(t, "whole")?
+        for (name, file) in [("plain", "data/plain.bif"), ("packed", "data/packed.cbf"), ("blocks", "cd1/data/blocks.bif")] {
+            let whole = std.sys.Fs.read(game(file))?
+            for count in 0..whole.len() {
+                std.sys.Fs.write_atomic(path, whole.slice(0, count))?
+                assert member(path, cache, FILE).is_none()
+                // the tiles of the plain archive are before the file, so they can be complete
+                let set = member(path, cache, TILES)
+                assert set.is_none() || (name == "plain" && set == .Some(tiles(name)))
+                assert std.sys.Fs.list(cache)?.is_empty()
+            }
+            assert member(game(file), whole_cache, FILE) == .Some(std.bytes.of_str("$name file"))
+            assert member(game(file), whole_cache, TILES) == .Some(tiles(name))
+        }
+    }
+}
+
+test "T101 archives with wrong bytes" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let path = t.join("wrong.bif")?
+        let cache = new_dir(t, "cache")?
+        let plain = std.sys.Fs.read(game("data/plain.bif"))?
+        let packed = std.sys.Fs.read(game("data/packed.cbf"))?
+        let blocks = std.sys.Fs.read(game("cd1/data/blocks.bif"))?
+        let max = std.u32.MAX
+
+        // the signature, both numbers of entries, their position, and the position and size of the file
+        for (at, value) in [(0u64, max), (4, max), (8, max), (12, max), (16, max), (40, max), (44, max), (44, 11)] {
+            std.sys.Fs.write_atomic(path, patched(plain, at, value))?
+            assert member(path, cache, FILE).is_none()
+        }
+        // without entries
+        std.sys.Fs.write_atomic(path, patched(patched(plain, 8, 0), 12, 0))?
+        assert member(path, cache, FILE).is_none()
+        // number and size of the tiles, whose product may not fit in 32 bits: 0x4000000 * 64 is 2^32
+        for (at, value) in [(60u64, max), (60, 0x4000000), (64, max), (64, 0x80000000), (56, max)] {
+            std.sys.Fs.write_atomic(path, patched(plain, at, value))?
+            assert member(path, cache, TILES).is_none()
+            assert member(path, cache, FILE) == .Some(std.bytes.of_str("plain file"))
+        }
+
+        // the length of the name of a BIF V1.0, the size of a BIFCV1.0, and the checksums of the zlib data
+        let wrong_sum = packed.clone()
+        let wrong_block = blocks.clone()
+        wrong_sum[packed.len() - 1] = wrong_sum[packed.len() - 1] ^ 1
+        wrong_block[blocks.len() - 1] = wrong_block[blocks.len() - 1] ^ 1
+        for bytes in [patched(packed, 0, max), patched(packed, 8, max), wrong_sum, patched(blocks, 8, max), wrong_block] {
+            std.sys.Fs.write_atomic(path, bytes)?
+            assert member(path, cache, FILE).is_none()
+            assert member(path, cache, TILES).is_none()
+        }
+        assert std.sys.Fs.list(cache)?.is_empty()
+
+        // the sizes of the zlib data: the data itself says where it ends
+        for (bytes, at, name) in [(packed.clone(), 23u64, "packed"), (packed, 27, "packed"), (blocks.clone(), 12, "blocks"), (blocks, 16, "blocks")] {
+            for value in [0u32, 1, max] {
+                let own_cache = new_dir(t, "$name$at-$value")?
+                std.sys.Fs.write_atomic(path, patched(bytes, at, value))?
+                let file = member(path, own_cache, FILE)
+                assert file.is_none() || file == .Some(std.bytes.of_str("$name file"))
+            }
+        }
+    }
+}
+
+/// An archive with a file and tiles for each locator. Each content is one byte, its index.
+priv fn archive_of(files: [u32], tile_sets: [u32]) -> Vec<u8> {
+    let w = gemrb.streams.Writer.new()
+    w.push_name(std.bytes.of_str(PLAIN), 8)
+    w.push_u32(files.len().to_u32())
+    w.push_u32(tile_sets.len().to_u32())
+    w.push_u32(20)
+    let data = (20 + files.len() * 16 + tile_sets.len() * 20).to_u32()
+    for i in 0..files.len() {
+        for value in [files[i], data + i.to_u32(), 1, 0x3F4] { w.push_u32(value) }
+    }
+    for i in 0..tile_sets.len() {
+        for value in [tile_sets[i], data + i.to_u32(), 1, 1, 0x3EB] { w.push_u32(value) }
+    }
+    for i in 0u8..8 { w.push_u8(i) }
+    w.into_vec()
+}
+
+test "T100 all bits of a locator" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let path = t.join("bits.bif")?
+        let cache = new_dir(t, "cache")?
+        // each one differs from the first in one bit, and bits outside of the mask do not count
+        let files: [u32; 4] = [0x1, 0x2001, 0x1001, 0x0]
+        let tile_sets: [u32; 4] = [0x4000, 0x84000, 0x44000, 0x0]
+        std.sys.Fs.write(path, archive_of(files, tile_sets))?
+        for i in 0u64..4 {
+            let want: Vec<u8> = [i.to_u8()]
+            for other in [0u32, 0x4000, 0x100000] {
+                assert bytes_of(open_member(path, cache, files[i] | other, ResType.TwoDa.format().key_type)?) == .Some(want.clone())
+            }
+            for other in [0u32, 0x3FFF, 0x100000] {
+                assert bytes_of(open_member(path, cache, tile_sets[i] | other, ResType.Tis.format().key_type)?) == .Some(want.clone())
+            }
+        }
+    }
+}
+
+/// The archive in each of its three forms.
+priv fn forms(plain: [u8]) -> [Vec<u8>; 3] {
+    let body = std.compress.deflate.deflate_zlib_level(plain, 9)
+    let member = std.bytes.Bytes.new()
+    member.push_u32_le(plain.len().to_u32())
+    member.push_u32_le(body.len().to_u32())
+    member.push_bytes(body)
+    let packed = std.bytes.Bytes.new()
+    packed.push_str("BIF V1.0")
+    packed.push_u32_le(1)
+    packed.push_byte(0)
+    packed.push_bytes(member.view_of())
+    let blocks = std.bytes.Bytes.new()
+    blocks.push_str("BIFCV1.0")
+    blocks.push_u32_le(plain.len().to_u32())
+    blocks.push_bytes(member.view_of())
+    [plain.to_vec(), packed.into_vec(), blocks.into_vec()]
+}
+
+/// True if the archive is refused as damaged. A missing member is not enough.
+priv fn is_refused(path: str, cache: str) -> bool needs { std.sys.Fs } {
+    try {
+        let _ = bytes_of(open_member(path, cache, FILE, ResType.TwoDa.format().key_type)?)
+        false
+    } catch {
+        BadArchive {} => true,
+        std.sys.IoError { .. } => false,
+    }
+}
+
+test "T101 wrong archives in each form" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let path = t.join("form.bif")?
+        let cache = new_dir(t, "cache")?
+        let plain = std.sys.Fs.read(game("data/plain.bif"))?
+        for form in forms(plain) {
+            std.sys.Fs.write_atomic(path, form)?
+            let good_cache = new_dir(t, "good")?
+            assert member(path, good_cache, FILE) == .Some(std.bytes.of_str("plain file"))
+            std.sys.Fs.remove_tree(good_cache)?
+        }
+        // the signature, both numbers of entries, and their position
+        let wrong: Vec<Vec<u8>> = [patched(patched(plain, 8, 0), 12, 0)]
+        for at in [0u64, 4, 8, 12, 16] { wrong.push(patched(plain, at, std.u32.MAX)) }
+        for bytes in wrong {
+            for form in forms(bytes) {
+                std.sys.Fs.write_atomic(path, form)?
+                assert is_refused(path, cache)
+                assert std.sys.Fs.list(cache)?.is_empty()
+            }
+        }
+        // the position and size of the file, and the position of the tiles: only the wrong member is refused
+        for at in [40u64, 44, 56] {
+            for form in forms(patched(plain, at, std.u32.MAX)) {
+                std.sys.Fs.write_atomic(path, form)?
+                let own_cache = new_dir(t, "own")?
+                assert is_refused(path, own_cache) == (at != 56)
+                assert member(path, own_cache, FILE).is_some() == (at == 56)
+                assert member(path, own_cache, TILES).is_some() == (at != 56)
+                std.sys.Fs.remove_tree(own_cache)?
+            }
+        }
+        // a total size that is not the one of the content
+        let blocks = std.sys.Fs.read(game("cd1/data/blocks.bif"))?
+        for size in [0u32, 1, 2710, 2712, std.u32.MAX] {
+            std.sys.Fs.write_atomic(path, patched(blocks, 8, size))?
+            assert is_refused(path, cache)
+            assert std.sys.Fs.list(cache)?.is_empty()
+        }
+        // the first block has this size, so only the missing member shows the damage
+        std.sys.Fs.write_atomic(path, patched(blocks, 8, 1000))?
+        assert is_refused(path, cache)
+        assert std.sys.Fs.list(cache)?.len() == 1
+        // as in C++, bytes behind the last block do not matter
+        blocks.push(0)
+        std.sys.Fs.write_atomic(path, blocks)?
+        assert member(path, new_dir(t, "padded")?, FILE) == .Some(std.bytes.of_str("blocks file"))
+    }
+}

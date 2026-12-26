@@ -1,0 +1,120 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+/// The KEY file, which lists the resources of all archives.
+namespace gemrb.res
+
+@derive(Copy, Eq, Hash)
+priv struct Id { name: gemrb.strings.ResRef, key_type: u16 }
+
+/// An archive with its name in the KEY file, and its path if it was found.
+priv struct Archive { name: str, path: Option<str> }
+
+pub struct Key {
+    priv archives: Vec<Archive>
+    priv locators: Map<Id, u32>
+    priv cache_dir: str
+}
+
+/// Opens a KEY file and looks for its archives in the directories, in this order.
+pub fn Key.open(path: str, archive_dirs: [str], cache_dir: str) -> Key needs { std.Log, std.sys.Fs } fails {
+    BadArchive
+    std.sys.IoError
+} {
+    let file = gemrb.streams.open(path)?
+    defer gemrb.streams.File.close(move file)
+    let key = Key { archives: [], locators: Map.new(), cache_dir: cache_dir.clone() }
+    try { key.read(file.reader(), archive_dirs)? } catch { gemrb.streams.OutOfBounds {} => fail BadArchive {} }
+    key
+}
+
+priv fn Key.read(mut key: Key, file: gemrb.streams.Reader, dirs: [str]) needs { std.Log, std.sys.Fs } fails {
+    gemrb.streams.OutOfBounds
+} {
+    let r = file
+    if r.read(8)? != std.bytes.of_str("KEY V1  ") { fail gemrb.streams.OutOfBounds {} }
+    let archives = r.read_u32()?.to_u64()
+    let resources = r.read_u32()?.to_u64()
+    let archives_at = r.read_u32()?.to_u64()
+    let resources_at = r.read_u32()?.to_u64()
+    for i in 0..archives {
+        r.seek(archives_at + i * 12 + 4)?
+        let name_at = r.read_u32()?.to_u64()
+        let length = r.read_u16()?.to_u64()
+        r.seek(name_at)?
+        // an archive whose name is not UTF-8 counts as missing
+        let raw = std.text.from_utf8_slice(r.read_name(length)?) ?? ""
+        // IWD has names that start with a separator, and the Mac versions separate with colons
+        let name = raw.replace("\\", "/").replace(":", "/")
+        if name.starts_with("/") { name = name[1..].clone() }
+        let path = find_archive(name, dirs)
+        if path.is_none() { gemrb.log.error("KEYImporter", "Cannot find $name...") }
+        key.archives.push(Archive { name, path })
+    }
+    r.seek(resources_at)?
+    for _ in 0..resources {
+        let name = gemrb.strings.ResRef.from_bytes(r.read_name(8)?)
+        let id = Id { name, key_type: r.read_u16()? }
+        let locator = r.read_u32()?
+        if !name.is_empty() && !key.locators.contains(id) { key.locators.insert(id, locator) }
+    }
+}
+
+/// The path of the archive or of its compressed form, whose extension is cbf.
+priv fn find_archive(name: str, dirs: [str]) -> Option<str> needs { std.sys.Fs } {
+    let end = std.bytes.rfind_byte(name, '.') ?? name.len()
+    for dir in dirs {
+        for file in [name.clone(), "${name[..end]}.cbf"] {
+            let path = gemrb.streams.join_resolved([dir.clone(), file.clone()])
+            if gemrb.streams.file_exists(path) { return .Some(path) }
+        }
+    }
+    .None
+}
+
+/// Number of different resources.
+pub fn Key.count(key: Key) -> u64 { key.locators.len() }
+
+priv fn Key.locator(key: Key, name: str, format: Format) -> Option<u32> {
+    // 0 is no type
+    if format.key_type == 0 { return .None }
+    key.locators.lookup(Id { name: gemrb.strings.ResRef.new(name), key_type: format.key_type })
+}
+
+/// True if the KEY file lists the resource, even if its archive is missing.
+pub fn Key.has(key: Key, name: str, format: Format) -> bool { key.locator(name, format).is_some() }
+
+pub fn Key.get(key: Key, name: str, format: Format) -> Option<Resource> needs { std.Log, std.sys.Fs } {
+    let .Some(locator) = key.locator(name, format) else { return .None }
+    // the demo has a KEY file without archives
+    let .Some(archive) = key.archives.get_view((locator >> 20).to_u64()) else { return .None }
+    let .Some(path) = archive.path.clone() else {
+        gemrb.log.error("KEYImporter", "Cannot find ${archive.name}... Resource unavailable.")
+        return .None
+    }
+    let found = try { open_member(path, key.cache_dir, locator, format.key_type)? } catch {
+        BadArchive {} | std.sys.IoError { .. } => {
+            gemrb.log.error("KEYImporter", "Cannot open archive $path")
+            .None
+        }
+    }
+    let .Some(member) = move found else { return .None }
+    let stem = gemrb.strings.ResRef.new(name).to_str() ?? name.clone()
+    member.name = std.text.ascii_lower_str(gemrb.streams.with_extension(stem, format.extension))
+    .Some(move member)
+}
+
+/// Uses the archives of this directory in place of those with the same name in `data/`.
+pub fn Key.merge(mut key: Key, dir: str) needs { std.sys.Fs } {
+    for entry in gemrb.streams.list(dir) {
+        if entry.is_dir || !gemrb.streams.has_extension(entry.name, "bif") { continue }
+        let name = "data/${entry.name}"
+        for i in 0..key.archives.len() {
+            if key.archives[i].name == name {
+                key.archives[i].path = .Some(gemrb.streams.join_resolved([dir.clone(), entry.name.clone()]))
+                break
+            }
+        }
+    }
+}

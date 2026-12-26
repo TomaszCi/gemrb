@@ -1,0 +1,143 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+/// Resources and the BIF archives that hold them.
+namespace gemrb.res
+
+/// The archive is damaged or cut off, or not of the expected kind.
+@derive(Copy, Eq, Show)
+pub struct BadArchive {}
+
+/// The bytes of a resource, which are a file or a part of one.
+pub linear struct Resource {
+    priv file: gemrb.streams.File
+    priv name: str
+    /// The position and size of the part.
+    priv part: Option<(u64, u64)> = .None
+}
+
+/// Opens a file under this name.
+pub fn Resource.open(path: str, name: str) -> Resource from {} needs { std.sys.Fs } fails { std.sys.IoError } {
+    Resource { file: gemrb.streams.open(path)?, name: name.clone() }
+}
+
+/// The name with its extension.
+pub fn Resource.name(r: Resource) -> str { r.name.clone() }
+
+pub fn Resource.reader(r: Resource) -> gemrb.streams.Reader {
+    let whole = r.file.reader()
+    // open_member checked that the part fits
+    if r.part is .Some((at, count)) { whole.slice(at, count) ?? whole } else { whole }
+}
+
+pub fn Resource.close(move r: Resource) {
+    let Resource { file, .. } = r
+    gemrb.streams.File.close(move file)
+}
+
+/// The member of the archive with this locator, or `.None` if the archive does not have it. It has the name of the archive.
+pub fn open_member(path: str, cache_dir: str, locator: u32, key_type: u16) -> Option<Resource> from {} needs { std.sys.Fs } fails {
+    BadArchive
+    std.sys.IoError
+} {
+    let file = open_plain(path, cache_dir)?
+    match try find_member(file.reader(), locator, key_type) {
+        .Ok(.Some(part)) => .Some(Resource { file: move file, name: gemrb.streams.file_name(path), part: .Some(part) }),
+        .Ok(.None) => {
+            gemrb.streams.File.close(move file)
+            .None
+        }
+        .Err(_) => {
+            gemrb.streams.File.close(move file)
+            fail BadArchive {}
+        }
+    }
+}
+
+const PLAIN: str = "BIFFV1  "
+
+/// Opens the archive from the cache if it is there. Decompresses it into the cache if it is compressed.
+priv fn open_plain(path: str, cache_dir: str) -> gemrb.streams.File needs { std.sys.Fs } fails { BadArchive, std.sys.IoError } {
+    let cached = gemrb.streams.join_resolved([cache_dir.clone(), gemrb.streams.file_name(path)])
+    if !gemrb.streams.file_exists(cached) {
+        let .Some(content) = decompress(path)? else { return gemrb.streams.open(path)? }
+        std.sys.Fs.write_atomic(cached, content)?
+    }
+    gemrb.streams.open(cached)?
+}
+
+/// The plain form of a compressed archive, or `.None` if the archive is not compressed.
+priv fn decompress(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } fails { BadArchive, std.sys.IoError } {
+    let file = gemrb.streams.open(path)?
+    defer gemrb.streams.File.close(move file)
+    let content: Vec<u8> = []
+    try {
+        let r = file.reader()
+        let signature = r.read(8)?
+        if signature == std.bytes.of_str(PLAIN) { return .None }
+        if signature == std.bytes.of_str("BIF V1.0") {
+            let name_length = r.read_u32()?
+            // the end of the zlib data counts, not the two sizes before it
+            r.skip(name_length.to_i64() + 8)?
+            r.inflate(mut content)?
+        } else if signature == std.bytes.of_str("BIFCV1.0") {
+            let size = r.read_u32()?.to_u64()
+            while content.len() < size {
+                r.skip(8)?
+                r.inflate(mut content)?
+            }
+            if content.len() != size { fail BadArchive {} }
+        } else {
+            fail BadArchive {}
+        }
+        // a damaged archive in the cache would hide the original, also after its repair
+        let plain = gemrb.streams.Reader.new(content)
+        let _ = read_header(mut plain)?
+    } catch {
+        gemrb.streams.OutOfBounds {} => fail BadArchive {},
+        gemrb.streams.CacheError {} => fail BadArchive {},
+        BadArchive {} => fail BadArchive {},
+    }
+    .Some(content)
+}
+
+/// Moves to the entries of the files, which those of the tile sets follow, and gives the number of both.
+priv fn read_header(mut r: gemrb.streams.Reader) -> (u64, u64) fails { gemrb.streams.OutOfBounds } {
+    if r.read(8)? != std.bytes.of_str(PLAIN) { fail gemrb.streams.OutOfBounds {} }
+    let files = r.read_u32()?.to_u64()
+    let tiles = r.read_u32()?.to_u64()
+    if files + tiles == 0 { fail gemrb.streams.OutOfBounds {} }
+    r.seek(r.read_u32()?.to_u64())?
+    if files * 16 + tiles * 20 > r.remaining() { fail gemrb.streams.OutOfBounds {} }
+    (files, tiles)
+}
+
+/// The locator, position and size of the next entry.
+priv fn read_entry(mut r: gemrb.streams.Reader, is_tiles: bool) -> (u32, u64, u64) fails { gemrb.streams.OutOfBounds } {
+    let locator = r.read_u32()?
+    let at = r.read_u32()?.to_u64()
+    let size = r.read_u32()?.to_u64()
+    if is_tiles { size *= r.read_u32()?.to_u64() }
+    r.skip(4)?
+    (locator, at, size)
+}
+
+/// The position and size of a member.
+priv fn find_member(archive: gemrb.streams.Reader, locator: u32, key_type: u16) -> Option<(u64, u64)> fails {
+    gemrb.streams.OutOfBounds
+} {
+    let r = archive
+    let (files, tiles) = read_header(mut r)?
+    let is_tiles = key_type == ResType.Tis.format().key_type
+    if is_tiles { r.skip(files.to_i64() * 16)? }
+    let mask: u32 = if is_tiles { 0xFC000 } else { 0x3FFF }
+    for _ in 0..if is_tiles { tiles } else { files } {
+        let (found, at, size) = read_entry(mut r, is_tiles)?
+        if (found & mask) == (locator & mask) {
+            let _ = r.slice(at, size)?
+            return .Some((at, size))
+        }
+    }
+    .None
+}

@@ -1,0 +1,362 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// Compares with the files that blood/e2e/Vectors.cpp printed. The inputs must stay in step with it.
+namespace gemrb.res
+
+priv fn size_and_hash(bytes: [u8]) -> str {
+    "${bytes.len()} ${gemrb.testkit.hex64(gemrb.testkit.hash_bytes(bytes))}"
+}
+
+/// The file name, size and hash of a resource.
+priv fn load(manager: Manager, name: str, format: Format, with_name: bool = true) -> str needs { std.Log, std.sys.Fs } {
+    let found = manager.find(name, format, true)
+    let .Some(r) = move found else { return "nothing" }
+    let prefix = if with_name { "${r.name()} " } else { "" }
+    "$prefix${size_and_hash(bytes_of(.Some(move r)) ?? [])}"
+}
+
+priv fn digit(yes: bool) -> str { if yes { "1" } else { "0" } }
+
+priv fn hex(number: u16) -> str { std.text.fmt_hex_u64(number.to_u64(), 1) }
+
+/// The format of a type in KEY files, without an extension if the type is unknown.
+priv fn format_of(number: u16) -> Format {
+    for kind in ALL_TYPES {
+        let format = kind.format()
+        if format.key_type == number && !(kind is .Bs) { return format }
+    }
+    Format { extension: "", key_type: number }
+}
+
+test "T115 the fixture game" {
+    provide { std.sys.Host, std.Log.Null } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let v = gemrb.testkit.Vectors.new(std.u64.MAX)
+        let manager = Manager.new()
+        manager.add("chitin.key", Source.key(Key.open(game("chitin.key"), [game(""), game("data"), game("cd1")], t.path())?))
+        for name in [
+            "plainA", "PlainT", "packeda", "packedt", "blocksa", "blockst", "losta", "nomember", "twice", "AI", "longname",
+            "longnamex", "longnam",
+        ] {
+            for number in [0x3F4u16, 0x3EB, 0x3EF, 1] {
+                let format = format_of(number)
+                v.line("$name ${hex(number)} ${digit(manager.has(name, format, true))} ${load(manager, name, format)}")
+            }
+        }
+        v.line("AI bs ${load(manager, "AI", ResType.Bs.format(), false)}")
+        for name in ["packed.cbf", "blocks.bif"] { v.line("$name ${size_and_hash(std.sys.Fs.read(t.join(name)?)?)}") }
+        v.assert_equal("resources.txt", "fixture game")?
+    }
+}
+
+test "T115 the demo" {
+    provide { std.sys.Host, std.Log.Null } {
+        let v = gemrb.testkit.Vectors.new(std.u64.MAX)
+        let managers = [Manager.new(), Manager.new(), Manager.new()]
+        managers[0].add("key", Source.key(Key.open("demo/chitin.key", ["demo"], "demo")?))
+        managers[1].add("directory", Source.directory("demo/override")?)
+        managers[2].add("cached", Source.cached("demo/override")?)
+        let bytes = std.sys.Fs.read("demo/chitin.key")?
+        let key = gemrb.streams.Reader.new(bytes)
+        key.seek(24)?
+        while key.remaining() >= 14 {
+            let name = std.text.ascii_lower_str(std.text.from_utf8_slice(key.read_name(8)?)?)
+            let number = key.read_u16()?
+            key.skip(4)?
+            let format = format_of(number)
+            let line = "$name ${hex(number)}"
+            for manager in managers {
+                line.push(" | ${digit(manager.has(name, format, true))} ${load(manager, name, format)}")
+            }
+            v.line(line)
+        }
+        v.assert_equal("resources.txt", "demo")?
+    }
+}
+
+const NUMBERS: [u16; 5] = [0x3F4, 0x3EB, 1, 0x3EF, 0x999]
+
+priv fn random_name(mut inputs: gemrb.testkit.Inputs) -> str {
+    let names = ["a", "B", "name", "LONGNAME", "longnamex"]
+    names[inputs.pick(0, 4).to_u64()].clone()
+}
+
+priv fn random_bytes(mut inputs: gemrb.testkit.Inputs, count: i32) -> Vec<u8> {
+    let bytes: Vec<u8> = []
+    for _ in 0..count { bytes.push(inputs.pick(0, 255).to_u8()) }
+    bytes
+}
+
+priv fn random_bif(mut inputs: gemrb.testkit.Inputs) -> Vec<u8> {
+    let files = inputs.pick(0, 5).to_u32()
+    let tiles = inputs.pick(0, 3).to_u32()
+    let start = 20 + files * 16 + tiles * 20
+    let table = std.bytes.Bytes.new()
+    let data = std.bytes.Bytes.new()
+    table.push_str("BIFFV1  ")
+    table.push_u32_le(files)
+    table.push_u32_le(tiles)
+    table.push_u32_le(20)
+    for _ in 0..files {
+        let index = inputs.pick(0, 7).to_u32()
+        let high = inputs.pick(0, 3).to_u32()
+        let size = inputs.pick(0, 50)
+        table.push_u32_le(high << 20 | index)
+        table.push_u32_le(start + data.len().to_u32())
+        table.push_u32_le(size.to_u32())
+        table.push_u32_le(0x3F4)
+        data.push_bytes(random_bytes(mut inputs, size))
+    }
+    for _ in 0..tiles {
+        let index = inputs.pick(0, 3).to_u32()
+        let count = inputs.pick(0, 3)
+        let size = inputs.pick(0, 20)
+        table.push_u32_le(index << 14)
+        table.push_u32_le(start + data.len().to_u32())
+        table.push_u32_le(count.to_u32())
+        table.push_u32_le(size.to_u32())
+        table.push_u32_le(0x3EB)
+        data.push_bytes(random_bytes(mut inputs, count * size))
+    }
+    table.push_bytes(data.view_of())
+    table.into_vec()
+}
+
+/// The archive as a BIF V1.0.
+priv fn packed(bif: [u8], name: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let body = std.compress.deflate.deflate_zlib(bif)
+    out.push_str("BIF V1.0")
+    out.push_u32_le(name.len().to_u32())
+    out.push_str(name)
+    out.push_u32_le(bif.len().to_u32())
+    out.push_u32_le(body.len().to_u32())
+    out.push_bytes(body)
+    out.into_vec()
+}
+
+/// The archive as a BIFCV1.0.
+priv fn in_blocks(bif: [u8], size: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("BIFCV1.0")
+    out.push_u32_le(bif.len().to_u32())
+    let at: u64 = 0
+    while at < bif.len() {
+        let block = bif[at..std.num.min(at + size, bif.len())]
+        let body = std.compress.deflate.deflate_zlib(block)
+        out.push_u32_le(block.len().to_u32())
+        out.push_u32_le(body.len().to_u32())
+        out.push_bytes(body)
+        at += size
+    }
+    out.into_vec()
+}
+
+/// Writes the KEY file, the archives and the override directory. Gives the kind of directory and whether the KEY is first.
+priv fn random_game(mut inputs: gemrb.testkit.Inputs, dir: str, override: str) -> (bool, bool) needs { std.sys.Fs } fails {
+    std.sys.IoError
+} {
+    let count = inputs.pick(1, 3)
+    let table = std.bytes.Bytes.new()
+    let paths = std.bytes.Bytes.new()
+    for i in 0..count {
+        let form = inputs.pick(0, 2)
+        let bif = random_bif(mut inputs)
+        let name = "data\\R$i.bif\0"
+        let extension = if form == 1 { "cbf" } else { "bif" }
+        let bytes = match form {
+            0 => bif,
+            1 => packed(bif, name),
+            _ => in_blocks(bif, 64),
+        }
+        std.sys.Fs.write_atomic("$dir/data/r$i.$extension", bytes)?
+        table.push_u32_le(0)
+        table.push_u32_le((24 + count.to_u64() * 12 + paths.len()).to_u32())
+        table.push_u16_le(name.len().to_u16())
+        table.push_u16_le(1)
+        paths.push_str(name)
+    }
+    let resources = inputs.pick(0, 12)
+    let key = std.bytes.Bytes.new()
+    key.push_str("KEY V1  ")
+    key.push_u32_le(count.to_u32())
+    key.push_u32_le(resources.to_u32())
+    key.push_u32_le(24)
+    key.push_u32_le((24 + table.len() + paths.len()).to_u32())
+    key.push_bytes(table.view_of())
+    key.push_bytes(paths.view_of())
+    for _ in 0..resources {
+        let w = gemrb.streams.Writer.new()
+        w.push_name(std.bytes.of_str(random_name(mut inputs)), 8)
+        w.push_u16(NUMBERS[inputs.pick(0, 4).to_u64()])
+        let archive = inputs.pick(0, count).to_u32()
+        let index = inputs.pick(0, 7).to_u32()
+        w.push_u32(archive << 20 | inputs.pick(0, 3).to_u32() << 14 | index)
+        key.push_bytes(w.view_of())
+    }
+    std.sys.Fs.write_atomic("$dir/chitin.key", key.into_vec())?
+
+    let used: Vec<str> = []
+    for _ in 0..inputs.pick(0, 3) {
+        let name = random_name(mut inputs)
+        let format = format_of(NUMBERS[inputs.pick(0, 3).to_u64()])
+        let file = "$name.${format.extension}"
+        let size = inputs.pick(1, 20)
+        let bytes = random_bytes(mut inputs, size)
+        if used.contains(file) { continue }
+        std.sys.Fs.write_atomic("$override/$file", bytes)?
+        used.push(file)
+    }
+    let cached = inputs.pick(0, 1) == 1
+    (cached, inputs.pick(0, 1) == 1)
+}
+
+test "T115 random games" {
+    provide { std.sys.Host, std.Log.Null } {
+        let v = gemrb.testkit.Vectors.new()
+        let inputs = gemrb.testkit.Inputs.new(60)
+        let loaded: u64 = 0
+        for round in 0u64..100 {
+            let t = std.r#test.TempDir.with_prefix("gemrb")?
+            defer std.r#test.TempDir.close_quiet(move t)
+            let _ = new_dir(t, "game/data")?
+            let dir = t.join("game")?
+            let override = new_dir(t, "override")?
+            let (cached, key_first) = random_game(mut inputs, dir, override)?
+            let manager = Manager.new()
+            manager.add("null", Source.null())
+            for i in 0..2 {
+                if (i == 0) == key_first {
+                    let key = Key.open("$dir/chitin.key", [dir.clone(), "$dir/data"], new_dir(t, "cache")?)?
+                    manager.add("chitin.key", Source.key(move key))
+                } else {
+                    manager.add("override", if cached { Source.cached(override)? } else { Source.directory(override)? })
+                }
+            }
+            for _ in 0..20 {
+                let name = random_name(mut inputs)
+                let number = NUMBERS[inputs.pick(0, 4).to_u64()]
+                let format = format_of(number)
+                let text = load(manager, name, format, false)
+                if text != "nothing" { loaded += 1 }
+                v.line("$round $name ${hex(number)} ${digit(manager.has(name, format, true))} $text")
+            }
+        }
+        v.assert_equal("resources.txt", "random")?
+        assert loaded == 210
+    }
+}
+
+/// Unpacks a saved game and gives the lines that Vectors.cpp prints.
+priv fn unpacked(archive: [u8], cache: str) -> gemrb.testkit.Vectors needs { std.sys.Fs } fails {
+    BadArchive
+    gemrb.streams.OutOfBounds
+    std.sys.IoError
+} {
+    let v = gemrb.testkit.Vectors.new(std.u64.MAX)
+    let r = gemrb.streams.Reader.new(archive)
+    let areas = unpack(mut r, cache)?
+    // C++ returns 0 for success
+    v.line("0")
+    for area in areas { v.line("${area.name}@${area.position} ${size_and_hash(area_at(archive, area.position)?)}") }
+    for entry in gemrb.streams.list(cache) { v.line("${entry.name} ${size_and_hash(std.sys.Fs.read("$cache/${entry.name}")?)}") }
+    v
+}
+
+test "T115 a saved game" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let v = unpacked(std.sys.Fs.read(gemrb.testkit.fixture_path(SAVE))?, t.path())?
+        v.assert_equal("resources.txt", "baldur.sav")?
+    }
+}
+
+test "T116 C++ reads what Blood writes" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let big: Vec<u8> = []
+        let inputs = gemrb.testkit.Inputs.new(116)
+        for i in 0u64..100000 { big.push(if i < 50000 { inputs.pick(0, 255).to_u8() } else { (i % 7).to_u8() }) }
+        let archive = SaveArchive.new()
+        archive.add("Empty.sto", [])
+        archive.add("BIG.tot", big)
+        archive.add("AR0001.ARE", std.bytes.of_str("AREAV1.0"))
+        let bytes = archive.into_vec()
+        let path = game("blood.sav")
+        // writes the file for Vectors.cpp, whose output has to be updated afterwards
+        if std.sys.Env.var("GEMRB_WRITE_BLOOD_SAV").is_some() { std.sys.Fs.write(path, bytes)? }
+        assert bytes == std.sys.Fs.read(path)?
+        let v = unpacked(bytes, t.path())?
+        v.assert_equal("resources.txt", "blood.sav")?
+        let lines = gemrb.testkit.section_lines("resources.txt", "blood.sav")?
+        assert lines.len() == 4 && lines[2] == "big.tot ${size_and_hash(big)}"
+    }
+}
+
+/// The rows of the C++ code, which must have these values.
+priv fn cpp_rows(section: str, want: [str]) needs { std.sys.Fs, std.test.Asserts } fails {
+    std.sys.IoError
+    std.Malformed
+    NotFound
+} {
+    let rows = gemrb.testkit.section_lines("known_differences_resources.txt", section)?
+    assert rows.len() == want.len()
+    for i in 0..rows.len() { assert rows[i] == want[i] }
+}
+
+test "T115 known differences" {
+    provide { std.sys.Host, std.Log.Null } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let table = ResType.TwoDa.format()
+        let plain = "plaina.2da ${size_and_hash(std.bytes.of_str("plain file"))}"
+        let lang = "plaina.2da ${size_and_hash(std.bytes.of_str("lang file"))}"
+
+        // the first block has the tiles, and the second one is damaged
+        let set = "blockst.tis ${size_and_hash(tiles("plain"))}"
+        cpp_rows("damaged block (D18)", ["nothing", "cache 206", set])?
+        let damaged = in_blocks(std.sys.Fs.read(game("data/plain.bif"))?, 206)
+        damaged[damaged.len() - 1] = damaged[damaged.len() - 1] ^ 1
+        std.sys.Fs.write("${new_dir(t, "game/data")?}/blocks.bif", damaged)?
+        let cache = new_dir(t, "cache")?
+        let manager = Manager.new()
+        manager.add("chitin.key", Source.key(Key.open(game("chitin.key"), [t.join("game")?], cache)?))
+        for _ in 0..2 {
+            assert manager.has("blockst", ResType.Tis.format())
+            assert load(manager, "blockst", ResType.Tis.format()) == "nothing"
+            assert std.sys.Fs.list(cache)?.is_empty()
+        }
+
+        cpp_rows("replace a missing source (D19)", ["1", "0"])?
+        let dir = dir_with(t, "x", [("a.2da", "a"), ("a.lua", "with extension"), ("b", "without")])?
+        let sources = Manager.new()
+        assert !sources.replace("x", Source.cached(dir)?)
+        assert !sources.has("a", table)
+
+        cpp_rows("a bs script in a KEY file (D20)", ["0", "ai.bcs ${size_and_hash(std.bytes.of_str("plain file"))}"])?
+        let key = Key.open(game("chitin.key"), [game("")], cache)?
+        assert key.has("ai", ResType.Bs.format())
+
+        // C++ takes the directory for an archive
+        cpp_rows("merge an empty directory (D22)", [plain.clone(), "crash"])?
+        key.merge(new_dir(t, "empty")?)
+        assert text_of(key.get("plaina", table)) == "plain file"
+
+        cpp_rows("merge twice (D23)", [plain, lang.clone(), lang])?
+        let other = new_dir(t, "other")?
+        std.sys.Fs.write("$other/Plain.bif", std.sys.Fs.read(game("cd1/data/PLAIN.BIF"))?)?
+        key.merge(game("lang"))
+        key.merge(other)
+        assert text_of(key.get("plaina", table)) == "cd1 file"
+
+        cpp_rows("a lua script in a directory (D24)", ["nothing", "b ${size_and_hash(std.bytes.of_str("without"))}"])?
+        sources.add("x", Source.directory(dir)?)
+        assert load(sources, "a", ResType.Lua.format()) == "a.lua ${size_and_hash(std.bytes.of_str("with extension"))}"
+        assert load(sources, "b", ResType.Lua.format()) == "nothing"
+    }
+}

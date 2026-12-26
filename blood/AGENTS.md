@@ -48,6 +48,7 @@ Most of the time goes into the C++ builds, so:
   python3 blood/ie/generate.py --check         # ie.blood is current, without --check it is written
   python3 blood/e2e/test_generate.py
   # a build without USE_BLOOD, after `cmake --build build/cpp --target blood_vectors`
+  # with --update it writes them; after a change of the SAV writer first write blood.sav, see T116 in vectors_tests.blood
   python3 blood/e2e/vectors_e2e.py build/cpp/gemrb/blood_vectors
   # both builds with GEMRB_TRACE=ON, the second one with USE_BLOOD=ON
   xvfb-run -a python3 blood/e2e/bridge_e2e.py build/cpp/gemrb/gemrb build/cpp/gemrb/plugins \
@@ -115,6 +116,14 @@ The modules reproduce C++, including its oddities, except for these defects:
 | D15 | a failed seek leaves the position past the end | the position does not change |
 | D16 | a slice that does not fit into its parent is created | it is refused |
 | D17 | `MakeDirectories` drops white space at the end of the path, and `MakeDirectory` accepts a file of that name | the name is used as given, and a file in the way is an error |
+| D18 | a failed decompression of a `BIFCV1.0` archive leaves a partial file in the cache, which is used later | nothing is written |
+| D19 | `AddSource` with `RM_REPLACE_SAME_SOURCE` reports success if there is no source to replace | `Manager.replace` gives false |
+| D20 | `Exists` does not find a `.bs` script in a KEY file, although `GetResourceStream` loads it, under the name `<name>.bcs` | both find it, and its name is `<name>.bs` |
+| D21 | a KEY, BIF or SAV file that is cut off is read on with undefined numbers | it is refused |
+| D22 | `AddPathToSource` with a directory without BIF files replaces the first archive in `data/` by the directory, and loading from it crashes | nothing changes |
+| D23 | after `AddPathToSource` replaced an archive, a second call cannot replace it again | it can |
+| D24 | `IE_LUA_CLASS_ID` has no extension, so directories are searched for a file without one | the extension is `lua` |
+| D25 | a member of a SAV archive whose name is not UTF-8 is unpacked | the archive is refused |
 
 D1 also affects paths: `ResolveCase` in C++ takes `ä.txt` for a file `Ö.txt`. Blood does not, also in
 C++ with `USE_BLOOD`.
@@ -141,6 +150,18 @@ These headers have no counterpart. Use instead:
 | `DirectoryIterator`, `FileFilters.h` | `gemrb.streams.list` with `filter`, `has_extension` and `has_suffix` |
 | `FileCache.h` | `gemrb.streams.cache_compressed` |
 | `swab.h` | `Reader.set_big_endian` |
+| `SClassID.h`, `ResourceDesc`, `TypeExt` | `gemrb.res.ResType` and `Format` |
+| `ResourceManager`, `gamedata->GetResourceStream`, `GetResourceHolder` | the service `gemrb.res.Resources`; `Manager` to set up the search order, and `Manager.find_map` to decode one of several formats |
+| `ResourceSource` and the plugins `KEYImporter`, `DirectoryImporter`, `NullSource` | `gemrb.res.Source`, a value in the search order |
+| `IndexedArchive`, `BIFImporter` | `gemrb.res.open_member` |
+| `ArchiveImporter`, `SAVImporter` | `gemrb.res.unpack` and `SaveArchive` |
+| `Compressor`, `ZLibManager` | `std.compress.deflate`, and `Reader.inflate` for zlib data with something behind it |
+| `PluginMgr`, `PluginLoader`, `plugindef.h` | packages that are linked in; a service with one layer per driver where there is a choice |
+| `ImporterPlugin.h` | a function from a `Reader` to a value |
+| `Factory`, `FactoryObject` | a `Map` of the package that owns the objects |
+
+A `Resource` is linear, because it is a mapped file: read it through `reader()`, and close it. To test code that needs
+`Resources`, write a layer for it that gives files with `Resource.open`, as in `res_tests.blood`.
 
 ## Trace and replay
 
