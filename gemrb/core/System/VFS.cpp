@@ -400,7 +400,13 @@ path_t& ResolveCase(path_t& filePath)
 	}
 
 #ifdef USE_BLOOD
-	if (!filePath.empty()) ConvertPath(filePath, gemrb_blood_resolve_case);
+	// KEYImporter keeps the zero byte at the end of BIF names, so only the text before it counts, as for access
+	path_t name = filePath.c_str();
+	const size_t length = name.length();
+	if (length > 0) {
+		ConvertPath(name, gemrb_blood_resolve_case);
+		filePath.replace(0, length, name);
+	}
 #else
 	size_t nextItem = filePath.find_first_of(PathDelimiter, 1);
 	if (nextItem != path_t::npos) {
