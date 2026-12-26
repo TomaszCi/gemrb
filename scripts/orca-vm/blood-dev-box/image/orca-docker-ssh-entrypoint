@@ -1,0 +1,69 @@
+#!/bin/bash
+# Runs as PID 1 in every blood-dev-box container (on create and on every restart).
+set -euo pipefail
+user="${BLOOD_DEV_BOX_USER:-dev}"
+home="/home/$user"
+creds=/run/host-agent-creds   # read-only bind mounts of the host's credential files
+
+# Unique host keys per container; kept across restarts of the same container.
+ls /etc/ssh/ssh_host_*_key >/dev/null 2>&1 || ssh-keygen -A >&2
+
+if [ -n "${ORCA_SSH_PUBLIC_KEY:-}" ]; then
+  install -d -m 700 -o "$user" -g "$user" "$home/.ssh"
+  printf '%s\n' "$ORCA_SSH_PUBLIC_KEY" > "$home/.ssh/authorized_keys"
+  chown "$user:$user" "$home/.ssh/authorized_keys"
+  chmod 600 "$home/.ssh/authorized_keys"
+fi
+
+# Copy the host's current agent credentials in on every start (a private, writable copy,
+# so token refreshes inside the container never write to the host's files).
+copy_cred() { # copy_cred <src> <dest-dir> <dest-file>
+  [ -s "$1" ] || return 0
+  install -d -m 700 -o "$user" -g "$user" "$2"
+  install -m 600 -o "$user" -g "$user" "$1" "$2/$3"
+  echo "blood-dev-box: installed $2/$3 from host" >&2
+}
+copy_cred "$creds/claude/.credentials.json" "$home/.claude" .credentials.json
+copy_cred "$creds/codex/auth.json"          "$home/.codex"  auth.json
+copy_cred "$creds/git/id"                   "$home/.ssh"    git_id
+
+# Claude Code plugins: private writable copy of the host's, host paths rewritten to this home.
+if [ -d "$creds/claude-plugins" ]; then
+  install -d -m 700 -o "$user" -g "$user" "$home/.claude" "$home/.claude/plugins"
+  cp -a "$creds/claude-plugins/." "$home/.claude/plugins/"
+  if [ -n "${BLOOD_DEV_BOX_HOST_HOME:-}" ] && [ "$BLOOD_DEV_BOX_HOST_HOME" != "$home" ]; then
+    for f in installed_plugins.json known_marketplaces.json; do
+      [ -f "$home/.claude/plugins/$f" ] && sed -i "s#${BLOOD_DEV_BOX_HOST_HOME}/.claude/#${home}/.claude/#g" "$home/.claude/plugins/$f"
+    done
+  fi
+  chown -R "$user:$user" "$home/.claude/plugins"
+  echo "blood-dev-box: installed Claude plugins from host" >&2
+fi
+# Only plugin enablement and marketplaces come from the host settings.json.
+if [ -s "$creds/claude/settings.json" ]; then
+  dst="$home/.claude/settings.json"; [ -s "$dst" ] || echo '{}' > "$dst"
+  jq -s '.[0] + (.[1] | {enabledPlugins, extraKnownMarketplaces} | with_entries(select(.value != null)))' \
+    "$dst" "$creds/claude/settings.json" > "$dst.tmp" && mv "$dst.tmp" "$dst"
+  chown "$user:$user" "$dst"; chmod 600 "$dst"
+fi
+
+for d in "$home/.claude" "$home/.agents"; do [ -d "$d" ] && chown "$user:$user" "$d" || true; done
+
+# C++ code intelligence for Claude Code: the official clangd-lsp plugin (runs clangd from Debian).
+# After the host settings merge above, which replaces enabledPlugins. Non-fatal: sshd must still start.
+clangd_plugin=clangd-lsp@claude-plugins-official
+if ! grep -q "\"$clangd_plugin\"" "$home/.claude/plugins/installed_plugins.json" 2>/dev/null \
+   || ! jq -e --arg p "$clangd_plugin" '.enabledPlugins[$p] == true' "$home/.claude/settings.json" >/dev/null 2>&1; then
+  su - "$user" -c "claude plugin install $clangd_plugin --scope user || { claude plugin marketplace add anthropics/claude-plugins-official && claude plugin install $clangd_plugin --scope user; }" >&2 \
+    && echo "blood-dev-box: enabled Claude plugin $clangd_plugin" >&2 \
+    || echo "blood-dev-box: WARNING: could not install Claude plugin $clangd_plugin" >&2
+fi
+
+# Skip Claude Code's first-run onboarding screens.
+if [ ! -s "$home/.claude.json" ]; then
+  printf '{"hasCompletedOnboarding":true}\n' > "$home/.claude.json"
+  chown "$user:$user" "$home/.claude.json"; chmod 600 "$home/.claude.json"
+fi
+
+mkdir -p /run/sshd
+exec /usr/sbin/sshd -D -e
