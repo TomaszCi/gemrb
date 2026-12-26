@@ -2,7 +2,7 @@
 
 ## Purpose
 
-TBD - created by archiving change blood-ws-00-bootstrap. Update Purpose after archive.
+Defines how the C++ engine links and calls code written in Blood while the migration is in progress.
 
 ## Requirements
 

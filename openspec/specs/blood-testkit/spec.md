@@ -2,7 +2,7 @@
 
 ## Purpose
 
-TBD - created by archiving change blood-ws-00-bootstrap. Update Purpose after archive.
+Defines the helpers that the Blood tests of all GemRB packages share.
 
 ## Requirements
 

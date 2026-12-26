@@ -2,7 +2,7 @@
 
 ## Purpose
 
-TBD - created by archiving change blood-ws-00-bootstrap. Update Purpose after archive.
+Defines the trace, input recording and replay of the C++ engine, the oracle that the Blood engine is compared with.
 
 ## Requirements
 

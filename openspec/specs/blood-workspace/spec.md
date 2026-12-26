@@ -2,7 +2,7 @@
 
 ## Purpose
 
-TBD - created by archiving change blood-ws-00-bootstrap. Update Purpose after archive.
+Defines the Blood workspace that all ported GemRB modules live in: its location, toolchain version and packages.
 
 ## Requirements
 
