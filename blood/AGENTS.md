@@ -123,6 +123,7 @@ The modules reproduce C++, including its oddities, except for these defects:
 | D22 | `AddPathToSource` with a directory without BIF files replaces the first archive in `data/` by the directory, and loading from it crashes | nothing changes |
 | D23 | after `AddPathToSource` replaced an archive, a second call cannot replace it again | it can |
 | D24 | `IE_LUA_CLASS_ID` has no extension, so directories are searched for a file without one | the extension is `lua` |
+| D25 | a member of a SAV archive whose name is not UTF-8 is unpacked | the archive is refused |
 
 D1 also affects paths: `ResolveCase` in C++ takes `ä.txt` for a file `Ö.txt`. Blood does not, also in
 C++ with `USE_BLOOD`.
@@ -160,7 +161,7 @@ These headers have no counterpart. Use instead:
 | `Factory`, `FactoryObject` | a `Map` of the package that owns the objects |
 
 A `Resource` is linear, because it is a mapped file: read it through `reader()`, and close it. To test code that needs
-`Resources`, write a layer for it, as in `res_tests.blood`.
+`Resources`, write a layer for it that gives files with `Resource.open`, as in `res_tests.blood`.
 
 ## Trace and replay
 

@@ -52,6 +52,7 @@ or `std.sys.IoError`. The lookups never fail: like C++ they log the error and go
 
 ## Risks
 
+- Decompression has no size limit, as in C++. An archive made for it can fill the memory. Accepted, because the files are the user's own game.
 - Real commercial archives are not on this machine. The C++ code reads the same fixtures, which confirms their format.
 - If Blood cannot return a linear value from a service or keep a closure as planned, the names stay and the change is reported.
 

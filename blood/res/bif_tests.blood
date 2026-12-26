@@ -187,3 +187,106 @@ test "T101 archives with wrong bytes" {
         }
     }
 }
+
+/// An archive with a file and tiles for each locator. Each content is one byte, its index.
+priv fn archive_of(files: [u32], tile_sets: [u32]) -> Vec<u8> {
+    let w = gemrb.streams.Writer.new()
+    w.push_name(std.bytes.of_str(PLAIN), 8)
+    w.push_u32(files.len().to_u32())
+    w.push_u32(tile_sets.len().to_u32())
+    w.push_u32(20)
+    let data = (20 + files.len() * 16 + tile_sets.len() * 20).to_u32()
+    for i in 0..files.len() {
+        for value in [files[i], data + i.to_u32(), 1, 0x3F4] { w.push_u32(value) }
+    }
+    for i in 0..tile_sets.len() {
+        for value in [tile_sets[i], data + i.to_u32(), 1, 1, 0x3EB] { w.push_u32(value) }
+    }
+    for i in 0u8..8 { w.push_u8(i) }
+    w.into_vec()
+}
+
+test "T100 all bits of a locator" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let path = t.join("bits.bif")?
+        let cache = new_dir(t, "cache")?
+        // each one differs from the first in one bit, and bits outside of the mask do not count
+        let files: [u32; 4] = [0x1, 0x2001, 0x1001, 0x0]
+        let tile_sets: [u32; 4] = [0x4000, 0x84000, 0x44000, 0x0]
+        std.sys.Fs.write(path, archive_of(files, tile_sets))?
+        for i in 0u64..4 {
+            let want: Vec<u8> = [i.to_u8()]
+            for other in [0u32, 0x4000, 0x100000] {
+                assert bytes_of(open_member(path, cache, files[i] | other, ResType.TwoDa.format().key_type)?) == .Some(want.clone())
+            }
+            for other in [0u32, 0x3FFF, 0x100000] {
+                assert bytes_of(open_member(path, cache, tile_sets[i] | other, ResType.Tis.format().key_type)?) == .Some(want.clone())
+            }
+        }
+    }
+}
+
+/// The archive in each of its three forms.
+priv fn forms(plain: [u8]) -> [Vec<u8>; 3] {
+    let body = std.compress.deflate.deflate_zlib_level(plain, 9)
+    let member = std.bytes.Bytes.new()
+    member.push_u32_le(plain.len().to_u32())
+    member.push_u32_le(body.len().to_u32())
+    member.push_bytes(body)
+    let packed = std.bytes.Bytes.new()
+    packed.push_str("BIF V1.0")
+    packed.push_u32_le(1)
+    packed.push_byte(0)
+    packed.push_bytes(member.view_of())
+    let blocks = std.bytes.Bytes.new()
+    blocks.push_str("BIFCV1.0")
+    blocks.push_u32_le(plain.len().to_u32())
+    blocks.push_bytes(member.view_of())
+    [plain.to_vec(), packed.into_vec(), blocks.into_vec()]
+}
+
+/// True if the archive is refused as damaged. A missing member is not enough.
+priv fn is_refused(path: str, cache: str) -> bool needs { std.sys.Fs } {
+    try {
+        let _ = bytes_of(open_member(path, cache, FILE, ResType.TwoDa.format().key_type)?)
+        false
+    } catch {
+        BadArchive {} => true,
+        std.sys.IoError { .. } => false,
+    }
+}
+
+test "T101 wrong archives in each form" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let path = t.join("form.bif")?
+        let cache = new_dir(t, "cache")?
+        let plain = std.sys.Fs.read(game("data/plain.bif"))?
+        for form in forms(plain) {
+            std.sys.Fs.write_atomic(path, form)?
+            let good_cache = new_dir(t, "good")?
+            assert member(path, good_cache, FILE) == .Some(std.bytes.of_str("plain file"))
+            std.sys.Fs.remove_tree(good_cache)?
+        }
+        // the signature, both numbers of entries, their position, and the position and size of the file
+        let wrong: Vec<Vec<u8>> = [patched(patched(plain, 8, 0), 12, 0)]
+        for at in [0u64, 4, 8, 12, 16, 40, 44] { wrong.push(patched(plain, at, std.u32.MAX)) }
+        for bytes in wrong {
+            for form in forms(bytes) {
+                std.sys.Fs.write_atomic(path, form)?
+                assert is_refused(path, cache)
+                assert std.sys.Fs.list(cache)?.is_empty()
+            }
+        }
+        // a total size that is not the one of the content
+        let blocks = std.sys.Fs.read(game("cd1/data/blocks.bif"))?
+        for size in [0u32, 1, 1000, 2710, 2712, std.u32.MAX] {
+            std.sys.Fs.write_atomic(path, patched(blocks, 8, size))?
+            assert is_refused(path, cache)
+            assert std.sys.Fs.list(cache)?.is_empty()
+        }
+    }
+}

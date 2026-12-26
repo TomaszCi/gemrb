@@ -14,7 +14,7 @@ override directory or a member of an archive. They need the search order and the
 - Read and write SAV archives.
 - Fixtures for these formats, written with Python and zlib instead of Blood.
 - Test vectors of the KEY, BIF, SAV and directory code, printed by the C++ code.
-- Document the known differences D18 to D24, and what replaces the plugin classes, in `blood/AGENTS.md`.
+- Document the known differences D18 to D25, and what replaces the plugin classes, in `blood/AGENTS.md`.
 
 ## Known differences from C++
 
@@ -30,6 +30,7 @@ The vectors confirm by a run each one that has a defined result (T115).
 | D22 | `AddPathToSource` with a directory without BIF files replaces the first archive in `data/` by the directory, and crashes when one of its resources is loaded | nothing changes |
 | D23 | after `AddPathToSource` replaced an archive, a second call cannot replace it again | it can |
 | D24 | `IE_LUA_CLASS_ID` has no extension, so directories are searched for a file without one | the extension is `lua` |
+| D25 | a member of a SAV archive whose name is not UTF-8 is unpacked (read, not run) | the archive is refused |
 
 ## Out of scope
 
@@ -51,6 +52,7 @@ Answers of the user:
 - **Services:** only `Resources`. The sources are values in a `Vec`; BIF, SAV and zlib are functions, because
   each has one implementation. This deviates from `ws-03-resources.md`.
 - **A/B tests:** added after the first approval, as in WS-01 and WS-02. Only `blood_vectors` is compiled for them, on the kept build.
+- **SAV names that are not UTF-8:** refused (D25), found by the first review.
 - **C++ defects:** fixed only in Blood, as in WS-01 and WS-02.
 
 Planner defaults, not decided by the user:

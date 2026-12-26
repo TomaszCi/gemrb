@@ -17,6 +17,11 @@ pub linear struct Resource {
     priv part: Option<(u64, u64)> = .None
 }
 
+/// Opens a file under this name.
+pub fn Resource.open(path: str, name: str) -> Resource from {} needs { std.sys.Fs } fails { std.sys.IoError } {
+    Resource { file: gemrb.streams.open(path)?, name: name.clone() }
+}
+
 /// The name with its extension.
 pub fn Resource.name(r: Resource) -> str { r.name.clone() }
 
@@ -82,13 +87,49 @@ priv fn decompress(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } fails { Ba
                 r.skip(8)?
                 r.inflate(mut content)?
             }
+            if content.len() != size { fail BadArchive {} }
+        } else {
+            fail BadArchive {}
         }
+        // a damaged archive in the cache would hide the original, also after its repair
+        check_members(gemrb.streams.Reader.new(content))?
     } catch {
         gemrb.streams.OutOfBounds {} => fail BadArchive {},
         gemrb.streams.CacheError {} => fail BadArchive {},
+        BadArchive {} => fail BadArchive {},
     }
-    if !std.bytes.starts_with(content, PLAIN) { fail BadArchive {} }
     .Some(content)
+}
+
+/// Moves to the entries of the files, which those of the tile sets follow, and gives the number of both.
+priv fn read_header(mut r: gemrb.streams.Reader) -> (u64, u64) fails { gemrb.streams.OutOfBounds } {
+    if r.read(8)? != std.bytes.of_str(PLAIN) { fail gemrb.streams.OutOfBounds {} }
+    let files = r.read_u32()?.to_u64()
+    let tiles = r.read_u32()?.to_u64()
+    if files + tiles == 0 { fail gemrb.streams.OutOfBounds {} }
+    r.seek(r.read_u32()?.to_u64())?
+    if files * 16 + tiles * 20 > r.remaining() { fail gemrb.streams.OutOfBounds {} }
+    (files, tiles)
+}
+
+/// The locator, position and size of the next entry.
+priv fn read_entry(mut r: gemrb.streams.Reader, is_tiles: bool) -> (u32, u64, u64) fails { gemrb.streams.OutOfBounds } {
+    let locator = r.read_u32()?
+    let at = r.read_u32()?.to_u64()
+    let size = r.read_u32()?.to_u64()
+    if is_tiles { size *= r.read_u32()?.to_u64() }
+    r.skip(4)?
+    (locator, at, size)
+}
+
+/// Fails if a member is not completely in the archive.
+priv fn check_members(archive: gemrb.streams.Reader) fails { gemrb.streams.OutOfBounds } {
+    let r = archive
+    let (files, tiles) = read_header(mut r)?
+    for i in 0..files + tiles {
+        let (_, at, size) = read_entry(mut r, i >= files)?
+        let _ = r.slice(at, size)?
+    }
 }
 
 /// The position and size of a member.
@@ -96,22 +137,12 @@ priv fn find_member(archive: gemrb.streams.Reader, locator: u32, key_type: u16) 
     gemrb.streams.OutOfBounds
 } {
     let r = archive
-    if r.read(8)? != std.bytes.of_str(PLAIN) { fail gemrb.streams.OutOfBounds {} }
-    let files = r.read_u32()?.to_u64()
-    let tiles = r.read_u32()?.to_u64()
-    if files + tiles == 0 { fail gemrb.streams.OutOfBounds {} }
-    r.seek(r.read_u32()?.to_u64())?
-    // both tables are in the archive
-    if files * 16 + tiles * 20 > r.remaining() { fail gemrb.streams.OutOfBounds {} }
+    let (files, tiles) = read_header(mut r)?
     let is_tiles = key_type == ResType.Tis.format().key_type
     if is_tiles { r.skip(files.to_i64() * 16)? }
     let mask: u32 = if is_tiles { 0xFC000 } else { 0x3FFF }
     for _ in 0..if is_tiles { tiles } else { files } {
-        let found = r.read_u32()?
-        let at = r.read_u32()?.to_u64()
-        let size = r.read_u32()?.to_u64()
-        if is_tiles { size *= r.read_u32()?.to_u64() }
-        r.skip(4)?
+        let (found, at, size) = read_entry(mut r, is_tiles)?
         if (found & mask) == (locator & mask) {
             let _ = r.slice(at, size)?
             return .Some((at, size))

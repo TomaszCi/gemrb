@@ -24,6 +24,7 @@ archives with the rules of `KEYImporter`.
 - **GIVEN** an open KEY and a directory with another `Plain.bif`, one with `plain.bif`, an empty one and a missing one
 - **WHEN** a Blood test merges the empty and the missing one, then the one in another case, then the first, and then one more with `Plain.bif`
 - **THEN** the content of `Plain` stays after the first three (D22), and then comes from the first and from the last directory (D23), while other archives stay
+- **AND** a directory given in another case works, and so does an archive that the KEY file names with a separator at its start
 
 ### Requirement: R31 BIF archives
 The package SHALL read files and tile sets from archives with the signatures `BIFFV1  `, `BIF V1.0` and `BIFCV1.0`,
@@ -36,7 +37,7 @@ and MUST keep decompressed archives in the cache directory under their file name
 - **AND** the second load reads the cache: after the original is removed it still succeeds
 
 #### Scenario: T101 Damaged archives
-- **GIVEN** a KEY and archives of each form, cut off after every possible number of bytes, with an unknown signature, without entries, with an entry that goes past the end, with the highest numbers in the header, and with damaged zlib data
+- **GIVEN** a KEY and archives of each form, cut off after every possible number of bytes, with an unknown signature, without entries, with an entry that goes past the end, with the highest numbers in the header, with a total size that is not the one of the content, and with damaged zlib data
 - **WHEN** a Blood test opens each and loads a resource
 - **THEN** each gives a failure or no resource, none traps, none gives wrong bytes, and nothing stays in the cache directory (D18, D21)
 
@@ -55,6 +56,6 @@ The package SHALL unpack and write saved games with the format of `SAVImporter`.
 - **THEN** both give the same names and bytes, the names keep their case in the archive, and an archive without members is the 8 bytes `SAV V1.0`
 
 #### Scenario: T104 Damaged saved games
-- **GIVEN** a small SAV archive cut off after every possible number of bytes, with another signature, without members, with a name of length 0 and of the highest length, and with a name that contains directories
+- **GIVEN** a small SAV archive cut off after every possible number of bytes, with another signature, without members, with a name of length 0, of the highest length and one that is not UTF-8 (D25), and with a name that contains directories
 - **WHEN** a Blood test unpacks each
 - **THEN** all but the last and those cut exactly between two members fail without a trap, and the last is written inside the cache directory only
