@@ -22,4 +22,4 @@
 
 ## 4. User verification
 
-- [ ] 4.1 User verification
+- [x] 4.1 User verification
