@@ -20,7 +20,8 @@ like the C++ code, because later engine traces are compared with it draw by draw
 
 ## Known differences from C++
 
-Each defect was confirmed on 2026-12-26 with a throwaway C++ program linked to `gemrb_core`.
+D1 to D4 were confirmed on 2026-12-26 with a throwaway C++ program linked to `gemrb_core`.
+D5 and D6 were found by reading the code and confirmed by the vector generator.
 Blood has the correct behaviour. The C++ code keeps the defect.
 
 | Id | C++ behaviour, as observed | Blood behaviour |
@@ -29,6 +30,8 @@ Blood has the correct behaviour. The C++ code keeps the defect.
 | D2 | the main log level drops the more severe messages: at `ERROR`, `FATAL` is lost while `MESSAGE` and `DEBUG` are written | a level keeps itself and everything more severe |
 | D3 | `StringFromTLK` cuts text in wide encodings (GBK, BIG5, EUCKR, SJIS) to a multiple of `sizeof(wchar_t)`, 4 on Linux: GBK `C4 E3` gives "", `C4 E3 BA C3 61` loses the "a", `61 C4 E3 BA C3` gives "" | all bytes are decoded |
 | D4 | `LRUCache::Touch` on the only entry loses it for eviction: a cache of size 1 grew to 4 entries, and a cache of size 2 evicted the wrong entry and then read freed memory (AddressSanitizer) | the least recently used entry is evicted, and the size limit holds |
+| D5 | `PlotEllipse` of a region of 1 by 1 wraps the radius to 65535 and gives the points of a huge circle | all points are the one pixel of the region |
+| D6 | `FlipOrientation(S)` gives 16, the invalid orientation | S |
 
 No engine code calls `LRUCache::Touch` or `SetMainLogLevel` today; only tests set the main level.
 D1 affects file lookup of names with non-ASCII characters. D3 affects Chinese, Japanese and Korean games.
@@ -64,12 +67,13 @@ Answers of the user:
 - **Polygon oddities:** two are reproduced as in C++. `PointIn` checks only the first span of a
   row that starts left of the point, so the right arm of a "U" is outside, and `IntersectsRect`
   is false for a rectangle that encloses the polygon.
+- **Ellipse of 1 by 1 and flipped S:** the user chose the correct behaviour in Blood (D5, D6).
 - **Memory checks:** `blood test --guard` is the gate. `blood test --asan` cannot run in the
   development environment and is reported as not done.
 
 Planner defaults, not decided by the user:
 
-- C++ behaviour other than D1 to D4 is reproduced.
+- C++ behaviour other than D1 to D6 is reproduced.
 - Bounded draws follow libstdc++, the library of the Linux builds. Other C++ libraries may
   draw other numbers.
 - The generator gets its seed from the caller. Blood code does not read the clock for it.

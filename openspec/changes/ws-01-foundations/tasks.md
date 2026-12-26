@@ -1,16 +1,16 @@
 ## 1. E2E tests
 
-- [ ] 1.1 C++ vector generator and committed vectors (T59)
-- [ ] 1.2 Tests of 01a to 01d and of the bridge written, failing for the right reason
+- [x] 1.1 C++ vector generator and committed vectors (T59)
+- [x] 1.2 Tests of 01a to 01d and of the bridge written, failing for the right reason
 
 ## 2. Implementation
 
 - [ ] 2.1 01a strings, names, encodings, comparison (T16 to T27) and logging (T51 to T53)
-- [ ] 2.2 01b geometry, orientation, polygons (T32 to T39)
+- [ ] 2.2 01b geometry, orientation, polygons (T32 to T39, T60, T61)
 - [ ] 2.3 01c random numbers, hash, collections (T28 to T31, T40 to T47)
 - [ ] 2.4 01d constants (T48 to T50)
 - [ ] 2.5 Bridge under `USE_BLOOD` (T54 to T58)
-- [ ] 2.6 D1 to D4 and the replaced headers documented in `blood/AGENTS.md`
+- [ ] 2.6 D1 to D6 and the replaced headers documented in `blood/AGENTS.md`
 - [ ] 2.7 Whole suite of `design.md` green
 
 ## 3. Review

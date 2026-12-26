@@ -1,6 +1,6 @@
 ## Context
 
-See `proposal.md` for the known differences D1 to D4 and `migration/blood/ws-01-foundations.md`
+See `proposal.md` for the known differences D1 to D6 and `migration/blood/ws-01-foundations.md`
 for the source files. The random numbers were prototyped in Blood: draw 10000 of seed 5489 and
 12 bounded draws of seed 42 were equal to g++.
 
@@ -26,7 +26,7 @@ for the source files. The random numbers were prototyped in Blood: draw 10000 of
   new sources of `Test_blood_bridge`.
 - `blood/e2e/`: `Vectors.cpp`, `vectors_e2e.py`, `bridge_e2e.py`, `test_generate.py`, `Test_Bridge.cpp`.
 - `gemrb/tests/resources/foundations/`: the vectors, read through `gemrb.testkit`.
-- `blood/AGENTS.md`: the new exports, the table of D1 to D4, and the replacements:
+- `blood/AGENTS.md`: the new exports, the table of D1 to D6, and the replacements:
   `EnumFlags` becomes integer constants, `EnumIndex` an enum with `match` or a `Vec`, `Predicates` a
   closure parameter, `Callback` a message enum, `Holder` an owner with ids.
 
@@ -40,7 +40,7 @@ for the source files. The random numbers were prototyped in Blood: draw 10000 of
 
 The exports cannot fail, so they return the number of units, or -1 (unknown encoding), -2
 (malformed text), -3 (buffer too small). C++ sizes the buffers as it does today, so -3 means a bug
-and is logged like the others. D1, D2 and D4 are in code that the engine does not call in Blood, so
+and is logged like the others. D1, D2, D4, D5 and D6 are in code that the engine does not call in Blood, so
 they do not change either build.
 
 ## Decisions

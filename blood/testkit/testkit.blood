@@ -42,3 +42,89 @@ pub struct DemoGameUnavailable {}
 pub fn with_demo_game(_body: fn() -> ()) fails { DemoGameUnavailable } {
     fail DemoGameUnavailable {}
 }
+
+/// Pseudo-random test inputs (splitmix64), the same as Inputs in blood/e2e/Vectors.cpp.
+@derive(Copy)
+pub struct Inputs { priv state: u64 }
+
+pub fn Inputs.new(seed: u64) -> Inputs { Inputs { state: seed } }
+
+/// A number from lo to hi, both included.
+@overflow(wrap)
+pub fn Inputs.pick(mut inputs: Inputs, lo: i32, hi: i32) -> i32 {
+    inputs.state += 0x9E3779B97F4A7C15
+    let z = inputs.state
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EB
+    z = z ^ (z >> 31)
+    lo + (z % (hi - lo + 1).to_u64()).to_i32()
+}
+
+/// Lines to compare with the ones that the C++ code printed, see blood/e2e/Vectors.cpp.
+/// The files hold the first `head` lines of a section and a hash of every 100 lines.
+pub struct Vectors {
+    priv head: u64
+    priv lines: Vec<str>
+    priv count: u64
+    priv hash: std.hash.Fnv64
+}
+
+pub fn Vectors.new(head: u64 = 20) -> Vectors {
+    Vectors { head, lines: [], count: 0, hash: std.hash.Fnv64.new() }
+}
+
+pub fn Vectors.line(mut v: Vectors, text: str) {
+    if v.count < v.head { v.lines.push(text.clone()) }
+    v.hash.update(text)
+    v.hash.update("\n")
+    v.count += 1
+    if v.count % 100 == 0 { v.end_block() }
+}
+
+priv fn Vectors.end_block(mut v: Vectors) {
+    if v.head == std.u64.MAX { return }
+    v.lines.push("#${v.count} ${hex64(v.hash.finish())}")
+    v.hash = std.hash.Fnv64.new()
+}
+
+/// A hash as 16 hex digits, as in the vectors.
+pub fn hex64(hash: u64) -> str {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_u64_be(hash)
+    std.text.to_hex(bytes.into_vec())
+}
+
+/// The first line that differs from the section of the file, or .None.
+pub fn Vectors.difference(mut v: Vectors, file: str, section: str) -> Option<str> needs {
+    std.sys.Fs
+} fails { std.sys.IoError, std.Malformed, NotFound } {
+    if v.count % 100 != 0 { v.end_block() }
+    let want = section_lines(file, section)?
+    for i in 0..std.num.max(want.len(), v.lines.len()) {
+        let expected = want.get_cloned(i) ?? "nothing"
+        let got = v.lines.get_cloned(i) ?? "nothing"
+        if got != expected { return .Some("line ${i + 1}: got $got, C++ has $expected") }
+    }
+    .None
+}
+
+/// Fails the test with the first line that differs.
+pub fn Vectors.assert_equal(mut v: Vectors, file: str, section: str) needs {
+    std.sys.Fs
+    std.test.Asserts
+} fails { std.sys.IoError, std.Malformed, NotFound } {
+    if v.difference(file, section)? is .Some(text) { std.test.fail_msg("$section: $text") }
+}
+
+/// The lines of one section of a file in gemrb/tests/resources/foundations.
+pub fn section_lines(file: str, section: str) -> Vec<str> needs { std.sys.Fs } fails {
+    std.sys.IoError
+    std.Malformed
+    NotFound
+} {
+    let text = std.sys.Fs.read_text(fixture_path("foundations/$file"))?
+    let title = "[$section]\n"
+    let start = text.find(title)? + title.len()
+    let end = text.find_from("\n[", start) ?? (text.len() - 1)
+    text[start..end].lines()
+}

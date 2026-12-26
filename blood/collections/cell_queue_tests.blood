@@ -1,0 +1,167 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace gemrb.collections
+
+// T40: ported from gemrb/tests/core/Test_BucketPriorityQueue.cpp. The C++ tests tell the cells
+// apart by the x of a point, here the queue gives the cell itself.
+
+const TEST_CELLS: u64 = 65536
+
+priv fn assert_pops_each_once(mut queue: CellQueue, pushed: [u32]) needs { std.test.Asserts } {
+    let popped: Vec<u32> = []
+    while popped.len() < 4 * pushed.len() {
+        let .Some(cell) = queue.pop() else { break }
+        popped.push(cell)
+    }
+    std.test.assert_msg(queue.is_empty(), "the queue is empty")
+    popped.sort()
+    std.test.assert_msg(popped == pushed.to_vec(), "each cell comes out once")
+}
+
+priv fn push_same_cost(count: u32, cost: u32) needs { std.test.Asserts } fails { UnknownCell } {
+    let queue = CellQueue.new(TEST_CELLS)
+    let pushed: Vec<u32> = []
+    for i in 0..count {
+        queue.push(i, cost)?
+        pushed.push(i)
+    }
+    assert_pops_each_once(mut queue, pushed)
+}
+
+test "BucketPriorityQueueTest.SurvivesManySameCostPushes" {
+    push_same_cost(300, 5)?
+}
+
+test "BucketPriorityQueueTest.SurvivesManySameCostPushesAtScale" {
+    push_same_cost(3000, 42)?
+}
+
+test "BucketPriorityQueueTest.OverfullBucketDoesNotCorruptItsNeighbour" {
+    let queue = CellQueue.new(TEST_CELLS)
+    let pushed: Vec<u32> = []
+    for i in 0u32..400 {
+        queue.push(i, 0)?
+        pushed.push(i)
+    }
+    for i in 1000u32..1010 {
+        queue.push(i, 1024)?
+        pushed.push(i)
+    }
+    assert_pops_each_once(mut queue, pushed)
+}
+
+priv fn assert_cost_order(count: u32, largest: i32, seed: u64) needs { std.test.Asserts } fails {
+    UnknownCell
+} {
+    let queue = CellQueue.new(TEST_CELLS)
+    let inputs = gemrb.testkit.Inputs.new(seed)
+    let costs: Vec<u32> = []
+    for i in 0..count {
+        let cost = inputs.pick(0, largest).to_u32()
+        queue.push(i, cost)?
+        costs.push(cost)
+    }
+    let popped: Vec<u32> = []
+    while !queue.is_empty() {
+        let .Some(cell) = queue.pop() else { break }
+        popped.push(costs[cell.to_u64()])
+    }
+    costs.sort()
+    std.test.assert_msg(popped == costs, "pop gives the cheapest cell every time")
+}
+
+test "BucketPriorityQueueTest.PopsInExactCostOrder" {
+    assert_cost_order(20000, 400000, 20260317)?
+}
+
+test "BucketPriorityQueueTest.PopsInExactCostOrderUnderHeavyCollision" {
+    assert_cost_order(8000, 4095, 20260318)?
+}
+
+test "BucketPriorityQueueTest.SecondPushForACellMovesItRatherThanDuplicating" {
+    let queue = CellQueue.new(TEST_CELLS)
+    queue.push(1, 5000)?
+    queue.push(2, 6000)?
+    queue.push(3, 7000)?
+    // to a much lower bucket, and within the same bucket
+    queue.push(3, 100)?
+    queue.push(1, 4999)?
+    assert queue.pop() == .Some(3)
+    assert queue.pop() == .Some(1)
+    assert queue.pop() == .Some(2)
+    assert queue.is_empty()
+}
+
+test "BucketPriorityQueueTest.RepeatedDecreaseKeysDoNotConsumeStorage" {
+    let queue = CellQueue.new(TEST_CELLS)
+    let pushed: Vec<u32> = []
+    for cell in 0u32..50 {
+        queue.push(cell, 1000000)?
+        pushed.push(cell)
+    }
+    for round in 0u32..4000 {
+        for cell in 0u32..50 { queue.push(cell, 1000000 - round * 100 - cell)? }
+    }
+    assert_pops_each_once(mut queue, pushed)
+}
+
+test "BucketPriorityQueueTest.ClearFullyResetsAcrossSearches" {
+    let queue = CellQueue.new(TEST_CELLS)
+    for _round in 0..5 {
+        queue.clear()
+        assert queue.is_empty()
+        for i in 0u32..2000 { queue.push(i, i % 97 * 512)? }
+        let pops: u64 = 0
+        let last: u32 = 0
+        // the rest stays queued, so that the next clear has something to do
+        while pops < 666 {
+            let .Some(cell) = queue.pop() else { break }
+            let cost = cell % 97 * 512
+            assert cost >= last
+            last = cost
+            pops += 1
+        }
+        assert pops == 666
+    }
+}
+
+test "T41 equal costs come out in the C++ order" {
+    let queue = CellQueue.new(4096)
+    for i in 0u32..10 { queue.push(i, 100)? }
+    let ties: Vec<str> = []
+    while queue.pop() is .Some(cell) { ties.push("$cell") }
+    assert ties == ["8", "9", "4", "7", "6", "5", "0", "3", "2", "1"]
+
+    queue.clear()
+    let vectors = gemrb.testkit.Vectors.new(50)
+    let inputs = gemrb.testkit.Inputs.new(30)
+    for _i in 0..20000 {
+        if inputs.pick(0, 2) != 0 {
+            let cell = inputs.pick(0, 4095)
+            let cost = inputs.pick(0, 30) * 50
+            queue.push(cell.to_u32(), cost.to_u32())?
+            vectors.line("push $cell $cost")
+        } else if queue.pop() is .Some(cell) {
+            vectors.line("pop $cell")
+        } else {
+            vectors.line("empty")
+        }
+    }
+    provide { std.sys.SystemFs } {
+        assert ties == gemrb.testkit.section_lines("queue.txt", "ties")?
+        vectors.assert_equal("queue.txt", "mixed")?
+    }
+}
+
+test "T42 invalid use of the queue" {
+    let queue = CellQueue.new(4)
+    assert queue.pop() == .None
+    let refused = try queue.push(4, 1)
+    assert refused.is_err()
+    assert queue.is_empty()
+    assert queue.pop() == .None
+    queue.push(3, 1)?
+    assert queue.pop() == .Some(3)
+}

@@ -22,6 +22,18 @@ circles, ellipses and orientations of `Region.h`, `Geometry.h` and `Orientation.
 - **WHEN** a Blood test asks for the points (0, 0), (9, 9), (10, 9) and (-1, 0), and intersects it with the regions at (10, 0) and (9, 9) with the same size
 - **THEN** the first two points are inside and the others outside, and only the second region intersects, in the region at (9, 9) with size 1 by 1
 
+#### Scenario: T60 Ellipse of one pixel, unlike in C++ (D5)
+- **GIVEN** the regions at (7, 9) with size 1 by 1 and with size 2 by 2
+- **WHEN** a Blood test asks for the ellipse of each
+- **THEN** each has 8 points, all (7, 9) for the first and all (8, 10) for the second
+- **AND** the C++ vectors record more than 8 points for the first
+
+#### Scenario: T61 Mirrored south, unlike in C++ (D6)
+- **GIVEN** the 16 orientations
+- **WHEN** a Blood test mirrors each at the vertical axis
+- **THEN** S gives S, N gives N, SSW gives SSE, W gives E, and mirroring twice gives the first orientation for all 16
+- **AND** the C++ vectors record 16 for S
+
 ### Requirement: R15 Polygons
 The package SHALL answer point, rectangle and baseline questions about polygons like
 `Polygon.h`, and MUST refuse a polygon that C++ asserts against.

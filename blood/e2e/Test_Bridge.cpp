@@ -2,14 +2,117 @@
 //
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-// Scenario T3 of openspec/specs/blood-c-bridge. Links only gemrb_core, so the symbol comes from there.
+// Scenarios T3 and T55 to T57 of openspec/specs/blood-c-bridge.
+// Links only gemrb_core, so the symbols come from there.
 
 #include "gemrb_blood.h"
 
+#include "../../gemrb/tests/core/LiveGameFixture.h"
+#include "Strings/StringConversion.h"
+
+#include <cerrno>
+#include <chrono>
+#include <cstring>
 #include <gtest/gtest.h>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+using namespace GemRB;
 
 TEST(BloodBridgeTest, T3_CallsExportedBloodFunction)
 {
 	EXPECT_EQ(gemrb_blood_abi_version(), 1U);
 	EXPECT_EQ(blood_last_trap_code(), 0);
+}
+
+static int64_t Decode(const std::string& encoding, const std::string& bytes, std::vector<uint16_t>& units)
+{
+	auto data = [](const std::string& s) { return reinterpret_cast<const uint8_t*>(s.data()); };
+	const int64_t result = gemrb_blood_decode(data(encoding), encoding.size(), data(bytes), bytes.size(), units.data(), units.size());
+	EXPECT_EQ(blood_last_trap_code(), 0);
+	return result;
+}
+
+TEST(BloodBridgeTest, T55_ConvertsText)
+{
+	std::vector<uint16_t> units(8);
+	EXPECT_EQ(Decode("GBK", "\xC4\xE3\x61", units), 2);
+	EXPECT_EQ(units[0], 0x4F60);
+	EXPECT_EQ(units[1], 0x0061);
+	EXPECT_EQ(Decode("GBK", "\xC4", units), -2);
+	EXPECT_EQ(Decode("NOPE", "a", units), -1);
+	EXPECT_EQ(Decode("GBK", "", units), 0);
+
+	std::vector<uint16_t> one(1);
+	EXPECT_EQ(Decode("GBK", "\xC4\xE3\x61", one), -3);
+}
+
+struct Recorder : Logger::LogWriter {
+	std::mutex lock;
+	std::vector<Logger::LogMessage> messages;
+
+	Recorder()
+		: LogWriter(DEBUG) {}
+	void WriteLogMessage(const Logger::LogMessage& msg) override
+	{
+		std::lock_guard<std::mutex> guard(lock);
+		if (msg.owner == "String") messages.push_back(msg);
+	}
+	std::vector<Logger::LogMessage> Take()
+	{
+		// the messages are written by a thread
+		for (int i = 0; i < 100; ++i) {
+			std::this_thread::sleep_for(std::chrono::milliseconds(10));
+			std::lock_guard<std::mutex> guard(lock);
+			if (!messages.empty()) break;
+		}
+		std::this_thread::sleep_for(std::chrono::milliseconds(20));
+		std::lock_guard<std::mutex> guard(lock);
+		return std::move(messages);
+	}
+};
+
+class BloodTextTest : public LiveGameTest {};
+
+TEST_F(BloodTextTest, T56_WideTextIsComplete)
+{
+	const EncodingStruct saved = core->TLKEncoding;
+	core->TLKEncoding.encoding = "GBK";
+	core->TLKEncoding.widechar = true;
+	EXPECT_EQ(StringFromTLK(StringView("\xC4\xE3")), u"\u4F60");
+	EXPECT_EQ(StringFromTLK(StringView("\xC4\xE3\xBA\xC3\x61")), u"\u4F60\u597D\u0061");
+	EXPECT_EQ(StringFromTLK(StringView("\x61\xC4\xE3\xBA\xC3")), u"\u0061\u4F60\u597D");
+	core->TLKEncoding = saved;
+}
+
+TEST_F(BloodTextTest, T57_ConversionErrorsStayEmptyStrings)
+{
+	auto recorder = std::make_shared<Recorder>();
+	AddLogWriter(recorder);
+
+	auto expectError = [&](const std::string& encoding) {
+		SCOPED_TRACE(encoding);
+		const auto messages = recorder->Take();
+		ASSERT_EQ(messages.size(), size_t(1));
+		EXPECT_EQ(messages[0].level, ERROR);
+		EXPECT_NE(messages[0].message.find(encoding), std::string::npos) << messages[0].message;
+		// Only the C++ branch reports errno, so its text means that the engine did not call Blood.
+		for (int code : { EINVAL, EILSEQ, E2BIG }) {
+			EXPECT_EQ(messages[0].message.find(strerror(code)), std::string::npos) << messages[0].message;
+		}
+	};
+	EncodingStruct encoding;
+	encoding.encoding = "GBK";
+	EXPECT_TRUE(StringFromEncodedView(StringView("\xC4"), encoding).empty());
+	expectError("GBK");
+	encoding.encoding = "NOPE";
+	EXPECT_TRUE(StringFromEncodedView(StringView("a"), encoding).empty());
+	expectError("NOPE");
+	EXPECT_TRUE(RecodedStringFromWideStringBytes(u"\u0436", 2, "ISO-8859-1").empty());
+	expectError("ISO-8859-1");
+	const char16_t surrogate = 0xD800;
+	EXPECT_TRUE(RecodedStringFromWideStringBytes(&surrogate, 2, "UTF-8").empty());
+	expectError("UTF-8");
 }
