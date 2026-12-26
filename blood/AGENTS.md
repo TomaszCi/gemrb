@@ -26,8 +26,20 @@ blood check && blood lint && blood test
   not equal the name of a function in the package.
 - `gemrb.testkit` has `fixture_path`, which is relative to the repository root, and the hashes
   for bytes, pixels and PCM samples.
-- `blood/e2e/` holds the tests that run the C++ side. CTest runs them when `USE_BLOOD` or
-  `GEMRB_TRACE` is ON.
+- `blood/e2e/` holds the tests that run the C++ side. CTest runs the bridge and trace tests when
+  `USE_BLOOD` or `GEMRB_TRACE` is ON. Run the others from the repository root:
+
+  ```sh
+  python3 blood/ie/generate.py --check         # ie.blood is current, without --check it is written
+  python3 blood/e2e/test_generate.py
+  # a build without USE_BLOOD, after `cmake --build build/cpp --target blood_vectors`
+  python3 blood/e2e/vectors_e2e.py build/cpp/gemrb/blood_vectors
+  # both builds with GEMRB_TRACE=ON, the second one with USE_BLOOD=ON
+  xvfb-run -a python3 blood/e2e/bridge_e2e.py build/cpp/gemrb/gemrb build/cpp/gemrb/plugins \
+      build/blood/gemrb/gemrb build/blood/gemrb/plugins
+  # a build without both options and one with USE_BLOOD=ON
+  xvfb-run -a python3 blood/e2e/builds_e2e.py build/default build/blood
+  ```
 
 ## Calling Blood from C++
 
@@ -48,8 +60,53 @@ them into `gemrb_core`. To add a function:
 4. Include `gemrb_blood.h` in C++, inside `#ifdef USE_BLOOD` if the C++ code stays as well.
 5. Raise `abi_version` when an existing function changes its signature.
 
+The engine calls these functions with `USE_BLOOD`:
+
+| C function | Used by |
+|---|---|
+| `gemrb_blood_rng_seed`, `_rng_up_to`, `_rng_chance` | `RNG`, which owns the state of 313 words |
+| `gemrb_blood_murmur3_mix`, `_murmur3_finalize` | `MurmurHash3_32` |
+| `gemrb_blood_decode`, `_encode` | `StringConversion.cpp`; -1 is an unknown encoding, -2 malformed text, -3 a buffer that is too small |
+
+`gemrb.strings` converts encodings with iconv, through a C file. Its `decode` and `encode` need the
+service `Iconv`: call them inside `provide { gemrb.strings.Iconv } { ... }`, and write
+`Dep { name: "gemrb.strings", allow_ffi: true }` in the package.
+
 If a call traps, it returns 0. Check `blood_last_trap_code()` right after it, on the same thread.
 See `blood guide ffi`.
+
+## Differences from C++
+
+The modules reproduce C++, including its oddities, except for these defects:
+
+| | C++ | Blood |
+|---|---|---|
+| D1 | `UTF8_stricmp` treats all non-ASCII characters of equal width as equal | equal only if their lower case is equal |
+| D2 | the main log level drops the more severe messages | a level keeps itself and everything more severe |
+| D3 | `StringFromTLK` cuts text in wide encodings to a multiple of `sizeof(wchar_t)` | all bytes are decoded, also in C++ with `USE_BLOOD` |
+| D4 | `LRUCache::Touch` on the only entry loses it for eviction | the least recently used entry is evicted, and the size limit holds |
+| D5 | `PlotEllipse` of a region of 1 by 1 gives a huge circle | all points are the one pixel |
+| D6 | `FlipOrientation(S)` gives the invalid 16 | S |
+| D7 | text in CP1255 and CP1258 can lose its last character, and ISO-2022-JP its closing shift sequence | both are kept, also in C++ with `USE_BLOOD` |
+| D8 | `LRUCache::SetAt` of a key that exists evicts an entry first if the cache is full | nothing is evicted, and the first value stays |
+
+Where C++ has no defined result, single pixels or values can differ:
+
+- Polygons with more than 16 edges that cross one row: `std::sort` leaves the order of equal edges
+  open. Blood keeps them in the order of the corners.
+- Polygons with corners so far apart that C++ overflows: Blood calculates in 64 bits, and refuses
+  polygons that do not fit in `i32` with `InvalidPolygon`. `Polygon.intersects` cuts off a rectangle
+  at `i32.MAX`, where C++ wraps around. The methods of `Region` trap if a result does not fit.
+
+These headers have no counterpart. Use instead:
+
+| C++ | Blood |
+|---|---|
+| `EnumFlags.h` | integer constants and bit operators |
+| `EnumIndex.h` | an enum with `match`, or a `Vec` |
+| `Predicates.h` | a closure parameter |
+| `Callback.h` | an enum of messages |
+| `Holder.h` | one owner, and ids for everyone else |
 
 ## Trace and replay
 

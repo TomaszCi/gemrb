@@ -1,0 +1,90 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+/// Random numbers, equal to gemrb/core/RNG.h for the same seed and calls.
+/// The generator is mt19937_64, the ranges and chances are the ones of libstdc++.
+namespace gemrb.rng
+
+/// The upper bound is below the lower bound.
+@derive(Copy, Eq, Show)
+pub struct InvalidRange {}
+
+/// Words of a generator state: 312 of the generator and the position in them.
+pub const STATE_WORDS: u64 = 313
+
+const N: u64 = 312
+
+pub struct Rng { priv state: Vec<u64> }
+
+pub fn Rng.new(seed: u64) -> Rng {
+    let rng = Rng { state: Vec.filled<u64>(STATE_WORDS, 0) }
+    seed_state(mut rng.state, seed)
+    rng
+}
+
+/// The next 64 random bits.
+pub fn Rng.next(mut rng: Rng) -> u64 { draw(mut rng.state) }
+
+/// A number from lo to hi, both included. From 0 to a negative number it is the negated draw from 0 to -hi.
+@overflow(wrap)
+pub fn Rng.between(mut rng: Rng, lo: i64, hi: i64) -> i64 fails { InvalidRange } {
+    if lo == 0 && hi < 0 { return -draw_up_to(mut rng.state, (-hi).to_u64()).to_i64() }
+    if lo > hi { fail InvalidRange {} }
+    lo + draw_up_to(mut rng.state, (hi - lo).to_u64()).to_i64()
+}
+
+/// Like between, for the numbers that i64 cannot hold.
+pub fn Rng.between_u64(mut rng: Rng, lo: u64, hi: u64) -> u64 fails { InvalidRange } {
+    if lo > hi { fail InvalidRange {} }
+    lo + draw_up_to(mut rng.state, hi - lo)
+}
+
+/// True with the given probability, from 0 to 1.
+pub fn Rng.chance(mut rng: Rng, probability: f32) -> bool { draw_chance(mut rng.state, probability) }
+
+/// Fills a state of STATE_WORDS words. The functions on states serve the C interface.
+@overflow(wrap)
+pub fn seed_state(mut state: [u64], seed: u64) {
+    state[0] = seed
+    for i in 1..N { state[i] = 6364136223846793005 * (state[i - 1] ^ (state[i - 1] >> 62)) + i }
+    state[N] = N
+}
+
+pub fn draw(mut state: [u64]) -> u64 {
+    if state[N] == N {
+        for i in 0..N {
+            let x = (state[i] & 0xffffffff80000000) | (state[(i + 1) % N] & 0x7fffffff)
+            let odd: u64 = if x & 1 == 1 { 0xb5026f5aa96619e9 } else { 0 }
+            state[i] = state[(i + 156) % N] ^ (x >> 1) ^ odd
+        }
+        state[N] = 0
+    }
+    let y = state[state[N]]
+    state[N] += 1
+    y = y ^ ((y >> 29) & 0x5555555555555555)
+    y = y ^ ((y << 17) & 0x71d67fffeda60000)
+    y = y ^ ((y << 37) & 0xfff7eee000000000)
+    y ^ (y >> 43)
+}
+
+/// A number from 0 to `span`. For 0 it uses no random bits.
+@overflow(wrap)
+pub fn draw_up_to(mut state: [u64], span: u64) -> u64 {
+    if span == 0 { return 0 }
+    let x = draw(mut state)
+    if span == std.u64.MAX { return x }
+    // Lemire's method: the high half of the product, unless the low half would favour some numbers
+    let n = span + 1
+    if x * n < n {
+        let threshold = (0 - n) % n
+        while x * n < threshold { x = draw(mut state) }
+    }
+    std.u64.mul_hi(x, n)
+}
+
+pub fn draw_chance(mut state: [u64], probability: f32) -> bool {
+    let draw = draw(mut state).to_f64() / 18446744073709551616.0
+    // the largest draws round up to 1, which libstdc++ replaces by the number below it
+    std.num.min(draw, 0.99999999999999988898) < probability.to_f64()
+}

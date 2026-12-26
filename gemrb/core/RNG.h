@@ -11,8 +11,11 @@
 #include "Trace.h"
 
 #include <cassert>
+#include <cstdint>
 #include <limits>
-#include <random>
+#ifndef USE_BLOOD
+	#include <random>
+#endif
 #include <type_traits>
 
 namespace GemRB {
@@ -26,7 +29,16 @@ class GEM_EXPORT RNG {
 private:
 	RNG();
 
+#ifdef USE_BLOOD
+	// the state of gemrb.rng
+	uint64_t state[313];
+
+	// a number from 0 to span
+	uint64_t DrawUpTo(uint64_t span) noexcept;
+	bool DrawChance(float_t pct) noexcept;
+#else
 	std::mt19937_64 engine;
+#endif
 
 public:
 	static RNG& getInstance();
@@ -54,8 +66,13 @@ public:
 			assert(false);
 		}
 
+#ifdef USE_BLOOD
+		const uint64_t start = static_cast<uint64_t>(min);
+		NUM_T randomNum = static_cast<NUM_T>(start + DrawUpTo(static_cast<uint64_t>(max) - start));
+#else
 		std::uniform_int_distribution<NUM_T> distribution(min, max);
 		NUM_T randomNum = distribution(engine);
+#endif
 #ifdef GEMRB_TRACE
 		Trace::RandomDraw(static_cast<uint64_t>(randomNum));
 #endif
@@ -64,8 +81,12 @@ public:
 
 	bool randPct(float_t pct) noexcept
 	{
+#ifdef USE_BLOOD
+		const bool result = DrawChance(pct);
+#else
 		std::bernoulli_distribution distribution(pct);
 		const bool result = distribution(engine);
+#endif
 #ifdef GEMRB_TRACE
 		Trace::RandomDraw(result);
 #endif

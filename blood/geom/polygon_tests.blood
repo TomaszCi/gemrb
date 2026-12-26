@@ -1,0 +1,179 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace gemrb.geom
+
+priv fn square() -> Polygon fails { InvalidPolygon } {
+    Polygon.new([Point.new(0, 0), Point.new(10, 0), Point.new(10, 10), Point.new(0, 10)])?
+}
+
+test "T35 points in polygons" {
+    let p = square()?
+    assert p.contains(Point.new(0, 0))
+    assert p.contains(Point.new(5, 5))
+    assert p.contains(Point.new(9, 8))
+    assert !p.contains(Point.new(10, 5))
+    assert !p.contains(Point.new(5, 9))
+    assert !p.contains(Point.new(5, 10))
+    assert !p.contains(Point.new(-1, 5))
+
+    let u = Polygon.new([
+        Point.new(0, 0),
+        Point.new(10, 0),
+        Point.new(10, 20),
+        Point.new(20, 20),
+        Point.new(20, 0),
+        Point.new(30, 0),
+        Point.new(30, 30),
+        Point.new(0, 30),
+    ])?
+    assert u.contains(Point.new(5, 5))
+    assert u.contains(Point.new(15, 25))
+    assert !u.contains(Point.new(15, 5))
+    // inside, but C++ looks only at the first span of the row
+    assert !u.contains(Point.new(25, 5))
+
+    let crossed = Polygon.new([Point.new(0, 0), Point.new(20, 20), Point.new(20, 0), Point.new(0, 20)])?
+    assert crossed.contains(Point.new(2, 10))
+    assert crossed.contains(Point.new(10, 10))
+    assert crossed.contains(Point.new(18, 10))
+    assert !crossed.contains(Point.new(10, 3))
+    assert !crossed.contains(Point.new(10, 17))
+}
+
+test "T36 rectangles and polygons" {
+    let p = square()?
+    assert p.intersects(Region.new(5, 5, 2, 2))
+    assert p.intersects(Region.new(-5, 2, 30, 3))
+    assert !p.intersects(Region.new(20, 20, 5, 5))
+    // it encloses the polygon, which C++ does not see
+    assert !p.intersects(Region.new(-5, -5, 30, 30))
+    // the square has 9 rows, and C++ refuses a rectangle that ends with the last one
+    assert p.intersects(Region.new(-5, 2, 30, 6))
+    assert !p.intersects(Region.new(-5, 2, 30, 7))
+}
+
+/// Compares 100 polygons with C++, with their own bounds or with other ones.
+priv fn assert_polygons(prefix: str, seed: u64, bounded: bool) needs {
+    std.sys.Fs
+    std.test.Asserts
+} fails { InvalidPolygon, std.sys.IoError, std.Malformed, NotFound } {
+    let inside = gemrb.testkit.Vectors.new()
+    let touched = gemrb.testkit.Vectors.new()
+    let inputs = gemrb.testkit.Inputs.new(seed)
+    let rects = gemrb.testkit.Inputs.new(seed + 1)
+    for _i in 0..100 {
+        let corners: Vec<Point> = []
+        let title = "polygon"
+        for _j in 0..inputs.pick(3, 12) {
+            let x = inputs.pick(0, 60)
+            let p = Point { x, y: inputs.pick(0, 60) }
+            title.push(" ${show(p)}")
+            corners.push(p)
+        }
+        let polygon = if bounded {
+            Polygon.with_bounds(corners, any_region(mut inputs, 30, 1, 90))?
+        } else {
+            Polygon.new(corners)?
+        }
+        let box = polygon.bounds()
+        inside.line("$title = ${show_region(box)}")
+        for y in box.y - 1..=box.y + box.h + 1 {
+            let row = ""
+            for x in box.x - 1..=box.x + box.w + 1 {
+                row.push(if polygon.contains(Point { x, y }) { "1" } else { "0" })
+            }
+            inside.line(row)
+        }
+        for _j in 0..10 {
+            let r = any_region(mut rects, 60, 0, 40)
+            touched.line("${show_region(r)} = ${bit(polygon.intersects(r))}")
+        }
+    }
+    inside.assert_equal("polygons.txt", "${prefix}contains")?
+    touched.assert_equal("polygons.txt", "${prefix}intersects")?
+}
+
+test "T37 polygons equal C++" {
+    provide { std.sys.SystemFs } { assert_polygons("", 20, false)? }
+}
+
+test "T63 polygons with bounds from the file equal C++" {
+    provide { std.sys.SystemFs } { assert_polygons("bounded ", 22, true)? }
+}
+
+test "T64 far corners do not stop the program" {
+    let a = Point.new(-32768, -32768)
+    let b = Point.new(32767, -32768)
+    let c = Point.new(32767, 32767)
+    let d = Point.new(-32768, 32767)
+    assert Polygon.new([a, b, c, d])?.contains(Point.new(0, 0))
+    let _ = Polygon.new([a, c, b, d])?
+    let min = std.i32.MIN
+    let max = std.i32.MAX
+    let huge = try Polygon.new([Point.new(min, min), Point.new(max, min), Point.new(max, max)])
+    assert huge.is_err()
+    let bounds = Region.new(max - 2, 0, 10, 10)
+    let past_end = try Polygon.with_bounds([Point.new(0, 0), Point.new(9, 0), Point.new(9, 9)], bounds)
+    assert past_end.is_err()
+}
+
+test "T64 calculations with far points" {
+    let zero = Point.new(0, 0)
+    assert is_left(zero, Point.new(50000, 0), Point.new(0, 50000))
+    assert !is_collinear(zero, Point.new(65536, 0), Point.new(0, 65536))
+    let far = 2000000000
+    let crossing = segment_intersection(
+        Point.new(-far, -far),
+        Point.new(far, far),
+        Point.new(far, -far),
+        Point.new(-far, far),
+    )
+    assert crossing == .Some(zero)
+    // sums wrap around as in C++
+    let one = Point.new(1, 0)
+    let wrapped = Point.new(std.i32.MAX, 0).add(one)
+    assert wrapped.x == std.i32.MIN
+    assert wrapped.sub(one).x == std.i32.MAX
+}
+
+test "T64 a rectangle past the last coordinate" {
+    assert !square()?.intersects(Region.new(std.i32.MAX, 0, 5, 5))
+}
+
+test "T38 degenerate polygons are refused" {
+    let two = try Polygon.new([Point.new(0, 0), Point.new(1, 1)])
+    assert two.is_err()
+    let flat = try Polygon.new([Point.new(0, 0), Point.new(5, 0), Point.new(9, 0)])
+    assert flat.is_err()
+    let narrow = try Polygon.new([Point.new(0, 0), Point.new(0, 5), Point.new(0, 9)])
+    assert narrow.is_err()
+}
+
+test "T39 wall baseline" {
+    let ends: Vec<(Point, Point)> = [
+        (Point.new(20, 10), Point.new(0, 10)),
+        (Point.new(0, 10), Point.new(20, 10)),
+    ]
+    for pair in ends {
+        let corners: Vec<Point> = [Point.new(0, 0), Point.new(20, 0), Point.new(20, 20), Point.new(0, 20)]
+        let wall = Wall.new(Polygon.new(corners)?, WALL_BASELINE)
+        wall.set_baseline(pair.0, pair.1)
+        assert wall.is_behind(Point.new(10, 5))
+        assert !wall.is_behind(Point.new(10, 10))
+        assert !wall.is_behind(Point.new(10, 15))
+        wall.set_disabled(true)
+        assert !wall.is_behind(Point.new(10, 5))
+        assert !wall.is_behind(Point.new(10, 10))
+        assert !wall.is_behind(Point.new(10, 15))
+        wall.set_disabled(false)
+        assert wall.is_behind(Point.new(10, 5))
+    }
+}
+
+test "T39 a wall without a baseline is always in front" {
+    let wall = Wall.new(square()?, 0)
+    assert wall.is_behind(Point.new(5, 5))
+    assert wall.is_behind(Point.new(5, 500))
+}

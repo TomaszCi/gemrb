@@ -9,7 +9,7 @@ FIND_PROGRAM(BLOOD_EXECUTABLE blood HINTS "$ENV{HOME}/.blood/bin" REQUIRED)
 FUNCTION(LINK_BLOOD target)
 	SET(BLOOD_LIB "${CMAKE_BINARY_DIR}/libgemrb_blood.a")
 	SET(BLOOD_HEADER "${CMAKE_BINARY_DIR}/gemrb_blood.h")
-	FILE(GLOB_RECURSE BLOOD_SOURCES CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/blood/*.blood")
+	FILE(GLOB_RECURSE BLOOD_SOURCES CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/blood/*.blood" "${CMAKE_SOURCE_DIR}/blood/*.c")
 
 	ADD_CUSTOM_COMMAND(
 		OUTPUT "${BLOOD_LIB}" "${BLOOD_HEADER}"
@@ -19,7 +19,8 @@ FUNCTION(LINK_BLOOD target)
 		COMMENT "Building the Blood modules"
 		VERBATIM
 	)
-	TARGET_COMPILE_DEFINITIONS(${target} PRIVATE USE_BLOOD)
+	# public, because RNG.h depends on it and everything that uses the target compiles that header
+	TARGET_COMPILE_DEFINITIONS(${target} PUBLIC USE_BLOOD)
 	TARGET_SOURCES(${target} PRIVATE "${BLOOD_HEADER}")
 
 	IF(STATIC_LINK)
@@ -28,7 +29,7 @@ FUNCTION(LINK_BLOOD target)
 		# Not TARGET_LINK_LIBRARIES: its plain signature would also link a second copy
 		# of the Blood runtime into everything that uses the target.
 		SET_PROPERTY(TARGET ${target} APPEND PROPERTY LINK_LIBRARIES "${BLOOD_LIB}")
-		# Nothing in the engine calls Blood yet, so ask the linker to keep the bridge.
+		# Only the tests of the bridge call this function, so ask the linker to keep it.
 		# shortcut: GNU ld and lld only, macOS needs a leading underscore when it gets USE_BLOOD
 		SET_PROPERTY(TARGET ${target} APPEND PROPERTY LINK_OPTIONS "LINKER:--undefined=gemrb_blood_abi_version")
 	ENDIF()

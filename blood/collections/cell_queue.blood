@@ -1,0 +1,140 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+/// The open set of the path finder, with the pop order of BucketPriorityQueue.h.
+namespace gemrb.collections
+
+/// The cell is not on the map of the queue.
+@derive(Copy, Eq, Show)
+pub struct UnknownCell {}
+
+/// Costs per bucket, as a shift, and the number of buckets. The last bucket holds all higher costs.
+const COST_SHIFT: u32 = 6
+
+const BUCKETS: u64 = 208000
+
+/// Entries per chunk. The order of equal costs depends on it.
+const CHUNK: u64 = 4
+
+/// No chunk or no slot.
+const NONE: u32 = std.u32.MAX
+
+@derive(Copy)
+priv struct Queued { cell: u32, cost: u32 }
+
+@derive(Copy)
+priv struct Chunk { next: u32, fill: u32 }
+
+/// Each bucket has a chain of chunks, of which only the first one has free slots.
+pub struct CellQueue {
+    /// Slots of all chunks. Slot 4 * c is the first one of chunk c.
+    priv slots: Vec<Queued>
+    priv chunks: Vec<Chunk>
+    /// Chunks that no bucket uses.
+    priv free: Vec<u32>
+    /// First chunk of each bucket.
+    priv buckets: Vec<u32>
+    priv used: Bitmap
+    /// Slot of each cell.
+    priv slot_of: Vec<u32>
+    priv count: u64
+}
+
+/// A queue for the cells 0 to cells - 1.
+pub fn CellQueue.new(cells: u64) -> CellQueue {
+    CellQueue {
+        slots: [],
+        chunks: [],
+        free: [],
+        buckets: Vec.filled(BUCKETS, NONE),
+        used: new_bitmap(BUCKETS),
+        slot_of: Vec.filled(cells, NONE),
+        count: 0,
+    }
+}
+
+priv fn bucket_of(cost: u32) -> u64 { std.num.min((cost >> COST_SHIFT).to_u64(), BUCKETS - 1) }
+
+/// Adds the cell, or moves it if it is queued.
+pub fn CellQueue.push(mut queue: CellQueue, cell: u32, cost: u32) fails { UnknownCell } {
+    let at = cell.to_u64()
+    if at >= queue.slot_of.len() { fail UnknownCell {} }
+    let slot = queue.slot_of[at]
+    if slot != NONE {
+        if bucket_of(queue.slots[slot.to_u64()].cost) == bucket_of(cost) {
+            queue.slots[slot.to_u64()].cost = cost
+            return
+        }
+        queue.detach(slot.to_u64())
+    }
+    queue.attach(Queued { cell, cost })
+}
+
+/// Takes the cheapest cell.
+pub fn CellQueue.pop(mut queue: CellQueue) -> Option<u32> {
+    let .Some(bucket) = first_slot(queue.used) else { return .None }
+    let best = queue.buckets[bucket].to_u64() * CHUNK
+    let chunk = queue.buckets[bucket]
+    while chunk != NONE {
+        let first = chunk.to_u64() * CHUNK
+        for slot in first..first + queue.chunks[chunk.to_u64()].fill.to_u64() {
+            if queue.slots[slot].cost < queue.slots[best].cost { best = slot }
+        }
+        chunk = queue.chunks[chunk.to_u64()].next
+    }
+    let cell = queue.slots[best].cell
+    queue.detach(best)
+    .Some(cell)
+}
+
+pub fn CellQueue.is_empty(queue: CellQueue) -> bool { queue.count == 0 }
+
+pub fn CellQueue.clear(mut queue: CellQueue) {
+    while first_slot(queue.used) is .Some(bucket) {
+        // the last entry of a bucket goes without moving another one
+        let head = queue.buckets[bucket].to_u64()
+        queue.detach(head * CHUNK + queue.chunks[head].fill.to_u64() - 1)
+    }
+}
+
+/// Appends to the first chunk of the bucket, or to a new one in front of it.
+priv fn CellQueue.attach(mut queue: CellQueue, entry: Queued) {
+    let bucket = bucket_of(entry.cost)
+    let head = queue.buckets[bucket]
+    if head == NONE || queue.chunks[head.to_u64()].fill.to_u64() == CHUNK {
+        let fresh = queue.free.try_pop() ?? queue.chunks.len().to_u32()
+        if fresh.to_u64() == queue.chunks.len() {
+            queue.chunks.push(Chunk { next: NONE, fill: 0 })
+            for _i in 0..CHUNK { queue.slots.push(entry) }
+        }
+        queue.chunks[fresh.to_u64()] = Chunk { next: head, fill: 0 }
+        queue.buckets[bucket] = fresh
+        set_slot(mut queue.used, bucket)
+        head = fresh
+    }
+    let slot = head.to_u64() * CHUNK + queue.chunks[head.to_u64()].fill.to_u64()
+    queue.chunks[head.to_u64()].fill += 1
+    queue.slots[slot] = entry
+    queue.slot_of[entry.cell.to_u64()] = slot.to_u32()
+    queue.count += 1
+}
+
+/// Removes an entry. The last entry of the first chunk of its bucket takes its slot.
+priv fn CellQueue.detach(mut queue: CellQueue, slot: u64) {
+    let entry = queue.slots[slot]
+    let bucket = bucket_of(entry.cost)
+    let head = queue.buckets[bucket].to_u64()
+    queue.chunks[head].fill -= 1
+    let fill = queue.chunks[head].fill
+    let last = queue.slots[head * CHUNK + fill.to_u64()]
+    queue.slots[slot] = last
+    queue.slot_of[last.cell.to_u64()] = slot.to_u32()
+    queue.slot_of[entry.cell.to_u64()] = NONE
+    if fill == 0 {
+        queue.buckets[bucket] = queue.chunks[head].next
+        queue.free.push(head.to_u32())
+        if queue.buckets[bucket] == NONE { reset_slot(mut queue.used, bucket) }
+    }
+    queue.count -= 1
+}
