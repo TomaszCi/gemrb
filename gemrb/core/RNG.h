@@ -8,6 +8,7 @@
 #include "exports.h"
 
 #include "Region.h"
+#include "Trace.h"
 
 #include <cassert>
 #include <limits>
@@ -55,13 +56,20 @@ public:
 
 		std::uniform_int_distribution<NUM_T> distribution(min, max);
 		NUM_T randomNum = distribution(engine);
+#ifdef GEMRB_TRACE
+		Trace::RandomDraw(static_cast<uint64_t>(randomNum));
+#endif
 		return signum * randomNum;
 	}
 
 	bool randPct(float_t pct) noexcept
 	{
 		std::bernoulli_distribution distribution(pct);
-		return distribution(engine);
+		const bool result = distribution(engine);
+#ifdef GEMRB_TRACE
+		Trace::RandomDraw(result);
+#endif
+		return result;
 	}
 };
 

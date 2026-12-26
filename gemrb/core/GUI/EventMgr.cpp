@@ -174,6 +174,10 @@ bool EventMgr::ControllerButtonState(EventButton btn)
 
 void EventMgr::DispatchEvent(Event&& e) const
 {
+#ifdef GEMRB_TRACE
+	if (!Trace::AcceptEvent(e)) return;
+#endif
+
 	if (TouchInputEnabled == false && Event::EventMaskFromType(e.type) & Event::AllTouchMask) {
 		return;
 	}

@@ -18,6 +18,7 @@
 
 #include "EnumFlags.h"
 #include "Region.h"
+#include "Trace.h"
 
 #include "Streams/DataStream.h"
 
@@ -160,6 +161,10 @@ GEM_EXPORT bool Schedule(ieDword schedule, ieDword time);
 using tick_t = unsigned long; // milliseconds
 inline tick_t GetMilliseconds()
 {
+#ifdef GEMRB_TRACE
+	const tick_t traceTime = Trace::Clock();
+	if (traceTime) return traceTime;
+#endif
 	using namespace std::chrono;
 	return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
 }

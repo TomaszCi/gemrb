@@ -357,6 +357,9 @@ public:
 	void AddAction(Holder<Action> aC);
 	void AddActionInFront(Holder<Action> aC);
 	Holder<Action> GetCurrentAction() const { return CurrentAction; }
+#ifdef GEMRB_TRACE
+	const std::list<Holder<Action>>& GetActionQueue() const { return actionQueue; }
+#endif
 	Holder<Action> GetNextAction() const;
 	Holder<Action> PopNextAction();
 	void ClearActions(int skipFlags = 0);

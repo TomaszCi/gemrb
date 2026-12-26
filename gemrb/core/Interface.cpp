@@ -36,6 +36,7 @@
 #include "ScriptedAnimation.h"
 #include "SymbolMgr.h"
 #include "TileMap.h"
+#include "Trace.h"
 #include "WorldMapMgr.h"
 
 #include "GUI/EventMgr.h"
@@ -284,6 +285,10 @@ Interface::Interface(CoreSettings&& cfg)
 	Log(MESSAGE, "Core", "GemRB core version v" VERSION_GEMRB " loading ...");
 
 	core = this;
+
+#ifdef GEMRB_TRACE
+	Trace::Init();
+#endif
 
 	SetDebugMode(DebugMode(config.debugMode));
 
@@ -1077,7 +1082,14 @@ void Interface::Main()
 			fps->Print(fpsRgn, String(fpsstring), IE_FONT_ALIGN_MIDDLE | IE_FONT_SINGLE_LINE, { ColorWhite, ColorBlack });
 		}
 
-	} while (VideoDriver->SwapBuffers(config.CapFPS) == GEM_OK && !(QuitFlag & QF_KILL));
+	} while (VideoDriver->SwapBuffers(config.CapFPS) == GEM_OK && !(QuitFlag & QF_KILL)
+#ifdef GEMRB_TRACE
+		 && Trace::NextFrame()
+#endif
+	);
+#ifdef GEMRB_TRACE
+	Trace::Finish();
+#endif
 	QuitGame(0);
 }
 
@@ -1909,6 +1921,9 @@ void Interface::GameLoop(void)
 		if (do_update) {
 			// the game object will run the area scripts as well
 			game->UpdateScripts();
+#ifdef GEMRB_TRACE
+			Trace::Tick(*game);
+#endif
 		}
 	}
 }
@@ -1988,6 +2003,10 @@ const std::unique_ptr<SaveGameIterator>& Interface::GetSaveGameIterator() const
 
 void Interface::AskAndExit()
 {
+#ifdef GEMRB_TRACE
+	Trace::RecordClose();
+#endif
+
 	// if askExit is 1 then we are trying to quit a second time and should instantly do so
 	ieDword askExit = vars.Get("AskAndExit", 0);
 

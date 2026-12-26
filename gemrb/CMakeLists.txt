@@ -249,4 +249,17 @@ IF (BUILD_TESTING)
     COMMAND ${CMAKE_COMMAND} -E make_directory $<TARGET_FILE_DIR:gemrb_core>/tests/resources
       && ${CMAKE_COMMAND} -E copy_directory ${CMAKE_SOURCE_DIR}/gemrb/tests/resources $<TARGET_FILE_DIR:gemrb_core>/tests/resources
   )
+
+  IF(USE_BLOOD)
+    ADD_EXECUTABLE(Test_blood_bridge ${CMAKE_SOURCE_DIR}/blood/e2e/Test_Bridge.cpp)
+    TARGET_LINK_LIBRARIES(Test_blood_bridge GTest::gtest GTest::gtest_main gemrb_core)
+    ADD_TEST(NAME Test_blood_bridge COMMAND Test_blood_bridge)
+  ENDIF()
+
+  IF(GEMRB_TRACE)
+    FIND_PACKAGE(Python3 REQUIRED COMPONENTS Interpreter)
+    ADD_TEST(NAME Test_trace COMMAND Python3::Interpreter ${CMAKE_SOURCE_DIR}/blood/e2e/trace_e2e.py
+      $<TARGET_FILE:gemrb> $<TARGET_FILE_DIR:GUIScript>
+    )
+  ENDIF()
 ENDIF()
