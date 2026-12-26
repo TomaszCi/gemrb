@@ -41,6 +41,11 @@ wait_ssh "$port"
 log "ssh ready on 127.0.0.1:$port"
 setup_git_remote_access "$port"
 setup_github_access "$port"
+# Commits made in the container use the host's git identity.
+for k in user.name user.email; do
+  v="$(git -C "$repo_dir" config "$k")" || { log "WARNING: git $k is not set on the host"; continue; }
+  ssh_run "$port" "$(printf 'git config --global %q %q' "$k" "$v")" >&2
+done
 
 # Seed the repo at projectRoot (Orca creates its worktree from it).
 ssh_run "$port" "$(printf 'set -e; mkdir -p %q; cd %q; [ -d .git ] || git init -q; git config receive.denyCurrentBranch ignore' "$project_root" "$project_root")" >&2

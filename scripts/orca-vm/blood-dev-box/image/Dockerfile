@@ -78,6 +78,11 @@ RUN printf '%s\n' \
  && printf '%s\n' \
       'export PATH="$HOME/.blood/bin:$HOME/.local/bin:$PATH" LANG=en_US.UTF-8' > /etc/profile.d/blood-dev-box.sh
 
+# GemRB's CMake configure installs admin/pre-commit, which needs `python` and clang-format.
+RUN apt-get update \
+ && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends clang-format python-is-python3 \
+ && rm -rf /var/lib/apt/lists/*
+
 # sshd: key-only, no root. Host keys are generated per container by the entrypoint.
 RUN printf '%s\n' \
       'PasswordAuthentication no' \
