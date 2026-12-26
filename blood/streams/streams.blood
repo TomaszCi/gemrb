@@ -2,5 +2,227 @@
 //
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-/// Data streams and the virtual file system. Filled by WS-02.
+/// Data streams and the virtual file system.
 namespace gemrb.streams
+
+/// The bytes are not all inside the data. The position did not change.
+@derive(Copy, Eq, Show)
+pub struct OutOfBounds {}
+
+const KEY: [u8; 64] = b"\x88\xa8\x8f\xba\x8a\xd3\xb9\xf5\xed\xb1\xcf\xea\xaa\xe4\xb5\xfb\xeb\x82\xf9\x90\xca\xc9\xb5\xe7\xdc\x8e\xb7\xac\xee\xf7\xe0\xca\x8e\xea\xca\x80\xce\xc5\xad\xb7\xc4\xd0\x84\x93\xd5\xf0\xeb\xc8\xb4\x9d\xcc\xaf\xa5\x95\xba\x99\x87\xd2\x9d\xe3\x91\xba\x90\xca"
+
+/// Applies the XOR encryption of the Infinity Engine to bytes from `position` of the data.
+pub fn decrypt(mut bytes: [u8], position: u64) {
+    for i in 0..bytes.len() { bytes[i] = bytes[i] ^ KEY[((position & 63) + i) & 63] }
+}
+
+/// A position in borrowed bytes. A copy has its own position.
+@derive(Copy)
+pub struct Reader {
+    priv data: [u8]
+    /// 2 if the data starts with the mark of encrypted data.
+    priv start: u64
+    priv pos: u64
+    /// Where the data starts in the encrypted data.
+    priv key: u64
+    priv encrypted: bool
+    priv big_endian: bool
+}
+
+pub fn Reader.new(bytes: [u8]) -> Reader {
+    Reader { data: bytes, start: 0, pos: 0, key: 0, encrypted: false, big_endian: false }
+}
+
+pub fn Reader.size(r: Reader) -> u64 { r.data.len() - r.start }
+
+pub fn Reader.position(r: Reader) -> u64 { r.pos }
+
+pub fn Reader.remaining(r: Reader) -> u64 { r.size() - r.pos }
+
+pub fn Reader.set_big_endian(mut r: Reader, big_endian: bool) { r.big_endian = big_endian }
+
+pub fn Reader.seek(mut r: Reader, at: u64) fails { OutOfBounds } {
+    if at > r.size() { fail OutOfBounds {} }
+    r.pos = at
+}
+
+/// Moves the position forwards, or backwards if the offset is negative.
+pub fn Reader.skip(mut r: Reader, offset: i64) fails { OutOfBounds } {
+    // the smallest i64 has no positive counterpart, and no data is that long
+    if offset < -std.i64.MAX { fail OutOfBounds {} }
+    if offset >= 0 {
+        let _ = r.claim(offset.to_u64())?
+        return
+    }
+    let back = (-offset).to_u64()
+    if back > r.pos { fail OutOfBounds {} }
+    r.pos -= back
+}
+
+/// True if the data is encrypted. Moves to the start, which is behind the mark of encrypted data.
+pub fn Reader.check_encrypted(mut r: Reader) -> bool {
+    r.pos = 0
+    if !r.encrypted && r.size() >= 2 && r.data[0] == 0xFF && r.data[1] == 0xFF {
+        r.start = 2
+        r.encrypted = true
+    }
+    r.encrypted
+}
+
+/// Moves behind the next bytes and gives their position.
+priv fn Reader.claim(mut r: Reader, count: u64) -> u64 fails { OutOfBounds } {
+    if count > r.remaining() { fail OutOfBounds {} }
+    let at = r.pos
+    r.pos += count
+    at
+}
+
+pub fn Reader.read_into(mut r: Reader, mut out: [u8]) fails { OutOfBounds } {
+    let at = r.claim(out.len())?
+    for i in 0..out.len() { out[i] = r.data[r.start + at + i] }
+    if r.encrypted { decrypt(mut out, r.key + at) }
+}
+
+pub fn Reader.read(mut r: Reader, count: u64) -> Vec<u8> fails { OutOfBounds } {
+    if count > r.remaining() { fail OutOfBounds {} }
+    let out = std.Vec.zeroed_u8(count)
+    r.read_into(mut out)?
+    out
+}
+
+priv fn Reader.number(mut r: Reader, size: u64) -> u64 fails { OutOfBounds } {
+    let buffer: [u8; 4] = [0; 4]
+    r.read_into(mut buffer[..size])?
+    let value: u64 = 0
+    for i in 0..size {
+        let byte = if r.big_endian { buffer[i] } else { buffer[size - 1 - i] }
+        value = (value << 8) | byte.to_u64()
+    }
+    value
+}
+
+pub fn Reader.read_u8(mut r: Reader) -> u8 fails { OutOfBounds } { r.number(1)?.to_u8() }
+
+pub fn Reader.read_u16(mut r: Reader) -> u16 fails { OutOfBounds } { r.number(2)?.to_u16() }
+
+pub fn Reader.read_u32(mut r: Reader) -> u32 fails { OutOfBounds } { r.number(4)?.to_u32() }
+
+/// The two's complement value of a number.
+priv fn Reader.signed(mut r: Reader, size: u64) -> i64 fails { OutOfBounds } {
+    let value = r.number(size)?.to_i64()
+    let limit: i64 = 1 << (size.to_i64() * 8 - 1)
+    if value < limit { value } else { value - 2 * limit }
+}
+
+pub fn Reader.read_i8(mut r: Reader) -> i8 fails { OutOfBounds } { r.signed(1)?.to_i8() }
+
+pub fn Reader.read_i16(mut r: Reader) -> i16 fails { OutOfBounds } { r.signed(2)?.to_i16() }
+
+pub fn Reader.read_i32(mut r: Reader) -> i32 fails { OutOfBounds } { r.signed(4)?.to_i32() }
+
+/// A point of two signed 16 bit numbers.
+pub fn Reader.read_point(mut r: Reader) -> gemrb.geom.Point fails { OutOfBounds } {
+    if r.remaining() < 4 { fail OutOfBounds {} }
+    gemrb.geom.Point.new(r.read_i16()?.to_i32(), r.read_i16()?.to_i32())
+}
+
+/// A size of two unsigned 16 bit numbers.
+pub fn Reader.read_size(mut r: Reader) -> gemrb.geom.Size fails { OutOfBounds } {
+    if r.remaining() < 4 { fail OutOfBounds {} }
+    gemrb.geom.Size { w: r.read_u16()?.to_i32(), h: r.read_u16()?.to_i32() }
+}
+
+/// A region as its origin and size.
+pub fn Reader.read_region(mut r: Reader) -> gemrb.geom.Region fails { OutOfBounds } {
+    if r.remaining() < 8 { fail OutOfBounds {} }
+    let origin = r.read_point()?
+    let size = r.read_size()?
+    gemrb.geom.Region.new(origin.x, origin.y, size.w, size.h)
+}
+
+/// A region as its origin and its opposite corner.
+pub fn Reader.read_region_as_points(mut r: Reader) -> gemrb.geom.Region fails { OutOfBounds } {
+    let points = r.read_region()?
+    gemrb.geom.Region.new(points.x, points.y, points.w - points.x, points.h - points.y)
+}
+
+/// A field of that many bytes, up to its first zero byte and without white space at the end.
+pub fn Reader.read_name(mut r: Reader, count: u64) -> Vec<u8> fails { OutOfBounds } {
+    let name = r.read(count)?
+    let end = std.bytes.find_byte(name, 0, count, 0)
+    while end > 0 && std.bytes.of_str(gemrb.strings.WHITESPACE).contains(name[end - 1]) { end -= 1 }
+    name.truncate(end)
+    name
+}
+
+/// The next line without its end, with spaces for tabs, or `.None` at the end of the data.
+/// It stops after `limit` - 1 bytes, line end included. 0 is no limit.
+pub fn Reader.read_line(mut r: Reader, limit: u64 = 0) -> Option<Vec<u8>> {
+    if r.remaining() == 0 { return .None }
+    let line: Vec<u8> = []
+    let start = r.pos
+    while limit == 0 || r.pos - start < limit - 1 {
+        let byte = r.read_u8() ?? '\n'
+        if byte == '\n' { break }
+        if byte == '\r' {
+            let next = r
+            if (next.read_u8() ?? 0) == '\n' { r.pos += 1 }
+            break
+        }
+        line.push(if byte == '\t' { ' ' } else { byte })
+    }
+    .Some(line)
+}
+
+/// A reader of `count` bytes at `at`, which shares the bytes. It is little-endian.
+pub fn Reader.slice(r: Reader, at: u64, count: u64) -> Reader fails { OutOfBounds } {
+    if at > r.size() || count > r.size() - at { fail OutOfBounds {} }
+    let from = r.start + at
+    Reader { data: r.data[from..from + count], start: 0, pos: 0, key: r.key + at, encrypted: r.encrypted, big_endian: false }
+}
+
+/// A file mapped into memory.
+pub linear struct File { priv map: std.ReadMap }
+
+pub fn open(path: str) -> File needs { std.sys.Fs } fails { std.sys.IoError } {
+    File { map: std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))? }
+}
+
+pub fn File.reader(file: File) -> Reader { Reader.new(file.map.view_of()) }
+
+pub fn File.close(move file: File) {
+    let File { map } = file
+    // unmapping fails only for an invalid address
+    std.ReadMap.close(move map) ?? ()
+}
+
+/// Little-endian game data to write.
+pub struct Writer { priv bytes: std.bytes.Bytes }
+
+pub fn Writer.new() -> Writer { Writer { bytes: std.bytes.Bytes.new() } }
+
+pub fn Writer.push_u8(mut w: Writer, value: u8) { w.bytes.push_byte(value) }
+
+pub fn Writer.push_u16(mut w: Writer, value: u16) { w.bytes.push_u16_le(value) }
+
+pub fn Writer.push_u32(mut w: Writer, value: u32) { w.bytes.push_u32_le(value) }
+
+/// The low 16 bits of both coordinates.
+pub fn Writer.push_point(mut w: Writer, p: gemrb.geom.Point) {
+    w.push_u16((p.x.to_i64() & 0xffff).to_u16())
+    w.push_u16((p.y.to_i64() & 0xffff).to_u16())
+}
+
+/// Zero bytes.
+pub fn Writer.push_filling(mut w: Writer, count: u64) { w.bytes.resize(w.bytes.len() + count, 0) }
+
+/// A field of `count` bytes: the name, cut or filled up with zero bytes.
+pub fn Writer.push_name(mut w: Writer, name: [u8], count: u64) {
+    let used = std.num.min(name.len(), count)
+    w.bytes.push_bytes(name[..used])
+    w.push_filling(count - used)
+}
+
+pub fn Writer.view_of(w: Writer) -> [u8] { w.bytes.view_of() }
+
+pub fn Writer.into_vec(move w: Writer) -> Vec<u8> { w.bytes.into_vec() }

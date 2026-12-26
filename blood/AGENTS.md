@@ -82,6 +82,8 @@ The engine calls these functions with `USE_BLOOD`:
 | `gemrb_blood_rng_seed`, `_rng_up_to`, `_rng_chance` | `RNG`, which owns the state of 313 words |
 | `gemrb_blood_murmur3_mix`, `_murmur3_finalize` | `MurmurHash3_32` |
 | `gemrb_blood_decode`, `_encode` | `StringConversion.cpp`; -1 is an unknown encoding, -2 malformed text, -3 a buffer that is too small |
+| `gemrb_blood_stream_decrypt` | `DataStream::ReadDecrypted` |
+| `gemrb_blood_fix_path`, `_resolve_case` | `FixPath` and `ResolveCase` in `VFS.cpp`; -2 is a path that is not UTF-8, whose case stays, -3 a buffer that is too small |
 
 `gemrb.strings` converts encodings with iconv, through a C file. Its `decode` and `encode` need the
 service `Iconv`: call them inside `provide { gemrb.strings.Iconv } { ... }`, and write
@@ -104,6 +106,18 @@ The modules reproduce C++, including its oddities, except for these defects:
 | D6 | `FlipOrientation(S)` gives the invalid 16 | S |
 | D7 | text in CP1255 and CP1258 can lose its last character, and ISO-2022-JP its closing shift sequence | both are kept, also in C++ with `USE_BLOOD` |
 | D8 | `LRUCache::SetAt` of a key that exists evicts an entry first if the cache is full | nothing is evicted, and the first value stays |
+| D9 | `FixPath` loses text if a path has doubled separators and one at its end: `a//b//c/` gives `a/b` | `a/b/c`, also in C++ with `USE_BLOOD` |
+| D10 | `FixPath("/")` gives an empty path | `/`, also in C++ with `USE_BLOOD` |
+| D11 | `ReadLine` never gets past a CR that is the last byte | the CR ends the line |
+| D12 | `Seek` in an encrypted `FileStream` is off by 2 bytes | the position is right, as in a mapped file |
+| D13 | a clone of an encrypted stream, and a second `CheckEncrypted`, lose the decryption | both keep it |
+| D14 | a failed decompression leaves a partial file in the cache, which is used later | nothing is written |
+| D15 | a failed seek leaves the position past the end | the position does not change |
+| D16 | a slice that does not fit into its parent is created | it is refused |
+| D17 | `MakeDirectories` drops white space at the end of the path, and `MakeDirectory` accepts a file of that name | the name is used as given, and a file in the way is an error |
+
+D1 also affects paths: `ResolveCase` in C++ takes `ä.txt` for a file `Ö.txt`. Blood does not, also in
+C++ with `USE_BLOOD`.
 
 Where C++ has no defined result, single pixels or values can differ:
 
@@ -122,6 +136,11 @@ These headers have no counterpart. Use instead:
 | `Predicates.h` | a closure parameter |
 | `Callback.h` | an enum of messages |
 | `Holder.h` | one owner, and ids for everyone else |
+| `MemoryStream`, `SlicedStream` | `gemrb.streams.Reader`, which borrows bytes; a copy replaces `Clone`, `slice` replaces `SliceStream` |
+| `FileStream`, `MappedFileMemoryStream` | `gemrb.streams.open` and `File.reader` to read, `Writer` and `std.sys.Fs` to write |
+| `DirectoryIterator`, `FileFilters.h` | `gemrb.streams.list` with `filter`, `has_extension` and `has_suffix` |
+| `FileCache.h` | `gemrb.streams.cache_compressed` |
+| `swab.h` | `Reader.set_big_endian` |
 
 ## Trace and replay
 

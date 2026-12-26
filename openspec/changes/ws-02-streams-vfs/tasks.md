@@ -5,12 +5,12 @@
 
 ## 2. Implementation
 
-- [ ] 2.1 Reader, file and writer (T70 to T79)
-- [ ] 2.2 Paths, case, directories and filters (T80 to T88)
-- [ ] 2.3 File cache (T89 to T91)
-- [ ] 2.4 Bridge under `USE_BLOOD` (T92, T94, T95)
-- [ ] 2.5 Exports, D9 to D17 and replacements documented in `blood/AGENTS.md`, plan file corrected
-- [ ] 2.6 `blood/check.sh full` green
+- [x] 2.1 Reader, file and writer (T70 to T79)
+- [x] 2.2 Paths, case, directories and filters (T80 to T88)
+- [x] 2.3 File cache (T89 to T91)
+- [x] 2.4 Bridge under `USE_BLOOD` (T92, T94, T95)
+- [x] 2.5 Exports, D9 to D17 and replacements documented in `blood/AGENTS.md`, plan file corrected
+- [x] 2.6 `blood/check.sh full` green
 
 ## 3. Review
 

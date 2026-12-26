@@ -6,9 +6,15 @@
 
 #include "ie_types.h"
 
+#ifdef USE_BLOOD
+	#include "gemrb_blood.h"
+#endif
+
 namespace GemRB {
 
+#ifndef USE_BLOOD
 static const char* const GEM_ENCRYPTION_KEY = "\x88\xa8\x8f\xba\x8a\xd3\xb9\xf5\xed\xb1\xcf\xea\xaa\xe4\xb5\xfb\xeb\x82\xf9\x90\xca\xc9\xb5\xe7\xdc\x8e\xb7\xac\xee\xf7\xe0\xca\x8e\xea\xca\x80\xce\xc5\xad\xb7\xc4\xd0\x84\x93\xd5\xf0\xeb\xc8\xb4\x9d\xcc\xaf\xa5\x95\xba\x99\x87\xd2\x9d\xe3\x91\xba\x90\xca";
+#endif
 
 bool DataStream::NeedEndianSwap() const noexcept
 {
@@ -34,8 +40,12 @@ bool DataStream::CheckEncrypted()
 /** No descriptions */
 void DataStream::ReadDecrypted(void* buf, strpos_t encSize) const
 {
+#ifdef USE_BLOOD
+	gemrb_blood_stream_decrypt(static_cast<uint8_t*>(buf), encSize, Pos);
+#else
 	for (unsigned int i = 0; i < encSize; i++)
 		((unsigned char*) buf)[i] ^= GEM_ENCRYPTION_KEY[(Pos + i) & 63];
+#endif
 }
 
 void DataStream::Rewind()

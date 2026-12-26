@@ -12,10 +12,11 @@ See `proposal.md` for D9 to D17. Verified in Blood 0.0.23: a `Copy` struct may b
   - `cache.blood`: the file cache.
 - `blood/cabi/`: exports `gemrb_blood_stream_decrypt`, `gemrb_blood_fix_path` and
   `gemrb_blood_resolve_case`. The path functions write to a buffer of the caller and return the length,
-  -2 for a path that is not UTF-8, or -3 for a buffer that is too small. Version 1 stays, because no existing function changes.
+  or -3 for a buffer that is too small. `gemrb_blood_fix_path` only cleans up separators, in any encoding;
+  `gemrb_blood_resolve_case` returns -2 for a path that is not UTF-8. Version 1 stays, because no existing function changes.
 - `gemrb/core/Streams/DataStream.cpp` (`ReadDecrypted`) and `gemrb/core/System/VFS.cpp` (`FixPath`,
   `ResolveCase`): `#ifdef USE_BLOOD` branches. `ResolveCase` keeps its C++ checks for `CaseSensitive`
-  and for an exact match before the call, so the frequent case stays cheap. After -2 the path stays as it is.
+  and for an exact match before the call, so the frequent case stays cheap. After -2 the case of the path stays as it is.
 - `blood/e2e/Vectors.cpp`: the files `streams.txt` and `known_differences_streams.txt`.
 - `blood/e2e/Test_Bridge.cpp`: the tests of the exports and of the C++ functions that use them.
 - `gemrb/tests/resources/streams/`: a zlib fixture made with zlib, not with Blood.
