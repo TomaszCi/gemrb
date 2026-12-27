@@ -11,3 +11,4 @@
 2026-12-27 decision: the user approved pushing WS-09 and merging it into blood-migration once it is done
 2026-12-27 review 2: 12 of 12 findings of round 1 settled, 7 new ones, all low; 1 and 6 to the implementation coder, 2 to 4 to the test coder, 5 and 7 accepted
 2026-12-27 review 2 closed: fixes and tests in, 63 of 63 host tests; blood/check.sh full started
+2026-12-27 done: blood/check.sh full green (467 Blood tests, 8 C++ test programs, all e2e); change archived; push and merge approved by the user
