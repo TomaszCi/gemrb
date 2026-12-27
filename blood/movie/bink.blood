@@ -1,0 +1,187 @@
+// SPDX-FileCopyrightText: Michael Niedermayer <michaelni@gmx.at>
+// SPDX-FileCopyrightText: Copyright (c) 2007-2009 Peter Ross (pross@xvid.org)
+// SPDX-FileCopyrightText: Copyright (c) 2009 Daniel Verkamp (daniel@drv.nu)
+// SPDX-FileCopyrightText: Copyright (c) 2009 Konstantin Shishkov
+// SPDX-FileCopyrightText: 2009 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Derived from FFmpeg, via GemRB BIKPlayer.
+namespace gemrb.movie
+
+priv struct Bink {
+    offsets: Vec<u64> = []
+    rate: u32 = 0
+    channels: u8 = 0
+    dct: bool = false
+    overlap: Vec<i16> = []
+    planes: Vec<Vec<u8>> = []
+}
+
+priv fn deadline(m: Movie, n: u64) -> u64 fails { MovieError } {
+    let ticks = n * m.numerator
+    let seconds = ticks / m.denominator
+    let fraction = ticks % m.denominator * 1000000 / m.denominator
+    if seconds > (std.u64.MAX - fraction) / 1000000 { fail .Malformed }
+    seconds * 1000000 + fraction
+}
+
+priv fn open_bink(mut m: Movie) fails { MovieError, gemrb.streams.OutOfBounds } {
+    let r = gemrb.streams.Reader.new(m.bytes)
+    r.skip(4)?
+    let end = r.read_u32()?.to_u64() + 8
+    let frames = r.read_u32()?.to_u64()
+    let maximum = r.read_u32()?.to_u64()
+    r.skip(4)?
+    m.width = r.read_u32()?.to_u64()
+    m.height = r.read_u32()?.to_u64()
+    m.denominator = r.read_u32()?.to_u64()
+    m.numerator = r.read_u32()?.to_u64()
+    r.skip(4)?
+    let tracks = r.read_u32()?
+    if tracks > 1 { fail .Unsupported }
+    if end > r.size() || maximum > end || maximum > 67108864 || frames == 0 || frames > 1000000 { fail .Malformed }
+    if m.width == 0 || m.height == 0 || m.width > 4096 || m.height > 4096 { fail .Malformed }
+    if m.denominator == 0 || m.numerator * 1000000 < m.denominator || deadline(m, frames)? == 0 { fail .Malformed }
+    if tracks == 1 {
+        r.skip(4)?
+        m.bink.rate = r.read_u16()?.to_u32()
+        if m.bink.rate == 0 { fail .Malformed }
+        let flags = r.read_u16()?
+        m.bink.channels = if (flags & 0x2000) != 0 { 2 } else { 1 }
+        m.bink.dct = (flags & 0x1000) != 0
+        r.skip(4)?
+    }
+    let minimum = r.position() + frames * 4
+    if minimum > end { fail .Malformed }
+    for i in 0..=frames {
+        let at = if i == frames { end } else { r.read_u32()?.to_u64() & 0xfffffffe }
+        if at < minimum || at > end { fail .Malformed }
+        if i > 0 {
+            let prev = m.bink.offsets[i - 1]
+            if at <= prev || at - prev > maximum { fail .Malformed }
+        }
+        m.bink.offsets.push(at)
+    }
+}
+
+priv fn bink_packet(mut m: Movie, mut p: Packet) fails { MovieError, gemrb.streams.OutOfBounds } {
+    let start = m.bink.offsets[m.number]
+    let end = m.bink.offsets[m.number + 1]
+    let r = gemrb.streams.Reader.new(m.bytes[start..end])
+    if m.bink.channels != 0 {
+        let size = r.read_u32()?.to_u64()
+        if size > r.remaining() { fail .Malformed }
+        p.channels = m.bink.channels
+        p.rate = m.bink.rate
+        if size != 0 { m.bink.audio(m.bytes[start + 4..start + 4 + size], mut p.samples)? }
+        r.skip(size.to_i64())?
+    }
+    r.skip(4)?
+    let bits = Bits { data: m.bytes[start + r.position()..end] }
+    let y = m.bink.plane(mut bits, 0, m.width, m.height)?
+    let u = m.bink.plane(mut bits, 1, m.width, m.height)?
+    let v = m.bink.plane(mut bits, 2, m.width, m.height)?
+    p.picture = .Some(picture(mut m, .Yuv { y, u, v })?)
+    m.ended = m.number + 1 == m.bink.offsets.len()
+}
+
+priv fn Bink.plane(mut b: Bink, mut r: Bits, index: u64, width: u64, height: u64) -> Vec<u8> fails { MovieError } {
+    let scale = if index == 0 { 1u64 } else { 2u64 }
+    let w = (width + scale - 1) / scale
+    let h = (height + scale - 1) / scale
+    let cols = (w + 7) / 8
+    let rows = (h + 7) / 8
+    let stride = cols * 8
+    let sources = r.bundles(width / scale, cols)?
+    let frame = std.Vec.zeroed_u8(stride * rows * 8)
+    // The picture before the first one is black.
+    if b.planes.len() == index { b.planes.push(Vec.filled<u8>(frame.len(), if index == 0 { 16 } else { 128 })) }
+    let scaled = Vec.filled<bool>(cols, false)
+    for y in 0..rows {
+        sources.row(mut r)?
+        let x: u64 = 0
+        while x < cols {
+            let code = sources.next(0)?
+            let large = code == 1
+            if y % 2 == 1 && scaled[x] != large { fail .Malformed }
+            if large {
+                if x + 1 >= cols { fail .Malformed }
+                if y % 2 == 1 {
+                    scaled[x] = false
+                    x += 2
+                    continue
+                }
+                if y + 1 >= rows { fail .Malformed }
+                scaled[x] = true
+                code = sources.next(1)?
+                if code != 3 && code != 5 && code != 6 && code != 8 && code != 9 { fail .Malformed }
+            }
+            let block: [i64; 64] = [0; 64]
+            if code == 5 || code == 7 || code == 4 {
+                if code != 4 { block[0] = sources.next(if code == 5 { 6 } else { 7 })? }
+                coefficients(mut r, mut block, code)?
+            }
+            if code == 0 || code == 2 || code == 4 || code == 7 {
+                let sx = (x * 8).to_i64()
+                let sy = (y * 8).to_i64()
+                if code != 0 {
+                    sx += sources.next(4)?
+                    sy += sources.next(5)?
+                }
+                if sx < 0 || sy < 0 || sx + 8 > stride.to_i64() || sy + 8 > (rows * 8).to_i64() { fail .Malformed }
+                let base = sy.to_u64() * stride + sx.to_u64()
+                for i in 0u64..64 { block[i] += b.planes[index][base + i / 8 * stride + i % 8].to_i64() }
+            } else if code != 5 {
+                sources.colors(mut r, code, mut block)?
+            }
+            let size = if large { 2u64 } else { 1u64 }
+            let at = (y * stride + x) * 8
+            for j in 0..8 * size {
+                for k in 0..8 * size {
+                    frame[at + j * stride + k] = (block[j / size * 8 + k / size] & 255).to_u8()
+                }
+            }
+            x += size
+        }
+    }
+    r.align()?
+    b.planes[index] = move frame
+    if w == stride { return b.planes[index][0..w * h].to_vec() }
+    let visible = std.Vec.zeroed_u8(w * h)
+    for i in 0..w * h { visible[i] = b.planes[index][i / w * stride + i % w] }
+    visible
+}
+
+priv fn Bundles.colors(mut s: Bundles, mut r: Bits, code: i64, mut block: [i64]) fails { MovieError } {
+    match code {
+        3 => {
+            let scan = r.take(4)? * 64
+            let i: u64 = 0
+            while i < 63 {
+                let run = s.next(8)?.to_u64() + 1
+                if i + run > 64 { fail .Malformed }
+                let same = r.take(1)? != 0
+                let color = if same { s.next(2)? } else { 0i64 }
+                for _ in 0..run {
+                    block[PATTERNS[scan + i]] = if same { color } else { s.next(2)? }
+                    i += 1
+                }
+            }
+            if i == 63 { block[PATTERNS[scan + i]] = s.next(2)? }
+        },
+        6 => {
+            let color = s.next(2)?
+            for v in mut block { v = color }
+        },
+        8 => {
+            let a = s.next(2)?
+            let b = s.next(2)?
+            for j in 0u64..8 {
+                let flags = s.next(3)?
+                for k in 0u64..8 { block[j * 8 + k] = if ((flags >> k.to_i64()) & 1) == 0 { a } else { b } }
+            }
+        },
+        9 => { for v in mut block { v = s.next(2)? } },
+        _ => fail .Malformed,
+    }
+}

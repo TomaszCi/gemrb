@@ -1,0 +1,110 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace gemrb.movie
+
+priv struct Interplay {
+    at: u64 = 26
+    end: u64 = 26
+    depth: u64 = 1
+    palette: Vec<u8> = []
+    codes: Vec<u8> = []
+    front: Vec<u8> = []
+    back: Vec<u8> = []
+    channels: u8 = 0
+    rate: u32 = 0
+    storage: u64 = 0
+    wide: bool = false
+    compressed: bool = false
+}
+
+/// A display marker can precede the end of its chunk.
+priv fn chunk(mut m: Movie, mut packet: Packet) -> bool fails { MovieError, gemrb.streams.OutOfBounds } {
+    let r = gemrb.streams.Reader.new(m.bytes)
+    r.seek(m.mve.at)?
+    if m.mve.at == m.mve.end {
+        let length = r.read_u16()?.to_u64()
+        r.skip(2)?
+        if length > r.remaining() { fail .Malformed }
+        m.mve.at = r.position()
+        m.mve.end = m.mve.at + length
+    }
+    while r.position() < m.mve.end {
+        if m.mve.end - r.position() < 4 { fail .Malformed }
+        let size = r.read_u16()?.to_u64()
+        let op = r.read_u8()?
+        let version = r.read_u8()?
+        if size > 65000 || size > m.mve.end - r.position() { fail .Malformed }
+        let data = r.slice(r.position(), size)?
+        r.skip(size.to_i64())?
+        m.mve.at = r.position()
+        match op {
+            0 => {
+                m.ended = true
+                return false
+            },
+            2 => {
+                m.numerator = data.read_u32()?.to_u64() * data.read_u16()?.to_u64()
+                if m.numerator == 0 || m.numerator > 0xffffffff { fail .Malformed }
+            },
+            3 => {
+                data.skip(2)?
+                let flags = data.read_u16()?
+                m.mve.channels = (flags & 1).to_u8() + 1
+                m.mve.wide = (flags & 2) != 0
+                m.mve.compressed = version > 0 && (flags & 4) != 0
+                m.mve.rate = data.read_u16()?.to_u32()
+                m.mve.storage = data.read_u32()?.to_u64()
+                if m.mve.storage > 900000 || m.mve.rate == 0 || (m.mve.compressed && !m.mve.wide) { fail .Malformed }
+            },
+            5 => {
+                m.width = data.read_u16()?.to_u64() * 8
+                m.height = data.read_u16()?.to_u64() * 8
+                data.skip(2)?
+                let mode = data.read_u16()?
+                m.mve.depth = if version > 1 && mode != 0 { 2 } else { 1 }
+                let length = m.width * m.height * m.mve.depth
+                if length == 0 || length * 2 > 12300000 { fail .Malformed }
+                m.mve.front = std.Vec.zeroed_u8(length)
+                m.mve.back = std.Vec.zeroed_u8(length)
+            },
+            7 => {
+                if m.width == 0 { fail .Malformed }
+                let native = m.mve.visible()
+                packet.picture = .Some(picture(mut m, move native)?)
+                return true
+            },
+            8 | 9 => m.mve.audio(mut data, op == 9, mut packet)?,
+            10 => {
+                if data.read_u16()? == 0 || data.read_u16()? == 0 { fail .Malformed }
+                data.skip(2)?
+            },
+            12 => {
+                let first = data.read_u16()?.to_u64()
+                let count = data.read_u16()?.to_u64()
+                if first + count > 255 { fail .Malformed }
+                for i in first * 3..(first + count) * 3 { m.mve.palette[i] = (data.read_u8()? & 63) << 2 }
+            },
+            15 => m.mve.codes = data.read(size)?,
+            17 => {
+                if m.width == 0 { fail .Malformed }
+                data.skip(12)?
+                if (data.read_u16()? & 1) != 0 { std.mem.swap(mut m.mve.front, mut m.mve.back) }
+                m.mve.video(mut data, m.width, m.height)?
+            },
+            _ => {},
+        }
+    }
+    false
+}
+
+priv fn Interplay.visible(s: Interplay) -> Native {
+    if s.depth == 2 { return .Rgb555 { bytes: s.front.clone() } }
+    let rgb = std.Vec.zeroed_u8(s.front.len() * 3)
+    for i in 0..s.front.len() {
+        let p = s.front[i].to_u64() * 3
+        for c in 0u64..3 { rgb[i * 3 + c] = s.palette[p + c] }
+    }
+    .Indexed { indices: s.front.clone(), rgb }
+}

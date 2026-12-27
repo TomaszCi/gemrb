@@ -397,6 +397,46 @@ These rules of the importers need tables, other files or live objects, and are n
 | D116 | a piece of music with another format than the one before it loses its first samples, because OpenAL refuses to queue both | it is complete |
 | D117 | an ambient without pauses whose sound still plays when the next one is due waits another second, which is heard as a gap | it tries again after at most 50 ms, with the same next sound |
 
+## Movies
+
+`gemrb.movie` reads BIKi and Interplay movies. Both use the MVE resource type. `Movie.find` takes a
+`gemrb.res.Manager` and a name. `Movie.open` takes ownership of the bytes. Both choose the decoder by signature.
+
+- `size` gives the picture dimensions and `period` gives the frame duration as a fraction of a second.
+  `read` gives signed interleaved PCM and the next picture. A final packet can have just sound. None means end.
+  Picture numbers start at one and timestamps at zero microseconds. Open again to replay.
+- Give `Movie.play` a clock, `Host` and `AudioBackend`. It presents a centered picture on a black game surface,
+  feeds sound with `Settings.for_movie` and returns Completed, Skipped or Quit. A failed audio device leaves the video playing.
+  The key s toggles the subtitles. Any other key, a mouse press, a controller button except Guide, Start and
+  the right stick, and a touch with one finger skip the movie. Touch always works here, whatever `Events.touch_enabled` the game uses.
+- The caller resolves the movie name, seen flag, music and ambients, and passes ordered subtitle cues. The overlay gets
+  the surface, an optional string reference and a color. Give it an empty closure to omit text.
+- Run `blood test blood/movie` and `blood test --guard blood/movie`. The tests use a controlled clock and recording devices.
+  `blood bench -k movie` measures 60 pictures at 640×480 with sound and conversion. Divide 60 by the median in seconds for fps.
+
+| C++ | Blood |
+|---|---|
+| `MoviePlayer`, `MoviePlayerControls` | `Movie.play` with `Events.dispatch`, `Cue` and the overlay |
+| `BIKPlayer`, `GetBitContext` and the FFmpeg tables and transforms | `Bink`, `Bits`, `Bundles`, inverse DCT, RDFT and split-radix FFT |
+| `MVEPlayer`, `ipvideo_decode_frame8`, `ipvideo_decode_frame16`, `ipaudio_uncompress` | `Interplay` with a common block decoder for both depths and signed predictors |
+| Movie copies to `VideoBuffer` | `Picture.native` and `Picture.surface` for YUV 4:2:0, indexed color and RGB555 |
+| `VLCPlayer` | MOV and WBM return Unsupported |
+
+T548 ran the C++ cases marked confirmed. Source only means the C++ path was read and was not run.
+
+| Id | C++ evidence | Blood behaviour |
+|---|---|---|
+| D810 | Source only. Bink reads an audio length even without tracks. | Start video at the indexed offset for zero tracks. |
+| D811 | Source only. Bink assigns a channel count only for stereo. | Use one channel for mono. |
+| D812 | Source only. Bink clamps large packets and ignores audio errors. | Reject packets that are larger than their frame or end inside a sound block. As in C++, decode the whole blocks that fit in the stated size and ignore the rest. |
+| D813 | Source only. Interplay ignores video decoder errors, including opcode 6. | Fail before presenting the damaged packet or feeding its sound. |
+| D814 | Confirmed. The second bars packet has three unsigned zero bytes. | Silence gives three signed zero samples. |
+| D815 | Source only. Subtitle lookup selects the first cue early and can dereference the end iterator. | Clear before the first cue and keep the last cue through the end. |
+| D816 | Confirmed. All nine Interplay clips copied the last frame again on the false return. | Return one picture per display marker. |
+| D817 | Confirmed. Bink skipped a copy while feeding all four packets. Interplay fed twice before the first wait. Relative Bink wake timing is source only. | Use absolute deadlines, feed every due packet and present the latest due picture. |
+| D818 | Source only. A skipped or moved block in the first Bink picture copies from a buffer that was never cleared. | The picture before the first one is black (luma 16, chroma 128). |
+| D819 | Confirmed. C++ runs two chunks before playback and loses the picture that the second chunk of the solo clip shows. | It is the first picture, at 0 microseconds. |
+
 ## Host
 
 `gemrb.host` has the window, drawing and input. It links `libSDL2` (2.0.18 or later), so building it needs the development files,

@@ -1,0 +1,90 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace gemrb.movie
+
+@derive(Copy)
+pub enum Outcome { Completed, Skipped, Quit }
+@derive(Copy)
+pub struct Cue { pub frame: u64, pub reference: u32 }
+
+@derive(Copy)
+priv struct Track {
+    stream: Option<gemrb.audio.Stream> = .None
+    disabled: bool = false
+}
+
+priv fn Track.feed(mut t: Track, p: Packet, settings: gemrb.audio.Settings) needs { gemrb.audio.AudioBackend } {
+    if t.disabled || p.samples.is_empty() { return }
+    if t.stream is .None { t.stream = gemrb.audio.AudioBackend.create_stream(settings.for_movie()) }
+    let .Some(s) = t.stream else {
+        t.disabled = true
+        return
+    }
+    t.disabled = !gemrb.audio.AudioBackend.feed(s, p.samples, p.channels, p.rate)
+}
+
+priv fn Track.close(t: Track) needs { gemrb.audio.AudioBackend } {
+    if t.stream is .Some(s) {
+        gemrb.audio.AudioBackend.stop_stream(s)
+        gemrb.audio.AudioBackend.free_stream(s)
+    }
+}
+
+pub fn Movie.play(
+    move movie: Movie, screen: gemrb.geom.Size, settings: gemrb.audio.Settings, enabled: bool,
+    cues: [Cue], color: Option<gemrb.image.Color>,
+    overlay: (mut gemrb.host.Surface, Option<u32>, gemrb.image.Color) -> ()
+) -> Outcome needs { std.sys.Clock, gemrb.host.Host, gemrb.audio.AudioBackend } fails { MovieError } {
+    let events = gemrb.host.Events.new()
+    events.touch_enabled = true
+    let subtitles = enabled
+    let track = Track {}
+    defer track.close()
+    let start = std.sys.Clock.now() / 1000
+    let cue: u64 = 0
+    let pending: Option<Picture> = .None
+    let ink = color ?? gemrb.image.Color { r: 233, g: 226, b: 202, a: 255 }
+    loop {
+        for msg in gemrb.host.Host.poll() {
+            if events.dispatch(msg.input.clone(), msg.mods, std.sys.Clock.now() / 1000000) is .Some(d) {
+                match d.event.input {
+                    .KeyDown { key, .. } => {
+                        if key != 115 { return .Skipped }
+                        subtitles = !subtitles
+                    },
+                    .Press { .. } => return .Skipped,
+                    .ControllerDown { button } => {
+                        // C++ gives Guide (5), Start (6) and the right stick (8) other jobs, so they never reach the movie.
+                        if button != 5 && button != 6 && button != 8 { return .Skipped }
+                    },
+                    .TouchDown { fingers } => {
+                        if fingers.len() == 1 { return .Skipped }
+                    },
+                    .Quit => return .Quit,
+                    _ => {},
+                }
+            }
+        }
+        let now = std.sys.Clock.now() / 1000 - start
+        if now < movie.elapsed {
+            std.sys.Clock.sleep(std.time.Duration { ns: std.num.min(movie.elapsed - now, 10000).to_i64() * 1000 })
+            continue
+        }
+        // Keep the most recent late picture until a newer one replaces it.
+        // An Interplay end marker can arrive without another display.
+        let next = movie.read()?
+        if move next is .Some(packet) {
+            track.feed(packet, settings)
+            if move packet.picture is .Some(picture) { pending = .Some(move picture) }
+            if std.sys.Clock.now() / 1000 - start >= movie.elapsed && !movie.ended { continue }
+        }
+        let .Some(p) = move std.mem.replace(mut pending, .None) else { return .Completed }
+        while cue < cues.len() && cues[cue].frame <= p.number { cue += 1 }
+        let reference: Option<u32> = if subtitles && cue > 0 { .Some(cues[cue - 1].reference) } else { .None }
+        let surface = p.surface(screen)
+        overlay(mut surface, reference, ink)
+        gemrb.host.Host.present(surface)
+    }
+}

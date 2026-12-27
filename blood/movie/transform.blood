@@ -1,0 +1,120 @@
+// SPDX-FileCopyrightText: Michael Niedermayer <michaelni@gmx.at>
+// SPDX-FileCopyrightText: Copyright (c) 2007-2009 Peter Ross (pross@xvid.org)
+// SPDX-FileCopyrightText: Copyright (c) 2009 Daniel Verkamp (daniel@drv.nu)
+// SPDX-FileCopyrightText: Copyright (c) 2009 Konstantin Shishkov
+// SPDX-FileCopyrightText: 2009 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Derived from FFmpeg, via GemRB BIKPlayer.
+namespace gemrb.movie
+
+/// Bink expands groups of four coefficients in scan order. Deferred singletons
+/// enter at the front for the next bit plane, new groups at the back.
+priv fn coefficients(mut r: Bits, mut block: [i64], code: i64) fails { MovieError } {
+    let residue = code == 4
+    let intra = code == 5
+    let modes: [u64; 128] = [0; 128]
+    let start: u64 = 64
+    let end: u64 = 67
+    modes[64] = 4 * 4
+    modes[65] = 24 * 4
+    modes[66] = 44 * 4
+    let remaining: u64 = 0
+    let planes: u64 = 0
+    let nonzero: Vec<u64> = []
+    if residue {
+        modes[67] = 2
+        end = 68
+        remaining = r.take(7)? + 1
+        planes = r.take(3)? + 1
+    } else {
+        for i in 1u64..4 { modes[66 + i] = 4 * i + 3 }
+        end = 70
+        planes = r.take(4)?
+    }
+    while planes > 0 {
+        planes -= 1
+        let mask = 1u64 << planes
+        for k in nonzero {
+            if r.take(1)? != 0 {
+                block[k] += if block[k] < 0 { -mask.to_i64() } else { mask.to_i64() }
+                remaining -= 1
+                if remaining == 0 { return }
+            }
+        }
+        let pos = start
+        while pos < end {
+            let item = modes[pos]
+            if item == 0 || r.take(1)? == 0 {
+                pos += 1
+                continue
+            }
+            let mode = item % 4
+            let first = item / 4
+            if mode == 1 {
+                modes[pos] = first * 4 + 2
+                for i in 1u64..4 {
+                    modes[end] = (first + i * 4) * 4 + 2
+                    end += 1
+                }
+                continue
+            }
+            if mode == 0 { modes[pos] = (first + 4) * 4 + 1 }
+            else {
+                modes[pos] = 0
+                pos += 1
+            }
+            let count = if mode == 3 { 1u64 } else { 4u64 }
+            for i in first..first + count {
+                if mode != 3 && r.take(1)? != 0 {
+                    start -= 1
+                    modes[start] = i * 4 + 3
+                } else {
+                    let k = SCAN[i]
+                    let value = if residue { mask } else { mask + r.take(planes)? }
+                    block[k] = r.signed(value)?
+                    if residue {
+                        nonzero.push(k)
+                        remaining -= 1
+                        if remaining == 0 { return }
+                    }
+                }
+            }
+        }
+    }
+    if residue { return }
+    let base = r.take(4)? * 64
+    for i in 0u64..64 {
+        let q = if intra { INTRA_QUANT[base + i] } else { INTER_QUANT[base + i] }
+        let k = SCAN[i]
+        // The plugin stores dequantized coefficients in signed 16-bit words.
+        block[k] = (((block[k] * q >> 11) + 32768) & 65535) - 32768
+    }
+    for i in 0u64..8 { idct(mut block, i, 8) }
+    for i in 0u64..8 { idct(mut block, i * 8, 1) }
+    for v in mut block { v = (v + 127) >> 8 }
+}
+
+priv fn idct(mut b: [i64], i: u64, step: u64) {
+    let a = b[i] + b[i + 4 * step]
+    let c = b[i] - b[i + 4 * step]
+    let d = b[i + 2 * step] + b[i + 6 * step]
+    let e = ((b[i + 2 * step] - b[i + 6 * step]) * 0xb50 >> 11) - d
+    let p = b[i + 5 * step] + b[i + 3 * step]
+    let q = b[i + 5 * step] - b[i + 3 * step]
+    let u = b[i + step] + b[i + 7 * step]
+    let v = b[i + step] - b[i + 7 * step]
+    let total = u + p
+    let rotation = (v + q) * 0xec8 >> 11
+    let x = (-0x14e8 * q >> 11) + rotation - total
+    let y = ((u - p) * 0xb50 >> 11) - x
+    let z = (0x8a9 * v >> 11) + y - rotation
+    b[i] = a + d + total
+    b[i + 7 * step] = a + d - total
+    b[i + step] = c + e + x
+    b[i + 6 * step] = c + e - x
+    b[i + 2 * step] = c - e + y
+    b[i + 5 * step] = c - e - y
+    b[i + 4 * step] = a - d + z
+    b[i + 3 * step] = a - d - z
+}

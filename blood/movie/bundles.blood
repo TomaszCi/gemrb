@@ -1,0 +1,189 @@
+// SPDX-FileCopyrightText: (c) 2004 Michael Niedermayer <michaelni@gmx.at>
+// SPDX-FileCopyrightText: Copyright (c) 2007-2009 Peter Ross (pross@xvid.org)
+// SPDX-FileCopyrightText: Copyright (c) 2009 Daniel Verkamp (daniel@drv.nu)
+// SPDX-FileCopyrightText: Copyright (c) 2009 Konstantin Shishkov
+// SPDX-FileCopyrightText: 2009 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Derived from FFmpeg, via GemRB BIKPlayer.
+namespace gemrb.movie
+
+@derive(Copy)
+struct Bits { data: [u8], at: u64 = 0 }
+
+fn Bits.take(mut r: Bits, count: u64) -> u64 fails { MovieError } {
+    if r.at + count > r.data.len() * 8 { fail .Malformed }
+    let value: u64 = 0
+    let shift: u64 = 0
+    while shift < count {
+        let n = std.num.min(8 - r.at % 8, count - shift)
+        let byte = r.data[r.at / 8].to_u64() >> (r.at % 8)
+        value |= (byte & ((1u64 << n) - 1)) << shift
+        r.at += n
+        shift += n
+    }
+    value
+}
+
+fn Bits.align(mut r: Bits) fails { MovieError } {
+    r.at = (r.at + 31) / 32 * 32
+    if r.at > r.data.len() * 8 { fail .Malformed }
+}
+
+fn Bits.signed(mut r: Bits, value: u64) -> i64 fails { MovieError } {
+    if value != 0 && r.take(1)? != 0 { -value.to_i64() } else { value.to_i64() }
+}
+
+priv struct Tree {
+    table: u64 = 0
+    symbols: [u64; 16] = [0; 16]
+}
+
+priv fn Bits.tree(mut r: Bits) -> Tree fails { MovieError } {
+    let t = Tree { table: r.take(4)? * 16 }
+    if t.table == 0 { return t }
+    if r.take(1)? != 0 {
+        let used: [bool; 16] = [false; 16]
+        let n = r.take(3)? + 1
+        for i in 0..n {
+            let v = r.take(4)?
+            if used[v] { fail .Malformed }
+            used[v] = true
+            t.symbols[i] = v
+        }
+        for i in 0u64..16 {
+            if !used[i] {
+                t.symbols[n] = i
+                n += 1
+            }
+        }
+    } else {
+        for i in 0u64..16 { t.symbols[i] = i }
+        let levels = r.take(2)? + 1
+        for level in 0..levels {
+            let size = 1u64 << level
+            let src = t.symbols
+            for group in 0..8 / size {
+                let base = group * 2 * size
+                let a = base
+                let b = base + size
+                for i in base..base + 2 * size {
+                    if a == base + size || (b < base + 2 * size && r.take(1)? != 0) {
+                        t.symbols[i] = src[b]
+                        b += 1
+                    } else {
+                        t.symbols[i] = src[a]
+                        a += 1
+                    }
+                }
+            }
+        }
+    }
+    t
+}
+
+priv fn Bits.symbol(mut r: Bits, tree: Tree) -> u64 fails { MovieError } {
+    if tree.table == 0 { return r.take(4)? }
+    let code: u64 = 0
+    let length: u64 = 0
+    for i in 0u64..16 {
+        let index = tree.table + i
+        let n = TREE_LENS[index]
+        code |= r.take(n - length)? << length
+        length = n
+        if code == TREE_BITS[index] { return tree.symbols[i] }
+    }
+    fail .Malformed
+}
+
+priv struct Bundle {
+    tree: Tree = Tree {}
+    bits: u64 = 0
+    values: Vec<i64> = []
+    pos: u64 = 0
+    ended: bool = false
+}
+
+struct Bundles {
+    sources: Vec<Bundle> = []
+    high: Vec<Tree> = []
+    last: u64 = 0
+}
+
+fn Bits.bundles(mut r: Bits, width: u64, blocks: u64) -> Bundles fails { MovieError } {
+    let b = Bundles {}
+    let n = width / 8
+    for units in [n, n / 2, n * 64, blocks * 8, n, n, n, n, n * 48] {
+        let i = b.sources.len()
+        if i == 2 {
+            for _ in 0..16 { b.high.push(r.tree()?) }
+        }
+        let source = Bundle {}
+        if i != 6 && i != 7 { source.tree = r.tree()? }
+        let span = units + 511
+        while span > 0 {
+            span /= 2
+            source.bits += 1
+        }
+        b.sources.push(move source)
+    }
+    b
+}
+
+priv fn Bundle.dc(mut s: Bundle, mut r: Bits, n: u64, inter: bool) fails { MovieError } {
+    let v = r.take(if inter { 10 } else { 11 })?
+    let value = if inter { r.signed(v)? } else { v.to_i64() }
+    s.values.push(value)
+    let width: u64 = 0
+    for i in 1..n {
+        if i % 8 == 1 { width = r.take(4)? }
+        let delta = r.take(width)?
+        value += r.signed(delta)?
+        if value < -32768 || value > 32767 { fail .Malformed }
+        s.values.push(value)
+    }
+}
+
+fn Bundles.row(mut b: Bundles, mut r: Bits) fails { MovieError } {
+    for i in 0u64..9 {
+        if b.sources[i].ended || b.sources[i].pos < b.sources[i].values.len() { continue }
+        let n = r.take(b.sources[i].bits)?
+        if n == 0 {
+            b.sources[i].ended = true
+            continue
+        }
+        b.sources[i].values.clear()
+        b.sources[i].pos = 0
+        if i == 6 || i == 7 {
+            b.sources[i].dc(mut r, n, i == 7)?
+            continue
+        }
+        let repeat = i != 3 && r.take(1)? != 0
+        let last: i64 = 0
+        while b.sources[i].values.len() < n {
+            let run = if repeat { n } else { 1u64 }
+            if i == 2 {
+                b.last = r.symbol(b.high[b.last])?
+                last = (b.last * 16 + r.symbol(b.sources[i].tree)?).to_i64()
+            } else {
+                let v = if repeat { r.take(4)? } else { r.symbol(b.sources[i].tree)? }
+                if i < 2 && !repeat && v >= 12 {
+                    run = match v { 12 => 4, 13 => 8, 14 => 12, _ => 32 }
+                    if run > n - b.sources[i].values.len() { fail .Malformed }
+                } else if i == 3 {
+                    last = (v + 16 * r.symbol(b.sources[i].tree)?).to_i64()
+                } else if i == 4 || i == 5 {
+                    last = r.signed(v)?
+                } else { last = v.to_i64() }
+            }
+            for _ in 0..run { b.sources[i].values.push(last) }
+        }
+    }
+}
+
+fn Bundles.next(mut b: Bundles, i: u64) -> i64 fails { MovieError } {
+    let pos = b.sources[i].pos
+    if pos >= b.sources[i].values.len() { fail .Malformed }
+    b.sources[i].pos += 1
+    b.sources[i].values[pos]
+}

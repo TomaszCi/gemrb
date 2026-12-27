@@ -1,0 +1,123 @@
+// SPDX-FileCopyrightText: 2003 FFmpeg project, Mike Melanson
+// SPDX-FileCopyrightText: 2003 Contributors to the GemRB project <https://gemrb.org>
+// SPDX-FileCopyrightText: Copyright (C) 2006 Jens Granseuer <jensgr@gmx.net>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+namespace gemrb.movie
+
+fn Interplay.video(mut s: Interplay, mut data: gemrb.streams.Reader, w: u64, h: u64) fails { MovieError, gemrb.streams.OutOfBounds } {
+    let count = w * h / 64
+    if s.codes.len() * 2 < count { fail .Malformed }
+    let split = if s.depth == 2 { data.read_u16()?.to_u64() } else { data.remaining() }
+    let size = data.size() - 14
+    if split > size || (s.depth == 2 && split < 2) { fail .Malformed }
+    let r = data.slice(data.position(), 14 + split - data.position())?
+    let motion = data.slice(14 + split, size - split)?
+    for i in 0..count {
+        let op = if i % 2 == 0 { s.codes[i / 2] & 15 } else { s.codes[i / 2] >> 4 }
+        if op == 1 { continue }
+        if op == 6 { fail .Malformed }
+        let x = i % (w / 8) * 8
+        let y = i / (w / 8) * 8
+        let at = (y * w + x) * s.depth
+        if op < 6 {
+            let dx: i64 = 0
+            let dy: i64 = 0
+            if op == 5 {
+                dx = r.read_i8()?.to_i64()
+                dy = r.read_i8()?.to_i64()
+            } else if op != 0 {
+                let b = if s.depth == 2 { motion.read_u8()?.to_i64() } else { r.read_u8()?.to_i64() }
+                if op == 4 {
+                    dx = b % 16 - 8
+                    dy = b / 16 - 8
+                } else {
+                    dx = if b < 56 { 8 + b % 7 } else { (b - 56) % 29 - 14 }
+                    dy = if b < 56 { b / 7 } else { 8 + (b - 56) / 29 }
+                    if op == 3 {
+                        dx = -dx
+                        dy = -dy
+                    }
+                }
+            }
+            // Motion can wrap around the sides, so only the whole block has to be in the buffer.
+            let from = (y * w + x).to_i64() + dy * w.to_i64() + dx
+            if from < 0 || from > ((h - 7) * w).to_i64() - 8 { fail .Malformed }
+            let src = from.to_u64() * s.depth
+            for row in 0u64..8 {
+                let line = row * w * s.depth
+                for j in 0..8 * s.depth {
+                    let k = src + line + j
+                    let v = if op == 2 || op == 3 { s.front[k] } else { s.back[k] }
+                    s.front[at + line + j] = v
+                }
+            }
+        } else {
+            paint(mut r, op, s.depth, mut s.front, at, w * s.depth)?
+        }
+    }
+}
+
+priv fn pixel(mut r: gemrb.streams.Reader, depth: u64) -> u16 fails { gemrb.streams.OutOfBounds } {
+    if depth == 2 { r.read_u16()? } else { r.read_u8()?.to_u16() }
+}
+
+priv fn reversed(a: u16, b: u16, depth: u64) -> bool {
+    if depth == 1 { a > b } else { a >= 32768 }
+}
+
+/// Codes 7 to 10 use one or two bits per cell, with a palette per block, half or quadrant.
+priv fn paint(mut r: gemrb.streams.Reader, op: u8, depth: u64, mut dst: Vec<u8>, at: u64, stride: u64) fails { gemrb.streams.OutOfBounds } {
+    let colors: [u16; 64] = [0; 64]
+    let flags: [u8; 16] = [0; 16]
+    let cw: u64 = 1
+    let ch: u64 = 1
+    let width: u64 = 8
+    let height: u64 = 8
+    let bits: u64 = if op < 9 { 1 } else { 2 }
+    let n: u64 = bits * 2
+    if op >= 11 {
+        cw = match op { 11 => 1, 12 => 2, 13 => 4, _ => 8 }
+        ch = cw
+        let count = if op == 15 { 2u64 } else { 64 / (cw * ch) }
+        for i in 0..count { colors[i] = pixel(mut r, depth)? }
+    } else {
+        let groups: u64 = 1
+        let g: u64 = 0
+        while g < groups {
+            let base = g * n
+            for i in 0..n { colors[base + i] = pixel(mut r, depth)? }
+            let first = reversed(colors[base], colors[base + 1], depth)
+            if op == 7 || op == 9 {
+                let second = op == 9 && reversed(colors[2], colors[3], depth)
+                if first != second { cw = 2 }
+                if second || (op == 7 && first) { ch = 2 }
+                if depth == 2 { colors[2] &= 32767 }
+            } else if g == 0 {
+                groups = if first { 2 } else { 4 }
+                width = 4
+                if !first { height = 4 }
+            } else if g == 1 && groups == 2 && first {
+                width = 8
+                height = 4
+            }
+            if depth == 2 && (g == 0 || groups == 2) { colors[base] &= 32767 }
+            let bytes = 8 * bits / (groups * cw * ch)
+            for i in 0..bytes { flags[g * bytes + i] = r.read_u8()? }
+            g += 1
+        }
+    }
+    for y in 0u64..8 {
+        for x in 0u64..8 {
+            let index = if op == 15 { (x + y) % 2 } else if op >= 11 { y / ch * (8 / cw) + x / cw } else {
+                let group = x / width * (8 / height) + y / height
+                let bit = (group * width * height + y % height / ch * width + x % width) / cw * bits
+                group * n + ((flags[bit / 8].to_u64() >> (bit % 8)) & (n - 1))
+            }
+            let v = colors[index]
+            let pos = at + y * stride + x * depth
+            dst[pos] = (v & 255).to_u8()
+            if depth == 2 { dst[pos + 1] = (v >> 8).to_u8() }
+        }
+    }
+}

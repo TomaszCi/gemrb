@@ -1,0 +1,93 @@
+// SPDX-FileCopyrightText: Michael Niedermayer <michaelni@gmx.at>
+// SPDX-FileCopyrightText: Copyright (c) 2007-2009 Peter Ross (pross@xvid.org)
+// SPDX-FileCopyrightText: Copyright (c) 2009 Daniel Verkamp (daniel@drv.nu)
+// SPDX-FileCopyrightText: Copyright (c) 2009 Konstantin Shishkov
+// SPDX-FileCopyrightText: 2009 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Derived from FFmpeg, via GemRB BIKPlayer.
+namespace gemrb.movie
+
+priv const FREQUENCIES: [u64; 25] = [
+    100, 200, 300, 400, 510, 630, 770, 920, 1080, 1270, 1480, 1720, 2000, 2320, 2700, 3150, 3700,
+    4400, 5300, 6400, 7700, 9500, 12000, 15500, 24500,
+]
+priv const RUNS: [u64; 16] = [2, 3, 4, 5, 6, 8, 9, 10, 11, 12, 13, 14, 15, 16, 32, 64]
+
+fn Bink.audio(mut b: Bink, data: [u8], mut samples: Vec<i16>) fails { MovieError } {
+    let r = Bits { data }
+    let bytes = r.take(32)?
+    let channels = if b.dct { b.channels.to_u64() } else { 1u64 }
+    let factor = b.channels.to_u64() / channels
+    let size: u64 = if b.rate < 22050 { 512 } else if b.rate < 44100 { 1024 } else { 2048 }
+    let n = size * factor
+    let overlap = n * channels / 16
+    let count = n * channels - overlap
+    if bytes > 67108864 { fail .Malformed }
+    let half = (b.rate.to_u64() * factor + 1) / 2
+    let bands: Vec<u64> = [2]
+    for i in 0u64..24 {
+        if half <= FREQUENCIES[i] { break }
+        bands.push(2 * (FREQUENCIES[i] * (n / 2) / half))
+    }
+    bands.push(n)
+    let out = Vec.filled<i16>(n * channels, 0)
+    // As in C++, only the whole blocks that fit in the stated size count, and what is behind them is ignored.
+    while r.at < data.len() * 8 && samples.len() + count <= bytes / 2 {
+        if b.dct { let _ = r.take(2)? }
+        for ch in 0..channels {
+            let values = r.spectrum(n, bands)?
+            if b.dct { inverse_dct(mut values) } else { inverse_rdft(mut values) }
+            for i in 0..n { out[i * channels + ch] = std.num.clamp(values[i], -32768.0, 32767.0).to_i16() }
+        }
+        // The padding of the last block can be missing.
+        r.at = (r.at + 31) / 32 * 32
+        for i in 0..b.overlap.len() {
+            let sum = b.overlap[i].to_i64() * (overlap - i).to_i64() + out[i].to_i64() * i.to_i64()
+            let shift: i64 = match overlap { 32 => 5, 64 => 6, 128 => 7, _ => 8 }
+            out[i] = (sum >> shift).to_i16()
+        }
+        b.overlap = out[count..out.len()].to_vec()
+        samples.append_copy(out[0..count].to_vec())
+    }
+}
+
+priv fn Bits.spectrum(mut r: Bits, n: u64, bands: [u64]) -> Vec<f32> fails { MovieError } {
+    let root = (2.0 / std.f64.sqrt(n.to_f64())).to_f32()
+    let values = Vec.filled<f32>(n, 0.0)
+    for i in 0u64..2 {
+        let exponent = r.take(5)?
+        let value = r.take(23)?.to_f32() * (1u64 << exponent).to_f32() / 8388608.0
+        values[i] = if r.take(1)? != 0 { -value * root } else { value * root }
+    }
+    let quant: [f32; 25] = [0.0; 25]
+    for i in 0..bands.len() - 1 {
+        quant[i] = std.f64.pow(10.0, std.num.min(r.take(8)?, 95).to_f64() * 0.066399999).to_f32() * root
+    }
+    let band: u64 = 0
+    let q: f32 = 0.0
+    let i: u64 = 2
+    while i < n {
+        let groups = if r.take(1)? != 0 { RUNS[r.take(4)?] } else { 1u64 }
+        let end = std.num.min(n, i + groups * 8)
+        let width = r.take(4)?
+        if width == 0 {
+            i = end
+            while bands[band] < i {
+                q = quant[band]
+                band += 1
+            }
+        } else {
+            while i < end {
+                if bands[band] == i {
+                    q = quant[band]
+                    band += 1
+                }
+                let v = r.take(width)?
+                values[i] = r.signed(v)?.to_f32() * q
+                i += 1
+            }
+        }
+    }
+    values
+}

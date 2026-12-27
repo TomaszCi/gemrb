@@ -1,0 +1,105 @@
+// SPDX-FileCopyrightText: Copyright (c) 2002 Fabrice Bellard
+// SPDX-FileCopyrightText: Copyright (c) 2008 Loren Merritt
+// SPDX-FileCopyrightText: Copyright (c) 2009 Peter Ross (pross@xvid.org)
+// SPDX-FileCopyrightText: Copyright (c) 2009 Alex Converse <alex dot converse at gmail dot com>
+// SPDX-FileCopyrightText: FFmpeg project <https://ffmpeg.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+namespace gemrb.movie
+
+priv const PI: f64 = 3.141592653589793
+
+/// Split-radix permutation and butterflies. Gather even, 4k+1 and 4k-1
+/// samples directly into the three consecutive subtransforms.
+priv fn split(re: [f32], im: [f32], mut x: [f32], mut y: [f32], at: u64, n: u64, start: u64, step: u64) {
+    if n == 1 {
+        x[at] = re[start]
+        y[at] = im[start]
+        return
+    }
+    let next = (start + step) % re.len()
+    if n == 2 {
+        x[at] = re[start] + re[next]
+        y[at] = im[start] + im[next]
+        x[at + 1] = re[start] - re[next]
+        y[at + 1] = im[start] - im[next]
+        return
+    }
+    let q = n / 4
+    split(re, im, mut x, mut y, at, n / 2, start, step * 2 % re.len())
+    split(re, im, mut x, mut y, at + 2 * q, q, next, step * 4 % re.len())
+    split(re, im, mut x, mut y, at + 3 * q, q, (start + re.len() - step) % re.len(), step * 4 % re.len())
+    for k in 0..q {
+        let i = at + k
+        let j = i + q
+        let a = j + q
+        let b = a + q
+        let theta = 2.0 * PI * k.to_f64() / n.to_f64()
+        let c = std.f64.cos(theta).to_f32()
+        let s = std.f64.sin(theta).to_f32()
+        let u = x[a] * c + y[a] * s
+        let v = y[a] * c - x[a] * s
+        let p = x[b] * c - y[b] * s
+        let t = y[b] * c + x[b] * s
+        x[a] = x[i] - (p + u)
+        y[a] = y[i] - (v + t)
+        x[b] = x[j] - (v - t)
+        y[b] = y[j] - (p - u)
+        x[i] += p + u
+        y[i] += v + t
+        x[j] += v - t
+        y[j] += p - u
+    }
+}
+
+priv fn inverse_dct(mut data: [f32]) {
+    let n = data.len()
+    let re = Vec.filled<f32>(2 * n, 0.0)
+    let im = Vec.filled<f32>(2 * n, 0.0)
+    re[0] = 4.0 * data[0]
+    for i in 1..n {
+        let theta = -PI * (n.to_f64() - 0.5) * i.to_f64() / n.to_f64()
+        let x = (2.0 * data[i].to_f64() * std.f64.cos(theta)).to_f32()
+        let y = (2.0 * data[i].to_f64() * std.f64.sin(theta)).to_f32()
+        re[i] = x
+        im[i] = y
+        re[2 * n - i] = x
+        im[2 * n - i] = -y
+    }
+    let real = Vec.filled<f32>(2 * n, 0.0)
+    let imag = Vec.filled<f32>(2 * n, 0.0)
+    split(re, im, mut real, mut imag, 0, 2 * n, 0, 2 * n - 1)
+    for i in 0..n { data[i] = real[n - 1 - i] / 4.0 }
+}
+
+/// IRIDFT in BIKPlayer packs the Nyquist component into the imaginary DC slot.
+priv fn inverse_rdft(mut data: [f32]) {
+    let n = data.len()
+    let re = Vec.filled<f32>(n / 2, 0.0)
+    let im = Vec.filled<f32>(n / 2, 0.0)
+    re[0] = (data[0] + data[1]) * 0.5
+    im[0] = (data[0] - data[1]) * 0.5
+    for i in 1..n / 4 {
+        let j = n / 2 - i
+        let theta = -2.0 * PI * i.to_f64() / n.to_f64()
+        let c = std.f64.cos(theta).to_f32()
+        let s = std.f64.sin(theta).to_f32()
+        let a = 0.5 * (data[2 * i] + data[2 * j])
+        let b = 0.5 * (data[2 * i + 1] - data[2 * j + 1])
+        let u = -0.5 * (data[2 * i + 1] + data[2 * j + 1])
+        let v = 0.5 * (data[2 * i] - data[2 * j])
+        re[i] = a + u * c - v * s
+        im[i] = b + v * c + u * s
+        re[j] = a - u * c + v * s
+        im[j] = -b + v * c + u * s
+    }
+    re[n / 4] = data[n / 2]
+    im[n / 4] = data[n / 2 + 1]
+    let real = Vec.filled<f32>(n / 2, 0.0)
+    let imag = Vec.filled<f32>(n / 2, 0.0)
+    split(re, im, mut real, mut imag, 0, n / 2, 0, 1)
+    for i in 0..n / 2 {
+        data[i * 2] = real[i]
+        data[i * 2 + 1] = imag[i]
+    }
+}
