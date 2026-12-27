@@ -1,8 +1,9 @@
 # GemRB → Blood migration plan
 
 Plan to port GemRB (C++14 engine + embedded Python GUI scripts) to the
-[Blood](https://github.com/anomalyco/blood) language, using Blood's native `ui`
-package for windowing, rendering, input and GUI.
+[Blood](https://github.com/anomalyco/blood) language, with SDL2 through FFI
+for windowing, rendering and input. This deviates from the first plan, which used
+Blood's `ui` package, and [the user still has to approve it](01-strategy.md#deviation-sdl2-instead-of-ui).
 
 Toolchain observed on the dev machine: Blood **v0.0.23** (`~/.blood`). Blood is
 pre-alpha with no backward compatibility before 1.0, so the toolchain is pinned
@@ -40,7 +41,7 @@ pre-alpha with no backward compatibility before 1.0, so the toolchain is pinned
 | [07](ws-07-audio.md) | Audio backend, decoders, ambients, music | 02 | 3 |
 | [06](ws-06-game-formats.md) | Game data formats: CRE ITM SPL EFF STO DLG PRO ARE WED WMP GAM CHU | 04, 05 | 5 |
 | [09](ws-09-host-render.md) | Window host, renderer, input (replaces SDLVideo) | 01, 05 | 5 |
-| [10](ws-10-gui.md) | GUI views/controls on `ui`, fonts and text system | 09, 06 (CHU) | 6 |
+| [10](ws-10-gui.md) | GUI views/controls, fonts and text system | 09, 06 (CHU) | 6 |
 | [11](ws-11-world.md) | World model: map, pathfinding, actors, inventory, spells, projectiles | 04, 06 | 6 |
 | [08](ws-08-movies.md) | Movie players (BIK, MVE) | 05, 07, 09 | 6 |
 | [12](ws-12-effects.md) | Effect queue and opcodes (FX, IWD, PST) | 11 | 7 |

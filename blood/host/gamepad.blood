@@ -1,0 +1,132 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace gemrb.host
+
+/// The left stick moves the pointer, the right one scrolls the map like the arrow keys.
+pub struct Gamepad {
+    priv speed: f32 = 0.0
+    priv acceleration: f32 = 1.03
+    priv left_zone: i32 = 5000
+    priv right_zone: i32 = 5000
+    /// The axes of the left and of the right stick. 0 within the dead zone.
+    priv axes: [i32; 4] = [0, 0, 0, 0]
+    priv x: f32 = 0.0
+    priv y: f32 = 0.0
+    priv last: u64 = 0
+    priv held: Vec<u32> = []
+}
+
+pub fn Gamepad.new() -> Gamepad { Gamepad {} }
+
+/// The speed and the acceleration as in the settings of the game, and the dead zones of both sticks.
+pub fn Gamepad.configure(mut pad: Gamepad, speed: i32, acceleration: i32, left_zone: i32, right_zone: i32) {
+    pad.speed = speed.to_f32() / 500.0
+    pad.acceleration = acceleration.to_f32() / 100.0
+    pad.left_zone = left_zone
+    pad.right_zone = right_zone
+}
+
+/// Where the pointer is, if something else moved it.
+pub fn Gamepad.set_position(mut pad: Gamepad, at: gemrb.geom.Point) {
+    pad.x = at.x.to_f32()
+    pad.y = at.y.to_f32()
+}
+
+pub fn Gamepad.set_axis(mut pad: Gamepad, axis: u8, value: i32) {
+    if axis >= 4 { return }
+    let zone = if axis < 2 { pad.left_zone } else { pad.right_zone }
+    pad.axes[axis.to_u64()] = if value.abs() > zone { value } else { 0 }
+}
+
+/// What the sticks did since the last call. `now` is in ms.
+pub fn Gamepad.step(mut pad: Gamepad, now: u64, screen: gemrb.geom.Size) -> Vec<Input> {
+    let inputs: Vec<Input> = []
+    let seconds = std.u64.saturating_sub(now, pad.last).to_f32() / 1000.0
+    pad.last = now
+    // C++ also moves the pointer to its own place if the stick is at rest (D132)
+    if pad.axes[0] != 0 || pad.axes[1] != 0 {
+        pad.x = std.num.clamp(pad.x + pad.distance(pad.axes[0], seconds), 0.0, screen.w.to_f32())
+        pad.y = std.num.clamp(pad.y + pad.distance(pad.axes[1], seconds), 0.0, screen.h.to_f32())
+        inputs.push(.Move { at: gemrb.geom.Point { x: pad.x.to_i32(), y: pad.y.to_i32() } })
+    }
+    let wanted: Vec<u32> = []
+    if pad.axes[2] > 0 { wanted.push(KEY_RIGHT) }
+    if pad.axes[2] < 0 { wanted.push(KEY_LEFT) }
+    if pad.axes[3] > 0 { wanted.push(KEY_DOWN) }
+    if pad.axes[3] < 0 { wanted.push(KEY_UP) }
+    for key in [KEY_RIGHT, KEY_LEFT, KEY_DOWN, KEY_UP] {
+        if pad.held.contains(key) && !wanted.contains(key) { inputs.push(Input.key(key, 0, false)) }
+    }
+    for key in wanted { if !pad.held.contains(key) { inputs.push(Input.key(key, 0, true)) } }
+    pad.held = wanted
+    inputs
+}
+
+priv fn Gamepad.distance(pad: Gamepad, axis: i32, seconds: f32) -> f32 {
+    let size = axis.abs().to_f64().pow(pad.acceleration.to_f64()) * seconds.to_f64() * pad.speed.to_f64()
+    (if axis < 0 { -size } else { size }).to_f32()
+}
+
+priv const LETTERS: str = "abcdefghijklmnopqrstuvwxyz 0123456789"
+
+/// Writes text with the DPad: up and down change the last character, right adds one, left removes it.
+pub struct SoftKeyboard {
+    priv is_empty: bool = true
+    priv is_upper: bool = true
+    priv current: u64 = 0
+    priv previous: Vec<u64> = []
+}
+
+pub fn SoftKeyboard.new() -> SoftKeyboard { SoftKeyboard {} }
+
+/// The input that a button of a controller stands for while text is written. None if it has no meaning for text.
+pub fn SoftKeyboard.press(mut k: SoftKeyboard, button: u8) -> Option<Vec<Input>> {
+    let is_first = k.is_empty
+    let count = LETTERS.len()
+    match button {
+        // the shoulder buttons
+        9 | 10 => {
+            k.is_empty = false
+            if k.current < 26 { k.is_upper = !k.is_upper }
+        }
+        11 | 12 => {
+            k.is_empty = false
+            if !is_first { k.current = (k.current + (if button == 11 { count - 1 } else { 1 })) % count }
+        }
+        13 => {
+            k.remove()
+            return .Some([Input.key(KEY_BACKSPACE, 0, true)])
+        }
+        14 => {
+            k.is_empty = false
+            if !is_first {
+                k.is_upper = false
+                k.previous.push(k.current)
+                k.current = 0
+            }
+            return .Some([k.letter()])
+        }
+        _ => return .None,
+    }
+    .Some([Input.key(KEY_BACKSPACE, 0, true), k.letter()])
+}
+
+priv fn SoftKeyboard.remove(mut k: SoftKeyboard) {
+    let count = k.previous.len()
+    if count == 0 {
+        k.is_empty = true
+        k.current = 0
+    } else {
+        k.current = k.previous[count - 1]
+        k.previous.truncate(count - 1)
+    }
+    if count <= 1 { k.is_upper = true }
+}
+
+priv fn SoftKeyboard.letter(k: SoftKeyboard) -> Input {
+    let c = LETTERS.byte(k.current)
+    if k.is_upper && k.current < 26 { c -= 32 }
+    .Text { text: std.text.from_utf8([c]) ?? "" }
+}

@@ -50,7 +50,7 @@ Fixtures used by the live tests: `LiveGameFixture.h` loads `demo/tester.cfg`
    test, or `(seed: u64)` when the parameters are random.
 4. Live-game fixtures become a test helper `with_demo_game(fn)` that boots the
    Blood engine on `demo/` once per test file, with no window
-   (`ui.Window.headless(.Dark)`) and a null audio layer.
+   (`SDL_VIDEODRIVER=dummy`) and a null audio layer.
 5. Never weaken an assertion. If behavior must change, fix it in C++ first, in a
    separate commit, so both suites agree.
 

@@ -1,0 +1,216 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace gemrb.host
+
+/// The width and the height of a cell in pixels.
+priv const FOG_CELL: i32 = 32
+/// How far the fog at the edges of the map reaches into it.
+priv const FOG_EDGE: i32 = 8
+
+/// What the player knows of a map. The masks have a value for each cell, row by row. Without a mask, all cells are uncovered.
+pub struct Fog {
+    /// The part of the map that is shown.
+    pub area: gemrb.geom.Region
+    pub map: gemrb.geom.Size
+    pub cells: gemrb.geom.Size
+    /// If the cells are moved by half a cell to the left and up.
+    pub is_large: bool
+    pub explored: Option<Vec<bool>>
+    pub visible: Option<Vec<bool>>
+}
+
+/// Something black.
+@derive(Copy)
+pub enum FogShape {
+    Rect { area: gemrb.geom.Region, flags: u32 }
+    /// Four triangles around the middle of a cell, with the alpha of each of their corners. See `fan_corners`.
+    Fan { at: gemrb.geom.Point, alphas: [u8; 12] }
+}
+
+// neighbours of a cell
+priv const NORTH: u8 = 1
+priv const WEST: u8 = 2
+priv const SOUTH: u8 = 4
+priv const EAST: u8 = 8
+
+/// The corners of the triangles of a fan: its middle and two corners of the cell, for the top, right, bottom and left.
+pub fn fan_corners(at: gemrb.geom.Point) -> [gemrb.geom.Point; 12] {
+    let middle = gemrb.geom.Point { x: at.x + FOG_CELL / 2, y: at.y + FOG_CELL / 2 }
+    let right = gemrb.geom.Point { x: at.x + FOG_CELL, y: at.y }
+    let bottom = gemrb.geom.Point { x: at.x, y: at.y + FOG_CELL }
+    let end = gemrb.geom.Point { x: right.x, y: bottom.y }
+    [middle, at, right, middle, right, end, middle, end, bottom, middle, bottom, at]
+}
+
+priv fn first_cell(at: i32, count: i32) -> i32 { std.num.clamp(at / FOG_CELL, 0, count) }
+
+priv fn Fog.is_uncovered(fog: Fog, mask: Option<Vec<bool>>, x: i32, y: i32) -> bool {
+    let .Some(cells) = mask else { return true }
+    if x < 0 || y < 0 || x >= fog.cells.w || y >= fog.cells.h { return false }
+    cells.get_cloned(y.to_u64() * fog.cells.w.to_u64() + x.to_u64()) ?? false
+}
+
+/// The shapes that cover what the player does not see, in the order in which they are drawn. They are relative to the shown part.
+pub fn fog_shapes(fog: Fog) -> Vec<FogShape> {
+    let area = fog.area
+    let cells = gemrb.geom.Size { w: std.num.max(fog.cells.w, 0), h: std.num.max(fog.cells.h, 0) }
+    let large: i32 = if fog.is_large { 1 } else { 0 }
+    let start = gemrb.geom.Point { x: first_cell(area.x, cells.w), y: first_cell(area.y, cells.h) }
+    let end = gemrb.geom.Point {
+        x: std.num.clamp((area.x + area.w) / FOG_CELL + 2 + large, 0, cells.w)
+        y: std.num.clamp((area.y + area.h) / FOG_CELL + 2 + large, 0, cells.h)
+    }
+    // the place of the cell 0,0
+    let origin = gemrb.geom.Point { x: -area.x - large * FOG_CELL / 2, y: -area.y - large * FOG_CELL / 2 }
+    let first = gemrb.geom.Point { x: origin.x + start.x * FOG_CELL, y: origin.y + start.y * FOG_CELL }
+    let shapes: Vec<FogShape> = []
+    push_borders(mut shapes, area, fog.map, first)
+
+    for y in start.y..end.y {
+        // cells of the same kind side by side are one rectangle
+        let unexplored: i32 = 0
+        let shrouded: i32 = 0
+        for x in start.x..end.x {
+            let at = gemrb.geom.Point { x: origin.x + x * FOG_CELL, y: origin.y + y * FOG_CELL }
+            if !fog.is_uncovered(fog.explored, x, y) {
+                unexplored += 1
+                push_cells(mut shapes, at, mut shrouded, HALFTRANS | BLENDED)
+                continue
+            }
+            push_cells(mut shapes, at, mut unexplored, 0)
+            if fog.is_uncovered(fog.visible, x, y) {
+                push_cells(mut shapes, at, mut shrouded, HALFTRANS | BLENDED)
+                let sides = fog.covered_sides(fog.visible, x, y)
+                if sides != 0 { shapes.push(edge_fan(at, sides, 128)) }
+                fog.push_corners(mut shapes, fog.visible, x, y, at, sides, 128)
+            } else {
+                shrouded += 1
+            }
+            let sides = fog.covered_sides(fog.explored, x, y)
+            if sides != 0 { shapes.push(edge_fan(at, sides, 255)) }
+            // C++ does not leave out corners here that the sides already cover
+            fog.push_corners(mut shapes, fog.explored, x, y, at, 0, 255)
+        }
+        let row_end = gemrb.geom.Point { x: origin.x + end.x * FOG_CELL, y: origin.y + y * FOG_CELL }
+        push_cells(mut shapes, row_end, mut shrouded, HALFTRANS | BLENDED)
+        push_cells(mut shapes, row_end, mut unexplored, 0)
+    }
+    shapes
+}
+
+/// Covers the cells that wait to the left of a place.
+priv fn push_cells(mut shapes: Vec<FogShape>, end: gemrb.geom.Point, mut count: i32, flags: u32) {
+    if count == 0 { return }
+    let w = count * FOG_CELL
+    shapes.push(.Rect { area: gemrb.geom.Region { x: end.x - w, y: end.y, w, h: FOG_CELL }, flags })
+    count = 0
+}
+
+priv fn Fog.covered_sides(fog: Fog, mask: Option<Vec<bool>>, x: i32, y: i32) -> u8 {
+    let sides: u8 = 0
+    for (dx, dy, side) in [(0i32, -1i32, NORTH), (-1, 0, WEST), (0, 1, SOUTH), (1, 0, EAST)] {
+        if !fog.is_uncovered(mask, x + dx, y + dy) { sides |= side }
+    }
+    sides
+}
+
+/// Fades from the covered sides to the others. The middle is always dark.
+priv fn edge_fan(at: gemrb.geom.Point, sides: u8, alpha: u8) -> FogShape {
+    // the corners of the fan that a covered side makes dark, one bit for each
+    let dark: u32 = 0
+    for (side, bits) in [(NORTH, 0x816u32), (SOUTH, 0x5a0), (EAST, 0x0b4), (WEST, 0xd02)] { if sides & side != 0 { dark |= bits } }
+    fan(at, dark | 0x249, alpha)
+}
+
+/// A fan with this alpha at the corners whose bits are set.
+priv fn fan(at: gemrb.geom.Point, dark: u32, alpha: u8) -> FogShape {
+    let alphas: [u8; 12] = [0; 12]
+    for i in 0u32..12 { if (dark >> i) & 1 == 1 { alphas[i.to_u64()] = alpha } }
+    .Fan { at, alphas }
+}
+
+/// Softens the corners of a cell where only the cell across is covered: the upper two, then the lower two.
+priv fn Fog.push_corners(
+    fog: Fog,
+    mut shapes: Vec<FogShape>,
+    mask: Option<Vec<bool>>,
+    x: i32,
+    y: i32,
+    at: gemrb.geom.Point,
+    sides: u8,
+    alpha: u8,
+) {
+    for (dy, vertical, left, right) in [(-1i32, NORTH, 0x802u32, 0x014u32), (1, SOUTH, 0x500, 0x0a0)] {
+        let covers_left = !fog.is_uncovered(mask, x - 1, y + dy)
+        let covers_right = !fog.is_uncovered(mask, x + 1, y + dy)
+        if !covers_left && !covers_right { continue }
+        let dark: u32 = 0
+        if covers_left && sides & (vertical | WEST) == 0 { dark |= left }
+        if covers_right && sides & (vertical | EAST) == 0 { dark |= right }
+        shapes.push(fan(at, dark, alpha))
+    }
+}
+
+/// Covers what is outside of the map. `first` is the place of the first cell.
+priv fn push_borders(mut shapes: Vec<FogShape>, area: gemrb.geom.Region, map: gemrb.geom.Size, first: gemrb.geom.Point) {
+    let below = area.y + area.h - map.h
+    let behind = area.x + area.w - map.w
+    if area.y < 0 {
+        shapes.push(.Rect { area: gemrb.geom.Region { x: 0, y: 0, w: area.w, h: -area.y }, flags: 0 })
+        push_edge(mut shapes, first.x, area.w) { x => (gemrb.geom.Point { x, y: -area.y }, NORTH) }
+    }
+    if below > 0 {
+        let y = map.h - area.y
+        shapes.push(.Rect { area: gemrb.geom.Region { x: 0, y, w: area.w, h: below }, flags: 0 })
+        push_edge(mut shapes, first.x, area.w) { x => (gemrb.geom.Point { x, y: y - FOG_EDGE }, SOUTH) }
+    }
+    let top = std.num.max(-area.y, 0)
+    if area.x < 0 {
+        shapes.push(.Rect { area: gemrb.geom.Region { x: 0, y: top, w: -area.x, h: map.h }, flags: 0 })
+        push_edge(mut shapes, top + first.y, map.h) { y => (gemrb.geom.Point { x: -area.x, y }, WEST) }
+    }
+    if behind > 0 {
+        let x = map.w - area.x
+        shapes.push(.Rect { area: gemrb.geom.Region { x, y: top, w: behind, h: map.h }, flags: 0 })
+        push_edge(mut shapes, top + first.y, map.h) { y => (gemrb.geom.Point { x: x - FOG_EDGE, y }, EAST) }
+    }
+}
+
+priv fn push_edge(mut shapes: Vec<FogShape>, from: i32, to: i32, place: i32 -> (gemrb.geom.Point, u8)) {
+    let i = from
+    while i < to {
+        let (at, side) = place(i)
+        shapes.push(edge_fan(at, side, 255))
+        i += FOG_CELL
+    }
+}
+
+pub fn Surface.draw_fog(mut s: Surface, shapes: [FogShape]) {
+    // there are few different fans, but many of each
+    let kinds: Vec<[u8; 12]> = []
+    let fans: Vec<Surface> = []
+    for shape in shapes {
+        match shape {
+            .Rect { area, flags } => s.rect(area, BLACK, true, flags),
+            .Fan { at, alphas } => {
+                let kind: u64 = 0
+                while kind < kinds.len() && kinds[kind] != alphas { kind += 1 }
+                if kind == kinds.len() {
+                    kinds.push(alphas)
+                    fans.push(drawn_fan(alphas))
+                }
+                s.draw_surface(fans[kind], gemrb.geom.Region { x: at.x, y: at.y, w: FOG_CELL, h: FOG_CELL })
+            }
+        }
+    }
+}
+
+priv fn drawn_fan(alphas: [u8; 12]) -> Surface {
+    let fan = Surface.new(gemrb.geom.Size { w: FOG_CELL, h: FOG_CELL })
+    let corners = fan_corners(gemrb.geom.Point { x: 0, y: 0 })
+    let triangles = [Vertex { at: corners[i], color: gemrb.image.Color { r: 0, g: 0, b: 0, a: alphas[i] } } for i in 0u64..12]
+    fan.triangles(triangles, 0)
+    fan
+}

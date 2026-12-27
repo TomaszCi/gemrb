@@ -396,3 +396,45 @@ These rules of the importers need tables, other files or live objects, and are n
 | D115 | the cache does not know for which use a stereo sound was split: one that was first played positional has only its left channel later, and the other way round it is not positional. The source of speech has the same defect | both uses work, except that a positional stereo speech line queued behind an unsplit line still plays only its left channel |
 | D116 | a piece of music with another format than the one before it loses its first samples, because OpenAL refuses to queue both | it is complete |
 | D117 | an ambient without pauses whose sound still plays when the next one is due waits another second, which is heard as a gap | it tries again after at most 50 ms, with the same next sound |
+
+## Host
+
+`gemrb.host` has the window, drawing and input. It links `libSDL2` (2.0.18 or later), so building it needs the development files,
+and a package that uses it writes `Dep { name: "gemrb.host", caps: [.Env, .Fs], allow_ffi: true }`.
+
+- Provide `Sdl`, open a `Window`, and provide `Host.Sdl(window)`. The layer closes the window at its end. `Window.open` fails with
+  `NoWindow` if there is no display.
+- Draw on a `Surface` and give it to `Host.present`. A surface is memory in RGBA and needs no window, so drawing can be tested without
+  one. Where C++ has several buffers, use several surfaces and `draw_surface`.
+- Give each `Message` of `Host.poll` to `Events.dispatch`, and `run` the `Delivery` with a block that calls the listener with that number.
+  `Delivery` also tells if the mouse is to be captured or the text input is to end: the caller asks `Host` for it.
+- `fog_shapes` says what the fog covers, and `Surface.draw_fog` draws it.
+- `Surface.draw` with `BLENDED` is done for 8 pixels at once. The other blend modes are slower, as they go pixel by pixel.
+- Tests need no display: set `SDL_VIDEODRIVER` to `dummy` with `Sdl.set_env` before `Window.open`, and send input with
+  `Sdl.push_event`. `Window.shown` gives what the window shows.
+
+| C++ | Blood |
+|---|---|
+| `Video`, `SDLVideoDriver`, `SDL20VideoDriver` | the service `Host` with the layer `Host.Sdl`, and `Window` |
+| `VideoBuffer`, `BlitSprite`, `BlitGameSprite`, `BlitVideoBuffer`, `GetScreenshot` | `Surface` with `draw`, `draw_masked`, `draw_surface` and `sprite` |
+| `DrawRect`, `DrawPoint`, `DrawLine`, `DrawPolygon`, `DrawCircle`, `DrawEllipse` and the like, `DrawRawGeometry` | `rect`, `point`, `points`, `line`, `lines`, `polygon`, `circle`, `ellipse` and `triangles` of `Surface` |
+| `FogRenderer`, `FogMapData` | `Fog`, `fog_shapes`, `Surface.draw_fog` |
+| `CreateLight`, `SpriteScaleDown`, `SetGamma` | `light`, `scale_down`, `Surface.adjust` |
+| the wait in `SwapBuffers` | `frame_wait` with `Window.refresh_rate`; the caller waits |
+| `Event`, `EventMgr` | `Input`, `Event`, `Events` and `Delivery`, with numbers for the listeners |
+| `KeyMap` | `KeyMap.load`, `lookup` and `resolve`; the caller runs the function |
+| `GamepadControl`, `DPadSoftKeyboard` | `Gamepad` and `SoftKeyboard`, which `Host.Sdl` drives; `Host.configure_gamepad` |
+| `TouchInputEnabled` | `Host.has_touch` |
+| SDL 1.2, the OpenGL shaders and the blitters for RLE sprites | not ported |
+
+| Id | C++ behaviour | Blood behaviour |
+|---|---|---|
+| D130 | the numbers of controller buttons are used as bit masks, so button A is never held, and Y counts as B and X together | each button has its own bit |
+| D131 | the count of repeats of a key or button wraps to 0 after 255 | it stays at 255 |
+| D132 | with a connected gamepad whose stick is at rest, the pointer is moved to its own place in each frame | no event |
+| D133 | a light of 1 by 1 is drawn with a radius of 65535, which writes outside of its memory and crashes | it has one pixel |
+| D134 | the distances in lights with a radius above 255 are cut to 8 bits, which gives rings | the light fades to its edge |
+| D135 | keys without a character are cut to 16 bits and count as another key: Caps Lock as 9, 0 of the keypad as b | they keep their own number and have no character |
+| D136 | the origin of a sprite that is scaled down is divided as an unsigned number, so a negative one becomes huge | it is divided as it is |
+| D137 | the shader dithers wherever the stencil is above 0, so a sprite is never hidden completely | a stencil of 255 hides it, as `Sprite2D.h` describes and SDL 1.2 did |
+| D138 | if the dead zone grows above the value of a stick that is held, the pointer moves in the opposite direction | the direction is that of the stick |

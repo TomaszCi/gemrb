@@ -3,8 +3,8 @@
 ## Goals
 
 - One Blood workspace that builds the whole engine, with no C++ and no Python.
-- `ui` (Blood's native GPU UI package) replaces SDL for windows, rendering,
-  input and GUI.
+- `ui` (Blood's native GPU UI package) was to replace SDL for windows, rendering,
+  input and GUI. WS-09 uses SDL2 instead, see [below](#deviation-sdl2-instead-of-ui).
 - Same game data, same save files, same behavior as the C++ engine, measured by
   the existing tests plus differential tests.
 
@@ -77,26 +77,42 @@ C++ tree, the plugin system and Python are removed.
 | `fmt` | String interpolation `"$x ${e}"` |
 | zlib | `std.compress` (deflate) |
 | libpng | `image` package |
-| FreeType/TTF | `ui` text stack (FreeType/HarfBuzz under `ui`) |
-| SDL video/input | `ui.app.Runner` / `ui.Window` + `v.canvas` / `gpu` |
+| FreeType/TTF | open since WS-09 does not use `ui`: WS-10 decides, e.g. FFI to FreeType |
+| SDL video/input | FFI `extern service` to SDL2, drawing in software (`gemrb.host`) |
 | SDL/OpenAL audio | FFI `extern service` to OpenAL (or `audio` package if it gains device output) |
 | GoogleTest | `test` blocks in `*_tests.blood`; `provide { std.sys.MemFs }` for file fixtures; `pkg/verify` for properties and model checks |
 
+## Deviation: SDL2 instead of `ui`
+
+**The user still has to approve this.** WS-09 found that `ui` 0.0.23 cannot be the host on Linux:
+
+- Blood compiles the C code of fetched packages with `-fno-gnu-inline-asm`, but `ui` uses inline
+  assembly where the headers of the desktop are installed, so the link fails.
+- Its code for X11 and Wayland drops the right and middle button, all releases of keys, the
+  horizontal wheel and touch. It has no gamepads.
+- `v.canvas` draws no images and only a few hundred shapes, and `gpu` has no driver.
+
+`gemrb.host` binds SDL2 and draws in memory. `Host` is a small service, so a layer for `ui` can
+replace SDL2 later. If the user refuses, only that layer has to be written again.
+
 ## UI kit mapping
+
+This section was written for `ui`. With SDL2, game windows and the area viewport are drawn on a
+`gemrb.host.Surface`, and WS-10 has to decide how the engine-own windows are made.
 
 The Infinity Engine GUI is art: MOS backgrounds, BAM button frames, BAM/TTF
 fonts, positions from CHU files. Drawing it with stock `ui.kit` controls would
 change the look of every game. The plan uses a hybrid:
 
 - **Game windows** (CHU-based): one Blood `View` per CHU window. Each control is
-  a custom leaf drawn with `v.image` / `v.canvas` from the game's sprites, at CHU
-  coordinates, in a `ui.Box` with absolute layout. Clicks use `v.on_click(Msg)`.
+  drawn from the game's sprites on a `Surface`, at CHU coordinates. Clicks come from
+  `gemrb.host.Events`.
   Look and pixel positions stay as in the original.
 - **Engine-own windows** (console, GemRB options, debug overlays, launcher /
   game picker, error dialogs): stock `ui.kit` controls (`button`, `switch`,
   `field`, `segments`, lists). This is where the native kit gives most value.
-- **Area viewport** (`GameControl`): a `v.canvas` (or a `gpu` surface) that
-  draws the tile map, actors, effects and fog each frame.
+- **Area viewport** (`GameControl`): a `Surface` on which the tile map, actors,
+  effects and fog are drawn each frame.
 
 Decision to confirm with maintainers: if a full native-kit restyle of game menus
 is wanted, add it as a later, separate workstream after parity.
@@ -124,7 +140,7 @@ every later workstream uses them.
 |---|---|
 | Blood is pre-alpha; no compatibility before 1.0 | Pin `toolchain` in `workspace.blood`; upgrade on one dedicated feature branch with `share/migrations/UPGRADE.md` |
 | Ownership checker has known gaps | Run tests with `--asan` / `--guard` before each push |
-| `ui` on Linux needs Clang 19+, Vulkan, `wgpu-native` v29 in `/usr/local`, Wayland/XCB dev packages | Installed in the `blood-dev-box` image; headless `ui.Window.headless` for tests |
+| `ui` on Linux needs Clang 19+, Vulkan, `wgpu-native` v29 in `/usr/local`, Wayland/XCB dev packages | Not needed while WS-09 uses SDL2, which has its `dummy` driver for tests |
 | No `dyn`, no generic trait methods | Enums + services, decided per workstream (see table above) |
 | Second-class closures | GUI and engine callbacks become message enums |
 | Python GUI scripts (42k lines) must be rewritten | Port per game, after the Blood GUI API is stable; keep a script-call trace as oracle |

@@ -1,0 +1,80 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace gemrb.host
+
+/// These keys have a fixed meaning.
+priv fn is_reserved(key: str) -> bool {
+    match key {
+        "f1" | "f2" | "f3" | "f4" | "f5" | "f6" | "f7" | "f8" | "f9" | "f10" | "f11" | "f12" | "tab" | "space" => true,
+        _ => false,
+    }
+}
+
+/// A function of the GUI scripts.
+pub struct Function { pub module: str, pub function: str, pub group: i32, pub key: u8 }
+
+/// The keys that the player chose for the functions of the GUI.
+pub struct KeyMap { priv functions: Map<str, Function> }
+
+/// Reads `keymap.ini`, whose names are the rows of `keymap.2da`.
+pub fn KeyMap.parse(mut reader: gemrb.streams.Reader, table: gemrb.formats.Table) -> KeyMap needs { std.Log } {
+    let functions: Map<str, Function> = Map.new()
+    while reader.read_line() is .Some(bytes) {
+        let line = gemrb.strings.lower(std.text.from_utf8_lossy(bytes))
+        if line.is_empty() || line.starts_with("#") || line.starts_with("[") || line.starts_with(";") { continue }
+        let end = line.find("=") ?? continue
+        // as in C++, a space behind the key or before the name counts
+        let name = gemrb.strings.trim_end(line[..end]).replace(" ", "_")
+        let chosen = line[end + 1..].clone()
+        let value = gemrb.strings.trim_start(chosen)
+        if name.starts_with("unmappable") || value.is_empty() || is_reserved(value) { continue }
+        // "win1", "win2", "menu"
+        if value.len() > 1 || functions.contains(value) {
+            gemrb.log.warning("KeyMap", "Ignoring key $value")
+            continue
+        }
+        let row = if table.row_index(name).is_some() { name.clone() } else { "Default" }
+        let make = Function {
+            module: table.field_named(row, "MODULE").to_owned()
+            function: table.field_named(row, "FUNCTION").to_owned()
+            group: table.int_named(row, "GROUP")
+            key: value.byte(0)
+        }
+        functions.insert(value.clone(), make.clone())
+        functions.insert(name.clone(), move make)
+    }
+    KeyMap { functions }
+}
+
+/// Reads a file in the folder of the game, or else the resource with its name. None if there is neither, or no table.
+pub fn KeyMap.load(ini: str, table: str) -> Option<KeyMap> needs { gemrb.res.Resources, std.Log, std.sys.Fs } {
+    let tables = gemrb.formats.Tables.new()
+    let .Some(functions) = tables.load(table) else { return .None }
+    if (try std.sys.Fs.read(gemrb.streams.resolve_case(ini))) is .Ok(bytes) {
+        let reader = gemrb.streams.Reader.new(bytes)
+        return .Some(KeyMap.parse(mut reader, functions))
+    }
+    let name = gemrb.streams.file_name(ini)
+    let found = gemrb.res.Resources.find(name[..name.find(".") ?? name.len()].clone(), gemrb.res.ResType.Ini.format(), true)
+    let .Some(resource) = move found else {
+        gemrb.log.warning("KeyMap", "There is no '$name' file...")
+        return .None
+    }
+    let reader = resource.reader()
+    let map = KeyMap.parse(mut reader, functions)
+    resource.close()
+    .Some(map)
+}
+
+/// The function of a key or of a name, in any case.
+pub fn KeyMap.lookup(map: KeyMap, name: str) -> Option<Function> { map.functions.lookup(gemrb.strings.lower(name)) }
+
+/// The function of a key, if it belongs to the group.
+pub fn KeyMap.resolve(map: KeyMap, key: u32, group: i32) -> Option<Function> {
+    if key == 0 || key >= 128 { return .None }
+    let found = map.lookup(std.text.from_utf8([key.to_u8()]) ?? "")
+    if found is .Some(f) && f.group == group { return found }
+    .None
+}

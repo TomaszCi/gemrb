@@ -1,0 +1,257 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace gemrb.host
+
+/// The color and the blend mode of a shape. As in C++, HALFTRANS sets the alpha to 128, COLOR_MOD is MOD, and BLENDED comes before MOD.
+priv fn shape_style(color: gemrb.image.Color, flags: u32) -> (gemrb.image.Color, u32) {
+    let c = color
+    if flags & HALFTRANS != 0 { c.a = 128 }
+    (c, if flags & BLENDED != 0 { BLENDED } else if flags & (MOD | COLOR_MOD) != 0 { MOD } else { 0 })
+}
+
+/// Fills the part of a box that is within the clip.
+priv fn Surface.fill(mut s: Surface, wanted: Box, color: gemrb.image.Color, mode: u32) {
+    let .Some(part) = s.visible(wanted) else { return }
+    let row = std.Vec.zeroed_u8((part.right - part.left).to_u64() * 4)
+    for i in 0..row.len() / 4 { put_color(mut row, i * 4, color) }
+    for y in part.top..part.bottom { s.blend_row(part.left, y, row, mode) }
+}
+
+priv fn Surface.dot(mut s: Surface, x: i64, y: i64, color: gemrb.image.Color, mode: u32) {
+    let c = s.clip
+    if x < c.left || y < c.top || x >= c.right || y >= c.bottom { return }
+    s.blend_row(x, y, [color.r, color.g, color.b, color.a], mode)
+}
+
+pub fn Surface.rect(mut s: Surface, r: gemrb.geom.Region, color: gemrb.image.Color, filled: bool, flags: u32 = 0) {
+    let (c, mode) = shape_style(color, flags)
+    if filled {
+        s.fill(Box.of(r), c, mode)
+        return
+    }
+    let b = Box.of(r)
+    let right = b.right - 1
+    let bottom = b.bottom - 1
+    s.path([(b.left, b.top), (right, b.top), (right, bottom), (b.left, bottom), (b.left, b.top)], c, mode)
+}
+
+pub fn Surface.point(mut s: Surface, p: gemrb.geom.Point, color: gemrb.image.Color, flags: u32 = 0) { s.points([p], color, flags) }
+
+pub fn Surface.points(mut s: Surface, points: [gemrb.geom.Point], color: gemrb.image.Color, flags: u32 = 0) {
+    s.points_from(gemrb.geom.Point { x: 0, y: 0 }, points, color, flags)
+}
+
+priv fn Surface.points_from(mut s: Surface, origin: gemrb.geom.Point, points: [gemrb.geom.Point], color: gemrb.image.Color, flags: u32) {
+    let (c, mode) = shape_style(color, flags)
+    for p in points { s.dot(origin.x.to_i64() + p.x.to_i64(), origin.y.to_i64() + p.y.to_i64(), c, mode) }
+}
+
+pub fn Surface.line(mut s: Surface, from: gemrb.geom.Point, to: gemrb.geom.Point, color: gemrb.image.Color, flags: u32 = 0) {
+    s.lines([from, to], color, flags)
+}
+
+/// Connects each point with the next one.
+pub fn Surface.lines(mut s: Surface, points: [gemrb.geom.Point], color: gemrb.image.Color, flags: u32 = 0) {
+    let (c, mode) = shape_style(color, flags)
+    s.path([(p.x.to_i64(), p.y.to_i64()) for p in points], c, mode)
+}
+
+/// Draws a polygon whose bounds begin at `at`.
+pub fn Surface.polygon(
+    mut s: Surface,
+    polygon: gemrb.geom.Polygon,
+    at: gemrb.geom.Point,
+    color: gemrb.image.Color,
+    filled: bool,
+    flags: u32 = 0,
+) {
+    let (c, mode) = shape_style(color, flags)
+    let left = at.x.to_i64()
+    let top = at.y.to_i64()
+    if filled {
+        let rows = polygon.rows()
+        for i in 0..rows.len() {
+            let y = top + i.to_i64()
+            for span in rows[i] {
+                s.fill(Box { left: left + span.first.to_i64(), top: y, right: left + span.last.to_i64() + 1, bottom: y + 1 }, c, mode)
+            }
+        }
+        return
+    }
+    let origin = polygon.bounds()
+    let corners = [(left + p.x.to_i64() - origin.x.to_i64(), top + p.y.to_i64() - origin.y.to_i64()) for p in polygon.corners()]
+    corners.push(corners[0])
+    s.path(corners, c, mode)
+}
+
+pub fn Surface.circle(mut s: Surface, center: gemrb.geom.Point, radius: u16, color: gemrb.image.Color, flags: u32 = 0) {
+    s.points_from(center, gemrb.geom.circle(gemrb.geom.Point { x: 0, y: 0 }, radius), color, flags)
+}
+
+/// The ellipse that fills the region.
+pub fn Surface.ellipse(mut s: Surface, area: gemrb.geom.Region, color: gemrb.image.Color, flags: u32 = 0) {
+    s.points_from(area.origin(), gemrb.geom.ellipse(gemrb.geom.Region { x: 0, y: 0, w: area.w, h: area.h }), color, flags)
+}
+
+/// Lines as SDL_RenderDrawLines draws them: a corner belongs to the line that begins there, and the last point is drawn unless it is the first one.
+priv fn Surface.path(mut s: Surface, points: [(i64, i64)], color: gemrb.image.Color, mode: u32) {
+    let has_line = false
+    for i in 1..points.len() {
+        let (x1, y1) = points[i - 1]
+        let (x2, y2) = points[i]
+        let is_last = i == points.len() - 1 && (!has_line || points[i] != points[0])
+        if x1 == x2 && y1 == y2 && i < points.len() - 1 { continue }
+        if x1 == x2 || y1 == y2 {
+            // without the end point, unless it is the last one
+            let back = if is_last { 0 } else { 1 }
+            let left = if x2 < x1 { x2 + back } else { x1 }
+            let right = if x2 > x1 { x2 - back } else { x1 }
+            let top = if y2 < y1 { y2 + back } else { y1 }
+            let bottom = if y2 > y1 { y2 - back } else { y1 }
+            if is_last || x1 != x2 || y1 != y2 { s.fill(Box { left, top, right: right + 1, bottom: bottom + 1 }, color, mode) }
+        } else {
+            s.slanted_line(points[i - 1], points[i], is_last, color, mode)
+        }
+        has_line = true
+    }
+}
+
+/// Bresenham's algorithm. As in SDL, the line is first cut at the edges of the surface, which can move its pixels.
+priv fn Surface.slanted_line(mut s: Surface, from: (i64, i64), to: (i64, i64), with_end: bool, color: gemrb.image.Color, mode: u32) {
+    let .Some(((x1, y1), (x2, y2))) = cut_line(from, to, s.size) else { return }
+    let dx = (x2 - x1).abs()
+    let dy = (y2 - y1).abs()
+    let step_x: i64 = if x1 > x2 { -1 } else { 1 }
+    let step_y: i64 = if y1 > y2 { -1 } else { 1 }
+    let long = std.num.max(dx, dy)
+    let short = std.num.min(dx, dy)
+    let error = 2 * short - long
+    let x = x1
+    let y = y1
+    for _ in 0..long + (if with_end { 1 } else { 0 }) {
+        s.dot(x, y, color, mode)
+        let is_diagonal = error >= 0
+        if is_diagonal || dx >= dy { x += step_x }
+        if is_diagonal || dx < dy { y += step_y }
+        error += 2 * (if is_diagonal { short - long } else { short })
+    }
+}
+
+/// The part of a line within the size, with ends that are rounded as in SDL_IntersectRectAndLine.
+priv fn cut_line(from: (i64, i64), to: (i64, i64), size: gemrb.geom.Size) -> Option<((i64, i64), (i64, i64))> {
+    let right = size.w.to_i64() - 1
+    let bottom = size.h.to_i64() - 1
+    if right < 0 || bottom < 0 { return .None }
+    let ends = [from, to]
+    while true {
+        let first = outside(ends[0], right, bottom)
+        let second = outside(ends[1], right, bottom)
+        if first & second != 0 { return .None }
+        if first | second == 0 { return .Some((ends[0], ends[1])) }
+        let (x1, y1) = ends[0]
+        let (x2, y2) = ends[1]
+        let side = if first != 0 { first } else { second }
+        let i: u64 = if first != 0 { 0 } else { 1 }
+        ends[i] = if side & (ABOVE | BELOW) != 0 {
+            let y = if side & ABOVE != 0 { 0 } else { bottom }
+            (x1 + scaled(x2 - x1, y - y1, y2 - y1), y)
+        } else {
+            let x = if side & LEFT_OF != 0 { 0 } else { right }
+            (x, y1 + scaled(y2 - y1, x - x1, x2 - x1))
+        }
+    }
+    .None
+}
+
+/// `a * b / c`, cut to a whole number. Floats are exact for all real sizes, and do not overflow for others.
+priv fn scaled(a: i64, b: i64, c: i64) -> i64 { (a.to_f64() * b.to_f64() / c.to_f64()).to_i64() }
+
+priv const ABOVE: u8 = 1
+priv const BELOW: u8 = 2
+priv const LEFT_OF: u8 = 4
+priv const RIGHT_OF: u8 = 8
+
+/// The sides on which a point is outside.
+priv fn outside(p: (i64, i64), right: i64, bottom: i64) -> u8 {
+    let (x, y) = p
+    let sides = if y < 0 { ABOVE } else if y > bottom { BELOW } else { 0 }
+    sides | (if x < 0 { LEFT_OF } else if x > right { RIGHT_OF } else { 0 })
+}
+
+/// A corner of a triangle.
+@derive(Copy)
+pub struct Vertex { pub at: gemrb.geom.Point, pub color: gemrb.image.Color }
+
+/// Draws a triangle for each three corners, and mixes their colors between them.
+pub fn Surface.triangles(mut s: Surface, corners: [Vertex], flags: u32) {
+    for i in 0..corners.len() / 3 {
+        let (a, b, c) = (corners[i * 3], corners[i * 3 + 1], corners[i * 3 + 2])
+        if a.is_near() && b.is_near() && c.is_near() { s.triangle(a, b, c, flags) }
+    }
+}
+
+// shortcut: triangles with a corner more than 2^24 pixels away are not drawn, clip them if something needs them; i64 would overflow
+priv fn Vertex.is_near(v: Vertex) -> bool { std.num.max(v.at.x.to_i64().abs(), v.at.y.to_i64().abs()) <= 0x100_0000 }
+
+priv fn Surface.triangle(mut s: Surface, a: Vertex, second: Vertex, third: Vertex, flags: u32) {
+    let is_clockwise = cross(a, second, 2 * third.at.x.to_i64(), 2 * third.at.y.to_i64()) > 0
+    let b = if is_clockwise { second } else { third }
+    let c = if is_clockwise { third } else { second }
+    let area = cross(a, b, 2 * c.at.x.to_i64(), 2 * c.at.y.to_i64())
+    if area == 0 { return }
+    let .Some(part) = s.visible(Box {
+        left: std.num.min(std.num.min(a.at.x, b.at.x), c.at.x).to_i64()
+        top: std.num.min(std.num.min(a.at.y, b.at.y), c.at.y).to_i64()
+        right: std.num.max(std.num.max(a.at.x, b.at.x), c.at.x).to_i64()
+        bottom: std.num.max(std.num.max(a.at.y, b.at.y), c.at.y).to_i64()
+    }) else { return }
+    let mode = if flags & BLENDED != 0 { BLENDED } else { 0 }
+    let row: Vec<u8> = Vec.with_capacity((part.right - part.left).to_u64() * 4)
+    // how much of each corner a pixel has, and its change from one pixel to the next
+    let steps = [step_x(b, c), step_x(c, a), step_x(a, b)]
+    let limits = [edge_limit(b, c), edge_limit(c, a), edge_limit(a, b)]
+    for y in part.top..part.bottom {
+        // the middle of the first pixel
+        let px = 2 * part.left + 1
+        let py = 2 * y + 1
+        let shares = [cross(b, c, px, py), cross(c, a, px, py), cross(a, b, px, py)]
+        let first = part.left
+        row.clear()
+        for x in part.left..part.right {
+            if shares[0] >= limits[0] && shares[1] >= limits[1] && shares[2] >= limits[2] {
+                if row.is_empty() { first = x }
+                row.push(mixed(shares, a.color.r, b.color.r, c.color.r, area))
+                row.push(mixed(shares, a.color.g, b.color.g, c.color.g, area))
+                row.push(mixed(shares, a.color.b, b.color.b, c.color.b, area))
+                row.push(mixed(shares, a.color.a, b.color.a, c.color.a, area))
+            } else if !row.is_empty() {
+                break
+            }
+            for i in 0u64..3 { shares[i] += steps[i] }
+        }
+        if !row.is_empty() { s.blend_row(first, y, row, mode) }
+    }
+}
+
+/// On which side of the edge from p to q a place is, in half pixels. Positive on its right, if y grows downwards.
+priv fn cross(p: Vertex, q: Vertex, x: i64, y: i64) -> i64 {
+    let px = 2 * p.at.x.to_i64()
+    let py = 2 * p.at.y.to_i64()
+    (2 * q.at.x.to_i64() - px) * (y - py) - (2 * q.at.y.to_i64() - py) * (x - px)
+}
+
+/// The change of `cross` for one pixel to the right.
+priv fn step_x(p: Vertex, q: Vertex) -> i64 { -4 * (q.at.y.to_i64() - p.at.y.to_i64()) }
+
+/// Pixels on an edge belong to the triangle on its right or below it, so that only one of two neighbours draws them.
+priv fn edge_limit(p: Vertex, q: Vertex) -> i64 {
+    let is_top = p.at.y == q.at.y && q.at.x > p.at.x
+    if is_top || q.at.y < p.at.y { 0 } else { 1 }
+}
+
+priv fn mixed(shares: [i64; 3], a: u8, b: u8, c: u8, area: i64) -> u8 {
+    if a == b && b == c { return a }
+    ((shares[0] * a.to_i64() + shares[1] * b.to_i64() + shares[2] * c.to_i64()) / area).to_u8()
+}

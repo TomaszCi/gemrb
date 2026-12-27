@@ -16,11 +16,12 @@
 
 - `Interface` is split, not ported: config → `gemrb.app.Config`
   (`config` package or own INI parser from WS-04), state → `Engine`, init →
-  `provide { ... }` wiring at `main`, loop → `ui.app.Runner` `next()` with a
-  fixed AI tick (`GameLoop`) and a draw pass.
+  `provide { ... }` wiring at `main`, loop → own loop with
+  `Host.poll`, a fixed AI tick (`GameLoop`), a draw pass, `Host.present` and `frame_wait`
+  (WS-09 uses SDL2 instead of `ui`, [to be approved](01-strategy.md#deviation-sdl2-instead-of-ui)).
 - `HandleFlags` (deferred actions: load game, quit, change window) → `Cmds`.
 - `GameControl`: area viewport input (selection, formation, targeting cursors)
-  and drawing; uses WS-09 canvas.
+  and drawing; uses the `Surface` of WS-09.
 - Keep command-line flags and `GemRB.cfg` keys compatible.
 
 ## Tests

@@ -1,0 +1,336 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace gemrb.host
+
+// keys that are no characters, see EventMgr.h
+pub const KEY_LEFT: u32 = 0x81
+pub const KEY_RIGHT: u32 = 0x82
+pub const KEY_UP: u32 = 0x83
+pub const KEY_DOWN: u32 = 0x84
+pub const KEY_DELETE: u32 = 0x85
+pub const KEY_RETURN: u32 = 0x86
+pub const KEY_BACKSPACE: u32 = 0x87
+pub const KEY_TAB: u32 = 0x88
+pub const KEY_ALT: u32 = 0x89
+pub const KEY_HOME: u32 = 0x8a
+pub const KEY_END: u32 = 0x8b
+pub const KEY_ESCAPE: u32 = 0x8c
+pub const KEY_PAGE_UP: u32 = 0x8d
+pub const KEY_PAGE_DOWN: u32 = 0x8e
+pub const KEY_GRAB: u32 = 0x8f
+/// F1. The other function keys follow it.
+pub const KEY_F1: u32 = 0x90
+
+pub const MOD_SHIFT: u8 = 1
+pub const MOD_CTRL: u8 = 2
+pub const MOD_ALT: u8 = 4
+
+pub const BUTTON_ACTION: u8 = 1
+pub const BUTTON_MIDDLE: u8 = 2
+pub const BUTTON_MENU: u8 = 4
+
+// masks for monitors
+pub const MOUSE_EVENTS: u32 = 0xf
+pub const KEY_EVENTS: u32 = 0x30
+pub const TOUCH_EVENTS: u32 = 0x1c0
+pub const TEXT_EVENTS: u32 = 0x200
+pub const CONTROLLER_EVENTS: u32 = 0x1c00
+pub const REDRAW_EVENTS: u32 = 0x2000
+pub const WINDOW_EVENTS: u32 = 0x7c000
+
+/// How long after a press the next one counts as its repeat, in ms.
+priv const REPEAT_DELAY: u64 = 250
+/// How far away the next click may be.
+priv const CLICK_RADIUS: i32 = 5
+
+@derive(Copy, Eq, Show)
+pub struct Finger { pub id: i64, pub at: gemrb.geom.Point, pub delta: gemrb.geom.Point }
+
+/// What a device or the window did.
+pub enum Input {
+    Move { at: gemrb.geom.Point }
+    Press { at: gemrb.geom.Point, button: u8 }
+    Release { at: gemrb.geom.Point, button: u8 }
+    Scroll { by: gemrb.geom.Point }
+    /// `character` is 0 for keys without one.
+    KeyDown { key: u32, character: u32 }
+    KeyUp { key: u32, character: u32 }
+    /// All fingers that touch the screen.
+    TouchMove { fingers: Vec<Finger> }
+    TouchDown { fingers: Vec<Finger> }
+    TouchUp { fingers: Vec<Finger> }
+    Text { text: str }
+    ControllerDown { button: u8 }
+    ControllerUp { button: u8 }
+    /// Something wants the whole screen to be drawn again.
+    Redraw
+    Quit
+    PointerLeft
+    PointerEntered
+    Minimized
+    Restored
+}
+
+/// A key with the character that it has with these modifiers.
+pub fn Input.key(key: u32, mods: u8, is_down: bool) -> Input {
+    let character: u32 = if key < 32 || key >= KEY_LEFT { 0 } else { key }
+    if mods & MOD_SHIFT != 0 && character >= 97 && character <= 122 { character -= 32 }
+    if is_down { .KeyDown { key, character } } else { .KeyUp { key, character } }
+}
+
+/// The bit of an input in the masks of monitors. The first ones are those of C++.
+pub fn Input.mask(input: Input) -> u32 {
+    let index: u32 = match input {
+        .Move { .. } => 0,
+        .Release { .. } => 1,
+        .Press { .. } => 2,
+        .Scroll { .. } => 3,
+        .KeyUp { .. } => 4,
+        .KeyDown { .. } => 5,
+        .TouchMove { .. } => 6,
+        .TouchUp { .. } => 7,
+        .TouchDown { .. } => 8,
+        .Text { .. } => 9,
+        .ControllerUp { .. } => 11,
+        .ControllerDown { .. } => 12,
+        .Redraw => 13,
+        .Quit => 14,
+        .PointerLeft => 15,
+        .PointerEntered => 16,
+        .Minimized => 17,
+        .Restored => 18,
+    }
+    1u32 << index
+}
+
+/// An input with what was known when it was dispatched.
+pub struct Event {
+    pub input: Input
+    pub mods: u8
+    pub time: u64
+    /// Of the pointer, or the middle of all fingers.
+    pub position: gemrb.geom.Point = gemrb.geom.Point { x: 0, y: 0 }
+    pub delta: gemrb.geom.Point = gemrb.geom.Point { x: 0, y: 0 }
+    /// The mouse buttons that are held.
+    pub buttons: u8 = 0
+    /// 1 for a single press, 2 for a double click.
+    pub repeats: u8 = 0
+}
+
+/// Counts presses of the same button that follow each other quickly.
+@derive(Copy)
+priv struct Repeats { last: Option<(u32, u64)> = .None, count: u8 = 0 }
+
+priv fn Repeats.press(mut r: Repeats, button: u32, now: u64, is_near: bool) {
+    let is_repeat = if r.last is .Some((old, time)) { old == button && now <= time + REPEAT_DELAY && is_near } else { false }
+    // C++ starts again from 0 (D131)
+    r.count = if is_repeat { std.u8.saturating_add(r.count, 1) } else { 1 }
+    r.last = .Some((button, now))
+}
+
+@derive(Copy)
+priv struct HotKey { id: u64, key: u32, mods: u8 }
+
+@derive(Copy)
+priv struct Monitor { id: u64, mask: u32 }
+
+/// Which listeners get an event, and what the window has to do.
+pub struct Delivery {
+    pub event: Event
+    /// If the window has to follow the pointer outside of it from now on, or no longer.
+    pub capture: Option<bool> = .None
+    /// If text input ends, in case it is active.
+    pub stop_text: bool = false
+    priv hot_keys: Vec<u64> = []
+    priv monitors: Vec<u64> = []
+}
+
+/// Calls the block with the number of each listener: the hot keys until it returns true for one that takes the event, then the monitors.
+pub fn Delivery.run(delivery: Delivery, listener: u64 -> bool) {
+    for id in delivery.hot_keys { if listener(id) { return } }
+    for id in delivery.monitors { let _ = listener(id) }
+}
+
+/// Keeps the state of all devices, and decides who gets an event. Listeners are numbers, whose meaning only the caller knows.
+pub struct Events {
+    pub touch_enabled: bool = false
+    priv held_mods: u8 = 0
+    priv held_buttons: u8 = 0
+    priv held_controller: u32 = 0
+    priv at: gemrb.geom.Point = gemrb.geom.Point { x: 0, y: 0 }
+    priv fingers: Vec<Finger> = []
+    priv hot_keys: Vec<HotKey> = []
+    priv monitors: Vec<Monitor> = []
+    priv next_id: u64 = 1
+    priv key_repeats: Repeats = Repeats {}
+    priv controller_repeats: Repeats = Repeats {}
+    /// Shared by the mouse and fingers, which count as the button 0.
+    priv click_repeats: Repeats = Repeats {}
+    priv clicked: gemrb.geom.Point = gemrb.geom.Point { x: 0, y: 0 }
+}
+
+pub fn Events.new() -> Events { Events {} }
+
+/// The modifiers of the last key.
+pub fn Events.mods(events: Events) -> u8 { events.held_mods }
+pub fn Events.buttons(events: Events) -> u8 { events.held_buttons }
+pub fn Events.pointer(events: Events) -> gemrb.geom.Point { events.at }
+pub fn Events.finger_count(events: Events) -> u64 { events.fingers.len() }
+
+pub fn Events.controller_held(events: Events, button: u8) -> bool { button < 32 && (events.held_controller >> button.to_u32()) & 1 == 1 }
+
+/// Listens to a key with exactly these modifiers. None for keys below the space, which cannot be hot keys.
+pub fn Events.add_hot_key(mut events: Events, key: u32, mods: u8) -> Option<u64> {
+    if key < 32 { return .None }
+    let id = events.new_id()
+    events.hot_keys.push(HotKey { id, key, mods })
+    .Some(id)
+}
+
+/// Listens to all events of the mask that no hot key takes.
+pub fn Events.add_monitor(mut events: Events, mask: u32) -> u64 {
+    let id = events.new_id()
+    events.monitors.push(Monitor { id, mask })
+    id
+}
+
+priv fn Events.new_id(mut events: Events) -> u64 {
+    let id = events.next_id
+    events.next_id += 1
+    id
+}
+
+pub fn Events.remove(mut events: Events, id: u64) {
+    events.hot_keys = [k for k in events.hot_keys if k.id != id]
+    events.monitors = [m for m in events.monitors if m.id != id]
+}
+
+/// Updates the state. None if nobody may get the event: empty text, or touches while they are not enabled.
+pub fn Events.dispatch(mut events: Events, move input: Input, mods: u8, now: u64) -> Option<Delivery> {
+    let mask = input.mask()
+    if mask & TOUCH_EVENTS != 0 && !events.touch_enabled { return .None }
+    let position = events.at
+    let delta = gemrb.geom.Point { x: 0, y: 0 }
+    let repeats: u8 = 0
+    let capture: Option<bool> = .None
+    let stop_text = false
+    let hot_keys: Vec<u64> = []
+    match input {
+        .Text { text } => { if text.is_empty() { return .None } }
+        .KeyDown { key, .. } | .KeyUp { key, .. } => {
+            if mask & (1 << 5) != 0 { events.key_repeats.press(key, now, true) }
+            repeats = events.key_repeats.count
+            events.held_mods = mods
+            hot_keys = [k.id for k in events.hot_keys if k.key == key && k.mods == mods]
+        }
+        .ControllerDown { button } => {
+            if button < 32 { events.held_controller |= 1u32 << button.to_u32() }
+            events.held_buttons |= controller_mouse_button(button) ?? 0
+            events.controller_repeats.press(button.to_u32(), now, true)
+            repeats = events.controller_repeats.count
+        }
+        .ControllerUp { button } => {
+            if button < 32 { events.held_controller &= ~(1u32 << button.to_u32()) }
+            events.held_buttons &= ~(controller_mouse_button(button) ?? 0)
+            repeats = events.controller_repeats.count
+        }
+        .Move { at } => {
+            position = at
+            delta = events.at.sub(at)
+        }
+        .Press { at, button } => {
+            position = at
+            delta = events.at.sub(at)
+            events.click(button.to_u32(), at, now)
+            repeats = events.click_repeats.count
+            events.held_buttons |= button
+            capture = .Some(true)
+            stop_text = true
+        }
+        .Release { at, button } => {
+            position = at
+            delta = events.at.sub(at)
+            repeats = events.click_repeats.count
+            events.held_buttons &= ~button
+            if events.held_buttons == 0 { capture = .Some(false) }
+        }
+        .Scroll { by } => { delta = by }
+        .TouchMove { fingers } | .TouchDown { fingers } | .TouchUp { fingers } => {
+            let (middle, moved) = touch_center(fingers)
+            position = middle
+            delta = moved
+            if mask & (1 << 8) != 0 {
+                events.click(0, position, now)
+                capture = .Some(true)
+                stop_text = true
+            }
+            if mask & (1 << 6) == 0 { repeats = events.click_repeats.count }
+            events.track(mask, fingers)
+        }
+        .Redraw => { stop_text = true }
+        .Quit | .PointerLeft | .PointerEntered | .Minimized | .Restored => {}
+    }
+    if mask & MOUSE_EVENTS != 0 { events.at = position }
+    let monitors = [m.id for m in events.monitors if m.mask & mask != 0]
+    let event = Event { input, mods, time: now, position, delta, buttons: events.held_buttons, repeats }
+    .Some(Delivery { event, capture, stop_text, hot_keys, monitors })
+}
+
+priv fn Events.click(mut events: Events, button: u32, at: gemrb.geom.Point, now: u64) {
+    events.click_repeats.press(button, now, events.clicked.is_within_radius(CLICK_RADIUS, at))
+    events.clicked = at
+}
+
+/// Remembers the fingers on the screen. As in C++, one that comes or goes is the first of its event.
+priv fn Events.track(mut events: Events, mask: u32, fingers: [Finger]) {
+    if mask & (1 << 6) != 0 {
+        events.fingers = []
+        for f in fingers { events.put_finger(f) }
+    } else if fingers.len() > 0 {
+        let first = fingers[0]
+        if mask & (1 << 8) != 0 { events.put_finger(first) } else { events.fingers = [f for f in events.fingers if f.id != first.id] }
+    }
+    if fingers.len() == 1 { events.at = fingers[0].at }
+}
+
+priv fn Events.put_finger(mut events: Events, finger: Finger) {
+    events.fingers = [f for f in events.fingers if f.id != finger.id]
+    events.fingers.push(finger)
+}
+
+/// The middle of the fingers, and the largest movement in each direction.
+priv fn touch_center(fingers: [Finger]) -> (gemrb.geom.Point, gemrb.geom.Point) {
+    let sum = gemrb.geom.Point { x: 0, y: 0 }
+    let delta = gemrb.geom.Point { x: 0, y: 0 }
+    if fingers.len() == 0 { return (sum, delta) }
+    for f in fingers {
+        sum = sum.add(f.at)
+        if f.delta.x.abs() > delta.x.abs() { delta.x = f.delta.x }
+        if f.delta.y.abs() > delta.y.abs() { delta.y = f.delta.y }
+    }
+    let count = fingers.len().to_i32()
+    (gemrb.geom.Point { x: sum.x / count, y: sum.y / count }, delta)
+}
+
+/// The mouse button that a button of a controller stands for.
+pub fn controller_mouse_button(button: u8) -> Option<u8> {
+    match button {
+        0 => .Some(BUTTON_ACTION),
+        1 => .Some(BUTTON_MENU),
+        7 => .Some(BUTTON_MIDDLE),
+        _ => .None,
+    }
+}
+
+/// The key that a button of a controller stands for.
+pub fn controller_key(button: u8) -> Option<u32> {
+    match button {
+        11 => .Some(KEY_UP),
+        12 => .Some(KEY_DOWN),
+        13 => .Some(KEY_LEFT),
+        14 => .Some(KEY_RIGHT),
+        _ => .None,
+    }
+}

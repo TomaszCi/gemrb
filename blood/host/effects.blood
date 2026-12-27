@@ -1,0 +1,77 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace gemrb.host
+
+/// A white ellipse whose alpha falls from the intensity in its middle to 0 at its edge. Its origin is its middle.
+pub fn light(size: gemrb.geom.Size, intensity: u8) -> gemrb.image.Sprite {
+    if size.w <= 0 || size.h <= 0 { return gemrb.image.Sprite.rgba(gemrb.geom.Region { x: 0, y: 0, w: 0, h: 0 }, []) }
+    let middle = gemrb.geom.Point { x: size.w / 2, y: size.h / 2 }
+    // the middle is the only pixel of the smallest light (D133)
+    let radius = std.num.max(std.num.max(middle.x, middle.y), 1).to_f32()
+    let pixels = std.Vec.zeroed_u8(size.w.to_u64() * size.h.to_u64() * 4)
+    let points = gemrb.geom.ellipse(gemrb.geom.Region { x: -middle.x, y: -middle.y, w: size.w, h: size.h })
+    // the points come in pairs on the same row
+    for i in 0..points.len() / 4 {
+        let right = points[i * 4]
+        for x in 0..=right.x {
+            // C++ cuts the distance to 8 bits (D134)
+            let distance = std.f64.hypot(x.to_f64(), right.y.to_f64()).to_i32()
+            let faded = (distance.to_f32() / radius * intensity.to_f32()).to_u8()
+            let alpha = intensity - std.num.min(faded, intensity)
+            for (side, dx) in [(0u64, x), (1, -x), (2, -x), (3, x)] {
+                let at = ((middle.y + points[i * 4 + side].y).to_u64() * size.w.to_u64() + (middle.x + dx).to_u64()) * 4
+                put_color(mut pixels, at, gemrb.image.Color { r: 255, g: 255, b: 255, a: alpha })
+            }
+        }
+    }
+    gemrb.image.Sprite.rgba(gemrb.geom.Region { x: middle.x, y: middle.y, w: size.w, h: size.h }, pixels)
+}
+
+/// All values of a channel to this power.
+priv fn gamma_table(power: f64) -> Vec<u8> { [(0.5 + (i.to_f64() / 255.0).pow(power) * 255.0).to_u8() for i in 0u32..256] }
+
+/// A smaller sprite, each pixel of which is the average of a square of `ratio` by `ratio`.
+pub fn scale_down(sprite: gemrb.image.Sprite, ratio: u32) -> gemrb.image.Sprite requires ratio > 0 {
+    let old = sprite.bounds
+    // C++ divides the origin as an unsigned number (D136)
+    let by = std.num.min(ratio, std.i32.MAX.to_u32()).to_i32()
+    let bounds = gemrb.geom.Region { x: old.x / by, y: old.y / by, w: old.w / by, h: old.h / by }
+    let to_linear = gamma_table(2.2)
+    let from_linear = gamma_table(1.0 / 2.2)
+    let count = ratio.to_u64() * ratio.to_u64()
+    let pixels: Vec<u8> = []
+    for y in 0..bounds.h {
+        for x in 0..bounds.w {
+            let sums: [u64; 4] = [0, 0, 0, 0]
+            for dy in 0..by {
+                for dx in 0..by {
+                    let c = sprite.pixel(gemrb.geom.Point { x: x * by + dx, y: y * by + dy })
+                    let channels = [c.r, c.g, c.b, c.a]
+                    for i in 0u64..4 { sums[i] += to_linear[channels[i].to_u64()].to_u64() }
+                }
+            }
+            for sum in sums { pixels.push(from_linear[sum / count]) }
+        }
+    }
+    gemrb.image.Sprite.rgba(bounds, pixels)
+}
+
+/// Changes the colors as the settings for brightness and contrast ask for. 0 changes nothing.
+pub fn Surface.adjust(mut s: Surface, brightness: i32, contrast: i32) {
+    if brightness == 0 && contrast == 0 { return }
+    let table: Vec<u8> = [
+        (std.num.clamp((v.to_f64() / 255.0 + brightness.to_f64() * 0.0015) * (1.0 + contrast.to_f64() * 0.05), 0.0, 1.0) * 255.0 + 0.5).to_u8()
+        for v in 0u32..256
+    ]
+    for i in 0..s.bytes.len() { if i % 4 != 3 { s.bytes[i] = table[s.bytes[i].to_u64()] } }
+}
+
+/// How many ms to wait after a frame that took `elapsed` ms, for at most `limit` frames per second. 0 is no limit. The refresh rate limits it too.
+pub fn frame_wait(limit: u32, refresh: Option<u32>, elapsed: u64) -> u64 {
+    let rate = refresh ?? 0
+    let lowest = if rate == 0 || (limit > 0 && limit < rate) { limit } else { rate }
+    if lowest == 0 { return 0 }
+    std.u64.saturating_sub(1000 / lowest.to_u64(), elapsed)
+}

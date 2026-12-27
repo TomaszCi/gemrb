@@ -1,4 +1,4 @@
-# WS-10 GUI on Blood `ui`
+# WS-10 GUI
 
 **Depends on:** WS-09, WS-06 (CHU) · **Unblocks:** 15, 16
 
@@ -15,16 +15,17 @@
 
 ## Design notes (see [01-strategy.md](01-strategy.md#ui-kit-mapping))
 
-- Immediate-mode style: each frame `draw(state, mut v)` builds the view tree from
-  GUI state; GemRB's retained `Window`/`Control` objects become plain data
+- WS-09 uses SDL2 instead of `ui`, which the user still has to approve (see [01-strategy.md](01-strategy.md#deviation-sdl2-instead-of-ui)).
+  So windows are drawn on a `gemrb.host.Surface`, and input comes from `gemrb.host.Events`.
+- Immediate-mode style: each frame is drawn from GUI state; GemRB's retained `Window`/`Control` objects become plain data
   (`WindowState`, `ControlState`) owned by `Gui`.
 - Callbacks (`Control::SetAction`, script callbacks) become `Msg` variants:
   `Msg.Control { window, control, event }`. WS-15 handles them.
-- CHU controls: custom leaves drawn from BAM/MOS sprites at CHU rects.
-  Engine-own windows (Console, GemRB options): stock `ui.kit`.
-- Fonts: BAM bitmap fonts drawn by the GemRB text system on top of `v.canvas`;
-  TTF fonts through `ui` text (FreeType/HarfBuzz) with `v.measure_text`.
-- `GemMarkup` (`[color=..]`, `[p]`, images inline) → `ui` rich text or own
+- CHU controls: drawn from BAM/MOS sprites at CHU rects.
+  Engine-own windows (Console, GemRB options): open, `ui.kit` needs `ui` as the host.
+- Fonts: BAM bitmap fonts drawn by the GemRB text system on a `Surface`;
+  TTF fonts: open without `ui`, e.g. FFI to FreeType.
+- `GemMarkup` (`[color=..]`, `[p]`, images inline) → own
   layout in `TextContainer` port.
 - Modal stack, focus, tooltip delay, drag & drop of items (inventory) must
   match the C++ behavior.
@@ -38,4 +39,4 @@ tests (line breaks, colors); headless render goldens of demo windows.
 ## Split
 
 10a view tree + window manager + events · 10b controls · 10c text system and
-fonts · 10d console and engine-own windows (`ui.kit`).
+fonts · 10d console and engine-own windows.
