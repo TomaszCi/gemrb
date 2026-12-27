@@ -1,13 +1,13 @@
 ## Code changes
 
-- `blood/image/`: the package `gemrb.image`, with `caps: []`. It depends on `gemrb.geom`, `gemrb.hash`, `gemrb.log`, `gemrb.res`,
+- `blood/image/`: the package `gemrb.image`, with `caps: [.Env, .Fs]`, which its dependency `gemrb.res` needs. It depends on `gemrb.geom`, `gemrb.hash`, `gemrb.log`, `gemrb.res`,
   `gemrb.rng`, `gemrb.streams` and the Blood package `image`. One file per area, each with its `_tests.blood`:
   `color`, `palette`, `sprite`, `blend`, `bmp`, `png`, `pvrz`, `mos`, `tis`, `plt`, `bam`, `animation`, and `image` for loading by name.
 - `package.lock`: the package `image`.
 - `blood/e2e/ImageVectors.h`: the vectors of this workstream. `Vectors.cpp` only includes it before `main` and calls it there.
 - `gemrb/tests/resources/images/`: fixtures and the `make.py` that writes them.
 - `gemrb/tests/resources/foundations/images.txt`, `animations.txt` and `known_differences_images.txt`: the vectors.
-- `blood/AGENTS.md`: a section "Images" with D50 to D62 and the replacements. `migration/blood/ws-05-images.md`: the deviations.
+- `blood/AGENTS.md`: a section "Images" with D50 to D63 and the replacements. `migration/blood/ws-05-images.md`: the deviations.
 
 No file of the C++ engine changes.
 
@@ -28,7 +28,7 @@ The tests use these names. All are in `gemrb.image`.
 | `blend(src, dst, with_alpha: bool)`, `blend_add(src, dst)`, `blend_src(src, dst)`, `blend_dst(src, dst)`, `blend_one_minus_dst(src, dst)`, which return the new `dst` | `ShaderBlend`, `ShaderAdditive`, `ShaderSrc`, `ShaderDst`, `ShaderOneMinusDst` |
 | `SpriteSheet.new(move sprite)`, `add(key: u32, region) -> Option<Region>`, `region(key: u32) -> Option<Region>`, `sprite()` | `SpriteSheet`, `MapSheetSegment` |
 | `decode_bmp(reader) -> Sprite`, `encode_bmp(sprite) -> Vec<u8>`, `decode_png(bytes: [u8]) -> Sprite` | `BMPImporter`, `BMPWriter`, `PNGImporter` |
-| `bmp_palette(reader) -> Option<Palette>` | `BMPImporter::GetPalette` |
+| `bmp_palette(reader) -> Option<Palette>`, which does not look at the pixels | `BMPImporter::GetPalette` |
 | `Pvrz.open(reader)`, `size() -> Size`, `region(region) -> Option<Sprite>`; private `block_pixel_mask(region, grid, x, y) -> u16` | `PVRZImporter` |
 | `decode_mos(reader) -> Sprite` | `MOSImporter` |
 | `TileSet.open(name: str, reader, headerless_pages: bool = false)`, `tile(index: u32) -> Sprite`, `animation(indexes: [u16], mut rng) -> Animation` | `TISImporter`, `HAS_EE_EFFECTS` |
@@ -48,8 +48,8 @@ A decoder that refuses a file fails with `BadImage`. `load_image` logs it and tr
 
 - **Fixtures instead of random files on both sides.** A Python script writes each form once, with seeded random content; the C++ program
   and the Blood tests read the same files. That needs no writer for each format in two more languages.
-- **What the vectors hold.** For each sprite its bounds, the hash of the RGBA bytes that `ReadRGBA` gives, whether it can be transparent, its color key and the version of its
-  palette. For each cycle its frame numbers.
+- **What the vectors hold.** For each sprite its bounds, the hash of the RGBA bytes that `ReadRGBA` gives, whether it can be transparent, its color key, the version of its
+  palette and the hash of its indexes. For each cycle its frame numbers.
 - **The clock of animations.** `ImageVectors.h` compiles `Animation.cpp` a second time under another name, with a clock it can set.
 - **PNG with a palette.** The bytes are copied with a `PLTE` in which color `i` is `(i, 0, 0)` for all indexes of the depth, and without `tRNS`. The red channel of the result is the index.
   This keeps interlacing, filters and checksums in the package `image`. The real `PLTE` and `tRNS` are read by `gemrb.image`.

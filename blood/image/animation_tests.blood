@@ -1,0 +1,191 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace gemrb.image
+
+/// An animation of frames whose sprites have the numbers from 0.
+priv fn numbered(count: u32, fps: f32, seed: u64 = 1) -> Animation {
+    let bounds = gemrb.geom.Region.new(0, 0, 1, 1)
+    let frames = [Option.Some(Frame { sprite: i, bounds, mirror_x: false, mirror_y: false }) for i in 0..count]
+    let rng = gemrb.rng.Rng.new(seed)
+    Animation.new(move frames, fps, mut rng)
+}
+
+priv fn number_of(frame: Option<Frame>) -> str { if frame is .Some(f) { "${f.sprite}" } else { "-" } }
+
+test "T227 playback equals C++" {
+    provide { std.sys.SystemFs, std.Log.Null } {
+        let v = gemrb.testkit.Vectors.new()
+        let inputs = gemrb.testkit.Inputs.new(227)
+        let rates: [f32; 3] = [5.0, 15.0, 30.0]
+        for i in 0u64..200 {
+            let count = inputs.pick(1, 12)
+            let rate = inputs.pick(0, 2).to_u64()
+            let animation = numbered(count.to_u32(), rates[rate], i)
+            animation.once = inputs.pick(0, 1) == 1
+            animation.reversed = inputs.pick(0, 1) == 1
+            animation.pausable = inputs.pick(0, 1) == 1
+            let flags = "${digit(animation.once)}${digit(animation.reversed)}${digit(animation.pausable)}"
+            let line = "$count ${rates[rate].to_i32()} $flags ${animation.frame_index()}:"
+            let now = inputs.pick(50000, 60000).to_u64()
+            for step in 0..100 {
+                now += inputs.pick(0, 500).to_u64()
+                let frozen = inputs.pick(0, 4) == 0 && step > 0
+                let kind = if step > 0 { inputs.pick(0, 9) } else { 0 }
+                let frame = if kind < 7 {
+                    animation.next_frame(now, frozen)
+                } else if kind < 9 {
+                    animation.last_frame(now, frozen)
+                } else {
+                    animation.set_frame(inputs.pick(0, 13).to_u64())
+                    animation.current_frame()
+                }
+                let end = if animation.end_reached { "e" } else { "" }
+                line.push(" ${number_of(frame)}$end${if animation.is_active() { "" } else { "p" }}")
+            }
+            v.line(line)
+        }
+        v.assert_equal("animations.txt", "playback")?
+    }
+}
+
+priv fn area_line(title: str, animation: Animation) -> str {
+    let line = "$title ${region_text(animation.area)}:"
+    for i in 0..animation.frame_count() {
+        line.push(
+            if animation.frame(i) is .Some(f) {
+                " ${region_text(f.bounds)} ${digit(f.mirror_x)}${digit(f.mirror_y)}"
+            } else {
+                " -"
+            },
+        )
+    }
+    line
+}
+
+test "T228 areas and mirroring equal C++" {
+    provide { std.sys.SystemFs } {
+        let v = gemrb.testkit.Vectors.new()
+        let inputs = gemrb.testkit.Inputs.new(228)
+        let rng = gemrb.rng.Rng.new(228)
+        let last: Option<Animation> = .None
+        for _ in 0..200 {
+            let frames: Vec<Option<Frame>> = []
+            for i in 0..inputs.pick(1, 6).to_u32() {
+                let x = inputs.pick(-50, 50)
+                let y = inputs.pick(-50, 50)
+                let w = inputs.pick(1, 60)
+                let bounds = gemrb.geom.Region.new(x, y, w, inputs.pick(1, 60))
+                let missing = inputs.pick(0, 4) == 0
+                frames.push(if missing { .None } else { .Some(Frame { sprite: i, bounds, mirror_x: false, mirror_y: false }) })
+            }
+            let animation = Animation.new(move frames, DEFAULT_FPS, mut rng)
+            v.line(area_line("new", animation))
+            animation.mirror(true, false)
+            v.line(area_line("x", animation))
+            animation.mirror(false, true)
+            v.line(area_line("x and y", animation))
+            animation.mirror(true, false)
+            v.line(area_line("y", animation))
+            animation.mirror(true, true)
+            v.line(area_line("x again", animation))
+            if last is .Some(other) { animation.add_area(other) }
+            v.line(area_line("joined", animation))
+            last = .Some(move animation)
+        }
+        v.assert_equal("animations.txt", "areas")?
+    }
+}
+
+test "T228 mirroring does not change the sprites" {
+    provide { std.sys.Host, std.Log.Null } {
+        let manager = gemrb.res.Manager.new()
+        provide { gemrb.res.Live(manager) } {
+            let bam = read_bam(fixture_bytes("bam/v1.bam")?)?
+            let before = frame_line(bam, 0)
+            let rng = gemrb.rng.Rng.new(1)
+            let .Some(animation) = bam.cycle(0, DEFAULT_FPS, mut rng) else { fail NotFound {} }
+            animation.mirror(true, true)
+            // 6 by 4 pixels with the origin 3, -2
+            let mirrored = Frame { sprite: 0, bounds: gemrb.geom.Region.new(3, 6, 6, 4), mirror_x: true, mirror_y: true }
+            let .Some(frame) = animation.frame(0) else { fail NotFound {} }
+            assert frame.sprite == mirrored.sprite && frame.bounds == mirrored.bounds && frame.mirror_x && frame.mirror_y
+            assert frame_line(bam, 0) == before
+            let .Some(sprite) = bam.frame_at(0) else { fail NotFound {} }
+            assert !sprite.mirror_x && !sprite.mirror_y
+            let .Some(again) = bam.cycle(0, DEFAULT_FPS, mut rng) else { fail NotFound {} }
+            assert if again.frame(0) is .Some(f) { !f.mirror_x && f.bounds == sprite.bounds } else { false }
+        }
+    }
+}
+
+test "T229 synchronized animations" {
+    provide { std.sys.Stdio.Capture, gemrb.log.Stdout(.Message) } {
+        let master = numbered(7, 5.0)
+        master.set_frame(0)
+        master.once = true
+        master.pausable = true
+        let second = numbered(3, 30.0)
+        second.set_frame(1)
+        let inactive = numbered(3, 5.0)
+        inactive.active = false
+        let _ = master.next_frame(1000, false)
+        let _ = master.next_frame(2000, false)
+        assert master.frame_index() == 5
+        assert number_of(second.synced_next_frame(master)) == "1"
+        assert number_of(second.synced_next_frame(master)) == "2"
+        assert !second.end_reached && second.is_active()
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        assert inactive.synced_next_frame(master).is_none() && inactive.synced_next_frame(master).is_none()
+        assert std.sys.Stdio.Capture.stdout_text()?.lines().len() == 2
+
+        let _ = master.next_frame(3000, false)
+        assert master.end_reached
+        let _ = second.synced_next_frame(master)
+        assert second.end_reached && second.is_active() && second.frame_index() == 0
+
+        master.set_frame(4)
+        let _ = master.next_frame(3100, true)
+        assert !master.is_active()
+        let _ = second.synced_next_frame(master)
+        assert !second.end_reached && !second.is_active() && second.frame_index() == 1
+    }
+}
+
+/// The frame of an animation with 7 frames that was at frame 3, after 70000 frames.
+priv fn frame_after_long_pause() -> u64 needs { std.Log } {
+    let animation = numbered(7, 5.0)
+    animation.set_frame(3)
+    let _ = animation.next_frame(1000, false)
+    let _ = animation.next_frame(1000 + 70000 * 200, false)
+    animation.frame_index()
+}
+
+test "T230 unusual rates and long pauses" {
+    provide { std.Log.Null } {
+        let still = numbered(4, 0.0)
+        still.set_frame(2)
+        for now in [1000u64, 1001, 5000, 100000000] { assert number_of(still.next_frame(now, false)) == "2" }
+        assert still.frame_index() == 2 && !still.end_reached
+
+        let fast = numbered(4, 5000.0)
+        fast.set_frame(0)
+        for (now, index) in [(1000u64, 0u64), (1001, 1), (1002, 2), (1005, 1), (1005, 1), (1011, 3)] {
+            let _ = fast.next_frame(now, false)
+            assert fast.frame_index() == index
+        }
+        // (3 + 70000) % 7
+        assert frame_after_long_pause() == 3
+    }
+}
+
+test "T230 an animation without frames cannot be made" {
+    provide { std.sys.Host } {
+        if std.sys.Env.var(TRAP).is_some() {
+            let _ = numbered(0, 5.0)
+            return
+        }
+        assert traps_again()?
+    }
+}

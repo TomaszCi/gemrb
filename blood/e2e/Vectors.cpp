@@ -2014,6 +2014,7 @@ static void KnownTables()
 		s.Line("{} {} {}", char(preset.SpawnMode), Str(preset.SpawnPoint), preset.Orientation);
 	});
 }
+#include "ImageVectors.h"
 
 int main(int argc, char** argv)
 {
@@ -2047,6 +2048,7 @@ int main(int argc, char** argv)
 	KnownResources();
 	Tables(tables);
 	KnownTables();
+	ImageVectors();
 	fflush(nullptr);
 	// the engine has no window to shut down in order
 	_Exit(0);

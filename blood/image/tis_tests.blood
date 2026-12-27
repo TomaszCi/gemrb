@@ -1,0 +1,93 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace gemrb.image
+
+/// Compares the first tiles of a file with the vectors.
+priv fn compare_tiles(path: str, count: u32, headerless_pages: bool = false) needs {
+    gemrb.res.Resources
+    std.Log
+    std.sys.Fs
+    std.test.Asserts
+} fails { BadImage, NotFound, std.Malformed, std.sys.IoError } {
+    let v = gemrb.testkit.Vectors.new(10)
+    let bytes = std.sys.Fs.read(path)?
+    let tiles = TileSet.open(gemrb.streams.file_name(path), gemrb.streams.Reader.new(bytes), headerless_pages)?
+    for i in 0..count { v.line("$i ${sprite_line(tiles.tile(i))}") }
+    v.assert_equal("images.txt", "TIS $path")?
+}
+
+test "T218 tiles equal C++" {
+    provide { std.sys.Host, std.Log.Null } {
+        let manager = with_pages(image_fixture("pages"))?
+        provide { gemrb.res.Live(manager) } {
+            compare_tiles("demo/override/ar0100.tis", 450)?
+            compare_tiles("demo/override/ar0110.tis", 1271)?
+            compare_tiles(image_fixture("tis/tiles.tis"), 5)?
+            compare_tiles(image_fixture("tis/bare.tis"), 2)?
+        }
+    }
+}
+
+test "T218 an animation of tiles" {
+    provide { std.sys.Host, std.Log.Null } {
+        let bytes = fixture_bytes("tis/tiles.tis")?
+        let tiles = TileSet.open("tiles.tis", gemrb.streams.Reader.new(bytes))?
+        let rng = gemrb.rng.Rng.new(5)
+        let animation = tiles.animation([4, 0, 2], mut rng)
+        assert animation.frame_count() == 3 && animation.frame_index() == 0
+        assert animation.pausable && !animation.once && animation.fps == DEFAULT_FPS
+        let wanted: [u32; 3] = [4, 0, 2]
+        for i in 0u64..3 {
+            let .Some(frame) = animation.frame(i) else { fail NotFound {} }
+            assert frame.sprite == wanted[i] && frame.bounds == gemrb.geom.Region.new(0, 0, 64, 64)
+        }
+        // C++ draws a random first frame, although it does not use it
+        let same = gemrb.rng.Rng.new(5)
+        let _ = same.between(0, 2)?
+        assert rng.next() == same.next()
+    }
+}
+
+test "T219 tiles that are missing" {
+    provide { std.sys.Host } {
+        let manager = gemrb.res.Manager.new()
+        provide { std.sys.Stdio.Capture, gemrb.log.Stdout(.Warning), gemrb.res.Live(manager) } {
+            let bytes = fixture_bytes("tis/tiles.tis")?
+            let whole = TileSet.open("tiles.tis", gemrb.streams.Reader.new(bytes))?
+            let tiles = TileSet.open("tiles.tis", gemrb.streams.Reader.new(bytes[..24 + 3 * 5120 - 1]))?
+            assert sprite_line(tiles.tile(1)) == sprite_line(whole.tile(1))
+            assert std.sys.Stdio.Capture.stdout_text()? == ""
+            for i in [2u32, 3, 2] {
+                let tile = tiles.tile(i)
+                assert tile.bounds == gemrb.geom.Region.new(0, 0, 64, 64)
+                assert (tile.indices() ?? []).to_vec() == std.Vec.zeroed_u8(4096)
+                assert version_text(tile.palette()) == version_text(.Some(Palette.new()))
+                assert tile.color_key().is_none()
+            }
+            let log = std.sys.Stdio.Capture.stdout_text()?
+            assert log.lines().len() == 1 && log.contains("/ERROR]: ")
+
+            // shorter ones do not have the signature
+            for length in 3u64..24 {
+                assert (try TileSet.open("tiles.tis", gemrb.streams.Reader.new(bytes[..length]))).is_err()
+            }
+            assert (try TileSet.open("tiles.tis", gemrb.streams.Reader.new(flipped(bytes, 5)))).is_err()
+        }
+    }
+}
+
+test "T220 tiles from PVRZ pages" {
+    provide { std.sys.Host, std.Log.Null } {
+        let manager = with_pages(image_fixture("pages"))?
+        provide { gemrb.res.Live(manager) } {
+            compare_tiles(image_fixture("tis/ar2600n.tis"), 8)?
+            compare_tiles(image_fixture("tis/ar0100.tis"), 3, true)?
+            // page 5, and page 0xFFFFFFFF
+            let bytes = fixture_bytes("tis/ar2600n.tis")?
+            let tiles = TileSet.open("ar2600n.tis", gemrb.streams.Reader.new(bytes))?
+            for i in [4u32, 5] { assert tiles.tile(i).to_rgba() == std.Vec.zeroed_u8(64 * 64 * 4) }
+        }
+    }
+}

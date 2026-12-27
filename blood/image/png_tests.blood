@@ -1,0 +1,63 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace gemrb.image
+
+test "T210 PNG files equal C++" {
+    provide { std.sys.SystemFs } {
+        let v = gemrb.testkit.Vectors.new(std.u64.MAX)
+        for path in files_in([
+            "demo/override", "demo/override/source", "artwork", "platforms/vita/sce_sys",
+            "platforms/vita/sce_sys/livearea/contents", "gemrb/tests/minimal/data", image_fixture("png"),
+        ], ".png") {
+            if path.contains("/gray") || path.contains("/palette_bit") { continue }
+            v.line("$path ${sprite_line(decode_png(std.sys.Fs.read(path)?)?)}")
+        }
+        v.assert_equal("images.txt", "PNG")?
+    }
+}
+
+test "T211 gray and small depths" {
+    provide { std.sys.SystemFs } {
+        for depth in [1u32, 2, 4] {
+            let sprite = decode_png(fixture_bytes("png/palette_bit$depth.png")?)?
+            assert sprite.bounds == gemrb.geom.Region.new(0, 0, 11, 9)
+            assert (sprite.indices() ?? []).to_vec() == fixture_bytes("expected/palette_bit$depth.idx")?
+            assert sprite.to_rgba() == fixture_bytes("expected/palette_bit$depth.rgba")?
+        }
+        for name in ["gray1", "gray2", "gray4", "gray8", "gray16", "gray_alpha8", "gray_alpha16"] {
+            let sprite = decode_png(fixture_bytes("png/$name.png")?)?
+            assert sprite.bounds == gemrb.geom.Region.new(0, 0, 11, 9)
+            assert sprite.to_rgba() == fixture_bytes("expected/$name.rgba")?
+        }
+    }
+}
+
+priv fn refuses_png(bytes: [u8]) -> bool { (try decode_png(bytes)).is_err() }
+
+/// Where the name of the first chunk of this kind is.
+priv fn chunk_at(bytes: [u8], kind: str) -> u64 { std.bytes.find(bytes, 0, bytes.len(), std.bytes.of_str(kind)) }
+
+test "T212 damaged PNG files" {
+    provide { std.sys.SystemFs } {
+        for name in ["alpha2", "interlaced_rgba"] {
+            let bytes = fixture_bytes("png/$name.png")?
+            assert !refuses_png(bytes)
+            // the length before its name follows the last data chunk
+            let end = chunk_at(bytes, "IEND") - 4
+            for length in 0..end { assert refuses_png(bytes[..length]) }
+            for at in 0u64..8 { assert refuses_png(flipped(bytes, at)) }
+            let data = chunk_at(bytes, "IDAT") + 4
+            for at in data..data + 20 { assert refuses_png(flipped(bytes, at)) }
+            // 4 bytes of checksum end the last data chunk
+            for at in end - 20..end { assert refuses_png(flipped(bytes, at)) }
+        }
+        let bytes = fixture_bytes("png/alpha2.png")?
+        let palette = chunk_at(bytes, "PLTE")
+        assert refuses_png(flipped(bytes, palette + 100))
+        let without = bytes[..palette - 4].to_vec()
+        without.append_copy(bytes[palette + 4 + 768 + 4..].to_vec())
+        assert refuses_png(without)
+    }
+}

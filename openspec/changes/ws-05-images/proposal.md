@@ -13,7 +13,7 @@ Infinity Engine. Blood needs the same pixels as the C++ importers, without a win
 - Animations: cycles of a BAM or of tiles, played with a clock that the caller gives.
 - Fixtures for the forms that `demo/` does not have, written with Python.
 - Test vectors of the C++ importers for these fixtures and for every image in `demo/` and `gemrb/`.
-- Document the known differences D50 to D62, and what replaces the C++ classes, in `blood/AGENTS.md`.
+- Document the known differences D50 to D63, and what replaces the C++ classes, in `blood/AGENTS.md`.
 
 ## Known differences from C++
 
@@ -35,6 +35,7 @@ those with a defined result by a run.
 | D60 | a PLT pixel with a color area above 7 reads outside of the palettes | the file is refused |
 | D61 | a frame rate of 0 or above 1000 divides by zero | 0 stands still, above 1000 is one frame per millisecond |
 | D62 | an animation that is not drawn for more than 65535 frames continues at a wrong frame | the frame is right |
+| D63 | mirroring an animation of true color sprites, as those of BAM V2, crashes | it is mirrored |
 
 ## Out of scope
 
@@ -59,6 +60,8 @@ The user asked to take the recommended option instead of being asked. These were
 - **Palettes:** each sprite owns its palette. Caches compare `version()`, which has the value of C++.
 - **PNG:** decoded by the package `image`. It gives only RGBA, so for images with a palette the decoder gives it a palette in which the color is the index.
 - **C++ defects:** fixed only in Blood, as before.
+- **Cut off BMP files:** `sample_v3.bmp` and `sample_v5.bmp` hold 320 of their 400 bytes of pixels. `decode_bmp` refuses them (D58); `bmp_palette` reads only the
+  header and the colors, so the ported GoogleTest, which only asks for the palette, passes.
 - **Numbers:** requirements start at R60, scenarios at T200 and differences at D50. WS-04 runs at the same time and continues at R38, T117 and D26.
 - **Shared files:** the vector code is in a file of its own, and the notes in `blood/AGENTS.md` in a section of its own, so that both branches merge.
 - **Order of formats:** BMP, MOS, PNG, PVRZ. In C++ it is the order in which the file system lists the plugins.

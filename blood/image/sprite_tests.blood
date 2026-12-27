@@ -1,0 +1,108 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace gemrb.image
+
+priv fn point(x: i32, y: i32) -> gemrb.geom.Point { gemrb.geom.Point.new(x, y) }
+
+const NOTHING: Color = Color { r: 0, g: 0, b: 0, a: 0 }
+
+/// Red, green, blue and a color with alpha 0.
+priv fn four_colors() -> Palette {
+    Palette.from_colors([
+        Color { r: 200, g: 1, b: 2, a: 255 },
+        Color { r: 3, g: 201, b: 4, a: 90 },
+        Color { r: 5, g: 6, b: 202, a: 255 },
+        Color { r: 7, g: 8, b: 9, a: 0 },
+    ])
+}
+
+test "T202 reading pixels" {
+    let bounds = gemrb.geom.Region.new(5, -7, 3, 2)
+    let indexes: Vec<u8> = [0, 1, 2, 3, 1, 0]
+    // index 1 is the color key
+    let colors = [four_colors().color(index) for index in indexes]
+    colors[1].a = 0
+    colors[4].a = 0
+    let bytes: Vec<u8> = []
+    for c in colors {
+        for channel in [c.r, c.g, c.b, c.a] { bytes.push(channel) }
+    }
+    let sprites = [Sprite.indexed(bounds, move indexes, four_colors(), .Some(1)), Sprite.rgba(bounds, move bytes)]
+    for sprite in mut sprites {
+        assert sprite.bounds == bounds && !sprite.mirror_x && !sprite.mirror_y
+        for (mirror_x, mirror_y) in [(false, false), (true, false), (false, true), (true, true)] {
+            sprite.mirror_x = mirror_x
+            sprite.mirror_y = mirror_y
+            let all = sprite.to_rgba()
+            assert all.len() == 24
+            for y in 0i32..2 {
+                for x in 0i32..3 {
+                    let column = if mirror_x { 2 - x } else { x }
+                    let row = if mirror_y { 1 - y } else { y }
+                    let want = colors[(row * 3 + column).to_u64()]
+                    assert sprite.pixel(point(x, y)) == want
+                    assert sprite.is_transparent(point(x, y)) == (want.a == 0)
+                    let at = (4 * (y * 3 + x)).to_u64()
+                    assert all[at] == want.r && all[at + 1] == want.g && all[at + 2] == want.b && all[at + 3] == want.a
+                }
+            }
+            for outside in [point(-1, 0), point(3, 1), point(1, -1), point(1, 2)] {
+                assert sprite.pixel(outside) == NOTHING
+                assert sprite.is_transparent(outside)
+            }
+        }
+    }
+}
+
+test "T203 changing the palette and the color key" {
+    let bounds = gemrb.geom.Region.new(0, 0, 4, 1)
+    let indexes: Vec<u8> = [0, 1, 2, 3]
+    let sprite = Sprite.indexed(bounds, indexes.clone(), four_colors(), .None)
+    assert sprite.color_key() == .None && !sprite.has_transparency()
+    assert version_text(sprite.palette()) == version_text(.Some(four_colors()))
+    assert (sprite.indices() ?? []).to_vec() == indexes
+    assert sprite.pixel(point(3, 0)) == four_colors().color(3)
+    assert !sprite.is_transparent(point(3, 0))
+
+    let other = four_colors()
+    other.set_color(0, GREEN)
+    let version = version_text(.Some(other))
+    sprite.set_palette(move other)
+    assert version_text(sprite.palette()) == version && version != version_text(.Some(four_colors()))
+    assert sprite.pixel(point(0, 0)) == GREEN
+
+    sprite.set_color_key(.Some(0))
+    assert sprite.color_key() == .Some(0) && sprite.has_transparency()
+    assert sprite.pixel(point(0, 0)) == Color { r: 0, g: 255, b: 0, a: 0 }
+    assert sprite.is_transparent(point(0, 0)) && !sprite.is_transparent(point(2, 0))
+    // with a key, the alpha of the palette counts as well
+    assert sprite.is_transparent(point(3, 0))
+    assert version_text(sprite.palette()) == version
+
+    sprite.set_color_key(.None)
+    assert sprite.color_key() == .None && !sprite.has_transparency()
+    assert sprite.pixel(point(0, 0)) == GREEN
+    assert !sprite.is_transparent(point(0, 0)) && !sprite.is_transparent(point(3, 0))
+
+    let rgba = Sprite.rgba(gemrb.geom.Region.new(0, 0, 1, 1), [1, 2, 3, 255])
+    assert rgba.has_transparency() && !rgba.is_transparent(point(0, 0))
+    assert rgba.palette().is_none() && rgba.color_key().is_none() && rgba.indices().is_none()
+}
+
+priv fn rect(x: i32, y: i32, w: i32, h: i32) -> gemrb.geom.Region { gemrb.geom.Region.new(x, y, w, h) }
+
+test "T205 parts of a sheet" {
+    let pixels = [(i % 251).to_u8() for i in 0u64..400]
+    let sheet = SpriteSheet.new(Sprite.rgba(rect(0, 0, 10, 10), move pixels))
+    assert sheet.add(1, rect(2, 3, 4, 5)) == .Some(rect(2, 3, 4, 5))
+    assert sheet.add(2, rect(8, 7, 5, 6)) == .Some(rect(8, 7, 2, 3))
+    assert sheet.add(3, rect(20, 20, 3, 3)).is_none()
+    assert sheet.add(4, rect(10, 0, 3, 3)).is_none()
+    assert sheet.add(1, rect(0, 0, 1, 1)).is_none()
+    assert sheet.region(1) == .Some(rect(2, 3, 4, 5))
+    assert sheet.region(2) == .Some(rect(8, 7, 2, 3))
+    assert sheet.region(3).is_none() && sheet.region(4).is_none()
+    assert sheet.sprite().pixel(point(1, 0)) == Color { r: 4, g: 5, b: 6, a: 7 }
+}

@@ -32,7 +32,7 @@ Animations SHALL choose the frames that C++ chooses for the same clock and rando
 #### Scenario: T228 Areas and mirroring equal C++
 - **GIVEN** the vectors of animations with random bounds, some of them without a frame, mirrored in x, in y, in both and twice, and joined with the area of another
 - **WHEN** a Blood test does the same
-- **THEN** the areas, the bounds and the directions of all frames are equal, and mirroring does not change the sprites of the `Bam`
+- **THEN** the areas, the bounds and the directions of all frames are equal, and mirroring does not change the sprites of the `Bam`, also for true color sprites (D63)
 
 #### Scenario: T229 Synchronized animations
 - **GIVEN** a master with 7 frames, a second animation with 3, and an inactive one
@@ -45,7 +45,7 @@ Animations SHALL choose the frames that C++ chooses for the same clock and rando
 - **THEN** the first stays at its frame, the second advances one frame per millisecond, and the third continues at the frame for that time; an animation without frames cannot be made
 
 ### Requirement: R75 Images equal the C++ code
-For every valid input outside of D50 to D62, the package SHALL give the results of the C++ importers.
+For every valid input outside of D50 to D63, the package SHALL give the results of the C++ importers.
 
 #### Scenario: T231 Vectors of images come from the C++ code
 - **GIVEN** a build without `USE_BLOOD`
@@ -56,4 +56,4 @@ For every valid input outside of D50 to D62, the package SHALL give the results 
 - **GIVEN** `known_differences_images.txt`, which holds the C++ results for the fixtures of D51, D52, D56, the crash of D57 and the jump of D62
 - **WHEN** a Blood test reads the same fixtures
 - **THEN** each result of Blood differs from the one of C++ and is the one that `make.py` or the scenario above expects
-- **AND** D50, D53 to D55 and D58 to D61 have no row, because C++ has no defined result
+- **AND** D50, D53 to D55 and D58 to D61 and D63 have no row, because C++ has no defined result

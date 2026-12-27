@@ -1,0 +1,120 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace gemrb.image
+
+priv fn bmp_reader(bytes: [u8]) -> gemrb.streams.Reader { gemrb.streams.Reader.new(bytes) }
+
+test "BMPImporterTest.GetPalette" {
+    provide { std.sys.SystemFs } {
+        for name in ["sample.bmp", "sample_8bit.bmp", "sample_v3.bmp", "sample_v5.bmp"] {
+            let bytes = std.sys.Fs.read(gemrb.testkit.fixture_path("BMPImporter/$name"))?
+            // as in C++, no pixels: the files v3 and v5 have only 320 of their 400 bytes
+            assert bmp_palette(bmp_reader(bytes))?.is_some() == (name == "sample_8bit.bmp")
+        }
+    }
+}
+
+test "T207 BMP files equal C++" {
+    provide { std.sys.SystemFs } {
+        let v = gemrb.testkit.Vectors.new(std.u64.MAX)
+        for path in files_in([
+            "demo/override", "demo/override/source", "artwork", "gemrb/unhardcoded/bg1", "gemrb/unhardcoded/bgee",
+            "gemrb/unhardcoded/iwd", "gemrb/unhardcoded/pst", "gemrb/tests/resources/saves/0 - bg1", image_fixture("bmp"),
+        ], ".bmp") {
+            if path.ends_with("_odd.bmp") || path.ends_with("_short.bmp") || path.ends_with("_plain.bmp") { continue }
+            let bytes = std.sys.Fs.read(path)?
+            let palette = bmp_palette(bmp_reader(bytes))?
+            let version = if palette is .Some(p) { version_text(.Some(p)) } else { "-" }
+            v.line("$path ${sprite_line(decode_bmp(bmp_reader(bytes))?)} $version")
+        }
+        v.assert_equal("images.txt", "BMP")?
+    }
+}
+
+test "T207 BMP files that C++ reads wrong" {
+    provide { std.sys.SystemFs } {
+        for name in ["bit4_odd", "bit4_short", "bit8_short", "bit32_plain"] {
+            let sprite = decode_bmp(bmp_reader(fixture_bytes("bmp/$name.bmp")?))?
+            assert sprite.to_rgba() == fixture_bytes("expected/$name.rgba")?
+            if name == "bit32_plain" {
+                assert sprite.indices().is_none()
+            } else {
+                assert (sprite.indices() ?? []).to_vec() == fixture_bytes("expected/$name.idx")?
+            }
+        }
+        let black = Color { r: 0, g: 0, b: 0, a: 255 }
+        let .Some(four) = bmp_palette(bmp_reader(fixture_bytes("bmp/bit4_short.bmp")?))? else { fail NotFound {} }
+        assert four.color(4) != black && four.color(5) == black && four.color(15) == black
+        for i in 16u64..256 { assert four.color(i.to_u8()) == four.color((i % 16).to_u8()) }
+        let .Some(eight) = bmp_palette(bmp_reader(fixture_bytes("bmp/bit8_short.bmp")?))? else { fail NotFound {} }
+        assert eight.color(19) != black && eight.color(20) == black && eight.color(255) == black
+    }
+}
+
+priv fn refuses_bmp(bytes: [u8]) -> bool { (try decode_bmp(bmp_reader(bytes))).is_err() }
+
+test "T208 damaged BMP files" {
+    provide { std.sys.SystemFs } {
+        for name in ["bit4", "bit8", "bit24", "bit32_v3", "bit32_v5", "bit32_plain"] {
+            let bytes = fixture_bytes("bmp/$name.bmp")?
+            assert !refuses_bmp(bytes)
+            for length in 0..bytes.len() { assert refuses_bmp(bytes[..length]) }
+            // signature, size of the header, compression, depth, height
+            assert refuses_bmp(flipped(bytes, 0))
+            assert refuses_bmp(patched(bytes, 14, 12))
+            assert refuses_bmp(patched(bytes, 30, 1))
+            assert refuses_bmp(patched(bytes, 28, 1, 2))
+            assert refuses_bmp(patched(bytes, 28, 16, 2))
+            assert refuses_bmp(patched(bytes, 22, 0xfffffffc))
+            for (w, h) in [(0x10000u32, 0x10000u32), (0x7fffffff, 0x7fffffff), (0x40000000, 4)] {
+                assert refuses_bmp(patched(patched(bytes, 18, w), 22, h))
+            }
+        }
+        for name in ["bit32_v3", "bit32_v5"] {
+            let bytes = fixture_bytes("bmp/$name.bmp")?
+            for i in 0u64..4 { assert refuses_bmp(patched(bytes, 54 + 4 * i, 0x3ff00000)) }
+        }
+    }
+}
+
+test "T209 written files equal C++" {
+    provide { std.sys.SystemFs } {
+        let v = gemrb.testkit.Vectors.new(std.u64.MAX)
+        let inputs = gemrb.testkit.Inputs.new(202)
+        for w in 1i32..=5 {
+            for mirror in 0u64..4 {
+                for indexed in [true, false] {
+                    let h = inputs.pick(1, 4)
+                    let colors = if indexed { [random_color(mut inputs) for _ in 0..256] } else { [] }
+                    let size = w * h * if indexed { 1 } else { 4 }
+                    let last: i32 = if indexed { 7 } else { 255 }
+                    let pixels = [inputs.pick(0, last).to_u8() for _ in 0..size]
+                    let bounds = gemrb.geom.Region.new(3, 4, w, h)
+                    let sprite = if indexed {
+                        Sprite.indexed(bounds, move pixels, Palette.from_colors(colors), .Some(3))
+                    } else {
+                        Sprite.rgba(bounds, move pixels)
+                    }
+                    sprite.mirror_x = mirror & 1 == 1
+                    sprite.mirror_y = mirror & 2 == 2
+                    let bytes = encode_bmp(sprite)
+                    let hash = gemrb.testkit.hex64(gemrb.testkit.hash_bytes(bytes))
+                    v.line("${w}x$h $mirror ${digit(indexed)} ${bytes.len()} $hash")
+
+                    let read = decode_bmp(bmp_reader(bytes))?
+                    assert read.bounds == gemrb.geom.Region.new(0, 0, w, h)
+                    for y in 0..h {
+                        for x in 0..w {
+                            let got = read.pixel(point(x, y))
+                            let want = sprite.pixel(point(x, y))
+                            assert got.r == want.r && got.g == want.g && got.b == want.b
+                        }
+                    }
+                }
+            }
+        }
+        v.assert_equal("images.txt", "written BMP files")?
+    }
+}

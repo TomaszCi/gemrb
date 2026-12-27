@@ -1,0 +1,119 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace gemrb.image
+
+priv fn mask(part: gemrb.geom.Region, w: i32, h: i32, x: i32, y: i32) -> u16 {
+    block_pixel_mask(part, gemrb.geom.Region.new(0, 0, w, h), x, y)
+}
+
+test "PVRZImporterTest.GetBlockPixelMask1" {
+    let r = gemrb.geom.Region.new(1, 1, 2, 13)
+    assert mask(r, 1, 4, 0, 0) == 26208
+    assert mask(r, 1, 4, 0, 1) == 26214
+    assert mask(r, 1, 4, 0, 2) == 26214
+    assert mask(r, 1, 4, 0, 3) == 102
+}
+
+test "PVRZImporterTest.GetBlockPixelMask2" {
+    let r = gemrb.geom.Region.new(1, 1, 6, 2)
+    assert mask(r, 2, 1, 0, 0) == 3808
+    assert mask(r, 2, 1, 1, 0) == 1904
+}
+
+test "PVRZImporterTest.GetBlockPixelMask3" {
+    assert mask(gemrb.geom.Region.new(1, 1, 2, 2), 1, 1, 0, 0) == 1632
+}
+
+test "PVRZImporterTest.GetBlockPixelMask4" {
+    assert mask(gemrb.geom.Region.new(0, 0, 2, 2), 1, 1, 0, 0) == 51
+}
+
+test "PVRZImporterTest.GetBlockPixelMask5" {
+    assert mask(gemrb.geom.Region.new(2, 2, 2, 2), 1, 1, 0, 0) == 52224
+}
+
+test "T214 textures and parts equal C++" {
+    provide { std.sys.SystemFs, std.Log.Null } {
+        let inputs = gemrb.testkit.Inputs.new(214)
+        for path in files_in(["demo/override", image_fixture("pvrz")], ".pvrz") {
+            if path.ends_with("narrow.pvrz") { continue }
+            let v = gemrb.testkit.Vectors.new()
+            let bytes = std.sys.Fs.read(path)?
+            let texture = Pvrz.open(gemrb.streams.Reader.new(bytes))?
+            let size = texture.size()
+            let whole = texture.region(gemrb.geom.Region.new(0, 0, size.w, size.h))
+            v.line("${size.w}x${size.h} ${line_or_dash(whole)}")
+            for _ in 0..50 {
+                let w = inputs.pick(0, std.num.min(size.w, 70))
+                let h = inputs.pick(0, std.num.min(size.h, 70))
+                let x = inputs.pick(-1, size.w - w + 1)
+                let part = gemrb.geom.Region.new(x, inputs.pick(-1, size.h - h + 1), w, h)
+                let sprite = texture.region(part)
+                let sticks_out = x < 0 || part.y < 0 || x + w > size.w || part.y + h > size.h
+                assert sprite.is_none() == (sticks_out || w == 0 || h == 0)
+                v.line("${region_text(part)} = ${line_or_dash(sprite)}")
+            }
+            v.assert_equal("images.txt", "PVRZ $path")?
+        }
+    }
+}
+
+test "T214 a texture with a width of 6" {
+    provide { std.sys.SystemFs, std.Log.Null } {
+        let bytes = fixture_bytes("pvrz/narrow.pvrz")?
+        let texture = Pvrz.open(gemrb.streams.Reader.new(bytes))?
+        assert texture.size() == gemrb.geom.Size { w: 6, h: 8 }
+        let .Some(whole) = texture.region(gemrb.geom.Region.new(0, 0, 6, 8)) else { fail NotFound {} }
+        assert whole.to_rgba() == fixture_bytes("expected/narrow.rgba")?
+        let .Some(part) = texture.region(gemrb.geom.Region.new(3, 2, 3, 5)) else { fail NotFound {} }
+        for y in 0i32..5 {
+            for x in 0i32..3 { assert part.pixel(point(x, y)) == whole.pixel(point(x + 3, y + 2)) }
+        }
+    }
+}
+
+priv fn refuses_pvrz(bytes: [u8]) -> bool needs { std.Log } { (try Pvrz.open(gemrb.streams.Reader.new(bytes))).is_err() }
+
+test "T215 damaged PVRZ files" {
+    provide { std.sys.SystemFs, std.Log.Null } {
+        for name in ["dxt1", "dxt5"] {
+            let plain = fixture_bytes("pvrz/${name}_plain.pvrz")?
+            for bytes in [plain.clone(), fixture_bytes("pvrz/$name.pvrz")?] {
+                assert !refuses_pvrz(bytes)
+                for length in 0..bytes.len() { assert refuses_pvrz(bytes[..length]) }
+            }
+            for (at, value) in [
+                (0u64, 0x03525651u32),
+                // format, and its upper half
+                (8, 3),
+                (12, 1),
+                // channel type
+                (20, 1),
+                // height and width, which are 12 and 16
+                (24, 0xfffffffc),
+                (24, 16),
+                (24, 0x7ffffffc),
+                (28, 0xfffffffc),
+                (28, 20),
+                (28, 0x7ffffffc),
+                // the 4 counts
+                (32, 0),
+                (32, 2),
+                (36, 0),
+                (36, 2),
+                (40, 0),
+                (40, 6),
+                (44, 0),
+                (44, 5),
+                // size of the metadata
+                (48, 0xffffffff),
+            ] {
+                let bytes = patched(plain, at, value)
+                assert refuses_pvrz(bytes)
+                assert refuses_pvrz(compressed(bytes))
+            }
+        }
+    }
+}

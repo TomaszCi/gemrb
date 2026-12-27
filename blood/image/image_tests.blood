@@ -1,0 +1,204 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace gemrb.image
+
+/// A file that images/make.py wrote.
+priv fn image_fixture(rel: str) -> str { gemrb.testkit.fixture_path("images/$rel") }
+
+priv fn fixture_bytes(rel: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.read(image_fixture(rel))?
+}
+
+priv fn digit(yes: bool) -> str { if yes { "1" } else { "0" } }
+
+priv fn hex_digits(bytes: [u8]) -> str { std.text.to_hex(bytes.to_vec()) }
+
+priv fn region_text(r: gemrb.geom.Region) -> str { "${r.x},${r.y} ${r.w}x${r.h}" }
+
+priv fn pixel_hash(r: gemrb.geom.Region, bytes: [u8]) -> str {
+    gemrb.testkit.hex64(gemrb.testkit.hash_pixels(bytes, r.w.to_u32(), r.h.to_u32()))
+}
+
+/// The line of a sprite in the vectors, as Str(sprite) in blood/e2e/ImageVectors.h.
+priv fn sprite_line(sprite: Sprite) -> str {
+    let r = sprite.bounds
+    let line = "${region_text(r)} ${pixel_hash(r, sprite.to_rgba())} ${digit(sprite.has_transparency())}"
+    if sprite.indices() is .Some(indexes) {
+        let key = if sprite.color_key() is .Some(index) { "$index" } else { "-" }
+        line.push(" $key ${version_text(sprite.palette())} ${pixel_hash(r, indexes)}")
+    }
+    line
+}
+
+priv fn line_or_dash(sprite: Option<Sprite>) -> str { if sprite is .Some(s) { sprite_line(s) } else { "-" } }
+
+priv fn version_text(palette: Option<view Palette>) -> str {
+    if palette is .Some(p) { std.text.fmt_hex_u64(p.version().to_u64(), 8) } else { "-" }
+}
+
+/// The paths of the files with this extension in the directories, as FilesIn in ImageVectors.h.
+priv fn files_in(dirs: [str], extension: str) -> Vec<str> needs { std.sys.Fs } {
+    let files: Vec<str> = []
+    for dir in dirs {
+        for entry in gemrb.streams.list(dir) {
+            if std.text.ascii_lower_str(entry.name).ends_with(extension) { files.push("$dir/${entry.name}") }
+        }
+    }
+    files
+}
+
+/// The bytes with a little-endian number of `size` bytes at `at`.
+priv fn patched(bytes: [u8], at: u64, value: u32, size: u64 = 4) -> Vec<u8> {
+    let out = bytes.to_vec()
+    for i in 0..size { out[at + i] = ((value >> (8 * i).to_u32()) & 0xff).to_u8() }
+    out
+}
+
+/// The bytes with one wrong bit at `at`.
+priv fn flipped(bytes: [u8], at: u64) -> Vec<u8> { patched(bytes, at, (bytes[at] ^ 4).to_u32(), 1) }
+
+/// The bytes as they are compressed in PVRZ files, and behind the signature in others.
+priv fn compressed(bytes: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le(bytes.len().to_u32())
+    out.push_bytes(std.compress.deflate.deflate_zlib(bytes))
+    out.into_vec()
+}
+
+/// Game data of the demo and the PVRZ pages in this directory.
+priv fn with_pages(dir: str) -> gemrb.res.Manager needs { std.sys.Fs } fails { std.sys.IoError } {
+    let manager = gemrb.res.Manager.new()
+    manager.add("demo", gemrb.res.Source.directory("demo/override")?)
+    manager.add("pages", gemrb.res.Source.directory(dir)?)
+    manager
+}
+
+/// A new directory with one of the pages.
+priv fn one_page(t: std.r#test.TempDir, name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write(t.join("$name.pvrz")?, fixture_bytes("pages/$name.pvrz")?)?
+    t.path().clone()
+}
+
+/// The lines of the log with warnings and errors.
+priv fn problem_lines(log: str) -> Vec<str> {
+    [line.clone() for line in log.lines() if line.contains("/ERROR]: ") || line.contains("/WARN]: ")]
+}
+
+const TRAP: str = "GEMRB_TRAP"
+
+/// Runs the running test again with the variable TRAP set, in which case it has to do what traps.
+priv fn traps_again() -> bool needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let shell = std.sys.command("sh")
+    shell.args = ["-c", "xargs -0 env $TRAP=1 < /proc/$$PPID/cmdline 2>&1 || true"]
+    std.sys.Process.run(shell)?.stdout.contains("blood trap:")
+}
+
+test "T223 formats and errors" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let damaged = fixture_bytes("bmp/bit8.bmp")?
+        damaged.truncate(damaged.len() - 1)
+        for (name, bytes) in [
+            ("a.png", fixture_bytes("png/alpha0.png")?),
+            ("a.mos", fixture_bytes("mos/row.mos")?),
+            ("b.bmp", damaged.clone()),
+            ("b.png", fixture_bytes("png/colors3.png")?),
+            ("c.bmp", damaged),
+            ("bits4.bmp", fixture_bytes("bmp/bit4.bmp")?),
+            ("indexed.png", fixture_bytes("png/alpha2.png")?),
+            ("rgb.png", fixture_bytes("png/rgb_key.png")?),
+        ] {
+            std.sys.Fs.write(t.join(name)?, bytes)?
+        }
+        let manager = gemrb.res.Manager.new()
+        manager.add("images", gemrb.res.Source.directory(t.path())?)
+        provide { std.sys.Stdio.Capture, gemrb.log.Stdout(.Warning), gemrb.res.Live(manager) } {
+            let mos = decode_mos(gemrb.streams.Reader.new(fixture_bytes("mos/row.mos")?))?
+            assert line_or_dash(load_image("a")) == sprite_line(mos)
+            assert std.sys.Stdio.Capture.stdout_text()? == ""
+
+            let png = decode_png(fixture_bytes("png/colors3.png")?)?
+            assert line_or_dash(load_image("b")) == sprite_line(png)
+            let log = std.sys.Stdio.Capture.stdout_text()?
+            assert problem_lines(log).len() == 1 && log.contains("/ERROR]: ")
+
+            assert load_image("c").is_none()
+            std.sys.Stdio.Capture.clear_stdout()
+            assert load_image("none", true).is_none()
+            assert std.sys.Stdio.Capture.stdout_text()? == ""
+            assert load_image("none").is_none()
+            assert std.sys.Stdio.Capture.stdout_text()?.contains("none")
+            assert load_palette("none").is_none()
+
+            let .Some(bits4) = load_palette("bits4") else { fail NotFound {} }
+            let .Some(of_file) = bmp_palette(gemrb.streams.Reader.new(fixture_bytes("bmp/bit4.bmp")?))? else { fail NotFound {} }
+            assert bits4 == of_file && bits4.is_named()
+            let .Some(indexed) = load_palette("indexed") else { fail NotFound {} }
+            let sprite = decode_png(fixture_bytes("png/alpha2.png")?)?
+            assert version_text(.Some(indexed)) == version_text(sprite.palette()) && indexed.is_named()
+            let .Some(rgb) = load_palette("rgb") else { fail NotFound {} }
+            assert rgb == Palette.new() && rgb.is_named()
+            for i in 0u8..=255 { assert rgb.color(i) == Color { r: 0, g: 0, b: 0, a: 0 } }
+        }
+    }
+}
+
+/// The only row of a section, which C++ printed.
+priv fn cpp_row(section: str) -> str needs { std.sys.Fs, std.test.Asserts } fails {
+    std.sys.IoError
+    std.Malformed
+    NotFound
+} {
+    let rows = gemrb.testkit.section_lines("known_differences_images.txt", section)?
+    assert rows.len() == 1
+    rows[0].clone()
+}
+
+test "T232 known differences" {
+    provide { std.sys.Host, std.Log.Null } {
+        let text = std.sys.Fs.read_text(gemrb.testkit.fixture_path("foundations/known_differences_images.txt"))?
+        assert [line.clone() for line in text.lines() if line.starts_with("[")].len() == 5
+
+        let odd = decode_bmp(gemrb.streams.Reader.new(fixture_bytes("bmp/bit4_odd.bmp")?))?
+        let indexes = (odd.indices() ?? []).to_vec()
+        assert indexes == fixture_bytes("expected/bit4_odd.idx")?
+        // C++ has no defined result for the top row
+        let cpp = cpp_row("4 bits and an odd width (D51)")?
+        assert cpp.len() == 36 && cpp != hex_digits(indexes[9..])
+
+        let plain = decode_bmp(gemrb.streams.Reader.new(fixture_bytes("bmp/bit32_plain.bmp")?))?.to_rgba()
+        assert plain == fixture_bytes("expected/bit32_plain.rgba")?
+        cpp = cpp_row("32 bits without masks (D52)")?
+        assert cpp != hex_digits(plain)
+        for i in 0..plain.len() / 4 {
+            let red = plain[4 * i]
+            plain[4 * i] = plain[4 * i + 2]
+            plain[4 * i + 2] = red
+        }
+        assert cpp == hex_digits(plain)
+
+        let bytes = fixture_bytes("pvrz/narrow.pvrz")?
+        let texture = Pvrz.open(gemrb.streams.Reader.new(bytes))?
+        let .Some(narrow) = texture.region(gemrb.geom.Region.new(0, 0, 6, 8)) else { fail NotFound {} }
+        assert narrow.to_rgba() == fixture_bytes("expected/narrow.rgba")?
+        cpp = cpp_row("a texture with a width of 6 (D56)")?
+        assert cpp.len() == 384 && cpp != hex_digits(narrow.to_rgba())
+
+        let crashes = gemrb.testkit.section_lines("known_differences_images.txt", "missing pages (D57)")?
+        assert crashes.len() == 2 && crashes[0] == "mos crash" && crashes[1] == "bam crash"
+        let manager = gemrb.res.Manager.new()
+        provide { gemrb.res.Live(manager) } {
+            let mos = decode_mos(gemrb.streams.Reader.new(fixture_bytes("mos/pages.mos")?))?
+            assert mos.to_rgba() == std.Vec.zeroed_u8(20 * 15 * 4)
+            let bam = decode_bam(gemrb.streams.Reader.new(fixture_bytes("bam/v2.bam")?))?
+            let .Some(frame) = bam.frame_at(0) else { fail NotFound {} }
+            assert frame.to_rgba() == std.Vec.zeroed_u8(10 * 8 * 4)
+        }
+
+        assert cpp_row("a pause of 70000 frames (D62)")? == "1"
+        assert frame_after_long_pause() == 3
+    }
+}

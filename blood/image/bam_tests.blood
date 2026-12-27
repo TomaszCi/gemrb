@@ -1,0 +1,168 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace gemrb.image
+
+priv fn read_bam(bytes: [u8]) -> Bam needs { gemrb.res.Resources, std.Log } fails { BadImage } {
+    decode_bam(gemrb.streams.Reader.new(bytes))?
+}
+
+priv fn refuses_bam(bytes: [u8]) -> bool needs { gemrb.res.Resources, std.Log } { (try read_bam(bytes)).is_err() }
+
+priv fn frame_line(bam: Bam, index: u64) -> str { if bam.frame_at(index) is .Some(s) { sprite_line(s) } else { "-" } }
+
+test "T224 BAM files equal C++" {
+    provide { std.sys.Host, std.Log.Null } {
+        let manager = with_pages(image_fixture("pages"))?
+        let rng = gemrb.rng.Rng.new(1)
+        provide { gemrb.res.Live(manager) } {
+            for path in files_in(["demo/override", image_fixture("bam")], ".bam") {
+                let v = gemrb.testkit.Vectors.new(10)
+                let bam = read_bam(std.sys.Fs.read(path)?)?
+                v.line("${bam.frame_count()} ${bam.cycle_count()}")
+                for i in 0..bam.frame_count() { v.line("$i ${frame_line(bam, i)}") }
+                for c in 0..bam.cycle_count() {
+                    let line = "cycle $c:"
+                    let cycle = bam.cycle(c, DEFAULT_FPS, mut rng)
+                    assert cycle.is_some() == (bam.cycle_size(c) > 0)
+                    if cycle is .Some(animation) {
+                        assert animation.frame_count() == bam.cycle_size(c)
+                        for i in 0..animation.frame_count() {
+                            line.push(if animation.frame(i) is .Some(frame) { " ${frame.sprite}" } else { " -" })
+                        }
+                    }
+                    v.line(line)
+                }
+                v.assert_equal("animations.txt", "BAM $path")?
+            }
+        }
+    }
+}
+
+test "T225 damaged BAM V1 files" {
+    provide { std.sys.Host, std.Log.Null } {
+        let manager = gemrb.res.Manager.new()
+        provide { gemrb.res.Live(manager) } {
+            let bytes = fixture_bytes("bam/v1.bam")?
+            let whole = read_bam(bytes)?
+            // the data of the 4 frames, one behind the other
+            let ends: Vec<u64> = []
+            let r = gemrb.streams.Reader.new(bytes)
+            for i in 0u64..4 {
+                r.seek(24 + 12 * i + 8)?
+                ends.push((r.read_u32()? & 0x7fffffff).to_u64())
+            }
+            let data = ends[0]
+            ends = ends.slice(1, 4)
+            ends.push(bytes.len())
+            for length in 0..data { assert refuses_bam(bytes[..length]) }
+            for length in data..bytes.len() {
+                let bam = read_bam(bytes[..length])?
+                assert bam.frame_count() == 4
+                for i in 0u64..4 {
+                    assert frame_line(bam, i) == (if length >= ends[i] { frame_line(whole, i) } else { "-" })
+                }
+            }
+            let packed = std.bytes.of_str("BAMCV1  ")
+            packed.append_copy(compressed(bytes))
+            assert frame_line(read_bam(packed)?, 3) == frame_line(whole, 3)
+            for length in 0..packed.len() { assert refuses_bam(packed[..length]) }
+
+            // the second frame number of the first cycle, in the table behind the palette
+            let bam = read_bam(patched(bytes, 24 + 4 * 12 + 3 * 4 + 1024 + 2, 77, 2))?
+            assert bam.frame(0).is_some() && bam.frame(1).is_none() && bam.frame(2).is_some()
+            for i in 0u64..4 { assert frame_line(bam, i) == frame_line(whole, i) }
+        }
+    }
+}
+
+test "T225 the small BAM files of the C++ tests" {
+    provide { std.sys.Host, std.Log.Null } {
+        let manager = gemrb.res.Manager.new()
+        provide { gemrb.res.Live(manager) } {
+            // the palettes of the first two are cut off
+            for (name, valid) in [("carot", false), ("cursors", false), ("fogowar", true), ("numtest", true), ("toolscrl", true)] {
+                let bytes = std.sys.Fs.read("gemrb/tests/minimal/data/$name.bam")?
+                assert refuses_bam(bytes) == !valid
+                let is_packed = bytes[3] == 'C'
+                // the header and the tables of numtest, the only one that is not compressed
+                for length in 0..bytes.len() {
+                    let refused = refuses_bam(bytes[..length])
+                    if !valid || is_packed || length < 1066 { assert refused }
+                }
+            }
+        }
+    }
+}
+
+test "T225 damaged BAM V2 files" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let bytes = fixture_bytes("bam/v2.bam")?
+        let all = with_pages(image_fixture("pages"))?
+        let some = with_pages(one_page(t, "mos9001")?)?
+        provide { std.sys.Stdio.Capture, gemrb.log.Stdout(.Warning) } {
+            let whole = provide { gemrb.res.Live(all) } {
+                for length in 0..bytes.len() { assert refuses_bam(bytes[..length]) }
+                // the first block of 6 by 8 pixels in a frame of 10 by 8: destination, and size
+                for (at, value) in [
+                    (84u64, 5u32), (84, 0xffffffff), (84, 0x7fffffff), (88, 1), (88, 0xffffffff), (76, 0x7fffffff), (80, 0x7fffffff),
+                ] {
+                    assert refuses_bam(patched(bytes, at, value))
+                }
+                // the first block of the first frame, whose second one is then behind the table
+                assert refuses_bam(patched(bytes, 40, 3, 2))
+                std.sys.Stdio.Capture.clear_stdout()
+                read_bam(bytes)?
+            }
+            assert std.sys.Stdio.Capture.stdout_text()? == ""
+            let partial = provide { gemrb.res.Live(some) } { read_bam(bytes)? }
+            assert std.sys.Stdio.Capture.stdout_text()?.contains("mos9002")
+            let .Some(want) = whole.frame_at(0) else { fail NotFound {} }
+            let .Some(got) = partial.frame_at(0) else { fail NotFound {} }
+            assert got.bounds == want.bounds
+            for y in 0i32..8 {
+                for x in 0i32..10 {
+                    assert got.pixel(point(x, y)) == (if x < 6 { want.pixel(point(x, y)) } else { NOTHING })
+                }
+            }
+        }
+    }
+}
+
+/// The x of a frame of a cycle, -1 if it is missing.
+priv fn frame_x(bam: Bam, index: u64, cycle: u64) -> i32 {
+    if bam.frame(index, cycle) is .Some(s) { s.bounds.x } else { -1 }
+}
+
+test "T226 frames of cycles" {
+    provide { std.sys.Host, std.Log.Null } {
+        let manager = gemrb.res.Manager.new()
+        provide { gemrb.res.Live(manager) } {
+            // the cycles are 2 0 2, nothing, and 9, and the x of each frame is its number
+            let bam = read_bam(fixture_bytes("cycles.bam")?)?
+            assert bam.frame_count() == 3 && bam.cycle_count() == 3
+            assert frame_x(bam, 0, 0) == 2 && frame_x(bam, 1, 0) == 0 && frame_x(bam, 2, 0) == 2 && frame_x(bam, 3, 0) == -1
+            assert if bam.frame(1) is .Some(s) { s.bounds.x == 0 } else { false }
+            assert frame_x(bam, 0, 1) == -1 && frame_x(bam, 0, 2) == -1 && frame_x(bam, 1, 2) == -1 && frame_x(bam, 0, 3) == -1
+            for i in 0u64..3 { assert if bam.frame_at(i) is .Some(s) { s.bounds.x == i.to_i32() } else { false } }
+            assert bam.frame_at(3).is_none()
+            assert bam.cycle_size(0) == 3 && bam.cycle_size(1) == 0 && bam.cycle_size(2) == 1 && bam.cycle_size(3) == 0
+
+            let rng = gemrb.rng.Rng.new(226)
+            let .Some(first) = bam.cycle(0, 30.0, mut rng) else { fail NotFound {} }
+            assert first.fps == 30.0 && first.frame_count() == 3 && first.frame(3).is_none()
+            let wanted: [u32; 3] = [2, 0, 2]
+            for i in 0u64..3 {
+                let .Some(frame) = first.frame(i) else { fail NotFound {} }
+                assert frame.sprite == wanted[i] && frame.bounds == gemrb.geom.Region.new(wanted[i].to_i32(), 0, 2, 1)
+                assert !frame.mirror_x && !frame.mirror_y
+            }
+            assert bam.cycle(1, 30.0, mut rng).is_none() && bam.cycle(3, 30.0, mut rng).is_none()
+            let .Some(last) = bam.cycle(2, 30.0, mut rng) else { fail NotFound {} }
+            assert last.frame_count() == 1 && last.frame(0).is_none() && last.next_frame(1000, false).is_none()
+        }
+    }
+}

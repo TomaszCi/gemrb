@@ -6,7 +6,7 @@ The `gemrb.image` package SHALL read BMP files with 4, 8, 24 and 32 bits, and th
 #### Scenario: T206 The tests of the C++ importer
 - **GIVEN** the 4 files of `gemrb/tests/resources/BMPImporter`
 - **WHEN** a Blood test with the name of the GoogleTest opens each and asks for its palette
-- **THEN** each opens, and only `sample_8bit.bmp` has a palette
+- **THEN** each has a readable header, and only `sample_8bit.bmp` has a palette
 
 #### Scenario: T207 BMP files equal C++
 - **GIVEN** the vectors of every BMP in `demo/`, `artwork/`, `gemrb/unhardcoded/`, the saved game and the fixtures: 4 bits with even widths, 8 bits with and without green as the first color, 24 bits with green pixels and padded rows, and 32 bits with 56 and 124 bytes of header, with masks in both orders, without an alpha mask
