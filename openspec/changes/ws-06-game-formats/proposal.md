@@ -33,7 +33,7 @@ those with a defined result by a run; one that the run does not confirm is remov
 | D68 | the start frame range of an animation in an area is saved as 0 | it is kept |
 | D69 | an unknown number of a control type gives a log entry and the control is missing | the control has the kind `Unknown` with its number, and the caller decides |
 | D70 | an exported character (CHR) of PST or IWD2 has a wrong position of the creature (104 for 108, 540 for 548), so it cannot be read back | the position is that of the creature |
-| D71 | the tiles of an area are read as entries of 104 bytes but written as 108, so every tile after the first is misread | they are read and written with 108 bytes |
+| D71 | the tiles of an area are read as entries of 104 bytes but written as 108, so every tile after the first is misread in a saved area | they are read and written with 104 bytes |
 | D72 | the sound, talk position, dialog name and dialog of a region of IWD and IWD2 are lost when an area is saved | they are kept |
 | D73 | the capacity of a store of version V1.1 (PST) is saved as 0 | it is kept |
 
