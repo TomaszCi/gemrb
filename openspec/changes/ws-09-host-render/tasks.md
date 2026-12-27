@@ -11,7 +11,7 @@
 - [x] 2.3 Shapes and triangles (T414, T415)
 - [x] 2.4 Fog, lights, scaling, brightness and frame rate (T416 to T421)
 - [x] 2.5 Service `Host` and layer `Sdl` (T422 to T426, T428)
-- [x] 2.6 D130 to D138 and replacements documented in `blood/AGENTS.md`, plan files corrected
+- [x] 2.6 D130 to D141 and replacements documented in `blood/AGENTS.md`, plan files corrected
 - [ ] 2.7 `blood/check.sh` green, vectors current, and one run of all C++ tests green
 
 ## 3. Review

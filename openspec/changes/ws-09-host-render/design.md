@@ -6,7 +6,7 @@
 - `blood/geom/polygon.blood`: the rows of a filled polygon become public if they are not yet.
 - `blood/e2e/HostVectors.h`: the vectors of this workstream. `Vectors.cpp` only includes it and calls it.
 - `gemrb/tests/resources/foundations/host.txt` and `known_differences_host.txt`: the vectors. `gemrb/tests/resources/host/`: the key map fixture.
-- `blood/AGENTS.md`: a section "Host" with D130 to D138 and the replacements. `migration/blood/ws-09-host-render.md` and `01-strategy.md`: the deviations.
+- `blood/AGENTS.md`: a section "Host" with D130 to D141 and the replacements. `migration/blood/ws-09-host-render.md` and `01-strategy.md`: the deviations.
 
 No file of the C++ engine changes.
 

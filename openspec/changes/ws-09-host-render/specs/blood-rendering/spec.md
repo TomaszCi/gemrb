@@ -21,7 +21,7 @@ A `Surface` SHALL draw sprites and other surfaces with each blit flag as the C++
 #### Scenario: T411 Stencils
 - **GIVEN** a stencil surface with its own origin, whose channels have the values 0, 128 and 255
 - **WHEN** a Blood test draws a sprite with the stencil flag of each channel, with and without `STENCIL_DITHER`
-- **THEN** 0 shows the sprite, 255 hides it, 128 shows it half transparent, or every other pixel with dithering (D137), and pixels outside of the stencil show the sprite
+- **THEN** 0 shows the sprite, 255 hides it, 128 shows it half transparent, or every other pixel with dithering (D137), also with `MOD`, `SRC`, `DST` and `ONE_MINUS_DST`, and pixels outside of the stencil show the sprite
 
 #### Scenario: T412 Surfaces on surfaces
 - **GIVEN** a surface with transparent, half transparent and opaque pixels
@@ -58,14 +58,15 @@ The fog SHALL cover the cells that C++ covers.
 - **GIVEN** a white surface and a map with one unexplored, one explored and one visible cell far from each other
 - **WHEN** a Blood test draws the fog
 - **THEN** the middle of the cells is black, half dark and white, and without masks nothing is covered
+- **AND** fog with all kinds of edges looks like the same shapes drawn one by one
 
 ### Requirement: R136 Lights and frames
 Lights, small sprites, the brightness and the frame rate SHALL follow C++.
 
 #### Scenario: T418 Lights equal C++
-- **GIVEN** the vectors of lights with sizes from 2 by 2 to 500 by 400 and the intensities 0, 128 and 255
+- **GIVEN** the vectors of lights with sizes from 7 by 5 to 500 by 400, without equal sides and the intensities 0, 128 and 255
 - **WHEN** a Blood test makes them
-- **THEN** all pixels and origins are equal, and a light of 1200 by 900 never gets brighter from its middle to its edge (D134), and a light of 1 by 1 has one pixel (D133)
+- **THEN** all pixels and origins are equal, and a light of 1200 by 900 never gets brighter from its middle to its edge (D134), nor does one of 200 by 200 (D139), and a light of 1 by 1 has one pixel (D133)
 
 #### Scenario: T419 Scaling down equals C++
 - **GIVEN** the vectors of an indexed and an RGBA sprite, scaled down by 1, 2, 3 and 5

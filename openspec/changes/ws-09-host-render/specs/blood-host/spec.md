@@ -6,12 +6,14 @@ The layer `Host.Sdl` SHALL show surfaces in a window and give its input as event
 #### Scenario: T422 Showing a frame
 - **GIVEN** a window of 640 by 480 of the video driver `dummy`
 - **WHEN** a Blood test shows a surface of random opaque colors, and one of another size
-- **THEN** reading the window back gives the same pixels, and the second one is shown scaled
+- **THEN** reading the window back gives the same pixels, and the second one is shown scaled, with the nearest pixel if that quality is asked for, and smoothly by default
+- **AND** the pointer of the system is hidden
 
 #### Scenario: T423 Input of the window
 - **GIVEN** SDL events for each key that C++ translates with and without Num Lock, letters with modifiers, text, all mouse buttons, both wheels with and without Shift, fingers, and buttons and sticks of a controller
 - **WHEN** a Blood test puts them into the queue of SDL and polls the host
 - **THEN** the events are those of `EventMgr`, including the release of keys and the right button, keys without a character do not count as another key (D135), mouse events that SDL makes from touches are dropped, and Ctrl+V and the middle button give the text of the clipboard
+- **AND** a key that follows a click in the same poll is not taken for text, and without gamepads a controller gives nothing
 
 #### Scenario: T424 Coordinates in a scaled window
 - **GIVEN** a game of 640 by 480 in a window of 1280 by 720
@@ -34,7 +36,7 @@ The committed vectors SHALL come from the C++ code.
 #### Scenario: T427 Vectors and differences are current
 - **GIVEN** a build of `blood_vectors` without `USE_BLOOD`
 - **WHEN** `vectors_e2e.py` runs
-- **THEN** the files `host.txt` and `known_differences_host.txt` equal the committed ones, and the second one shows D130 to D135 and D138, and `host.txt` shows D136
+- **THEN** the files `host.txt` and `known_differences_host.txt` equal the committed ones, and the second one shows D130 to D135, D138 and D139, and `host.txt` shows D136
 
 #### Scenario: T428 A game in a window
 - **GIVEN** a small program of the tests that opens a window under xvfb, draws a sprite and fog, and ends when a hot key is pressed
