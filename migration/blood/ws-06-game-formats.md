@@ -22,17 +22,24 @@ Writers are needed for save games (WS-14).
 ## Design notes
 
 - These plugins fill core objects (`Actor`, `Map`, `Item`...). In Blood the
-  reader returns plain data structs (`CreFile`, `AreFile`, ...) defined here;
+  reader returns plain data structs (`Creature`, `Area`, ...) defined here;
   WS-11 builds the live objects from them. This breaks the dependency on the
   world model and lets WS-06 run in parallel with WS-11 design.
-- Use `@derive(bind.Pack)` for fixed headers; keep field order and padding.
+- One function per record reads and writes its fields in order. `@derive(bind.Pack)`
+  is not used: names, signed values and versions need code anyway.
+- The structs hold the values of the file. `normalize` functions make the changes
+  that need only the file or a game flag. The rules left for WS-10, 11, 13 and 14 and the
+  differences D60 to D73 are in `blood/AGENTS.md`, section "Game formats".
+- There is no bridge for the C++ engine, as in WS-03 to WS-05.
 
 ## Tests
 
-New, written against C++ first: for each format and each game version present
-in fixtures, read → write → byte-compare; JSON field dump compare
-(`@derive(std.Json)`) between C++ (debug dump) and Blood.
+- `gemrb/tests/resources/formats/make.py` writes a fixture for every version, with a
+  list of its values. Blood has to read exactly these.
+- Committed vectors of the C++ importers instead of JSON dumps on both sides
+  (`blood/e2e/FormatVectors.h`).
+- Files written by the C++ writers (`formats/expected/`): read, write, compare bytes.
 
 ## Split
 
-One format per person. CRE, ARE, GAM first (save games need them).
+One change for all formats, as they share the binary layouts and the vectors.

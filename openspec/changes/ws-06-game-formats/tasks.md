@@ -7,11 +7,11 @@
 ## 2. Implementation
 
 - [ ] 2.1 EFF, ITM, SPL, PRO (T179 to T183)
-- [ ] 2.2 CRE and CHR (T184 to T188)
+- [x] 2.2 CRE and CHR (T184 to T188)
 - [ ] 2.3 ARE and WED (T189 to T193)
-- [ ] 2.4 GAM, WMP, STO (T194 to T198)
+- [x] 2.4 GAM, WMP, STO (T194 to T198)
 - [ ] 2.5 DLG and CHU (T199 to T202)
-- [ ] 2.6 D60 to D73 and replacements documented in `blood/AGENTS.md`, plan file corrected
+- [x] 2.6 D60 to D73 and replacements documented in `blood/AGENTS.md`, plan file corrected
 - [ ] 2.7 `blood/check.sh` green, vectors current, and one run of all C++ tests green
 
 ## 3. Review

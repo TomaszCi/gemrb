@@ -282,3 +282,60 @@ An animation holds sprite numbers, so keep its BAM or tile set for drawing.
 | D57 | libpng can read some defective PNG files with a warning | the decoder rejects a damaged or misplaced `tRNS`, surplus image data and files with more than 4096 chunks |
 | D58 | a TIS with PVRZ pages can have tiles of any size | only 64 by 64 is accepted, the size of all tiles in the games |
 | D59 | a BMP whose data offset lies inside of its header or color table takes these bytes as pixels | it is refused if the offset lies inside of the header; inside of the color table, the colors from the offset on are opaque black |
+
+## Game formats
+
+`gemrb.formats` reads the binary files of the games into structs with the values of the file, and writes those of saved games.
+A reader takes a `gemrb.streams.Reader`, and fails with `BadFormat` if any part of the file is damaged. A writer gives the bytes.
+Fields that a version does not have are 0 or empty. Strings of the game are numbers, and commands of dialogs are bytes.
+
+`normalize` makes the changes that C++ makes with only the file or a game flag at hand. Call it before the values are used in the game,
+but not before they are written: the writers expect the values of the file.
+
+In `binary.blood`, one function describes the layout of a record for both directions. Add a field there and in the struct.
+
+| C++ | Blood |
+|---|---|
+| `EFFImporter`, `EffectMgr` | `read_effect`, `read_effect_v1`, `read_effect_v2`, `write_effect_v1`, `write_effect_v2`, `Effect.normalize` |
+| `ITMImporter`, `ItemMgr` | `read_item`, `Item.normalize`, `ItemAbility.ammunition` for `ProjectileQualifier` |
+| `SPLImporter`, `SpellMgr` | `read_spell`, `Spell.normalize` |
+| `PROImporter`, `ProjectileMgr` | `read_projectile`, `ProjectileFile.normalize` |
+| `CREImporter`, `ActorMgr` | `read_creature`, `write_creature`, `read_character`, `write_character`, `Creature.attacks` and `kit` |
+| `AREImporter`, `MapMgr` | `read_area` and `write_area` with `AreaGame`, `door_flags_from_iwd2` and `door_flags_to_iwd2` |
+| `WEDImporter`, `TileMapMgr` | `read_wed`, `Wed.door`, `WallPolygon.shape` |
+| `GAMImporter`, `SaveGameMgr` | `read_saved_game` and `write_saved_game` with `SaveFeatures` |
+| `WMPImporter`, `WorldMapMgr` | `read_world_maps`, `write_world_maps` |
+| `STOImporter`, `StoreMgr` | `read_store`, `write_store`, `Store.normalize` |
+| `DLGImporter`, `DialogMgr`, `GetStrings` | `read_dialog`, `split_commands` |
+| `CHUImporter`, `GUIFactory` | `read_windows` |
+
+The writers have the order of the sections of the C++ writers, so a file saved by GemRB comes back identical. Entries keep the order of the file.
+Like C++, those of GAM and WMP write names of areas and variables in upper case. EFF, CRE, ARE and STO keep the case.
+
+| Id | C++ behaviour | Blood behaviour |
+|---|---|---|
+| D60 | files that are cut off, or have places, indexes or counts outside of the file or table, give undefined values, stop an assertion or lose the entry | the file is refused |
+| D61 | CRE, CHR and GAM files of the internal version V0.0 are written, but the reader misplaces most fields | they are refused |
+| D62 | the linked name of an IWD2 door is read with 24 bytes but written with 32, so its name string and dialog are lost in saved games | it is written with 24 bytes and 8 zeros |
+| D63 | saving a store writes 36 bytes of another field over the unknown bytes at 0x78 | they are kept |
+| D64 | an effect loses `save for half damage` and its affected levels when it is saved, and one of version 1 also its variable flag | they are kept |
+| D65 | the trigger value of a region is lost when an area is saved | it is kept |
+| D66 | a spell of an IWD2 creature whose number is not in the spell lists is dropped | the number is kept |
+| D67 | a command of a dialog behind a line with a comment without brackets is lost | it is found |
+| D68 | the start frame range of an animation in an area is saved as 0 | it is kept |
+| D69 | a control with an unknown type is missing | it has the kind `Unknown` with its number, and the caller decides |
+| D70 | a saved character of PST or IWD2 has a wrong position of the creature, so it cannot be read back | the position is right |
+| D71 | the tiles of an area are read with 104 bytes, as the games have them, but written with 108, and saved areas have none | they are read and written with 104 bytes |
+| D72 | the sound, talk position, dialog name and dialog of a region of IWD and IWD2 are lost when an area is saved | they are kept |
+| D73 | the capacity of a store of PST is saved as 0 | it is kept |
+
+These rules of the importers need tables, other files or live objects, and are not here:
+
+| For | Rules |
+|---|---|
+| WS-10 | pictures and fonts of windows, a text area and its scrollbar as one, icons and background of a world map, controls of the kind `Unknown` |
+| WS-11, items and spells | proficiencies, `ZZ*` weapons, tooltips and exclusions of items, casting sounds, special spells (`splspec.2da`) |
+| WS-11, creatures | hit points without the constitution bonus, attacks with two weapons, `randcolr.2da`, random and expired items, names from the TLK, spell names of IWD2, a dialog `NONE` |
+| WS-11, areas and stores | tile sets of a WED, difficulty of areas, scripts, default door sounds, `door_flags_from_iwd2` for IWD2, `autonote.ini`, `var.var`, `startare.2da`, items without a name in stores of IWD2 |
+| WS-13 | compiling the triggers and actions of dialogs, and the triggers of stores |
+| WS-14 | collecting the live state for a save, and its SAV archive |
