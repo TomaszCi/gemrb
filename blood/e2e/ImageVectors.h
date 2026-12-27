@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-// The vectors of WS-05 (scenarios T231 and T232), a part of Vectors.cpp.
+// The vectors of WS-05 (scenarios T175 and T176), a part of Vectors.cpp.
 // The inputs must stay in step with the tests in blood/image.
 
 #ifndef IMAGE_VECTORS_H
@@ -235,7 +235,7 @@ static void Textures(VectorFile& file)
 	std::vector<std::string> files = FilesIn({ "demo/override", images + "pvrz" }, ".pvrz");
 	Inputs in { 214 };
 	for (const std::string& path : files) {
-		// D56
+		// D48
 		if (path == images + "pvrz/narrow.pvrz") continue;
 		Section s(file, "PVRZ " + path);
 		auto texture = Import<ImageMgr>(path, "pvrz");
@@ -274,7 +274,7 @@ static void Images(VectorFile& file)
 							 "platforms/vita/sce_sys/livearea/contents", "gemrb/tests/minimal/data", images + "png" },
 						       ".png")) {
 			const std::string name = path.substr(path.rfind('/') + 1);
-			// D54 and D55
+			// D46 and D47
 			if (name.compare(0, 4, "gray") == 0 || name.compare(0, 11, "palette_bit") == 0) continue;
 			s.Line("{} {}", path, Str(Import<ImageMgr>(path, "png")->GetSprite2D()));
 		}
@@ -481,27 +481,27 @@ static void KnownImages()
 		return text;
 	};
 	{
-		Section s(file, "4 bits and an odd width (D51)", Section::ALL);
+		Section s(file, "4 bits and an odd width (D43)", Section::ALL);
 		auto sprite = Import<ImageMgr>(images + "bmp/bit4_odd.bmp", "bmp")->GetSprite2D();
 		// the end of the top row is read from behind the data
 		s.Line("{}", hex(Pixels(*sprite, true).substr(sprite->Frame.w)));
 	}
 	{
-		Section s(file, "32 bits without masks (D52)", Section::ALL);
+		Section s(file, "32 bits without masks (D44)", Section::ALL);
 		s.Line("{}", hex(Pixels(*Import<ImageMgr>(images + "bmp/bit32_plain.bmp", "bmp")->GetSprite2D(), false)));
 	}
 	{
-		Section s(file, "a texture with a width of 6 (D56)", Section::ALL);
+		Section s(file, "a texture with a width of 6 (D48)", Section::ALL);
 		s.Line("{}", hex(Pixels(*Import<ImageMgr>(images + "pvrz/narrow.pvrz", "pvrz")->GetSprite2D(), false)));
 	}
 	{
 		// the pages are not in the search path yet
-		Section s(file, "missing pages (D57)", Section::ALL);
+		Section s(file, "missing pages (D49)", Section::ALL);
 		s.Line("mos {}", CrashOrNot([] { Import<ImageMgr>(images + "mos/pages.mos", "mos")->GetSprite2D(); }));
 		s.Line("bam {}", CrashOrNot([] { GetImporter<AnimationMgr>(IE_BAM_CLASS_ID, OpenRepoFile(images + "bam/v2.bam"))->GetAnimationFactory("vectors"); }));
 	}
 	{
-		Section s(file, "a pause of 70000 frames (D62)", Section::ALL);
+		Section s(file, "a pause of 70000 frames (D54)", Section::ALL);
 		TestAnimation animation(SpritesOfSize(std::vector<Region>(7, Region(0, 0, 1, 1))), 5);
 		animation.SetFrame(3);
 		testCore.frozen = false;

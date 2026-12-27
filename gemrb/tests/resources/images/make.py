@@ -82,10 +82,10 @@ def bmps():
     indexed_bmp("bit4", (10, 5), 4, colors(16, (0, 255, 90)), 16)
     indexed_bmp("bit8", (7, 4), 8, colors(256, (0, 255, 90)), 256)
     indexed_bmp("bit8_green", (6, 5), 8, [GREEN + (0,)] + colors(255), 3)
-    # D51: C++ expects rows of 4 bytes, these have 8
+    # D43: C++ expects rows of 4 bytes, these have 8
     pixels, drawn = indexed_bmp("bit4_odd", (9, 3), 4, colors(16), 16)
     expect("bit4_odd", drawn, pixels)
-    # D50
+    # D42
     pixels, drawn = indexed_bmp("bit4_short", (8, 4), 4, colors(5), 16, True)
     expect("bit4_short", drawn, pixels)
     pixels, drawn = indexed_bmp("bit8_short", (8, 4), 8, colors(20), 40, True)
@@ -107,7 +107,7 @@ def bmps():
     # green is only a color key without an alpha channel
     lines = [b"".join(bytes(c[2::-1]) for c in line) for line in rows(pixels, 5)]
     write("bmp/bit24_v5.bmp", bmp((5, 4), 24, bmp_rows(lines), header=124))
-    # D52: the fourth byte has no meaning, and green is the color key
+    # D44: the fourth byte has no meaning, and green is the color key
     write("bmp/bit32_plain.bmp", bmp((5, 4), 32, words(bgra)))
     expect("bit32_plain", [c[:3] + (0 if c[:3] == GREEN else 255,) for c in pixels])
 
@@ -182,12 +182,12 @@ def pngs():
     png("rgb16", size, 16, 2, [tuple(noise(rnd, 3, 65536)) for _ in range(count)])
     png("rgba16", size, 16, 6, [tuple(noise(rnd, 4, 65536)) for _ in range(count)])
 
-    # D55
+    # D47
     for depth in (1, 2, 4):
         pixels = indexes(count, 2**depth)
         png(f"palette_bit{depth}", size, depth, 3, pixels, palette[: 2**depth])
         expect(f"palette_bit{depth}", [palette[i] + (255,) for (i,) in pixels], [i for (i,) in pixels])
-    # D54
+    # D46
     for depth in (1, 2, 4, 8, 16):
         pixels = indexes(count, 2**depth)
         png(f"gray{depth}", size, depth, 0, pixels)
@@ -249,7 +249,7 @@ def textures():
         write(f"pvrz/{name}_plain.pvrz", pvr(size, kind, blocks))
         write(f"pvrz/{name}_big.pvrz", pvr(size, kind, blocks, big=True))
         write(f"pvrz/{name}_meta.pvrz", pvr(size, kind, blocks, meta=b"some metadata"))
-    # D56
+    # D48
     size = (6, 8)
     blocks = random_blocks("narrow", size, DXT1)
     write("pvrz/narrow.pvrz", packed(pvr(size, DXT1, blocks)))
@@ -370,7 +370,7 @@ def bams():
         (3, 2, 1, 1, [1, 2, 3, 4, 6, 7]),
     ]
     write("bam/v1.bam", bam(5, colors, frames, [[0, 1, 2, 3], [], [3, 3, 1]]))
-    # D59, so it has no vectors
+    # D51, so it has no vectors
     frames = [(2, 1, i, 0, bytes([i, i + 1])) for i in range(3)]
     # the first frame of the empty cycle is behind the table
     data = bytearray(bam(200, colors, frames, [[1, 0], []]))

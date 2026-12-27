@@ -264,21 +264,21 @@ An animation holds sprite numbers, so keep its BAM or tile set for drawing.
 
 | Id | C++ behaviour | Blood behaviour |
 |---|---|---|
-| D50 | a BMP with a color table shorter than its depth allows takes the bytes behind the table as colors | the missing colors are opaque black |
-| D51 | rows of a 4 bit BMP are one byte short if its width is odd, which shifts the rows of some widths | the pixels are right |
-| D52 | a 32 bit BMP without masks has red and blue swapped | the colors are right |
-| D53 | a BMP with 16 bits gives no sprite, a negative height is used as a size, and masks that are not whole bytes give wrong colors | it is refused |
-| D54 | a gray PNG, with or without alpha, gives undefined pixels | it is read as gray |
-| D55 | a PNG with a palette and less than 8 bits gives packed bytes as pixels | the pixels are right |
-| D56 | a PVRZ whose width is not a multiple of 4 is read with rows of blocks that are too short | the pixels are right |
-| D57 | a MOS V2 or BAM V2 whose PVRZ page is missing crashes | it is logged, and the block stays transparent, as in TIS files |
-| D58 | truncated files and out-of-bounds tables, blocks or tiles give undefined results | the decoder rejects the file, except that a truncated BAM frame or TIS tile goes missing individually |
-| D59 | a BAM cycle with a frame number that does not exist reads outside of the frames | this frame is missing |
-| D60 | a PLT pixel with a color area above 7 reads outside of the palettes | the file is refused |
-| D61 | a frame rate of 0 or above 1000 divides by zero | 0 stands still, above 1000 is one frame per millisecond |
-| D62 | an animation that is not drawn for more than 65535 frames continues at a wrong frame | the frame is right |
-| D63 | mirroring an animation of true color sprites, as those of BAM V2, crashes | it is mirrored |
-| D64 | image sizes depend on available memory | BMP, PNG, MOS, PLT and PVRZ are limited to 32 million pixels each, BAM to 67,108,864 pixels across all frames, and decompressed game data to 256 MiB per file |
-| D65 | libpng can read some defective PNG files with a warning | the decoder rejects a damaged or misplaced `tRNS`, surplus image data and files with more than 4096 chunks |
-| D66 | a TIS with PVRZ pages can have tiles of any size | only 64 by 64 is accepted, the size of all tiles in the games |
-| D67 | a BMP whose data offset lies inside of its header or color table takes these bytes as pixels | it is refused if the offset lies inside of the header; inside of the color table, the colors from the offset on are opaque black |
+| D42 | a BMP with a color table shorter than its depth allows takes the bytes behind the table as colors | the missing colors are opaque black |
+| D43 | rows of a 4 bit BMP are one byte short if its width is odd, which shifts the rows of some widths | the pixels are right |
+| D44 | a 32 bit BMP without masks has red and blue swapped | the colors are right |
+| D45 | a BMP with 16 bits gives no sprite, a negative height is used as a size, and masks that are not whole bytes give wrong colors | it is refused |
+| D46 | a gray PNG, with or without alpha, gives undefined pixels | it is read as gray |
+| D47 | a PNG with a palette and less than 8 bits gives packed bytes as pixels | the pixels are right |
+| D48 | a PVRZ whose width is not a multiple of 4 is read with rows of blocks that are too short | the pixels are right |
+| D49 | a MOS V2 or BAM V2 whose PVRZ page is missing crashes | it is logged, and the block stays transparent, as in TIS files |
+| D50 | truncated files and out-of-bounds tables, blocks or tiles give undefined results | the decoder rejects the file, except that a truncated BAM frame or TIS tile goes missing individually |
+| D51 | a BAM cycle with a frame number that does not exist reads outside of the frames | this frame is missing |
+| D52 | a PLT pixel with a color area above 7 reads outside of the palettes | the file is refused |
+| D53 | a frame rate of 0 or above 1000 divides by zero | 0 stands still, above 1000 is one frame per millisecond |
+| D54 | an animation that is not drawn for more than 65535 frames continues at a wrong frame | the frame is right |
+| D55 | mirroring an animation of true color sprites, as those of BAM V2, crashes | it is mirrored |
+| D56 | image sizes depend on available memory | BMP, PNG, MOS, PLT and PVRZ are limited to 32 million pixels each, BAM to 67,108,864 pixels across all frames, and decompressed game data to 256 MiB per file |
+| D57 | libpng can read some defective PNG files with a warning | the decoder rejects a damaged or misplaced `tRNS`, surplus image data and files with more than 4096 chunks |
+| D58 | a TIS with PVRZ pages can have tiles of any size | only 64 by 64 is accepted, the size of all tiles in the games |
+| D59 | a BMP whose data offset lies inside of its header or color table takes these bytes as pixels | it is refused if the offset lies inside of the header; inside of the color table, the colors from the offset on are opaque black |

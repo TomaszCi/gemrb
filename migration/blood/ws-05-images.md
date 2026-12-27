@@ -22,7 +22,7 @@
   as owned DXT blocks so the mapped resource can close immediately.
 - The caller supplies the clock, frame rate and random generator. Drawing,
   fonts, actor color changes and game caches belong to later workstreams.
-- See Images in `blood/AGENTS.md` for D50 to D67. These fixes and decoder limits apply only to Blood.
+- See Images in `blood/AGENTS.md` for D42 to D59. These fixes and decoder limits apply only to Blood.
 - GPU upload is not here: WS-09 turns sprites into textures.
 
 ## Tests
