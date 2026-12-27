@@ -1,0 +1,248 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace gemrb.formats
+
+const WED_OVERLAY_SIZE: u64 = 24
+const WED_TILE_SIZE: u64 = 10
+const WED_DOOR_SIZE: u64 = 26
+const WALL_POLYGON_SIZE: u64 = 18
+
+/// Bits of the flags of a polygon.
+const BASE_LINE: u32 = 1
+const HOVERS: u32 = 4
+const COVERS_ANIMATIONS: u32 = 8
+
+pub struct WedTile {
+    /// The tile that replaces it when a door changes, or 0xffff.
+    pub secondary: u16 = 0
+    /// Bits of the overlays that are drawn here.
+    pub overlays: u8 = 0
+    /// Frames per second, or 0 for the default.
+    pub speed: u8 = 0
+    /// The numbers of the frames in the tile set.
+    pub indexes: Vec<u16> = []
+}
+
+pub struct WedOverlay {
+    pub width: u16 = 0
+    pub height: u16 = 0
+    pub tileset: gemrb.strings.ResRef = gemrb.strings.ResRef.new("")
+    pub unique_tiles: u16 = 0
+    pub movement: u16 = 0
+    /// Row after row.
+    pub tiles: Vec<WedTile> = []
+}
+
+pub struct WedDoor {
+    pub name: gemrb.strings.ResRef = gemrb.strings.ResRef.new("")
+    pub closed: u16 = 0
+    /// The numbers of the tiles that change with the door.
+    pub tiles: Vec<u16> = []
+    /// Numbers in Wed.wall_polygons.
+    pub open_polygons: Vec<u16> = []
+    pub closed_polygons: Vec<u16> = []
+}
+
+/// A polygon as in the file, see `shape`.
+pub struct WallPolygon {
+    pub flags: u8 = 0
+    pub height: u8 = 0
+    pub bounds: gemrb.geom.Region = gemrb.geom.Region.new(0, 0, 0, 0)
+    pub vertices: Vec<gemrb.geom.Point> = []
+}
+
+/// A wall that hides what is behind it. What is above the base line is behind it.
+pub struct WallShape {
+    pub flags: u32
+    pub base: Option<(gemrb.geom.Point, gemrb.geom.Point)>
+    pub vertices: Vec<gemrb.geom.Point>
+}
+
+/// The values of a WED file.
+pub struct Wed {
+    pub overlays: Vec<WedOverlay> = []
+    pub doors: Vec<WedDoor> = []
+    /// Those of the walls, then those of the doors.
+    pub wall_polygons: Vec<WallPolygon> = []
+    /// The numbers of the polygons in each part of the screen, 10 by 7.5 tiles, row after row.
+    pub wall_groups: Vec<Vec<u16>> = []
+}
+
+priv fn overlay_fields(mut c: Fields, mut v: WedOverlay, mut links: [Span; 4]) {
+    c.u16(mut v.width)
+    c.u16(mut v.height)
+    c.res(mut v.tileset)
+    c.u16(mut v.unique_tiles)
+    c.u16(mut v.movement)
+    c.u32(mut links[0].at)
+    c.u32(mut links[1].at)
+}
+
+priv fn wed_tile_fields(mut c: Fields, mut v: WedTile, mut links: [Span; 4]) {
+    c.sized(mut links[0].at, 2)
+    c.sized(mut links[0].count, 2)
+    c.u16(mut v.secondary)
+    c.u8(mut v.overlays)
+    c.u8(mut v.speed)
+    c.gap(2)
+}
+
+priv fn wed_door_fields(mut c: Fields, mut v: WedDoor, mut links: [Span; 4]) {
+    c.res(mut v.name)
+    c.u16(mut v.closed)
+    c.sized(mut links[0].at, 2)
+    c.sized(mut links[0].count, 2)
+    c.sized(mut links[1].count, 2)
+    c.sized(mut links[2].count, 2)
+    c.u32(mut links[1].at)
+    c.u32(mut links[2].at)
+}
+
+priv fn polygon_fields(mut c: Fields, mut v: WallPolygon, mut links: [Span; 4]) {
+    span_fields(mut c, mut links[0])
+    c.u8(mut v.flags)
+    c.u8(mut v.height)
+    // left, right, top, bottom, without a sign
+    let left = c.number(0, 2).to_i32()
+    let right = c.number(0, 2).to_i32()
+    let top = c.number(0, 2).to_i32()
+    let bottom = c.number(0, 2).to_i32()
+    v.bounds = gemrb.geom.Region.new(left, top, right - left, bottom - top)
+}
+
+/// Numbers of 16 bits from `first` on of the table at `at`.
+priv fn numbers_at(mut c: Fields, at: u32, link: Span) -> Vec<u16> {
+    let numbers: Vec<u16> = []
+    let count = c.open(at.to_u64() + link.at.to_u64() * 2, link.count.to_u64(), 2)
+    c.list(mut numbers, count, 0, Fields.u16)
+    numbers
+}
+
+/// The numbers of the polygons of a door, which has their place in the file.
+priv fn door_polygons(mut c: Fields, polygons_at: u32, link: Span) -> Vec<u16> {
+    if link.count == 0 { return [] }
+    if link.at < polygons_at {
+        c.refuse("the polygons of a door are outside of their table")
+        return []
+    }
+    let first = (link.at - polygons_at).to_u64() / WALL_POLYGON_SIZE
+    if first + link.count.to_u64() > 0x10000 {
+        c.refuse("too many polygons")
+        return []
+    }
+    [(first + i).to_u16() for i in 0..link.count.to_u64()]
+}
+
+priv fn divided_up(a: u64, b: u64) -> u64 { (a + b - 1) / b }
+
+pub fn read_wed(reader: gemrb.streams.Reader) -> Wed fails { BadFormat } {
+    if signature_of(reader) != b"WED V1.3" { fail bad_signature("WED") }
+    let c = Fields.reading(reader)
+    let v = Wed {}
+    let overlays = Span {}
+    let doors = Span {}
+    let walls_at: u32 = 0
+    let door_tiles_at: u32 = 0
+    c.gap(8)
+    c.u32(mut overlays.count)
+    c.u32(mut doors.count)
+    c.u32(mut overlays.at)
+    c.u32(mut walls_at)
+    c.u32(mut doors.at)
+    c.u32(mut door_tiles_at)
+    let polygons = Span {}
+    let vertices_at: u32 = 0
+    let groups_at: u32 = 0
+    let indexes_at: u32 = 0
+    let _ = c.open(walls_at.to_u64(), 1, 20)
+    c.u32(mut polygons.count)
+    c.u32(mut polygons.at)
+    c.u32(mut vertices_at)
+    c.u32(mut groups_at)
+    c.u32(mut indexes_at)
+
+    let links: Vec<[Span; 4]> = []
+    c.linked(mut overlays, mut v.overlays, mut links, WED_OVERLAY_SIZE, WedOverlay {}, overlay_fields)
+    for i in 0..v.overlays.len() {
+        let map = links[i][0]
+        let count = v.overlays[i].width.to_u64() * v.overlays[i].height.to_u64()
+        map.count = count.to_u32()
+        let tiles: Vec<[Span; 4]> = []
+        c.linked(mut map, mut v.overlays[i].tiles, mut tiles, WED_TILE_SIZE, WedTile {}, wed_tile_fields)
+        for n in 0..tiles.len() { v.overlays[i].tiles[n].indexes = numbers_at(mut c, links[i][1].at, tiles[n][0]) }
+    }
+
+    c.linked(mut doors, mut v.doors, mut links, WED_DOOR_SIZE, WedDoor {}, wed_door_fields)
+    // nothing says how many polygons the doors have
+    let total = polygons.count.to_u64()
+    for i in 0..v.doors.len() {
+        v.doors[i].tiles = numbers_at(mut c, door_tiles_at, links[i][0])
+        v.doors[i].open_polygons = door_polygons(mut c, polygons.at, links[i][1])
+        v.doors[i].closed_polygons = door_polygons(mut c, polygons.at, links[i][2])
+        for link in [links[i][1], links[i][2]] {
+            if link.at < polygons.at { continue }
+            let first = divided_up((link.at - polygons.at).to_u64(), WALL_POLYGON_SIZE)
+            if link.count > 0 { total = std.num.max(total, first + link.count.to_u64()) }
+        }
+    }
+    if total > std.u32.MAX.to_u64() { c.refuse("too many polygons") }
+    polygons.count = total.to_u32()
+    c.linked(mut polygons, mut v.wall_polygons, mut links, WALL_POLYGON_SIZE, WallPolygon {}, polygon_fields)
+    for i in 0..v.wall_polygons.len() {
+        let count = c.open(vertices_at.to_u64() + links[i][0].at.to_u64() * 4, links[i][0].count.to_u64(), 4)
+        c.list(mut v.wall_polygons[i].vertices, count, gemrb.geom.Point.new(0, 0), Fields.point)
+    }
+
+    if !v.overlays.is_empty() {
+        let across = divided_up(v.overlays[0].width.to_u64(), 10)
+        // 7.5 tiles
+        let down = divided_up(v.overlays[0].height.to_u64() * 2, 15)
+        let groups: Vec<Span> = []
+        let count = c.open(groups_at.to_u64(), across * down, 4)
+        c.list(mut groups, count, Span {}, { c, group =>
+            c.sized(mut group.at, 2)
+            c.sized(mut group.count, 2)
+        })
+        for group in groups {
+            let numbers = numbers_at(mut c, indexes_at, group)
+            for number in numbers {
+                if number.to_u64() >= v.wall_polygons.len() { c.refuse("a group has a polygon that is not there") }
+            }
+            v.wall_groups.push(numbers)
+        }
+    }
+    c.check("WED")?
+    v
+}
+
+/// The door with this name.
+pub fn Wed.door(wed: Wed, name: gemrb.strings.ResRef) -> Option<view WedDoor> {
+    for i in 0..wed.doors.len() {
+        if wed.doors[i].name == name { return .Some(wed.doors[i]) }
+    }
+    .None
+}
+
+/// The wall as C++ makes it, or nothing if it has less than 3 corners or an empty frame.
+/// The first two corners of a wall that hovers are only its base line. `pst`: walls also cover animations.
+pub fn WallPolygon.shape(polygon: WallPolygon, pst: bool) -> Option<WallShape> {
+    let corners = polygon.vertices
+    if corners.len() < 3 || polygon.bounds.w <= 0 || polygon.bounds.h <= 0 { return .None }
+    let raw = polygon.flags.to_u32()
+    let hovers = raw & HOVERS != 0
+    let flags = raw & ~(BASE_LINE | HOVERS)
+    let base: Option<(gemrb.geom.Point, gemrb.geom.Point)> = .None
+    if raw & (BASE_LINE | HOVERS) != 0 {
+        flags = flags | BASE_LINE
+        let a = corners[0]
+        let b = corners[1]
+        // from left to right
+        let in_order = a.x < b.x || (a.x == b.x && a.y <= b.y)
+        base = .Some(if in_order { (a, b) } else { (b, a) })
+    }
+    if pst { flags = flags | COVERS_ANIMATIONS }
+    let first: u64 = if hovers { 2 } else { 0 }
+    .Some(WallShape { flags, base, vertices: corners[first..].to_vec() })
+}
