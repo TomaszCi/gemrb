@@ -154,6 +154,22 @@ setup_github_access() { # setup_github_access <port>
 git config --global credential.https://github.com.helper "!f() { [ \"\$1\" != get ] || { echo username=x-access-token; echo \"password=\$(cat /dev/shm/gh-token)\"; }; }; f"' >&2
 }
 
+# Turn on the host's default agent modes (caveman, ponytail) in the container: Codex reads them from
+# AGENTS.md, Claude gets caveman from a SessionStart hook (ponytail comes with the shared plugins).
+share_agent_modes() { # share_agent_modes <port>
+  [ "$SHARE_PLUGINS" = true ] || return 0
+  local rules="${CODEX_HOME:-$HOME/.codex}/AGENTS.md" settings="$HOME/.claude/settings.json" hook=""
+  if [ -s "$rules" ]; then
+    ssh_run "$1" 'set -e; new="$(cat)"; f=~/.codex/AGENTS.md; mkdir -p ~/.codex; touch "$f"
+      grep -qxF -- "$(head -n1 <<<"$new")" "$f" || printf "\n%s\n" "$new" >> "$f"' < "$rules" >&2
+  else log "WARNING: $rules not found; codex runs without the host's modes"; fi
+  [ ! -s "$settings" ] || hook="$(jq -c '[.hooks.SessionStart[]? | select(tostring | contains("/skills/caveman/"))] | select(length > 0)' "$settings")"
+  if [ -n "$hook" ]; then
+    ssh_run "$1" 'set -e; hook="$(cat)"; f=~/.claude/settings.json; [ -s "$f" ] || echo "{}" > "$f"
+      grep -qF /skills/caveman/ "$f" || { jq --argjson h "$hook" ".hooks.SessionStart += \$h" "$f" > "$f.tmp"; chmod 600 "$f.tmp"; mv "$f.tmp" "$f"; }' <<<"$hook" >&2
+  else log "WARNING: no caveman hook in $settings; claude runs without caveman"; fi
+}
+
 ssh_run() { # ssh_run <port> <remote command>
   local opts; mapfile -t opts < <(ssh_opts "$1")
   ssh "${opts[@]}" "$SSH_USER@127.0.0.1" "$2"
