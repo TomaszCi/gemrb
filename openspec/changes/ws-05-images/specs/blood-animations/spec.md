@@ -45,7 +45,7 @@ Animations SHALL choose the frames that C++ chooses for the same clock and rando
 - **THEN** the first stays at its frame, the second advances one frame per millisecond, and the third continues at the frame for that time; an animation at its end whose `once` is switched off clears `end_reached` when it starts again; an animation without frames cannot be made
 
 ### Requirement: R75 Images equal the C++ code
-For every valid input outside of D50 to D65, the package SHALL give the results of the C++ importers.
+For every valid input outside of D50 to D67, the package SHALL give the results of the C++ importers.
 
 #### Scenario: T231 Vectors of images come from the C++ code
 - **GIVEN** a build without `USE_BLOOD`
@@ -56,4 +56,4 @@ For every valid input outside of D50 to D65, the package SHALL give the results 
 - **GIVEN** `known_differences_images.txt`, which holds the C++ results for the fixtures of D51, D52, D56, the crash of D57 and the jump of D62
 - **WHEN** a Blood test reads the same fixtures
 - **THEN** each result of Blood differs from the one of C++ and is the one that `make.py` or the scenario above expects
-- **AND** D50, D53 to D55 and D58 to D61 and D63 have no row, because C++ has no defined result, and neither have D64 and D65, because Blood refuses these files on purpose
+- **AND** D50, D53 to D55 and D58 to D61 and D63 have no row, because C++ has no defined result, and neither have D64 to D67, because Blood refuses these files on purpose

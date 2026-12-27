@@ -7,7 +7,7 @@
 - `blood/e2e/ImageVectors.h`: the vectors of this workstream. `Vectors.cpp` only includes it before `main` and calls it there.
 - `gemrb/tests/resources/images/`: fixtures and the `make.py` that writes them.
 - `gemrb/tests/resources/foundations/images.txt`, `animations.txt` and `known_differences_images.txt`: the vectors.
-- `blood/AGENTS.md`: a section "Images" with D50 to D65 and the replacements. `migration/blood/ws-05-images.md`: the deviations.
+- `blood/AGENTS.md`: a section "Images" with D50 to D67 and the replacements. `migration/blood/ws-05-images.md`: the deviations.
 
 No file of the C++ engine changes.
 

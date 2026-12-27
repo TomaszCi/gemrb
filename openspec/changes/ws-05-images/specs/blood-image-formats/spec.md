@@ -12,7 +12,7 @@ The `gemrb.image` package SHALL read BMP files with 4, 8, 24 and 32 bits, and th
 - **GIVEN** the vectors of every BMP in `demo/`, `artwork/`, `gemrb/unhardcoded/`, the saved game and the fixtures: 4 bits with even widths, 8 bits with and without green as the first color, 24 bits with green pixels and padded rows, and 32 bits with 56 and 124 bytes of header, with masks in both orders, without an alpha mask
 - **WHEN** a Blood test reads the same files
 - **THEN** all sprites are equal, and so are the palettes of `bmp_palette`, which repeat the 16 colors of a 4 bit file and are opaque
-- **AND** the files of D50 to D52 give the pixels that `make.py` drew
+- **AND** the files of D50 to D52 give the pixels that `make.py` drew, also one that declares 20 colors with more bytes before its pixels (D50), and ones with headers of 56 and 124 bytes without masks (D52)
 
 #### Scenario: T208 Damaged BMP files
 - **GIVEN** a valid file of each depth
@@ -118,7 +118,7 @@ Packages SHALL load images and palettes by name through the service `Resources`,
 - **THEN** `a` is the MOS, `b` is the PNG with one logged error, `d` is the BMP, `e` is the whole texture, `f` is the PNG, `c` and `none` give nothing, `silent` logs nothing, the palettes equal those of the files and are named, and a true color image, as BMP and as PNG, gives a palette without colors
 
 ### Requirement: R76 Unusual files
-Decoders SHALL ignore the fields that C++ ignores, so that every file that C++ reads with a defined result is read, outside of D50 to D65.
+Decoders SHALL ignore the fields that C++ ignores, so that every file that C++ reads with a defined result is read, outside of D50 to D67.
 
 #### Scenario: T233 Unusual files equal C++
 - **GIVEN** the vectors of fixtures, each of which differs from a valid file in one point:
@@ -132,6 +132,6 @@ Decoders SHALL ignore the fields that C++ ignores, so that every file that C++ r
 - **THEN** all sprites, frames and cycles are equal: a block outside of its page stays transparent, and the compressed frame without size is missing
 
 #### Scenario: T234 Limits
-- **GIVEN** a complete file of each format with more than 32 million pixels, a BAM above 67108864 pixels in total, and a PNG with a damaged checksum of `tRNS`
+- **GIVEN** a complete file of each format with more than 32 million pixels, a BAM above 67108864 pixels in total, a compressed file whose content is one byte above 256 MiB, a PNG with a damaged checksum of `tRNS`, a TIS with pages and a tile size of 32, and a BMP with a data offset of 0
 - **WHEN** a Blood test reads them
-- **THEN** each is refused with `BadImage` (D64, D65)
+- **THEN** each is refused with `BadImage` (D64 to D67)

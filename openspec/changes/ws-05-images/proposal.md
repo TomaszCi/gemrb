@@ -13,7 +13,7 @@ Infinity Engine. Blood needs the same pixels as the C++ importers, without a win
 - Animations: cycles of a BAM or of tiles, played with a clock that the caller gives.
 - Fixtures for the forms that `demo/` does not have, written with Python.
 - Test vectors of the C++ importers for these fixtures and for every image in `demo/` and `gemrb/`.
-- Document the known differences D50 to D65, and what replaces the C++ classes, in `blood/AGENTS.md`.
+- Document the known differences D50 to D67, and what replaces the C++ classes, in `blood/AGENTS.md`.
 
 ## Known differences from C++
 
@@ -38,6 +38,8 @@ those with a defined result by a run.
 | D63 | mirroring an animation of true color sprites, as those of BAM V2, crashes | it is mirrored |
 | D64 | images can have any size that fits into memory | images above 32 million pixels, BAMs above 67108864 pixels in total and compressed data above 256 MiB are refused |
 | D65 | a PNG with defects that libpng only warns about, such as a damaged or misplaced `tRNS`, is read | it is refused |
+| D66 | a TIS with PVRZ pages can have tiles of any size | only 64 by 64 is accepted, the size of all tiles in the games |
+| D67 | a BMP whose data offset lies inside of its header or color table takes these bytes as pixels | it is refused if the offset lies inside of the header |
 
 ## Out of scope
 

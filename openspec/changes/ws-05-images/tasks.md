@@ -10,7 +10,7 @@
 - [x] 2.2 BMP, PNG, PVRZ (T206 to T215)
 - [x] 2.3 MOS, TIS, PLT and loading by name (T216 to T223)
 - [x] 2.4 BAM and animations (T224 to T230)
-- [x] 2.5 D50 to D65 and replacements documented in `blood/AGENTS.md`, plan file corrected
+- [x] 2.5 D50 to D67 and replacements documented in `blood/AGENTS.md`, plan file corrected
 - [x] 2.6 `blood/check.sh` green, vectors current, and one run of all C++ tests green
 
 ## 3. Review
