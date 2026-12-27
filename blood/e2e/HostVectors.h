@@ -323,6 +323,8 @@ static void HostInput(VectorFile& file)
 			const int accel = in.pick(80, 120);
 			const int left = in.pick(0, 10000);
 			driver.gamepadControl.ConfigurePointer(speed, accel, left, in.pick(0, 10000));
+			// a held stick can turn around with a new dead zone, see D138
+			for (int axis = 0; axis < 4; ++axis) driver.gamepadControl.HandleAxisEvent(axis, 0);
 		}
 		if (in.pick(0, 1)) {
 			const int axis = in.pick(0, 3);
@@ -611,6 +613,21 @@ static void KnownHost()
 			fakeManager.seen.clear();
 			driver.ProcessAxisMotion();
 			s.Line("{} events", fakeManager.seen.empty() ? 0 : 1);
+		}
+	});
+	InChild([&] {
+		Section s(file, "D138 dead zone above a held stick", Section::ALL);
+		TestDriver& driver = *new TestDriver;
+		driver.gamepadControl.SetGamepadPosition(320, 240);
+		driver.gamepadControl.lastAxisMovementTime = hostClock;
+		for (const int zone : { 2000, 5000 }) {
+			driver.gamepadControl.ConfigurePointer(10, 100, zone, zone);
+			// the stick is held to the right since the first round
+			if (zone == 2000) driver.gamepadControl.HandleAxisEvent(SDL_CONTROLLER_AXIS_LEFTX, 4000);
+			hostClock += 100;
+			fakeManager.seen.clear();
+			driver.ProcessAxisMotion();
+			s.Line("{}{}", zone, fakeManager.seen);
 		}
 	});
 	{
