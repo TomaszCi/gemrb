@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-// Prints the test vectors of WS-01 to WS-07 from the C++ code. blood/e2e/vectors_e2e.py runs it (scenarios T59, T93, T114, T123, T175, T203, T331).
+// Prints the test vectors of WS-01 to WS-07 and WS-09 from the C++ code. blood/e2e/vectors_e2e.py runs it (scenarios T59, T93, T114, T123, T175, T203, T331, T427).
 // Usage, from a directory in which ../../tester.cfg exists: blood_vectors <output directory>
 // The format and the inputs must stay in step with Vectors and Inputs in blood/testkit/testkit.blood.
 
@@ -2021,6 +2021,7 @@ static void KnownTables()
 
 // uses the helpers of ImageVectors.h
 #include "FormatVectors.h"
+#include "HostVectors.h"
 
 int main(int argc, char** argv)
 {
@@ -2060,6 +2061,7 @@ int main(int argc, char** argv)
 	FormatVectors();
 	ImageVectors();
 	AudioVectors();
+	HostVectors();
 	fflush(nullptr);
 	// the engine has no window to shut down in order
 	_Exit(0);

@@ -6,7 +6,7 @@
 - `blood/geom/polygon.blood`: the rows of a filled polygon become public if they are not yet.
 - `blood/e2e/HostVectors.h`: the vectors of this workstream. `Vectors.cpp` only includes it and calls it.
 - `gemrb/tests/resources/foundations/host.txt` and `known_differences_host.txt`: the vectors. `gemrb/tests/resources/host/`: the key map fixture.
-- `blood/AGENTS.md`: a section "Host" with D130 to D134 and the replacements. `migration/blood/ws-09-host-render.md` and `01-strategy.md`: the deviations.
+- `blood/AGENTS.md`: a section "Host" with D130 to D136 and the replacements. `migration/blood/ws-09-host-render.md` and `01-strategy.md`: the deviations.
 
 No file of the C++ engine changes.
 
@@ -17,10 +17,10 @@ The tests use these names. All are in `gemrb.host`.
 | Blood | C++ |
 |---|---|
 | `Event { kind: EventKind, mods, time }`, with the data of each kind in `EventKind`; `EventType` for masks | `Event`, `EventType`, `EventTypeMask` |
-| `Events.dispatch(event, now) { id, event => bool }`, `add_hot_key(key, mods) -> Option<u64>`, `add_monitor(mask)`, `remove`, and the state as methods | `EventMgr` |
+| `Events.dispatch(input, mods, now) -> Option<Delivery>`, `Delivery.run { id => bool }`, `add_hot_key(key, mods) -> Option<u64>`, `add_monitor(mask)`, `remove`, and the state as methods | `EventMgr` |
 | `KeyMap.load(ini, table)`, `lookup(name)`, `resolve(key, group)` | `KeyMap` |
 | `Gamepad.set_axis`, `step(now, screen) -> Vec<Event>`; `SoftKeyboard.press(button)` | `GamepadControl`, `ProcessAxisMotion`, `DPadSoftKeyboard` |
-| `Surface.new(size)`, `clip`, `clear`, `draw(sprite, at, Blit)`, `draw_part`, `draw_surface`, `sprite(region)`; `Blit { flags, tint, stencil }` | `VideoBuffer`, `BlitSprite`, `BlitGameSprite`, `BlitVideoBuffer`, `GetScreenshot` |
+| `Surface.new(size)`, `clip`, `clear`, `draw(sprite, at, flags, tint)`, `draw_masked` with a stencil, `draw_surface(surface, to)`, `sprite(region)` | `VideoBuffer`, `BlitSprite`, `BlitGameSprite`, `BlitVideoBuffer`, `GetScreenshot` |
 | `Surface.rect`, `point`, `points`, `line`, `lines`, `polygon`, `circle`, `ellipse`, `triangles` | `DrawRect` and the others, `DrawRawGeometry` |
 | `fog_shapes(Fog) -> Vec<FogShape>`, `Surface.draw_fog` | `FogRenderer`, `FogMapData` |
 | `light(size, intensity)`, `scale_down(sprite, ratio)`, `Surface.adjust(brightness, contrast)`, `frame_wait` | `CreateLight`, `SpriteScaleDown`, `SetGamma`, `SwapBuffers` |
@@ -28,9 +28,9 @@ The tests use these names. All are in `gemrb.host`.
 
 ## Decisions
 
-- `Events.dispatch` calls one block with the number of each listener, which returns if a hot key takes the event. Listeners are numbers, because the
-  caller owns the windows. The order is that of C++: hot keys until one takes the event, then monitors. It returns the requests to the window
-  (capture the mouse, stop the text input), so events need no `Host`.
+- `Events.dispatch` returns a `Delivery`: the finished event, the numbers of its listeners, and the requests to the window (capture the mouse, stop the
+  text input). `Delivery.run` calls a block for each listener, first the hot keys until one takes the event, then the monitors. Listeners are numbers,
+  because the caller owns the windows, and may add and remove listeners meanwhile, as in C++.
 - Pixels are RGBA in this order in memory, as `Sprite.to_rgba` gives them.
 - The buffers of C++ are surfaces that the caller draws on the last one in its order. `present` takes that one.
 - SDL events are read from their bytes, at the places that `SDL_events.h` gives. The layout is part of the ABI of SDL2.

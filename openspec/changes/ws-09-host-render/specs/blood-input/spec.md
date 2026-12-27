@@ -39,7 +39,7 @@ The key map SHALL bind the keys of `keymap.ini` to the functions of `keymap.2da`
 #### Scenario: T405 Unusual key maps
 - **GIVEN** no table, no file, an empty file, a line without `=`, and a value of spaces
 - **WHEN** a Blood test loads them
-- **THEN** loading without a table or file fails with a log message, and the other lines bind nothing (D133)
+- **THEN** loading without a table or file fails with a log message, and the other lines bind nothing
 
 ### Requirement: R132 Gamepads
 Sticks and the DPad SHALL move the pointer, scroll the map and write text as in C++.

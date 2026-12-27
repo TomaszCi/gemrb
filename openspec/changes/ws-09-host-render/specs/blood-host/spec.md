@@ -11,7 +11,7 @@ The layer `Host.Sdl` SHALL show surfaces in a window and give its input as event
 #### Scenario: T423 Input of the window
 - **GIVEN** SDL events for each key that C++ translates with and without Num Lock, letters with modifiers, text, all mouse buttons, both wheels with and without Shift, fingers, and buttons and sticks of a controller
 - **WHEN** a Blood test puts them into the queue of SDL and polls the host
-- **THEN** the events are those of `EventMgr`, including the release of keys and the right button, mouse events that SDL makes from touches are dropped, and Ctrl+V and the middle button give the text of the clipboard
+- **THEN** the events are those of `EventMgr`, including the release of keys and the right button, keys without a character do not count as another key (D135), mouse events that SDL makes from touches are dropped, and Ctrl+V and the middle button give the text of the clipboard
 
 #### Scenario: T424 Coordinates in a scaled window
 - **GIVEN** a game of 640 by 480 in a window of 1280 by 720
@@ -20,7 +20,7 @@ The layer `Host.Sdl` SHALL show surfaces in a window and give its input as event
 
 #### Scenario: T425 State of the window
 - **GIVEN** an open host
-- **WHEN** a Blood test switches full screen, text input, capturing and grabbing of the mouse on and off, sets a title, and sends a request to quit, a lost focus and a redraw request
+- **WHEN** a Blood test switches full screen, text input and grabbing of the mouse on and off, captures the mouse, sets a title, and sends a request to quit, a redraw request, and that the pointer left or the window was minimized
 - **THEN** each question gives the new state, and the requests arrive as events
 
 #### Scenario: T426 No window
@@ -34,7 +34,7 @@ The committed vectors SHALL come from the C++ code.
 #### Scenario: T427 Vectors and differences are current
 - **GIVEN** a build of `blood_vectors` without `USE_BLOOD`
 - **WHEN** `vectors_e2e.py` runs
-- **THEN** the files `host.txt` and `known_differences_host.txt` equal the committed ones, and the second one shows D130 to D134
+- **THEN** the files `host.txt` and `known_differences_host.txt` equal the committed ones, and the second one shows D130 to D135, and `host.txt` shows D136
 
 #### Scenario: T428 A game in a window
 - **GIVEN** a small program of the tests that opens a window under xvfb, draws a sprite and fog, and ends when a hot key is pressed

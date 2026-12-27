@@ -1,0 +1,248 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace gemrb.host
+
+priv const WHITE_PIXEL: gemrb.image.Color = gemrb.image.Color { r: 255, g: 255, b: 255, a: 255 }
+
+priv fn spot(x: i32, y: i32) -> gemrb.geom.Point { gemrb.geom.Point { x, y } }
+
+/// The rows of pixels that C++ drew, in the order of the tests.
+struct Rows { priv lines: Vec<str>, priv next: u64, priv tolerance: i32 }
+
+priv fn Rows.open(section: str, tolerance: i32) -> Rows needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, NotFound } {
+    Rows { lines: gemrb.testkit.section_lines("host.txt", section)?, next: 0, tolerance }
+}
+
+/// Fails at the first pixel with a channel that is too far from the one of C++.
+priv fn Rows.check(mut rows: Rows, name: str, surface: Surface) needs { std.test.Asserts } fails { std.Malformed } {
+    let size = surface.size()
+    for y in 0..size.h {
+        let line = rows.lines.get_cloned(rows.next) ?? ""
+        rows.next += 1
+        if !line.starts_with("$name ") {
+            std.test.fail_msg("expected '$name', C++ has '${line[..std.num.min(line.len(), 30)]}'")
+            return
+        }
+        let bytes = std.text.from_hex(line[name.len() + 1..])?
+        for x in 0..size.w {
+            let c = surface.pixel(spot(x, y))
+            let i = x.to_u64() * 3
+            for (got, want) in [(c.r, bytes[i]), (c.g, bytes[i + 1]), (c.b, bytes[i + 2])] {
+                if (got.to_i32() - want.to_i32()).abs() > rows.tolerance {
+                    std.test.fail_msg("$name at $x,$y: got ${c.r},${c.g},${c.b}, C++ has ${bytes[i]},${bytes[i + 1]},${bytes[i + 2]}")
+                    return
+                }
+            }
+        }
+    }
+}
+
+priv fn Rows.assert_end(rows: Rows) needs { std.test.Asserts } { std.test.assert_eq("rows", rows.next, rows.lines.len()) }
+
+priv fn random_sprite(seed: u64, is_indexed: bool, frame: gemrb.geom.Region) -> gemrb.image.Sprite {
+    let inputs = gemrb.testkit.Inputs.new(seed)
+    let pixels: Vec<u8> = []
+    if is_indexed {
+        let colors: Vec<gemrb.image.Color> = []
+        for _ in 0..256 {
+            let r = inputs.pick(0, 255).to_u8()
+            let g = inputs.pick(0, 255).to_u8()
+            colors.push(gemrb.image.Color { r, g, b: inputs.pick(0, 255).to_u8(), a: 255 })
+        }
+        for _ in 0..frame.w * frame.h { pixels.push(if inputs.pick(0, 3) != 0 { inputs.pick(1, 255).to_u8() } else { 0 }) }
+        return gemrb.image.Sprite.indexed(frame, move pixels, gemrb.image.Palette.from_colors(colors), .Some(0))
+    }
+    let alphas: [u8; 5] = [0, 1, 128, 254, 255]
+    for _ in 0..frame.w * frame.h {
+        for _ in 0..3 { pixels.push(inputs.pick(0, 255).to_u8()) }
+        pixels.push(alphas[inputs.pick(0, 4).to_u64()])
+    }
+    gemrb.image.Sprite.rgba(frame, move pixels)
+}
+
+priv fn random_background(w: i32, h: i32) -> Surface {
+    let surface = Surface.new(gemrb.geom.Size { w, h })
+    let inputs = gemrb.testkit.Inputs.new(902)
+    for y in 0..h {
+        for x in 0..w {
+            let r = inputs.pick(0, 255).to_u8()
+            let g = inputs.pick(0, 255).to_u8()
+            surface.point(spot(x, y), gemrb.image.Color { r, g, b: inputs.pick(0, 255).to_u8(), a: 255 })
+        }
+    }
+    surface
+}
+
+/// A sprite of one color.
+priv fn plain_sprite(w: i32, h: i32, c: gemrb.image.Color) -> gemrb.image.Sprite {
+    let pixels: Vec<u8> = []
+    for _ in 0..w * h { for v in [c.r, c.g, c.b, c.a] { pixels.push(v) } }
+    gemrb.image.Sprite.rgba(gemrb.geom.Region.new(0, 0, w, h), move pixels)
+}
+
+test "T408 flags equal C++" {
+    provide { std.sys.SystemFs } {
+        let rows = Rows.open("blits", 2)?
+        let tint = gemrb.image.Color { r: 200, g: 100, b: 50, a: 90 }
+        let flags = [
+            0, BLENDED, HALFTRANS, ADD, MOD, MUL, COLOR_MOD, ALPHA_MOD | BLENDED, COLOR_MOD | BLENDED, COLOR_MOD | ALPHA_MOD | BLENDED,
+            HALFTRANS | BLENDED, GREY | BLENDED, SEPIA | BLENDED, GREY | COLOR_MOD | BLENDED, SEPIA | HALFTRANS | BLENDED,
+        ]
+        for is_indexed in [true, false] {
+            let sprite = random_sprite(903, is_indexed, gemrb.geom.Region.new(0, 0, 8, 8))
+            for f in flags {
+                if !is_indexed && f & (GREY | SEPIA) != 0 { continue }
+                let surface = random_background(8, 8)
+                surface.draw(sprite, spot(0, 0), f, tint)
+                rows.check("${if is_indexed { "indexed" } else { "rgba" }} ${std.text.fmt_hex_u64(f.to_u64(), 1)}", surface)?
+            }
+        }
+        rows.assert_end()
+    }
+}
+
+test "T409 clipping and mirroring equal C++" {
+    provide { std.sys.SystemFs } {
+        let rows = Rows.open("clipping", 2)?
+        let clip = gemrb.geom.Region.new(1, 2, 6, 5)
+        for mirror in [0u32, MIRROR_X, MIRROR_Y, MIRROR_X | MIRROR_Y] {
+            for p in [spot(3, 3), spot(0, 0), spot(8, 7), spot(-1, 4), spot(4, 9), spot(-9, 3)] {
+                let sprite = random_sprite(904, true, gemrb.geom.Region.new(2, 1, 5, 4))
+                sprite.mirror_x = p.x == 3
+                let surface = random_background(8, 8)
+                surface.set_clip(.Some(clip))
+                surface.draw(sprite, p, mirror | BLENDED)
+                rows.check("${std.text.fmt_hex_u64(mirror.to_u64(), 1)} ${p.x},${p.y}", surface)?
+                let before = random_background(8, 8)
+                for y in 0..8 {
+                    for x in 0..8 { if !clip.contains(spot(x, y)) { assert surface.pixel(spot(x, y)) == before.pixel(spot(x, y)) } }
+                }
+            }
+        }
+        rows.assert_end()
+    }
+}
+
+test "T410 glowing blend modes" {
+    let sprite = random_sprite(903, true, gemrb.geom.Region.new(0, 0, 8, 8))
+    let black = gemrb.image.Color { r: 0, g: 0, b: 0, a: 255 }
+    let first = sprite.palette().map { p => p.color(0) }
+    assert first != .Some(black)
+    let background = random_background(8, 8)
+    for flag in [SRC, DST, ONE_MINUS_DST] {
+        let surface = random_background(8, 8)
+        surface.draw(sprite, spot(0, 0), flag | BLENDED)
+        for y in 0..8 {
+            for x in 0..8 {
+                let c = sprite.pixel(spot(x, y))
+                let src = if c.a == 0 { black } else { c }
+                let dst = background.pixel(spot(x, y))
+                let want = if flag == SRC {
+                    gemrb.image.blend_src(src, dst)
+                } else if flag == DST {
+                    gemrb.image.blend_dst(src, dst)
+                } else {
+                    gemrb.image.blend_one_minus_dst(src, dst)
+                }
+                let got = surface.pixel(spot(x, y))
+                std.test.assert_eq("$flag at $x,$y", (got.r, got.g, got.b), (want.r, want.g, want.b))
+            }
+        }
+    }
+    assert sprite.palette().map { p => p.color(0) } == first
+}
+
+test "T411 stencils" {
+    let red = gemrb.image.Color { r: 200, g: 0, b: 0, a: 255 }
+    let sprite = plain_sprite(6, 2, red)
+    let values: [u8; 3] = [0, 128, 255]
+    for (channel, flag) in [(0u64, STENCIL_RED), (1, STENCIL_GREEN), (2, STENCIL_BLUE), (3, STENCIL_ALPHA)] {
+        for is_dithered in [false, true] {
+            // the stencil begins at 1,1 and has 3 columns, the other channels must not matter
+            let stencil = Surface.new(gemrb.geom.Size { w: 3, h: 2 })
+            for x in 0..3 {
+                let v: [u8; 4] = [77, 77, 77, 77]
+                v[channel] = values[x.to_u64()]
+                for y in 0..2 { stencil.point(spot(x, y), gemrb.image.Color { r: v[0], g: v[1], b: v[2], a: v[3] }) }
+            }
+            let surface = Surface.new(gemrb.geom.Size { w: 6, h: 4 })
+            surface.clear(WHITE_PIXEL)
+            let flags = BLENDED | flag | (if is_dithered { STENCIL_DITHER } else { 0 })
+            surface.draw_masked(sprite, spot(0, 1), flags, WHITE_PIXEL, stencil, spot(1, 1))
+            for y in 1..3 {
+                for x in [0, 1, 4, 5] { assert surface.pixel(spot(x, y)) == red }
+                let half = surface.pixel(spot(2, y))
+                let hidden = surface.pixel(spot(3, y))
+                if is_dithered {
+                    assert half == (if (2 + y) % 2 == 1 { red } else { WHITE_PIXEL })
+                    // as in the shader, dithering does not look at the value
+                    assert hidden == (if (3 + y) % 2 == 1 { red } else { WHITE_PIXEL })
+                } else {
+                    assert hidden == WHITE_PIXEL && half.g >= 126 && half.g <= 129 && half.r >= 226 && half.r <= 229
+                }
+            }
+        }
+    }
+}
+
+test "T412 surfaces on surfaces" {
+    let colors = [
+        gemrb.image.Color { r: 9, g: 9, b: 9, a: 0 },
+        gemrb.image.Color { r: 0, g: 0, b: 255, a: 128 },
+        gemrb.image.Color { r: 10, g: 20, b: 30, a: 255 },
+        gemrb.image.Color { r: 255, g: 0, b: 0, a: 255 },
+    ]
+    let small = Surface.new(gemrb.geom.Size { w: 2, h: 2 })
+    for i in 0u64..4 { small.point(spot((i % 2).to_i32(), (i / 2).to_i32()), colors[i]) }
+    let target = Surface.new(gemrb.geom.Size { w: 6, h: 4 })
+    target.clear(WHITE_PIXEL)
+    target.draw_surface(small, gemrb.geom.Region.new(3, 1, 2, 2))
+    assert target.pixel(spot(3, 1)) == WHITE_PIXEL && target.pixel(spot(3, 2)) == colors[2] && target.pixel(spot(4, 2)) == colors[3]
+    let mixed = target.pixel(spot(4, 1))
+    assert mixed.r >= 126 && mixed.r <= 128 && mixed.b == 255 && mixed.a == 255
+    assert target.pixel(spot(2, 1)) == WHITE_PIXEL && target.pixel(spot(5, 2)) == WHITE_PIXEL
+
+    let whole = Surface.new(gemrb.geom.Size { w: 6, h: 4 })
+    whole.clear(WHITE_PIXEL)
+    whole.draw_surface(small, gemrb.geom.Region.new(0, 0, 6, 4))
+    for y in 0..4 {
+        for x in 0..6 {
+            let want = match ((y / 2) * 2 + x / 3) { 0 => WHITE_PIXEL, 1 => mixed, 2 => colors[2], _ => colors[3] }
+            std.test.assert_eq("scaled at $x,$y", whole.pixel(spot(x, y)), want)
+        }
+    }
+
+    let part = target.sprite(gemrb.geom.Region.new(3, 1, 2, 3))
+    assert part.bounds.w == 2 && part.bounds.h == 3
+    for y in 0..3 { for x in 0..2 { assert part.pixel(spot(x, y)) == target.pixel(spot(3 + x, 1 + y)) } }
+}
+
+test "T413 unusual blits" {
+    let far = [std.i32.MIN, std.i32.MIN + 1, std.i32.MAX - 1, std.i32.MAX]
+    let sprite = plain_sprite(3, 3, WHITE_PIXEL)
+    sprite.bounds.x = -5
+    let surface = random_background(4, 4)
+    let before = random_background(4, 4)
+    for x in far {
+        for y in far {
+            surface.draw(sprite, spot(x, y))
+            surface.draw_surface(before, gemrb.geom.Region.new(x, y, 4, 4))
+            surface.rect(gemrb.geom.Region.new(x, y, 7, 7), WHITE_PIXEL, true)
+            surface.point(spot(x, y), WHITE_PIXEL)
+        }
+    }
+    surface.draw(gemrb.image.Sprite.rgba(gemrb.geom.Region.new(0, 0, 0, 0), []), spot(0, 0))
+    surface.draw_surface(Surface.new(gemrb.geom.Size { w: 0, h: 0 }), gemrb.geom.Region.new(0, 0, 4, 4))
+    surface.draw_surface(before, gemrb.geom.Region.new(0, 0, 0, -3))
+    for clip in [gemrb.geom.Region.new(50, 50, 9, 9), gemrb.geom.Region.new(-9, -9, 3, 3), gemrb.geom.Region.new(1, 1, 0, -1)] {
+        surface.set_clip(.Some(clip))
+        surface.draw(sprite, spot(0, 0))
+        surface.rect(gemrb.geom.Region.new(0, 0, 4, 4), WHITE_PIXEL, true)
+    }
+    for y in 0..4 { for x in 0..4 { assert surface.pixel(spot(x, y)) == before.pixel(spot(x, y)) } }
+    let empty = Surface.new(gemrb.geom.Size { w: 0, h: 0 })
+    empty.draw(sprite, spot(0, 0))
+    empty.line(spot(-3, 0), spot(3, 1), WHITE_PIXEL)
+}

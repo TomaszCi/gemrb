@@ -261,7 +261,9 @@ IF (BUILD_TESTING)
 
   # Prints the test vectors of the Blood port from the C++ code, see blood/e2e/vectors_e2e.py
   ADD_EXECUTABLE(blood_vectors EXCLUDE_FROM_ALL ${CMAKE_SOURCE_DIR}/blood/e2e/Vectors.cpp)
-  TARGET_LINK_LIBRARIES(blood_vectors GTest::gtest gemrb_core)
+  # the events of the SDL driver
+  TARGET_INCLUDE_DIRECTORIES(blood_vectors PRIVATE ${SDL_INCLUDE_DIR})
+  TARGET_LINK_LIBRARIES(blood_vectors GTest::gtest gemrb_core ${SDL_LIBRARY})
 
   IF(GEMRB_TRACE)
     FIND_PACKAGE(Python3 REQUIRED COMPONENTS Interpreter)

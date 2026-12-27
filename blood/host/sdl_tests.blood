@@ -1,0 +1,251 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace gemrb.host
+
+priv const GAME: gemrb.geom.Size = gemrb.geom.Size { w: 640, h: 480 }
+
+/// Opens a window without a display.
+priv fn headless(size: gemrb.geom.Size, window: gemrb.geom.Size) -> Window needs { Sdl, std.Log } fails { NoWindow } {
+    set_driver("dummy")
+    Window.open("test", size, window)?
+}
+
+priv fn set_driver(name: str) needs { Sdl } {
+    let value = std.bytes.of_str(name)
+    value.push(0)
+    let _ = Sdl.set_env(b"SDL_VIDEODRIVER\0", value, 1)
+    let _ = Sdl.set_env(b"SDL_RENDER_DRIVER\0", b"software\0", 1)
+}
+
+/// An SDL_Event with numbers of 32 bits at the given bytes.
+priv fn sdl_event(kind: u32, words: [(u64, u32)]) -> Vec<u8> {
+    let bytes = Vec.filled<u8>(64, 0)
+    for (at, value) in [(0u64, kind)] { put_word(mut bytes, at, value) }
+    for (at, value) in words { put_word(mut bytes, at, value) }
+    bytes
+}
+
+priv fn put_word(mut bytes: [u8], at: u64, value: u32) {
+    for i in 0u64..4 { bytes[at + i] = ((value >> (i * 8).to_u32()) & 0xff).to_u8() }
+}
+
+@overflow(wrap)
+priv fn unsigned(value: i32) -> u32 { value.to_u32() }
+
+priv fn push(mut event: Vec<u8>) needs { Sdl, std.test.Asserts } { assert Sdl.push_event(mut event) == 1 }
+
+/// What the host gives for one event of SDL, as raw as the driver of C++.
+priv fn answer(mut event: Vec<u8>) -> str needs { Sdl, Host, std.test.Asserts } {
+    push(mut event)
+    let text = ""
+    for m in Host.poll() { text.push(message_line(m)) }
+    text
+}
+
+priv fn message_line(m: Message) -> str {
+    match m.input {
+        .Press { at, button } => " 2 ${m.mods} ${at.x},${at.y} ${-at.x},${-at.y} $button $button 0",
+        .Release { at, button } => " 1 ${m.mods} ${at.x},${at.y} ${-at.x},${-at.y} 0 $button 0",
+        .Scroll { by } => " 3 ${m.mods} 0,0 ${by.x},${by.y} 0 0 0",
+        .KeyDown { key, character } => " 5 ${m.mods} $key $character 0",
+        .KeyUp { key, character } => " 4 ${m.mods} $key $character 0",
+        .TouchDown { fingers } => " 8 ${m.mods} ${finger_text(fingers[0])} ${fingers.len()} 0",
+        .TouchUp { fingers } => " 7 ${m.mods} ${finger_text(fingers[0])} ${fingers.len()} 0",
+        .ControllerDown { button } => " 12 ${m.mods} $button 0",
+        .ControllerUp { button } => " 11 ${m.mods} $button 0",
+        .Text { text } => " 9 ${m.mods} '$text'",
+        _ => " other",
+    }
+}
+
+priv fn finger_text(f: Finger) -> str { "${f.at.x},${f.at.y} ${f.delta.x},${f.delta.y}" }
+
+/// The numbers of a line like `key 97 0 1`.
+priv fn numbers(name: str) -> Vec<i64> fails { std.Malformed, std.Overflow } {
+    let found: Vec<i64> = []
+    for part in name.replace(",", " ").split(" ") { if !part.is_empty() && part.byte(0) < 65 { found.push(std.num.parse_i64(part)?) } }
+    found
+}
+
+test "T422 showing a frame" {
+    provide { std.sys.Host, Sdl, std.Log.Null } {
+        let window = headless(GAME, GAME)?
+        provide { Host.Sdl(window) } {
+            let surface = random_background(640, 480)
+            Host.present(surface)
+            let shown = window.shown()
+            for y in 0..480 {
+                for x in 0..640 {
+                    let c = shown.pixel(spot(x, y))
+                    let want = surface.pixel(spot(x, y))
+                    if c != want { std.test.fail_msg("other pixel at $x,$y"); return }
+                }
+            }
+            let small = random_background(320, 240)
+            Host.present(small)
+            let scaled = window.shown()
+            for y in 0..480 {
+                for x in 0..640 {
+                    if scaled.pixel(spot(x, y)) != small.pixel(spot(x / 2, y / 2)) { std.test.fail_msg("other scaled pixel at $x,$y"); return }
+                }
+            }
+        }
+    }
+}
+
+test "T423 input equals C++" {
+    provide { std.sys.Host, Sdl, std.Log.Null } {
+        let window = headless(GAME, GAME)?
+        provide { Host.Sdl(window) } {
+            let _ = Host.poll()
+            let _ = Sdl.set_clipboard(b"\0")
+            for line in gemrb.testkit.section_lines("host.txt", "input")? {
+                let end = line.find(" |") ?? line.len()
+                let n = numbers(line[..end])?
+                let want = if end < line.len() { line[end + 2..].clone() } else { "" }
+                if line.starts_with("scroll speed") {
+                    Host.set_scroll_speed(n[0].to_i32())
+                    continue
+                }
+                let event = if line.starts_with("key") {
+                    Sdl.set_mods(n[1].to_u32())
+                    if n[2] == 1 { Host.start_text(gemrb.geom.Region.new(0, 0, 10, 10)) } else { Host.stop_text() }
+                    sdl_event(if n[3] == 1 { 0x300 } else { 0x301 }, [(20u64, n[0].to_u32())])
+                } else if line.starts_with("button") {
+                    Host.stop_text()
+                    Sdl.set_mods(0)
+                    let e = sdl_event(if n[1] == 1 { 0x401 } else { 0x402 }, [(12u64, if n[2] == 1 { std.u32.MAX } else { 0 }), (20, 12), (24, 34)])
+                    e[16] = n[0].to_u8()
+                    e
+                } else if line.starts_with("wheel") {
+                    Sdl.set_mods(n[2].to_u32())
+                    sdl_event(0x403, [(16u64, unsigned(n[0].to_i32())), (20, unsigned(n[1].to_i32()))])
+                } else if line.starts_with("finger") {
+                    Sdl.set_mods(0)
+                    // the finger 7 at 0.25,0.5, moved by 0.125,-0.25
+                    sdl_event(if n[0] == 1 { 0x700 } else { 0x701 }, [(16u64, 7), (24, 0x3e800000), (28, 0x3f000000), (32, 0x3e000000), (36, 0xbe800000)])
+                } else {
+                    let e = sdl_event(if n[1] == 1 { 0x651 } else { 0x652 }, [])
+                    e[12] = n[0].to_u8()
+                    e
+                }
+                std.test.assert_eq(line[..end], answer(mut event), want)
+            }
+        }
+    }
+}
+
+test "T423 text, sticks and the clipboard" {
+    provide { std.sys.Host, Sdl, std.Log.Null } {
+        let window = headless(GAME, GAME)?
+        provide { Host.Sdl(window) } {
+            let _ = Host.poll()
+            Sdl.set_mods(0)
+            let text = sdl_event(0x303, [])
+            let letters = std.bytes.of_str("aé")
+            for i in 0..letters.len() { text[12 + i] = letters[i] }
+            assert answer(mut text) == " 9 0 'aé'"
+
+            // keys without a character are not taken for one (D135)
+            let caps = sdl_event(0x300, [(20u64, 0x40000039u32)])
+            assert answer(mut caps) == " 5 0 ${0x40000039} 0 0"
+
+            let _ = Sdl.set_clipboard(b"pasted\0")
+            let middle = sdl_event(0x401, [(20u64, 1u32), (24, 2)])
+            middle[16] = 2
+            assert answer(mut middle) == " 9 0 'pasted' 2 0 1,2 -1,-2 2 2 0"
+            Sdl.set_mods(0x40)
+            let paste = sdl_event(0x300, [(20u64, 118u32)])
+            assert answer(mut paste) == " 9 0 'pasted'"
+            Sdl.set_mods(0)
+            let _ = Sdl.set_clipboard(b"\0")
+
+            // the right stick to the right, and back
+            let axis = sdl_event(0x650, [])
+            axis[12] = 2
+            axis[17] = 0x70
+            push(mut axis)
+            let _ = Host.poll()
+            let pressed = ""
+            for m in Host.poll() { pressed.push(message_line(m)) }
+            assert pressed == " 5 0 $KEY_RIGHT 0 0"
+            axis[17] = 0
+            push(mut axis)
+            let _ = Host.poll()
+            let released = ""
+            for m in Host.poll() { released.push(message_line(m)) }
+            assert released == " 4 0 $KEY_RIGHT 0 0"
+        }
+    }
+}
+
+test "T424 coordinates in a scaled window" {
+    provide { std.sys.Host, Sdl, std.Log.Null } {
+        let window = headless(GAME, gemrb.geom.Size { w: 1280, h: 720 })?
+        provide { Host.Sdl(window) } {
+            let _ = Host.poll()
+            Sdl.set_mods(0)
+            // the picture has 960 by 720 pixels between two bars of 160
+            for (x, y, game_x, game_y) in [(310i32, 75i32, 100i32, 50i32), (160, 0, 0, 0), (1118, 718, 638, 478), (10, 75, 0, 50), (1270, 300, 639, 200)] {
+                let e = sdl_event(0x401, [(8u64, window.id()), (20, unsigned(x)), (24, unsigned(y))])
+                e[16] = 1
+                push(mut e)
+                let got: Vec<gemrb.geom.Point> = []
+                for m in Host.poll() { if m.input is .Press { at, .. } { got.push(at) } }
+                assert got.len() == 1
+                std.test.assert_eq("click at $x,$y", got[0], spot(game_x, game_y))
+            }
+        }
+    }
+}
+
+test "T425 state of the window" {
+    provide { std.sys.Host, Sdl, std.Log.Null } {
+        let window = headless(GAME, GAME)?
+        provide { Host.Sdl(window) } {
+            let _ = Host.poll()
+            for on in [true, false, true, false] {
+                assert Host.set_fullscreen(on) && Host.is_fullscreen() == on
+                Host.set_grabbed(on)
+                assert Host.is_grabbed() == on
+                Host.capture_mouse(on)
+                if on { Host.start_text(gemrb.geom.Region.new(5, 6, 70, 8)) } else { Host.stop_text() }
+                assert Host.is_text_active() == on
+            }
+            Host.set_title("gemrb é")
+            assert window.title() == "gemrb é"
+            let _ = Host.poll()
+            for (kind, detail, name) in [(0x100u32, 0u8, "quit"), (0x2000, 0, "redraw"), (0x200, 11, "left"), (0x200, 10, "entered"), (0x200, 7, "minimized"), (0x200, 9, "restored")] {
+                let e = sdl_event(kind, [])
+                e[12] = detail
+                push(mut e)
+                let names: Vec<str> = []
+                for m in Host.poll() {
+                    names.push(match m.input {
+                        .Quit => "quit",
+                        .Redraw => "redraw",
+                        .PointerLeft => "left",
+                        .PointerEntered => "entered",
+                        .Minimized => "minimized",
+                        .Restored => "restored",
+                        _ => "other",
+                    })
+                }
+                std.test.assert_eq(name, names, [name.clone()])
+            }
+        }
+    }
+}
+
+test "T426 no window" {
+    provide { std.sys.Host, Sdl, std.Log.Null } {
+        set_driver("nothing")
+        assert (try Window.open("test", GAME, GAME)).is_err()
+        assert (try headless(gemrb.geom.Size { w: 0, h: 0 }, GAME)).is_err()
+        assert (try headless(GAME, gemrb.geom.Size { w: 0, h: 0 })).is_err()
+        let window = headless(GAME, GAME)?
+        provide { Host.Sdl(window) } { assert !Host.is_fullscreen() }
+    }
+}

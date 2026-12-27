@@ -13,7 +13,7 @@ pixels and the same events as C++, and a way to test both without a display.
 - Fog of war, lights, scaling down of sprites, brightness and contrast, and the limit of the frame rate.
 - A service `Host` for the window with a layer `Sdl`, bound directly to SDL2.
 - Test vectors of the C++ code, and the 2 GoogleTests of `EventMgr`.
-- Document the known differences D130 to D134, and what replaces the C++ classes, in `blood/AGENTS.md`.
+- Document the known differences D130 to D136, and what replaces the C++ classes, in `blood/AGENTS.md`.
 - Correct `migration/blood/ws-09-host-render.md` and `01-strategy.md`, which expect the window from the package `ui`.
 
 ## Known differences from C++
@@ -23,11 +23,13 @@ one that the run disproves is removed from this list.
 
 | Id | C++ behaviour | Blood behaviour |
 |---|---|---|
-| D130 | the numbers of controller buttons are used as bit masks, so button A is never held, and X counts as B and A together | each button has its own bit |
+| D130 | the numbers of controller buttons are used as bit masks, so button A is never held, and Y counts as B and X together | each button has its own bit |
 | D131 | the count of repeats of a key or button wraps to 0 after 255 | it stays at 255 |
 | D132 | with a connected gamepad whose stick is at rest, the pointer is moved to its own place in each frame | no event |
-| D133 | a key map entry whose value is only spaces is bound to the empty key | it is ignored |
+| D133 | a light of 1 by 1 is drawn with a radius of 65535, which writes outside of its memory and crashes | it has one pixel |
 | D134 | the distances in lights with a radius above 255 are cut to 8 bits, which gives rings | the light fades to its edge |
+| D135 | keys without a character are cut to 16 bits and count as another key: Caps Lock as 9, 0 of the keypad as b | they keep their own number and have no character |
+| D136 | the origin of a sprite that is scaled down is divided as an unsigned number, so a negative one becomes huge | it is divided as it is |
 
 ## Out of scope
 

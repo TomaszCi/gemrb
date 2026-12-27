@@ -1,0 +1,198 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace gemrb.host
+
+/// An event as in EventLine in blood/e2e/HostVectors.h.
+priv fn event_line(e: Event) -> str {
+    let mouse = "${e.position.x},${e.position.y} ${e.delta.x},${e.delta.y} ${e.buttons}"
+    match e.input {
+        .Move { .. } => "0 ${e.mods} $mouse 0 ${e.repeats}",
+        .Release { button, .. } => "1 ${e.mods} $mouse $button ${e.repeats}",
+        .Press { button, .. } => "2 ${e.mods} $mouse $button ${e.repeats}",
+        .Scroll { .. } => "3 ${e.mods} $mouse 0 ${e.repeats}",
+        .KeyUp { key, character } => "4 ${e.mods} $key $character ${e.repeats}",
+        .KeyDown { key, character } => "5 ${e.mods} $key $character ${e.repeats}",
+        .TouchMove { fingers } => "6 ${e.mods} ${touch_text(e)} ${fingers.len()} ${e.repeats}",
+        .TouchUp { fingers } => "7 ${e.mods} ${touch_text(e)} ${fingers.len()} ${e.repeats}",
+        .TouchDown { fingers } => "8 ${e.mods} ${touch_text(e)} ${fingers.len()} ${e.repeats}",
+        .Text { text } => "9 ${e.mods} '$text'",
+        .ControllerUp { button } => "11 ${e.mods} $button ${e.repeats}",
+        .ControllerDown { button } => "12 ${e.mods} $button ${e.repeats}",
+        .Redraw => "13 ${e.mods}",
+        _ => "other",
+    }
+}
+
+priv fn touch_text(e: Event) -> str { "${e.position.x},${e.position.y} ${e.delta.x},${e.delta.y}" }
+
+priv fn point_in(mut inputs: gemrb.testkit.Inputs, range: i32) -> gemrb.geom.Point {
+    let x = inputs.pick(-range, range)
+    gemrb.geom.Point { x, y: inputs.pick(-range, range) }
+}
+
+priv fn bit(value: bool) -> str { if value { "1" } else { "0" } }
+
+test "EventMgrTest.UnRegisterHotKeyCallbackKeepsOthersOnTheKey" {
+    let events = Events.new()
+    let .Some(first) = events.add_hot_key(113, 0) else { std.test.fail_msg("no first hot key"); return }
+    let .Some(second) = events.add_hot_key(113, 0) else { std.test.fail_msg("no second hot key"); return }
+    assert first != second
+    events.remove(first)
+    let calls: Vec<u64> = []
+    let .Some(delivery) = events.dispatch(Input.key(113, 0, true), 0, 1000) else { std.test.fail_msg("no event"); return }
+    delivery.run { id =>
+        calls.push(id)
+        false
+    }
+    assert calls == [second]
+    events.remove(second)
+    let .Some(again) = events.dispatch(Input.key(113, 0, true), 0, 2000) else { std.test.fail_msg("no event"); return }
+    again.run { id =>
+        calls.push(id)
+        false
+    }
+    assert calls == [second]
+}
+
+test "EventMgrTest.RegisterHotKeyCallbackRejectsControlKeys" {
+    let events = Events.new()
+    assert events.add_hot_key(9, 0).is_none()
+}
+
+test "T401 dispatching equals C++" {
+    provide { std.sys.SystemFs } {
+        let v = gemrb.testkit.Vectors.new()
+        let inputs = gemrb.testkit.Inputs.new(901)
+        let events = Events.new()
+        let _ = events.add_monitor(std.u32.MAX)
+        let steps: [u64; 6] = [0, 30, 249, 250, 251, 400]
+        let now: u64 = 10000
+        let at = gemrb.geom.Point { x: 100, y: 100 }
+        let text = false
+        for i in 0..2000 {
+            now += steps[inputs.pick(0, 5).to_u64()]
+            at = at.add(point_in(mut inputs, 4))
+            if inputs.pick(0, 9) == 0 {
+                let x = inputs.pick(0, 639)
+                at = gemrb.geom.Point { x, y: inputs.pick(0, 479) }
+            }
+            if inputs.pick(0, 9) == 0 { text = true }
+            if inputs.pick(0, 19) == 0 { events.touch_enabled = !events.touch_enabled }
+            let mods = inputs.pick(0, 7).to_u8()
+            let down = inputs.pick(0, 1) == 1
+            let button = 1u8 << inputs.pick(0, 2).to_u8()
+            let key = (if inputs.pick(0, 1) == 1 { inputs.pick(97, 99) } else { inputs.pick(0x81, 0x91) }).to_u32()
+            let sent = mods
+            let input = match inputs.pick(0, 7) {
+                0 => Input.Move { at },
+                1 | 2 => if down { Input.Press { at, button } } else { Input.Release { at, button } },
+                3 => Input.Scroll { by: point_in(mut inputs, 3) },
+                4 => Input.key(key, mods, down),
+                5 => {
+                    sent = 0
+                    let fingers: Vec<Finger> = []
+                    for f in 0..inputs.pick(1, 3) {
+                        let x = inputs.pick(-5, 5)
+                        let delta = gemrb.geom.Point { x, y: inputs.pick(-5, 5) }
+                        fingers.push(Finger { id: f.to_i64() + 1, at: at.add(gemrb.geom.Point { x: f * 10, y: -f * 7 }), delta })
+                    }
+                    if inputs.pick(0, 1) == 1 {
+                        Input.TouchMove { fingers }
+                    } else if down {
+                        Input.TouchDown { fingers }
+                    } else {
+                        Input.TouchUp { fingers }
+                    }
+                }
+                6 => {
+                    sent = 0
+                    Input.Text { text: if down { "ab" } else { "" } }
+                }
+                _ => {
+                    sent = 0
+                    if down { Input.ControllerDown { button: 3 } } else { Input.ControllerUp { button: 3 } }
+                }
+            }
+            let seen = ""
+            let calls = ""
+            if events.dispatch(input, sent, now) is .Some(delivery) {
+                if delivery.capture is .Some(on) { calls.push(if on { " capture" } else { " release" }) }
+                if delivery.stop_text && text {
+                    calls.push(" stop")
+                    text = false
+                }
+                delivery.run { _ =>
+                    seen.push(" ${event_line(delivery.event)}")
+                    false
+                }
+            }
+            let p = events.pointer()
+            v.line("$i |$seen |$calls | ${p.x},${p.y} ${bit(events.buttons() != 0)} ${bit(events.mods() & MOD_SHIFT != 0)} ${events.finger_count()}")
+        }
+        v.assert_equal("host.txt", "events")?
+    }
+}
+
+/// The listeners that get an event, one of which can take it.
+priv fn called(mut events: Events, input: Input, mods: u8, takes: u64) -> Vec<u64> {
+    let calls: Vec<u64> = []
+    if events.dispatch(input, mods, 0) is .Some(delivery) { 
+        delivery.run { id =>
+            calls.push(id)
+            id == takes
+        }
+    }
+    calls
+}
+
+test "T402 listeners" {
+    let events = Events.new()
+    let .Some(first) = events.add_hot_key(97, MOD_CTRL) else { std.test.fail_msg("no hot key"); return }
+    let .Some(second) = events.add_hot_key(97, MOD_CTRL) else { std.test.fail_msg("no hot key"); return }
+    let keys = events.add_monitor(KEY_EVENTS)
+    let mouse = events.add_monitor(MOUSE_EVENTS)
+    assert called(mut events, Input.key(97, MOD_CTRL, true), MOD_CTRL, first) == [first]
+    assert called(mut events, Input.key(97, MOD_CTRL, true), MOD_CTRL, second) == [first, second]
+    assert called(mut events, Input.key(97, MOD_CTRL, true), MOD_CTRL, 0) == [first, second, keys]
+    assert called(mut events, Input.key(97, 0, true), 0, 0) == [keys]
+    assert called(mut events, Input.Move { at: gemrb.geom.Point { x: 1, y: 2 } }, 0, 0) == [mouse]
+    events.remove(first)
+    events.remove(keys)
+    assert called(mut events, Input.key(97, MOD_CTRL, true), MOD_CTRL, 0) == [second]
+}
+
+test "T403 buttons of controllers" {
+    for a in 0u8..15 {
+        for b in 0u8..15 {
+            if a == b { continue }
+            for reversed in [false, true] {
+                let events = Events.new()
+                let _ = events.dispatch(Input.ControllerDown { button: a }, 0, 0)
+                let _ = events.dispatch(Input.ControllerDown { button: b }, 0, 0)
+                for c in 0u8..15 { assert events.controller_held(c) == (c == a || c == b) }
+                let expected = (controller_mouse_button(a) ?? 0) | (controller_mouse_button(b) ?? 0)
+                assert events.buttons() == expected
+                let _ = events.dispatch(Input.ControllerUp { button: if reversed { b } else { a } }, 0, 0)
+                let left = if reversed { a } else { b }
+                for c in 0u8..15 { assert events.controller_held(c) == (c == left) }
+                let _ = events.dispatch(Input.ControllerUp { button: left }, 0, 0)
+                assert events.buttons() == 0
+            }
+        }
+    }
+    let mouse = [controller_mouse_button(button) for button in 0u8..15]
+    for i in 0u64..15 {
+        assert mouse[i] == (match i { 0 => .Some(BUTTON_ACTION), 1 => .Some(BUTTON_MENU), 7 => .Some(BUTTON_MIDDLE), _ => .None })
+        assert controller_key(i.to_u8()) == (match i { 11 => .Some(KEY_UP), 12 => .Some(KEY_DOWN), 13 => .Some(KEY_LEFT), 14 => .Some(KEY_RIGHT), _ => .None })
+    }
+}
+
+test "T429 many repeats" {
+    let events = Events.new()
+    for i in 1u64..=300 {
+        let .Some(delivery) = events.dispatch(Input.key(122, 0, true), 0, i * 30) else { std.test.fail_msg("no event"); return }
+        std.test.assert_eq("repeats of $i", delivery.event.repeats.to_u64(), std.num.min(i, 255))
+    }
+}

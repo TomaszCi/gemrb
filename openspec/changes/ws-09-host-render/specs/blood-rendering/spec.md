@@ -63,14 +63,14 @@ The fog SHALL cover the cells that C++ covers.
 Lights, small sprites, the brightness and the frame rate SHALL follow C++.
 
 #### Scenario: T418 Lights equal C++
-- **GIVEN** the vectors of lights with sizes from 1 by 1 to 500 by 400 and the intensities 0, 128 and 255
+- **GIVEN** the vectors of lights with sizes from 2 by 2 to 500 by 400 and the intensities 0, 128 and 255
 - **WHEN** a Blood test makes them
-- **THEN** all pixels and origins are equal, and a light of 1200 by 900 never gets brighter from its middle to its edge (D134)
+- **THEN** all pixels and origins are equal, and a light of 1200 by 900 never gets brighter from its middle to its edge (D134), and a light of 1 by 1 has one pixel (D133)
 
 #### Scenario: T419 Scaling down equals C++
 - **GIVEN** the vectors of an indexed and an RGBA sprite, scaled down by 1, 2, 3 and 5
 - **WHEN** a Blood test scales them
-- **THEN** all pixels, sizes and origins are equal, and a ratio above the size gives an empty sprite
+- **THEN** all pixels, sizes and origins are equal, except negative origins (D136), and a ratio above the size gives an empty sprite
 
 #### Scenario: T420 Brightness and contrast
 - **GIVEN** a surface with all 256 grey values
