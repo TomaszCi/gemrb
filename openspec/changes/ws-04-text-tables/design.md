@@ -1,11 +1,11 @@
 ## Context
 
-See `proposal.md` for the decisions and D26 to D38. `gemrb.streams.Reader` reads lines and encrypted data (WS-02), `gemrb.strings` has
+See `proposal.md` for the decisions and D26 to D39. `gemrb.streams.Reader` reads lines and encrypted data (WS-02), `gemrb.strings` has
 `split`, the names and the encodings (WS-01), and `gemrb.res.Resources` gives the files (WS-03).
 
 ## Code changes
 
-- `blood/formats/`, namespace `gemrb.formats`, dependencies `gemrb.ie`, `gemrb.log`, `gemrb.res`, `gemrb.streams` and `gemrb.strings` (with `allow_ffi`):
+- `blood/formats/`, capabilities `.Env` and `.Fs` because `gemrb.res` has them, namespace `gemrb.formats`, dependencies `gemrb.geom`, `gemrb.ie`, `gemrb.log`, `gemrb.res`, `gemrb.streams` and `gemrb.strings` (with `allow_ffi`):
   - `numbers.blood`: the numbers of `strtol`, `strtoul`, `atoi` and `atof` as the tables use them, private to the package.
   - `table.blood`, `symbols.blood`, `ini.blood`: the three text formats.
   - `tlk.blood`: the TLK file. `custom_strings.blood`: the TOH and TOT files. `text.blood`: `Strings`, tags and the service `Tokens`.
@@ -14,7 +14,7 @@ See `proposal.md` for the decisions and D26 to D38. `gemrb.streams.Reader` reads
 - `blood/e2e/Vectors.cpp`: the files `tables.txt` and `known_differences_tables.txt`. Rules keep static state in C++, so each game runs in its own
   child process. `blood/e2e/vectors_e2e.py` compares all files already.
 - `gemrb/tests/resources/tables/`: tables that are in no game directory, and a spawn file.
-- `blood/AGENTS.md`: D26 to D38 and the replacements. `migration/blood/ws-04-text-tables.md`: the deviations.
+- `blood/AGENTS.md`: D26 to D39 and the replacements. `migration/blood/ws-04-text-tables.md`: the deviations.
 
 No file of the C++ engine changes.
 
@@ -60,9 +60,23 @@ Rules, as methods of `Tables` (`needs { std.Log, gemrb.res.Resources }`):
 | `misc_rule(name)`, `vb_data(name)`, `difficulty_mod(modifier, difficulty)`, `xp_bonus(bonus_type, level)` | of similar names; without their table the first two are 0, where C++ stops |
 
 `SpawnFile` has the fields `nameless_area`, `nameless_point`, `nameless_state`, `party_area`, `party_point`, `nameless_vars`, `locals`, `enter`, `exit`
-and `events`. An entry (`SpawnEntry`) has `name`, `interval` and `critters`. A `Critter` has the fields of `CritterEntry`, and in place of
+and `events`. An entry (`SpawnEntry`) has `name`, `interval` and `critters`. Without `enter` or `exit` the entry
+has an empty name and the interval 0. `nameless_vars` and `locals` hold `VariableValue { name: str, value: u32 }`. A `Critter` has the fields of `CritterEntry` in snake case, and in place of
 values that C++ looks up in the running game the names of the variables: a `Variable { context, name }` for `spec_var`, `point_select_var`, `spawn_point_global`,
-`spawn_facing_global`, `save_selected_point` and `save_selected_facing`, where the context has at most 6 characters. `points` holds the parsed spawn points with an optional orientation.
+`spawn_facing_global`, `save_selected_point` and `save_selected_facing`, where the context has at most 6 characters. Both are `str`, because
+`VarName` drops white space. A missing variable has an empty name. The two `spawn_*_global` are read only if `spawn_mode` is `e`. `points` holds `SpawnPoint { point: gemrb.geom.Point, orientation: Option<i32> }`,
+where a malformed one is 0.0 and -1 is no orientation. `facing` is `Orientation2`, `spec_var_operator` a constant of `gemrb.ie.DiffMode`, and `spawn_mode` the character or 0.
+
+More types of the tests:
+
+- `WeaponStyle { None, TwoHanded, SingleWeapon, SwordAndShield, TwoWeapons }` and `StyleBonus { DamageRight, DamageLeft, THAC0Left, THAC0Right, ACBase, ACMissile, Speed, CriticalRoll }`, as in C++.
+- `SpellProtection { stat: u16, value: u32, relation: i32 }`, `ItemUse { table: ResRef, stat, mcol, vcol, which: u32 }`,
+  `SpecialSpell { name: ResRef, flags, amount, bonus_limit: i32 }`, `SurgeSpell { spell: ResRef, message: u32 }`.
+- `reputation_mod` takes the reputation as the game stores it, ten times the shown one. `colors` gives `0xFF0000FF` for a missing name.
+- `load_symbols`, `load_ini` and `translate_stat` are functions of the package. `Messages.new` borrows the table.
+- `parse` of `Table`, `Symbols` and `Ini` does the check for encrypted data itself, for the first two.
+- `Strings.line` does not fail: text that is malformed in its encoding is empty, as in C++.
+- A layer of `Tokens` gets the name of a tag without spaces and with at most 32 characters.
 
 If the implementation shows that Blood cannot express a signature as written, the smallest change is made and reported.
 

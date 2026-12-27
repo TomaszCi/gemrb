@@ -1,0 +1,172 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace gemrb.formats
+
+const SAMPLES: [str; 2] = ["2DAImporter/sample.2da", "2DAImporter/sample_encrypted.2da"]
+
+/// Runs the body with the plain and with the encrypted file.
+priv fn with_tables(body: |Table| -> ()) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for path in SAMPLES {
+        provide { std.Log.Null } { body(parse_table(std.sys.Fs.read(gemrb.testkit.fixture_path(path))?)) }
+    }
+}
+
+test "p2DAImporterTest.GetRowCount" {
+    provide { std.sys.SystemFs } { with_tables() { table => assert table.row_count() == 8 }? }
+}
+
+test "p2DAImporterTest.GetColNamesCount" {
+    provide { std.sys.SystemFs } { with_tables() { table => assert table.column_count() == 4 }? }
+}
+
+test "p2DAImporterTest.GetColumnCount" {
+    provide { std.sys.SystemFs } {
+        with_tables() { table =>
+            assert table.field_count(0) == 4
+            assert table.field_count(6) == 3
+            assert table.field_count(7) == 2
+        }?
+    }
+}
+
+test "p2DAImporterTest.QueryField" {
+    provide { std.sys.SystemFs } {
+        with_tables() { table =>
+            assert table.field(0, 0) == "11975"
+            assert table.field(0, 3) == "STR"
+            assert table.field(6, 0) == "100"
+            assert table.field(6, 3) == "-1"
+        }?
+    }
+}
+
+test "p2DAImporterTest.QueryDefault" {
+    provide { std.sys.SystemFs } { with_tables() { table => assert table.default_field() == "-1" }? }
+}
+
+test "p2DAImporterTest.GetRowIndex" {
+    provide { std.sys.SystemFs } {
+        with_tables() { table =>
+            assert table.row_index("STRENGTH") == .Some(0)
+            assert table.row_index("SQUEEZENESS") == .Some(6)
+            assert table.row_index("FLUFFINESS") == .None
+        }?
+    }
+}
+
+test "p2DAImporterTest.GetColumnIndex" {
+    provide { std.sys.SystemFs } {
+        with_tables() { table =>
+            assert table.column_index("NAME_REF") == .Some(0)
+            assert table.column_index("STAT_ID") == .Some(3)
+            assert table.column_index("COOLNESS") == .None
+        }?
+    }
+}
+
+test "p2DAImporterTest.GetColumnName" {
+    provide { std.sys.SystemFs } {
+        with_tables() { table =>
+            assert table.column_name(0) == "NAME_REF"
+            assert table.column_name(3) == "STAT_ID"
+            assert table.column_name(4) == ""
+        }?
+    }
+}
+
+test "p2DAImporterTest.GetRowName" {
+    provide { std.sys.SystemFs } {
+        with_tables() { table =>
+            assert table.row_name(0) == "STRENGTH"
+            assert table.row_name(6) == "SQUEEZENESS"
+            assert table.row_name(7) == "MADNESS"
+            assert table.row_name(8) == ""
+        }?
+    }
+}
+
+test "p2DAImporterTest.FindTableValue" {
+    provide { std.sys.SystemFs } {
+        with_tables() { table =>
+            assert table.find_text(3, "CON", 0) == .Some(1)
+            assert table.find_text(3, "CON", 2) == .Some(2)
+            assert table.find_text(3, "NIX", 0) == .None
+            assert table.find_text(4, "CON", 0) == .None
+        }?
+    }
+}
+
+test "p2DAImporterTest.FindTableValueByLong" {
+    provide { std.sys.SystemFs } {
+        with_tables() { table =>
+            assert table.find_int(1, 9584, 0) == .Some(0)
+            assert table.find_int(1, 9584, 1) == .Some(1)
+            assert table.find_int(1, 17, 0) == .None
+            assert table.find_int(4, 17, 0) == .None
+        }?
+    }
+}
+
+test "p2DAImporterTest.GetColumnCount2" {
+    provide { std.sys.SystemFs, std.Log.Null } {
+        let table = parse_table(std.sys.Fs.read(gemrb.testkit.fixture_path("2DAImporter/sample2.2da"))?)
+        assert table.column_count() == 1
+        assert table.field_count(0) == 1
+    }
+}
+
+test "T118 fields by name and as numbers" {
+    provide { std.Log.Null } {
+        let table = parse_table(std.bytes.of_str("2DA V1.0\n7\n ONE TWO\nfirst -5 0x10\nSECOND * x\n"))
+        assert table.field_named("FIRST", "two") == "0x10"
+        assert table.field_named("second", "one") == "7"
+        assert table.field_named("third", "one") == "7"
+        assert table.field_named("first", "three") == "7"
+        assert table.int(0, 0) == -5 && table.int(0, 1) == 16 && table.int(1, 1) == 0
+        assert table.uint(0, 1) == 16 && table.uint(9, 9) == 7
+        assert table.int_named("First", "One") == -5 && table.uint_named("Second", "One") == 7
+    }
+}
+
+test "T118 files that end early" {
+    provide { std.Log.Null } {
+        for (text, default, columns) in [
+            ("", "", 0u64), ("2DA V1.0", "", 0), ("2DA V1.0\n", "", 0), ("2DA V1.0\n-1", "-1", 0), ("2DA V1.0\n-1\n", "-1", 0),
+            ("2DA V1.0\n-1\n A B", "-1", 2), ("2DA V1.0\n-1 more\n A B\n", "-1", 2),
+        ] {
+            let table = parse_table(std.bytes.of_str(text))
+            std.test.assert_eq("default of $text", table.default_field().to_owned(), default.clone())
+            std.test.assert_eq("columns of $text", table.column_count(), columns)
+            assert table.row_count() == 0 && table.field(0, 0) == default
+        }
+    }
+}
+
+test "T118 a file without a signature" {
+    provide { std.sys.Stdio.Capture, gemrb.log.Stdout(.Warning) } {
+        let good = parse_table(std.bytes.of_str("  2DA V1.0\n0\n A\nr 5\n"), "good.2da")
+        assert good.field(0, 0) == "5"
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        let table = parse_table(std.bytes.of_str("2DA V2.0\n0\n A\nr 5\n"), "strange.2da")
+        assert table.field(0, 0) == "5" && table.default_field() == "0"
+        let log = std.sys.Stdio.Capture.stdout_text()?
+        assert log.lines().len() == 1
+        assert log.contains("/WARN]: ") && log.contains("strange.2da")
+    }
+}
+
+test "T118 comments, blank lines and rows of any length" {
+    provide { std.Log.Null } {
+        let text = "2DA V1.0\n*none*\n# before the names\n/ also\n\tA   B\tC\n\n# a comment\nr1 1 2 3 4  5\nempty\nr2\tx *\t3 \n / 9\nr3 * 1\n"
+        let table = parse_table(std.bytes.of_str(text))
+        // tabs separate fields like spaces, because the reader of lines replaces them
+        assert table.column_count() == 3
+        assert [table.row_name(i).to_owned() for i in 0..table.row_count()] == ["r1", "empty", "r2", "", "r3"]
+        assert table.field_count(0) == 3 && table.field(0, 2) == "3 4  5"
+        assert table.field_count(1) == 0 && table.field(1, 0) == "*none*"
+        assert table.field_count(2) == 3 && table.field(2, 0) == "x" && table.field(2, 1) == "*none*"
+        assert table.field(4, 0) == "*none*" && table.field(4, 1) == "1" && table.field(4, 2) == "*none*"
+    }
+}

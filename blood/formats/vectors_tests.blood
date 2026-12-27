@@ -1,0 +1,251 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// Compares with the files that blood/e2e/Vectors.cpp printed. The inputs must stay in step with it.
+namespace gemrb.formats
+
+const FILE: str = "tables.txt"
+
+const GAMES: [str; 11] = ["bg1", "bg2", "bg2ee", "bgee", "how", "iwd", "iwd2", "iwdee", "pst", "pstee", "shared"]
+
+priv fn parse_table(bytes: [u8], name: str = "test.2da") -> Table needs { std.Log } {
+    let r = gemrb.streams.Reader.new(bytes)
+    Table.parse(mut r, name)
+}
+
+priv fn parse_symbols(bytes: [u8]) -> Symbols {
+    let r = gemrb.streams.Reader.new(bytes)
+    Symbols.parse(mut r)
+}
+
+priv fn parse_ini(bytes: [u8], name: str = "test.ini") -> Ini needs { std.Log } {
+    let r = gemrb.streams.Reader.new(bytes)
+    Ini.parse(mut r, name)
+}
+
+priv fn size_and_hash(bytes: [u8]) -> str { "${bytes.len()} ${gemrb.testkit.hex64(gemrb.testkit.hash_bytes(bytes))}" }
+
+priv fn hex(bytes: [u8]) -> str { if bytes.is_empty() { "-" } else { std.text.to_hex(bytes.to_vec()) } }
+
+priv fn digit(yes: bool) -> str { if yes { "1" } else { "0" } }
+
+/// A position as C++ prints it.
+priv fn at(position: Option<u64>) -> str { if position is .Some(i) { "$i" } else { "-1" } }
+
+priv fn bits(number: f32) -> str { std.text.fmt_hex_u64(std.f32.to_bits(number).to_u64(), 1) }
+
+/// A name, or "-" if it is empty.
+priv fn or_dash(name: str) -> str { if name.is_empty() { "-" } else { name.clone() } }
+
+priv fn name_of(name: gemrb.strings.ResRef) -> str { or_dash(name.to_str() ?? "malformed") }
+
+/// The rows of the C++ code, which must have these values.
+priv fn cpp_rows(section: str, want: [str]) needs { std.sys.Fs, std.test.Asserts } fails {
+    std.sys.IoError
+    std.Malformed
+    NotFound
+} {
+    let rows = gemrb.testkit.section_lines("known_differences_tables.txt", section)?
+    assert rows.len() == want.len()
+    for i in 0..rows.len() { assert rows[i] == want[i] }
+}
+
+/// Some of the choices, one after the other.
+priv fn pick(mut inputs: gemrb.testkit.Inputs, choices: [str], least: i32, most: i32) -> str {
+    let text = ""
+    for _ in 0..inputs.pick(least, most) { text.push(choices[inputs.pick(0, choices.len().to_i32() - 1).to_u64()]) }
+    text
+}
+
+/// The files with the extension in the directories of all games and the demo.
+priv fn game_files(extension: str) -> Vec<str> needs { std.sys.Fs } {
+    let files: Vec<str> = []
+    let dirs = ["gemrb/unhardcoded/$game" for game in GAMES]
+    dirs.push("demo")
+    dirs.push("demo/override")
+    for dir in dirs {
+        let paths = ["$dir/${entry.name}" for entry in gemrb.streams.list(dir) if std.text.ascii_lower_str(entry.name).ends_with(extension)]
+        paths.sort()
+        for path in paths { files.push(path.clone()) }
+    }
+    files
+}
+
+priv fn dump_table(table: Table) -> str {
+    let all = ""
+    for i in 0..table.column_count() { all.push("${table.column_name(i)}\n") }
+    for row in 0..table.row_count() {
+        let count = table.field_count(row)
+        all.push("${table.row_name(row)} $count\n")
+        for i in 0..=count { all.push("${table.field(row, i)}|${table.int(row, i)}|${table.uint(row, i)}\n") }
+    }
+    "${table.row_count()}x${table.column_count()} '${table.default_field()}' ${size_and_hash(std.bytes.of_str(all))}"
+}
+
+priv fn dump_symbols(symbols: Symbols) -> str {
+    let all = ""
+    for i in 0..symbols.len() { all.push("${symbols.value_at(i)} ${symbols.text_at(i)}\n") }
+    "${symbols.len()} ${symbols.highest() ?? -1} ${size_and_hash(std.bytes.of_str(all))}"
+}
+
+priv fn dump_ini(ini: Ini) -> str {
+    let all = ""
+    for section in ini.sections() {
+        all.push("[${section.name()}] ${section.len()}\n")
+        let lines: Vec<str> = []
+        for key in section.keys() {
+            let name = key.as_str()
+            let numbers = "${section.int(name, 0)}|${bits(section.float(name, 0.0))}|${digit(section.bool(name, false))}"
+            lines.push("$name=${section.text(name) ?? "nothing"}|$numbers\n")
+        }
+        lines.sort()
+        for line in lines { all.push(line) }
+    }
+    "${ini.sections().len()} ${size_and_hash(std.bytes.of_str(all))}"
+}
+
+test "T124 the 2DA files of all games" {
+    provide { std.sys.Host, std.Log.Null } {
+        let v = gemrb.testkit.Vectors.new(std.u64.MAX)
+        for path in game_files(".2da") { v.line("$path ${dump_table(parse_table(std.sys.Fs.read(path)?))}") }
+        v.assert_equal(FILE, "2da files")?
+    }
+}
+
+test "T124 the IDS files of all games" {
+    provide { std.sys.Host } {
+        let v = gemrb.testkit.Vectors.new(std.u64.MAX)
+        for path in game_files(".ids") { v.line("$path ${dump_symbols(parse_symbols(std.sys.Fs.read(path)?))}") }
+        v.assert_equal(FILE, "ids files")?
+    }
+}
+
+test "T124 the INI files of all games" {
+    provide { std.sys.Host, std.Log.Null } {
+        let v = gemrb.testkit.Vectors.new(std.u64.MAX)
+        for path in game_files(".ini") { v.line("$path ${dump_ini(parse_ini(std.sys.Fs.read(path)?))}") }
+        v.assert_equal(FILE, "ini files")?
+    }
+}
+
+test "T125 random 2DA files" {
+    let pieces = ["a", "B", "name", "ä", "12", "-3", "0x1F", "010", "*", " ", "  ", "\t", "\n", "\r\n", "\r", "#", "/", "\n#"]
+    let names = ["a", "b", "NAME", "ä", "12", "*", ""]
+    provide { std.sys.Host, std.Log.Null } {
+        let v = gemrb.testkit.Vectors.new()
+        let inputs = gemrb.testkit.Inputs.new(125)
+        for _ in 0..1000 {
+            let signature = inputs.pick(0, 3)
+            let text = match signature { 0 => "", 1 => " 2DA V1.0", _ => "2DA V1.0" }
+            text.push("\n${pick(mut inputs, ["a", "*", "-1", "0", " ", "b c"], 0, 3)}")
+            text.push("\n ${pick(mut inputs, ["a", "name", "B", " ", "  ", "\t"], 0, 9)}")
+            text.push("\n${pick(mut inputs, pieces, 0, 60)}\n")
+            let table = parse_table(std.bytes.of_str(text))
+            let line = dump_table(table)
+            for name in names {
+                line.push(" ${at(table.row_index(name))},${at(table.column_index(name))},${table.field_named(name, "a")}")
+                for column in 0u64..2 { line.push(",${at(table.find_text(column, name, column))}") }
+            }
+            for number in [12i64, -3, 31, 8, 0] { line.push(" ${at(table.find_int(0, number, 0))}") }
+            v.line(line)
+        }
+        v.assert_equal(FILE, "random 2da")?
+    }
+}
+
+test "T125 random IDS files" {
+    let pieces = ["a", "B", "Ab c", "Ä", "1", "2", "-1", "0x10", "010", " ", " ", " ", "\t", "\n", "\n", "\r\n", "#", "I"]
+    let headers = ["IDS V1.0\n", "IDS\n", "12\n", "IDS V1.0 more\n", "\n", ""]
+    provide { std.sys.Host } {
+        let v = gemrb.testkit.Vectors.new()
+        let inputs = gemrb.testkit.Inputs.new(126)
+        for _ in 0..1000 {
+            let header = headers[inputs.pick(0, 5).to_u64()].clone()
+            let symbols = parse_symbols(std.bytes.of_str("${header}1 a      \n${pick(mut inputs, pieces, 0, 60)}\n"))
+            let line = dump_symbols(symbols)
+            for name in ["a", "AB", "ab c", "Ä", ""] { line.push(" ${symbols.value(name) ?? -1},${at(symbols.find_prefix(name))}") }
+            for number in [1i32, 2, -1, 16, 8, 0] { line.push(" ${symbols.text(number)},${at(symbols.find_value(number))}") }
+            v.line(line)
+        }
+        v.assert_equal(FILE, "random ids")?
+    }
+}
+
+test "T125 random INI files" {
+    let pieces = [
+        "[", "]", "[a]", "[B]\n", "=", "=", " = ", " ", "key", "Key", "ä", "1", "2.5", "-", "e", "true", "FALSE", "\n", "\n", "\t", ";", "\n;",
+    ]
+    provide { std.sys.Host, std.Log.Null } {
+        let v = gemrb.testkit.Vectors.new()
+        let inputs = gemrb.testkit.Inputs.new(127)
+        for _ in 0..1000 {
+            let ini = parse_ini(std.bytes.of_str("[a]\n${pick(mut inputs, pieces, 0, 60)}\n"))
+            let line = dump_ini(ini)
+            for section in ["A", "b", "none"] {
+                for key in ["KEY", "", "1"] {
+                    line.push(" ${ini.text(section, key) ?? "no"},${ini.int(section, key, 7)}")
+                    line.push(",${bits(ini.float(section, key, 1.5))},${digit(ini.bool(section, key, true))}")
+                }
+            }
+            v.line(line)
+        }
+        v.assert_equal(FILE, "random ini")?
+    }
+}
+
+test "T125 numbers" {
+    provide { std.sys.Host, std.Log.Null } {
+        let lines = gemrb.testkit.section_lines(FILE, "numbers")?
+        assert lines.len() == 54
+        for want in lines {
+            let columns = want.split(" ")
+            let text = std.text.from_utf8(std.text.from_hex(columns[0])?)?
+            let table = parse_table(std.bytes.of_str("2DA V1.0\n*\n X\nr $text\n"))
+            let ini = parse_ini(std.bytes.of_str("[s]\nk=$text\n"))
+            // C++ searches for the number that it reads itself, so only whether it is valid differs
+            let found = table.find_int(0, long(text), 0)
+            // see D36
+            let float = if text.contains("x") || text.contains("X") { "0" } else { bits(ini.float("s", "k", 7.0)) }
+            let got = "${columns[0]} ${table.int(0, 0)} ${table.uint(0, 0)} ${at(found)} ${ini.int("s", "k", 7)} $float ${digit(ini.bool("s", "k", false))}"
+            std.test.assert_eq_str("the number $text", got, want)
+        }
+    }
+}
+
+/// The value of strtol with 64 bits for the texts in the vectors.
+priv fn long(text: str) -> i64 {
+    let digits = text.trim()
+    let negative = digits.starts_with("-")
+    if negative || digits.starts_with("+") { digits = digits[1..].clone() }
+    let base: i64 = if digits.starts_with("0x") || digits.starts_with("0X") { 16 } else { if digits.starts_with("0") { 8 } else { 10 } }
+    if base == 16 { digits = digits[2..].clone() }
+    let number: i64 = 0
+    for byte in std.bytes.of_str(std.text.ascii_lower_str(digits)) {
+        let digit = if byte >= '0' && byte <= '9' { byte.to_i64() - 48 } else { if byte >= 'a' && byte <= 'f' { byte.to_i64() - 87 } else { 99 } }
+        if digit >= base { break }
+        if number > (std.i64.MAX - digit) / base { return if negative { std.i64.MIN } else { std.i64.MAX } }
+        number = number * base + digit
+    }
+    if negative { -number } else { number }
+}
+
+test "T126 known differences" {
+    provide { std.sys.Host, std.Log.Null } {
+        cpp_rows("bytes that are not UTF-8 (D26)", ["e4"])?
+        assert parse_table(b"2DA V1.0\n*\n X\nr \xE4\n").field(0, 0) == "\u{FFFD}"
+        assert parse_symbols(b"1 a      \n2 \xE4b\n").text(2) == "\u{FFFD}b"
+        assert parse_ini(b"[s]\nk=\xE4\n").text("s", "k") == .Some("\u{FFFD}")
+
+        cpp_rows("tables that end early (D27)", ["'2DA' 2 '2DA'", "'-1' 1 '-1'", "'-1' 2 'A'"])?
+        for (text, want) in [("2DA V1.0\n", "'' 0 ''"), ("2DA V1.0\n-1\n", "'-1' 0 ''"), ("2DA V1.0\n-1\n A B\n", "'-1' 2 'A'")] {
+            let table = parse_table(std.bytes.of_str(text))
+            assert "'${table.default_field()}' ${table.column_count()} '${table.column_name(0)}'" == want
+        }
+
+        cpp_rows("floats (D36)", ["inf 7f800000", "-infinity ff800000", "0x10 41800000", "nan 1"])?
+        for text in ["inf", "-infinity", "0x10", "nan"] {
+            assert parse_ini(std.bytes.of_str("[s]\nk=$text\n")).float("s", "k", 7.0) == 0.0
+        }
+    }
+}

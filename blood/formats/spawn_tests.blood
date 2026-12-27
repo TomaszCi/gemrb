@@ -1,0 +1,156 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// The inputs must stay in step with blood/e2e/Vectors.cpp.
+namespace gemrb.formats
+
+priv fn parse_spawns(text: [u8], detail_level: i32) -> SpawnFile needs { std.Log } {
+    let ini = parse_ini(text, "spawn.ini")
+    SpawnFile.parse(ini, "spawn", detail_level)
+}
+
+priv fn point(p: gemrb.geom.Point) -> str { "${p.x},${p.y}" }
+
+priv fn dots(bytes: [u8]) -> str {
+    let text = ""
+    for byte in bytes { text.push("$byte.") }
+    text
+}
+
+priv fn variable(v: Variable) -> str { if v.name.is_empty() { "-" } else { "${v.context}:${v.name}" } }
+
+/// With -2 for no orientation.
+priv fn points(critter: Critter) -> str {
+    let text = ""
+    for p in critter.points { text.push("${point(p.point)}:${p.orientation ?? -2};") }
+    text
+}
+
+priv fn add_entry(mut v: gemrb.testkit.Vectors, title: str, entry: SpawnEntry) {
+    v.line("$title '${entry.name}' ${entry.interval} ${entry.critters.len()}")
+    for c in entry.critters {
+        let files = ""
+        for name in c.cre_file { files.push("${name_of(name)},") }
+        v.line(" cre $files spec ${dots(c.spec)} set ${dots(c.set_spec)} name ${or_dash(c.script_name)} dialog ${name_of(c.dialog)}")
+        let scripts = " scripts"
+        for name in [
+            c.override_script, c.class_script, c.race_script, c.general_script, c.default_script, c.area_script, c.specific_script,
+        ] {
+            scripts.push(" ${name_of(name)}")
+        }
+        v.line(scripts)
+        let condition = "${variable(c.spec_var)} ${c.spec_var_operator} ${c.spec_var_value} ${c.spec_var_inc}"
+        let rest = "time ${c.time_of_day} flags ${c.flags} counters ${dots(c.death_counters)}"
+        v.line(" var $condition qty ${c.total_quantity} ${c.spawn_count} $rest")
+        let saves = "${variable(c.save_selected_point)} ${variable(c.save_selected_facing)}"
+        v.line(" mode ${c.spawn_mode} facing ${c.facing} index ${variable(c.point_select_var)} save $saves points ${points(c)}")
+    }
+}
+
+priv fn sorted(variables: [VariableValue]) -> str {
+    let all: Vec<str> = []
+    for one in variables { all.push(" ${one.name}=${one.value}") }
+    all.sort()
+    std.text.join(all, "")
+}
+
+priv fn add_file(mut v: gemrb.testkit.Vectors, spawns: SpawnFile) {
+    let party = "${name_of(spawns.party_area)} ${point(spawns.party_point)}"
+    v.line("nameless ${name_of(spawns.nameless_area)} ${point(spawns.nameless_point)} ${spawns.nameless_state} party $party")
+    v.line("vars${sorted(spawns.nameless_vars)} locals${sorted(spawns.locals)}")
+    add_entry(mut v, "enter", spawns.enter)
+    add_entry(mut v, "exit", spawns.exit)
+    for event in spawns.events { add_entry(mut v, "event", event) }
+}
+
+test "T141 a spawn file with all keys" {
+    provide { std.sys.Host, std.Log.Null } {
+        let bytes = std.sys.Fs.read(gemrb.testkit.fixture_path("tables/spawn.ini"))?
+        for detail in 0i32..3 {
+            let spawns = parse_spawns(bytes, detail)
+            let v = gemrb.testkit.Vectors.new(std.u64.MAX)
+            add_file(mut v, spawns)
+            v.assert_equal(FILE, "spawn.ini $detail")?
+            // C++ looks these up at once, see D39
+            let preset = spawns.enter.critters[1]
+            assert preset.spawn_mode == 'e'
+            assert variable(preset.spawn_point_global) == "GLOBAL:P1" && variable(preset.spawn_facing_global) == "GLOBAL:F1"
+        }
+    }
+}
+
+/// A file with a random part of the keys. Each line of keys has a kind of section, a key and values.
+priv fn random_file(mut inputs: gemrb.testkit.Inputs, keys: [str]) -> str {
+    let sections = [
+        ("nameless", "nameless"), ("namelessvar", "namelessvar"), ("locals", "locals"), ("spawn_main", "spawn_main"), ("entry", "e1"),
+        ("entry", "e2"), ("entry", "e3"), ("critter", "c1"), ("critter", "c2"), ("critter", "c3"), ("critter", "c4"),
+    ]
+    let text = ""
+    for (kind, name) in sections {
+        if inputs.pick(0, 9) == 0 { continue }
+        text.push("[$name]\n")
+        for line in keys {
+            if !line.starts_with("$kind ") { continue }
+            if inputs.pick(0, 2) == 0 { continue }
+            let equals = line.find("=") ?? 0
+            let rest = line[equals + 1..].clone()
+            let values = rest.split("|")
+            let value = values[inputs.pick(0, values.len().to_i32() - 1).to_u64()].clone()
+            text.push("${line[kind.len() + 1..equals]}=$value\n")
+        }
+    }
+    text
+}
+
+test "T142 random spawn files" {
+    provide { std.sys.Host, std.Log.Null } {
+        let keys = std.sys.Fs.read_text(gemrb.testkit.fixture_path("tables/spawn_keys.txt"))?.lines()
+        let v = gemrb.testkit.Vectors.new(60)
+        let inputs = gemrb.testkit.Inputs.new(142)
+        for _ in 0..300 {
+            let text = random_file(mut inputs, keys)
+            let detail = inputs.pick(0, 2)
+            let ini = parse_ini(std.bytes.of_str(text))
+            add_file(mut v, SpawnFile.parse(ini, "rspawn", detail))
+        }
+        v.assert_equal(FILE, "random spawns")?
+    }
+}
+
+test "T143 an area without a file" {
+    provide { std.sys.Host } {
+        let v = gemrb.testkit.Vectors.new(std.u64.MAX)
+        add_file(mut v, SpawnFile.empty("nospawn"))
+        v.assert_equal(FILE, "no spawn file")?
+    }
+}
+
+/// A file with one creature that has these keys.
+priv fn creature(keys: str) -> str { "[spawn_main]\nenter=entry\n[entry]\ncritters=one\n[one]\ncre_file=rat\n$keys\n" }
+
+test "T143 malformed values" {
+    provide { std.sys.Host } {
+        cpp_rows("a spawn point that is cut off (D38)", ["5,0:-2;"])?
+        cpp_rows("a spawn point in a variable (D39)", ["10,20 7", "e 0,0 0"])?
+        provide { std.Log.Null } {
+            for short in ["", "A", "GLOBAL", "GLOBAL:"] {
+                let keys = "point_select=e\nspawn_point=[1.2]\npoint_select_var=$short\nspawn_point_global=$short\nspawn_facing_global=$short"
+                let spawns = parse_spawns(std.bytes.of_str(creature(keys)), 0)
+                assert spawns.enter.critters.len() == 1
+                let critter = spawns.enter.critters[0]
+                assert critter.point_select_var.name == "" && critter.spawn_point_global.name == "" && critter.spawn_facing_global.name == ""
+            }
+            let spawns = parse_spawns(std.bytes.of_str(creature("spawn_point=[1.2]\nspec=[")), 0)
+            let critter = spawns.enter.critters[0]
+            assert dots(critter.spec) == "0.0.0.0.0.0.0.0.0." && critter.script_name == "" && critter.flags == 0
+        }
+        provide { std.sys.Stdio.Capture, gemrb.log.Stdout(.Warning) } {
+            let spawns = parse_spawns(std.bytes.of_str(creature("spawn_point=[1.2:3],[5,[,[6.,junk,[7.8")), 0)
+            assert points(spawns.enter.critters[0]) == "1,2:3;0,0:-2;0,0:-2;0,0:-2;0,0:-2;7,8:-2;"
+            let log = std.sys.Stdio.Capture.stdout_text()?.lines()
+            assert log.len() == 4
+            for i in 0u64..4 { assert log[i].contains("/ERROR]: ") && log[i].contains(["[5", "[", "[6.", "junk"][i]) }
+        }
+    }
+}

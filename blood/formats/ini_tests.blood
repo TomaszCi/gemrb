@@ -1,0 +1,129 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace gemrb.formats
+
+priv fn sample() -> Ini needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.sys.Fs.read(gemrb.testkit.fixture_path("INIImporter/sample.ini"))?
+    provide { std.Log.Null } { parse_ini(bytes) }
+}
+
+priv fn section_names(ini: Ini) -> Vec<str> {
+    let names: Vec<str> = []
+    for section in ini.sections() { names.push(section.name().to_owned()) }
+    names
+}
+
+test "INIImporterTest.GetTagsCount" {
+    provide { std.sys.SystemFs } { assert sample()?.sections().len() == 4 }
+}
+
+test "INIImporterTest.GroupIteration" {
+    provide { std.sys.SystemFs } {
+        let ini = sample()?
+        assert section_names(ini) == ["sectionA", "sectionB", "sectionC", "sectionC"]
+    }
+}
+
+test "INIImporterTest.Find" {
+    provide { std.sys.SystemFs } {
+        let ini = sample()?
+        for name in ["sectionC", "Sectionc"] {
+            let .Some(section) = ini.section(name) else { fail std.NotFound {} }
+            // the first of the two
+            assert section.name() == "sectionC" && section.text("iAm") == .Some("Here")
+        }
+        assert ini.section("sectionD").is_none()
+    }
+}
+
+test "INIImporterTest.KeyValueIteration" {
+    provide { std.sys.SystemFs } {
+        let ini = sample()?
+        let section = ini.sections()[0]
+        let pairs = ["${key.as_str()}=${section.text(key.as_str()) ?? "nothing"}" for key in section.keys()]
+        pairs.sort()
+        assert section.len() == 5
+        assert pairs == ["falseValue=FALSE", "floatValue=2.5", "intValue=1", "stringValue=abc", "trueValue=true"]
+    }
+}
+
+test "INIImporterTest.GetKeyAsString" {
+    provide { std.sys.SystemFs } {
+        let ini = sample()?
+        assert ini.text("SectionA", "stringValue") == .Some("abc")
+        assert ini.text("SectionA", "Stringvalue") == .Some("abc")
+        assert ini.text("SectionA", "strongValue") == .None
+        // last match
+        assert ini.text("SectionA", "intValue") == .Some("1")
+        assert ini.text("SectionA", "floatValue") == .Some("2.5")
+        assert ini.text("SectionA", "trueValue") == .Some("true")
+        assert ini.text("sectionB", "anotherStringValue") == .Some("xyz")
+        // match of the first section C
+        assert ini.text("sectionC", "iAm") == .Some("Here")
+        assert ini.text("sectionC", "2ndKey") == .None
+    }
+}
+
+test "INIImporterTest.GetKeyAsInt" {
+    provide { std.sys.SystemFs } {
+        let ini = sample()?
+        assert ini.int("SectionA", "intValue", 0) == 1
+        assert ini.int("SectionA", "Intvalue", 0) == 1
+        assert ini.int("SectionA", "intValueX", 456) == 456
+        assert ini.int("SectionA", "stringValue", 2) == 0
+        assert ini.int("SectionA", "floatValue", 0) == 2
+    }
+}
+
+test "INIImporterTest.GetKeyAsFloat" {
+    provide { std.sys.SystemFs } {
+        let ini = sample()?
+        assert ini.float("SectionA", "floatValue", 1.0) == 2.5
+        assert ini.float("SectionA", "Floatvalue", 1.0) == 2.5
+        assert ini.float("SectionA", "floatValueX", 1.5) == 1.5
+        assert ini.float("SectionA", "stringValue", 2.0) == 0.0
+        assert ini.float("SectionA", "intValue", 0.0) == 1.0
+    }
+}
+
+test "INIImporterTest.GetKeyAsBool" {
+    provide { std.sys.SystemFs } {
+        let ini = sample()?
+        assert ini.bool("SectionA", "trueValue", false)
+        assert ini.bool("SectionA", "TRUEvalue", false)
+        assert !ini.bool("SectionA", "falseValue", true)
+        assert ini.bool("SectionA", "ghost", true)
+        assert ini.bool("SectionA", "intValue", false)
+        assert ini.bool("SectionA", "floatValue", false)
+        assert !ini.bool("SectionA", "stringValue", true)
+    }
+}
+
+test "INIImporterTest.GetAsAndGetAsXEquality" {
+    provide { std.sys.SystemFs } {
+        let ini = sample()?
+        let .Some(section) = ini.section("SectionA") else { fail std.NotFound {} }
+        assert section.text("stringValue") == .Some("abc") && ini.text("SectionA", "stringValue") == .Some("abc")
+        assert section.int("intValue", 0) == 1 && ini.int("SectionA", "intValue", 4) == 1
+        assert section.float("floatValue", 0.0) == 2.5 && ini.float("SectionA", "floatValue", 17.0) == 2.5
+        assert section.bool("trueValue", false) && ini.bool("SectionA", "trueValue", false)
+    }
+}
+
+test "T122 unusual files" {
+    let text = "early=1\n[first]\n;no=1\nKey=one\nkey = two  \nnovalue=\nno equals sign\n # =x\n[void]\n\n[open\nk=v\n[last]\n"
+    provide { std.sys.Stdio.Capture, gemrb.log.Stdout(.Warning) } {
+        let ini = parse_ini(std.bytes.of_str(text), "odd.ini")
+        assert section_names(ini) == ["first", "open", "last"]
+        assert ini.text("first", "KEY") == .Some("two")
+        assert ini.int("first", "novalue", 5) == 5 && ini.text("first", "no") == .None && ini.text("first", "early") == .None
+        assert ini.text("first", "#") == .Some("x") && ini.sections()[0].len() == 2
+        assert ini.text("open", "k") == .Some("v") && ini.sections()[2].len() == 0
+        let log = std.sys.Stdio.Capture.stdout_text()?.lines()
+        assert log.len() == 2
+        assert log[0].contains("/ERROR]: ") && log[0].contains("odd.ini") && log[0].contains("first") && log[0].contains("no equals sign")
+        assert log[1].contains("/WARN]: ") && log[1].contains("odd.ini") && log[1].contains("void")
+    }
+}

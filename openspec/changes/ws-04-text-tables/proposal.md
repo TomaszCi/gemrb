@@ -14,7 +14,7 @@ and the world model (WS-11) need to read them in Blood, with the results of the 
 - `Messages`: the numbers of the engine's own messages, from `strings.2da`.
 - `SpawnFile`: the spawn INI files of an area, as data.
 - Test vectors of this code, printed by C++, for the tables of all games and for random input.
-- Document the known differences D26 to D38 and the replacements of the C++ classes in `blood/AGENTS.md`.
+- Document the known differences D26 to D39 and the replacements of the C++ classes in `blood/AGENTS.md`.
 
 ## Known differences from C++
 
@@ -36,6 +36,7 @@ those that have a defined result.
 | D36 | `inf`, `nan` and hexadecimal numbers in INI files are floats | they are 0, as other text |
 | D37 | `GetWeaponStyleAPRBonus` with a negative row and `GetBonusSpells` above the highest ability read outside their tables | 0, and no bonus |
 | D38 | spawn keys with a variable that is shorter than its context, `spec = [`, and spawn points that are cut off read undefined values | the variable is empty, there are no fields, and the point is 0.0 |
+| D39 | the variables of `point_select_var`, `spawn_point_global` and `spawn_facing_global`, and explicit ones of `save_selected_point` and `save_selected_facing`, keep `GLOBAL::` with its colons as context, so that they are never found and count as 0 | the context is `GLOBAL` |
 
 ## Out of scope
 

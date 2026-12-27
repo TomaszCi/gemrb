@@ -1,0 +1,369 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// The calls must stay in step with blood/e2e/Vectors.cpp.
+namespace gemrb.formats
+
+const NO_NUMBER: u32 = 0xFFFFFFFF
+
+/// The sources of UseGame in Vectors.cpp.
+priv fn game_files_of(game: str) -> gemrb.res.Manager needs { std.Log, std.sys.Fs } fails { std.sys.IoError } {
+    let manager = gemrb.res.Manager.new()
+    for dir in ["gemrb/unhardcoded/$game", "gemrb/unhardcoded/shared", "gemrb/override/shared", "gemrb/tests/resources/tables"] {
+        manager.add(dir, gemrb.res.Source.cached(dir)?)
+    }
+    manager
+}
+
+/// A manager with one directory, in which the files are created.
+priv fn manager_with(dir: str, files: [(str, str)]) -> gemrb.res.Manager needs { std.Log, std.sys.Fs } fails { std.sys.IoError } {
+    for (name, text) in files { std.sys.Fs.write("$dir/$name", std.bytes.of_str(text))? }
+    let manager = gemrb.res.Manager.new()
+    manager.add("files", gemrb.res.Source.cached(dir)?)
+    manager
+}
+
+/// Logs each search for a resource.
+layer Logged: gemrb.res.Resources needs { gemrb.res.Resources, std.Log } {
+    fn has(name: str, format: gemrb.res.Format, silent: bool) -> bool { gemrb.res.Resources.has(name, format, silent) }
+    fn find(name: str, format: gemrb.res.Format, silent: bool) -> Option<gemrb.res.Resource> {
+        gemrb.log.message("search", "${std.text.ascii_lower_str(name)}.${format.extension} ${digit(silent)}")
+        gemrb.res.Resources.find(name, format, silent)
+    }
+}
+
+test "T135 the cache of tables" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let manager = provide { std.Log.Null } { manager_with(t.path(), [("known.2da", "2DA V1.0\n0\n A\nr 5\n")])? }
+        provide { std.sys.Stdio.Capture, gemrb.log.Stdout(.Message), gemrb.res.Live(manager), Logged } {
+            let tables = Tables.new()
+            for name in ["known", "KNOWN", "Known"] {
+                let table = tables.load(name)
+                assert table.is_some()
+                if table is .Some(known) { assert known.field(0, 0) == "5" && known.row_count() == 1 }
+            }
+            assert tables.load("missing", true).is_none()
+            assert tables.load("missing").is_none()
+            let searches = [line.clone() for line in std.sys.Stdio.Capture.stdout_text()?.lines() if line.contains("[search]: ")]
+            assert searches == ["[search]: known.2da 0", "[search]: missing.2da 1", "[search]: missing.2da 0"]
+        }
+    }
+}
+
+test "T136 symbols and INI files as resources" {
+    provide { std.sys.Host, std.Log.Null } {
+        let manager = gemrb.res.Manager.new()
+        manager.add("Override", gemrb.res.Source.cached("demo/override")?)
+        provide { gemrb.res.Live(manager) } {
+            let .Some(symbols) = load_symbols("TRIGGER") else { fail std.NotFound {} }
+            assert symbols.len() > 0
+            assert dump_symbols(symbols) == dump_symbols(parse_symbols(std.sys.Fs.read("demo/override/trigger.ids")?))
+            let .Some(ini) = load_ini("gemrb") else { fail std.NotFound {} }
+            assert ini.sections().len() > 0
+            assert dump_ini(ini) == dump_ini(parse_ini(std.sys.Fs.read("demo/override/gemrb.ini")?))
+            assert load_symbols("missing", true).is_none() && load_symbols("gemrb").is_none()
+            assert load_ini("missing", true).is_none() && load_ini("trigger").is_none()
+        }
+    }
+}
+
+/// The names of the rows of a table and one that it does not have.
+priv fn row_names(mut tables: Tables, table: str) -> Vec<str> needs { std.Log, gemrb.res.Resources } {
+    let names: Vec<str> = []
+    if tables.load(table, true) is .Some(found) { for i in 0..found.row_count() { names.push(found.row_name(i).to_owned()) } }
+    names.push("NONE")
+    names
+}
+
+priv fn numbers(all: [i32]) -> str {
+    let text = ""
+    for number in all { text.push(" $number") }
+    text
+}
+
+/// Compares the lines of one rule and clears them. A rule without lines has no section.
+priv fn check(mut lines: Vec<str>, game: str, rule: str) needs { std.sys.Fs, std.test.Asserts } fails {
+    std.sys.IoError
+    std.Malformed
+    NotFound
+} {
+    let v = gemrb.testkit.Vectors.new(8)
+    for line in lines { v.line(line) }
+    let cpp = gemrb.testkit.section_lines(FILE, "$game $rule") catch { NotFound { .. } => [], _ => ? }
+    if !cpp.is_empty() || !lines.is_empty() { v.assert_equal(FILE, "$game $rule")? }
+    lines.clear()
+}
+
+const STYLES: [WeaponStyle; 5] = [.None, .TwoHanded, .SingleWeapon, .SwordAndShield, .TwoWeapons]
+
+const BONUSES: [StyleBonus; 8] = [
+    .DamageRight, .DamageLeft, .THAC0Left, .THAC0Right, .ACBase, .ACMissile, .Speed, .CriticalRoll,
+]
+
+/// Rules of items and weapons.
+priv fn check_items(mut t: Tables, game: str) needs { std.Log, std.sys.Fs, gemrb.res.Resources, std.test.Asserts } fails {
+    std.sys.IoError
+    std.Malformed
+    NotFound
+} {
+    let v: Vec<str> = []
+    let types = (row_names(mut t, "itemsnd").len() - 1).to_u32()
+    for kind in 0..types { v.push("$kind ${t.swing_count(kind)}") }
+    check(mut v, game, "swings")?
+    for kind in 0..types {
+        for animation in ["", "1A", "2A", "3A", "4A", "XX"] {
+            for column in 0u64..10 {
+                let sound = t.item_sound(kind, animation, column)
+                v.push("$kind $animation $column ${if sound is .Some(name) { name_of(name) } else { "-" }}")
+            }
+        }
+    }
+    check(mut v, game, "sound")?
+    for row in 0i32..6 { for column in 0i32..10 { v.push("$row $column ${t.weapon_style_apr_bonus(row, column)}") } }
+    check(mut v, game, "attacks")?
+    for style in 0u64..5 {
+        for stars in 0u64..5 {
+            for bonus in 0u64..8 { v.push("$style $stars $bonus ${t.weapon_style_bonus(STYLES[style], stars, BONUSES[bonus])}") }
+        }
+    }
+    check(mut v, game, "style")?
+    for bonus in 0u64..4 { for stars in 0u64..6 { v.push("$bonus $stars ${t.weapon_special_bonus(bonus, stars)}") } }
+    check(mut v, game, "special")?
+    for name in ["SW1H01", "sw1h02", "BLUN01", "RING01", "NONE"] { v.push("$name ${t.item_animation(name)}") }
+    check(mut v, game, "item animation")?
+    for class in 1i32..22 {
+        for level in [0i32, 1, 2, 3, 10, 11, 20, 30, 50] { v.push("$class $level ${name_of(t.fist(class, level, game.ends_with("ee")))}") }
+    }
+    check(mut v, game, "fist")?
+    let .Some(symbols) = load_symbols("stats") else { fail std.NotFound {} }
+    for entry in t.item_uses(symbols) { v.push("${name_of(entry.table)} ${entry.stat} ${entry.mcol} ${entry.vcol} ${entry.which}") }
+    check(mut v, game, "use")?
+}
+
+/// Rules of spells.
+priv fn check_spells(mut t: Tables, game: str) needs { std.Log, std.sys.Fs, gemrb.res.Resources, std.test.Asserts } fails {
+    std.sys.IoError
+    std.Malformed
+    NotFound
+} {
+    let v: Vec<str> = []
+    let .Some(symbols) = load_symbols("stats") else { fail std.NotFound {} }
+    for class in 1u32..40 { for which in 0u64..4 { v.push("$class $which ${t.spell_ability_die(class, which)}") } }
+    check(mut v, game, "die")?
+    for name in ["splspec", "WILDMAG", "itemanim", "itemuse", "missing"] {
+        let found = t.res_refs(name)
+        let line = "$name ${digit(found.is_some())}"
+        for entry in found ?? [] { line.push(" ${name_of(entry)}") }
+        v.push(line)
+    }
+    check(mut v, game, "resrefs")?
+    for entry in t.spell_protections(symbols) { v.push("${entry.stat} ${entry.value} ${entry.relation}") }
+    check(mut v, game, "protection")?
+    for name in ["KIT", "kit", "0x10", "12abc", "-1", "NOPE"] { v.push("$name ${translate_stat(symbols, name)}") }
+    check(mut v, game, "stat")?
+    for name in row_names(mut t, "splspec") { v.push("$name ${t.special_spell(name)}") }
+    check(mut v, game, "spell")?
+    for spell in t.special_spells() { v.push("${name_of(spell.name)} ${spell.flags} ${spell.amount} ${spell.bonus_limit}") }
+    check(mut v, game, "special spell")?
+    let surges = row_names(mut t, "wildmag").len() - 1
+    for i in 0..surges {
+        let .Some(surge) = t.surge_spell(i) else { fail std.NotFound {} }
+        v.push("$i ${name_of(surge.spell)} ${surge.message}")
+    }
+    check(mut v, game, "surge")?
+    assert t.surge_spell(surges).is_none()
+    for ability in 0i32..=25 { v.push("$ability of 25${numbers(t.bonus_spells(ability, 25, game == "iwd2"))}") }
+    check(mut v, game, "bonus spells")?
+}
+
+/// Rules of characters, and the others.
+priv fn check_characters(mut t: Tables, game: str) needs { std.Log, std.sys.Fs, gemrb.res.Resources, std.test.Asserts } fails {
+    std.sys.IoError
+    std.Malformed
+    NotFound
+} {
+    let v: Vec<str> = []
+    let races = ["HUMAN", "elf", "HALFLING", "NONE"]
+    for proficiency in [0u32, 89, 90, 91, 100, 115] {
+        for race in races { v.push("$proficiency $race ${t.racial_thac0_bonus(proficiency, race)}") }
+    }
+    check(mut v, game, "thac0")?
+    for race in races { v.push("$race ${digit(t.has_infravision(race))}") }
+    check(mut v, game, "infravision")?
+    for level in [0i32, 1, 3, 4, 30] { for class in 0i32..6 { v.push("$level $class ${t.trap_save_bonus(level, class, game == "iwd2")}") } }
+    check(mut v, game, "trap save")?
+    for name in ["THIEF", "thief", "BLADE", "MONK", "FIGHTER", ""] { v.push("'$name' ${t.trap_limit(.Some(name.clone()))}") }
+    v.push("no actor ${t.trap_limit(.None)}")
+    check(mut v, game, "trap limit")?
+    for sex in 0u32..12 { v.push("$sex ${t.summoning_limit(sex)}") }
+    check(mut v, game, "summons")?
+    let colors = t.colors()
+    for name in row_names(mut t, "colors") { v.push("$name ${std.text.fmt_hex_u64(colors.get(name).to_u64(), 1)}") }
+    v.push("white ${std.text.fmt_hex_u64(colors.get("white").to_u64(), 1)}")
+    check(mut v, game, "color")?
+    for reputation in [0i32, 5, 10, 19, 20, 105, 200, 210, 300] {
+        for column in 0u64..9 { v.push("$reputation $column ${t.reputation_mod(reputation, column)}") }
+    }
+    check(mut v, game, "reputation")?
+    for name in ["AR0101", "ar0109", "AR0202", "AR0300", "AR9999"] {
+        v.push("$name ${if t.area_alias(name) is .Some(alias) { "$alias" } else { "-1" }}")
+    }
+    check(mut v, game, "area")?
+    for name in ["MONK", "monk", "FIGHTER", ""] {
+        for bonus in 0i32..4 {
+            for level in [0i32, 1, 2, 3, 7, 21, 22, 23, 39, 40, 50] { v.push("'$name' $bonus $level ${t.monk_bonus(bonus, level, name, "")}") }
+        }
+    }
+    check(mut v, game, "monk")?
+    for name in row_names(mut t, "miscrule") { v.push("$name ${t.misc_rule(name)}") }
+    check(mut v, game, "misc")?
+    for name in row_names(mut t, "vcdetail") { v.push("$name ${t.vb_data(name)}") }
+    check(mut v, game, "vb")?
+    for modifier in 0u64..5 {
+        for difficulty in 0u64..7 { v.push("$modifier $difficulty ${t.difficulty_mod(modifier, difficulty)}") }
+    }
+    check(mut v, game, "difficulty")?
+    for kind in 0u64..4 { for level in [0i32, 1, 2, 5, 6, 40] { v.push("$kind $level ${t.xp_bonus(kind, level)}") } }
+    check(mut v, game, "xp")?
+}
+
+test "T137 the rules of items" {
+    provide { std.sys.Host, std.Log.Null } {
+        for game in GAMES[..10] {
+            let manager = game_files_of(game)?
+            provide { gemrb.res.Live(manager) } {
+                let tables = Tables.new()
+                check_items(mut tables, game)?
+            }
+        }
+    }
+}
+
+test "T137 the rules of spells" {
+    provide { std.sys.Host, std.Log.Null } {
+        for game in GAMES[..10] {
+            let manager = game_files_of(game)?
+            provide { gemrb.res.Live(manager) } {
+                let tables = Tables.new()
+                check_spells(mut tables, game)?
+            }
+        }
+    }
+}
+
+test "T137 the rules of characters" {
+    provide { std.sys.Host, std.Log.Null } {
+        for game in GAMES[..10] {
+            let manager = game_files_of(game)?
+            provide { gemrb.res.Live(manager) } {
+                let tables = Tables.new()
+                check_characters(mut tables, game)?
+            }
+        }
+    }
+}
+
+test "T137 colors can be changed" {
+    provide { std.sys.Host, std.Log.Null } {
+        let manager = game_files_of("bg2")?
+        provide { gemrb.res.Live(manager) } {
+            let tables = Tables.new()
+            let colors = tables.colors()
+            assert colors.get("TOOLTIPBG") == 0xF0B080FF && colors.get("tooltipbg") == 0xFF0000FF
+            colors.set("TOOLTIPBG", 0x01020304)
+            colors.set("mine", 5)
+            assert colors.get("TOOLTIPBG") == 0x01020304 && colors.get("mine") == 5
+        }
+    }
+}
+
+test "T138 games without a table" {
+    provide { std.sys.Host, std.Log.Null } {
+        let manager = gemrb.res.Manager.new()
+        provide { gemrb.res.Live(manager) } {
+            let t = Tables.new()
+            let symbols = parse_symbols([])
+            let v = gemrb.testkit.Vectors.new(std.u64.MAX)
+            for _ in 0..2 {
+                v.line("sound ${digit(t.item_sound(0, "", 0).is_some())}")
+                v.line("thac0 ${t.racial_thac0_bonus(89, "ELF")}")
+                v.line("infravision ${digit(t.has_infravision("ELF"))}")
+                v.line("die ${t.spell_ability_die(1, 0)}")
+                v.line("trap save ${t.trap_save_bonus(3, 1, true)}")
+                v.line("trap limit ${t.trap_limit(.Some("THIEF"))}")
+                v.line("summons ${t.summoning_limit(gemrb.ie.SEX_SUMMON)}")
+                v.line("attacks ${t.weapon_style_apr_bonus(1, 1)}")
+                v.line("style ${t.weapon_style_bonus(.TwoHanded, 1, .DamageRight)}")
+                v.line("special ${t.weapon_special_bonus(0, 1)}")
+                v.line("resrefs ${digit(t.res_refs("itemanim").is_some())}")
+                v.line("protections ${t.spell_protections(symbols).len()}")
+                v.line("uses ${t.item_uses(symbols).len()}")
+                v.line("reputation ${t.reputation_mod(100, 1)}")
+                v.line("area ${if t.area_alias("AR0101") is .Some(alias) { "$alias" } else { "-1" }}")
+                v.line("fist ${name_of(t.fist(20, 1, false))}")
+                v.line("monk ${t.monk_bonus(1, 1, "MONK", "")}")
+                v.line("bonus spells${numbers(t.bonus_spells(18, 25, true))}")
+                v.line("item animation ${t.item_animation("SW1H01")}")
+                v.line("difficulty ${t.difficulty_mod(0, 1)}")
+                v.line("xp ${t.xp_bonus(0, 1)}")
+                // C++ stops without these
+                assert t.misc_rule("DEFAULT_AC") == 0 && t.vb_data("COMMAND_COUNT") == 0
+                assert t.surge_spell(0).is_none() && t.colors().get("TOOLTIP") == 0xFF0000FF
+            }
+            v.assert_equal(FILE, "rules without tables")?
+        }
+    }
+}
+
+test "T139 known differences of rules" {
+    provide { std.sys.Host, std.Log.Null } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let manager = manager_with(
+            t.path(),
+            [
+                ("itemsnd.2da", "2DA V1.0\n*\n A B C\n0 S0 S1 S2\n1 T0 T1 T2\n2 U0 *\n3 V0 *\n4 W0 *\n5 X0 *\n"),
+                ("wspatck.2da", "2DA V1.0\n9\n 1 2\n0 5 6\n1 7 8\n"), ("mxsplwis.2da", "2DA V1.0\n3\n 1 2\n18 1 1\n26 5 5\n"),
+            ],
+        )?
+        provide { gemrb.res.Live(manager) } {
+            let tables = Tables.new()
+            cpp_rows("an unknown item type (D34)", ["0 1"])?
+            assert tables.item_sound(1000, "", 0).is_none() && tables.item_sound(6, "", 0).is_none()
+            // with the first type added, the animation would mean another row
+            assert name_of(tables.item_sound(0, "1A", 0) ?? gemrb.strings.ResRef.new("")) == "U0"
+            assert tables.item_sound(0, "1A", 1).is_none() && tables.item_sound(1, "4A", 2).is_none()
+
+            cpp_rows("special spells without a table (D35)", ["0", "-1"])?
+            for _ in 0..2 { assert tables.special_spell("SPWI110") == 0 && tables.special_spells().is_empty() }
+
+            // D37
+            assert tables.weapon_style_apr_bonus(-1, 0) == 0
+            for rules_3ed in [false, true] { for bonus in tables.bonus_spells(26, 25, rules_3ed) { assert bonus == 0 } }
+        }
+    }
+}
+
+test "T140 messages of all games" {
+    provide { std.sys.Host, std.Log.Null } {
+        for game in ["bg1", "bg2", "bg2ee", "bgee", "how", "iwd", "iwd2", "pst"] {
+            let manager = game_files_of(game)?
+            provide { gemrb.res.Live(manager) } {
+                let tables = Tables.new()
+                let .Some(table) = tables.load("strings") else { fail std.NotFound {} }
+                let messages = Messages.new(table)
+                let v = gemrb.testkit.Vectors.new(40)
+                for i in 0..gemrb.ie.HCStrings.count.to_u64() {
+                    let line = "$i ${messages.strref(i, .None) ?? NO_NUMBER}"
+                    for specific in 0u32..12 { line.push(" ${messages.strref(i, .Some(specific)) ?? NO_NUMBER}") }
+                    v.line(line)
+                }
+                v.assert_equal(FILE, "messages $game")?
+                assert messages.strref(100000, .None).is_none() && messages.strref(100000, .Some(3)).is_none()
+            }
+        }
+    }
+}

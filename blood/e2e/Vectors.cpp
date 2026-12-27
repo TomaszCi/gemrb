@@ -2,13 +2,15 @@
 //
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-// Prints the test vectors of WS-01 to WS-03 from the C++ code. blood/e2e/vectors_e2e.py runs it (scenarios T59, T93, T114).
+// Prints the test vectors of WS-01 to WS-04 from the C++ code. blood/e2e/vectors_e2e.py runs it (scenarios T59, T93, T114, T123).
 // Usage, from a directory in which ../../tester.cfg exists: blood_vectors <output directory>
 // The format and the inputs must stay in step with Vectors and Inputs in blood/testkit/testkit.blood.
 
 #ifdef USE_BLOOD
 	#error "the vectors must come from the C++ code, build without USE_BLOOD"
 #endif
+
+#include "ie_stats.h"
 
 #include "Cache.h"
 #include "Compressor.h"
@@ -30,15 +32,38 @@
 #include "SaveGameAREExtractor.h"
 #undef private
 
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <functional>
+#include <map>
+#include <memory>
+#include <string>
+#include <unordered_map>
+#include <vector>
+// the caches of the tables, and what is read from strings.2da and the spawn files
+#define private public
+#include "DisplayMessage.h"
+#include "GameData.h"
+#include "IniSpawn.h"
+#undef private
+
 #include "ArchiveImporter.h"
 #include "BucketPriorityQueue.h"
+#include "DataFileMgr.h"
 #include "Geometry.h"
+#include "Map.h"
 #include "Orientation.h"
 #include "ResourceManager.h"
 #include "ResourceSource.h"
+#include "StringMgr.h"
+#include "SymbolMgr.h"
 
 #include "../../gemrb/tests/core/LiveGameFixture.h"
+#include "Audio/Playback.h"
+#include "GameScript/GSUtils.h"
 #include "Logging/Loggers/Stdio.h"
+#include "Scriptable/Actor.h"
 #include "Streams/FileCache.h"
 #include "Streams/FileStream.h"
 #include "Streams/MemoryStream.h"
@@ -50,14 +75,11 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <map>
-#include <memory>
-#include <string>
+#include <dirent.h>
 #include <sys/resource.h>
 #include <sys/wait.h>
 #include <thread>
 #include <unistd.h>
-#include <vector>
 
 using namespace GemRB;
 
@@ -1094,6 +1116,827 @@ static void KnownResources()
 	}
 }
 
+// Runs the function in a process of its own, because the rules keep static state and can crash.
+template<typename FN>
+static void InChild(FN fn)
+{
+	fflush(nullptr);
+	const pid_t child = fork();
+	if (child == 0) {
+		fn();
+		fflush(nullptr);
+		_exit(0);
+	}
+	int status = 0;
+	if (child < 0 || waitpid(child, &status, 0) != child || status != 0) {
+		fprintf(stderr, "a child process failed: %d\n", status);
+		_Exit(1);
+	}
+}
+
+static const std::string gameNames[] = { "bg1", "bg2", "bg2ee", "bgee", "how", "iwd", "iwd2", "iwdee", "pst", "pstee", "shared" };
+
+// The files with the extension below a directory, which is relative to the repository.
+static std::vector<std::string> FilesIn(const std::string& dir, const std::string& extension)
+{
+	std::vector<std::string> files;
+	DIR* d = opendir(RepoPath(dir).c_str());
+	if (!d) exit(1);
+	while (const dirent* entry = readdir(d)) {
+		const std::string name = entry->d_name;
+		if (name.size() < 4 || strcasecmp(name.c_str() + name.size() - 4, extension.c_str()) != 0) continue;
+		files.push_back(dir + "/" + name);
+	}
+	closedir(d);
+	std::sort(files.begin(), files.end());
+	return files;
+}
+
+static std::vector<std::string> GameFiles(const std::string& extension)
+{
+	std::vector<std::string> files;
+	for (const auto& game : gameNames) {
+		for (const auto& file : FilesIn("gemrb/unhardcoded/" + game, extension)) files.push_back(file);
+	}
+	for (const char* dir : { "demo", "demo/override" }) {
+		for (const auto& file : FilesIn(dir, extension)) files.push_back(file);
+	}
+	return files;
+}
+
+template<typename T>
+static PluginHolder<T> Parse(SClass_ID type, const std::string& bytes)
+{
+	auto importer = MakePluginHolder<T>(type);
+	if (!importer || !importer->Open(Memory(bytes))) exit(1);
+	return importer;
+}
+
+// The size, the default and a hash of all names and fields.
+static std::string Dump(const TableMgr& table)
+{
+	std::string all;
+	for (TableMgr::index_t i = 0; i < table.GetColNamesCount(); ++i) all += table.GetColumnName(i) + "\n";
+	for (TableMgr::index_t row = 0; row < table.GetRowCount(); ++row) {
+		all += fmt::format("{} {}\n", table.GetRowName(row), table.GetColumnCount(row));
+		for (TableMgr::index_t i = 0; i <= table.GetColumnCount(row); ++i) {
+			all += fmt::format("{}|{}|{}\n", table.QueryField(row, i), table.QueryFieldSigned<int>(row, i), table.QueryFieldUnsigned<ieDword>(row, i));
+		}
+	}
+	return fmt::format("{}x{} '{}' {}", table.GetRowCount(), table.GetColNamesCount(), table.QueryDefault(), SizeAndHash(all));
+}
+
+static std::string Dump(const SymbolMgr& symbols)
+{
+	std::string all;
+	for (size_t i = 0; i < symbols.GetSize(); ++i) all += fmt::format("{} {}\n", symbols.GetValueIndex(i), symbols.GetStringIndex(i));
+	return fmt::format("{} {} {}", symbols.GetSize(), symbols.GetHighestValue(), SizeAndHash(all));
+}
+
+static uint32_t Bits(float number)
+{
+	uint32_t bits;
+	memcpy(&bits, &number, sizeof(bits));
+	return bits;
+}
+
+static std::string Dump(const DataFileMgr& ini)
+{
+	std::string all;
+	for (const auto& section : ini) {
+		all += fmt::format("[{}] {}\n", section.GetName(), section.size());
+		// the map of C++ has no order
+		std::vector<std::string> lines;
+		for (const auto& pair : section) {
+			const StringView key = pair.first;
+			lines.push_back(fmt::format("{}={}|{}|{:x}|{}\n", key, pair.second, section.GetAs<int>(key, 0), Bits(section.GetAs<float>(key, 0)), int(section.GetAs<bool>(key, false))));
+		}
+		std::sort(lines.begin(), lines.end());
+		for (const auto& line : lines) all += line;
+	}
+	return fmt::format("{} {}", ini.GetTagsCount(), SizeAndHash(all));
+}
+
+static int Position(uint32_t index)
+{
+	return static_cast<int>(index);
+}
+
+static void RandomTables(VectorFile& file)
+{
+	{
+		Section s(file, "random 2da");
+		Inputs in { 125 };
+		const std::vector<std::string> pieces = { "a", "B", "name", "\xC3\xA4", "12", "-3", "0x1F", "010", "*", " ", "  ", "\t", "\n", "\r\n", "\r", "#", "/", "\n#" };
+		const std::string names[] = { "a", "b", "NAME", "\xC3\xA4", "12", "*", "" };
+		for (int i = 0; i < 1000; ++i) {
+			const int signature = in.pick(0, 3);
+			std::string bytes = signature == 0 ? "" : (signature == 1 ? " 2DA V1.0" : "2DA V1.0");
+			bytes += "\n" + Pick(in, { "a", "*", "-1", "0", " ", "b c" }, 0, 3);
+			bytes += "\n " + Pick(in, { "a", "name", "B", " ", "  ", "\t" }, 0, 9);
+			bytes += "\n" + Pick(in, pieces, 0, 60) + "\n";
+			const auto table = Parse<TableMgr>(IE_2DA_CLASS_ID, bytes);
+			std::string found;
+			for (const auto& name : names) {
+				const TableMgr::key_t key { name };
+				found += fmt::format(" {},{},{}", Position(table->GetRowIndex(key)), Position(table->GetColumnIndex(key)), table->QueryField(key, TableMgr::key_t(names[0])));
+				for (TableMgr::index_t column : { 0, 1 }) found += fmt::format(",{}", Position(table->FindTableValue(column, key, column)));
+			}
+			for (long number : { 12, -3, 31, 8, 0 }) found += fmt::format(" {}", Position(table->FindTableValue(0, number, 0)));
+			s.Line("{}{}", Dump(*table), found);
+		}
+	}
+	{
+		Section s(file, "random ids");
+		Inputs in { 126 };
+		const std::vector<std::string> pieces = { "a", "B", "Ab c", "\xC3\x84", "1", "2", "-1", "0x10", "010", " ", " ", " ", "\t", "\n", "\n", "\r\n", "#", "I" };
+		const std::string headers[] = { "IDS V1.0\n", "IDS\n", "12\n", "IDS V1.0 more\n", "\n", "" };
+		for (int i = 0; i < 1000; ++i) {
+			const std::string header = headers[in.pick(0, 5)];
+			// the first 9 bytes are read on their own, which could cut a character
+			const std::string bytes = header + "1 a      \n" + Pick(in, pieces, 0, 60) + "\n";
+			const auto symbols = Parse<SymbolMgr>(IE_IDS_CLASS_ID, bytes);
+			std::string found;
+			for (const std::string name : { "a", "AB", "ab c", "\xC3\x84", "" }) {
+				found += fmt::format(" {},{}", symbols->GetValue(StringView(name)), symbols->FindString(StringView(name)));
+			}
+			for (int number : { 1, 2, -1, 16, 8, 0 }) found += fmt::format(" {},{}", symbols->GetValue(number), symbols->FindValue(number));
+			s.Line("{}{}", Dump(*symbols), found);
+		}
+	}
+	{
+		Section s(file, "random ini");
+		Inputs in { 127 };
+		const std::vector<std::string> pieces = { "[", "]", "[a]", "[B]\n", "=", "=", " = ", " ", "key", "Key", "\xC3\xA4", "1", "2.5", "-", "e", "true", "FALSE", "\n", "\n", "\t", ";", "\n;" };
+		for (int i = 0; i < 1000; ++i) {
+			const std::string bytes = "[a]\n" + Pick(in, pieces, 0, 60) + "\n";
+			const auto ini = Parse<DataFileMgr>(IE_INI_CLASS_ID, bytes);
+			std::string found;
+			for (const StringView section : { StringView("A"), StringView("b"), StringView("none") }) {
+				for (const StringView key : { StringView("KEY"), StringView(""), StringView("1") }) {
+					found += fmt::format(" {},{},{:x},{}", ini->GetKeyAsString(section, key, StringView("no")), ini->GetKeyAsInt(section, key, 7),
+							     Bits(ini->GetKeyAsFloat(section, key, 1.5F)), int(ini->GetKeyAsBool(section, key, true)));
+				}
+			}
+			s.Line("{}{}", Dump(*ini), found);
+		}
+	}
+	Section s(file, "numbers", Section::ALL);
+	for (const char* text : { "0", "-0", "+5", "--5", "-", "+", "12abc", "abc", "0x", "0x1F", "0X1f", "-0x10", "0xg", "010", "-010", "08", "\v12", "\f-7",
+				  "2147483647", "2147483648", "-2147483648", "-2147483649", "4294967295", "4294967296", "4294967297", "-1", "-5",
+				  "9223372036854775807", "9223372036854775808", "-9223372036854775808", "-9223372036854775809",
+				  "18446744073709551615", "18446744073709551616", "99999999999999999999", "0xffffffffffffffffffff", "0xFFFFFFFF", "0x80000000",
+				  "1.5", ".5", "-.5", "5.", ".", "1e2", "1e", "1e+", "1E-3", "1e400", "-1e400", "1e-400", "3.4028236e38", "16777217", "0.1", "1,5", "\xC3\xA4"
+																				    "1" }) {
+		const auto table = Parse<TableMgr>(IE_2DA_CLASS_ID, fmt::format("2DA V1.0\n*\n X\nr {}\n", text));
+		const auto ini = Parse<DataFileMgr>(IE_INI_CLASS_ID, fmt::format("[s]\nk={}\n", text));
+		const bool hexadecimal = strpbrk(text, "xX") != nullptr;
+		s.Line("{} {} {} {} {} {:x} {}", Hex(text), table->QueryFieldSigned<int>(0, 0), table->QueryFieldUnsigned<ieDword>(0, 0),
+		       Position(table->FindTableValue(TableMgr::index_t(0), strtol(text, nullptr, 0), 0)), ini->GetKeyAsInt("s", "k", 7),
+		       // see D36
+		       hexadecimal ? 0 : Bits(ini->GetKeyAsFloat("s", "k", 7)), int(ini->GetKeyAsBool("s", "k", false)));
+	}
+}
+
+struct TlkString {
+	int kind;
+	std::string sound;
+	std::string text;
+};
+
+static std::string MakeTlk(const std::vector<TlkString>& strings, int language = 0)
+{
+	std::string table = "TLK V1  " + Number(language, 2) + Number(strings.size()) + Number(18 + strings.size() * 26);
+	std::string texts;
+	for (const auto& string : strings) {
+		std::string sound = string.sound;
+		sound.resize(8);
+		table += Number(string.kind, 2) + sound + Number(0) + Number(0) + Number(texts.size()) + Number(string.text.size());
+		texts += string.text;
+	}
+	return table + texts;
+}
+
+static PluginHolder<StringMgr> OpenTlk(const std::string& bytes)
+{
+	auto tlk = MakePluginHolder<StringMgr>(IE_TLK_CLASS_ID);
+	if (!tlk || !tlk->Open(Memory(bytes).release())) exit(1);
+	return tlk;
+}
+
+static STRING_FLAGS Flags(std::initializer_list<STRING_FLAGS> flags)
+{
+	uint32_t all = 0;
+	for (STRING_FLAGS flag : flags) all |= uint32_t(flag);
+	return STRING_FLAGS(all);
+}
+
+// The text, the sound, and whether it is played.
+static std::string TextLine(StringMgr& tlk, ieStrRef strref, STRING_FLAGS flags)
+{
+	const std::string text = Utf8(tlk.GetString(strref, flags));
+	const std::string sound = tlk.GetStringBlock(strref, flags).Sound.c_str();
+	core->strrefHandle = MakeHolder<PlaybackHandle>();
+	tlk.GetString(strref, Flags({ flags, STRING_FLAGS::SOUND, STRING_FLAGS::SPEECH }));
+	// it is reset when speech starts
+	const bool plays = !core->strrefHandle;
+	core->strrefHandle.reset();
+	return fmt::format("{} {} {}", text.size() > 200 ? SizeAndHash(text) : Hex(text), sound.empty() ? "-" : sound, int(plays));
+}
+
+static std::string Letters(Inputs& in, int count)
+{
+	std::string text;
+	for (int i = 0; i < count; ++i) text += char('a' + in.pick(0, 25));
+	return text;
+}
+
+static String Wide(const std::string& ascii)
+{
+	return String(ascii.begin(), ascii.end());
+}
+
+static std::string AuxFile(const char* name)
+{
+	fflush(nullptr);
+	return SizeAndHash(ReadAll(core->config.CachePath + "/" + name));
+}
+
+static void Texts(VectorFile& file)
+{
+	for (const char* path : { "demo/dialog.tlk", "gemrb/tests/minimal/dialog.tlk" }) {
+		Section s(file, path, Section::ALL);
+		const std::string bytes = ReadAll(RepoPath(path));
+		const auto tlk = OpenTlk(bytes);
+		const uint32_t count = uint8_t(bytes[10]) | uint8_t(bytes[11]) << 8;
+		s.Line("{} {}", int(tlk->HasAltTLK()), count);
+		for (uint32_t i = 0; i < count; ++i) s.Line("{} {}", i, TextLine(*tlk, ieStrRef(i), STRING_FLAGS::ALLOW_ZERO));
+	}
+	{
+		Section s(file, "tags", Section::ALL);
+		core->GetTokenDictionary()["FOO"] = u"bar";
+		core->GetTokenDictionary()["ANGLE"] = u"<FOO>";
+		core->GetTokenDictionary()["ABCDEFGHIJKLMNOPQRSTUVWXYZABCDEF"] = u"32";
+		const std::vector<std::string> texts = {
+			"plain", "<FOO>", "a<foo>b", "<F O O>", "<NONE>x", "<>x", "< >x", "<ANGLE>", "a>b", "<<FOO>>", "<FOO<FOO>",
+			"<ABCDEFGHIJKLMNOPQRSTUVWXYZABCDEF>.", "<ABCDEFGHIJKLMNOPQRSTUVWXYZABCDEFG>.", "<ABCDEFGHIJKLMNOPQRSTUVWXYZABCDEFGHIJ>.",
+			"<ABCDEFGHIJKLMNOP QRSTUVWXYZABCDEF>.",
+			"[SOUND01]text", "a[b]c", "[]x", "a[b", "[", "a]b", "[<FOO>]x", "<FOO[>]x",
+			"%d", "a %d%d b", "%s", "%", "100%", "%%d", "%<FOO>", "<%d>x", "<FOO>\xC3\xA4<FOO>\n", ""
+		};
+		std::vector<TlkString> strings;
+		// the first two are not used, because 0 has no text and 1 decides about line feeds
+		for (const char* unused : { "x", "x" }) strings.push_back({ 1, "", unused });
+		for (const auto& text : texts) strings.push_back({ 1, "", text });
+		const auto tlk = OpenTlk(MakeTlk(strings));
+		for (size_t i = 0; i < texts.size(); ++i) {
+			s.Line("{} {}", Hex(texts[i]), Hex(Utf8(tlk->GetString(ieStrRef(i + 2), STRING_FLAGS::RESOLVE_TAGS))));
+		}
+	}
+	const char* samples[][2] = { { "UTF-8", "\xC3\xA4\xE4\xBD\xA0" }, { "CP1252", "\xE4\x80" }, { "GBK", "\xC4\xE3\xBA\xC3" }, { "SJIS", "\x93\xFA\x96\x7B" } };
+	for (const auto& sample : samples) {
+		core->TLKEncoding.encoding = sample[0];
+		for (bool lineFeed : { false, true }) {
+			Section s(file, fmt::format("text {}{}", sample[0], lineFeed ? " with line feeds" : ""), Section::ALL);
+			TempGame game;
+			const std::string end = lineFeed ? "\n" : "";
+			std::vector<TlkString> strings = {
+				{ 3, "ZERO", "zero" }, { 1, "", "one" }, { 5, "", "tag <FOO>" }, { 3, "Snd1", "with <FOO> sound" }, { 2, "SND2", "x" }, { 3, "SND3", "" }, { 3, "", "no name" }, { 0, "SND4", "y" }, { 1, "", sample[1] }, { 1, "", "\xFF\xFF" }, { 7, "LONGNAME", "%d<FOO>" }
+			};
+			for (auto& string : strings) {
+				if (!string.text.empty()) string.text += end;
+			}
+			strings.push_back({ 1, "", "two\n\n" });
+			const auto tlk = OpenTlk(MakeTlk(strings, 1));
+			tlk->OpenAux();
+			s.Line("{}", int(tlk->HasAltTLK()));
+			s.Line("{}", ieDword(tlk->UpdateString(ieStrRef::BIO_START, u"bio <FOO>" + Wide(end))));
+			s.Line("{}", ieDword(tlk->UpdateString(ieStrRef::INVALID, StringFromTLK(StringView(sample[1])))));
+			std::vector<uint32_t> strrefs;
+			for (size_t i = 0; i < strings.size(); ++i) strrefs.push_back(i);
+			for (uint32_t strref : { 62016U, 62017U, 450000U, 450001U, 0xFFFFFFFFU }) strrefs.push_back(strref);
+			const STRING_FLAGS options[] = {
+				STRING_FLAGS::NONE, STRING_FLAGS::RESOLVE_TAGS, STRING_FLAGS::ALLOW_ZERO, STRING_FLAGS::STRREFON,
+				Flags({ STRING_FLAGS::RESOLVE_TAGS, STRING_FLAGS::ALLOW_ZERO, STRING_FLAGS::STRREFON })
+			};
+			for (uint32_t strref : strrefs) {
+				for (int i = 0; i < 5; ++i) s.Line("{} {} {}", strref, i, TextLine(*tlk, ieStrRef(strref), options[i]));
+			}
+		}
+	}
+}
+
+// Strings only become shorter if that leaves nothing of the old one behind, see D29.
+static void CustomStrings(VectorFile& file)
+{
+	Section s(file, "custom strings", Section::ALL);
+	TempGame game;
+	const auto tlk = OpenTlk(MakeTlk({ { 1, "", "zero" }, { 1, "", "one" } }));
+	tlk->OpenAux();
+	s.Line("{} | {}", AuxFile("default.toh"), AuxFile("default.tot"));
+	Inputs in { 129 };
+	std::vector<std::pair<uint32_t, int>> known;
+	for (int i = 0; i < 150; ++i) {
+		const int choice = in.pick(0, 9);
+		uint32_t strref = 0;
+		size_t at = known.size();
+		if (choice < 2) {
+			strref = 62016 + in.pick(0, 5);
+			for (size_t j = 0; j < known.size(); ++j) {
+				if (known[j].first == strref) at = j;
+			}
+		} else if (choice < 8 && !known.empty()) {
+			at = in.pick(0, int(known.size()) - 1);
+			strref = known[at].first;
+		}
+		const int old = at < known.size() ? known[at].second : 0;
+		int size = old + in.pick(1, 900);
+		if (old > 512 && in.pick(0, 1) == 1) size = 512 * in.pick(1, (old - 1) / 512);
+		const std::string text = Letters(in, size);
+		const uint32_t result = ieDword(tlk->UpdateString(ieStrRef(strref), Wide(text)));
+		if (at < known.size()) {
+			known[at].second = size;
+		} else {
+			known.emplace_back(result, size);
+		}
+		const std::string got = Utf8(tlk->GetString(ieStrRef(result)));
+		s.Line("{} {} {} | {} | {}", result, size, size % 512 ? SizeAndHash(got) : "D30", AuxFile("default.toh"), AuxFile("default.tot"));
+		if (i % 7 == 3) s.Line("next {}", ieDword(tlk->GetNextStrRef()));
+		if (i % 10 == 9) tlk->OpenAux();
+	}
+	for (const auto& string : known) {
+		if (string.second % 512) s.Line("{} {}", string.first, SizeAndHash(Utf8(tlk->GetString(ieStrRef(string.first)))));
+	}
+}
+
+// Made with the tables of the demo.
+static Actor* actor = nullptr;
+
+// Leaves only the tables of a game, its shared ones, the names of the stats and the fixtures.
+static void UseGame(const std::string& name)
+{
+	(void) gamedata.release();
+	gamedata = std::make_unique<GameData>();
+	if (name.empty()) return;
+	const std::vector<std::string> dirs = { "gemrb/unhardcoded/" + name, "gemrb/unhardcoded/shared", "gemrb/override/shared", "gemrb/tests/resources/tables" };
+	for (const auto& dir : dirs) {
+		if (!gamedata->AddSource(RepoPath(dir), dir, PLUGIN_RESOURCE_CACHEDDIRECTORY)) exit(1);
+	}
+	core->ClearFeature(GFFlags::RULES_3ED);
+	core->ClearFeature(GFFlags::HAS_EE_EFFECTS);
+	if (name == "iwd2") core->SetFeature(GFFlags::RULES_3ED);
+	if (name.substr(name.size() - 2) == "ee") core->SetFeature(GFFlags::HAS_EE_EFFECTS);
+}
+
+static Map* SpawnMap()
+{
+	return core->GetGame()->GetMap(ResRef("ar0100"), false);
+}
+
+static std::vector<std::string> RowNames(const char* table)
+{
+	std::vector<std::string> names;
+	const AutoTable tab = gamedata->LoadTable(ResRef(table), true);
+	for (TableMgr::index_t i = 0; tab && i < tab->GetRowCount(); ++i) names.push_back(tab->GetRowName(i));
+	names.emplace_back("NONE");
+	return names;
+}
+
+static std::string Name(const ResRef& name)
+{
+	return name.IsEmpty() ? "-" : name.c_str();
+}
+
+static void Rules(VectorFile& file, const std::string& game)
+{
+	std::unique_ptr<Section> section;
+	std::string open;
+	// one section for each rule
+	auto rule = [&](const std::string& name) -> Section& {
+		if (name != open) {
+			section.reset();
+			section = std::make_unique<Section>(file, game + " " + name, 8);
+			open = name;
+		}
+		return *section;
+	};
+	TempGame temp;
+	Map* map = SpawnMap();
+	UseGame(game);
+	GameData& data = *gamedata;
+	const std::vector<std::string> races { "HUMAN", "elf", "HALFLING", "NONE" };
+
+	data.ReadItemSounds();
+	const int types = int(data.ItemSounds.size());
+	for (int type = 0; type < types; ++type) rule("swings").Line("{} {}", type, data.GetSwingCount(type));
+	for (int type = 0; type < types; ++type) {
+		for (const char* animation : { "", "1A", "2A", "3A", "4A", "XX" }) {
+			for (int column = 0; column < 10; ++column) {
+				const int target = animation[0] && animation[1] == 'A' ? types - 4 + animation[0] - '1' : type;
+				ResRef sound;
+				// C++ would read outside of the table, see D34
+				const bool outside = column >= int(data.ItemSounds[target].size());
+				if (!outside) data.GetItemSound(sound, type, AnimRef(animation), column);
+				rule("sound").Line("{} {} {} {}", type, animation, column, Name(sound));
+			}
+		}
+	}
+	for (int proficiency : { 0, 89, 90, 91, 100, 115 }) {
+		for (const auto& race : races) rule("thac0").Line("{} {} {}", proficiency, race, data.GetRacialTHAC0Bonus(proficiency, race));
+	}
+	for (const auto& race : races) rule("infravision").Line("{} {}", race, int(data.HasInfravision(race)));
+	const ieDword realClass = actor->Modified[IE_CLASS];
+	for (int cls = 1; cls < 40; ++cls) {
+		actor->Modified[IE_CLASS] = cls;
+		for (int which = 0; which < 4; ++which) rule("die").Line("{} {} {}", actor->GetActiveClass(), which, data.GetSpellAbilityDie(actor, which));
+	}
+	actor->Modified[IE_CLASS] = realClass;
+	for (int level : { 0, 1, 3, 4, 30 }) {
+		for (int cls = 0; cls < 6; ++cls) rule("trap save").Line("{} {} {}", level, cls, data.GetTrapSaveBonus(level, cls));
+	}
+	// the demo has no classes, so the class gets the names in turn
+	std::string& className = const_cast<std::string&>(actor->GetClassName(actor->GetActiveClass()));
+	actor->SetBase(IE_KIT, 0x4000);
+	for (const char* name : { "THIEF", "thief", "BLADE", "MONK", "FIGHTER", "" }) {
+		className = name;
+		rule("trap limit").Line("'{}' {}", name, data.GetTrapLimit(actor));
+	}
+	rule("trap limit").Line("no actor {}", data.GetTrapLimit(map));
+	for (int sex = 0; sex < 12; ++sex) rule("summons").Line("{} {}", sex, data.GetSummoningLimit(sex));
+	data.PreloadColors();
+	for (const auto& name : RowNames("colors")) rule("color").Line("{} {:x}", name, data.GetColor(TableMgr::key_t(name)).Packed());
+	rule("color").Line("white {:x}", data.GetColor("white").Packed());
+	for (int row = 0; row < 6; ++row) {
+		for (int column = 0; column < 10; ++column) rule("attacks").Line("{} {} {}", row, column, data.GetWeaponStyleAPRBonus(row, column));
+	}
+	for (int style = 0; style < 5; ++style) {
+		for (int stars = 0; stars < 5; ++stars) {
+			for (int bonus = 0; bonus < 8; ++bonus) rule("style").Line("{} {} {} {}", style, stars, bonus, data.GetWeaponStyleBonus(WS(style), stars, WSB(bonus)));
+		}
+	}
+	for (int bonus = 0; bonus < 4; ++bonus) {
+		for (int stars = 0; stars < 6; ++stars) rule("special").Line("{} {} {}", bonus, stars, data.GetWSpecialBonus(bonus, stars));
+	}
+	for (const char* table : { "splspec", "WILDMAG", "itemanim", "itemuse", "missing" }) {
+		std::vector<ResRef> names;
+		const bool found = data.ReadResRefTable(ResRef(table), names);
+		std::string all;
+		for (const auto& name : names) all += " " + Name(name);
+		rule("resrefs").Line("{} {}{}", table, int(found), all);
+	}
+	data.GetSpellProt(0);
+	for (const auto& entry : data.spellProt) rule("protection").Line("{} {} {}", entry.stat, entry.value, int(entry.relation));
+	for (const auto& use : data.GetItemUse()) rule("use").Line("{} {} {} {} {}", Name(use.table), use.stat, use.mcol, use.vcol, use.which);
+	for (const char* stat : { "KIT", "kit", "0x10", "12abc", "-1", "NOPE" }) rule("stat").Line("{} {}", stat, core->TranslateStat(stat));
+	const auto reputation = core->GetGame()->Reputation;
+	for (int value : { 0, 5, 10, 19, 20, 105, 200, 210, 300 }) {
+		core->GetGame()->Reputation = value;
+		for (int column = 0; column < 9; ++column) rule("reputation").Line("{} {} {}", value, column, data.GetReputationMod(column));
+	}
+	core->GetGame()->Reputation = reputation;
+	for (const char* area : { "AR0101", "ar0109", "AR0202", "AR0300", "AR9999" }) rule("area").Line("{} {}", area, data.GetAreaAlias(ResRef(area)));
+	for (const auto& name : RowNames("splspec")) rule("spell").Line("{} {}", name, data.GetSpecialSpell(name));
+	for (const auto& spell : data.GetSpecialSpells()) rule("special spell").Line("{} {} {} {}", Name(spell.resref), spell.flags, spell.amount, spell.bonus_limit);
+	for (size_t i = 0; i + 1 < RowNames("wildmag").size(); ++i) {
+		const SurgeSpell& surge = data.GetSurgeSpell(i);
+		rule("surge").Line("{} {} {}", i, Name(surge.spell), ieDword(surge.message));
+	}
+	for (int cls = 1; cls < 22; ++cls) {
+		for (int level : { 0, 1, 2, 3, 10, 11, 20, 30, 50 }) rule("fist").Line("{} {} {}", cls, level, Name(data.GetFist(cls, level)));
+	}
+	for (const char* name : { "MONK", "monk", "FIGHTER", "" }) {
+		className = name;
+		for (int bonus = 0; bonus < 4; ++bonus) {
+			for (int level : { 0, 1, 2, 3, 7, 21, 22, 23, 39, 40, 50 }) rule("monk").Line("'{}' {} {} {}", name, bonus, level, data.GetMonkBonus(bonus, level, actor));
+		}
+	}
+	for (int ability = 0; ability <= core->GetMaximumAbility(); ++ability) {
+		std::string all;
+		for (int bonus : data.GetBonusSpells(ability)) all += fmt::format(" {}", bonus);
+		rule("bonus spells").Line("{} of {}{}", ability, core->GetMaximumAbility(), all);
+	}
+	for (const char* item : { "SW1H01", "sw1h02", "BLUN01", "RING01", "NONE" }) rule("item animation").Line("{} {}", item, data.GetItemAnimation(ResRef(item)));
+	for (const auto& name : RowNames("miscrule")) rule("misc").Line("{} {}", name, data.GetMiscRule(TableMgr::key_t(name)));
+	for (const auto& name : RowNames("vcdetail")) rule("vb").Line("{} {}", name, data.GetVBData(TableMgr::key_t(name)));
+	for (int mod = 0; mod < 5; ++mod) {
+		for (int difficulty = 0; difficulty < 7; ++difficulty) rule("difficulty").Line("{} {} {}", mod, difficulty, data.GetDifficultyMod(mod, Difficulty(difficulty)));
+	}
+	for (int type = 0; type < 4; ++type) {
+		for (int level : { 0, 1, 2, 5, 6, 40 }) rule("xp").Line("{} {} {}", type, level, data.GetXPBonus(type, level));
+	}
+}
+
+// Twice, because C++ remembers that a table is missing.
+static void NoRules(VectorFile& file)
+{
+	Section s(file, "rules without tables", Section::ALL);
+	UseGame("");
+	core->SetFeature(GFFlags::RULES_3ED);
+	core->ClearFeature(GFFlags::HAS_EE_EFFECTS);
+	GameData& data = *gamedata;
+	for (int i = 0; i < 2; ++i) {
+		ResRef sound;
+		std::vector<ResRef> names;
+		s.Line("sound {}", int(data.GetItemSound(sound, 0, AnimRef(), 0)));
+		s.Line("thac0 {}", data.GetRacialTHAC0Bonus(89, "ELF"));
+		s.Line("infravision {}", int(data.HasInfravision("ELF")));
+		s.Line("die {}", data.GetSpellAbilityDie(actor, 0));
+		s.Line("trap save {}", data.GetTrapSaveBonus(3, 1));
+		s.Line("trap limit {}", data.GetTrapLimit(actor));
+		s.Line("summons {}", data.GetSummoningLimit(SEX_SUMMON));
+		s.Line("attacks {}", data.GetWeaponStyleAPRBonus(1, 1));
+		s.Line("style {}", data.GetWeaponStyleBonus(WS::TwoHanded, 1, WSB::DamageRight));
+		s.Line("special {}", data.GetWSpecialBonus(0, 1));
+		s.Line("resrefs {}", int(data.ReadResRefTable("itemanim", names)));
+		data.GetSpellProt(0);
+		s.Line("protections {}", data.spellProt.size());
+		s.Line("uses {}", data.GetItemUse().size());
+		s.Line("reputation {}", data.GetReputationMod(1));
+		s.Line("area {}", data.GetAreaAlias("AR0101"));
+		s.Line("fist {}", Name(data.GetFist(20, 1)));
+		s.Line("monk {}", data.GetMonkBonus(1, 1, actor));
+		std::string all;
+		for (int bonus : data.GetBonusSpells(18)) all += fmt::format(" {}", bonus);
+		s.Line("bonus spells{}", all);
+		s.Line("item animation {}", data.GetItemAnimation("SW1H01"));
+		s.Line("difficulty {}", data.GetDifficultyMod(0, Difficulty(1)));
+		s.Line("xp {}", data.GetXPBonus(0, 1));
+	}
+}
+
+static void EngineMessages(VectorFile& file, const std::string& game)
+{
+	Section s(file, "messages " + game, 40);
+	UseGame(game);
+	if (!DisplayMessage::SRefs.LoadTable("strings")) exit(1);
+	for (int i = 0; i < int(HCStrings::count); ++i) {
+		std::string all = fmt::format("{} {}", i, ieDword(DisplayMessage::GetStringReference(HCStrings(i))));
+		for (int specific = 0; specific < 12; ++specific) {
+			actor->SetBase(IE_SPECIFIC, specific);
+			all += fmt::format(" {}", ieDword(DisplayMessage::GetStringReference(HCStrings(i), actor)));
+		}
+		s.Line("{}", all);
+	}
+}
+
+static std::string SpawnVariable(const ResRef& context, const ieVariable& name)
+{
+	// C++ keeps up to 8 characters of the context, see D39
+	return name.IsEmpty() ? "-" : fmt::format("{:.6}:{}", context, name);
+}
+
+template<typename T>
+static std::string Dots(const T& numbers)
+{
+	std::string all;
+	for (int number : numbers) all += fmt::format("{}.", number);
+	return all;
+}
+
+// The points as SelectSpawnPoint chooses them, with -2 for no orientation.
+static std::string SpawnPoints(const IniSpawn& spawn, const CritterEntry& critter)
+{
+	std::string all;
+	const auto points = Explode<std::string, std::string>(critter.SpawnPointsDef);
+	for (size_t i = 0; i < points.size(); ++i) {
+		CritterEntry copy = critter;
+		copy.SpawnMode = 'i';
+		copy.Flags = 0;
+		copy.Orientation2 = -2;
+		copy.PointSelectVar = "IDX";
+		copy.PointSelectContext = "GLOBAL";
+		copy.SaveSelectedPoint = ieVariable();
+		copy.SaveSelectedFacing = ieVariable();
+		SetVariable(spawn.map, "IDX", i, "GLOBAL");
+		spawn.SelectSpawnPoint(copy);
+		all += fmt::format("{}:{};", Str(copy.SpawnPoint), copy.Orientation);
+	}
+	return all;
+}
+
+static void SpawnLines(Section& s, const IniSpawn& spawn, const char* title, const SpawnEntry& entry)
+{
+	s.Line("{} '{}' {} {}", title, entry.name, entry.interval, entry.critters.size());
+	for (const auto& c : entry.critters) {
+		std::string files;
+		for (const auto& name : c.CreFile) files += Name(name) + ",";
+		s.Line(" cre {} spec {} set {} name {} dialog {}", files, Dots(c.Spec), Dots(c.SetSpec), c.ScriptName.IsEmpty() ? "-" : c.ScriptName.c_str(), Name(c.Dialog));
+		s.Line(" scripts {} {} {} {} {} {} {}", Name(c.OverrideScript), Name(c.ClassScript), Name(c.RaceScript), Name(c.GeneralScript), Name(c.DefaultScript),
+		       Name(c.AreaScript), Name(c.SpecificScript));
+		s.Line(" var {} {} {} {} qty {} {} time {} flags {} counters {}", SpawnVariable(c.SpecContext, c.SpecVar), int(c.SpecVarOperator), c.SpecVarValue, c.SpecVarInc,
+		       c.TotalQuantity, c.SpawnCount, c.TimeOfDay, c.Flags, Dots(c.DeathCounters));
+		s.Line(" mode {} facing {} index {} save {} {} points {}", int(c.SpawnMode), c.Orientation2,
+		       SpawnVariable(c.PointSelectContext, c.PointSelectVar), SpawnVariable(c.SaveSelectedPointContext, c.SaveSelectedPoint),
+		       SpawnVariable(c.SaveSelectedFacingContext, c.SaveSelectedFacing), SpawnPoints(spawn, c));
+	}
+}
+
+static std::string Sorted(const std::vector<VariableSpec>& variables)
+{
+	std::vector<std::string> all;
+	for (const auto& variable : variables) all.push_back(fmt::format(" {}={}", variable.Name, variable.Value));
+	std::sort(all.begin(), all.end());
+	std::string text;
+	for (const auto& one : all) text += one;
+	return text;
+}
+
+static void SpawnFileLines(Section& s, const std::string& area, int detail)
+{
+	core->GetDictionary().Set("Detail Level", detail);
+	const IniSpawn spawn(SpawnMap(), area);
+	s.Line("nameless {} {} {} party {} {}", spawn.NamelessSpawnArea, Str(spawn.NamelessSpawnPoint), spawn.NamelessState, Name(spawn.PartySpawnArea), Str(spawn.PartySpawnPoint));
+	s.Line("vars{} locals{}", Sorted(spawn.NamelessVar), Sorted(spawn.Locals));
+	SpawnLines(s, spawn, "enter", spawn.enterspawn);
+	SpawnLines(s, spawn, "exit", spawn.exitspawn);
+	for (const auto& event : spawn.eventspawns) SpawnLines(s, spawn, "event", event);
+}
+
+// A file with a random part of the keys in spawn_keys.txt. Each of its lines has a kind of section, a key and values.
+static std::string RandomSpawnFile(Inputs& in, const std::vector<std::string>& keys)
+{
+	static const char* sections[][2] = {
+		{ "nameless", "nameless" }, { "namelessvar", "namelessvar" }, { "locals", "locals" }, { "spawn_main", "spawn_main" }, { "entry", "e1" }, { "entry", "e2" }, { "entry", "e3" }, { "critter", "c1" }, { "critter", "c2" }, { "critter", "c3" }, { "critter", "c4" }
+	};
+	std::string text;
+	for (const auto& section : sections) {
+		if (in.pick(0, 9) == 0) continue;
+		text += fmt::format("[{}]\n", section[1]);
+		const std::string kind = std::string(section[0]) + " ";
+		for (const auto& line : keys) {
+			if (line.compare(0, kind.size(), kind) != 0) continue;
+			if (in.pick(0, 2) == 0) continue;
+			const size_t equals = line.find('=');
+			std::vector<std::string> values(1);
+			for (char c : line.substr(equals + 1)) {
+				if (c == '|') {
+					values.emplace_back();
+				} else {
+					values.back() += c;
+				}
+			}
+			text += line.substr(kind.size(), equals + 1 - kind.size()) + values[in.pick(0, int(values.size()) - 1)] + "\n";
+		}
+	}
+	return text;
+}
+
+static void PrepareSpawns(const path_t& dir)
+{
+	// nothing spawns, because the entries wait for their interval, and the party stays, because it has one member
+	core->GetGame()->GameTime = 1;
+	Map* map = SpawnMap();
+	SetVariable(map, "P1", 20 << 16 | 10, "GLOBAL");
+	SetVariable(map, "P2", 0xFFFF0001, "GLOBAL");
+	SetVariable(map, "F1", 7, "GLOBAL");
+	if (!gamedata->AddSource(dir, "spawns", PLUGIN_RESOURCE_DIRECTORY)) exit(1);
+}
+
+static void Spawns(VectorFile& file)
+{
+	// the area needs a cache
+	TempGame game;
+	PrepareSpawns(RepoPath("gemrb/tests/resources/tables"));
+	for (int detail : { 0, 1, 2 }) {
+		Section s(file, fmt::format("spawn.ini {}", detail), Section::ALL);
+		SpawnFileLines(s, "spawn", detail);
+	}
+	{
+		Section s(file, "no spawn file", Section::ALL);
+		SpawnFileLines(s, "nospawn", 0);
+	}
+	std::vector<std::string> keys(1);
+	for (char c : ReadAll(RepoPath("gemrb/tests/resources/tables/spawn_keys.txt"))) {
+		if (c == '\n') {
+			keys.emplace_back();
+		} else {
+			keys.back() += c;
+		}
+	}
+	const path_t dir = game.Dir("spawns");
+	WriteAll(dir + "/rspawn.ini", "");
+	if (!gamedata->AddSource(dir, "random spawns", PLUGIN_RESOURCE_DIRECTORY)) exit(1);
+	Section s(file, "random spawns", 60);
+	Inputs in { 142 };
+	for (int i = 0; i < 300; ++i) {
+		WriteAll(dir + "/rspawn.ini", RandomSpawnFile(in, keys));
+		SpawnFileLines(s, "rspawn", in.pick(0, 2));
+	}
+}
+
+static void Tables()
+{
+	// KnownWideText changed them
+	core->TLKEncoding.widechar = false;
+	core->TLKEncoding.encoding = "UTF-8";
+	actor = gamedata->GetCreature(ResRef("protagon"));
+	if (!actor) exit(1);
+	VectorFile file("tables.txt");
+	{
+		Section s(file, "2da files", Section::ALL);
+		for (const auto& name : GameFiles(".2da")) s.Line("{} {}", name, Dump(*Parse<TableMgr>(IE_2DA_CLASS_ID, ReadAll(RepoPath(name)))));
+	}
+	{
+		Section s(file, "ids files", Section::ALL);
+		for (const auto& name : GameFiles(".ids")) s.Line("{} {}", name, Dump(*Parse<SymbolMgr>(IE_IDS_CLASS_ID, ReadAll(RepoPath(name)))));
+	}
+	{
+		Section s(file, "ini files", Section::ALL);
+		for (const auto& name : GameFiles(".ini")) s.Line("{} {}", name, Dump(*Parse<DataFileMgr>(IE_INI_CLASS_ID, ReadAll(RepoPath(name)))));
+	}
+	RandomTables(file);
+	InChild([&] { Texts(file); });
+	InChild([&] { CustomStrings(file); });
+	for (const auto& game : gameNames) {
+		if (game == "shared") continue;
+		InChild([&] { Rules(file, game); });
+		// the others have no strings.2da
+		if (game != "iwdee" && game != "pstee") InChild([&] { EngineMessages(file, game); });
+	}
+	InChild([&] { NoRules(file); });
+	InChild([&] { Spawns(file); });
+}
+
+static void KnownTables()
+{
+	VectorFile file("known_differences_tables.txt");
+	{
+		Section s(file, "bytes that are not UTF-8 (D26)", Section::ALL);
+		s.Line("{}", Hex(Parse<TableMgr>(IE_2DA_CLASS_ID, "2DA V1.0\n*\n X\nr \xE4\n")->QueryField(0, 0)));
+	}
+	{
+		Section s(file, "tables that end early (D27)", Section::ALL);
+		for (const char* bytes : { "2DA V1.0\n", "2DA V1.0\n-1\n", "2DA V1.0\n-1\n A B\n" }) {
+			const auto table = Parse<TableMgr>(IE_2DA_CLASS_ID, bytes);
+			s.Line("'{}' {} '{}'", table->QueryDefault(), table->GetColNamesCount(), table->GetColumnName(0));
+		}
+	}
+	{
+		Section s(file, "floats (D36)", Section::ALL);
+		for (const char* text : { "inf", "-infinity", "0x10" }) {
+			s.Line("{} {:x}", text, Bits(Parse<DataFileMgr>(IE_INI_CLASS_ID, fmt::format("[s]\nk={}\n", text))->GetKeyAsFloat("s", "k", 7)));
+		}
+		s.Line("nan {}", int((Bits(Parse<DataFileMgr>(IE_INI_CLASS_ID, "[s]\nk=nan\n")->GetKeyAsFloat("s", "k", 7)) & 0x7FFFFFFF) > 0x7F800000));
+	}
+	{
+		Section s(file, "a string behind the last one (D28)", Section::ALL);
+		// the text of the second string looks like an entry for its own first 5 bytes
+		const std::string entry = Number(1, 2) + std::string(8, 'S') + Number(0) + Number(0) + Number(0) + Number(5);
+		const auto tlk = OpenTlk(MakeTlk({ { 1, "", "" }, { 1, "", entry } }));
+		s.Line("{}", Utf8(tlk->GetString(ieStrRef(2))).size());
+	}
+	InChild([&] {
+		TempGame game;
+		const auto tlk = OpenTlk(MakeTlk({ { 1, "", "zero" }, { 1, "", "one" } }));
+		tlk->OpenAux();
+		const ieStrRef strref = tlk->UpdateString(ieStrRef::BIO_START, u"hello world");
+		tlk->UpdateString(strref, u"bye");
+		{
+			Section s(file, "a shorter custom string (D29)", Section::ALL);
+			s.Line("{}", Utf8(tlk->GetString(strref)));
+		}
+		{
+			Section s(file, "a custom string of 512 bytes (D30)", Section::ALL);
+			s.Line("{}", tlk->GetString(tlk->UpdateString(ieStrRef::INVALID, String(512, u'a'))).size());
+		}
+		Section s(file, "the block of a custom string (D32)", Section::ALL);
+		s.Line("'{}'", Utf8(tlk->GetStringBlock(strref).text));
+	});
+	InChild([&] {
+		Section s(file, "an unknown item type (D34)", Section::ALL);
+		UseGame("bg2");
+		gamedata->ReadItemSounds();
+		const size_t before = gamedata->ItemSounds.size();
+		ResRef sound;
+		const bool found = gamedata->GetItemSound(sound, 1000, AnimRef(), 0);
+		s.Line("{} {}", int(found), gamedata->ItemSounds.size() - before);
+	});
+	InChild([&] {
+		Section s(file, "special spells without a table (D35)", Section::ALL);
+		UseGame("");
+		for (int i = 0; i < 2; ++i) s.Line("{}", gamedata->GetSpecialSpell("SPWI110"));
+	});
+	InChild([&] {
+		Section s(file, "a spawn point that is cut off (D38)", Section::ALL);
+		TempGame game;
+		PrepareSpawns(RepoPath("gemrb/tests/resources/tables"));
+		const IniSpawn spawn(SpawnMap(), "nospawn");
+		CritterEntry critter;
+		critter.SpawnPointsDef = "[5";
+		s.Line("{}", SpawnPoints(spawn, critter));
+	});
+	InChild([&] {
+		Section s(file, "a spawn point in a variable (D39)", Section::ALL);
+		TempGame game;
+		PrepareSpawns(RepoPath("gemrb/tests/resources/tables"));
+		s.Line("{} {}", Str(CheckPointVariable(SpawnMap(), "P1", "GLOBAL")), CheckVariable(SpawnMap(), "F1", "GLOBAL"));
+		const IniSpawn spawn(SpawnMap(), "spawn");
+		// the critters are read backwards
+		const CritterEntry& preset = spawn.enterspawn.critters[1];
+		s.Line("{} {} {}", char(preset.SpawnMode), Str(preset.SpawnPoint), preset.Orientation);
+	});
+}
+
 int main(int argc, char** argv)
 {
 	if (argc != 2) {
@@ -1122,6 +1965,8 @@ int main(int argc, char** argv)
 	KnownStreams();
 	Resources();
 	KnownResources();
+	Tables();
+	KnownTables();
 	fflush(nullptr);
 	// the engine has no window to shut down in order
 	_Exit(0);

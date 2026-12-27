@@ -1,0 +1,340 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// The inputs of the vectors must stay in step with blood/e2e/Vectors.cpp.
+namespace gemrb.formats
+
+const BIOGRAPHY: u32 = 62016
+const FIRST_CUSTOM: u32 = 450000
+const NO_STRREF: u32 = 0xFFFFFFFF
+
+/// The tags that Vectors.cpp sets, and the names of a game without a protagonist.
+layer SomeTokens: Tokens {
+    fn resolve(name: str) -> Option<str> {
+        match std.text.ascii_upper_str(name) {
+            "FOO" => .Some("bar"),
+            "ANGLE" => .Some("<FOO>"),
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZABCDEF" => .Some("32"),
+            "CHARNAME" => .Some("?"),
+            _ => .None,
+        }
+    }
+}
+
+struct TlkString { kind: u16, sound: str, text: Vec<u8> }
+
+priv fn string(kind: u16, sound: str, text: str) -> TlkString {
+    TlkString { kind, sound: sound.clone(), text: std.bytes.of_str(text) }
+}
+
+priv fn make_tlk(strings: [TlkString], language: u16 = 0) -> Vec<u8> {
+    let w = gemrb.streams.Writer.new()
+    w.push_name(b"TLK V1  ", 8)
+    w.push_u16(language)
+    w.push_u32(strings.len().to_u32())
+    w.push_u32((18 + strings.len() * 26).to_u32())
+    let texts = std.bytes.Bytes.new()
+    for s in strings {
+        w.push_u16(s.kind)
+        w.push_name(std.bytes.of_str(s.sound), 8)
+        w.push_u32(0)
+        w.push_u32(0)
+        w.push_u32(texts.len().to_u32())
+        w.push_u32(s.text.len().to_u32())
+        texts.push_bytes(s.text)
+    }
+    let bytes = w.into_vec()
+    for byte in texts.view_of() { bytes.push(byte) }
+    bytes
+}
+
+/// A long text as size and hash, else as hex digits.
+priv fn text_line(line: Line) -> str {
+    let bytes = std.bytes.of_str(line.text)
+    let text = if bytes.len() > 200 { size_and_hash(bytes) } else { hex(bytes) }
+    "$text ${name_of(line.sound)} ${digit(line.plays)}"
+}
+
+test "T127 the TLK files of the repository" {
+    provide { std.sys.Host, gemrb.strings.Iconv, SomeTokens } {
+        for (path, count, lines) in [("demo/dialog.tlk", 115u32, 116u64), ("gemrb/tests/minimal/dialog.tlk", 0, 1)] {
+            let tlk = Tlk.parse(std.sys.Fs.read(path)?)?
+            assert tlk.count() == count && tlk.language() == 0
+            assert tlk.entry(count).is_none() && tlk.entry(NO_STRREF).is_none()
+            let v = gemrb.testkit.Vectors.new(std.u64.MAX)
+            v.line("${tlk.language()} $count")
+            if count > 0 {
+                let .Some(first) = tlk.entry(0) else { fail std.NotFound {} }
+                let .Some(greeting) = tlk.entry(110) else { fail std.NotFound {} }
+                assert first.kind == 1 && first.sound.is_empty() && first.text.len() == 76
+                assert greeting.kind == 2 && name_of(greeting.sound) == "greeting" && greeting.text == b"Greetings."
+            }
+            let strings = Strings.new(move tlk, "UTF-8")
+            for i in 0..count { v.line("$i ${text_line(strings.line(i, .{ allow_zero: true }))}") }
+            v.assert_equal(FILE, path)?
+            assert gemrb.testkit.section_lines(FILE, path)?.len() == lines
+            // D28
+            let behind = strings.line(count, .{ allow_zero: true })
+            assert behind.text == "" && behind.sound.is_empty() && !behind.plays
+        }
+    }
+}
+
+priv fn is_bad(bytes: [u8]) -> bool {
+    let parsed = try Tlk.parse(bytes.to_vec())
+    parsed.is_err()
+}
+
+test "T128 damaged TLK files" {
+    let good = make_tlk([string(1, "", "zero"), string(3, "SOUND", "one"), string(1, "", "two")])
+    assert good.len() == 18 + 3 * 26 + 10
+    assert !is_bad(good)
+    assert is_bad([])
+    let other = good.clone()
+    other[4] = 'W'
+    assert is_bad(other)
+    for size in [7u64, 8, 17] { assert is_bad(good[..size]) }
+    // a header is enough
+    assert !is_bad(good[..18])
+    let many = good.clone()
+    // 449999 and 450000 strings
+    many[10] = 0xCF
+    many[11] = 0xDD
+    many[12] = 6
+    assert !is_bad(many)
+    many[10] = 0xD0
+    assert is_bad(many)
+
+    let cut = Tlk.parse(good[..18 + 26 + 25].to_vec())?
+    assert cut.entry(1).is_none() && cut.entry(2).is_none()
+    // the last text has one byte less, and then its offset is far behind the file
+    let short = Tlk.parse(good[..good.len() - 1].to_vec())?
+    assert short.entry(2).is_none()
+    let .Some(entry) = short.entry(1) else { fail std.NotFound {} }
+    assert entry.text == b"one" && name_of(entry.sound) == "SOUND"
+    for i in 18u64 + 26 + 18..18 + 26 + 22 { good[i] = 0xFF }
+    let far = Tlk.parse(move good)?
+    assert far.entry(1).is_none()
+    let .Some(last) = far.entry(2) else { fail std.NotFound {} }
+    assert last.text == b"two"
+}
+
+test "T129 changes give the files of C++" {
+    provide { std.sys.Host, std.Log.Null } {
+        let v = gemrb.testkit.Vectors.new(std.u64.MAX)
+        let custom = CustomStrings.new()
+        v.line("${size_and_hash(custom.toh())} | ${size_and_hash(custom.tot())}")
+        let inputs = gemrb.testkit.Inputs.new(129)
+        let known: Vec<(u32, i32)> = []
+        for i in 0..150 {
+            let choice = inputs.pick(0, 9)
+            let strref: u32 = 0
+            let position = known.len()
+            if choice < 2 {
+                strref = BIOGRAPHY + inputs.pick(0, 5).to_u32()
+                for j in 0..known.len() { if known[j].0 == strref { position = j } }
+            } else {
+                if choice < 8 && !known.is_empty() {
+                    position = inputs.pick(0, known.len().to_i32() - 1).to_u64()
+                    strref = known[position].0
+                }
+            }
+            let old = if position < known.len() { known[position].1 } else { 0 }
+            let size = old + inputs.pick(1, 900)
+            if old > 512 && inputs.pick(0, 1) == 1 { size = 512 * inputs.pick(1, (old - 1) / 512) }
+            let text: Vec<u8> = []
+            for _ in 0..size { text.push((97 + inputs.pick(0, 25)).to_u8()) }
+            let result = custom.update(strref, text)
+            if position < known.len() { known[position] = (result, size) } else { known.push((result, size)) }
+            assert custom.get(result) == .Some(text.clone())
+            let shown = if size % 512 == 0 { "D30" } else { size_and_hash(custom.get(result) ?? []) }
+            v.line("$result $size $shown | ${size_and_hash(custom.toh())} | ${size_and_hash(custom.tot())}")
+            if i % 7 == 3 { v.line("next ${custom.next_strref()}") }
+            if i % 10 == 9 { custom = CustomStrings.parse(custom.toh().to_vec(), custom.tot().to_vec())? }
+        }
+        for (strref, size) in known {
+            if size % 512 != 0 { v.line("$strref ${size_and_hash(custom.get(strref) ?? [])}") }
+        }
+        v.assert_equal(FILE, "custom strings")?
+    }
+}
+
+/// A text of the size that differs for each seed.
+priv fn filled(size: u64, seed: u64) -> Vec<u8> {
+    let bytes: Vec<u8> = []
+    for i in 0..size { bytes.push((97 + (i + seed) % 26).to_u8()) }
+    bytes
+}
+
+test "T130 shorter, longer and full strings" {
+    let sizes = [0u64, 1, 511, 512, 513, 1024, 65535, 65536]
+    provide { std.Log.Null } {
+        let custom = CustomStrings.new()
+        let neighbor = filled(700, 3)
+        let before = custom.update(BIOGRAPHY, neighbor)
+        let strref = custom.update(0, b"x")
+        let after = custom.update(0, neighbor)
+        assert before == BIOGRAPHY && strref == FIRST_CUSTOM && after == FIRST_CUSTOM + 1
+        let seed: u64 = 0
+        let largest: u64 = 0
+        for round in 0..2 {
+            for old in sizes {
+                for new in sizes {
+                    for size in [old, new] {
+                        seed += 1
+                        let text = filled(size, seed)
+                        assert custom.update(strref, text) == strref
+                        custom = CustomStrings.parse(custom.toh().to_vec(), custom.tot().to_vec())?
+                        assert custom.get(strref) == .Some(filled(std.num.min(size, 65535), seed))
+                        assert custom.get(before) == .Some(neighbor.clone()) && custom.get(after) == .Some(neighbor.clone())
+                        assert custom.tot().len() % 524 == 0
+                    }
+                }
+            }
+            // in the second round all segments come from the free ones
+            if round == 0 { largest = custom.tot().len() }
+        }
+        assert custom.tot().len() == largest
+        assert custom.get(FIRST_CUSTOM + 2).is_none()
+    }
+}
+
+test "T131 damaged custom strings" {
+    provide { std.sys.Stdio.Capture, gemrb.log.Stdout(.Warning) } {
+        let good = CustomStrings.new()
+        let long = filled(1500, 0)
+        let first = good.update(0, long)
+        let second = good.update(0, b"second")
+        let toh = good.toh().to_vec()
+        let tot = good.tot().to_vec()
+        assert toh.len() == 20 + 2 * 28 && tot.len() == 4 * 524
+
+        let signature = toh.clone()
+        signature[0] = 'X'
+        let refused = try CustomStrings.parse(signature, tot)
+        assert refused.is_err()
+
+        let defective = CustomStrings.parse(toh, tot[..tot.len() - 1].to_vec())?
+        assert defective.get(first).is_none() && defective.get(second).is_none()
+        assert defective.tot().is_empty()
+        assert defective.toh() == CustomStrings.new().toh()
+        let log = std.sys.Stdio.Capture.stdout_text()?.lines()
+        assert log.len() == 1 && log[0].contains("/ERROR]: ")
+        // it can be used as a new one
+        assert defective.update(0, b"new") == FIRST_CUSTOM
+        assert defective.get(FIRST_CUSTOM) == .Some(b"new".to_vec())
+
+        let cut = CustomStrings.parse(toh[..20 + 28 + 27].to_vec(), tot)?
+        assert cut.get(first) == .Some(long.clone()) && cut.get(second).is_none()
+
+        // the next segment of the first one is itself, and then behind the file
+        for next in [[0u8, 0, 0, 0], [0, 0, 1, 0], [0xF0, 0xFF, 0xFF, 0xFF]] {
+            let broken = tot.clone()
+            for i in 0u64..4 { broken[520 + i] = next[i] }
+            let custom = CustomStrings.parse(toh, broken)?
+            assert (custom.get(first) ?? []).is_empty()
+            assert custom.get(second) == .Some(b"second".to_vec())
+        }
+        // the first segment is behind the file
+        let lost = toh.clone()
+        lost[20 + 24 + 2] = 1
+        let custom = CustomStrings.parse(lost, tot)?
+        assert (custom.get(first) ?? []).is_empty()
+    }
+}
+
+test "T132 tags and directives" {
+    provide { std.sys.Host, SomeTokens } {
+        let rows = gemrb.testkit.section_lines(FILE, "tags")?
+        assert rows.len() == 33
+        for row in rows {
+            let columns = row.split(" ")
+            let text = if columns[0] == "-" { "" } else { std.text.from_utf8(std.text.from_hex(columns[0])?)? }
+            std.test.assert_eq_str("the text $text", hex(std.bytes.of_str(resolve_tags(text))), columns[1])
+        }
+        // D33
+        assert resolve_tags("a<FOO") == "abar"
+        assert resolve_tags("a<NONE") == "a"
+        assert resolve_tags("a<") == "a"
+    }
+}
+
+test "T133 options of a text" {
+    let samples: [(str, str, [u8]); 4] = [
+        ("UTF-8", "ä你", b"\xC3\xA4\xE4\xBD\xA0"), ("CP1252", "ä€", b"\xE4\x80"), ("GBK", "你好", b"\xC4\xE3\xBA\xC3"),
+        ("SJIS", "日本", b"\x93\xFA\x96\x7B"),
+    ]
+    provide { std.sys.Host, gemrb.strings.Iconv, SomeTokens } {
+        for (encoding, text, bytes) in samples {
+            for line_feed in [false, true] {
+                let strings: Vec<TlkString> = [
+                    string(3, "ZERO", "zero"), string(1, "", "one"), string(5, "", "tag <FOO>"), string(3, "Snd1", "with <FOO> sound"),
+                    string(2, "SND2", "x"), string(3, "SND3", ""), string(3, "", "no name"), string(0, "SND4", "y"),
+                    TlkString { kind: 1, sound: "", text: bytes.to_vec() }, TlkString { kind: 1, sound: "", text: b"\xFF\xFF".to_vec() },
+                    string(7, "LONGNAME", "%d<FOO>"),
+                ]
+                if line_feed { for s in mut strings { if !s.text.is_empty() { s.text.push('\n') } } }
+                strings.push(string(1, "", "two\n\n"))
+                let count = strings.len().to_u32()
+                let tlk = Tlk.parse(make_tlk(strings, 1))?
+                let v = gemrb.testkit.Vectors.new(std.u64.MAX)
+                v.line("${tlk.language()}")
+                let all = Strings.new(move tlk, encoding)
+                all.custom = .Some(CustomStrings.new())
+                let end = if line_feed { "\n" } else { "" }
+                v.line("${all.update(BIOGRAPHY, "bio <FOO>$end") ?? 0}")
+                v.line("${all.update(NO_STRREF, text) ?? 0}")
+                let strrefs = [i for i in 0..count]
+                for strref in [BIOGRAPHY, BIOGRAPHY + 1, FIRST_CUSTOM, FIRST_CUSTOM + 1, NO_STRREF] { strrefs.push(strref) }
+                for strref in strrefs {
+                    let options: [LineOptions; 5] = [
+                        .{}, .{ resolve_tags: true }, .{ allow_zero: true }, .{ show_strref: true },
+                        .{ resolve_tags: true, allow_zero: true, show_strref: true },
+                    ]
+                    for i in 0u64..5 { v.line("$strref $i ${text_line(all.line(strref, options[i]))}") }
+                }
+                v.assert_equal(FILE, "text $encoding${if line_feed { " with line feeds" } else { "" }}")?
+                // D28
+                assert all.line(count, .{ show_strref: true }).sound.is_empty()
+            }
+        }
+    }
+}
+
+test "T133 a game without custom strings" {
+    provide { gemrb.strings.Iconv, SomeTokens } {
+        let strings = Strings.new(Tlk.parse(make_tlk([string(1, "", "zero"), string(1, "", "one")]))?, "UTF-8")
+        assert strings.update(BIOGRAPHY, "text") == .None
+        assert strings.line(BIOGRAPHY, .{}).text == ""
+        assert strings.line(FIRST_CUSTOM, .{ show_strref: true }).text == "450000: "
+    }
+}
+
+test "T134 known differences of strings" {
+    provide { std.sys.Host, std.Log.Null, gemrb.strings.Iconv, SomeTokens } {
+        cpp_rows("a string behind the last one (D28)", ["5"])?
+        let ghost = gemrb.streams.Writer.new()
+        ghost.push_u16(1)
+        ghost.push_name(b"SSSSSSSS", 8)
+        for number in [0u32, 0, 0, 5] { ghost.push_u32(number) }
+        let strings = Strings.new(Tlk.parse(make_tlk([string(1, "", ""), TlkString { kind: 1, sound: "", text: ghost.into_vec() }]))?, "UTF-8")
+        let line = strings.line(2, .{})
+        assert line.text == "" && line.sound.is_empty()
+
+        cpp_rows("a shorter custom string (D29)", ["byelo world"])?
+        strings.custom = .Some(CustomStrings.new())
+        assert strings.update(BIOGRAPHY, "hello world") == .Some(BIOGRAPHY)
+        assert strings.update(BIOGRAPHY, "bye") == .Some(BIOGRAPHY)
+        assert strings.line(BIOGRAPHY, .{}).text == "bye"
+
+        cpp_rows("a custom string of 512 bytes (D30)", ["511"])?
+        let full = std.text.from_utf8(filled(512, 0))?
+        let strref = strings.update(NO_STRREF, full) ?? 0
+        assert strings.line(strref, .{}).text == full
+
+        // the only text of a line is its complete one
+        cpp_rows("the block of a custom string (D32)", ["''"])?
+        assert strings.line(BIOGRAPHY, .{}).text == "bye"
+    }
+}

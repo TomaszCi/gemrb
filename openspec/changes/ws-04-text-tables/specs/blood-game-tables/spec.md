@@ -28,8 +28,8 @@
 
 #### Scenario: T139 Known differences of rules
 - **GIVEN** the rows of `known_differences_tables.txt`
-- **WHEN** a Blood test makes the same calls, and those of D34 and D37 that C++ does not define
-- **THEN** the rows hold the C++ results of D35, and Blood gives those of the table in `proposal.md`
+- **WHEN** a Blood test makes the same calls, and those of D37 that C++ does not define
+- **THEN** the rows hold the C++ results of D34 and D35, and Blood gives those of the table in `proposal.md`
 
 ### Requirement: R47 Messages of the engine
 `Messages` SHALL give the string numbers of `strings.2da`, with the variants of PST for the character that speaks.
@@ -55,4 +55,4 @@
 #### Scenario: T143 Malformed values and no file
 - **GIVEN** variables shorter than their context, `spec = [`, and spawn points that are cut off, and an area without a file
 - **WHEN** a Blood test reads them
-- **THEN** the results are those of D38, malformed points are logged as errors, and without a file only the area of the death place is set
+- **THEN** the rows hold the C++ results of D38 and D39, Blood gives those of the table in `proposal.md`, malformed points are logged as errors, and without a file only the area of the death place is set
