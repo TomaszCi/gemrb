@@ -15,7 +15,7 @@
 
 ## Design notes (see [01-strategy.md](01-strategy.md#ui-kit-mapping))
 
-- WS-09 uses SDL2 instead of `ui`, which the user approved (see [01-strategy.md](01-strategy.md#deviation-sdl2-instead-of-ui)).
+- WS-09 uses SDL2 instead of `ui`, which the user approved; `ui` stays open and needs more tests (see [01-strategy.md](01-strategy.md#deviation-sdl2-instead-of-ui)).
   So windows are drawn on a `gemrb.host.Surface`, and input comes from `gemrb.host.Events`.
 - Immediate-mode style: each frame is drawn from GUI state; GemRB's retained `Window`/`Control` objects become plain data
   (`WindowState`, `ControlState`) owned by `Gui`.

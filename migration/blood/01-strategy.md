@@ -84,21 +84,29 @@ C++ tree, the plugin system and Python are removed.
 
 ## Deviation: SDL2 instead of `ui`
 
-The user approved this on 2026-12-27. WS-09 found that `ui` 0.0.23 cannot be the host on Linux:
+The user approved SDL2 for WS-09 on 2026-12-27. **The use of `ui` stays open** and needs more tests.
+`Host` is a small service, so a layer for `ui` can replace SDL2 later.
 
-- Blood compiles the C code of fetched packages with `-fno-gnu-inline-asm`, but `ui` uses inline
-  assembly where the headers of the desktop are installed, so the link fails.
-- Its code for X11 and Wayland drops the right and middle button, all releases of keys, the
-  horizontal wheel and touch. It has no gamepads.
-- `v.canvas` draws no images and only a few hundred shapes, and `gpu` has no driver.
+State of `ui` 0.0.23 on Linux:
 
-`gemrb.host` binds SDL2 and draws in memory. `Host` is a small service, so a layer for `ui` can
-replace SDL2 later. If the user refuses, only that layer has to be written again.
+| Capability | Result | How it was checked |
+|---|---|---|
+| Build a program with `ui` | fails: Blood compiles the C code of packages without inline assembly, which `ui` uses to name its libraries | run |
+| Open a window, show a frame of the game with `v.image`, exact pixels, time per frame | unknown, a probe is written but does not build | not run |
+| Mouse | left button, moves and vertical wheel; other buttons and the horizontal wheel are dropped | read (X11, Wayland) |
+| Keys | presses and repeats; releases do not reach the program | read (X11, Wayland) |
+| Touch, gamepad | no code for them | read |
+| Images | `Window.upload_image`, `replace_image` and `v.image` exist; `upload_external` does nothing on Linux | read |
+| `v.canvas` | no images, at most 256 strokes and 128 triangles per canvas | read |
+| `gpu` package | only the simulated layer `Gpu.Sim` | read |
+| `ui.kit` controls, text and fonts, full screen, pointer grab, clipboard, text input, macOS and Windows | unknown | not tested |
+
+Next: get the probe to build, then run it, then test input in a real window, then `ui.kit` for the engine-own windows.
 
 ## UI kit mapping
 
-This section was written for `ui`. With SDL2, game windows and the area viewport are drawn on a
-`gemrb.host.Surface`, and WS-10 has to decide how the engine-own windows are made.
+This section was written for `ui`. With SDL2 as the host, game windows and the area viewport are drawn on a
+`gemrb.host.Surface`, and WS-10 has to decide how the engine-own windows are made; `ui.kit` stays an option.
 
 The Infinity Engine GUI is art: MOS backgrounds, BAM button frames, BAM/TTF
 fonts, positions from CHU files. Drawing it with stock `ui.kit` controls would
