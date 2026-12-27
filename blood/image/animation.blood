@@ -1,0 +1,130 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace gemrb.image
+
+pub const DEFAULT_FPS: f32 = 15.0
+
+@derive(Copy)
+pub struct Frame {
+    pub sprite: u32
+    pub bounds: gemrb.geom.Region
+    pub mirror_x: bool = false
+    pub mirror_y: bool = false
+}
+
+pub struct Animation {
+    priv frames: Vec<Option<Frame>>
+    priv index: u64
+    priv start: u64 = 0
+    priv last: u64 = 0
+    priv paused: bool = false
+    pub area: gemrb.geom.Region
+    pub fps: f32
+    pub active: bool = true
+    pub once: bool = false
+    pub reversed: bool = false
+    pub pausable: bool = false
+    pub end_reached: bool = false
+}
+
+pub fn Animation.new(move frames: Vec<Option<Frame>>, fps: f32, mut rng: gemrb.rng.Rng) -> Animation
+    requires frames.len() > 0
+{
+    let index = rng.between_u64(0, frames.len() - 1) ?? 0
+    let area = gemrb.geom.Region.new(0, 0, 0, 0)
+    for entry in frames {
+        let .Some(f) = entry else { continue }
+        let b = f.bounds
+        area.expand_to_region(gemrb.geom.Region.new(-b.x, -b.y, b.w, b.h))
+    }
+    Animation { frames, index, fps, area }
+}
+
+pub fn Animation.frame_count(a: Animation) -> u64 { a.frames.len() }
+pub fn Animation.frame_index(a: Animation) -> u64 { a.index }
+pub fn Animation.is_active(a: Animation) -> bool { !a.paused }
+pub fn Animation.frame(a: Animation, index: u64) -> Option<Frame> { a.frames.get(index) ?? .None }
+
+pub fn Animation.current_frame(a: Animation) -> Option<Frame> {
+    a.frame(if a.reversed { a.frame_count() - a.index - 1 } else { a.index })
+}
+
+pub fn Animation.set_frame(mut a: Animation, index: u64) {
+    if index < a.frame_count() { a.index = index }
+    a.start = 0
+    a.end_reached = false
+}
+
+priv fn inactive() -> Option<Frame> needs { std.Log } {
+    gemrb.log.message("Animation", "Frame fetched while animation is inactive")
+    .None
+}
+
+pub fn Animation.last_frame(mut a: Animation, now: u64, frozen: bool) -> Option<Frame> needs { std.Log } {
+    if !a.active { return inactive() }
+    a.start = if !a.pausable { now } else if frozen { a.last } else { std.u64.wrapping_sub(now, a.last) }
+    a.current_frame()
+}
+
+pub fn Animation.next_frame(mut a: Animation, now: u64, frozen: bool) -> Option<Frame> needs { std.Log } {
+    if !a.active { return inactive() }
+    let frame = a.current_frame()
+    if a.once && a.end_reached { return frame }
+    if a.pausable && frozen {
+        a.paused = true
+    } else {
+        if a.pausable && a.paused {
+            a.paused = false
+            a.start = std.u64.wrapping_add(a.start, std.u64.wrapping_sub(now, a.last))
+        }
+        a.last = now
+    }
+    if a.start == 0 { a.start = a.last }
+    if !(a.fps > 0.0) { return frame }
+    let duration: f32 = 1000.0 / a.fps
+    if duration >= std.u64.MAX.to_f32() { return frame }
+    let elapsed = std.u64.wrapping_sub(a.last, a.start)
+    let steps = elapsed / std.num.max(1, duration.to_u64())
+    if steps == 0 { return frame }
+    a.start = a.last
+    let count = a.frame_count()
+    if a.once && steps >= count - a.index {
+        a.index = count - 1
+        a.end_reached = true
+    } else {
+        a.index = (a.index + steps % count) % count
+    }
+    frame
+}
+
+pub fn Animation.synced_next_frame(mut a: Animation, master: Animation) -> Option<Frame> needs { std.Log } {
+    if !a.active { return inactive() }
+    let frame = a.current_frame()
+    a.start = master.start
+    a.last = master.last
+    a.paused = master.paused
+    a.end_reached = master.end_reached
+    a.index = master.index % a.frame_count()
+    frame
+}
+
+pub fn Animation.mirror(mut a: Animation, x: bool, y: bool) {
+    for i in 0..a.frames.len() {
+        let .Some(f) = a.frames[i] else { continue }
+        if x {
+            f.mirror_x = !f.mirror_x
+            f.bounds.x = f.bounds.w - f.bounds.x
+        }
+        if y {
+            f.mirror_y = !f.mirror_y
+            f.bounds.y = f.bounds.h - f.bounds.y
+        }
+        a.frames[i] = .Some(f)
+    }
+    if x { a.area.x = -a.area.w - a.area.x }
+    if y { a.area.y = -a.area.h - a.area.y }
+}
+
+pub fn Animation.add_area(mut a: Animation, other: Animation) { a.area.expand_to_region(other.area) }

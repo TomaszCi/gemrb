@@ -241,3 +241,43 @@ where two engines diverge:
 - `G` lines list only variables that changed. The scope is `GLOBAL`, `KAPUTZ` or an area.
 - `q` lists `<action id>:<hash of the parameters>`, with `*` before the current action.
 - All hashes are 64 bit FNV-1a over little-endian values, as in `gemrb.testkit`.
+
+## Images
+
+Use `gemrb.image` for pixels without a video driver. A sprite owns its pixels and palette.
+Keep the resource open while using a `TileSet`. A `Pvrz` keeps its own DXT blocks.
+An animation holds sprite numbers, so keep its BAM or tile set for drawing.
+BMP, PNG, MOS, PLT and PVRZ use the `image` default limit of 32 million pixels.
+BAM allows up to 67,108,864 pixels across all frames. Compressed game files
+can expand to at most 256 MiB.
+
+| C++ | Blood |
+|---|---|
+| `Color`, `Palette` | `Color`, `Palette` and its content hash `version()` |
+| `Sprite2D`, `PixelFormat`, `PixelFormatIterator` | `Sprite.indexed`, `Sprite.rgba`, `pixel`, `indices` and `to_rgba` |
+| `SpriteSheet` | `SpriteSheet.add` and `region` |
+| Shaders of `Pixels.h` | `tint`, `greyscale`, `sepia`, `blend` and the other blend functions |
+| `ImageMgr`, `ImageFactory`, `GameData::GetPalette` | `load_image` and `load_palette` through `Resources` |
+| `BMPImporter`, `BMPWriter`, `ImageWriter` | `decode_bmp`, `bmp_palette`, `encode_bmp` |
+| `PNGImporter`, `MOSImporter`, `PVRZImporter` | `decode_png`, `decode_mos`, `Pvrz.open` and `region` |
+| `TISImporter`, `TileSetMgr` | `TileSet.open`, `tile` and `animation` |
+| `PLTImporter`, `PalettedImageMgr` | `Plt.open` and `sprite` |
+| `BAMImporter`, `AnimationMgr`, `AnimationFactory`, `RLE.h` | `decode_bam` expands runs and returns a `Bam` with frames and cycles |
+| `Animation`, `Animation::frame_t` | `Animation` and `Frame`. The caller supplies milliseconds, pause state, rate and random generator. |
+
+| Id | C++ behaviour | Blood behaviour |
+|---|---|---|
+| D50 | a BMP with a color table shorter than its depth allows takes the bytes behind the table as colors | the missing colors are opaque black |
+| D51 | rows of a 4 bit BMP are one byte short if its width is odd, which shifts the rows of some widths | the pixels are right |
+| D52 | a 32 bit BMP without masks has red and blue swapped | the colors are right |
+| D53 | a BMP with 16 bits gives no sprite, a negative height is used as a size, and masks that are not whole bytes give wrong colors | it is refused |
+| D54 | a gray PNG, with or without alpha, gives undefined pixels | it is read as gray |
+| D55 | a PNG with a palette and less than 8 bits gives packed bytes as pixels | the pixels are right |
+| D56 | a PVRZ whose width is not a multiple of 4 is read with rows of blocks that are too short | the pixels are right |
+| D57 | a MOS V2 or BAM V2 whose PVRZ page is missing crashes | it is logged, and the block stays transparent, as in TIS files |
+| D58 | truncated files and out-of-bounds tables, blocks or tiles give undefined results | the decoder rejects the file, except that a truncated BAM frame or TIS tile goes missing individually |
+| D59 | a BAM cycle with a frame number that does not exist reads outside of the frames | this frame is missing |
+| D60 | a PLT pixel with a color area above 7 reads outside of the palettes | the file is refused |
+| D61 | a frame rate of 0 or above 1000 divides by zero | 0 stands still, above 1000 is one frame per millisecond |
+| D62 | an animation that is not drawn for more than 65535 frames continues at a wrong frame | the frame is right |
+| D63 | mirroring an animation of true color sprites, as those of BAM V2, crashes | it is mirrored |

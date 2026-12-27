@@ -1,0 +1,130 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace gemrb.image
+
+priv struct Bitmap {
+    bounds: gemrb.geom.Region
+    depth: u16
+    alpha: bool
+    channels: [u64; 4]
+    colors: Vec<Color>
+}
+
+priv fn bmp_header(mut r: gemrb.streams.Reader) -> Bitmap fails { gemrb.streams.OutOfBounds } {
+    if !r.read(2)?.eq(b"BM") { fail gemrb.streams.OutOfBounds {} }
+    r.seek(10)?
+    let data = r.read_u32()?.to_u64()
+    let header = r.read_u32()?.to_u64()
+    if header < 40 || data < header + 14 || data > r.size() { fail gemrb.streams.OutOfBounds {} }
+    let bounds = dimensions(r.read_i32()?, r.read_i32()?)?
+    if r.read_u16()? != 1 { fail gemrb.streams.OutOfBounds {} }
+    let depth = r.read_u16()?
+    if depth != 4 && depth != 8 && depth != 24 && depth != 32 { fail gemrb.streams.OutOfBounds {} }
+    let compression = r.read_u32()?
+    let alpha = header == 56 || header == 124
+    let channels: [u64; 4] = [2, 1, 0, 3]
+    if compression == 3 && alpha && depth == 32 {
+        r.seek(54)?
+        let used: u32 = 0
+        for i in 0u64..4 {
+            let mask = r.read_u32()?
+            if used & mask != 0 { fail gemrb.streams.OutOfBounds {} }
+            used = used | mask
+            channels[i] = match mask {
+                255 => 0,
+                0xff00 => 1,
+                0xff0000 => 2,
+                0xff000000 => 3,
+                0 if i == 3 => 4,
+                _ => fail gemrb.streams.OutOfBounds {},
+            }
+        }
+    } else if compression != 0 { fail gemrb.streams.OutOfBounds {} }
+    let colors: Vec<Color> = []
+    if depth <= 8 {
+        r.seek(46)?
+        let used = r.read_u32()?.to_u64()
+        let count: u64 = if depth == 4 { 16 } else { 256 }
+        if used > count { fail gemrb.streams.OutOfBounds {} }
+        r.seek(header + 14)?
+        let available = (data - r.position()) / 4
+        let n = if used == 0 { std.num.min(count, available) } else { used }
+        if n > available { fail gemrb.streams.OutOfBounds {} }
+        let table = r.read(n * 4)?
+        colors = Vec.filled(count, Color { r: 0, g: 0, b: 0, a: 255 })
+        for i in 0..n { colors[i] = bgra(table, i * 4) }
+    }
+    r.seek(data)?
+    Bitmap { bounds, depth, alpha, channels, colors }
+}
+
+pub fn bmp_palette(reader: gemrb.streams.Reader) -> Option<Palette> fails { BadImage } {
+    let r = reader
+    let bmp = bmp_header(mut r) catch { _ => fail BadImage {} }
+    if bmp.colors.is_empty() { return .None }
+    let colors = [bmp.colors[i % bmp.colors.len()] for i in 0u64..256]
+    for c in mut colors { c.a = 255 }
+    .Some(Palette.from_colors(colors))
+}
+
+pub fn decode_bmp(reader: gemrb.streams.Reader) -> Sprite fails { BadImage } {
+    let r = reader
+    let bmp = bmp_header(mut r) catch { _ => fail BadImage {} }
+    let w = bmp.bounds.w.to_u64()
+    let h = bmp.bounds.h.to_u64()
+    let stride = (w * bmp.depth.to_u64() + 31) / 32 * 4
+    let data = r.read(stride * h) catch { _ => fail BadImage {} }
+    let pixels = std.Vec.zeroed_u8(w * h * if bmp.depth <= 8 { 1 } else { 4 })
+    let ch = bmp.channels
+    for y in 0..h {
+        let row = (h - y - 1) * stride
+        for x in 0..w {
+            let i = y * w + x
+            if bmp.depth == 4 {
+                let pair = data[row + x / 2]
+                pixels[i] = if x % 2 == 0 { pair >> 4 } else { pair & 15 }
+            } else if bmp.depth == 8 {
+                pixels[i] = data[row + x]
+            } else {
+                let j = row + x * (bmp.depth.to_u64() / 8)
+                let c = Color { r: data[j + ch[0]], g: data[j + ch[1]], b: data[j + ch[2]], a: 255 }
+                if bmp.alpha && bmp.depth == 32 {
+                    c.a = if ch[3] == 4 { 0 } else { data[j + ch[3]] }
+                } else if !bmp.alpha && c == GREEN { c.a = 0 }
+                write_color(c, mut pixels, i * 4)
+            }
+        }
+    }
+    if bmp.depth > 8 { return Sprite.rgba(bmp.bounds, move pixels) }
+    let key: Option<u8> = if bmp.colors[0] == GREEN { .Some(0) } else { .None }
+    Sprite.indexed(bmp.bounds, move pixels, Palette.from_colors(bmp.colors), key)
+}
+
+pub fn encode_bmp(sprite: Sprite) -> Vec<u8> {
+    let w = sprite.bounds.w
+    let h = sprite.bounds.h
+    let stride = (w.to_u64() * 3 + 3) / 4 * 4
+    let out = gemrb.streams.Writer.new()
+    out.push_name(b"BM", 2)
+    out.push_u32((54 + stride * h.to_u64()).to_u32())
+    out.push_u32(0)
+    out.push_u32(54)
+    out.push_u32(40)
+    out.push_u32(w.to_u32())
+    out.push_u32(h.to_u32())
+    out.push_u16(1)
+    out.push_u16(24)
+    out.push_filling(24)
+    for y in 0..h {
+        for x in 0..w {
+            let c = sprite.pixel(gemrb.geom.Point.new(x, h - 1 - y))
+            out.push_u8(c.b)
+            out.push_u8(c.g)
+            out.push_u8(c.r)
+        }
+        out.push_filling(stride - 3 * w.to_u64())
+    }
+    out.into_vec()
+}

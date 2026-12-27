@@ -1,0 +1,132 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace gemrb.image
+
+@derive(Copy)
+priv struct Cycle { first: u64, count: u64 }
+
+pub struct Bam {
+    priv frames: Vec<Option<Sprite>>
+    priv cycles: Vec<Cycle>
+    priv lookup: Vec<u16>
+}
+
+pub fn Bam.frame_count(b: Bam) -> u64 { b.frames.len() }
+pub fn Bam.cycle_count(b: Bam) -> u64 { b.cycles.len() }
+
+pub fn Bam.cycle_size(b: Bam, cycle: u64) -> u64 {
+    if cycle < b.cycles.len() { b.cycles[cycle].count } else { 0 }
+}
+
+pub fn Bam.frame_at(b: Bam, index: u64) -> Option<view Sprite> {
+    if index < b.frames.len() && b.frames[index] is .Some(s) { .Some(s) } else { .None }
+}
+
+priv fn Bam.number(b: Bam, at: u64) -> u64 {
+    if b.lookup.is_empty() { at } else { b.lookup[at].to_u64() }
+}
+
+pub fn Bam.frame(b: Bam, index: u64, cycle: u64 = 0) -> Option<view Sprite> {
+    if index >= b.cycle_size(cycle) { return .None }
+    b.frame_at(b.number(b.cycles[cycle].first + index))
+}
+
+pub fn Bam.cycle(b: Bam, cycle: u64, fps: f32, mut rng: gemrb.rng.Rng) -> Option<Animation> {
+    let count = b.cycle_size(cycle)
+    if count == 0 { return .None }
+    let frames: Vec<Option<Frame>> = []
+    for i in 0..count {
+        let n = b.number(b.cycles[cycle].first + i)
+        if b.frame_at(n) is .Some(s) {
+            frames.push(.Some(Frame { sprite: n.to_u32(), bounds: s.bounds }))
+        } else { frames.push(.None) }
+    }
+    .Some(Animation.new(move frames, fps, mut rng))
+}
+
+pub fn decode_bam(reader: gemrb.streams.Reader) -> Bam needs { gemrb.res.Resources, std.Log } fails { BadImage } {
+    let r = reader
+    try {
+        if r.read(8)?.eq(b"BAMCV1  ") {
+            let data = unpack_image(mut r)?
+            read_bam_file(gemrb.streams.Reader.new(data))?
+        } else { read_bam_file(reader)? }
+    } catch { _ => fail BadImage {} }
+}
+
+priv fn frame_pixels(reader: gemrb.streams.Reader, offset: u32, count: u64, key: u8) -> Vec<u8> fails { gemrb.streams.OutOfBounds } {
+    let r = reader
+    r.seek((offset & 0x7fffffff).to_u64())?
+    if offset & 0x80000000 != 0 { return r.read(count)? }
+    let pixels: Vec<u8> = []
+    while pixels.len() < count {
+        let index = r.read_u8()?
+        if index == key {
+            let run = std.num.min(count - pixels.len(), 1 + r.read_u8()?.to_u64())
+            for _ in 0..run { pixels.push(key) }
+        } else { pixels.push(index) }
+    }
+    pixels
+}
+
+priv fn read_bam_file(reader: gemrb.streams.Reader) -> Bam needs { gemrb.res.Resources, std.Log } fails { gemrb.streams.OutOfBounds } {
+    let r = reader
+    let signature = r.read(8)?
+    let v2 = signature.eq(b"BAM V2  ")
+    if !v2 && !signature.eq(b"BAM V1  ") { fail gemrb.streams.OutOfBounds {} }
+    let count = if v2 { r.read_u32()?.to_u64() } else { r.read_u16()?.to_u64() }
+    let cycles = if v2 { r.read_u32()?.to_u64() } else { r.read_u8()?.to_u64() }
+    let blocks = if v2 { r.read_u32()?.to_u64() } else { 0 }
+    let key = if v2 { 0 } else { r.read_u8()? }
+    let at = r.read_u32()?.to_u64()
+    let table = r.read_u32()?.to_u64()
+    let data = r.read_u32()?.to_u64()
+    if at < r.position() || table < r.position() || data < r.position() || count > 65535 || cycles > 65535 {
+        fail gemrb.streams.OutOfBounds {}
+    }
+    let entries = r.slice(at, count * 12)?
+    let ranges = r.slice(if v2 { table } else { at + count * 12 }, cycles * 4)?
+    let bam = Bam { frames: [], cycles: [], lookup: [] }
+    let end: u64 = 0
+    for _ in 0..cycles {
+        let length = ranges.read_u16()?.to_u64()
+        let first = ranges.read_u16()?.to_u64()
+        if length > 0 { end = std.num.max(end, first + length) }
+        bam.cycles.push(Cycle { first, count: length })
+    }
+    let palette = Palette.new()
+    if v2 {
+        let _ = r.slice(data, blocks * 28)?
+    } else {
+        r.seek(table)?
+        let colors = r.read(1024)?
+        palette = Palette.from_colors([bgra(colors, i * 4) for i in 0u64..256])
+        r.seek(data)?
+        for _ in 0..end { bam.lookup.push(r.read_u16()?) }
+    }
+    let pages = Pages {}
+    let total: u64 = 0
+    for _ in 0..count {
+        let size = entries.read_size()?
+        let origin = entries.read_point()?
+        let bounds = gemrb.geom.Region.new(origin.x, origin.y, size.w, size.h)
+        let n = size.w.to_u64() * size.h.to_u64()
+        total += n
+        if total > image.MAX_RASTER_PIXELS { fail gemrb.streams.OutOfBounds {} }
+        if v2 {
+            let first = entries.read_u16()?.to_u64()
+            let length = entries.read_u16()?.to_u64()
+            if first + length > blocks { fail gemrb.streams.OutOfBounds {} }
+            let parts = r.slice(data + first * 28, length * 28)?
+            bam.frames.push(.Some(compose_blocks(mut pages, parts, bounds)?))
+        } else {
+            let offset = entries.read_u32()?
+            if (try frame_pixels(reader, offset, n, key)) is .Ok(pixels) {
+                bam.frames.push(.Some(Sprite.indexed(bounds, move pixels, palette.clone(), .Some(key))))
+            } else { bam.frames.push(.None) }
+        }
+    }
+    bam
+}

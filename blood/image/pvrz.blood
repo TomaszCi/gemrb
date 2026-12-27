@@ -1,0 +1,177 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace gemrb.image
+
+pub struct Pvrz {
+    priv size: gemrb.geom.Size
+    priv stride: u64
+    priv data: Vec<u8>
+}
+
+pub fn Pvrz.size(texture: Pvrz) -> gemrb.geom.Size { texture.size }
+
+pub fn Pvrz.open(reader: gemrb.streams.Reader) -> Pvrz fails { BadImage } {
+    let r = reader
+    try {
+        let signature = r.read_u32()?
+        if signature == 0x03525650 || signature == 0x50565203 {
+            read_texture(reader)?
+        } else {
+            r.seek(0)?
+            let data = unpack_image(mut r)?
+            read_texture(gemrb.streams.Reader.new(data))?
+        }
+    } catch { _ => fail BadImage {} }
+}
+
+priv fn read_texture(reader: gemrb.streams.Reader) -> Pvrz fails { gemrb.streams.OutOfBounds } {
+    let r = reader
+    let signature = r.read_u32()?
+    let big = signature == 0x50565203
+    if !big && signature != 0x03525650 { fail gemrb.streams.OutOfBounds {} }
+    r.set_big_endian(big)
+    r.skip(4)?
+    let first = r.read_u32()?
+    let second = r.read_u32()?
+    if (if big { first } else { second }) != 0 { fail gemrb.streams.OutOfBounds {} }
+    let format = if big { second } else { first }
+    let stride: u64 = match format {
+        7 => 8,
+        11 => 16,
+        _ => fail gemrb.streams.OutOfBounds {},
+    }
+    r.skip(4)?
+    if r.read_u32()? != 0 { fail gemrb.streams.OutOfBounds {} }
+    let h = r.read_i32()?
+    let w = r.read_i32()?
+    let size = dimensions(w, h)?.size()
+    for _ in 0..4 {
+        if r.read_u32()? != 1 { fail gemrb.streams.OutOfBounds {} }
+    }
+    r.skip(r.read_u32()?.to_i64())?
+    let blocks = ((w + 3) / 4).to_u64() * ((h + 3) / 4).to_u64()
+    Pvrz { size, stride, data: r.read(blocks * stride)? }
+}
+
+priv fn block_pixel_mask(part: gemrb.geom.Region, grid: gemrb.geom.Region, x: i32, y: i32) -> u16 {
+    let left = if x == grid.x { part.x % 4 } else { 0 }
+    let right = if x == grid.w - 1 { (part.x + part.w - 1) % 4 + 1 } else { 4 }
+    let top = if y == grid.y { part.y % 4 } else { 0 }
+    let bottom = if y == grid.h - 1 { (part.y + part.h - 1) % 4 + 1 } else { 4 }
+    let row = (1u16 << right.to_u16()) - (1u16 << left.to_u16())
+    let bits: u16 = 0
+    for i in top..bottom { bits = bits | (row << (4 * i).to_u16()) }
+    bits
+}
+
+priv fn rgb565(word: u16) -> Color {
+    Color { r: ((word >> 11) * 8).to_u8(), g: (((word >> 5) & 63) * 4).to_u8(), b: ((word & 31) * 8).to_u8(), a: 255 }
+}
+
+priv fn mix_color(a: Color, b: Color, weight: u16) -> Color {
+    Color {
+        r: ((weight * a.r.to_u16() + b.r.to_u16()) / (weight + 1)).to_u8()
+        g: ((weight * a.g.to_u16() + b.g.to_u16()) / (weight + 1)).to_u8()
+        b: ((weight * a.b.to_u16() + b.b.to_u16()) / (weight + 1)).to_u8()
+        a: 255
+    }
+}
+
+priv fn dxt_colors(data: [u8], at: u64, dxt5: bool) -> [Color; 4] {
+    let first = std.bytes.load_u16_le(data, at)
+    let second = std.bytes.load_u16_le(data, at + 2)
+    let a = rgb565(first)
+    let b = rgb565(second)
+    if dxt5 || first > second { [a, b, mix_color(a, b, 2), mix_color(b, a, 2)] } else { [a, b, mix_color(a, b, 1), CLEAR] }
+}
+
+priv fn dxt_alpha(a: u8, b: u8) -> [u8; 8] {
+    let alpha: [u8; 8] = [a, b, 0, 0, 0, 0, 0, 255]
+    let n: u16 = if a > b { 7 } else { 5 }
+    for i in 1..n { alpha[i.to_u64() + 1] = (((n - i) * a.to_u16() + i * b.to_u16()) / n).to_u8() }
+    alpha
+}
+
+priv fn fits(part: gemrb.geom.Region, w: i32, h: i32) -> bool {
+    part.x >= 0 && part.y >= 0 && part.w > 0 && part.h > 0 && part.w <= w - part.x && part.h <= h - part.y
+}
+
+pub fn Pvrz.region(t: Pvrz, part: gemrb.geom.Region) -> Option<Sprite> {
+    if !fits(part, t.size.w, t.size.h) { return .None }
+    let grid = gemrb.geom.Region.new(part.x / 4, part.y / 4, (part.x + part.w + 3) / 4, (part.y + part.h + 3) / 4)
+    let pixels = std.Vec.zeroed_u8(part.w.to_u64() * part.h.to_u64() * 4)
+    let dxt5 = t.stride == 16
+    let columns = (t.size.w + 3) / 4
+    for y in grid.y..grid.h {
+        for x in grid.x..grid.w {
+            let mask = block_pixel_mask(part, grid, x, y)
+            let at = (y * columns + x).to_u64() * t.stride
+            let rgb = at + t.stride - 8
+            let colors = dxt_colors(t.data, rgb, dxt5)
+            let codes = std.bytes.load_u32_le(t.data, rgb + 4)
+            let alpha = if dxt5 { dxt_alpha(t.data[at], t.data[at + 1]) } else { [0u8; 8] }
+            let opacity = if dxt5 { std.bytes.load_u64_le(t.data, at + 2) } else { 0 }
+            for i in 0i32..16 {
+                if mask & (1 << i.to_u16()) == 0 { continue }
+                let c = colors[((codes >> (2 * i).to_u32()) & 3).to_u64()]
+                if dxt5 { c.a = alpha[(opacity >> (3 * i).to_u64()) & 7] }
+                let dx = x * 4 + i % 4 - part.x
+                let dy = y * 4 + i / 4 - part.y
+                write_color(c, mut pixels, (dy * part.w + dx).to_u64() * 4)
+            }
+        }
+    }
+    .Some(Sprite.rgba(gemrb.geom.Region.new(0, 0, part.w, part.h), move pixels))
+}
+
+priv struct Pages { name: str = "", texture: Option<Pvrz> = .None }
+
+priv fn page_name(prefix: str, page: u32, digits: u64) -> str {
+    let number = "$page"
+    let name = prefix.clone()
+    while name.len() + number.len() < prefix.len() + digits { name.push("0") }
+    name.push(number)
+    name
+}
+
+priv fn page_region(mut pages: Pages, name: str, part: gemrb.geom.Region) -> Option<Sprite> needs { gemrb.res.Resources, std.Log } {
+    if pages.name != name {
+        pages.name = name.clone()
+        pages.texture = .None
+        let found = gemrb.res.Resources.find(name, gemrb.res.ResType.Pvrz.format(), true)
+        if move found is .Some(file) {
+            defer gemrb.res.Resource.close(move file)
+            pages.texture = (try Pvrz.open(file.reader())).ok()
+        }
+        if pages.texture.is_none() { gemrb.log.error("PVRZ", "Cannot read page $name") }
+    }
+    if pages.texture is .Some(t) { t.region(part) } else { .None }
+}
+
+/// MOS V2 and BAM V2 share the same 28-byte block layout.
+priv fn compose_blocks(mut pages: Pages, blocks: gemrb.streams.Reader, bounds: gemrb.geom.Region) -> Sprite needs {
+    gemrb.res.Resources
+    std.Log
+} fails { gemrb.streams.OutOfBounds } {
+    let r = blocks
+    let pixels = std.Vec.zeroed_u8(bounds.w.to_u64() * bounds.h.to_u64() * 4)
+    while r.remaining() > 0 {
+        let page = r.read_u32()?
+        let part = gemrb.geom.Region.new(r.read_i32()?, r.read_i32()?, r.read_i32()?, r.read_i32()?)
+        let dest = gemrb.geom.Region.new(r.read_i32()?, r.read_i32()?, part.w, part.h)
+        if !fits(dest, bounds.w, bounds.h) || !fits(part, std.i32.MAX, std.i32.MAX) { fail gemrb.streams.OutOfBounds {} }
+        let .Some(s) = page_region(mut pages, page_name("mos", page, 4), part) else {
+            if pages.texture.is_some() { fail gemrb.streams.OutOfBounds {} }
+            continue
+        }
+        let width = part.w.to_u64() * 4
+        for y in 0..part.h {
+            let from = y.to_u64() * width
+            let to = ((dest.y + y) * bounds.w + dest.x).to_u64() * 4
+            for i in 0..width { pixels[to + i] = s.pixels[from + i] }
+        }
+    }
+    Sprite.rgba(bounds, move pixels)
+}

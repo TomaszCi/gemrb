@@ -2,5 +2,74 @@
 //
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-/// Palettes, sprites and image formats. Filled by WS-05.
 namespace gemrb.image
+
+@derive(Copy, Eq, Show)
+pub struct BadImage {}
+
+priv fn dimensions(w: i32, h: i32) -> gemrb.geom.Region fails { gemrb.streams.OutOfBounds } {
+    if w <= 0 || h <= 0 || w.to_u64() * h.to_u64() > image.DEFAULT_MAX_PIXELS { fail gemrb.streams.OutOfBounds {} }
+    gemrb.geom.Region.new(0, 0, w, h)
+}
+
+priv fn unpack_image(mut r: gemrb.streams.Reader) -> Vec<u8> fails { gemrb.streams.OutOfBounds } {
+    let size = r.read_u32()?.to_u64()
+    if size > 4 * image.MAX_RASTER_PIXELS { fail gemrb.streams.OutOfBounds {} }
+    let options = std.compress.deflate.Options { max_out: size }
+    let bytes = r.read(r.remaining())?
+    let data = std.compress.deflate.inflate_zlib(bytes, options) catch { _ => fail gemrb.streams.OutOfBounds {} }
+    if data.len() != size { fail gemrb.streams.OutOfBounds {} }
+    data
+}
+
+priv fn decode_resource(kind: gemrb.res.ResType, reader: gemrb.streams.Reader) -> Sprite needs {
+    gemrb.res.Resources
+    std.Log
+} fails { BadImage } {
+    let r = reader
+    match kind {
+        .Bmp => decode_bmp(r)?,
+        .Mos => decode_mos(r)?,
+        .Png => decode_png(r.read(r.size()) ?? [])?,
+        .Pvrz => {
+            let texture = Pvrz.open(r)?
+            let size = texture.size()
+            let .Some(s) = texture.region(gemrb.geom.Region.new(0, 0, size.w, size.h)) else { fail BadImage {} }
+            s
+        }
+        _ => fail BadImage {},
+    }
+}
+
+pub fn load_image(name: str, silent: bool = false) -> Option<Sprite> needs { gemrb.res.Resources, std.Log } {
+    if silent { return provide { std.Log.Null } { find_image(name) } }
+    find_image(name)
+}
+
+priv fn find_image(name: str) -> Option<Sprite> needs { gemrb.res.Resources, std.Log } {
+    for kind in [gemrb.res.ResType.Bmp, .Mos, .Png, .Pvrz] {
+        let found = gemrb.res.Resources.find(name, kind.format(), true)
+        let .Some(file) = move found else { continue }
+        defer gemrb.res.Resource.close(move file)
+        if (try decode_resource(kind, file.reader())) is .Ok(s) { return .Some(s) }
+        gemrb.log.error("Image", "Cannot decode ${file.name()}")
+    }
+    gemrb.log.warning("Image", "Cannot load $name")
+    .None
+}
+
+pub fn load_palette(name: str) -> Option<Palette> needs { gemrb.res.Resources, std.Log } {
+    let found = gemrb.res.Resources.find(name, gemrb.res.ResType.Bmp.format(), true)
+    if move found is .Some(file) {
+        defer gemrb.res.Resource.close(move file)
+        if (try bmp_palette(file.reader())) is .Ok(p) {
+            let palette = p ?? Palette.new()
+            palette.named = true
+            return .Some(palette)
+        }
+    }
+    let .Some(sprite) = load_image(name) else { return .None }
+    let palette = sprite.pal ?? Palette.new()
+    palette.named = true
+    .Some(palette)
+}

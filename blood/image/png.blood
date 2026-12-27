@@ -1,0 +1,61 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace gemrb.image
+
+priv fn png_pixels(bytes: [u8]) -> image.Image fails { BadImage } {
+    image.png_decode(bytes, image.Caps.default(), .Libpng) catch { _ => fail BadImage {} }
+}
+
+pub fn decode_png(bytes: [u8]) -> Sprite fails { BadImage } {
+    if bytes.len() < 33 { fail BadImage {} }
+    if bytes[25] != 3 {
+        let decoded = png_pixels(bytes)?
+        return Sprite.rgba(gemrb.geom.Region.new(0, 0, decoded.w.to_i32(), decoded.h.to_i32()), move decoded.pixels)
+    }
+
+    // Validate the original chunks and their CRCs before replacing PLTE and removing tRNS.
+    let .Some(header) = image.probe(bytes, image.Caps.default()) else { fail BadImage {} }
+    if header.format != .Png { fail BadImage {} }
+    // Decode the indexes as red values so equal palette colors stay distinct.
+    let depth = bytes[24]
+    let count = 1u64 << depth.to_u64()
+    let colors: Vec<Color> = []
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(bytes[..33])
+    let at: u64 = 33
+    let alpha: u64 = 0
+    while at < bytes.len() {
+        let end = at + 8 + std.bytes.load_u32_be(bytes, at).to_u64()
+        let name = bytes[at + 4..at + 8]
+        let data = bytes[at + 8..end]
+        if name.eq(b"IDAT") {
+            out.push_bytes(bytes[at..])
+            break
+        } else if name.eq(b"PLTE") {
+            for i in 0u64..256 {
+                let j = i * 3 % data.len()
+                colors.push(Color { r: data[j], g: data[j + 1], b: data[j + 2], a: 255 })
+            }
+            out.push_u32_be((count * 3).to_u32())
+            let start = out.len()
+            out.push_str("PLTE")
+            for i in 0..count {
+                out.push_byte(i.to_u8())
+                out.push_u16_be(0)
+            }
+            out.push_u32_be(std.hash.crc32(out.view_of()[start..]))
+        } else if name.eq(b"tRNS") {
+            alpha = data.len()
+            for i in 0..alpha { colors[i].a = data[i] }
+        } else {
+            out.push_bytes(bytes[at..end + 4])
+        }
+        at = end + 4
+    }
+    let decoded = png_pixels(out.view_of())?
+    let bounds = gemrb.geom.Region.new(0, 0, decoded.w.to_i32(), decoded.h.to_i32())
+    let indexes = [decoded.pixels[i * 4] for i in 0..decoded.pixels.len() / 4]
+    Sprite.indexed(bounds, move indexes, Palette.from_colors(colors), if alpha == 1 { .Some(0) } else { .None })
+}

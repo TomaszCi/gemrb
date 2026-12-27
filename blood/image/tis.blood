@@ -1,0 +1,91 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace gemrb.image
+
+pub struct TileSet {
+    priv reader: gemrb.streams.Reader
+    priv prefix: str
+    priv count: u64
+    priv stride: u64
+    priv pages: Pages
+    priv reported: bool = false
+}
+
+priv fn tile_prefix(name: str) -> str {
+    let prefix = ""
+    let i: u64 = 0
+    for ch in name.chars() {
+        if ch == '.' || i == 7 { break }
+        if i != 1 { std.text.push_char(mut prefix, ch) }
+        i += 1
+    }
+    prefix
+}
+
+pub fn TileSet.open(name: str, reader: gemrb.streams.Reader, headerless_pages: bool = false) -> TileSet fails { BadImage } {
+    let r = reader
+    let stride: u64 = if headerless_pages { 12 } else { 5120 }
+    let count = r.size() / stride
+    try {
+        if r.read(3)?.eq(b"TIS") {
+            if !r.read(5)?.eq(b" V1  ") { fail BadImage {} }
+            count = r.read_u32()?.to_u64()
+            stride = r.read_u32()?.to_u64()
+            let offset = r.read_u32()?.to_u64()
+            if (stride != 12 && stride != 5120) || offset < 24 || r.read_u32()? != 64 { fail BadImage {} }
+            r.seek(offset)?
+        } else { r.seek(0)? }
+    } catch { _ => fail BadImage {} }
+    TileSet { reader: r, prefix: tile_prefix(name), count, stride, pages: Pages {} }
+}
+
+priv fn tile_bounds() -> gemrb.geom.Region { gemrb.geom.Region.new(0, 0, 64, 64) }
+
+priv fn tile_green(c: Color) -> bool { c.r <= 4 && c.b <= 4 && c.g >= 78 }
+
+priv fn read_tile(mut tiles: TileSet, index: u64) -> Sprite needs { gemrb.res.Resources, std.Log } fails { gemrb.streams.OutOfBounds } {
+    if index >= tiles.count { fail gemrb.streams.OutOfBounds {} }
+    let r = tiles.reader.slice(tiles.reader.position() + index * tiles.stride, tiles.stride)?
+    if tiles.stride == 12 {
+        let page = r.read_u32()?
+        let part = gemrb.geom.Region.new(r.read_i32()?, r.read_i32()?, 64, 64)
+        if page != std.u32.MAX {
+            if page_region(mut tiles.pages, page_name(tiles.prefix, page, 2), part) is .Some(s) { return s }
+        }
+        return Sprite.rgba(tile_bounds(), std.Vec.zeroed_u8(16384))
+    }
+    let data = r.read(1024)?
+    let colors = [bgra(data, i * 4) for i in 0u64..256]
+    let key: u8 = 0
+    // Index zero can be superseded by a second green entry.
+    for i in 0..colors.len() {
+        if key == 0 && tile_green(colors[i]) {
+            colors[i] = GREEN
+            key = i.to_u8()
+        }
+    }
+    let pixels = r.read(4096)?
+    for p in mut pixels {
+        if tile_green(colors[p.to_u64()]) { p = key }
+    }
+    Sprite.indexed(tile_bounds(), move pixels, Palette.from_colors(colors), if colors[key.to_u64()] == GREEN { .Some(key) } else { .None })
+}
+
+pub fn TileSet.tile(mut tiles: TileSet, index: u32) -> Sprite needs { gemrb.res.Resources, std.Log } {
+    if (try read_tile(mut tiles, index.to_u64())) is .Ok(s) { return s }
+    if !tiles.reported {
+        gemrb.log.error("TIS", "Cannot read tile $index")
+        tiles.reported = true
+    }
+    Sprite.indexed(tile_bounds(), std.Vec.zeroed_u8(4096), Palette.new(), .None)
+}
+
+pub fn TileSet.animation(_tiles: TileSet, indexes: [u16], mut rng: gemrb.rng.Rng) -> Animation {
+    let frames = [Option.Some(Frame { sprite: i.to_u32(), bounds: tile_bounds() }) for i in indexes]
+    let a = Animation.new(move frames, DEFAULT_FPS, mut rng)
+    a.pausable = true
+    a.set_frame(0)
+    a
+}
