@@ -1,0 +1,59 @@
+# WS-09 window host, renderer and input of the Blood migration
+
+## Why
+
+The movies (WS-08), the GUI (WS-10) and the main loop (WS-16) need a window, something to draw on, and input. Blood needs the same
+pixels and the same events as C++, and a way to test both without a display.
+
+## What Changes
+
+- Fill `gemrb.host`: a `Surface` with all blits and shapes of `Video`, in software and without a dependency on the window.
+- Events with the semantics of `EventMgr`: repeats, double clicks, modifiers, hot keys, monitors, touch and controllers.
+- The key map, the pointer and the scrolling of gamepads, and the soft keyboard of the DPad.
+- Fog of war, lights, scaling down of sprites, brightness and contrast, and the limit of the frame rate.
+- A service `Host` for the window with a layer `Sdl`, bound directly to SDL2.
+- Test vectors of the C++ code, and the 2 GoogleTests of `EventMgr`.
+- Document the known differences D130 to D134, and what replaces the C++ classes, in `blood/AGENTS.md`.
+- Correct `migration/blood/ws-09-host-render.md` and `01-strategy.md`, which expect the window from the package `ui`.
+
+## Known differences from C++
+
+Blood has the correct behaviour. The C++ code keeps the defect. All were found by reading the C++ code. T427 confirms them by a run;
+one that the run disproves is removed from this list.
+
+| Id | C++ behaviour | Blood behaviour |
+|---|---|---|
+| D130 | the numbers of controller buttons are used as bit masks, so button A is never held, and X counts as B and A together | each button has its own bit |
+| D131 | the count of repeats of a key or button wraps to 0 after 255 | it stays at 255 |
+| D132 | with a connected gamepad whose stick is at rest, the pointer is moved to its own place in each frame | no event |
+| D133 | a key map entry whose value is only spaces is bound to the empty key | it is ignored |
+| D134 | the distances in lights with a radius above 255 are cut to 8 bits, which gives rings | the light fades to its edge |
+
+## Out of scope
+
+- Any change of the C++ engine, and exports for the C++ engine.
+- SDL 1.2, OpenGL shaders and the software blitters for RLE sprites. The strategy drops SDL 1.2, and `gemrb.image` has no RLE sprites.
+- Running the function of a key (`GUIScript`, WS-15), asking to quit, and blocking input in cutscenes (WS-16).
+- Loading `fogowar.bam` and the mode of the fog that draws with it: C++ uses it only if asked for, or with SDL before 2.0.18.
+- YUV frames of movies (WS-08), windows and cursors (WS-10), and which fog and stencils a map draws (WS-11).
+- The soft full screen for KMSDRM, and the window icon.
+
+## Decisions
+
+The user asked to take the recommended option in doubt and gave the ACK for requirements in advance. These were decided that way:
+
+- **Window: SDL2 instead of `ui`.** This deviates from `01-strategy.md`. `ui` 0.0.23 cannot be the host on Linux:
+  - Blood compiles C code of fetched packages with `-fno-gnu-inline-asm`, and `ui` uses inline assembly where the headers of the desktop
+    are installed. The link fails, and there is no setting for it.
+  - Its code for X11 and Wayland drops the right and the middle button, all releases of keys, the horizontal wheel and touch. It has no gamepads.
+  - `v.canvas` draws at most 256 strokes and 128 triangles and no images, and `gpu` has no driver, only a simulation.
+
+  SDL2 is already needed by the C++ engine, and has all of it. `Host` is a small service, so a layer for `ui` can replace `Sdl` later.
+- **Drawing in software:** one `Surface` in memory, shown as one texture. The result does not depend on a GPU and equals C++ for each flag.
+  There are no textures per sprite, so the cache by palette version that the plan has is not needed.
+- **Reference:** the software renderer of SDL2 through the C++ driver, with a tolerance of 2 per channel. It does not support the custom blend modes
+  (`SRC`, `DST`, `ONE_MINUS_DST`) and stencils. The reference for them is `Pixels.h` and `BlitRGBA.glsl`.
+- **Numbers:** requirements start at R130, scenarios at T400 and differences at D130, so that branches of other workstreams have room.
+- **Bridge:** none, as for WS-03, WS-05 and WS-07.
+- **C++ defects:** fixed only in Blood, as before.
+- **Review:** at most 2 rounds, as the user asked.
