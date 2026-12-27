@@ -59,5 +59,6 @@ step python3 blood/e2e/vectors_e2e.py "$builds/cpp/gemrb/blood_vectors"
 step xvfb-run -a ctest --test-dir "$builds/cpp" --output-on-failure
 # runs CTest in both builds
 step xvfb-run -a python3 blood/e2e/builds_e2e.py "$builds/default" "$builds/blood"
+step xvfb-run -a python3 blood/e2e/host_e2e.py
 step xvfb-run -a python3 blood/e2e/bridge_e2e.py "$builds/cpp/gemrb/gemrb" "$builds/cpp/gemrb/plugins" \
 	"$builds/blood/gemrb/gemrb" "$builds/blood/gemrb/plugins"

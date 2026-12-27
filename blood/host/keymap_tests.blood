@@ -5,23 +5,26 @@
 namespace gemrb.host
 
 priv fn key_table() -> gemrb.formats.Table needs { std.sys.Fs, std.Log } fails { std.sys.IoError } {
-    gemrb.formats.Table.parse(gemrb.streams.Reader.new(std.sys.Fs.read("gemrb/unhardcoded/shared/keymap.2da")?), "keymap")
+    let bytes = std.sys.Fs.read("gemrb/unhardcoded/shared/keymap.2da")?
+    let reader = gemrb.streams.Reader.new(bytes)
+    gemrb.formats.Table.parse(mut reader, "keymap")
 }
 
-priv fn loaded(text: str) -> KeyMap needs { std.sys.Fs, std.Log } fails { std.sys.IoError } {
-    KeyMap.parse(gemrb.streams.Reader.new(std.bytes.of_str(text)), key_table()?)
+priv fn loaded(bytes: [u8]) -> KeyMap needs { std.sys.Fs, std.Log } fails { std.sys.IoError } {
+    let reader = gemrb.streams.Reader.new(bytes)
+    KeyMap.parse(mut reader, key_table()?)
 }
 
 test "T404 key maps equal C++" {
     provide { std.sys.SystemFs, std.Log.Null } {
         for (section, path) in [("keys of the demo", "demo/keymap.ini"), ("keys of the fixture", "gemrb/tests/resources/host/keymap.ini")] {
-            let map = KeyMap.parse(gemrb.streams.Reader.new(std.sys.Fs.read(path)?), key_table()?)
+            let map = loaded(std.sys.Fs.read(path)?)?
             let names: Vec<str> = []
             for c in 32u8..127 { names.push(std.text.from_utf8([c])?) }
             for name in ["return_to_game", "map", "inventory", "journal", "options", "character_record", "unmappable_1", "turn_undead", "cast_spell", "nothing_in_the_table", "use_item", "battle_song", "quick"] {
                 names.push(name.clone())
             }
-            let lines = ["loaded 1"]
+            let lines: Vec<str> = ["loaded 1"]
             for name in names {
                 if map.lookup(name) is .Some(f) { lines.push("$name = ${f.module} ${f.function} ${f.group} ${f.key}") }
             }
@@ -33,12 +36,47 @@ test "T404 key maps equal C++" {
 test "T405 unusual key maps" {
     provide { std.sys.SystemFs, std.Log.Null } {
         for text in ["", "\n\n", "Map", "Map=", "Map=   ", "=", "[Keymap]", "Unmappable=u"] {
-            let map = loaded(text)?
-            assert map.lookup("map").is_none() && map.lookup("").is_none() && map.lookup("unmappable").is_none()
+            let map = loaded(std.bytes.of_str(text))?
+            for name in ["map", "", " ", "unmappable", "[keymap]"] { assert map.lookup(name).is_none() }
+            for key in 0u32..256 { assert map.resolve(key, 0).is_none() }
         }
-        let map = loaded("Map=m\r\nInventory=i")?
+        let map = loaded(std.bytes.of_str("Map=m\r\nMap\nInventory=i"))?
         let .Some(f) = map.resolve(109, 0) else { std.test.fail_msg("no function for m"); return }
         assert f.function == "ToggleMapWindow" && map.resolve(109, 1).is_none() && map.resolve(120, 0).is_none()
         assert map.resolve(105, 0).is_some() && map.resolve(0x20AC, 0).is_none()
+    }
+}
+
+test "T405 loading a key map" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let table = std.sys.Fs.read("gemrb/unhardcoded/shared/keymap.2da")?
+        // if there is a table, the name in the folder of the game, if there is a resource, and the key of the map
+        for (i, has_table, in_game, has_resource, want) in [
+            (0u64, true, "keymap.ini", true, "g"), (1, true, "KeyMap.INI", true, "g"), (2, true, "", true, "r"),
+            (3, true, "", false, ""), (4, false, "keymap.ini", true, ""),
+        ] {
+            let dir = t.join("$i")?
+            std.sys.Fs.make_dir_all("$dir/override")?
+            if has_table { std.sys.Fs.write("$dir/override/keymap.2da", table)? }
+            if has_resource { std.sys.Fs.write("$dir/override/keymap.ini", std.bytes.of_str("Map=r"))? }
+            if !in_game.is_empty() { std.sys.Fs.write("$dir/$in_game", std.bytes.of_str("Map=g"))? }
+            provide { std.sys.Stdio.Capture, gemrb.log.Stdout(.Warning) } {
+                let manager = gemrb.res.Manager.new()
+                manager.add("Override", gemrb.res.Source.cached("$dir/override")?)
+                let map = provide { gemrb.res.Live(manager) } { KeyMap.load("$dir/keymap.ini", "keymap") }
+                let log = std.sys.Stdio.Capture.stdout_text()?
+                std.test.assert_eq("case $i", map.is_some(), !want.is_empty())
+                if map is .Some(found) {
+                    let .Some(f) = found.lookup("map") else { std.test.fail_msg("case $i binds nothing"); return }
+                    std.test.assert_eq("key of case $i", std.text.from_utf8([f.key])?, want)
+                    assert log.is_empty()
+                } else {
+                    assert log.contains("/WARN]: ") || log.contains("/ERROR]: ")
+                    assert log.contains("keymap")
+                }
+            }
+        }
     }
 }

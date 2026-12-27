@@ -1,2 +1,4 @@
 2026-12-27 plan: change written; `ui` cannot link or deliver right clicks on Linux (probe), SDL2 probe works headless; ACK given in advance by the user
 2026-12-27 tests: vectors and Blood tests of T400 to T426 and T429 written, failing on missing names; T428 follows with the window program; C++ disproved the planned D133, D133/D135/D136 are new
+2026-12-27 orchestration: until here one agent played all roles; from here each role is its own subagent, as the user asked. Test coder started for T428 and gaps in the tests
+2026-12-27 tests: test coder finished T428 and T405 and type checked all tests; spec questions decided (D137, D138); vectors of T406 change once

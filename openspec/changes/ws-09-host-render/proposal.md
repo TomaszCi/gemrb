@@ -13,7 +13,7 @@ pixels and the same events as C++, and a way to test both without a display.
 - Fog of war, lights, scaling down of sprites, brightness and contrast, and the limit of the frame rate.
 - A service `Host` for the window with a layer `Sdl`, bound directly to SDL2.
 - Test vectors of the C++ code, and the 2 GoogleTests of `EventMgr`.
-- Document the known differences D130 to D136, and what replaces the C++ classes, in `blood/AGENTS.md`.
+- Document the known differences D130 to D138, and what replaces the C++ classes, in `blood/AGENTS.md`.
 - Correct `migration/blood/ws-09-host-render.md` and `01-strategy.md`, which expect the window from the package `ui`.
 
 ## Known differences from C++
@@ -30,6 +30,8 @@ one that the run disproves is removed from this list.
 | D134 | the distances in lights with a radius above 255 are cut to 8 bits, which gives rings | the light fades to its edge |
 | D135 | keys without a character are cut to 16 bits and count as another key: Caps Lock as 9, 0 of the keypad as b | they keep their own number and have no character |
 | D136 | the origin of a sprite that is scaled down is divided as an unsigned number, so a negative one becomes huge | it is divided as it is |
+| D137 | the shader dithers wherever the stencil is above 0, so a sprite is never hidden completely | a stencil of 255 hides it, as `Sprite2D.h` describes and SDL 1.2 did |
+| D138 | if the dead zone grows above the value of a stick that is held, the pointer moves in the opposite direction | the direction is that of the stick |
 
 ## Out of scope
 
@@ -57,5 +59,7 @@ The user asked to take the recommended option in doubt and gave the ACK for requ
   (`SRC`, `DST`, `ONE_MINUS_DST`) and stencils. The reference for them is `Pixels.h` and `BlitRGBA.glsl`.
 - **Numbers:** requirements start at R130, scenarios at T400 and differences at D130, so that branches of other workstreams have room.
 - **Bridge:** none, as for WS-03, WS-05 and WS-07.
+- **Found by the test coder:** a stencil of 255 hides the sprite with dithering too (D137), and the pointer never moves against the stick (D138).
+  Key map values of spaces bind nothing in C++ either, as a run showed, so that is no difference.
 - **C++ defects:** fixed only in Blood, as before.
 - **Review:** at most 2 rounds, as the user asked.

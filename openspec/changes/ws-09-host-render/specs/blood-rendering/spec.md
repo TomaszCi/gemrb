@@ -21,7 +21,7 @@ A `Surface` SHALL draw sprites and other surfaces with each blit flag as the C++
 #### Scenario: T411 Stencils
 - **GIVEN** a stencil surface with its own origin, whose channels have the values 0, 128 and 255
 - **WHEN** a Blood test draws a sprite with the stencil flag of each channel, with and without `STENCIL_DITHER`
-- **THEN** 0 shows the sprite, 255 hides it, 128 shows it half transparent, or every other pixel with dithering, and pixels outside of the stencil show the sprite
+- **THEN** 0 shows the sprite, 255 hides it, 128 shows it half transparent, or every other pixel with dithering (D137), and pixels outside of the stencil show the sprite
 
 #### Scenario: T412 Surfaces on surfaces
 - **GIVEN** a surface with transparent, half transparent and opaque pixels

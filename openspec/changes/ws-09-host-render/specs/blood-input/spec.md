@@ -48,7 +48,7 @@ Sticks and the DPad SHALL move the pointer, scroll the map and write text as in 
 - **GIVEN** the vectors of random values of both sticks with dead zones, speeds and accelerations, and steps of 0 to 100 ms
 - **WHEN** a Blood test does the same steps
 - **THEN** the pointer stays on the screen and has the same place, and the arrow keys are pressed and released at the same steps
-- **AND** a stick at rest gives no event (D132)
+- **AND** a stick at rest gives no event (D132), and a held stick keeps its direction if its dead zone grows (D138)
 
 #### Scenario: T407 Soft keyboard equals C++
 - **GIVEN** the vectors of 500 random presses of the DPad and the shoulder buttons
