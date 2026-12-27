@@ -1,0 +1,216 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace gemrb.formats
+
+const STATE_SIZE: u64 = 16
+const TRANSITION_SIZE: u64 = 32
+const TEXT_PLACE_SIZE: u64 = 8
+
+/// Where the states begin if the header has the flags of BG2.
+const LONG_HEADER: u32 = 0x34
+
+/// Bits of Transition.flags.
+const TRANSITION_TEXT: u32 = 1
+const TRANSITION_TRIGGER: u32 = 2
+const TRANSITION_ACTION: u32 = 4
+const TRANSITION_JOURNAL: u32 = 16
+
+/// What somebody says.
+pub struct DialogState {
+    pub text: u32 = 0
+    /// The answers are `transition_count` entries of Dialog.transitions from `first_transition` on.
+    pub first_transition: u32 = 0
+    pub transition_count: u32 = 0
+    /// The conditions, or none if the state has no trigger.
+    pub trigger: Vec<Vec<u8>> = []
+}
+
+/// An answer.
+pub struct Transition {
+    pub flags: u32 = 0
+    /// 0xffffffff is no text.
+    pub text: u32 = 0
+    pub journal: u32 = 0
+    pub trigger: Vec<Vec<u8>> = []
+    pub actions: Vec<Vec<u8>> = []
+    /// Where the dialog goes on.
+    pub dialog: gemrb.strings.ResRef = gemrb.strings.ResRef.new("")
+    pub state: u32 = 0
+}
+
+/// The values of a DLG file. Triggers and actions are commands in the encoding of the game.
+pub struct Dialog {
+    pub flags: u32 = 0
+    pub states: Vec<DialogState> = []
+    pub transitions: Vec<Transition> = []
+    /// The numbers of the states in the order in which they are tried.
+    pub order: Vec<u32> = []
+}
+
+priv fn state_fields(mut c: Fields, mut v: DialogState, mut links: [Span; 4]) {
+    c.u32(mut v.text)
+    c.u32(mut v.first_transition)
+    c.u32(mut v.transition_count)
+    c.u32(mut links[0].at)
+}
+
+/// The trigger and the action are links.
+priv fn transition_fields(mut c: Fields, mut v: Transition, mut links: [Span; 4]) {
+    c.u32(mut v.flags)
+    c.u32(mut v.text)
+    c.u32(mut v.journal)
+    c.u32(mut links[0].at)
+    c.u32(mut links[1].at)
+    c.res(mut v.dialog)
+    c.u32(mut v.state)
+}
+
+/// The commands of the text with this number, or none if there is no such text.
+priv fn commands_of(mut c: Fields, texts: [Span], number: u32) -> Vec<Vec<u8>> {
+    if number.to_u64() >= texts.len() { return [] }
+    let place = texts[number.to_u64()]
+    split_commands(c.inside(place.at, place.count))
+}
+
+/// `pause`: dialogs without flags stop the game.
+pub fn read_dialog(reader: gemrb.streams.Reader, pause: bool) -> Dialog fails { BadFormat } {
+    if signature_of(reader) != b"DLG V1.0" { fail bad_signature("DLG") }
+    let c = Fields.reading(reader)
+    let v = Dialog {}
+    let states = Span {}
+    let transitions = Span {}
+    // of states, of transitions, and actions
+    let tables = NO_LINKS
+    c.gap(8)
+    c.u32(mut states.count)
+    c.u32(mut states.at)
+    c.u32(mut transitions.count)
+    c.u32(mut transitions.at)
+    for i in 0u64..3 { span_fields(mut c, mut tables[i]) }
+    // the flag says that the game goes on
+    if states.at == LONG_HEADER { c.u32(mut v.flags) } else { v.flags = if pause { 0 } else { 1 } }
+
+    let state_links: Vec<[Span; 4]> = []
+    let transition_links: Vec<[Span; 4]> = []
+    c.linked(mut states, mut v.states, mut state_links, STATE_SIZE, DialogState {}, state_fields)
+    c.linked(mut transitions, mut v.transitions, mut transition_links, TRANSITION_SIZE, Transition {}, transition_fields)
+    let state_triggers: Vec<Span> = []
+    let transition_triggers: Vec<Span> = []
+    let actions: Vec<Span> = []
+    c.section(mut tables[0], mut state_triggers, TEXT_PLACE_SIZE, Span {}, span_fields)
+    c.section(mut tables[1], mut transition_triggers, TEXT_PLACE_SIZE, Span {}, span_fields)
+    c.section(mut tables[2], mut actions, TEXT_PLACE_SIZE, Span {}, span_fields)
+
+    v.order = [0 for _ in 0..v.states.len()]
+    for i in 0..v.states.len() {
+        let count = v.states[i].transition_count.to_u64()
+        if count > 0 && v.states[i].first_transition.to_u64() + count > v.transitions.len() { c.refuse("a state has an answer that is not there") }
+        let trigger = state_links[i][0].at
+        if trigger.to_u64() < v.order.len() { v.order[trigger.to_u64()] = i.to_u32() }
+        v.states[i].trigger = commands_of(mut c, state_triggers, if trigger == std.u32.MAX { 0 } else { trigger })
+    }
+    for i in 0..v.transitions.len() {
+        let flags = v.transitions[i].flags
+        if flags & TRANSITION_TEXT == 0 { v.transitions[i].text = std.u32.MAX }
+        if flags & TRANSITION_JOURNAL == 0 { v.transitions[i].journal = std.u32.MAX }
+        if flags & TRANSITION_TRIGGER != 0 { v.transitions[i].trigger = commands_of(mut c, transition_triggers, transition_links[i][0].at) }
+        if flags & TRANSITION_ACTION != 0 { v.transitions[i].actions = commands_of(mut c, actions, transition_links[i][1].at) }
+    }
+    c.check("DLG")?
+    v
+}
+
+/// The byte, or 0 behind the end.
+priv fn byte_or_zero(text: [u8], at: u64) -> u8 { if at < text.len() { text[at] } else { 0 } }
+
+/// The text up to its first zero byte, without comments. A comment ends with its line.
+priv fn without_comments(text: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let quoted = false
+    let in_comment = false
+    for i in 0..text.len() {
+        let byte = text[i]
+        if byte == 0 { break }
+        if byte == '\r' || byte == '\n' {
+            // a missing quote does not count for the next line
+            quoted = false
+            in_comment = false
+        } else if byte == '"' && !in_comment {
+            quoted = !quoted
+        } else if byte == '/' && !quoted && byte_or_zero(text, i + 1) == '/' {
+            in_comment = true
+        }
+        if !in_comment { out.push(byte) }
+    }
+    out
+}
+
+/// How many commands there are: closed outer brackets, and lines with a missing quote.
+priv fn count_commands(text: [u8]) -> u64 {
+    let level: u64 = 0
+    let quoted = false
+    let count: u64 = 0
+    for byte in text {
+        if byte == '"' {
+            quoted = !quoted
+        } else if byte == '(' && !quoted {
+            level += 1
+        } else if byte == ')' && !quoted && level > 0 {
+            level -= 1
+            if level == 0 { count += 1 }
+        } else if (byte == '\r' || byte == '\n') && quoted {
+            level = 0
+            quoted = false
+            count += 1
+        }
+    }
+    count
+}
+
+/// Where the command that begins at `start` ends: behind its last bracket, or at the end of a line with a missing quote.
+priv fn command_end(text: [u8], start: u64) -> u64 {
+    let level: u64 = 0
+    let quoted = false
+    for i in start..text.len() {
+        let byte = text[i]
+        if byte == '"' {
+            quoted = !quoted
+        } else if byte == '(' && !quoted {
+            level += 1
+        } else if byte == ')' && !quoted && level > 0 {
+            level -= 1
+            if level == 0 { return i + 1 }
+        } else if (byte == '\r' || byte == '\n') && quoted {
+            return i
+        }
+    }
+    text.len()
+}
+
+/// The commands of a trigger or action, without white space. The games have texts without line ends between commands,
+/// with commands over two lines, and with missing quotes and brackets.
+pub fn split_commands(text: [u8]) -> Vec<Vec<u8>> {
+    let source = without_comments(text)
+    let commands: Vec<Vec<u8>> = []
+    let at: u64 = 0
+    for _ in 0..count_commands(source) {
+        while at < source.len() && (source[at] == ' ' || source[at] == '\n' || source[at] == '\r') { at += 1 }
+        // "13.," in dmebbeth.dlg of PST
+        if byte_or_zero(source, at) == '.' && byte_or_zero(source, at + 1) == ',' { at += 1 }
+        // d300mer8.dlg of PST
+        if source[at..].starts_with(b";\r\nSetGlobal") { at += 1 }
+        let end = command_end(source, at)
+        let command: Vec<u8> = []
+        for i in at..end {
+            // the vertical tab is a space in C
+            if std.text.is_ascii_space(source[i]) || source[i] == 11 { continue }
+            if source[i] == '.' && byte_or_zero(source, i + 1) == ',' { continue }
+            command.push(source[i])
+        }
+        commands.push(command)
+        at = end
+    }
+    commands
+}
