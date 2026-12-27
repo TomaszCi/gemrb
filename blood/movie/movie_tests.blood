@@ -1,0 +1,133 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace gemrb.movie
+
+priv const SCREEN: gemrb.geom.Size = gemrb.geom.Size { w: 32, h: 32 }
+priv const INK: gemrb.image.Color = gemrb.image.Color { r: 1, g: 2, b: 3, a: 255 }
+
+priv fn clip(name: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.read(gemrb.testkit.fixture_path("movies/$name.mve"))?
+}
+
+priv fn digest(data: [u8]) -> str { gemrb.testkit.hex64(gemrb.testkit.hash_bytes(data)) }
+
+priv fn native_hash(p: Picture) -> str {
+    match p.native {
+        .Yuv { y, u, v } => "${digest(y)} ${digest(u)} ${digest(v)}",
+        .Indexed { indices, rgb } => "${digest(indices)} ${digest(rgb)}",
+        .Rgb555 { bytes } => digest(bytes),
+    }
+}
+
+priv fn pictures(move movie: Movie, name: str) -> Vec<u64> needs { std.test.Asserts, std.sys.Fs } fails {
+    std.sys.IoError, std.Malformed, NotFound, MovieError
+} {
+    let rows = gemrb.testkit.section_lines("movies.txt", name)?
+    let (a, b) = movie.period()
+    let size = movie.size()
+    assert "${size.w} ${size.h} $a $b" == rows[0]
+    let shown: Vec<u64> = []
+    for i in 1u64..=4 {
+        let .Some(packet) = movie.read()? else { fail .Malformed }
+        let .Some(p) = packet.picture else { fail .Malformed }
+        assert p.number == i && p.timestamp_us == (i - 1) * a * 1000000 / b
+        assert "$i ${native_hash(p)}" == rows[i].split(" | ")[0]
+        shown.push(gemrb.testkit.hash_bytes(p.surface(size).pixels()))
+    }
+    for _ in 0..3 { assert movie.read()? is .None }
+    shown
+}
+
+test "T530 Both players under one extension" {
+    provide { std.sys.Host, std.Log.Null } {
+        let manager = gemrb.res.Manager.new()
+        manager.add("Movies", gemrb.res.Source.directory(gemrb.testkit.fixture_path("movies"))?)
+        for (resource, name) in [("DcT", "dct"), ("bArS", "bars")] {
+            let from_dir = Movie.find(manager, resource)?
+            assert pictures(move from_dir, name)? == pictures(Movie.open(clip(name)?)?, name)?
+        }
+    }
+}
+
+test "T532 Bundles and predicted pictures" {
+    provide { std.sys.Host } {
+        for name in ["dct", "rdft"] {
+            for _ in 0..2 { assert pictures(Movie.open(clip(name)?)?, name)?.len() == 4 }
+        }
+    }
+}
+
+priv fn visible(plane: [u8], stride: u64, w: u64, h: u64) -> Vec<u8> {
+    let part: Vec<u8> = []
+    for y in 0..h { for x in 0..w { part.push(plane[y * stride + x]) } }
+    part
+}
+
+test "T550 Bink variety" {
+    provide { std.sys.Host } {
+        for name in ["blocks", "blocks2"] { assert pictures(Movie.open(clip(name)?)?, name)?.len() == 4 }
+        // The same stream, with 44x36 in the header instead of 48x40.
+        let whole = Movie.open(clip("blocks")?)?
+        let part = Movie.open(clip("crop")?)?
+        assert part.size() == gemrb.geom.Size { w: 44, h: 36 }
+        for _ in 0..4 {
+            let .Some(a) = whole.read()? else { fail MovieError.Malformed }
+            let .Some(b) = part.read()? else { fail MovieError.Malformed }
+            let .Some(p) = a.picture else { fail MovieError.Malformed }
+            let .Some(q) = b.picture else { fail MovieError.Malformed }
+            let .Yuv { y, u, v } = p.native else { fail MovieError.Malformed }
+            let .Yuv { y: cut_y, u: cut_u, v: cut_v } = q.native else { fail MovieError.Malformed }
+            assert cut_y == visible(y, 48, 44, 36)
+            assert cut_u == visible(u, 24, 22, 18)
+            assert cut_v == visible(v, 24, 22, 18)
+        }
+        assert part.read()? is .None
+    }
+}
+
+test "T551 First picture without a predecessor" {
+    provide { std.sys.Host } {
+        let movie = Movie.open(clip("early")?)?
+        for number in 1u64..=4 {
+            let .Some(packet) = movie.read()? else { fail MovieError.Malformed }
+            let .Some(p) = packet.picture else { fail MovieError.Malformed }
+            assert p.number == number
+            let .Yuv { y, u, v } = p.native else { fail MovieError.Malformed }
+            // Block 0 is skipped and block 1 is moved. The others have the colors of make.py, and later pictures skip everything.
+            for i in 0u64..64 * 32 {
+                let (column, row) = (i % 64 / 8, i / 64 / 8)
+                assert y[i].to_u64() == if row == 0 && column < 2 { 16u64 } else { 40 + 6 * column + 3 * row }
+            }
+            for i in 0u64..32 * 16 {
+                let black = i / 32 < 8 && i % 32 < 16
+                assert u[i] == if black { 128u8 } else { 110 }
+                assert v[i] == if black { 128u8 } else { 150 }
+            }
+        }
+        assert movie.read()? is .None
+    }
+}
+
+test "T534 Indexed frames" {
+    provide { std.sys.Host } {
+        let frames = pictures(Movie.open(clip("index")?)?, "index")?
+        assert frames[0] != frames[1]
+    }
+}
+
+test "T535 Block codes and end of stream" {
+    provide { std.sys.Host } {
+        for name in ["index", "rgb"] { assert pictures(Movie.open(clip(name)?)?, name)?.len() == 4 }
+    }
+}
+
+test "T544 Invalid setup" {
+    provide { std.sys.Host } {
+        for name in ["shortb", "shortm", "zero", "zerom", "rate", "denom", "many", "order", "outside", "big", "bigm", "storage", "max", "timer"] {
+            let data = clip(name)?
+            assert (try Movie.open(move data)) is .Err(.Malformed)
+        }
+    }
+}

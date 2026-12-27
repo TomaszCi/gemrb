@@ -1,0 +1,69 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace gemrb.movie
+
+/// Only the benchmark checks the release timing. The regular tests check the workload.
+priv fn sequence(bytes: [u8], samples: u64) -> u64 fails { MovieError } {
+    let movie = Movie.open(bytes.to_vec())?
+    let size = gemrb.geom.Size { w: 640, h: 480 }
+    if movie.size() != size { fail .Malformed }
+    let checksum = std.hash.Fnv64.new()
+    let count: u64 = 0
+    for i in 1u64..=60 {
+        let .Some(packet) = movie.read()? else { fail .Malformed }
+        let .Some(picture) = packet.picture else { fail .Malformed }
+        if picture.number != i { fail .Malformed }
+        let surface = picture.surface(size)
+        if surface.pixels().len() != 640 * 480 * 4 { fail .Malformed }
+        checksum.update(surface.pixels())
+        count += packet.samples.len()
+        let audio = std.bytes.Bytes.new()
+        audio.push_u64_le(gemrb.testkit.hash_pcm(packet.samples))
+        checksum.update(audio.view_of())
+    }
+    if count != samples || movie.read()? is .Some(_) { fail .Malformed }
+    checksum.finish()
+}
+
+priv fn checked_sequence(value: Option<u64>) -> u64 requires value.is_some() { value ?? 0 }
+priv fn at_least_30_fps(ns: f64, checksum: u64) -> u64 requires ns <= 2000000000.0 { checksum }
+
+/// The fixture has the full header, one cycle and the end marker.
+priv fn workload(name: str) -> Vec<u8> {
+    let encoded = if name == "benchb" { BENCHB } else { BENCHM }
+    let data = std.compress.gzip.decompress(std.text.from_hex(encoded) ?? [], 4000000) ?? []
+    let start = 6 + data[0].to_u64() + 256 * data[1].to_u64()
+    let length: u64 = 0
+    for i in 0u64..4 { length = length * 256 + data[5 - i].to_u64() }
+    let bytes = data[6..start].to_vec()
+    let cycle = data[start..start + length].to_vec()
+    for _ in 0..15 { bytes.append_copy(cycle) }
+    bytes.append_copy(data[start + length..data.len()].to_vec())
+    bytes
+}
+
+priv fn measure(mut b: std.perf.Bencher, name: str, samples: u64) -> u64 {
+    let bytes = workload(name)
+    b = std.perf.Bencher.with_config(name, std.perf.BenchConfig {
+        fixed_batch_iters: .Some(1), warmup_batches: 1, samples: 5,
+    })
+    let sum: u64 = 0
+    while b.step() {
+        let value = try sequence(bytes, samples)
+        sum = sum.wrapping_add(checked_sequence(match value { .Ok(n) => .Some(n), .Err(_) => .None }))
+    }
+    at_least_30_fps(b.finish().stats.median_ns_per_iter, sum)
+}
+
+pub fn bench_movie_T546(mut b: std.perf.Bencher) -> u64 { measure(mut b, "benchb", 57600) }
+pub fn bench_movie_T547(mut b: std.perf.Bencher) -> u64 { measure(mut b, "benchm", 240) }
+
+test "T546 Bink throughput" {
+    assert sequence(workload("benchb"), 57600)? != 0
+}
+
+test "T547 Interplay throughput" {
+    assert sequence(workload("benchm"), 240)? != 0
+}

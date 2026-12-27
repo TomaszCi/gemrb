@@ -3,7 +3,7 @@
 #
 # SPDX-License-Identifier: GPL-2.0-or-later
 
-"""Scenarios T59, T93, T114, T123, T175, T203, T331 and T427 of openspec/specs: the committed vectors come from the C++ code.
+"""Scenarios T59, T93, T114, T123, T175, T203, T331, T427 and T548 of openspec/specs: the committed vectors come from the C++ code.
 
     vectors_e2e.py path/to/blood_vectors [--update]
 
@@ -56,6 +56,31 @@ class VectorsTest(unittest.TestCase):
 
 	def test_T59_vectors_are_current(self):
 		self.compare(self.fresh, read(VECTORS))
+
+	def test_T548_movies(self):
+		movies = self.fresh["movies.txt"]
+		self.assertEqual(movies, read(VECTORS)["movies.txt"])
+		# Keep the raw C++ exceptions distinct from the four display markers.
+		self.assertIn(b"D814 unsigned silence 0 0 0\n", movies)
+		self.assertIn(b"Bink skipped 1 copies 3 feeds 4\n", movies)
+		def section(name):
+			return movies.decode("ascii").split(f"[{name}]\n")[1].split("\n[")[0].splitlines()
+		for name in ("index", "rgb", "bars", "green", "delta1", "delta2", "wrap8", "wrap16"):
+			rows = section(name)
+			self.assertEqual([row.split()[0] for row in rows[1:5]], ["1", "2", "3", "4"])
+			self.assertIn("D816 " + rows[4].split(" | ")[0][2:], rows[5:])
+			self.assertIn("D817 feeds before first wait 2", rows[5:])
+		# D812: C++ decodes the whole blocks, 960 samples, whatever size a packet states.
+		for name in ("count", "spare"):
+			self.assertEqual([row.split(" | ")[1].split()[2] for row in section(name)[1:5]], ["960"] * 4)
+		# D819: solo starts with the picture of bars, but C++ loses it.
+		self.assertNotEqual(section("solo")[1].split(" | ")[0], section("bars")[1].split(" | ")[0])
+		with tempfile.TemporaryDirectory() as directory:
+			vectors = os.path.join(directory, "foundations")
+			os.mkdir(vectors)
+			generate(vectors)
+			self.compare(read(vectors), self.fresh)
+			self.compare(read(os.path.join(vectors, SAVED)), self.saved)
 
 	def test_T203_saved_files_are_current(self):
 		self.compare(self.saved, read(os.path.join(VECTORS, SAVED)))

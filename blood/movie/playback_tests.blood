@@ -1,0 +1,452 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace gemrb.movie
+
+priv struct Display {
+    times: Vec<u64> = []
+    hashes: Vec<u64> = []
+    pixels: Vec<Vec<u8>> = []
+    polls: Vec<u64> = []
+    sent: u64 = 0
+}
+
+priv service VideoLog { fn display() -> Display }
+
+priv fn us() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1000 }
+
+priv fn message(input: gemrb.host.Input) -> Vec<gemrb.host.Message> {
+    [gemrb.host.Message { input: input.clone(), mods: 0 }]
+}
+
+priv layer Window(move action: str): gemrb.host.Host, VideoLog needs { std.sys.Clock, std.sys.Clock.TestControl } {
+    let log: std.sync.Mutex<Display> = std.sync.Mutex.new(Display {})
+    fn display() -> Display { log.with { mut d => std.mem.replace(mut d, Display {}) } }
+    fn present(surface: gemrb.host.Surface) {
+        let now = us()
+        let jump = log.with { mut d =>
+            d.times.push(now)
+            d.hashes.push(gemrb.testkit.hash_bytes(surface.pixels()))
+            d.pixels.push(surface.pixels().to_vec())
+            d.times.len() == 1
+        }
+        if jump && action == "late" { std.sys.Clock.Test.advance(std.time.Duration { ns: 85000000 }) }
+    }
+    fn poll() -> Vec<gemrb.host.Message> {
+        let now = us()
+        let at = gemrb.geom.Point.new(1, 1)
+        log.with { mut d =>
+            d.polls.push(now)
+            if action == "toggle" {
+                if d.sent < 2 && now >= 50000 + 40000 * d.sent {
+                    d.sent += 1
+                    return message(.KeyDown { key: 115, character: 0 })
+                }
+                return []
+            }
+            if now < 5000 || d.sent != 0 { return [] }
+            d.sent += 1
+            match action {
+                "esc" => message(gemrb.host.Input.key(gemrb.host.KEY_ESCAPE, 0, true)),
+                "key" => message(gemrb.host.Input.key(97, 0, true)),
+                "press" => message(.Press { at, button: 1 }),
+                "quit" => message(.Quit),
+                "up" => message(gemrb.host.Input.key(97, 0, false)),
+                "touch" => message(.TouchDown { fingers: [gemrb.host.Finger { id: 1, at, delta: gemrb.geom.Point.new(0, 0) }] }),
+                "release" => message(.Release { at, button: 1 }),
+                "move" => message(.Move { at }),
+                "text" => message(.Text { text: "a" }),
+                _ => {
+                    for button in 0..15 { if action == "button $button" { return message(.ControllerDown { button: button.to_u8() }) } }
+                    []
+                }
+            }
+        }
+    }
+    fn set_fullscreen(_on: bool) -> bool { false }
+    fn is_fullscreen() -> bool { false }
+    fn set_grabbed(_on: bool) {}
+    fn is_grabbed() -> bool { false }
+    fn capture_mouse(_on: bool) {}
+    fn start_text(_area: gemrb.geom.Region) {}
+    fn stop_text() {}
+    fn is_text_active() -> bool { true }
+    fn set_title(_title: str) {}
+    fn set_scroll_speed(_speed: i32) {}
+    fn configure_gamepad(_speed: i32, _acceleration: i32, _left_zone: i32, _right_zone: i32) {}
+    fn has_touch() -> bool { false }
+}
+
+priv struct SoundLog {
+    created: Vec<i32> = []
+    calls: Vec<str> = []
+    samples: Vec<i16> = []
+    times: Vec<u64> = []
+    formats: Vec<(u8, u32)> = []
+}
+
+priv service AudioLog { fn sound() -> SoundLog }
+
+priv layer Speakers(move fault: str): gemrb.audio.AudioBackend, AudioLog needs { std.sys.Clock } {
+    let log: std.sync.Mutex<SoundLog> = std.sync.Mutex.new(SoundLog {})
+    fn sound() -> SoundLog { log.with { mut a => std.mem.replace(mut a, SoundLog {}) } }
+    fn create_source(_config: gemrb.audio.Playback) -> Option<gemrb.audio.Source> { .Some(gemrb.audio.Source { first: 0, second: 0 }) }
+    fn free_source(_source: gemrb.audio.Source) {}
+    fn load(_samples: [i16], _channels: u8, _rate: u32, _split: bool) -> Option<gemrb.audio.Buffer> { .Some(gemrb.audio.Buffer { first: 0, second: 0 }) }
+    fn free_buffer(_buffer: gemrb.audio.Buffer) -> bool { true }
+    fn enqueue(_source: gemrb.audio.Source, _buffer: gemrb.audio.Buffer) -> bool { true }
+    fn is_playing(_source: gemrb.audio.Source) -> bool { false }
+    fn configure(_source: gemrb.audio.Source, _config: gemrb.audio.Playback) {}
+    fn stop(_source: gemrb.audio.Source) {}
+    fn stop_looping(_source: gemrb.audio.Source) {}
+    fn set_occluded(_source: gemrb.audio.Source, _occluded: bool) {}
+    fn set_pitch(_source: gemrb.audio.Source, _percent: i32) {}
+    fn set_position(_source: gemrb.audio.Source, _position: gemrb.geom.Point, _height: i32) {}
+    fn set_volume(_source: gemrb.audio.Source, _master: i32, _channel: i32) {}
+    fn create_stream(config: gemrb.audio.Playback) -> Option<gemrb.audio.Stream> {
+        log.with { mut a => a.created.push(config.master) }
+        if fault == "refuse" { .None } else { .Some(gemrb.audio.Stream { source: 42 }) }
+    }
+    fn feed(stream: gemrb.audio.Stream, samples: [i16], channels: u8, rate: u32) -> bool {
+        let now = us()
+        log.with { mut a =>
+            a.calls.push("feed ${stream.source}")
+            a.times.push(now)
+            a.formats.push((channels, rate))
+            a.samples.append_copy(samples.to_vec())
+            !(fault == "reject" && a.times.len() == 2)
+        }
+    }
+    fn free_stream(s: gemrb.audio.Stream) { log.with { mut a => a.calls.push("free ${s.source}") } }
+    fn stop_stream(s: gemrb.audio.Stream) { log.with { mut a => a.calls.push("stop ${s.source}") } }
+    fn has_processed(_stream: gemrb.audio.Stream) -> bool { false }
+    fn pause(_stream: gemrb.audio.Stream) {}
+    fn resume(_stream: gemrb.audio.Stream) {}
+    fn set_stream_volume(_stream: gemrb.audio.Stream, _master: i32, _channel: i32) {}
+    fn set_listener(_position: gemrb.geom.Point) {}
+    fn set_reverb(_reverb: gemrb.audio.Reverb) {}
+    fn is_silent() -> bool { false }
+}
+
+priv struct Run {
+    outcome: Result<Outcome, MovieError>
+    video: Display
+    audio: SoundLog
+    end: u64
+    refs: Vec<Option<u32>>
+    colors: Vec<gemrb.image.Color>
+}
+
+priv fn play_clip(move opened: Result<Movie, MovieError>, action: str = "", size: gemrb.geom.Size = SCREEN, subtitles: bool = false) -> Run needs { std.sys.Clock, std.sys.Clock.TestControl } {
+    std.sys.Clock.Test.reset()
+    provide { Window(action.clone()), Speakers(action.clone()) } {
+        let settings = gemrb.audio.Settings.new()
+        settings.movie = 37
+        let cues: Vec<Cue> = []
+        if subtitles {
+            cues.push(Cue { frame: 2, reference: 10 })
+            cues.push(Cue { frame: 4, reference: 20 })
+        }
+        let refs: Vec<Option<u32>> = []
+        let colors: Vec<gemrb.image.Color> = []
+        let outcome = match move opened {
+            .Err(e) => Result<Outcome, MovieError>.Err(e),
+            .Ok(m) => try Movie.play(move m, size, settings, true, cues, .Some(INK)) { _s, reference, color =>
+                refs.push(reference)
+                colors.push(color)
+            },
+        }
+        Run { outcome, video: VideoLog.display(), audio: AudioLog.sound(), end: us(), refs, colors }
+    }
+}
+
+priv fn run_clip(name: str, action: str = "", screen: gemrb.geom.Size = SCREEN, subtitles: bool = false) -> Run needs {
+    std.sys.Fs, std.sys.Clock, std.sys.Clock.TestControl
+} fails { std.sys.IoError } {
+    let data = clip(name)?
+    play_clip(try Movie.open(move data), action, screen, subtitles)
+}
+
+priv fn done(r: Run) needs { std.test.Asserts } {
+    assert r.outcome is .Ok(.Completed)
+    assert r.video.times.len() == 4
+}
+
+test "T531 Missing and unsupported" {
+    provide { std.sys.SystemFs, std.Log.Null, std.sys.Clock.Test } {
+        let manager = gemrb.res.Manager.new()
+        let missing = play_clip(try Movie.find(manager, "missing"))
+        assert missing.outcome is .Err(.Missing)
+        assert missing.video.times.is_empty() && missing.audio.created.is_empty()
+        for name in ["mov", "wbm", "bikf", "two"] {
+            let r = run_clip(name)?
+            assert r.outcome is .Err(.Unsupported)
+            assert r.video.times.is_empty() && r.audio.created.is_empty()
+        }
+    }
+}
+
+test "T533 No soundtrack" {
+    provide { std.sys.SystemFs, std.sys.Clock.Test } {
+        let hashes = pictures(Movie.open(clip("silent")?)?, "dct")?
+        let r = run_clip("silent")?
+        done(r)
+        assert r.video.hashes == hashes
+        assert r.audio.created.is_empty() && r.audio.calls.is_empty()
+    }
+}
+
+test "T536 PST override" {
+    provide { std.sys.SystemFs, std.sys.Clock.Test } {
+        let bytes = std.sys.Fs.read("gemrb/override/pst/cannon.mve")?
+        let r = play_clip(try Movie.open(move bytes))
+        assert !(r.outcome is .Err(.Missing))
+        assert r.video.times.is_empty() && r.audio.samples.is_empty()
+        if !r.audio.created.is_empty() {
+            assert r.audio.created.len() == 1 && r.audio.calls == ["stop 42", "free 42"]
+        }
+    }
+}
+
+priv fn check_audio(name: str, floating: bool) needs { std.sys.Fs, std.test.Asserts, std.sys.Clock, std.sys.Clock.TestControl } fails {
+    std.sys.IoError, std.Malformed, std.Overflow, NotFound
+} {
+    let r = run_clip(name)?
+    done(r)
+    let rows = gemrb.testkit.section_lines("movies.txt", name)?
+    assert r.audio.created == [37]
+    let offset: u64 = 0
+    let i: u64 = 0
+    let calls: Vec<str> = []
+    for row in 1u64..=4 {
+        let fields = rows[row].split(" | ")[1].split(" ")
+        if fields[0] == "none" { continue }
+        calls.push("feed 42")
+        if fields[0] == "silence" {
+            assert r.audio.formats[i] == (1, 22050)
+            for j in 0u64..3 { assert r.audio.samples[offset + j] == 0 }
+            offset += 3
+        } else {
+            let count = std.num.parse_u64(fields[2])?
+            let (channels, rate) = r.audio.formats[i]
+            assert "$rate" == fields[0] && "$channels" == fields[1]
+            assert fields.len() == count + 4
+            if floating {
+                for j in 0..count {
+                    let diff = r.audio.samples[offset + j].to_i64() - std.num.parse_i64(fields[j + 4])?
+                    assert diff >= -1 && diff <= 1
+                }
+            } else {
+                assert gemrb.testkit.hex64(gemrb.testkit.hash_pcm(r.audio.samples[offset..offset + count])) == fields[3]
+            }
+            offset += count
+        }
+        i += 1
+    }
+    assert offset == r.audio.samples.len()
+    calls.push("stop 42")
+    calls.push("free 42")
+    assert r.audio.calls == calls
+}
+
+test "T537 Bink transforms" {
+    provide { std.sys.SystemFs, std.sys.Clock.Test } {
+        // blocks and blocks2 have noise in all bands at 22050 and 44100 Hz. The sizes that count states and
+        // the end of a packet of spare do not match their blocks.
+        for name in ["dct", "rdft", "blocks", "blocks2", "count", "spare"] { check_audio(name, true)? }
+        let r = run_clip("mono")?
+        done(r)
+        assert r.audio.created == [37]
+        assert r.audio.samples == Vec.filled<i16>(1920, 0)
+        assert r.audio.formats.len() == 4
+        for format in r.audio.formats { assert format == (1, 16000) }
+    }
+}
+
+test "T538 Interplay sound" {
+    provide { std.sys.SystemFs, std.sys.Clock.Test } {
+        for name in ["bars", "index", "delta1", "delta2"] { check_audio(name, false)? }
+    }
+}
+
+test "T539 Audio unavailable" {
+    provide { std.sys.SystemFs, std.sys.Clock.Test } {
+        let expected = pictures(Movie.open(clip("index")?)?, "index")?
+        for action in ["refuse", "reject"] {
+            let r = run_clip("index", action)?
+            done(r)
+            assert r.video.hashes == expected
+            assert r.audio.created == [37]
+            if action == "refuse" { assert r.audio.calls.is_empty() }
+            else { assert r.audio.calls == ["feed 42", "feed 42", "stop 42", "free 42"] }
+        }
+    }
+}
+
+test "T549 Interplay variety" {
+    provide { std.sys.SystemFs, std.sys.Clock.Test } {
+        for name in ["wrap8", "wrap16"] {
+            assert pictures(Movie.open(clip(name)?)?, name)?.len() == 4
+            check_audio(name, false)?
+        }
+
+        // The second chunk of solo shows a picture, which C++ loses. It equals the first one of bars.
+        let expected: Vec<str> = [gemrb.testkit.section_lines("movies.txt", "bars")?[1].split(" | ")[0].clone()]
+        let rows = gemrb.testkit.section_lines("movies.txt", "solo")?
+        for i in 1u64..=4 { expected.push("${i + 1} ${rows[i].split(" | ")[0][2..]}") }
+        let movie = Movie.open(clip("solo")?)?
+        for number in 1u64..=5 {
+            let .Some(packet) = movie.read()? else { fail MovieError.Malformed }
+            let .Some(p) = packet.picture else { fail MovieError.Malformed }
+            assert "${p.number} ${native_hash(p)}" == expected[number - 1]
+        }
+        assert movie.read()? is .None
+        let solo = run_clip("solo")?
+        assert solo.outcome is .Ok(.Completed)
+        assert solo.video.times == [0, 40000, 80000, 120000, 160000]
+        assert solo.audio.created.is_empty() && solo.audio.calls.is_empty()
+
+        let hashes = pictures(Movie.open(clip("noend")?)?, "index")?
+        let open_end = run_clip("noend")?
+        done(open_end)
+        assert open_end.video.hashes == hashes
+        // Half the header of a chunk is not an end.
+        let bytes = clip("noend")?
+        bytes.append_copy([4u8, 0])
+        let cut = play_clip(try Movie.open(move bytes))
+        assert cut.outcome is .Err(.Malformed)
+    }
+}
+
+priv fn bar(name: str, x: i32) -> (u8, u8, u8) {
+    if name == "luma" { return if x < 16 { (0, 0, 0) } else { (255, 255, 255) } }
+    if name == "green" {
+        return match x / 8 { 0 => (0, 255, 0), 1 => (0, 0, 255), 2 => (255, 0, 0), _ => (255, 255, 255) }
+    }
+    match x / 8 { 0 => (252, 0, 0), 1 => (0, 252, 0), 2 => (0, 0, 252), _ => (252, 252, 252) }
+}
+
+test "T540 Pixels and borders" {
+    provide { std.sys.SystemFs, std.sys.Clock.Test } {
+        for name in ["bars", "green", "luma"] {
+            for border in [4i32, -4] {
+                let size = gemrb.geom.Size { w: 32 + 2 * border, h: 16 + 2 * border }
+                let r = run_clip(name, "", size)?
+                done(r)
+                let expected: Vec<u8> = []
+                for y in 0i32..size.h {
+                    for x in 0i32..size.w {
+                        let outside = x < border || x >= 32 + border || y < border || y >= 16 + border
+                        let (red, green, blue) = if outside { (0u8, 0u8, 0u8) } else { bar(name, x - border) }
+                        expected.push(red)
+                        expected.push(green)
+                        expected.push(blue)
+                        expected.push(255)
+                    }
+                }
+                for pixels in r.video.pixels { assert pixels == expected }
+            }
+        }
+        // The planes of blocks have different colors next to each other, and T550 compares them with C++.
+        let size = gemrb.geom.Size { w: 48, h: 40 }
+        let r = run_clip("blocks", "", size)?
+        done(r)
+        let movie = Movie.open(clip("blocks")?)?
+        for pixels in r.video.pixels {
+            let .Some(packet) = movie.read()? else { fail MovieError.Malformed }
+            let .Some(p) = packet.picture else { fail MovieError.Malformed }
+            let .Yuv { y, u, v } = p.native else { fail MovieError.Malformed }
+            for i in 0u64..48 * 40 {
+                let j = i / 48 / 2 * 24 + i % 48 / 2
+                let color = bt601(y[i], u[j], v[j])
+                for c in 0u64..3 {
+                    // Rounding may differ by one.
+                    let difference = pixels[i * 4 + c].to_f64() - std.num.clamp(color[c], 0.0, 255.0)
+                    assert difference > -1.5 && difference < 1.5
+                }
+                assert pixels[i * 4 + 3] == 255
+            }
+        }
+    }
+}
+
+/// Limited range BT.601 without the integer arithmetic of the player.
+priv fn bt601(y: u8, u: u8, v: u8) -> [f64; 3] {
+    let l = (y.to_f64() - 16.0) * 255.0 / 219.0
+    let a = (u.to_f64() - 128.0) * 255.0 / 224.0
+    let b = (v.to_f64() - 128.0) * 255.0 / 224.0
+    [l + 1.402 * b, l - 0.344136 * a - 0.714136 * b, l + 1.772 * a]
+}
+
+test "T541 On time and late" {
+    provide { std.sys.SystemFs, std.sys.Clock.Test } {
+        let expected = pictures(Movie.open(clip("index")?)?, "index")?
+        let normal = run_clip("index")?
+        done(normal)
+        assert normal.video.hashes == expected
+        assert normal.video.times == [0, 40000, 80000, 120000]
+        assert normal.audio.times == normal.video.times
+        assert normal.end == 160000
+        let last: u64 = 0
+        for poll in normal.video.polls {
+            assert poll - last <= 10000
+            last = poll
+        }
+        assert normal.end - last <= 10000
+        let late = run_clip("index", "late")?
+        assert late.outcome is .Ok(.Completed)
+        assert late.video.times == [0, 85000, 120000]
+        assert late.video.hashes == [expected[0], expected[2], expected[3]]
+        assert late.audio.times == [0, 85000, 85000, 120000]
+        assert late.audio.samples == normal.audio.samples && late.audio.samples.len() == 16
+        assert late.end == 160000
+    }
+}
+
+test "T542 Skip and quit" {
+    provide { std.sys.SystemFs, std.sys.Clock.Test } {
+        let expected = pictures(Movie.open(clip("index")?)?, "index")?
+        for action in [
+            "esc", "key", "press", "quit", "touch", "button 0", "button 1", "button 2", "button 3", "button 4", "button 7",
+            "button 9", "button 10", "button 11", "button 12", "button 13", "button 14",
+        ] {
+            let r = run_clip("index", action)?
+            if action == "quit" { assert r.outcome is .Ok(.Quit) } else { assert r.outcome is .Ok(.Skipped) }
+            assert r.video.hashes == [expected[0]] && r.end < 40000
+            assert r.audio.created == [37] && r.audio.calls == ["feed 42", "stop 42", "free 42"]
+            let again = run_clip("index")?
+            done(again)
+            assert again.video.hashes == expected
+        }
+        for action in ["up", "release", "move", "text", "button 5", "button 6", "button 8"] { done(run_clip("index", action)?) }
+    }
+}
+
+test "T543 Subtitle transitions" {
+    provide { std.sys.SystemFs, std.sys.Clock.Test } {
+        for action in ["", "toggle"] {
+            let r = run_clip("index", action, SCREEN, true)?
+            done(r)
+            let third: Option<u32> = if action == "" { .Some(10) } else { .None }
+            assert r.refs == [.None, .Some(10), third, .Some(20)]
+            assert r.colors[1] == INK && r.colors[3] == INK
+        }
+        let empty = run_clip("index", "toggle")?
+        done(empty)
+        for reference in empty.refs { assert reference is .None }
+    }
+}
+
+test "T545 Broken packets" {
+    provide { std.sys.SystemFs, std.sys.Clock.Test } {
+        for name in ["bundle", "motion", "larger", "cut", "segment", "palette", "map", "opcode", "compressed", "under", "over"] {
+            let r = run_clip(name)?
+            assert r.outcome is .Err(.Malformed)
+            assert r.video.times == [0]
+            assert r.audio.created == [37] && r.audio.calls == ["feed 42", "stop 42", "free 42"]
+            let expected: u64 = if name == "compressed" { 5 } else if ["bundle", "motion", "larger", "cut"].to_vec().contains(name) { 960 } else { 4 }
+            assert r.audio.samples.len() == expected
+        }
+    }
+}
