@@ -537,7 +537,8 @@ static void HostShapes(VectorFile& file)
 static void HostEffects(VectorFile& file)
 {
 	Section lights(file, "lights", Section::ALL);
-	for (const Size& size : { Size(2, 2), Size(7, 5), Size(64, 48), Size(200, 200), Size(500, 400) }) {
+	// equal sides are different in Blood, see D139
+	for (const Size& size : { Size(7, 5), Size(64, 48), Size(48, 64), Size(500, 400) }) {
 		for (const int intensity : { 0, 128, 255 }) {
 			const Holder<Sprite2D> light = CreateLight(size, intensity);
 			uint64_t hash = FNV_START;
@@ -643,6 +644,19 @@ static void KnownHost()
 		std::string row;
 		for (int x = 600; x < 1200; x += 50) row += fmt::format(" {}", light->GetPixel(Point(x, 450)).a);
 		s.Line("{}", row);
+	}
+	{
+		Section s(file, "D139 lights with equal sides", Section::ALL);
+		for (const int side : { 12, 200 }) {
+			const Holder<Sprite2D> light = CreateLight(Size(side, side), 255);
+			std::string row;
+			std::string column;
+			for (int i = 0; i < side; i += side / 10) {
+				row += fmt::format(" {}", light->GetPixel(Point(i, side / 2)).a);
+				column += fmt::format(" {}", light->GetPixel(Point(side / 2, i)).a);
+			}
+			s.Line("{} |{} |{}", side, row, column);
+		}
 	}
 }
 

@@ -101,7 +101,7 @@ State of `ui` 0.0.23 on Linux:
 | `gpu` package | only the simulated layer `Gpu.Sim` | read |
 | `ui.kit` controls, text and fonts, full screen, pointer grab, clipboard, text input, macOS and Windows | unknown | not tested |
 
-Next: get the probe to build, then run it, then test input in a real window, then `ui.kit` for the engine-own windows.
+The tests are planned in the OpenSpec change `ui-evaluation` (branch `blood/ui-evaluation`).
 
 ## UI kit mapping
 

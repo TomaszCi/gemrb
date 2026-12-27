@@ -6,10 +6,29 @@ namespace gemrb.host
 
 priv const GAME: gemrb.geom.Size = gemrb.geom.Size { w: 640, h: 480 }
 
+/// What only the tests need of SDL.
+priv extern service SdlTest {
+    fn attach_pad(kind: i32, axes: i32, buttons: i32, hats: i32) -> i32 = "SDL_JoystickAttachVirtual"
+    fn detach_pad(index: i32) -> i32 = "SDL_JoystickDetachVirtual"
+    fn open_pad(index: i32) -> u64 = "SDL_JoystickOpen"
+    fn close_pad(pad: u64) = "SDL_JoystickClose"
+    fn set_pad_axis(pad: u64, axis: i32, value: i16) -> i32 = "SDL_JoystickSetVirtualAxis"
+    fn set_pad_button(pad: u64, button: i32, value: u8) -> i32 = "SDL_JoystickSetVirtualButton"
+    fn started(systems: u32) -> u32 = "SDL_WasInit"
+    fn window_from(id: u32) -> u64 = "SDL_GetWindowFromID"
+    fn wait(ms: u32) = "SDL_Delay"
+}
+
 /// Opens a window without a display.
-priv fn headless(size: gemrb.geom.Size, window: gemrb.geom.Size) -> Window needs { Sdl, std.Log } fails { NoWindow } {
+priv fn headless(
+    size: gemrb.geom.Size,
+    window: gemrb.geom.Size,
+    vsync: bool = false,
+    quality: str = "best",
+    gamepads: bool = true,
+) -> Window needs { Sdl, std.Log } fails { NoWindow } {
     set_driver("dummy")
-    Window.open("test", size, window)?
+    Window.open("test", size, window, vsync, quality, gamepads)?
 }
 
 priv fn set_driver(name: str) needs { Sdl } {
@@ -39,6 +58,10 @@ priv fn push(mut event: Vec<u8>) needs { Sdl, std.test.Asserts } { assert Sdl.pu
 /// What the host gives for one event of SDL, as raw as the driver of C++.
 priv fn answer(mut event: Vec<u8>) -> str needs { Sdl, Host, std.test.Asserts } {
     push(mut event)
+    polled()
+}
+
+priv fn polled() -> str needs { Host } {
     let text = ""
     for m in Host.poll() { text.push(message_line(m)) }
     text
@@ -46,6 +69,7 @@ priv fn answer(mut event: Vec<u8>) -> str needs { Sdl, Host, std.test.Asserts } 
 
 priv fn message_line(m: Message) -> str {
     match m.input {
+        .Move { at } => " 0 ${m.mods} ${at.x},${at.y}",
         .Press { at, button } => " 2 ${m.mods} ${at.x},${at.y} ${-at.x},${-at.y} $button $button 0",
         .Release { at, button } => " 1 ${m.mods} ${at.x},${at.y} ${-at.x},${-at.y} 0 $button 0",
         .Scroll { by } => " 3 ${m.mods} 0,0 ${by.x},${by.y} 0 0 0",
@@ -71,7 +95,9 @@ priv fn numbers(name: str) -> Vec<i64> fails { std.Malformed, std.Overflow } {
 
 test "T422 showing a frame" {
     provide { std.sys.Host, Sdl, std.Log.Null } {
-        let window = headless(GAME, GAME)?
+        let window = headless(GAME, GAME, false, "nearest")?
+        // the game draws its own pointer
+        assert Sdl.show_cursor(-1) == 0
         provide { Host.Sdl(window) } {
             let surface = random_background(640, 480)
             Host.present(surface)
@@ -91,6 +117,41 @@ test "T422 showing a frame" {
                     if scaled.pixel(spot(x, y)) != small.pixel(spot(x / 2, y / 2)) { std.test.fail_msg("other scaled pixel at $x,$y"); return }
                 }
             }
+        }
+    }
+}
+
+test "T422 a scaled frame is smooth" {
+    provide { std.sys.Host, Sdl, std.Log.Null } {
+        let halves = Surface.new(gemrb.geom.Size { w: 64, h: 48 })
+        halves.clear(WHITE_PIXEL)
+        halves.rect(gemrb.geom.Region.new(0, 0, 32, 48), BLACK, true)
+        // the quality of one window does not stay for the next one
+        for quality in ["nearest", "", "best", "nearest"] {
+            let window = if quality.is_empty() { headless(GAME, GAME)? } else { headless(GAME, GAME, false, quality)? }
+            provide { Host.Sdl(window) } {
+                Host.present(halves)
+                let shown = window.shown()
+                assert shown.pixel(spot(5, 240)) == BLACK && shown.pixel(spot(634, 240)) == WHITE_PIXEL
+                let mixed: i32 = 0
+                for x in 300i32..340 {
+                    let c = shown.pixel(spot(x, 240))
+                    if c != BLACK && c != WHITE_PIXEL { mixed += 1 }
+                }
+                std.test.assert_eq("mixed colors with '$quality'", mixed > 0, quality != "nearest")
+            }
+        }
+    }
+}
+
+test "T422 vertical synchronisation" {
+    provide { std.sys.Host, Sdl, std.Log.Null } {
+        // the software renderer always says that it waits for the display, and never does, so only the picture is checked
+        let window = headless(GAME, GAME, true)?
+        provide { Host.Sdl(window) } {
+            let surface = random_background(640, 480)
+            Host.present(surface)
+            assert window.shown().pixels() == surface.pixels()
         }
     }
 }
@@ -185,6 +246,180 @@ test "T423 text, sticks and the clipboard" {
     }
 }
 
+test "T423 keys after the end of the text input" {
+    provide { std.sys.Host, Sdl, std.Log.Null } {
+        let window = headless(GAME, GAME)?
+        provide { Host.Sdl(window) } {
+            let _ = Host.poll()
+            Sdl.set_mods(0)
+            // what comes before the key m, and if it ends the text input
+            for (kind, first, ends) in [
+                (0x401u32, " 2 0 12,34 -12,-34 1 1 0", true), (0x700, " 8 0 0,0 0,0 1 0", true), (0x2000, " other", true),
+                (0x402, " 1 0 12,34 -12,-34 0 1 0", false), (0x400, " 0 0 12,34", false),
+            ] {
+                Host.start_text(gemrb.geom.Region.new(0, 0, 10, 10))
+                // the numbers of a finger are elsewhere, so it is at 0,0
+                let e = if kind == 0x700 { sdl_event(kind, []) } else { sdl_event(kind, [(20u64, 12u32), (24, 34)]) }
+                if kind != 0x700 { e[16] = 1 }
+                push(mut e)
+                let key = sdl_event(0x300, [(20u64, 109u32)])
+                push(mut key)
+                std.test.assert_eq("after $kind", polled(), if ends { "$first 5 0 109 109 0" } else { first.clone() })
+                Host.stop_text()
+            }
+        }
+    }
+}
+
+test "T423 mouse and wheel" {
+    provide { std.sys.Host, Sdl, std.Log.Null } {
+        for is_vertical in [true, false] {
+            let window = headless(GAME, GAME)?
+            provide { Host.Sdl(window) } {
+                let _ = Host.poll()
+                Sdl.set_mods(0)
+                let move_event = sdl_event(0x400, [(20u64, 12u32), (24, 34)])
+                assert answer(mut move_event) == " 0 0 12,34"
+                // SDL makes these from touches
+                let touched = sdl_event(0x400, [(12u64, std.u32.MAX), (20, 50), (24, 60)])
+                assert answer(mut touched) == ""
+                assert wheel(0, 1, std.u32.MAX) == ""
+
+                assert wheel(0, 1) == " 3 0 0,0 0,10 0 0 0"
+                assert wheel(-2, 0) == " 3 0 0,0 -20,0 0 0 0" && wheel(0, -2) == " 3 0 0,0 0,-20 0 0 0"
+                // from the first step of more than 1 on it counts pixels
+                if is_vertical { assert wheel(0, 2) == " 3 0 0,0 0,2 0 0 0" } else { assert wheel(2, 0) == " 3 0 0,0 2,0 0 0 0" }
+                assert wheel(0, 1) == " 3 0 0,0 0,1 0 0 0" && wheel(-2, 0) == " 3 0 0,0 -2,0 0 0 0"
+            }
+        }
+    }
+}
+
+priv fn wheel(x: i32, y: i32, device: u32 = 0) -> str needs { Sdl, Host, std.test.Asserts } {
+    let e = sdl_event(0x403, [(12u64, device), (16, unsigned(x)), (20, unsigned(y))])
+    answer(mut e)
+}
+
+test "T423 soft keyboard" {
+    provide { std.sys.Host, Sdl, std.Log.Null } {
+        let window = headless(GAME, GAME)?
+        provide { Host.Sdl(window) } {
+            let _ = Host.poll()
+            let area = gemrb.geom.Region.new(0, 0, 10, 10)
+            assert pad_button(14) == " 12 0 14 0"
+            for _ in 0..2 {
+                Host.start_text(area)
+                // each text begins with an upper case letter again
+                assert pad_button(14) == " 9 0 'A'" && pad_button(14) == " 9 0 'a'"
+                // but not if the place of a text changes
+                Host.start_text(area)
+                assert pad_button(14) == " 9 0 'a'"
+                // this one has no meaning for text
+                assert pad_button(0) == " 12 0 0 0"
+                Host.stop_text()
+                assert pad_button(14) == " 12 0 14 0"
+            }
+        }
+    }
+}
+
+/// What the press of a button of a controller gives.
+priv fn pad_button(button: u8) -> str needs { Sdl, Host, std.test.Asserts } {
+    let e = sdl_event(0x651, [])
+    e[12] = button
+    answer(mut e)
+}
+
+/// Polls until there is something, as SDL reads devices at times of its own.
+priv fn next_input() -> str needs { Host, SdlTest } {
+    for _ in 0..200 {
+        let text = polled()
+        if !text.is_empty() { return text }
+        SdlTest.wait(5)
+    }
+    "nothing"
+}
+
+/// Where the pointer is after the last of these movements, for example ` 0 0 12,34`.
+priv fn moved_to(line: str) -> (i32, i32) fails { std.Malformed, std.Overflow } {
+    let n = numbers(line)?
+    if n.len() < 4 || n[0] != 0 { (-1, -1) } else { (n[n.len() - 2].to_i32(), n[n.len() - 1].to_i32()) }
+}
+
+test "T423 a controller" {
+    provide { std.sys.Host, Sdl, SdlTest, std.Log.Null } {
+        let window = headless(GAME, GAME)?
+        provide { Host.Sdl(window) } {
+            let _ = Host.poll()
+            Sdl.set_mods(0)
+            // the second round is a controller that comes after the first one is gone
+            for _ in 0..2 {
+                // SDL_JOYSTICK_TYPE_GAMECONTROLLER
+                let index = SdlTest.attach_pad(1, 6, 15, 0)
+                assert index >= 0
+                let pad = SdlTest.open_pad(index)
+                assert pad != 0
+                let _ = Host.poll()
+                for button in [0u8, 7, 14] {
+                    let _ = SdlTest.set_pad_button(pad, button.to_i32(), 1)
+                    std.test.assert_eq("press", next_input(), " 12 0 $button 0")
+                    let _ = SdlTest.set_pad_button(pad, button.to_i32(), 0)
+                    std.test.assert_eq("release", next_input(), " 11 0 $button 0")
+                }
+                // the right stick to the right, to the left and up
+                let _ = SdlTest.set_pad_axis(pad, 2, 30000)
+                std.test.assert_eq("right", next_input(), " 5 0 $KEY_RIGHT 0 0")
+                let _ = SdlTest.set_pad_axis(pad, 2, -30000)
+                std.test.assert_eq("left", next_input(), " 4 0 $KEY_RIGHT 0 0 5 0 $KEY_LEFT 0 0")
+                let _ = SdlTest.set_pad_axis(pad, 2, 0)
+                std.test.assert_eq("middle", next_input(), " 4 0 $KEY_LEFT 0 0")
+
+                // the left stick moves the pointer from where the mouse is
+                let mouse = sdl_event(0x400, [(20u64, 100u32), (24, 200)])
+                assert answer(mut mouse) == " 0 0 100,200"
+                Host.configure_gamepad(3, 100, 5000, 5000)
+                let _ = SdlTest.set_pad_axis(pad, 0, 20000)
+                let last: i32 = 100
+                for _ in 0..5 {
+                    SdlTest.wait(5)
+                    let (x, y) = moved_to(next_input())?
+                    assert x >= last && y == 200
+                    last = x
+                }
+                // 120 pixels in a second
+                assert last > 100 && last < 640
+                // the dead zones are those of the settings
+                Host.configure_gamepad(3, 100, 25000, 25000)
+                let _ = SdlTest.set_pad_axis(pad, 0, 21000)
+                let _ = SdlTest.set_pad_axis(pad, 2, 21000)
+                let _ = Host.poll()
+                assert polled() == ""
+
+                // the key of a stick does not stay down without its controller
+                let _ = SdlTest.set_pad_axis(pad, 2, 30000)
+                std.test.assert_eq("held", next_input(), " 5 0 $KEY_RIGHT 0 0")
+                assert SdlTest.detach_pad(index) == 0
+                std.test.assert_eq("detached", next_input(), " 4 0 $KEY_RIGHT 0 0")
+                SdlTest.close_pad(pad)
+                let _ = Host.poll()
+                Host.configure_gamepad(0, 103, 5000, 5000)
+            }
+        }
+    }
+}
+
+test "T423 without gamepads" {
+    provide { std.sys.Host, Sdl, SdlTest, std.Log.Null } {
+        // SDL_INIT_GAMECONTROLLER and SDL_INIT_JOYSTICK
+        for gamepads in [false, true] {
+            let window = headless(GAME, GAME, false, "best", gamepads)?
+            provide { Host.Sdl(window) } { assert (SdlTest.started(0x2200) != 0) == gamepads }
+            // the end of the window leaves nothing behind
+            assert SdlTest.started(0x2220) == 0
+        }
+    }
+}
+
 test "T424 coordinates in a scaled window" {
     provide { std.sys.Host, Sdl, std.Log.Null } {
         let window = headless(GAME, gemrb.geom.Size { w: 1280, h: 720 })?
@@ -205,6 +440,77 @@ test "T424 coordinates in a scaled window" {
     }
 }
 
+test "T424 full screen keeps the place of the pointer" {
+    provide { std.sys.Host, Sdl, std.Log.Null } {
+        let window = headless(GAME, GAME)?
+        provide { Host.Sdl(window) } {
+            let _ = Host.poll()
+            Sdl.set_mods(0)
+            for on in [true, false] {
+                Sdl.move_mouse(window.window, 400, 300)
+                let _ = Host.poll()
+                let (mouse_x, mouse_y) = pair { mut x, mut y => let _ = Sdl.mouse(mut x, mut y) }
+                let (left, top) = pair { mut x, mut y => Sdl.window_position(window.window, mut x, mut y) }
+                // without bars, as the display has the proportions of the game
+                let width = window.shown().size().w
+                let x = (mouse_x - left) * 640 / width
+                let y = (mouse_y - top) * 640 / width
+                assert Host.set_fullscreen(on)
+                let (got_x, got_y) = moved_to(polled())?
+                // the pixels of the window are smaller or larger than those of the game
+                if (got_x - x).abs() > 1 || (got_y - y).abs() > 1 {
+                    std.test.fail_msg("full screen $on: the pointer went from $x,$y to $got_x,$got_y")
+                    return
+                }
+            }
+        }
+    }
+}
+
+/// The memory of this program in MiB.
+priv fn memory() -> i64 needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    // the second number counts the pages in memory
+    let text = std.text.from_utf8_lossy(std.sys.Fs.read("/proc/self/statm")?).replace("\n", "")
+    (numbers(text)?.get_cloned(1) ?? 0) * 4 / 1024
+}
+
+test "T425 nothing stays in memory" {
+    provide { std.sys.Host, Sdl, SdlTest, std.Log.Null } {
+        let start: i64 = 0
+        for i in 0..100 {
+            let window = headless(GAME, GAME)?
+            let id = window.id()
+            provide { Host.Sdl(window) } {
+                assert SdlTest.window_from(id) != 0
+                Host.present(Surface.new(GAME))
+            }
+            // each window is closed at the end
+            assert SdlTest.window_from(id) == 0
+            if i == 9 { start = memory()? }
+        }
+        std.test.assert_eq("windows", memory()? - start < 50, true)
+
+        let window = headless(GAME, GAME)?
+        provide { Host.Sdl(window) } {
+            let _ = Host.poll()
+            let text = Vec.filled<u8>(1_000_001, 97)
+            text[1_000_000] = 0
+            assert Sdl.set_clipboard(text) == 0
+            for i in 0i32..200 {
+                Host.present(Surface.new(gemrb.geom.Size { w: 640 + i % 2, h: 480 }))
+                let middle = sdl_event(0x401, [])
+                middle[16] = 2
+                push(mut middle)
+                assert Host.poll().len() == 2
+                if i == 9 { start = memory()? }
+            }
+            // 190 textures have 220 MiB, and 190 texts 180
+            std.test.assert_eq("textures and texts", memory()? - start < 50, true)
+            let _ = Sdl.set_clipboard(b"\0")
+        }
+    }
+}
+
 test "T425 state of the window" {
     provide { std.sys.Host, Sdl, std.Log.Null } {
         let window = headless(GAME, GAME)?
@@ -220,8 +526,10 @@ test "T425 state of the window" {
             }
             Host.set_title("gemrb é")
             assert window.title() == "gemrb é"
+            // that of the display without a display
+            assert window.refresh_rate() == .Some(60)
             let _ = Host.poll()
-            for (kind, detail, name) in [(0x100u32, 0u8, "quit"), (0x2000, 0, "redraw"), (0x200, 11, "left"), (0x200, 10, "entered"), (0x200, 7, "minimized"), (0x200, 9, "restored")] {
+            for (kind, detail, name) in [(0x100u32, 0u8, "quit"), (0x2000, 0, "redraw"), (0x2001, 0, "redraw"), (0x106, 0, "redraw"), (0x200, 11, "left"), (0x200, 10, "entered"), (0x200, 7, "minimized"), (0x200, 9, "restored")] {
                 let e = sdl_event(kind, [])
                 e[12] = detail
                 push(mut e)
