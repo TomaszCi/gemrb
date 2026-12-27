@@ -42,7 +42,7 @@ The package SHALL read and change the strings in the TOH and TOT files of a save
 
 #### Scenario: T133 Options of a text
 - **GIVEN** a TLK file whose strings end with a line feed, with strings of each kind, in the encodings UTF-8, CP1252, GBK and SJIS,
-  one with sounds whose unused text is not inside the file, and one that also has strings with the numbers of the biographies
+  one with sounds whose unused or empty text is not inside the file, and one that also has strings with the numbers of the biographies
 - **WHEN** a Blood test asks for the numbers 0, 1, one behind the end, the first and the last biography, a custom string and 0xFFFFFFFF, with each option
 - **THEN** 0 is empty unless it is allowed, tags are replaced if the string or the caller asks for it, the number is put in front on demand,
   the line feed at the end is removed, and the text, its sound and whether that is played equal the vectors, except for D28 and D32

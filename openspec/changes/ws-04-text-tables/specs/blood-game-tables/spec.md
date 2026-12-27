@@ -21,7 +21,7 @@
 - **GIVEN** the vectors, for which C++ read `shared` and the directory of each game under `gemrb/unhardcoded`, and a directory of fixtures with the tables that no game directory has
 - **WHEN** a Blood test asks for each rule with parameters inside, at the edge and outside of its table
 - **THEN** all results are equal
-- **AND** names that start with `*` are empty, the divisors of class and kit are added, item sounds with fewer than four rows have none for `1A`,
+- **AND** names that start with `*` are empty, the divisors of class and kit are added, the limit of traps comes from its table, the lowest level does not trap, item sounds with fewer than four rows have none for `1A`,
   and rows of bonus spells for abilities that do not exist are logged once as warnings
 
 #### Scenario: T138 Games without a table
@@ -56,6 +56,6 @@
 - **THEN** all fields are equal, and creatures that are missing, disabled, without a file or above the level of detail are left out
 
 #### Scenario: T143 Malformed values and no file
-- **GIVEN** variables shorter than their context, `spec = [`, spawn points that are cut off, names that are too long, and an area without a file
+- **GIVEN** variables shorter than their context, `spec = [`, spawn points that are cut off or have no separator, names that are too long, and an area without a file
 - **WHEN** a Blood test reads them
 - **THEN** the rows hold the C++ results of D38 and D39, Blood gives those of the table in `proposal.md`, malformed points are logged as errors, and without a file only the area of the death place is set

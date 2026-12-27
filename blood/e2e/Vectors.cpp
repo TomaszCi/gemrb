@@ -1404,8 +1404,8 @@ static void Texts(VectorFile& file)
 	}
 	{
 		Section s(file, "sounds without a text", Section::ALL);
-		const auto tlk = OpenTlk(MakeTlk({ { 1, "", "zero" }, { 1, "", "one" }, { 2, "SND2", "x", 0x7F7F7F7F }, { 6, "SND6", "x", 0x7F7F7F7F }, { 2, "SND0", "" } }));
-		for (uint32_t strref : { 2, 3, 4 }) {
+		const auto tlk = OpenTlk(MakeTlk({ { 1, "", "zero" }, { 1, "", "one" }, { 2, "SND2", "x", 0x7F7F7F7F }, { 6, "SND6", "x", 0x7F7F7F7F }, { 2, "SND0", "" }, { 3, "SND1", "", 0x7F7F7F7F } }));
+		for (uint32_t strref : { 2, 3, 4, 5 }) {
 			for (STRING_FLAGS flags : { STRING_FLAGS::NONE, STRING_FLAGS::STRREFON }) s.Line("{} {}", strref, TextLine(*tlk, ieStrRef(strref), flags));
 		}
 	}
@@ -1942,9 +1942,9 @@ static void KnownTables()
 		s.Line("{}", Utf8(tlk->GetString(ieStrRef(2))).size());
 	}
 	{
-		Section s(file, "a text that ends behind the file (D28)", Section::ALL);
-		const auto tlk = OpenTlk(MakeTlk({ { 1, "", "zero" }, { 1, "", "one" }, { 3, "SND3", "text", 1 } }));
-		s.Line("{}", TextLine(*tlk, ieStrRef(2), STRING_FLAGS::NONE));
+		Section s(file, "a text that is not inside the file (D28)", Section::ALL);
+		const auto tlk = OpenTlk(MakeTlk({ { 1, "", "zero" }, { 1, "", "one" }, { 3, "SND4", "x", 0x7F7F7F7F }, { 3, "SND3", "text", 1 } }));
+		for (uint32_t strref : { 2, 3 }) s.Line("{}", TextLine(*tlk, ieStrRef(strref), STRING_FLAGS::NONE));
 	}
 	InChild([&] {
 		TempGame game;
