@@ -7,7 +7,7 @@
 - `blood/e2e/FormatVectors.h`: the vectors of this workstream. `Vectors.cpp` only includes it before `main` and calls it there.
 - `blood/e2e/vectors_e2e.py`: also compares `formats/expected/`.
 - `gemrb/tests/resources/foundations/formats.txt` and `known_differences_formats.txt`: the vectors.
-- `blood/AGENTS.md`: a section "Game formats" with D60 to D69, the replacements, and the rules left for WS-10 and WS-11.
+- `blood/AGENTS.md`: a section "Game formats" with D60 to D73, the replacements, and the rules left for WS-10 and WS-11.
   `migration/blood/ws-06-game-formats.md`: the deviations.
 
 No file of the C++ engine changes.
