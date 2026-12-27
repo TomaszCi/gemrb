@@ -325,7 +325,7 @@ Like C++, those of GAM and WMP write names of areas and variables in upper case.
 | D68 | the start frame range of an animation in an area is saved as 0 | it is kept |
 | D69 | a control with an unknown type is missing | it has the kind `Unknown` with its number, and the caller decides |
 | D70 | a saved character of PST or IWD2 has a wrong position of the creature, so it cannot be read back | the position is right |
-| D71 | the tiles of an area are read with 104 bytes, as the games have them, but written with 108, and saved areas have none | they are read and written with 104 bytes |
+| D71 | the C++ reader expects 104 bytes per area tile but the writer emits 108, so it misreads every saved tile after the first | tiles are read and written with 104 bytes |
 | D72 | the sound, talk position, dialog name and dialog of a region of IWD and IWD2 are lost when an area is saved | they are kept |
 | D73 | the capacity of a store of PST is saved as 0 | it is kept |
 

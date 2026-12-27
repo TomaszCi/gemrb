@@ -308,6 +308,10 @@ static void Items(VectorFile& file, bool melee)
 // Without the casting sound and the special spells, which come from tables.
 static void Spells(VectorFile& file, bool iconHack)
 {
+	// With no splspec table, GetSpecialSpell returns -1 after the first lookup
+	// and the importer treats every subsequent actor target as a dead target.
+	UseGame("bg2");
+	if (gamedata->GetSpecialSpell(ResRef()) != 0 || gamedata->GetSpecialSpells().empty()) Fail(__LINE__);
 	Toggle(GFFlags::SPELLBOOKICONHACK, iconHack);
 	Section s(file, fmt::format("spells icons={}", int(iconHack)));
 	for (const std::string& path : FormatFiles("spl")) {
@@ -867,8 +871,13 @@ static void KnownFormats()
 	Child(fmt::format("child {}", __LINE__), [&] {
 		PlayAs("bg");
 		Section s(file, "two tiles of an area", Section::ALL);
-		const Map* map = LoadArea(fixture("are/bg.are"));
-		for (int i = 0; i < 2; ++i) s.Line("{}", V(map->TMap->GetTile(i)->name));
+		Map* map = LoadArea(fixture("are/bg.are"));
+		const std::string saved = Again([&](const path_t& path) { SaveArea(path, map); });
+		Map* again = LoadArea(saved);
+		for (const Map* area : { map, again }) {
+			for (int i = 0; i < 2; ++i) s.Line("{}", V(area->TMap->GetTile(i)->name));
+		}
+		s.Line("second tile offset {}", saved.find(V(map->TMap->GetTile(1)->name)) - At(saved, 0xb8));
 	});
 	for (const std::string game : { "pst", "iwd2" }) {
 		Child(fmt::format("child {}", __LINE__), [&] {
