@@ -104,6 +104,9 @@ def bmps():
     write("bmp/bit32_v3.bmp", bmp((5, 4), 32, words(bgra), header=56, masks=bgra_masks))
     write("bmp/bit32_v5.bmp", bmp((5, 4), 32, words(rgba), header=124, masks=(0xFF, 0xFF00, 0xFF0000, 0xFF000000)))
     write("bmp/bit32_noalpha.bmp", bmp((5, 4), 32, words(bgra), header=56, masks=bgra_masks[:3] + (0,)))
+    # green is only a color key without an alpha channel
+    lines = [b"".join(bytes(c[2::-1]) for c in line) for line in rows(pixels, 5)]
+    write("bmp/bit24_v5.bmp", bmp((5, 4), 24, bmp_rows(lines), header=124))
     # D52: the fourth byte has no meaning, and green is the color key
     write("bmp/bit32_plain.bmp", bmp((5, 4), 32, words(bgra)))
     expect("bit32_plain", [c[:3] + (0 if c[:3] == GREEN else 255,) for c in pixels])
@@ -269,27 +272,32 @@ def bgra(colors):
     return b"".join(struct.pack("4B", c[2], c[1], c[0], c[3] if len(c) > 3 else 0) for c in colors)
 
 
-def mos(name, width, height):
+def mos(name, width, height, alphas=(0,), block=64):
     rnd = random.Random(name)
     across, down = (width + 63) // 64, (height + 63) // 64
     palettes, offsets, pixels = b"", b"", b""
     for y in range(down):
         for x in range(across):
-            colors = [GREEN if i == 3 else color(rnd) for i in range(8)]
+            colors = [(GREEN if i == 3 else color(rnd)) + (alphas[i % len(alphas)],) for i in range(8)]
             palettes += bgra(colors + [color(rnd)] * 248)
             offsets += struct.pack("<I", len(pixels))
             pixels += bytes(noise(rnd, min(64, width - 64 * x) * min(64, height - 64 * y), 8))
-    return struct.pack("<8s4H2I", b"MOS V1  ", width, height, across, down, 64, 24) + palettes + offsets + pixels
+    return struct.pack("<8s4H2I", b"MOS V1  ", width, height, across, down, block, 24) + palettes + offsets + pixels
+
+
+def mos_v2(blocks):
+    data = b"".join(struct.pack("<7I", *block) for block in blocks)
+    return struct.pack("<8s4I", b"MOS V2  ", 20, 15, len(blocks), 24) + data
 
 
 def moses():
     write("mos/square.mos", mos("square", 64, 64))
     write("mos/row.mos", mos("row", 65, 1))
     write("mos/packed.mos", b"MOSCV1  " + packed(mos("packed", 130, 70)))
+    # C++ ignores the alpha, also that of green
+    write("mos/alpha.mos", mos("alpha", 65, 1, (90, 0, 255, 100)))
     # page, source, size, destination; the last block lies on parts of the others
-    blocks = [(9001, 0, 0, 12, 9, 0, 0), (9002, 1, 2, 8, 14, 12, 0), (9001, 5, 3, 9, 7, 8, 4)]
-    data = b"".join(struct.pack("<7I", *block) for block in blocks)
-    write("mos/pages.mos", struct.pack("<8s4I", b"MOS V2  ", 20, 15, len(blocks), 24) + data)
+    write("mos/pages.mos", mos_v2([(9001, 0, 0, 12, 9, 0, 0), (9002, 1, 2, 8, 14, 12, 0), (9001, 5, 3, 9, 7, 8, 4)]))
 
 
 # --- TIS
@@ -344,6 +352,13 @@ def bam(key, colors, frames, cycles):
     return out + bgra(colors) + struct.pack(f"<{len(table)}H", *table) + data
 
 
+def bam_v2(blocks):
+    out = struct.pack("<8s6I", b"BAM V2  ", 2, 2, len(blocks), 32, 56, 64)
+    out += struct.pack("<2H2h2H", 10, 8, 4, -3, 0, 2) + struct.pack("<2H2h2H", 16, 9, 0, 6, 2, 2)
+    out += struct.pack("<4H", 2, 0, 1, 1)
+    return out + b"".join(struct.pack("<7I", *block) for block in blocks)
+
+
 def bams():
     rnd = random.Random("bam")
     colors = [color(rnd) + (rnd.choice((0, 255, 100)),) for _ in range(256)]
@@ -357,14 +372,85 @@ def bams():
     write("bam/v1.bam", bam(5, colors, frames, [[0, 1, 2, 3], [], [3, 3, 1]]))
     # D59, so it has no vectors
     frames = [(2, 1, i, 0, bytes([i, i + 1])) for i in range(3)]
+    # the first frame of the empty cycle is behind the table
+    data = bytearray(bam(200, colors, frames, [[1, 0], []]))
+    struct.pack_into("<H", data, 24 + 12 * 3 + 4 + 2, 5000)
+    write("bam/empty_cycle.bam", data)
     write("cycles.bam", bam(200, colors, frames, [[2, 0, 2], [], [9]]))
 
     # page, source, size, destination in the frame
-    blocks = [(9001, 0, 0, 6, 8, 0, 0), (9002, 3, 1, 4, 7, 6, 1), (9002, 0, 0, 16, 5, 0, 0), (9001, 2, 9, 5, 4, 8, 5)]
-    out = struct.pack("<8s6I", b"BAM V2  ", 2, 2, len(blocks), 32, 56, 64)
-    out += struct.pack("<2H2h2H", 10, 8, 4, -3, 0, 2) + struct.pack("<2H2h2H", 16, 9, 0, 6, 2, 2)
-    out += struct.pack("<4H", 2, 0, 1, 1)
-    write("bam/v2.bam", out + b"".join(struct.pack("<7I", *block) for block in blocks))
+    write("bam/v2.bam", bam_v2([(9001, 0, 0, 6, 8, 0, 0), (9002, 3, 1, 4, 7, 6, 1), (9002, 0, 0, 16, 5, 0, 0), (9001, 2, 9, 5, 4, 8, 5)]))
+
+
+# --- Files with one unusual field, which C++ ignores
+
+
+def read(path):
+    return (HERE / path).read_bytes()
+
+
+def patched(data, *fields):
+    """fields: position, format and value"""
+    data = bytearray(data)
+    for at, form, value in fields:
+        struct.pack_into("<" + form, data, at, value)
+    return bytes(data)
+
+
+def unusual_bmps():
+    rnd = random.Random("unusual bmp")
+    plain = read("bmp/bit8.bmp")
+    write("unusual/planes.bmp", patched(plain, (26, "H", 3)))
+    write("unusual/used300.bmp", patched(plain, (46, "I", 300)))
+    for header in (24, 36):
+        short = plain[: 14 + header] + plain[54:]
+        write(f"unusual/header{header}.bmp", patched(short, (2, "I", len(short)), (10, "I", 14 + header + 1024), (14, "I", header)))
+    masks = (0xFF0000, 0xFF00, 0xFF, 0xFF000000)
+    for header in (56, 124):
+        write(f"unusual/masks8_{header}.bmp", bmp((7, 4), 8, plain[54 + 1024 :], plain[54 : 54 + 1024], header=header, masks=masks))
+        body = bmp_rows([bytes(GREEN) + bytes(noise(rnd, 12)) for _ in range(4)])
+        write(f"unusual/masks24_{header}.bmp", bmp((5, 4), 24, body, header=header, masks=masks))
+    whole = read("bmp/bit32_v3.bmp")
+    write("unusual/masks_overlap.bmp", patched(whole, (54, "I", 0xFF00)))
+    write("unusual/masks_same_alpha.bmp", patched(whole, (66, "I", 0xFF)))
+    write("unusual/masks_zero.bmp", patched(whole, (54, "I", 0), (62, "I", 0)))
+
+
+def unusual_files():
+    unusual_bmps()
+    # the header says less than the file has
+    tiles = read("tis/tiles.tis")[: 24 + 3 * 5120]
+    write("unusual/count1.tis", patched(tiles, (8, "I", 1)))
+    write("unusual/section100.tis", patched(tiles, (8, "I", 3), (12, "I", 100)))
+    write("unusual/size32.tis", patched(tiles, (8, "I", 3), (20, "I", 32)))
+
+    write("unusual/block128.mos", mos("row", 65, 1, block=128))
+    first, second, third = (9001, 0, 0, 12, 9, 0, 0), (9002, 1, 2, 8, 14, 12, 0), (9001, 5, 3, 9, 7, 8, 4)
+    write("unusual/outside_page.mos", mos_v2([first, (9002, 10, 2, 8, 14, 12, 0), third]))
+    write("unusual/no_width.mos", mos_v2([first, second, (9001, 5, 3, 0, 7, 8, 4)]))
+
+    first, second, rest = (9001, 0, 0, 6, 8, 0, 0), (9002, 3, 1, 4, 7, 6, 1), [(9002, 0, 0, 16, 5, 0, 0), (9001, 2, 9, 5, 4, 8, 5)]
+    write("unusual/outside_page.bam", bam_v2([first, (9002, 13, 1, 4, 7, 6, 1)] + rest))
+    write("unusual/no_width.bam", bam_v2([(9001, 0, 0, 0, 8, 0, 0), second] + rest))
+    write("unusual/count0.bam", patched(read("bam/v2.bam"), (16, "I", 0)))
+    write("unusual/empty_v2.bam", struct.pack("<8s6I", b"BAM V2  ", 0, 0, 0, 0, 0, 0))
+    colors = [color(random.Random("unusual bam"))] * 256
+    frame = (2, 1, 0, 0, bytes([1, 2]))
+    write("unusual/frame_without_size.bam", bam(5, colors, [(0, 3, 1, 2, []), frame], [[0, 1]]))
+    # the numbers of the cycles are at offset 20, the frames at 12
+    write("unusual/no_numbers.bam", patched(bam(5, colors, [frame], [[]]), (20, "I", 0)))
+    write("unusual/no_frames.bam", patched(bam(5, colors, [], []), (12, "I", 0), (20, "I", 0)))
+
+    for name, magic, data in (
+        ("row.mos", b"MOSCV1  ", read("mos/row.mos")),
+        ("v1.bam", b"BAMCV1  ", read("bam/v1.bam")),
+        ("dxt1.pvrz", b"", read("pvrz/dxt1_plain.pvrz")),
+    ):
+        write(f"unusual/small_{name}", magic + patched(packed(data), (0, "I", 7)))
+        write(f"unusual/large_{name}", magic + patched(packed(data), (0, "I", len(data) + 1000)))
+        write(f"unusual/behind_{name}", magic + packed(data) + b"some bytes")
+    for name in ("alpha2", "rgb16"):
+        write(f"unusual/behind_{name}.png", read(f"png/{name}.png") + b"some bytes")
 
 
 bmps()
@@ -374,3 +460,4 @@ moses()
 tises()
 plts()
 bams()
+unusual_files()

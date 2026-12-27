@@ -37,15 +37,15 @@ Animations SHALL choose the frames that C++ chooses for the same clock and rando
 #### Scenario: T229 Synchronized animations
 - **GIVEN** a master with 7 frames, a second animation with 3, and an inactive one
 - **WHEN** a Blood test advances the master by 5 frames, and asks the others for their synchronized frame twice
-- **THEN** the second one first gives its old frame and then frame 2, takes over the end and the pause of the master, and the inactive one gives nothing and logs it
+- **THEN** the second one first gives its old frame and then frame 2, takes over the end and the pause of the master, and the inactive one gives nothing and logs it, also for `next_frame` and `last_frame`
 
 #### Scenario: T230 Unusual rates and long pauses
 - **GIVEN** animations with the rates 0 and 5000, and one with 7 frames that is not drawn for 70000 frames (D61, D62)
 - **WHEN** a Blood test plays them
-- **THEN** the first stays at its frame, the second advances one frame per millisecond, and the third continues at the frame for that time; an animation without frames cannot be made
+- **THEN** the first stays at its frame, the second advances one frame per millisecond, and the third continues at the frame for that time; an animation at its end whose `once` is switched off clears `end_reached` when it starts again; an animation without frames cannot be made
 
 ### Requirement: R75 Images equal the C++ code
-For every valid input outside of D50 to D63, the package SHALL give the results of the C++ importers.
+For every valid input outside of D50 to D65, the package SHALL give the results of the C++ importers.
 
 #### Scenario: T231 Vectors of images come from the C++ code
 - **GIVEN** a build without `USE_BLOOD`
@@ -56,4 +56,4 @@ For every valid input outside of D50 to D63, the package SHALL give the results 
 - **GIVEN** `known_differences_images.txt`, which holds the C++ results for the fixtures of D51, D52, D56, the crash of D57 and the jump of D62
 - **WHEN** a Blood test reads the same fixtures
 - **THEN** each result of Blood differs from the one of C++ and is the one that `make.py` or the scenario above expects
-- **AND** D50, D53 to D55 and D58 to D61 and D63 have no row, because C++ has no defined result
+- **AND** D50, D53 to D55 and D58 to D61 and D63 have no row, because C++ has no defined result, and neither have D64 and D65, because Blood refuses these files on purpose

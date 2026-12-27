@@ -12,31 +12,50 @@ priv fn refuses_bam(bytes: [u8]) -> bool needs { gemrb.res.Resources, std.Log } 
 
 priv fn frame_line(bam: Bam, index: u64) -> str { if bam.frame_at(index) is .Some(s) { sprite_line(s) } else { "-" } }
 
+/// Compares the frames and cycles of all files in the directories with the vectors.
+priv fn compare_bams(dirs: [str]) needs { gemrb.res.Resources, std.Log, std.sys.Fs, std.test.Asserts } fails {
+    std.Malformed
+    std.sys.IoError
+    NotFound
+} {
+    let rng = gemrb.rng.Rng.new(1)
+    let refused = ""
+    for path in files_in(dirs, ".bam") {
+        let v = gemrb.testkit.Vectors.new(10)
+        let .Ok(bam) = (try read_bam(std.sys.Fs.read(path)?)) else {
+            refused.push(" $path")
+            continue
+        }
+        v.line("${bam.frame_count()} ${bam.cycle_count()}")
+        for i in 0..bam.frame_count() { v.line("$i ${frame_line(bam, i)}") }
+        for c in 0..bam.cycle_count() {
+            let line = "cycle $c:"
+            let cycle = bam.cycle(c, DEFAULT_FPS, mut rng)
+            assert cycle.is_some() == (bam.cycle_size(c) > 0)
+            if cycle is .Some(animation) {
+                assert animation.frame_count() == bam.cycle_size(c)
+                for i in 0..animation.frame_count() {
+                    line.push(if animation.frame(i) is .Some(frame) { " ${frame.sprite}" } else { " -" })
+                }
+            }
+            v.line(line)
+        }
+        v.assert_equal("animations.txt", "BAM $path")?
+    }
+    assert refused == ""
+}
+
 test "T224 BAM files equal C++" {
     provide { std.sys.Host, std.Log.Null } {
         let manager = with_pages(image_fixture("pages"))?
-        let rng = gemrb.rng.Rng.new(1)
-        provide { gemrb.res.Live(manager) } {
-            for path in files_in(["demo/override", image_fixture("bam")], ".bam") {
-                let v = gemrb.testkit.Vectors.new(10)
-                let bam = read_bam(std.sys.Fs.read(path)?)?
-                v.line("${bam.frame_count()} ${bam.cycle_count()}")
-                for i in 0..bam.frame_count() { v.line("$i ${frame_line(bam, i)}") }
-                for c in 0..bam.cycle_count() {
-                    let line = "cycle $c:"
-                    let cycle = bam.cycle(c, DEFAULT_FPS, mut rng)
-                    assert cycle.is_some() == (bam.cycle_size(c) > 0)
-                    if cycle is .Some(animation) {
-                        assert animation.frame_count() == bam.cycle_size(c)
-                        for i in 0..animation.frame_count() {
-                            line.push(if animation.frame(i) is .Some(frame) { " ${frame.sprite}" } else { " -" })
-                        }
-                    }
-                    v.line(line)
-                }
-                v.assert_equal("animations.txt", "BAM $path")?
-            }
-        }
+        provide { gemrb.res.Live(manager) } { compare_bams(["demo/override", image_fixture("bam")])? }
+    }
+}
+
+test "T233 unusual BAM files equal C++" {
+    provide { std.sys.Host, std.Log.Null } {
+        let manager = with_pages(image_fixture("pages"))?
+        provide { gemrb.res.Live(manager) } { compare_bams([image_fixture("unusual")])? }
     }
 }
 
@@ -108,10 +127,12 @@ test "T225 damaged BAM V2 files" {
                 for length in 0..bytes.len() { assert refuses_bam(bytes[..length]) }
                 // the first block of 6 by 8 pixels in a frame of 10 by 8: destination, and size
                 for (at, value) in [
-                    (84u64, 5u32), (84, 0xffffffff), (84, 0x7fffffff), (88, 1), (88, 0xffffffff), (76, 0x7fffffff), (80, 0x7fffffff),
+                    (84u64, 5u32), (84, 0xffffffff), (84, 0x7fffffff), (88, 1), (88, 0xffffffff),
                 ] {
                     assert refuses_bam(patched(bytes, at, value))
                 }
+                // a block that sticks out of its page is left out, whatever its size
+                for at in [76u64, 80] { assert !refuses_bam(patched(bytes, at, 0x7fffffff)) }
                 // the first block of the first frame, whose second one is then behind the table
                 assert refuses_bam(patched(bytes, 40, 3, 2))
                 std.sys.Stdio.Capture.clear_stdout()

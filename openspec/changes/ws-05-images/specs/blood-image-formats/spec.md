@@ -113,6 +113,25 @@ The package SHALL read PLT files and color them with gradients.
 Packages SHALL load images and palettes by name through the service `Resources`, without knowing the format.
 
 #### Scenario: T223 Formats and errors
-- **GIVEN** a layer of `Resources` with `a` as PNG and MOS, `b` as a damaged BMP and as PNG, `c` as a damaged BMP, and a palette as BMP with 4 bits and as PNG
+- **GIVEN** a layer of `Resources` with `a` as PNG and MOS, `b` as a damaged BMP and as PNG, `c` as a damaged BMP, `d` in all four formats, `e` only as PVRZ, `f` as PNG and PVRZ, and a palette as BMP with 4 bits and as PNG
 - **WHEN** a Blood test loads each name as an image, `none` with and without `silent`, and the palettes
-- **THEN** `a` is the MOS, `b` is the PNG with one logged error, `c` and `none` give nothing, `silent` logs nothing, the palettes equal those of the files and are named, and a true color image gives a palette without colors
+- **THEN** `a` is the MOS, `b` is the PNG with one logged error, `d` is the BMP, `e` is the whole texture, `f` is the PNG, `c` and `none` give nothing, `silent` logs nothing, the palettes equal those of the files and are named, and a true color image, as BMP and as PNG, gives a palette without colors
+
+### Requirement: R76 Unusual files
+Decoders SHALL ignore the fields that C++ ignores, so that every file that C++ reads with a defined result is read, outside of D50 to D65.
+
+#### Scenario: T233 Unusual files equal C++
+- **GIVEN** the vectors of fixtures, each of which differs from a valid file in one point:
+  - BMP: 3 planes, 300 used colors, headers of 24 and 36 bytes, compression 3 with 8 and 24 bits, masks that overlap and masks that are 0
+  - TIS: a count of 1 with 3 tiles, a section length of 100 and a tile size of 32 with palettes
+  - MOS V1 with a block size of 128; MOS V2 and BAM V2 with a block that sticks out of its page and one without width; BAM V2 with a block count of 0
+  - compressed MOS, BAM and PVRZ with a wrong stored size and with bytes behind the data
+  - PNG with bytes behind `IEND`
+  - BAM V1 with a compressed frame without size, and with table offsets of 0 for empty tables
+- **WHEN** a Blood test reads the same files
+- **THEN** all sprites, frames and cycles are equal: a block outside of its page stays transparent, and the compressed frame without size is missing
+
+#### Scenario: T234 Limits
+- **GIVEN** a complete file of each format with more than 32 million pixels, a BAM above 67108864 pixels in total, and a PNG with a damaged checksum of `tRNS`
+- **WHEN** a Blood test reads them
+- **THEN** each is refused with `BadImage` (D64, D65)

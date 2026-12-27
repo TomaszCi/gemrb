@@ -104,6 +104,13 @@ test "T223 formats and errors" {
         for (name, bytes) in [
             ("a.png", fixture_bytes("png/alpha0.png")?),
             ("a.mos", fixture_bytes("mos/row.mos")?),
+            ("d.bmp", fixture_bytes("bmp/bit24.bmp")?),
+            ("d.mos", fixture_bytes("mos/row.mos")?),
+            ("d.png", fixture_bytes("png/alpha0.png")?),
+            ("d.pvrz", fixture_bytes("pvrz/dxt1.pvrz")?),
+            ("e.pvrz", fixture_bytes("pvrz/dxt1.pvrz")?),
+            ("f.png", fixture_bytes("png/alpha0.png")?),
+            ("f.pvrz", fixture_bytes("pvrz/dxt1.pvrz")?),
             ("b.bmp", damaged.clone()),
             ("b.png", fixture_bytes("png/colors3.png")?),
             ("c.bmp", damaged),
@@ -118,6 +125,12 @@ test "T223 formats and errors" {
         provide { std.sys.Stdio.Capture, gemrb.log.Stdout(.Warning), gemrb.res.Live(manager) } {
             let mos = decode_mos(gemrb.streams.Reader.new(fixture_bytes("mos/row.mos")?))?
             assert line_or_dash(load_image("a")) == sprite_line(mos)
+            let bmp = decode_bmp(gemrb.streams.Reader.new(fixture_bytes("bmp/bit24.bmp")?))?
+            assert line_or_dash(load_image("d")) == sprite_line(bmp)
+            let texture = Pvrz.open(gemrb.streams.Reader.new(fixture_bytes("pvrz/dxt1.pvrz")?))?
+            let whole = texture.region(gemrb.geom.Region.new(0, 0, 16, 12))
+            assert whole.is_some() && line_or_dash(load_image("e")) == line_or_dash(whole)
+            assert line_or_dash(load_image("f")) == sprite_line(decode_png(fixture_bytes("png/alpha0.png")?)?)
             assert std.sys.Stdio.Capture.stdout_text()? == ""
 
             let png = decode_png(fixture_bytes("png/colors3.png")?)?
@@ -139,9 +152,12 @@ test "T223 formats and errors" {
             let .Some(indexed) = load_palette("indexed") else { fail NotFound {} }
             let sprite = decode_png(fixture_bytes("png/alpha2.png")?)?
             assert version_text(.Some(indexed)) == version_text(sprite.palette()) && indexed.is_named()
-            let .Some(rgb) = load_palette("rgb") else { fail NotFound {} }
-            assert rgb == Palette.new() && rgb.is_named()
-            for i in 0u8..=255 { assert rgb.color(i) == Color { r: 0, g: 0, b: 0, a: 0 } }
+            // a true color PNG and BMP
+            for name in ["rgb", "d"] {
+                let .Some(rgb) = load_palette(name) else { fail NotFound {} }
+                assert rgb == Palette.new() && rgb.is_named()
+                for i in 0u8..=255 { assert rgb.color(i) == Color { r: 0, g: 0, b: 0, a: 0 } }
+            }
         }
     }
 }
@@ -200,5 +216,121 @@ test "T232 known differences" {
 
         assert cpp_row("a pause of 70000 frames (D62)")? == "1"
         assert frame_after_long_pause() == 3
+    }
+}
+
+/// Compares the unusual files of a format with the vectors.
+priv fn compare_unusual(extension: str, decode: ([u8]) -> Result<Sprite, BadImage>) needs { std.sys.Fs, std.test.Asserts } fails {
+    std.Malformed
+    std.sys.IoError
+    NotFound
+} {
+    let v = gemrb.testkit.Vectors.new(std.u64.MAX)
+    for path in files_in([image_fixture("unusual")], ".$extension") {
+        let line = if decode(std.sys.Fs.read(path)?) is .Ok(sprite) { sprite_line(sprite) } else { "refused" }
+        v.line("$path $line")
+    }
+    v.assert_equal("images.txt", "unusual $extension")?
+}
+
+test "T233 unusual BMP files equal C++" {
+    provide { std.sys.SystemFs } { compare_unusual("bmp", { b => try decode_bmp(gemrb.streams.Reader.new(b)) })? }
+}
+
+test "T233 unusual PNG files equal C++" {
+    provide { std.sys.SystemFs } { compare_unusual("png", { b => try decode_png(b) })? }
+}
+
+test "T233 unusual MOS files equal C++" {
+    provide { std.sys.Host, std.Log.Null } {
+        let manager = with_pages(image_fixture("pages"))?
+        provide { gemrb.res.Live(manager) } {
+            compare_unusual("mos", { b => try decode_mos(gemrb.streams.Reader.new(b)) })?
+        }
+    }
+}
+
+priv fn whole_texture(bytes: [u8]) -> Sprite fails { BadImage } {
+    let texture = Pvrz.open(gemrb.streams.Reader.new(bytes))?
+    let size = texture.size()
+    let .Some(sprite) = texture.region(gemrb.geom.Region.new(0, 0, size.w, size.h)) else { fail BadImage {} }
+    sprite
+}
+
+test "T233 unusual PVRZ files equal C++" {
+    provide { std.sys.SystemFs, std.Log.Null } { compare_unusual("pvrz", { b => try whole_texture(b) })? }
+}
+
+/// These numbers with 4 bytes, followed by zeros.
+priv fn with_zeros(signature: str, numbers: [u32], zeros: u64) -> Vec<u8> {
+    let out = gemrb.streams.Writer.new()
+    out.push_name(std.bytes.of_str(signature), signature.len())
+    for n in numbers { out.push_u32(n) }
+    out.push_filling(zeros)
+    out.into_vec()
+}
+
+priv fn big_endian(value: u32) -> Vec<u8> { [(value >> 24).to_u8(), (value >> 16).to_u8(), (value >> 8).to_u8(), value.to_u8()] }
+
+priv fn png_chunk(kind: str, data: [u8]) -> Vec<u8> {
+    let named = std.bytes.of_str(kind)
+    named.append_copy(data.to_vec())
+    let out = big_endian(data.len().to_u32())
+    out.append_copy(named.clone())
+    out.append_copy(big_endian(std.hash.crc32(named)))
+    out
+}
+
+/// Whole and valid files of this size, a multiple of 64, whose pixels are 0.
+priv fn empty_images(w: u32, h: u32) -> Vec<(str, Vec<u8>)> {
+    let pixels = w.to_u64() * h.to_u64()
+    let blocks = w / 64 * (h / 64)
+    let head = big_endian(w)
+    head.append_copy(big_endian(h))
+    // 1 bit, gray
+    head.append_copy([1, 0, 0, 0, 0])
+    let png: Vec<u8> = [0x89, 0x50, 0x4e, 0x47, 13, 10, 26, 10]
+    png.append_copy(png_chunk("IHDR", head))
+    png.append_copy(png_chunk("IDAT", std.compress.deflate.deflate_zlib(std.Vec.zeroed_u8((w.to_u64() / 8 + 1) * h.to_u64()))))
+    png.append_copy(png_chunk("IEND", []))
+    [
+        // 4 bits and 16 colors; the fields behind the signature are not at multiples of 4
+        ("bmp", with_zeros("BM\0\0\0\0\0\0\0\0", [118, 40, w, h, 1 | 4 << 16], 24 + 64 + pixels / 2)),
+        ("png", png),
+        ("pvrz", with_zeros("PVR\x03", [0, 7, 0, 0, 0, h, w, 1, 1, 1, 1, 0], pixels / 2)),
+        // all blocks have the same pixels
+        ("mos", with_zeros("MOS V1  ", [w | h << 16, w / 64 | (h / 64) << 16, 64, 24], blocks.to_u64() * 1028 + 4096)),
+        ("mos 2", with_zeros("MOS V2  ", [w, h, 0, 24], 0)),
+        ("plt", with_zeros("PLT V1  ", [0, 0, w, h], pixels * 2)),
+    ]
+}
+
+test "T234 limits" {
+    provide { std.Log.Null } {
+        let manager = gemrb.res.Manager.new()
+        provide { std.sys.Host, gemrb.res.Live(manager) } {
+            // the big one has 32.5 million pixels
+            for (w, h, refused) in [(128u32, 64u32, false), (8192, 3968, true)] {
+                for (kind, bytes) in empty_images(w, h) {
+                    let r = gemrb.streams.Reader.new(bytes)
+                    let failed = match kind {
+                        "bmp" => (try decode_bmp(r)).is_err(),
+                        "png" => (try decode_png(bytes)).is_err(),
+                        "pvrz" => (try Pvrz.open(r)).is_err(),
+                        "plt" => (try Plt.open(r)).is_err(),
+                        _ => (try decode_mos(r)).is_err(),
+                    }
+                    assert "$kind $failed" == "$kind $refused"
+                }
+            }
+            // a frame without blocks, of 8192 by 8193 pixels
+            for (h, refused) in [(8u32, false), (8193, true)] {
+                let bytes = with_zeros("BAM V2  ", [1, 0, 0, 32, 44, 44, 8192 | h << 16], 8)
+                assert refuses_bam(bytes) == refused
+            }
+            let bytes = fixture_bytes("png/alpha2.png")?
+            // the checksum is behind the 2 values
+            assert refuses_png(flipped(bytes, chunk_at(bytes, "tRNS") + 4 + 2))
+        }
     }
 }

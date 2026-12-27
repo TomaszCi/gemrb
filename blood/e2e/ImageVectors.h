@@ -288,6 +288,17 @@ static void Images(VectorFile& file)
 	}
 }
 
+// Files with one unusual field, which the importers ignore.
+static void UnusualImages(VectorFile& file)
+{
+	for (const char* extension : { "bmp", "mos", "png", "pvrz" }) {
+		Section s(file, fmt::format("unusual {}", extension), Section::ALL);
+		for (const std::string& path : FilesIn({ images + "unusual" }, fmt::format(".{}", extension))) {
+			s.Line("{} {}", path, Str(Import<ImageMgr>(path, extension)->GetSprite2D()));
+		}
+	}
+}
+
 static void Tiles(VectorFile& file, const std::string& path, ieWord count)
 {
 	Section s(file, "TIS " + path, 10);
@@ -312,12 +323,15 @@ static void ColoredSprites(VectorFile& file)
 	// the last one is above the number of gradients
 	ieDword colors[8] = { 0x01020304, 0x11121314, 0x21222324, 0x31323334, 0x41424344, 0x51525354, 0x61626364, 0xf1f2f3f4 };
 	for (unsigned int type = 0; type < 4; ++type) s.Line("{} {}", type, Str(plt->GetSprite2D(type, colors)));
+	// green is transparent only with the intensity 255
+	for (ColorPal<256>& gradient : core->*Gradients()) gradient[100] = gradient[255] = ColorGreen;
+	s.Line("green {}", Str(plt->GetSprite2D(0, colors)));
 	std::swap(core->*Gradients(), palettes);
 }
 
 static void Bams(VectorFile& file)
 {
-	for (const std::string& path : FilesIn({ "demo/override", images + "bam" }, ".bam")) {
+	for (const std::string& path : FilesIn({ "demo/override", images + "bam", images + "unusual" }, ".bam")) {
 		Section s(file, "BAM " + path, 10);
 		auto bam = GetImporter<AnimationMgr>(IE_BAM_CLASS_ID, OpenRepoFile(path));
 		if (!bam) exit(1);
@@ -387,6 +401,25 @@ static void Playback(VectorFile& file)
 		}
 		s.Line("{}", text);
 	}
+}
+
+// An animation that plays on, because Once is switched off after the end.
+static void SwitchedOff(VectorFile& file)
+{
+	Section s(file, "once switched off", Section::ALL);
+	TestAnimation animation(SpritesOfSize(std::vector<Region>(4, Region(0, 0, 1, 1))), 5);
+	animation.SetFrame(0);
+	animation.flags |= TestAnimation::Flags::Once;
+	testCore.frozen = false;
+	testClock = 1000;
+	std::string text;
+	for (int step = 0; step < 12; ++step) {
+		if (step == 6) animation.flags = TestAnimation::Flags::Active;
+		animation.NextFrame();
+		text += fmt::format("{}{} ", animation.frameIdx, animation.endReached ? "e" : "");
+		testClock += 200;
+	}
+	s.Line("{}", text);
 }
 
 static void Areas(VectorFile& file)
@@ -491,11 +524,13 @@ static void ImageVectors()
 		Blending(file);
 		WrittenBmps(file);
 		Images(file);
+		UnusualImages(file);
 		Tiles(file, "demo/override/ar0100.tis", 450);
 		Tiles(file, "demo/override/ar0110.tis", 1271);
 		Tiles(file, images + "tis/tiles.tis", 5);
 		Tiles(file, images + "tis/bare.tis", 2);
 		Tiles(file, images + "tis/ar2600n.tis", 8);
+		for (const std::string& path : FilesIn({ images + "unusual" }, ".tis")) Tiles(file, path, 3);
 		const bool pages = core->HasFeature(GFFlags::HAS_EE_EFFECTS);
 		core->SetFeature(GFFlags::HAS_EE_EFFECTS);
 		Tiles(file, images + "tis/ar0100.tis", 3);
@@ -505,6 +540,7 @@ static void ImageVectors()
 	VectorFile file("animations.txt");
 	Bams(file);
 	Playback(file);
+	SwitchedOff(file);
 	Areas(file);
 }
 

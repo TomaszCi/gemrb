@@ -13,7 +13,7 @@ Infinity Engine. Blood needs the same pixels as the C++ importers, without a win
 - Animations: cycles of a BAM or of tiles, played with a clock that the caller gives.
 - Fixtures for the forms that `demo/` does not have, written with Python.
 - Test vectors of the C++ importers for these fixtures and for every image in `demo/` and `gemrb/`.
-- Document the known differences D50 to D63, and what replaces the C++ classes, in `blood/AGENTS.md`.
+- Document the known differences D50 to D65, and what replaces the C++ classes, in `blood/AGENTS.md`.
 
 ## Known differences from C++
 
@@ -36,6 +36,8 @@ those with a defined result by a run.
 | D61 | a frame rate of 0 or above 1000 divides by zero | 0 stands still, above 1000 is one frame per millisecond |
 | D62 | an animation that is not drawn for more than 65535 frames continues at a wrong frame | the frame is right |
 | D63 | mirroring an animation of true color sprites, as those of BAM V2, crashes | it is mirrored |
+| D64 | images can have any size that fits into memory | images above 32 million pixels, BAMs above 67108864 pixels in total and compressed data above 256 MiB are refused |
+| D65 | a PNG with defects that libpng only warns about, such as a damaged or misplaced `tRNS`, is read | it is refused |
 
 ## Out of scope
 
@@ -62,6 +64,7 @@ The user asked to take the recommended option instead of being asked. These were
 - **C++ defects:** fixed only in Blood, as before.
 - **Cut off BMP files:** `sample_v3.bmp` and `sample_v5.bmp` hold 320 of their 400 bytes of pixels. `decode_bmp` refuses them (D58); `bmp_palette` reads only the
   header and the colors, so the ported GoogleTest, which only asks for the palette, passes.
+- **Unusual files** (first review): fields that C++ ignores are ignored in Blood too, so that no file of a game or mod is lost. Limits and strict PNG checks stay, as D64 and D65.
 - **Numbers:** requirements start at R60, scenarios at T200 and differences at D50. WS-04 runs at the same time and continues at R38, T117 and D26.
 - **Shared files:** the vector code is in a file of its own, and the notes in `blood/AGENTS.md` in a section of its own, so that both branches merge.
 - **Order of formats:** BMP, MOS, PNG, PVRZ. In C++ it is the order in which the file system lists the plugins.

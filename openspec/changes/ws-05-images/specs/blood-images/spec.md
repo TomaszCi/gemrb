@@ -41,5 +41,5 @@ A sprite sheet SHALL give parts of one sprite by a key.
 
 #### Scenario: T205 Parts of a sheet
 - **GIVEN** a sheet with a sprite of 10 by 10 pixels
-- **WHEN** a Blood test adds a part inside, one that sticks out, one outside, and one with a key that is used
+- **WHEN** a Blood test adds a part inside, one that sticks out, one outside, and one with a key that is used, and does the same with a sheet whose origin is not 0
 - **THEN** the results are the part, the part cut off at the edge, nothing, and nothing with the first part kept
