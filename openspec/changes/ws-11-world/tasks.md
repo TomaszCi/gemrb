@@ -1,0 +1,34 @@
+Each stage has a test coder, then an implementation coder. It ends with green Blood tests (`blood check`, `blood lint`, `blood test --guard`) and a commit.
+The files of each stage are in `design.md`. Which stages may run at the same time is in the table there.
+
+## 1. Vectors of the C++ code
+
+- [ ] 1.1 `WorldVectors.h` with all sections of `design.md`, written completely before the first compile (T623 to T626)
+- [ ] 1.2 One build of `blood_vectors`, `world.txt`, `world_ticks.txt` and `known_differences_world.txt` committed
+- [ ] 1.3 `core_tests.py`, and a cache folder of its own for each engine that `vectors_e2e.py` starts
+
+## 2. Stages
+
+- [ ] 2.1 Stage 1, 11a: model, ids, events, services, list of effects (T560 to T566)
+- [ ] 2.2 Stage 2, 11c: search map, path finder, requests (T567 to T573)
+- [ ] 2.3 Stage 3, 11b: areas, fog, animations, `with_demo_game` (T574 to T581, T8, T621, T622)
+- [ ] 2.4 Stage 4, 11d: scriptables, movement, doors, containers, regions (T582 to T589)
+- [ ] 2.5 Stage 5, 11g: game, party, time, world map, spawns (T590 to T597)
+- [ ] 2.6 Stage 6, 11e: stats of actors (T598 to T600)
+- [ ] 2.7 Stage 7, 11e: combat, damage and death (T601 to T603)
+- [ ] 2.8 Stage 8, 11e: state, skills, levels and sounds of actors (T604 to T606, T585 with live creatures)
+- [ ] 2.9 Stage 9, 11f: items, inventory and stores (T607 to T609)
+- [ ] 2.10 Stage 10, 11f: spells and spell books (T610, T611)
+- [ ] 2.11 Stage 11, 11h: character and scripted animations (T612 to T615)
+- [ ] 2.12 Stage 12, 11i: projectiles, casting and particles (T616 to T620)
+- [ ] 2.13 Stage 13: tick of the game and comparison with C++ per tick (T627 to T629)
+- [ ] 2.14 Replacements, interfaces and differences documented in `blood/AGENTS.md`, plan files corrected
+- [ ] 2.15 `blood/check.sh full` green once
+
+## 3. Review
+
+- [ ] 3.1 Review without open findings, at most 2 rounds unless a finding is critical
+
+## 4. User verification
+
+- [ ] 4.1 User verification

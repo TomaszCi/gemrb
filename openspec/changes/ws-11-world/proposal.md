@@ -1,0 +1,57 @@
+# WS-11 world model of the Blood migration
+
+## Why
+
+Effects (WS-12), scripts (WS-13), saved games (WS-14), the GUI (WS-10, WS-15) and the main loop (WS-16) all work on areas, actors and the game.
+WS-06 can read their files, but nothing in Blood holds or advances the live state. This change adds that state, its rules and its tick.
+
+## What Changes
+
+- Fill `blood/world` (`gemrb.world`) with the data model, path finding, areas, scriptables, actors, items, spells, stores, the game, character animations,
+  projectiles and particles (groups 11a to 11i of `migration/blood/ws-11-world.md`).
+- Add the package `gemrb.testkit.world` with `with_demo_game`, which starts the demo game without window and sound. It replaces the placeholder in `gemrb.testkit`.
+- Port the tests `Test_PathFinder`, `Test_Movement`, `Test_Map`, `Test_GlobalTimer`, `Test_CharAnimations` and `Test_Game`. `Test_BucketPriorityQueue` is ported already.
+- Add vectors of the C++ code for the rules without tests, and per tick states of the demo areas, compared between both engines.
+- Document the replacements, the interfaces for later workstreams and the known differences in `blood/AGENTS.md`.
+
+## Known differences from C++
+
+Blood has the correct behaviour and the C++ code keeps the defect, as before. The numbers start at D830. None is known yet, so the list is empty:
+a difference is added only when a vector or a test shows it, together with its line in `known_differences_world.txt` (T625).
+A result that differs and is not on that list is a defect of the port.
+
+## Out of scope
+
+- Any change of the C++ engine, and exports for it.
+- The opcodes, and how effects are applied, timed, resisted and dispelled (WS-12). The list of effects and the questions to it are in scope.
+- Parsing and running scripts, triggers, actions and dialogs (WS-13). The queue of actions, the triggers of a scriptable and its timing are in scope.
+- Collecting the state for a saved game (WS-14), windows and scripts of the GUI (WS-10, WS-15).
+- The main loop, the configuration, and everything that draws pixels of the viewport (WS-16). What to draw, where and in which order is in scope.
+- The full list of functions that are left out, with the workstream that takes each, is in `design.md` under "Boundaries".
+
+## Decisions
+
+The user approved the recommended option for every doubt about the requirements, and the plan itself, in advance. The planner took the
+following under that preapproval. They were not asked one by one, so each lists the options.
+
+| Doubt | Options | Taken |
+|---|---|---|
+| Size of the change | one change with stages; one change per group | one change with stages, each with its own commit, as the user asked for tasks of the whole workstream |
+| Owner of actors | `Map` owns them, as `01-strategy.md` draws it; one arena in `World` | the arena. Party members and other persistent characters exist without an area and move between areas. Areas hold ids in the order of C++ |
+| Ids | index into a `Vec`; index with a generation; the global id of C++ | the global id: scripts, effects and saved games already use it, and it is never given twice |
+| Id of something that is gone | trap; `.None` | `.None`, as `GetActorByGlobalID` gives null |
+| Effects without WS-12 | leave out everything that asks for effects; port the list and its questions here | port the list. The formulas of combat, saving throws and stats need them, and they need no opcode |
+| Calls to later workstreams | stored function pointers; services | services with a layer `Off`. A service may take `mut World` (probed) |
+| Messages, sounds and windows | call the packages; a list of events | a list of events in `World`, in the order of C++. The world then needs neither audio nor a window |
+| Path finder threads | tasks with snapshots; only the main thread | only the main thread, in the modes `immediate` and `queued` of C++. Threads give no fixed order, and differential tests turn them off. The time of a search is measured (T572) |
+| Tests that are `DISABLED_` in C++ | leave out; port as expected failures | expected failures: the test keeps its name and asserts that the wanted result does not hold, so that a fix is noticed |
+| `with_demo_game` in `gemrb.testkit` | there; a new package | a new package `gemrb.testkit.world`. Otherwise every package that uses the testkit would need the capabilities and FFI of the world |
+| Tests that wait for the clock (`Test_GlobalTimer`) | sleep; give the time as a parameter | a parameter. The assertions stay the same |
+| Lights, reverb, bucket queue | port again; use what is there | `gemrb.host.light`, `gemrb.audio.reverb_of` and `gemrb.collections.CellQueue` are the ports |
+| Bridge to C++ | flip modules; none | none, as this is phase B of `01-strategy.md` |
+| C++ builds | per stage; once | all C++ code of the vectors is written first and compiled once. A later change of it is collected and compiled once per round |
+| Reviews | up to 5; 2 | 2 rounds, and more only for critical findings, as the user said |
+| Games other than the demo | need installs; tables only | the tables of `gemrb/unhardcoded` for all games. No game files are committed |
+
+- **Branch:** `blood/ws-11-world`, from `blood-migration`. It is pushed when the checks pass, as `migration/blood/README.md` says, and merged only after an explicit yes.
+- **Numbers:** requirements start at R228, scenarios at T560 and differences at D830. No `blood/*` branch uses them.
