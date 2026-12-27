@@ -58,7 +58,7 @@ static DataStream* OpenRepoFile(const std::string& path)
 }
 
 // The files with this extension in the directories, sorted by name.
-static std::vector<std::string> FilesIn(const std::vector<std::string>& dirs, const std::string& extension)
+static std::vector<std::string> ImageFilesIn(const std::vector<std::string>& dirs, const std::string& extension)
 {
 	std::vector<std::string> files;
 	for (const std::string& dir : dirs) {
@@ -232,7 +232,7 @@ static void WrittenBmps(VectorFile& file)
 
 static void Textures(VectorFile& file)
 {
-	std::vector<std::string> files = FilesIn({ "demo/override", images + "pvrz" }, ".pvrz");
+	std::vector<std::string> files = ImageFilesIn({ "demo/override", images + "pvrz" }, ".pvrz");
 	Inputs in { 214 };
 	for (const std::string& path : files) {
 		// D48
@@ -256,7 +256,7 @@ static void Images(VectorFile& file)
 	{
 		Section s(file, "BMP", Section::ALL);
 		const std::set<std::string> known = { "bit4_odd", "bit4_short", "bit8_short", "bit32_plain" };
-		for (const std::string& path : FilesIn({ "demo/override", "demo/override/source", "artwork", "gemrb/unhardcoded/bg1", "gemrb/unhardcoded/bgee",
+		for (const std::string& path : ImageFilesIn({ "demo/override", "demo/override/source", "artwork", "gemrb/unhardcoded/bg1", "gemrb/unhardcoded/bgee",
 							 "gemrb/unhardcoded/iwd", "gemrb/unhardcoded/pst", "gemrb/tests/resources/saves/0 - bg1", images + "bmp" },
 						       ".bmp")) {
 			const std::string name = path.substr(path.rfind('/') + 1);
@@ -270,7 +270,7 @@ static void Images(VectorFile& file)
 	}
 	{
 		Section s(file, "PNG", Section::ALL);
-		for (const std::string& path : FilesIn({ "demo/override", "demo/override/source", "artwork", "platforms/vita/sce_sys",
+		for (const std::string& path : ImageFilesIn({ "demo/override", "demo/override/source", "artwork", "platforms/vita/sce_sys",
 							 "platforms/vita/sce_sys/livearea/contents", "gemrb/tests/minimal/data", images + "png" },
 						       ".png")) {
 			const std::string name = path.substr(path.rfind('/') + 1);
@@ -282,7 +282,7 @@ static void Images(VectorFile& file)
 	Textures(file);
 	{
 		Section s(file, "MOS", Section::ALL);
-		for (const std::string& path : FilesIn({ "demo/override", "gemrb/override/pst", "gemrb/unhardcoded/iwd2", "gemrb/unhardcoded/pst", images + "mos" }, ".mos")) {
+		for (const std::string& path : ImageFilesIn({ "demo/override", "gemrb/override/pst", "gemrb/unhardcoded/iwd2", "gemrb/unhardcoded/pst", images + "mos" }, ".mos")) {
 			s.Line("{} {}", path, Str(Import<ImageMgr>(path, "mos")->GetSprite2D()));
 		}
 	}
@@ -293,7 +293,7 @@ static void UnusualImages(VectorFile& file)
 {
 	for (const char* extension : { "bmp", "mos", "png", "pvrz" }) {
 		Section s(file, fmt::format("unusual {}", extension), Section::ALL);
-		for (const std::string& path : FilesIn({ images + "unusual" }, fmt::format(".{}", extension))) {
+		for (const std::string& path : ImageFilesIn({ images + "unusual" }, fmt::format(".{}", extension))) {
 			s.Line("{} {}", path, Str(Import<ImageMgr>(path, extension)->GetSprite2D()));
 		}
 	}
@@ -331,7 +331,7 @@ static void ColoredSprites(VectorFile& file)
 
 static void Bams(VectorFile& file)
 {
-	for (const std::string& path : FilesIn({ "demo/override", images + "bam", images + "unusual" }, ".bam")) {
+	for (const std::string& path : ImageFilesIn({ "demo/override", images + "bam", images + "unusual" }, ".bam")) {
 		Section s(file, "BAM " + path, 10);
 		auto bam = GetImporter<AnimationMgr>(IE_BAM_CLASS_ID, OpenRepoFile(path));
 		if (!bam) exit(1);
@@ -530,7 +530,7 @@ static void ImageVectors()
 		Tiles(file, images + "tis/tiles.tis", 5);
 		Tiles(file, images + "tis/bare.tis", 2);
 		Tiles(file, images + "tis/ar2600n.tis", 8);
-		for (const std::string& path : FilesIn({ images + "unusual" }, ".tis")) Tiles(file, path, 3);
+		for (const std::string& path : ImageFilesIn({ images + "unusual" }, ".tis")) Tiles(file, path, 3);
 		const bool pages = core->HasFeature(GFFlags::HAS_EE_EFFECTS);
 		core->SetFeature(GFFlags::HAS_EE_EFFECTS);
 		Tiles(file, images + "tis/ar0100.tis", 3);

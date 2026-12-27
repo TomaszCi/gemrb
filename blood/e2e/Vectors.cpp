@@ -2014,6 +2014,7 @@ static void KnownTables()
 		s.Line("{} {} {}", char(preset.SpawnMode), Str(preset.SpawnPoint), preset.Orientation);
 	});
 }
+
 #include "ImageVectors.h"
 
 int main(int argc, char** argv)
