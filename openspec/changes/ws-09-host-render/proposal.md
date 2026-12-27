@@ -49,7 +49,7 @@ one that the run disproves is removed from this list.
 
 The user asked to take the recommended option in doubt and gave the ACK for requirements in advance. These were decided that way:
 
-- **Window: SDL2 instead of `ui`.** This deviates from `01-strategy.md`, and the user still has to approve it. `ui` 0.0.23 cannot be the host on Linux:
+- **Window: SDL2 instead of `ui`.** This deviates from `01-strategy.md`, and the user approved it on 2026-12-27. `ui` 0.0.23 cannot be the host on Linux:
   - Blood compiles C code of fetched packages with `-fno-gnu-inline-asm`, and `ui` uses inline assembly where the headers of the desktop
     are installed. The link fails, and there is no setting for it.
   - Its code for X11 and Wayland drops the right and the middle button, all releases of keys, the horizontal wheel and touch. It has no gamepads.

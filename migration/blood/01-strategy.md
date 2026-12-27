@@ -84,7 +84,7 @@ C++ tree, the plugin system and Python are removed.
 
 ## Deviation: SDL2 instead of `ui`
 
-**The user still has to approve this.** WS-09 found that `ui` 0.0.23 cannot be the host on Linux:
+The user approved this on 2026-12-27. WS-09 found that `ui` 0.0.23 cannot be the host on Linux:
 
 - Blood compiles the C code of fetched packages with `-fno-gnu-inline-asm`, but `ui` uses inline
   assembly where the headers of the desktop are installed, so the link fails.

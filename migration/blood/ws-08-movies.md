@@ -16,7 +16,7 @@
 - BIK and MVE decoders are pure CPU code: port, use SIMD where the C++ does.
 - VLC: drop, or FFI behind a feature flag. Decide with maintainers.
 - Playback: frames go to a `gemrb.host.Surface` that `Host.present` shows (WS-09 uses SDL2
-  instead of `ui`, [to be approved](01-strategy.md#deviation-sdl2-instead-of-ui));
+  instead of `ui`, [approved](01-strategy.md#deviation-sdl2-instead-of-ui));
   audio to the WS-07 backend; subtitles via WS-10 text.
 
 ## Tests

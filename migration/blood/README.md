@@ -3,7 +3,7 @@
 Plan to port GemRB (C++14 engine + embedded Python GUI scripts) to the
 [Blood](https://github.com/anomalyco/blood) language, with SDL2 through FFI
 for windowing, rendering and input. This deviates from the first plan, which used
-Blood's `ui` package, and [the user still has to approve it](01-strategy.md#deviation-sdl2-instead-of-ui).
+Blood's `ui` package, and [the user approved it](01-strategy.md#deviation-sdl2-instead-of-ui).
 
 Toolchain observed on the dev machine: Blood **v0.0.23** (`~/.blood`). Blood is
 pre-alpha with no backward compatibility before 1.0, so the toolchain is pinned

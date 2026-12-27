@@ -13,7 +13,7 @@
 
 ## Design notes
 
-- **Deviation, the user still has to approve it:** the host is SDL2 through FFI, not `ui`. The reasons are in
+- **Deviation, approved by the user:** the host is SDL2 through FFI, not `ui`. The reasons are in
   [01-strategy.md](01-strategy.md#deviation-sdl2-instead-of-ui).
 - The game is drawn in software on a `Surface` in memory with its logical resolution, and shown as one
   texture, which SDL scales to the window. There are no textures per sprite, so no cache for them.

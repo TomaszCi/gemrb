@@ -5,3 +5,4 @@
 2026-12-27 tests: vectors of T406 without D138, vectors_e2e 3 of 3; implementation coder started
 2026-12-27 implementation: blood/check.sh exit 0 (442 of 442), host_e2e and vectors_e2e green, 1920x1080 9 to 12 ms per frame; reviewer started for round 1 of 2
 2026-12-27 review 1: 12 findings (4 impl, 3 test, 5 spec); spec questions decided with the recommended options (D137 wider, D139 to D141); test coder started
+2026-12-27 decision: the user approved SDL2 instead of ui
