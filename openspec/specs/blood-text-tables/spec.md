@@ -2,7 +2,7 @@
 
 ## Purpose
 
-TBD - created by archiving change ws-04-text-tables. Update Purpose after archive.
+Read 2DA tables, IDS symbols and INI files in Blood and verify their contents against the C++ readers.
 
 ## Requirements
 

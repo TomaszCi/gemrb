@@ -2,7 +2,7 @@
 
 ## Purpose
 
-TBD - created by archiving change ws-04-text-tables. Update Purpose after archive.
+Read TLK files and custom strings to resolve the text shown to players.
 
 ## Requirements
 

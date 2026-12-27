@@ -2,7 +2,7 @@
 
 ## Purpose
 
-TBD - created by archiving change ws-04-text-tables. Update Purpose after archive.
+Load game tables once and use them to supply rules, engine messages and spawn definitions.
 
 ## Requirements
 
