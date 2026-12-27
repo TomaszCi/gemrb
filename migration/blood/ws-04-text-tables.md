@@ -18,7 +18,7 @@
   `GameData` reads from tables are its methods.
 - TLK: token substitution (`<CHARNAME>`, ...) needs game state. The parser is
   here, and WS-11 implements the service `Tokens` for the values.
-- Custom strings (`TlkOverride.cpp`) are kept in memory. WS-11 reads and writes the
+- Custom strings (`TlkOverride.cpp`) are kept in memory. WS-14 reads and writes the
   TOH and TOT files.
 - `SpawnFile` has the names of variables. WS-11 looks up their values and spawns.
 - The C++ engine does not call this code, also not with `USE_BLOOD`.
