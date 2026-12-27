@@ -17,41 +17,39 @@ priv fn bmp_header(mut r: gemrb.streams.Reader) -> Bitmap fails { gemrb.streams.
     r.seek(10)?
     let data = r.read_u32()?.to_u64()
     let header = r.read_u32()?.to_u64()
-    if header < 40 || data < header + 14 || data > r.size() { fail gemrb.streams.OutOfBounds {} }
+    if header < 24 || data < header + 14 || data > r.size() { fail gemrb.streams.OutOfBounds {} }
     let bounds = dimensions(r.read_i32()?, r.read_i32()?)?
-    if r.read_u16()? != 1 { fail gemrb.streams.OutOfBounds {} }
+    r.skip(2)?
     let depth = r.read_u16()?
     if depth != 4 && depth != 8 && depth != 24 && depth != 32 { fail gemrb.streams.OutOfBounds {} }
     let compression = r.read_u32()?
     let alpha = header == 56 || header == 124
+    if compression != 0 && !(compression == 3 && alpha) { fail gemrb.streams.OutOfBounds {} }
     let channels: [u64; 4] = [2, 1, 0, 3]
-    if compression == 3 && alpha && depth == 32 {
+    if compression == 3 && depth == 32 {
         r.seek(54)?
-        let used: u32 = 0
         for i in 0u64..4 {
-            let mask = r.read_u32()?
-            if used & mask != 0 { fail gemrb.streams.OutOfBounds {} }
-            used = used | mask
-            channels[i] = match mask {
+            channels[i] = match r.read_u32()? {
                 255 => 0,
                 0xff00 => 1,
                 0xff0000 => 2,
                 0xff000000 => 3,
-                0 if i == 3 => 4,
+                0 => 4,
                 _ => fail gemrb.streams.OutOfBounds {},
             }
         }
-    } else if compression != 0 { fail gemrb.streams.OutOfBounds {} }
+    }
     let colors: Vec<Color> = []
     if depth <= 8 {
-        r.seek(46)?
-        let used = r.read_u32()?.to_u64()
+        let used: u64 = 0
+        if header >= 36 {
+            r.seek(46)?
+            used = r.read_u32()?.to_u64()
+        }
         let count: u64 = if depth == 4 { 16 } else { 256 }
-        if used > count { fail gemrb.streams.OutOfBounds {} }
         r.seek(header + 14)?
         let available = (data - r.position()) / 4
-        let n = if used == 0 { std.num.min(count, available) } else { used }
-        if n > available { fail gemrb.streams.OutOfBounds {} }
+        let n = std.num.min(available, if used == 0 { count } else { std.num.min(count, used) })
         let table = r.read(n * 4)?
         colors = Vec.filled(count, Color { r: 0, g: 0, b: 0, a: 255 })
         for i in 0..n { colors[i] = bgra(table, i * 4) }
@@ -67,6 +65,10 @@ pub fn bmp_palette(reader: gemrb.streams.Reader) -> Option<Palette> fails { BadI
     let colors = [bmp.colors[i % bmp.colors.len()] for i in 0u64..256]
     for c in mut colors { c.a = 255 }
     .Some(Palette.from_colors(colors))
+}
+
+priv fn bmp_channel(data: [u8], at: u64, channel: u64) -> u8 {
+    if channel == 4 { 0 } else { data[at + channel] }
 }
 
 pub fn decode_bmp(reader: gemrb.streams.Reader) -> Sprite fails { BadImage } {
@@ -89,9 +91,14 @@ pub fn decode_bmp(reader: gemrb.streams.Reader) -> Sprite fails { BadImage } {
                 pixels[i] = data[row + x]
             } else {
                 let j = row + x * (bmp.depth.to_u64() / 8)
-                let c = Color { r: data[j + ch[0]], g: data[j + ch[1]], b: data[j + ch[2]], a: 255 }
+                let c = Color {
+                    r: bmp_channel(data, j, ch[0])
+                    g: bmp_channel(data, j, ch[1])
+                    b: bmp_channel(data, j, ch[2])
+                    a: 255
+                }
                 if bmp.alpha && bmp.depth == 32 {
-                    c.a = if ch[3] == 4 { 0 } else { data[j + ch[3]] }
+                    c.a = bmp_channel(data, j, ch[3])
                 } else if !bmp.alpha && c == GREEN { c.a = 0 }
                 write_color(c, mut pixels, i * 4)
             }

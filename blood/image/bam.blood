@@ -60,6 +60,7 @@ priv fn frame_pixels(reader: gemrb.streams.Reader, offset: u32, count: u64, key:
     let r = reader
     r.seek((offset & 0x7fffffff).to_u64())?
     if offset & 0x80000000 != 0 { return r.read(count)? }
+    if count == 0 { fail gemrb.streams.OutOfBounds {} }
     let pixels: Vec<u8> = []
     while pixels.len() < count {
         let index = r.read_u8()?
@@ -78,14 +79,13 @@ priv fn read_bam_file(reader: gemrb.streams.Reader) -> Bam needs { gemrb.res.Res
     if !v2 && !signature.eq(b"BAM V1  ") { fail gemrb.streams.OutOfBounds {} }
     let count = if v2 { r.read_u32()?.to_u64() } else { r.read_u16()?.to_u64() }
     let cycles = if v2 { r.read_u32()?.to_u64() } else { r.read_u8()?.to_u64() }
-    let blocks = if v2 { r.read_u32()?.to_u64() } else { 0 }
+    // Only the block ranges in the individual frames are reliable.
+    if v2 { r.skip(4)? }
     let key = if v2 { 0 } else { r.read_u8()? }
     let at = r.read_u32()?.to_u64()
     let table = r.read_u32()?.to_u64()
     let data = r.read_u32()?.to_u64()
-    if at < r.position() || table < r.position() || data < r.position() || count > 65535 || cycles > 65535 {
-        fail gemrb.streams.OutOfBounds {}
-    }
+    if count > 65535 || cycles > 65535 { fail gemrb.streams.OutOfBounds {} }
     let entries = r.slice(at, count * 12)?
     let ranges = r.slice(if v2 { table } else { at + count * 12 }, cycles * 4)?
     let bam = Bam { frames: [], cycles: [], lookup: [] }
@@ -97,9 +97,7 @@ priv fn read_bam_file(reader: gemrb.streams.Reader) -> Bam needs { gemrb.res.Res
         bam.cycles.push(Cycle { first, count: length })
     }
     let palette = Palette.new()
-    if v2 {
-        let _ = r.slice(data, blocks * 28)?
-    } else {
+    if !v2 {
         r.seek(table)?
         let colors = r.read(1024)?
         palette = Palette.from_colors([bgra(colors, i * 4) for i in 0u64..256])
@@ -118,7 +116,6 @@ priv fn read_bam_file(reader: gemrb.streams.Reader) -> Bam needs { gemrb.res.Res
         if v2 {
             let first = entries.read_u16()?.to_u64()
             let length = entries.read_u16()?.to_u64()
-            if first + length > blocks { fail gemrb.streams.OutOfBounds {} }
             let parts = r.slice(data + first * 28, length * 28)?
             bam.frames.push(.Some(compose_blocks(mut pages, parts, bounds)?))
         } else {

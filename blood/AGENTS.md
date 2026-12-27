@@ -247,9 +247,6 @@ where two engines diverge:
 Use `gemrb.image` for pixels without a video driver. A sprite owns its pixels and palette.
 Keep the resource open while using a `TileSet`. A `Pvrz` keeps its own DXT blocks.
 An animation holds sprite numbers, so keep its BAM or tile set for drawing.
-BMP, PNG, MOS, PLT and PVRZ use the `image` default limit of 32 million pixels.
-BAM allows up to 67,108,864 pixels across all frames. Compressed game files
-can expand to at most 256 MiB.
 
 | C++ | Blood |
 |---|---|
@@ -281,3 +278,5 @@ can expand to at most 256 MiB.
 | D61 | a frame rate of 0 or above 1000 divides by zero | 0 stands still, above 1000 is one frame per millisecond |
 | D62 | an animation that is not drawn for more than 65535 frames continues at a wrong frame | the frame is right |
 | D63 | mirroring an animation of true color sprites, as those of BAM V2, crashes | it is mirrored |
+| D64 | image sizes depend on available memory | BMP, PNG, MOS, PLT and PVRZ are limited to 32 million pixels each, BAM to 67,108,864 pixels across all frames, and decompressed game data to 256 MiB per file |
+| D65 | libpng can read some defective PNG files with a warning | the decoder rejects a damaged or misplaced `tRNS`, surplus image data and files with more than 4096 chunks |
