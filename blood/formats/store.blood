@@ -1,0 +1,175 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace gemrb.formats
+
+@derive(Copy, Eq, Show)
+pub enum StoreVersion { V0, V1, V11, V9 }
+
+const DRINK_SIZE: u64 = 20
+const CURE_SIZE: u64 = 12
+
+pub struct StoreItem {
+    pub item: CarriedItem = CarriedItem {}
+    pub stock: u32 = 0
+    /// Not 0 if it is endless. In version V0.0, a number above 0 is the string of a trigger. See `normalize`.
+    pub supply: i32 = 0
+    // only V1.1
+    pub trigger: i32 = 0
+    pub unknown: Vec<u8> = []
+}
+
+@derive(Copy)
+pub struct Drink {
+    pub rumour: gemrb.strings.ResRef = gemrb.strings.ResRef.new("")
+    pub name: u32 = 0
+    pub price: u32 = 0
+    pub strength: u32 = 0
+}
+
+@derive(Copy)
+pub struct Cure {
+    pub spell: gemrb.strings.ResRef = gemrb.strings.ResRef.new("")
+    pub price: u32 = 0
+}
+
+/// The values of an STO file.
+pub struct Store {
+    pub version: StoreVersion = .V1
+    pub kind: u32 = 0
+    pub name: u32 = 0
+    pub flags: u32 = 0
+    pub sell_markup: u32 = 0
+    pub buy_markup: u32 = 0
+    pub depreciation: u32 = 0
+    pub steal_chance: u16 = 0
+    pub capacity: u32 = 0
+    pub unknown1: Vec<u8> = []
+    pub lore: u32 = 0
+    pub id_price: u32 = 0
+    pub rumours_tavern: gemrb.strings.ResRef = gemrb.strings.ResRef.new("")
+    pub rumours_temple: gemrb.strings.ResRef = gemrb.strings.ResRef.new("")
+    pub rooms: u32 = 0
+    pub room_prices: Vec<u32> = []
+    pub unknown2: Vec<u8> = []
+    pub unknown3: Vec<u8> = []
+    pub items: Vec<StoreItem> = []
+    pub drinks: Vec<Drink> = []
+    pub cures: Vec<Cure> = []
+    /// The kinds of items that the store buys.
+    pub categories: Vec<u32> = []
+}
+
+@derive(Copy)
+struct StoreSpans { categories: Span = Span {}, items: Span = Span {}, drinks: Span = Span {}, cures: Span = Span {} }
+
+priv fn store_header(mut c: Fields, mut v: Store, mut t: StoreSpans) {
+    let is_v9 = v.version == .V9
+    let signature = std.bytes.of_str(match v.version {
+        .V0 => "STORV0.0",
+        .V1 => "STORV1.0",
+        .V11 => "STORV1.1",
+        .V9 => "STORV9.0",
+    })
+    c.bytes(mut signature, 8)
+    c.u32(mut v.kind)
+    c.u32(mut v.name)
+    c.u32(mut v.flags)
+    c.u32(mut v.sell_markup)
+    c.u32(mut v.buy_markup)
+    c.u32(mut v.depreciation)
+    c.u16(mut v.steal_chance)
+    if is_v9 { c.gap(2) } else { c.sized(mut v.capacity, 2) }
+    c.bytes(mut v.unknown1, 8)
+    span_fields(mut c, mut t.categories)
+    span_fields(mut c, mut t.items)
+    c.u32(mut v.lore)
+    c.u32(mut v.id_price)
+    c.res(mut v.rumours_tavern)
+    span_fields(mut c, mut t.drinks)
+    c.res(mut v.rumours_temple)
+    c.u32(mut v.rooms)
+    c.list(mut v.room_prices, 4, 0, Fields.u32)
+    span_fields(mut c, mut t.cures)
+    c.bytes(mut v.unknown2, 36)
+    if is_v9 {
+        c.u32(mut v.capacity)
+        c.bytes(mut v.unknown3, 80)
+    }
+}
+
+priv fn drink_fields(mut c: Fields, mut v: Drink) {
+    c.res(mut v.rumour)
+    c.u32(mut v.name)
+    c.u32(mut v.price)
+    c.u32(mut v.strength)
+}
+
+priv fn cure_fields(mut c: Fields, mut v: Cure) {
+    c.res(mut v.spell)
+    c.u32(mut v.price)
+}
+
+priv fn store_item_fields(mut c: Fields, mut v: StoreItem, version: StoreVersion) {
+    carried_item_fields(mut c, mut v.item)
+    c.u32(mut v.stock)
+    c.i32(mut v.supply)
+    if version == .V11 {
+        c.i32(mut v.trigger)
+        c.bytes(mut v.unknown, 56)
+    }
+}
+
+/// The tables behind the header, in the order in which they are written.
+priv fn store_parts(mut c: Fields, mut v: Store, mut t: StoreSpans) {
+    c.section(mut t.drinks, mut v.drinks, DRINK_SIZE, Drink {}, drink_fields)
+    c.section(mut t.cures, mut v.cures, CURE_SIZE, Cure {}, cure_fields)
+    c.section(mut t.categories, mut v.categories, 4, 0, Fields.u32)
+    let version = v.version
+    let size: u64 = if version == .V11 { 88 } else { 28 }
+    c.section(mut t.items, mut v.items, size, StoreItem {}, { c, item => store_item_fields(mut c, mut item, version) })
+}
+
+pub fn read_store(reader: gemrb.streams.Reader) -> Store fails { BadFormat } {
+    let signature = signature_of(reader)
+    let v = Store {}
+    v.version = if signature == b"STORV0.0" {
+        .V0
+    } else if signature == b"STORV1.0" {
+        .V1
+    } else if signature == b"STORV1.1" {
+        .V11
+    } else if signature == b"STORV9.0" {
+        .V9
+    } else {
+        fail bad_signature("STO")
+    }
+    let c = Fields.reading(reader)
+    let t = StoreSpans {}
+    store_header(mut c, mut v, mut t)
+    store_parts(mut c, mut v, mut t)
+    c.check("STO")?
+    v
+}
+
+pub fn write_store(store: Store) -> Vec<u8> {
+    let v = store.clone()
+    let t = StoreSpans {}
+    let c = Fields.writing()
+    store_header(mut c, mut v, mut t)
+    store_parts(mut c, mut v, mut t)
+    let header = Fields.writing()
+    store_header(mut header, mut v, mut t)
+    with_header(move c, move header)
+}
+
+/// Changes what C++ changes when it reads a store: at least one item of each kind, and a supply that is 0, -1 or the string of a trigger.
+pub fn Store.normalize(mut v: Store) {
+    let version = v.version
+    for item in mut v.items {
+        if item.stock == 0 { item.stock = 1 }
+        if version != .V0 && item.supply != 0 { item.supply = -1 }
+        if version == .V11 && item.trigger > 0 { item.supply = item.trigger }
+    }
+}
