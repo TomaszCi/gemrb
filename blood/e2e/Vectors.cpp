@@ -1601,9 +1601,6 @@ static void Rules(VectorFile& file, const std::string& game)
 		const SurgeSpell& surge = data.GetSurgeSpell(i);
 		rule("surge").Line("{} {} {}", i, Name(surge.spell), ieDword(surge.message));
 	}
-	for (int cls = 1; cls < 22; ++cls) {
-		for (int level : { 0, 1, 2, 3, 10, 11, 20, 30, 50 }) rule("fist").Line("{} {} {}", cls, level, Name(data.GetFist(cls, level)));
-	}
 	for (const char* name : { "MONK", "monk", "FIGHTER", "" }) {
 		className = name;
 		for (int bonus = 0; bonus < 4; ++bonus) {
@@ -1624,6 +1621,27 @@ static void Rules(VectorFile& file, const std::string& game)
 	for (int type = 0; type < 4; ++type) {
 		for (int level : { 0, 1, 2, 5, 6, 40 }) rule("xp").Line("{} {} {}", type, level, data.GetXPBonus(type, level));
 	}
+}
+
+// In an engine without a game: the creatures of the demo call GetFist, which then remembers that the demo has no table.
+static void Fists(VectorFile& file)
+{
+	setlocale(LC_ALL, "C.utf8");
+	const char* argv[] = { "tester", "-c", "../../tester.cfg" };
+	const Interface engine(LoadFromArgs(3, const_cast<char**>(argv)));
+	for (const auto& game : gameNames) {
+		if (game == "shared") continue;
+		InChild([&] {
+			UseGame(game);
+			Section s(file, game + " fist", 8);
+			for (int cls = 1; cls < 22; ++cls) {
+				for (int level : { 0, 1, 2, 3, 10, 11, 20, 30, 50 }) s.Line("{} {} {}", cls, level, Name(gamedata->GetFist(cls, level)));
+			}
+		});
+	}
+	fflush(nullptr);
+	// the engine cannot shut down in order
+	_exit(0);
 }
 
 // Twice, because C++ remembers that a table is missing.
@@ -1664,11 +1682,11 @@ static void NoRules(VectorFile& file)
 	}
 }
 
-static void EngineMessages(VectorFile& file, const std::string& game)
+static void EngineMessages(VectorFile& file, const std::string& game, const std::string& table = "strings")
 {
-	Section s(file, "messages " + game, 40);
+	Section s(file, "messages " + (table == "strings" ? game : table), 40);
 	UseGame(game);
-	if (!DisplayMessage::SRefs.LoadTable("strings")) exit(1);
+	if (!DisplayMessage::SRefs.LoadTable(table)) exit(1);
 	for (int i = 0; i < int(HCStrings::count); ++i) {
 		std::string all = fmt::format("{} {}", i, ieDword(DisplayMessage::GetStringReference(HCStrings(i))));
 		for (int specific = 0; specific < 12; ++specific) {
@@ -1824,14 +1842,13 @@ static void Spawns(VectorFile& file)
 	}
 }
 
-static void Tables()
+static void Tables(VectorFile& file)
 {
 	// KnownWideText changed them
 	core->TLKEncoding.widechar = false;
 	core->TLKEncoding.encoding = "UTF-8";
 	actor = gamedata->GetCreature(ResRef("protagon"));
 	if (!actor) exit(1);
-	VectorFile file("tables.txt");
 	{
 		Section s(file, "2da files", Section::ALL);
 		for (const auto& name : GameFiles(".2da")) s.Line("{} {}", name, Dump(*Parse<TableMgr>(IE_2DA_CLASS_ID, ReadAll(RepoPath(name)))));
@@ -1853,6 +1870,7 @@ static void Tables()
 		// the others have no strings.2da
 		if (game != "iwdee" && game != "pstee") InChild([&] { EngineMessages(file, game); });
 	}
+	InChild([&] { EngineMessages(file, "pst", "flags"); });
 	InChild([&] { NoRules(file); });
 	InChild([&] { Spawns(file); });
 }
@@ -1960,12 +1978,14 @@ int main(int argc, char** argv)
 	KnownGeometry();
 	LogAll("log.txt", FATAL);
 	LogAll("known_differences_log.txt", ERROR);
+	VectorFile tables("tables.txt");
+	InChild([&] { Fists(tables); });
 	KnownWideText();
 	Streams();
 	KnownStreams();
 	Resources();
 	KnownResources();
-	Tables();
+	Tables(tables);
 	KnownTables();
 	fflush(nullptr);
 	// the engine has no window to shut down in order
