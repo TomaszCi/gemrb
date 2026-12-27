@@ -1,0 +1,302 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace gemrb.formats
+
+/// The file is damaged, or has another format or version. No part of it is given.
+@derive(Eq, Show)
+pub struct BadFormat { pub format: str, pub reason: str }
+
+/// Where the entries of a table begin, and how many there are.
+@derive(Copy)
+struct Span { at: u32 = 0, count: u32 = 0 }
+
+const NO_LINKS: [Span; 4] = [Span { at: 0, count: 0 }; 4]
+
+/// Reads or writes fields one after the other, so that one function describes a layout in both directions.
+/// After the first problem all fields that are read are 0 or empty, and `check` fails.
+struct Fields {
+    /// The file to read.
+    data: Vec<u8>
+    position: u64
+    writer: gemrb.streams.Writer
+    writing: bool
+    problem: str
+    /// The place of a table without entries is written as 0.
+    zero_if_empty: bool
+}
+
+fn Fields.reading(reader: gemrb.streams.Reader) -> Fields {
+    let r = reader
+    r.seek(0) ?? ()
+    let data = r.read(r.size()) ?? []
+    Fields { data, position: 0, writer: gemrb.streams.Writer.new(), writing: false, problem: "", zero_if_empty: false }
+}
+
+fn Fields.writing(zero_if_empty: bool = false) -> Fields {
+    Fields { data: [], position: 0, writer: gemrb.streams.Writer.new(), writing: true, problem: "", zero_if_empty }
+}
+
+/// Only the first problem is kept.
+fn Fields.refuse(mut c: Fields, reason: str) {
+    if c.problem.is_empty() { c.problem = reason.clone() }
+}
+
+fn Fields.check(c: Fields, format: str) fails { BadFormat } {
+    if !c.problem.is_empty() { fail BadFormat { format: format.clone(), reason: c.problem.clone() } }
+}
+
+/// Moves to `count` entries of `size` bytes. Refuses the file and gives 0 if they are not all inside of it.
+fn Fields.open(mut c: Fields, at: u64, count: u64, size: u64) -> u64 {
+    if count == 0 || !c.problem.is_empty() { return 0 }
+    if at > c.data.len() || count * size > c.data.len() - at {
+        c.refuse("a table is outside of the file")
+        return 0
+    }
+    c.position = at
+    count
+}
+
+/// True if the next bytes are there.
+fn Fields.has(mut c: Fields, count: u64) -> bool {
+    if count > c.data.len() - c.position { c.refuse("the file ends too early") }
+    c.problem.is_empty()
+}
+
+/// A little-endian number of `size` bytes. Conversions to signed numbers keep the bits.
+fn Fields.number(mut c: Fields, value: u64, size: u64) -> u64 {
+    if c.writing {
+        for i in 0..size { c.writer.push_u8(((value >> (8 * i)) & 0xff).to_u8()) }
+        return value
+    }
+    if !c.has(size) { return 0 }
+    let result: u64 = 0
+    for i in 0..size { result = result | (c.data[c.position + i].to_u64() << (8 * i)) }
+    c.position += size
+    result
+}
+
+fn Fields.u8(mut c: Fields, mut value: u8) { value = c.number(value.to_u64(), 1).to_u8() }
+
+fn Fields.u16(mut c: Fields, mut value: u16) { value = c.number(value.to_u64(), 2).to_u16() }
+
+fn Fields.u32(mut c: Fields, mut value: u32) { value = c.number(value.to_u64(), 4).to_u32() }
+
+fn Fields.i8(mut c: Fields, mut value: i8) { value = c.number(value.to_u64(), 1).to_u8().to_i8() }
+
+fn Fields.i16(mut c: Fields, mut value: i16) { value = c.number(value.to_u64(), 2).to_u16().to_i16() }
+
+fn Fields.i32(mut c: Fields, mut value: i32) { value = c.number(value.to_u64(), 4).to_u32().to_i32() }
+
+/// A number whose size differs between versions.
+fn Fields.sized(mut c: Fields, mut value: u32, size: u64) { value = c.number(value.to_u64(), size).to_u32() }
+
+/// Reserved bytes, which are written as zeros.
+fn Fields.gap(mut c: Fields, count: u64) {
+    if c.writing {
+        c.writer.push_filling(count)
+    } else if c.has(count) {
+        c.position += count
+    }
+}
+
+/// Exactly `count` bytes, cut or filled up with zeros.
+fn Fields.bytes(mut c: Fields, mut value: Vec<u8>, count: u64) {
+    if c.writing {
+        c.writer.push_name(value, count)
+        return
+    }
+    value = []
+    if !c.has(count) { return }
+    value = c.data[c.position..c.position + count].to_vec()
+    c.position += count
+}
+
+/// Where the text of a name in a field of `count` bytes begins and ends, as in Reader.read_name.
+priv fn read_name(mut c: Fields, count: u64) -> (u64, u64) {
+    if !c.has(count) { return (0, 0) }
+    let start = c.position
+    c.position += count
+    let end = std.bytes.find_byte(c.data, start, start + count, 0)
+    while end > start && std.bytes.of_str(gemrb.strings.WHITESPACE).contains(c.data[end - 1]) { end -= 1 }
+    (start, end)
+}
+
+fn Fields.res(mut c: Fields, mut name: gemrb.strings.ResRef) {
+    if c.writing {
+        c.writer.push_name(name.to_bytes(), 8)
+        return
+    }
+    let (start, end) = read_name(mut c, 8)
+    name = gemrb.strings.ResRef.from_bytes(c.data[start..end])
+}
+
+/// Written in upper case.
+fn Fields.res_upper(mut c: Fields, mut name: gemrb.strings.ResRef) {
+    if c.writing { name = gemrb.strings.ResRef.from_bytes(upper(name.to_bytes())) }
+    c.res(mut name)
+}
+
+fn Fields.variable(mut c: Fields, mut name: gemrb.strings.VarName, size: u64 = 32) {
+    if c.writing {
+        c.writer.push_name(name.to_bytes(), size)
+        return
+    }
+    let (start, end) = read_name(mut c, size)
+    name = gemrb.strings.VarName.from_field(c.data[start..end])
+}
+
+/// Written in upper case.
+fn Fields.variable_upper(mut c: Fields, mut name: gemrb.strings.VarName) {
+    if c.writing { name = gemrb.strings.VarName.from_field(upper(name.to_bytes())) }
+    c.variable(mut name)
+}
+
+priv fn upper(text: [u8]) -> Vec<u8> { [std.text.ascii_upper(byte) for byte in text] }
+
+/// Two signed numbers of 16 bits.
+fn Fields.point(mut c: Fields, mut p: gemrb.geom.Point) {
+    let x = p.x.to_i16()
+    let y = p.y.to_i16()
+    c.i16(mut x)
+    c.i16(mut y)
+    p = gemrb.geom.Point.new(x.to_i32(), y.to_i32())
+}
+
+fn Fields.point32(mut c: Fields, mut p: gemrb.geom.Point) {
+    c.i32(mut p.x)
+    c.i32(mut p.y)
+}
+
+/// A region as its origin and size.
+fn Fields.r#region(mut c: Fields, mut area: gemrb.geom.Region) {
+    let origin = gemrb.geom.Point.new(area.x, area.y)
+    c.point(mut origin)
+    let w = c.number(area.w.to_u64(), 2).to_i32()
+    let h = c.number(area.h.to_u64(), 2).to_i32()
+    area = gemrb.geom.Region.new(origin.x, origin.y, w, h)
+}
+
+/// A region as its origin and its opposite corner.
+fn Fields.box(mut c: Fields, mut area: gemrb.geom.Region) {
+    let origin = gemrb.geom.Point.new(area.x, area.y)
+    c.point(mut origin)
+    let right = c.number((area.x.to_i64() + area.w.to_i64()).to_u64(), 2).to_i32()
+    let bottom = c.number((area.y.to_i64() + area.h.to_i64()).to_u64(), 2).to_i32()
+    area = gemrb.geom.Region.new(origin.x, origin.y, right - origin.x, bottom - origin.y)
+}
+
+/// Exactly `count` entries. Missing ones are written as `fresh`, and those behind them are not written.
+fn Fields.list<T: std.Clone + std.Storable>(mut c: Fields, mut items: Vec<T>, count: u64, fresh: T, layout: (mut Fields, mut T) -> ()) {
+    if !c.writing { items.clear() }
+    for i in 0..count {
+        if i < items.len() {
+            layout(mut c, mut items[i])
+            continue
+        }
+        let item = fresh.clone()
+        layout(mut c, mut item)
+        if c.writing { continue }
+        // the file is refused anyway
+        if !c.problem.is_empty() { return }
+        items.push(item)
+    }
+}
+
+/// A table with entries of `size` bytes. Sets where it is when it is written, and uses that when it is read.
+fn Fields.section<T: std.Clone + std.Storable>(mut c: Fields, mut table: Span, mut items: Vec<T>, size: u64, fresh: T, layout: (mut Fields, mut T) -> ()) {
+    if c.writing { table = c.place(items.len()) }
+    let count = if c.writing { items.len() } else { c.open(table.at.to_u64(), table.count.to_u64(), size) }
+    c.list(mut items, count, fresh, layout)
+}
+
+/// Like section, for entries that say where up to 4 other parts of the file are.
+/// To write, `links` has them for each entry. To read, it gets them.
+fn Fields.linked<T: std.Clone + std.Storable>(
+    mut c: Fields, mut table: Span, mut items: Vec<T>, mut links: Vec<[Span; 4]>, size: u64, fresh: T,
+    layout: (mut Fields, mut T, mut [Span; 4]) -> (),
+) {
+    if c.writing {
+        table = c.place(items.len())
+        for i in 0..items.len() { layout(mut c, mut items[i], mut links[i]) }
+        return
+    }
+    items.clear()
+    links.clear()
+    for _ in 0..c.open(table.at.to_u64(), table.count.to_u64(), size) {
+        let item = fresh.clone()
+        let link = NO_LINKS
+        layout(mut c, mut item, mut link)
+        items.push(item)
+        links.push(link)
+    }
+}
+
+/// A part without a count, which is always there.
+fn Fields.single(mut c: Fields, mut table: Span) {
+    if c.writing { table = c.place(1) } else { let _ = c.open(table.at.to_u64(), 1, 1) }
+}
+
+/// The table of `count` entries that is written next.
+fn Fields.place(c: Fields, count: u64) -> Span {
+    Span { at: if count == 0 && c.zero_if_empty { 0 } else { c.writer.view_of().len().to_u32() }, count: count.to_u32() }
+}
+
+/// The part of the file with a file of its own.
+fn Fields.inside(mut c: Fields, at: u32, size: u32) -> Vec<u8> {
+    let count = c.open(at.to_u64(), size.to_u64(), 1)
+    let out: Vec<u8> = []
+    c.bytes(mut out, count)
+    out
+}
+
+/// The entries of a table that belong to one owner.
+priv fn part_of<T: std.Clone + std.Storable>(mut c: Fields, all: [T], link: Span) -> Vec<T> {
+    let first = link.at.to_u64()
+    let count = link.count.to_u64()
+    if count == 0 || !c.problem.is_empty() { return [] }
+    if first + count > all.len() {
+        c.refuse("an index is outside of its table")
+        return []
+    }
+    [item.clone() for item in all[first..first + count]]
+}
+
+/// Appends the entries of one owner. Without entries their first index is 0.
+priv fn add_part<T: std.Clone + std.Storable>(mut all: Vec<T>, part: [T]) -> Span {
+    let link = Span { at: if part.is_empty() { 0 } else { all.len().to_u32() }, count: part.len().to_u32() }
+    for item in part { all.push(item.clone()) }
+    link
+}
+
+priv fn pad<T: std.Clone + std.Storable>(mut items: Vec<T>, count: u64, fill: T) {
+    while items.len() < count { items.push(fill.clone()) }
+}
+
+/// Place for 10 names, then the number of those that are used. A number above 10 is 10, or refused if `strict`.
+priv fn ten_names(mut c: Fields, mut names: Vec<gemrb.strings.ResRef>, strict: bool) {
+    let count = std.num.min(names.len(), 10).to_u32()
+    c.list(mut names, 10, gemrb.strings.ResRef.new(""), Fields.res)
+    c.sized(mut count, 2)
+    if c.writing { return }
+    if count > 10 && strict { c.refuse("more names than there is place for") }
+    names.truncate(std.num.min(names.len(), count.to_u64()))
+}
+
+/// The body with its header, which was written with empty tables at first, written again over its start.
+priv fn with_header(move body: Fields, move header: Fields) -> Vec<u8> {
+    let out = body.writer.into_vec()
+    let start = header.writer.into_vec()
+    for i in 0..start.len() { out[i] = start[i] }
+    out
+}
+
+/// The first 8 bytes, or nothing if there are not as many.
+priv fn signature_of(reader: gemrb.streams.Reader) -> Vec<u8> {
+    let r = reader
+    r.seek(0) ?? ()
+    r.read(8) ?? []
+}
+
+priv fn bad_signature(format: str) -> BadFormat { BadFormat { format: format.clone(), reason: "unknown signature or version" } }
