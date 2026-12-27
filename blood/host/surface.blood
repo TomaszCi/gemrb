@@ -115,7 +115,7 @@ priv fn blend_mode(flags: u32) -> u32 {
 pub fn Surface.draw(mut s: Surface, sprite: gemrb.image.Sprite, at: gemrb.geom.Point, flags: u32 = 0, tint: gemrb.image.Color = WHITE) {
     // as in C++, sprites without transparent pixels are copied
     let mode = blend_mode(if sprite.has_transparency() { flags } else { flags & ~BLENDED })
-    s.draw_sprite(sprite, at, flags, tint, mode) { _x, _y, _row => {} }
+    s.draw_sprite(sprite, at, flags, tint, mode) { _x, _y, _row, _onto => mode }
 }
 
 /// Draws a sprite behind a stencil, a surface with its first pixel at `stencil_origin`. The channel that the flags name tells how much of the
@@ -133,25 +133,39 @@ pub fn Surface.draw_masked(
     let is_dithered = flags & STENCIL_DITHER != 0
     // C++ loses BLENDED for sprites without transparent pixels, and copies what the stencil hides
     let mode = if blend_mode(flags) == 0 { BLENDED } else { blend_mode(flags) }
-    // what leaves the surface as it is
-    let hidden = if mode == MOD { WHITE } else { gemrb.image.Color { r: 0, g: 0, b: 0, a: 0 } }
+    // the others take their share from the alpha
+    let is_mixed = mode & (MOD | SRC | DST | ONE_MINUS_DST) != 0
     let area = Box.at(0, 0, stencil.size)
-    s.draw_sprite(sprite, at, flags, tint, mode) { x, y, mut row =>
+    s.draw_sprite(sprite, at, flags, tint, mode) { x, y, mut row, onto =>
+        if is_mixed {
+            let drawn = onto.to_vec()
+            blend_pixels(mut drawn, row, mode)
+            let _ = std.slice.copy_bytes(mut row, drawn)
+        }
+        let row_mode = if is_mixed { 0 } else { mode }
         let sy = y - stencil_origin.y.to_i64()
         let first = std.num.max(x, stencil_origin.x.to_i64())
         let last = std.num.min(x + (row.len() / 4).to_i64(), stencil_origin.x.to_i64() + area.right)
-        if sy < 0 || sy >= area.bottom || first >= last { return }
+        if sy < 0 || sy >= area.bottom || first >= last { return row_mode }
         for px in first..last {
             let value = stencil.bytes[stencil.offset(px - stencil_origin.x.to_i64(), sy) + channel]
             if value == 0 { continue }
             let i = (px - x).to_u64() * 4
             let shown = if is_dithered && value == 128 { if (px + y) & 1 == 1 { 255u8 } else { 0 } } else { 255 - value }
-            if shown == 0 { put_color(mut row, i, hidden) } else { row[i + 3] = portion(row[i + 3], shown) }
+            if is_mixed {
+                for j in i..i + 4 { row[j] = ((row[j].to_u32() * shown.to_u32() + onto[j].to_u32() * (255 - shown).to_u32()) / 255).to_u8() }
+            } else if shown == 0 {
+                put_color(mut row, i, gemrb.image.Color { r: 0, g: 0, b: 0, a: 0 })
+            } else {
+                row[i + 3] = portion(row[i + 3], shown)
+            }
         }
+        row_mode
     }
 }
 
-/// Draws the rows of a sprite after `change` got each of them, with the place of its first pixel.
+/// Draws the rows of a sprite. `change` gets each of them first, with the place of its first pixel and what is there, and gives the mode to
+/// draw it with. `mode` is only for the colors.
 priv fn Surface.draw_sprite(
     mut s: Surface,
     sprite: gemrb.image.Sprite,
@@ -159,7 +173,7 @@ priv fn Surface.draw_sprite(
     flags: u32,
     tint: gemrb.image.Color,
     mode: u32,
-    change: (i64, i64, mut [u8]) -> (),
+    change: (i64, i64, mut [u8], [u8]) -> u32,
 ) {
     let whole = Box.at(at.x.to_i64() - sprite.bounds.x.to_i64(), at.y.to_i64() - sprite.bounds.y.to_i64(), sprite.bounds.size())
     let .Some(part) = s.visible(whole) else { return }
@@ -188,8 +202,9 @@ priv fn Surface.draw_sprite(
             for i in 0..count { std.bytes.store_u32_le_slice(mut row, i * 4, table[indexes[i].to_u64()]) }
         }
         if mirror_x { mirror_pixels(mut row) }
-        change(part.left, y, mut row)
-        s.blend_row(part.left, y, row, mode)
+        let under = s.offset(part.left, y)
+        let row_mode = change(part.left, y, mut row, s.bytes.view_of()[under..under + count * 4])
+        s.blend_row(part.left, y, row, row_mode)
     }
 }
 
@@ -285,14 +300,13 @@ priv fn blend_pixels(mut onto: [u8], pixels: [u8], mode: u32) {
         let _ = std.slice.copy_bytes(mut onto, pixels)
         return
     }
-    // most pixels of a frame are BLENDED, so that is done for 8 at once
+    // 8 at once, and the rest one by one
     let done: u64 = 0
-    if mode == BLENDED {
-        while done + 8 <= pixels.len() / 4 {
-            let src = std.simd.u32x8.load(pixels, done * 4)
-            std.simd.u32x8.store(blended(src, std.simd.u32x8.load(onto, done * 4)), mut onto, done * 4)
-            done += 8
-        }
+    while done + 8 <= pixels.len() / 4 {
+        let src = std.simd.u32x8.load(pixels, done * 4)
+        let dst = std.simd.u32x8.load(onto, done * 4)
+        std.simd.u32x8.store(if mode == BLENDED { blended(src, dst) } else { glowing(src, dst, mode) }, mut onto, done * 4)
+        done += 8
     }
     for i in done..pixels.len() / 4 {
         let at = i * 4
@@ -333,6 +347,33 @@ priv fn cut_product(pixels: simd<u32, 8>, factor: simd<u32, 8>) -> simd<u32, 8> 
     let p = (pixels & channels) * factor
     (p + std.simd.u32x8.splat(0x0001_0001) + (p >> eight & channels)) >> eight & channels
 }
+
+/// The other blend modes, as `blend_pixels` does them one by one.
+priv fn glowing(src: simd<u32, 8>, dst: simd<u32, 8>, mode: u32) -> simd<u32, 8> {
+    let full = std.simd.u32x8.splat(255)
+    let alpha = src >> std.simd.u32x8.splat(24)
+    // ADD, MOD and MUL keep the alpha of the target
+    let count: u32 = if mode & (ADD | MOD | MUL) != 0 { 3 } else { 4 }
+    let out = if count == 3 { dst & std.simd.u32x8.splat(0xff00_0000) } else { std.simd.u32x8.splat(0) }
+    for i in 0..count {
+        let shift = std.simd.u32x8.splat(i * 8)
+        let s = src >> shift & full
+        let d = dst >> shift & full
+        let value = match mode {
+            ADD => d + by_255(s * alpha),
+            MOD => by_255(s * d),
+            MUL => by_255(d * (s + full - alpha)),
+            SRC => d + by_255(s * s),
+            DST => d + by_255(s * d),
+            _ => d + by_255(s * (full - d)),
+        }
+        out = out | std.simd.u32x8.min(value, full) << shift
+    }
+    out
+}
+
+/// Divides by 255 and cuts. Numbers up to 255 * 510 fit, but results above 255 can be wrong by 1.
+priv fn by_255(x: simd<u32, 8>) -> simd<u32, 8> { x * std.simd.u32x8.splat(0x8081) >> std.simd.u32x8.splat(23) }
 
 priv fn multiplied(color: u8, alpha: u8, onto: u8) -> u8 {
     std.num.min(onto.to_u32() * (color.to_u32() + 255 - alpha.to_u32()) / 255, 255).to_u8()

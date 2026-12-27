@@ -22,7 +22,7 @@
 - Input: SDL events → `gemrb.host.Events` with the semantics of `EventMgr` (key repeat, modifiers,
   double-click, drag, touch, gamepad).
 - Video buffers (layers) → surfaces that the caller draws on each other in its order.
-- What replaces each C++ class, and the known differences D130 to D138, are in `blood/AGENTS.md`.
+- What replaces each C++ class, and the known differences D130 to D141, are in `blood/AGENTS.md`.
 
 ## Tests
 

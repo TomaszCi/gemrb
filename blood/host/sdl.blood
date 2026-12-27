@@ -29,6 +29,7 @@ pub shareable extern service Sdl {
     fn set_grab(window: u64, on: i32) = "SDL_SetWindowGrab"
     fn is_grabbed(window: u64) -> i32 = "SDL_GetWindowGrab"
 
+    fn set_hint(@ptr name: [u8], @ptr value: [u8]) -> i32 = "SDL_SetHint"
     fn create_renderer(window: u64, driver: i32, flags: u32) -> u64 = "SDL_CreateRenderer"
     fn destroy_renderer(renderer: u64) = "SDL_DestroyRenderer"
     fn output_size(renderer: u64, @ptr mut w: [i32], @ptr mut h: [i32]) -> i32 = "SDL_GetRendererOutputSize"
@@ -56,6 +57,7 @@ pub shareable extern service Sdl {
     fn set_clipboard(@ptr text: [u8]) -> i32 = "SDL_SetClipboardText"
     fn mouse(@ptr mut x: [i32], @ptr mut y: [i32]) -> u32 = "SDL_GetGlobalMouseState"
     fn move_mouse(window: u64, x: i32, y: i32) = "SDL_WarpMouseInWindow"
+    fn show_cursor(on: i32) -> i32 = "SDL_ShowCursor"
     fn capture_mouse(on: i32) -> i32 = "SDL_CaptureMouse"
     fn touch_devices() -> i32 = "SDL_GetNumTouchDevices"
     fn finger_count(device: i64) -> i32 = "SDL_GetNumTouchFingers"
@@ -70,6 +72,8 @@ priv const SDL_VIDEO: u32 = 0x20
 priv const SDL_CONTROLLERS: u32 = 0x2000
 /// SDL_PIXELFORMAT_ABGR8888: red, green, blue and alpha in memory.
 priv const SDL_RGBA: u32 = 0x1676_2004
+/// SDL_RENDERER_PRESENTVSYNC
+priv const SDL_VSYNC: u32 = 4
 /// SDL_WINDOW_FULLSCREEN
 priv const SDL_FULLSCREEN: u32 = 1
 
@@ -82,12 +86,23 @@ pub struct NoWindow {}
 pub struct Window {
     priv window: u64
     priv renderer: u64
+    /// The parts of SDL that it started.
+    priv systems: u32
     /// Of the game.
     priv size: gemrb.geom.Size
 }
 
-/// Opens a window for a game with pictures of `size`. The picture keeps its proportions in a window of another size.
-pub fn Window.open(title: str, size: gemrb.geom.Size, window_size: gemrb.geom.Size) -> Window needs { Sdl, std.Log } fails { NoWindow } {
+/// Opens a window for a game with pictures of `size`. The picture keeps its proportions in a window of another size, where `quality` is
+/// `nearest`, `linear` or `best`, as ScaleQuality in the settings. With `vsync`, `Host.present` waits for the display. Without `gamepads`,
+/// controllers do nothing. The pointer of the system is hidden, as the game draws its own.
+pub fn Window.open(
+    title: str,
+    size: gemrb.geom.Size,
+    window_size: gemrb.geom.Size,
+    vsync: bool = false,
+    quality: str = "best",
+    gamepads: bool = true,
+) -> Window needs { Sdl, std.Log } fails { NoWindow } {
     if size.w <= 0 || size.h <= 0 || window_size.w <= 0 || window_size.h <= 0 {
         gemrb.log.error("SDL2", "A window of ${window_size.w}x${window_size.h} cannot show a game of ${size.w}x${size.h}")
         fail NoWindow {}
@@ -96,13 +111,18 @@ pub fn Window.open(title: str, size: gemrb.geom.Size, window_size: gemrb.geom.Si
         gemrb.log.error("SDL2", "No display: ${error_text()}")
         fail NoWindow {}
     }
-    // it tells about all controllers that are there with events
-    if Sdl.init(SDL_CONTROLLERS) != 0 { gemrb.log.error("SDL2", "No controllers: ${error_text()}") }
+    let systems = SDL_VIDEO
+    if gamepads {
+        // it tells about all controllers that are there with events
+        if Sdl.init(SDL_CONTROLLERS) == 0 { systems |= SDL_CONTROLLERS } else { gemrb.log.error("SDL2", "No controllers: ${error_text()}") }
+    }
+    // the textures of `present` take it from here
+    let _ = Sdl.set_hint(terminated("SDL_RENDER_SCALE_QUALITY"), terminated(quality))
     let centered: i32 = 0x2FFF_0000
     // SDL_WINDOW_SHOWN and SDL_WINDOW_RESIZABLE
     let window = Sdl.create_window(terminated(title), centered, centered, window_size.w, window_size.h, 0x24)
-    let renderer = if window == 0 { 0 } else { Sdl.create_renderer(window, -1, 0) }
-    let opened = Window { window, renderer, size }
+    let renderer = if window == 0 { 0 } else { Sdl.create_renderer(window, -1, if vsync { SDL_VSYNC } else { 0 }) }
+    let opened = Window { window, renderer, systems, size }
     if renderer == 0 || Sdl.set_logical_size(renderer, size.w, size.h) != 0 {
         gemrb.log.error("SDL2", "Cannot create a window: ${error_text()}")
         opened.close()
@@ -110,6 +130,7 @@ pub fn Window.open(title: str, size: gemrb.geom.Size, window_size: gemrb.geom.Si
     }
     // SDL starts with it
     Sdl.stop_text()
+    let _ = Sdl.show_cursor(0)
     opened
 }
 
@@ -117,7 +138,7 @@ priv fn Window.close(w: Window) needs { Sdl } {
     // with its textures
     if w.renderer != 0 { Sdl.destroy_renderer(w.renderer) }
     if w.window != 0 { Sdl.destroy_window(w.window) }
-    Sdl.quit(SDL_VIDEO | SDL_CONTROLLERS)
+    Sdl.quit(w.systems)
 }
 
 /// The number that the events of SDL have for this window.
@@ -196,6 +217,8 @@ priv struct HostState {
     /// The last surface, or 0.
     texture: u64
     texture_size: gemrb.geom.Size
+    /// If the last surface could not be shown.
+    has_failed: bool
     text_area: Option<gemrb.geom.Region>
     /// Where the pointer belongs while the window changes its size, and until when.
     pointer: Option<(gemrb.geom.Point, u64)>
@@ -206,12 +229,12 @@ priv struct HostState {
 priv fn HostState.new() -> HostState {
     HostState {
         pad: Gamepad.new(), keyboard: SoftKeyboard.new(), controller: 0, fingers: [], scroll_speed: 10, has_fine_wheel: false,
-        texture: 0, texture_size: gemrb.geom.Size { w: 0, h: 0 }, text_area: .None, pointer: .None, is_resized: false,
+        texture: 0, texture_size: gemrb.geom.Size { w: 0, h: 0 }, has_failed: false, text_area: .None, pointer: .None, is_resized: false,
     }
 }
 
 /// Shows the game in this window, and closes it at the end.
-pub layer Host.Sdl(window: Window): Host needs { Sdl } {
+pub layer Host.Sdl(window: Window): Host needs { Sdl, std.Log } {
     let state: std.sync.Mutex<HostState> = std.sync.Mutex.new(HostState.new())
     defer Window.close(window)
 
@@ -261,7 +284,7 @@ priv fn set_text_area(window: Window, area: gemrb.geom.Region) needs { Sdl } {
 }
 
 /// Shows black if SDL has no memory for the surface.
-priv fn HostState.show(mut s: HostState, window: Window, surface: Surface) needs { Sdl } {
+priv fn HostState.show(mut s: HostState, window: Window, surface: Surface) needs { Sdl, std.Log } {
     if s.texture == 0 || s.texture_size != surface.size {
         s.drop_texture()
         // one that changes often, SDL_TEXTUREACCESS_STREAMING
@@ -270,9 +293,12 @@ priv fn HostState.show(mut s: HostState, window: Window, surface: Surface) needs
     }
     let _ = Sdl.set_color(window.renderer, 0, 0, 0, 255)
     let _ = Sdl.clear(window.renderer)
-    if s.texture != 0 {
-        let _ = Sdl.update_texture(s.texture, 0, surface.bytes, surface.size.w * 4)
-        let _ = Sdl.copy_texture(window.renderer, s.texture, 0, 0)
+    if !surface.bytes.is_empty() {
+        let is_shown = s.texture != 0 && Sdl.update_texture(s.texture, 0, surface.bytes, surface.size.w * 4) == 0
+            && Sdl.copy_texture(window.renderer, s.texture, 0, 0) == 0
+        // not again for each frame
+        if !is_shown && !s.has_failed { gemrb.log.error("SDL2", "Cannot show the picture: ${error_text()}") }
+        s.has_failed = !is_shown
     }
     Sdl.show(window.renderer)
 }
@@ -330,17 +356,18 @@ priv const SDL_RENDER_DEVICE_RESET: u32 = 0x2001
 /// The device of mouse events that SDL makes from touches.
 priv const SDL_TOUCH_MOUSEID: u32 = 0xffff_ffff
 
-/// Turns an event of SDL into messages. The offsets are those of the structs in SDL_events.h.
+/// Turns an event of SDL into messages. The offsets are those of the structs in SDL_events.h. What ends the text input in `Events.dispatch`
+/// ends it here already, as the next key in the queue depends on it.
 priv fn HostState.read_event(mut s: HostState, window: Window, event: [u8], mut messages: Vec<Message>) needs { Sdl } {
     let kind = std.bytes.load_u32_le(event, 0)
     let sdl_mods = Sdl.mods()
     let mods = modifiers(sdl_mods)
     match kind {
         SDL_QUIT => messages.push(Message { input: .Quit, mods: 0 }),
-        SDL_APP_DIDENTERFOREGROUND | SDL_RENDER_TARGETS_RESET => messages.push(Message { input: .Redraw, mods: 0 }),
+        SDL_APP_DIDENTERFOREGROUND | SDL_RENDER_TARGETS_RESET => push_redraw(mut messages),
         SDL_RENDER_DEVICE_RESET => {
             s.drop_texture()
-            messages.push(Message { input: .Redraw, mods: 0 })
+            push_redraw(mut messages)
         }
         SDL_WINDOWEVENT => s.read_window_event(window, event[12], mut messages),
         SDL_KEYDOWN => {
@@ -379,6 +406,7 @@ priv fn HostState.read_event(mut s: HostState, window: Window, event: [u8], mut 
             // some mice have buttons with the number 0
             if event[16] == 0 || event[16] > 8 { return }
             let button = 1u8 << (event[16] - 1)
+            if is_down { Sdl.stop_text() }
             let at = window.event_place(event)
             messages.push(Message { input: if is_down { .Press { at, button } } else { .Release { at, button } }, mods })
         }
@@ -401,7 +429,10 @@ priv fn HostState.read_event(mut s: HostState, window: Window, event: [u8], mut 
                 delta: gemrb.geom.Point { x: part_of(event, 32, size.w), y: part_of(event, 36, size.h) }
             }
             s.fingers = [f for f in s.fingers if f.id != finger.id]
-            if kind == SDL_FINGERDOWN { s.fingers.push(finger) }
+            if kind == SDL_FINGERDOWN {
+                Sdl.stop_text()
+                s.fingers.push(finger)
+            }
             messages.push(Message { input: if kind == SDL_FINGERDOWN { .TouchDown { fingers: [finger] } } else { .TouchUp { fingers: [finger] } }, mods })
         }
         SDL_FINGERMOTION => {
@@ -487,6 +518,11 @@ priv fn Window.event_place(w: Window, event: [u8]) -> gemrb.geom.Point {
         x: std.num.clamp(std.bytes.load_u32_le(event, 20).to_i32(), 0, w.size.w - 1)
         y: std.num.clamp(std.bytes.load_u32_le(event, 24).to_i32(), 0, w.size.h - 1)
     }
+}
+
+priv fn push_redraw(mut messages: Vec<Message>) needs { Sdl } {
+    Sdl.stop_text()
+    messages.push(Message { input: .Redraw, mods: 0 })
 }
 
 /// Adds the text of the clipboard, if there is any.

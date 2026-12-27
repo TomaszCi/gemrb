@@ -7,3 +7,4 @@
 2026-12-27 review 1: 12 findings (4 impl, 3 test, 5 spec); spec questions decided with the recommended options (D137 wider, D139 to D141); test coder started
 2026-12-27 decision: the user approved SDL2 instead of ui
 2026-12-27 tests for review 1: 43 of 61 pass, the rest wait for the fixes; vectors_e2e 3 of 3; implementation coder next
+2026-12-27 fixes for review 1: blood/check.sh green (465 of 465), host_e2e and vectors_e2e green; reviewer started for round 2 of 2

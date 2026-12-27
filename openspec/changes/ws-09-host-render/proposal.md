@@ -68,7 +68,7 @@ The user asked to take the recommended option in doubt and gave the ACK for requ
   default, the caller turns it on without a limit of frames, as C++), the quality of scaling (`best` by default, as C++) and gamepads (on by default).
   Lights with equal sides (D139) and stencils in all blend modes (D137) are corrected, D140 and D141 are listed. `Surface.draw_surface` always
   blends, so WS-10 has to clear the target where C++ copies.
-  Fog is made only for the cells of the view that are on the map or next to it, so a view far away costs nothing. Mixing by a stencil may differ
+  A view more than 1024 pixels away from the map is one black rectangle of fog, so it costs nothing. Mixing by a stencil may differ
   by 2 through rounding, but not at 0 and 255. A finger ends the text input even if touch is turned off, as the window does not know that setting.
 - **C++ defects:** fixed only in Blood, as before.
 - **Review:** at most 2 rounds, as the user asked.

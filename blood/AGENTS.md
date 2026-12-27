@@ -403,13 +403,17 @@ These rules of the importers need tables, other files or live objects, and are n
 and a package that uses it writes `Dep { name: "gemrb.host", caps: [.Env, .Fs], allow_ffi: true }`.
 
 - Provide `Sdl`, open a `Window`, and provide `Host.Sdl(window)`. The layer closes the window at its end. `Window.open` fails with
-  `NoWindow` if there is no display.
+  `NoWindow` if there is no display. Give it `vsync` if the settings have no limit of frames (`CapFPS` 0), `ScaleQuality` as `quality`
+  (`best` by default), and `gamepads` as false for `GamepadSupport` 0. It hides the pointer of the system, so the game has to draw its own.
 - Draw on a `Surface` and give it to `Host.present`. A surface is memory in RGBA and needs no window, so drawing can be tested without
   one. Where C++ has several buffers, use several surfaces and `draw_surface`.
+  It always blends: where C++ copies a buffer (`BlitFlags::NONE`), clear the target first.
 - Give each `Message` of `Host.poll` to `Events.dispatch`, and `run` the `Delivery` with a block that calls the listener with that number.
   `Delivery` also tells if the mouse is to be captured or the text input is to end: the caller asks `Host` for it.
+  `Host.poll` reads all events at once, so it already ends the text input at a press, a finger or a redraw, for the keys behind them.
 - `fog_shapes` says what the fog covers, and `Surface.draw_fog` draws it.
-- `Surface.draw` with `BLENDED` is done for 8 pixels at once. The other blend modes are slower, as they go pixel by pixel.
+- All blend modes are done for 8 pixels at once. A sprite of 1920 by 1080 takes about 2 ms with `BLENDED`, 3 with `ADD`, `MUL` and `MOD`, and
+  4 with `SRC`, `DST` and `ONE_MINUS_DST`.
 - Tests need no display: set `SDL_VIDEODRIVER` to `dummy` with `Sdl.set_env` before `Window.open`, and send input with
   `Sdl.push_event`. `Window.shown` gives what the window shows.
 
@@ -436,5 +440,8 @@ and a package that uses it writes `Dep { name: "gemrb.host", caps: [.Env, .Fs], 
 | D134 | the distances in lights with a radius above 255 are cut to 8 bits, which gives rings | the light fades to its edge |
 | D135 | keys without a character are cut to 16 bits and count as another key: Caps Lock as 9, 0 of the keypad as b | they keep their own number and have no character |
 | D136 | the origin of a sprite that is scaled down is divided as an unsigned number, so a negative one becomes huge | it is divided as it is |
-| D137 | the shader dithers wherever the stencil is above 0, so a sprite is never hidden completely | a stencil of 255 hides it, as `Sprite2D.h` describes and SDL 1.2 did |
+| D137 | the shader dithers wherever the stencil is above 0, so a sprite is never hidden completely | a stencil of 255 hides it, as `Sprite2D.h` describes and SDL 1.2 did. The stencil also works with the blend modes that ignore the alpha (`MOD`, `SRC`, `DST`, `ONE_MINUS_DST`), by mixing the result with the background |
 | D138 | if the dead zone grows above the value of a stick that is held, the pointer moves in the opposite direction | the direction is that of the stick |
+| D139 | lights with equal sides take the distance of the wrong octant, so they have a dark band and a dark middle | the light fades from its middle to its edge |
+| D140 | a byte above 127 in a `keymap.ini` that is not UTF-8 is bound as a key | it is ignored |
+| D141 | a screenshot is opaque, and a size of 0 means the whole screen | `Surface.sprite` keeps the alpha, and a size of 0 gives an empty sprite |
