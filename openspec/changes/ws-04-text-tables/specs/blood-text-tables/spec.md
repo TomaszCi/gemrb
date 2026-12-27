@@ -61,9 +61,9 @@ For every valid input outside of the known differences, the package SHALL give t
 - **GIVEN** the vectors, for which C++ read random 2DA, IDS and INI files of short pieces such as names, numbers, spaces, tabs, comments, brackets and line ends
 - **WHEN** a Blood test makes the same files and lookups
 - **THEN** all results are equal, including the searches by name, prefix and number
-- **AND** the numbers read from a list of texts with signs, white space, octal, hexadecimal, too large and malformed numbers are equal
+- **AND** the numbers read from a list of texts with signs, white space, octal, hexadecimal, too large and malformed numbers are equal, and so are IDS files with more text behind their header
 
 #### Scenario: T126 Known differences of text tables
 - **GIVEN** the rows of `known_differences_tables.txt`
 - **WHEN** a Blood test makes the same inputs
-- **THEN** the rows hold the C++ results of D26, D27 and D36, and Blood gives those of the table in `proposal.md`
+- **THEN** the rows hold the C++ results of D26, D27 and D36, and Blood gives those of the table in `proposal.md`, also for D41, which has no row

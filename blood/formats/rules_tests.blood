@@ -49,6 +49,11 @@ test "T135 the cache of tables" {
             assert tables.load("missing").is_none()
             let searches = [line.clone() for line in std.sys.Stdio.Capture.stdout_text()?.lines() if line.contains("[search]: ")]
             assert searches == ["[search]: known.2da 0", "[search]: missing.2da 1", "[search]: missing.2da 0"]
+
+            // a rule looks for its table once
+            for _ in 0..2 { assert tables.racial_thac0_bonus(89, "ELF") == 0 }
+            let output = std.sys.Stdio.Capture.stdout_text()?
+            assert output.split("[search]: racethac.2da 1").len() == 2
         }
     }
 }
@@ -280,6 +285,63 @@ test "T137 colors can be changed" {
     }
 }
 
+test "T137 names with stars" {
+    provide { std.sys.Host, std.Log.Null } {
+        let manager = game_files_of("pst")?
+        provide { gemrb.res.Live(manager) } {
+            let tables = Tables.new()
+            let v = gemrb.testkit.Vectors.new(std.u64.MAX)
+            for name in tables.res_refs("stars") ?? [] { v.line(name_of(name)) }
+            v.assert_equal(FILE, "names with stars")?
+        }
+    }
+}
+
+test "T137 rules with other tables" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let manager = provide { std.Log.Null } {
+            manager_with(
+                t.path(),
+                [
+                    ("itemsnd.2da", "2DA V1.0\n*\n A\n0 S0\n1 T0\n2 U0\n"), ("monkbon.2da", "2DA V1.0\n0\n 1\n0 0\n"),
+                    ("clswpbon.2da", "2DA V1.0\n0\n UNARMED_DIVISOR\nMONK 3\nKIT 2\n"),
+                ],
+            )?
+        }
+        provide { std.Log.Null, gemrb.res.Live(manager) } {
+            let tables = Tables.new()
+            // the rows for the animations 1A to 4A need four
+            assert tables.item_sound(0, "1A", 0).is_none()
+            assert name_of(tables.item_sound(0, "2A", 0) ?? gemrb.strings.ResRef.new("")) == "S0"
+            // the divisors of the class and the kit are added
+            assert tables.monk_bonus(0, 10, "MONK", "") == 3 && tables.monk_bonus(0, 10, "MONK", "KIT") == 2
+        }
+    }
+}
+
+test "T137 bonus spells for abilities that do not exist" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let manager = provide { std.Log.Null } {
+            manager_with(t.path(), [("mxsplwis.2da", "2DA V1.0\n0\n 1\n0 1\n18 2\n26 3\nx 4\n")])?
+        }
+        provide { std.sys.Stdio.Capture, gemrb.log.Stdout(.Warning), gemrb.res.Live(manager) } {
+            let tables = Tables.new()
+            // C++ logs them when it reads the table, so only once
+            for _ in 0..2 { assert tables.bonus_spells(18, 25, false) == [2] }
+            let log = std.sys.Stdio.Capture.stdout_text()?.lines()
+            assert log.len() == 3
+            for i in 0u64..3 {
+                assert log[i].contains("GameData/WARN")
+                assert log[i].contains("Ignoring bonus spell row '${["0", "26", "x"][i]}': outside of the 1-25 ability range.")
+            }
+        }
+    }
+}
+
 test "T138 games without a table" {
     provide { std.sys.Host, std.Log.Null } {
         let manager = gemrb.res.Manager.new()
@@ -340,8 +402,8 @@ test "T139 known differences of rules" {
             cpp_rows("special spells without a table (D35)", ["0", "-1"])?
             for _ in 0..2 { assert tables.special_spell("SPWI110") == 0 && tables.special_spells().is_empty() }
 
-            // D37
-            assert tables.weapon_style_apr_bonus(-1, 0) == 0
+            cpp_rows("a negative column of attacks (D37)", ["2"])?
+            assert tables.weapon_style_apr_bonus(-1, 0) == 0 && tables.weapon_style_apr_bonus(1, -1) == 0
             for rules_3ed in [false, true] { for bonus in tables.bonus_spells(26, 25, rules_3ed) { assert bonus == 0 } }
         }
     }

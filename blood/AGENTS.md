@@ -126,7 +126,7 @@ The modules reproduce C++, including its oddities, except for these defects:
 | D25 | a member of a SAV archive whose name is not UTF-8 is unpacked | the archive is refused |
 | D26 | bytes of a text table that are not UTF-8 are kept | each malformed sequence becomes U+FFFD |
 | D27 | a 2DA file that ends before its column names takes the previous line for them, and one that ends after its signature takes `2DA` as default | no columns, and an empty default |
-| D28 | a number behind the last string of a TLK file is looked up in the bytes behind the table | there is no such string |
+| D28 | a number behind the last string of a TLK file is looked up in the bytes behind the table, and a text that ends behind the file is as many zeros, whose sound is played | there is no such string |
 | D29 | a custom string that is replaced by a shorter one keeps the end of the old one | the rest is filled with zeros |
 | D30 | a custom string whose size is a multiple of 512 bytes loses its last byte | it is complete |
 | D31 | a chain of segments in a TOT file that has a loop never ends, and one that leaves the file gives undefined text | the string is empty |
@@ -135,9 +135,11 @@ The modules reproduce C++, including its oddities, except for these defects:
 | D34 | `GetItemSound` reads outside its table for the PST animations `1A` to `4A`, and an unknown item type adds a row to it | no sound, and the table does not change |
 | D35 | `GetSpecialSpell` without `splspec.2da` gives 0 at first, then -1, which sets all flags | always 0 |
 | D36 | `inf`, `nan` and hexadecimal numbers in INI files are floats | they are 0, as other text |
-| D37 | `GetWeaponStyleAPRBonus` with a negative row and `GetBonusSpells` above the highest ability read outside their tables | 0, and no bonus |
-| D38 | spawn keys with a variable that is shorter than its context, `spec = [`, and spawn points that are cut off read undefined values | the variable is empty, there are no fields, and the point is 0.0 |
+| D37 | `GetWeaponStyleAPRBonus` with a negative row or column and `GetBonusSpells` above the highest ability read outside their tables, or a field of another row | 0, and no bonus |
+| D38 | spawn keys with a variable that is shorter than its context, `spec = [`, and spawn points that are cut off read undefined values, and names in lists that are too long (8 bytes in `cre_file`, 32 in `critters` and `events`) are written behind their end | the variable is empty, there are no fields, the point is 0.0, and the names are cut |
 | D39 | the variables of `point_select_var`, `spawn_point_global` and `spawn_facing_global`, and explicit ones of `save_selected_point` and `save_selected_facing`, keep `GLOBAL::` with its colons as context, so that they are never found and count as 0 | the context is `GLOBAL` |
+| D40 | a custom string with characters that the encoding of the game does not have is stored as an empty text: a new one is empty, and an old one keeps its start (D29) | `Strings.update` gives `.None`, and nothing changes |
+| D41 | binary numbers such as `0b11` in 2DA, IDS and INI files are read if the C library does it, as glibc from version 2.38 on: 3 | they are 0, as with older libraries |
 
 D1 also affects paths: `ResolveCase` in C++ takes `ä.txt` for a file `Ö.txt`. Blood does not, also in
 C++ with `USE_BLOOD`.

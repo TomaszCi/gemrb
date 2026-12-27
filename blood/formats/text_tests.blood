@@ -22,7 +22,8 @@ layer SomeTokens: Tokens {
     }
 }
 
-struct TlkString { kind: u16, sound: str, text: Vec<u8> }
+/// The shift moves the position of the text away.
+struct TlkString { kind: u16, sound: str, text: Vec<u8>, shift: u32 = 0 }
 
 priv fn string(kind: u16, sound: str, text: str) -> TlkString {
     TlkString { kind, sound: sound.clone(), text: std.bytes.of_str(text) }
@@ -40,7 +41,7 @@ priv fn make_tlk(strings: [TlkString], language: u16 = 0) -> Vec<u8> {
         w.push_name(std.bytes.of_str(s.sound), 8)
         w.push_u32(0)
         w.push_u32(0)
-        w.push_u32(texts.len().to_u32())
+        w.push_u32(texts.len().to_u32() + s.shift)
         w.push_u32(s.text.len().to_u32())
         texts.push_bytes(s.text)
     }
@@ -118,6 +119,10 @@ test "T128 damaged TLK files" {
     assert far.entry(1).is_none()
     let .Some(last) = far.entry(2) else { fail std.NotFound {} }
     assert last.text == b"two"
+    // a string without a text does not need a position
+    let silent = Tlk.parse(make_tlk([TlkString { kind: 2, sound: "SND", text: b"x".to_vec(), shift: 0x7F7F7F7F }]))?
+    let .Some(sound) = silent.entry(0) else { fail std.NotFound {} }
+    assert sound.kind == 2 && name_of(sound.sound) == "SND" && sound.text.is_empty()
 }
 
 test "T129 changes give the files of C++" {
@@ -227,6 +232,15 @@ test "T131 damaged custom strings" {
 
         let cut = CustomStrings.parse(toh[..20 + 28 + 27].to_vec(), tot)?
         assert cut.get(first) == .Some(long.clone()) && cut.get(second).is_none()
+        assert cut.toh().len() == 20 + 28 && cut.toh()[12..16] == b"\x01\0\0\0"
+
+        // the first free segment is behind the file
+        let far = tot.clone()
+        far[2] = 1
+        let grown = CustomStrings.parse(toh, far)?
+        let third = grown.update(0, b"third")
+        assert grown.tot().len() == 5 * 524 && grown.get(third) == .Some(b"third".to_vec())
+        assert grown.get(first) == .Some(long.clone()) && grown.get(second) == .Some(b"second".to_vec())
 
         // the next segment of the first one is itself, and then behind the file
         for next in [[0u8, 0, 0, 0], [0, 0, 1, 0], [0xF0, 0xFF, 0xFF, 0xFF]] {
@@ -247,7 +261,7 @@ test "T131 damaged custom strings" {
 test "T132 tags and directives" {
     provide { std.sys.Host, SomeTokens } {
         let rows = gemrb.testkit.section_lines(FILE, "tags")?
-        assert rows.len() == 33
+        assert rows.len() == 34
         for row in rows {
             let columns = row.split(" ")
             let text = if columns[0] == "-" { "" } else { std.text.from_utf8(std.text.from_hex(columns[0])?)? }
@@ -302,6 +316,54 @@ test "T133 options of a text" {
     }
 }
 
+test "T133 sounds without a text" {
+    provide { std.sys.Host, gemrb.strings.Iconv, SomeTokens } {
+        let lost: u32 = 0x7F7F7F7F
+        let strings = Strings.new(
+            Tlk.parse(
+                make_tlk(
+                    [
+                        string(1, "", "zero"), string(1, "", "one"),
+                        TlkString { kind: 2, sound: "SND2", text: b"x".to_vec(), shift: lost },
+                        TlkString { kind: 6, sound: "SND6", text: b"x".to_vec(), shift: lost }, string(2, "SND0", ""),
+                    ],
+                ),
+            )?,
+            "UTF-8",
+        )
+        let v = gemrb.testkit.Vectors.new(std.u64.MAX)
+        for strref in 2u32..5 {
+            for show_strref in [false, true] { v.line("$strref ${text_line(strings.line(strref, .{ show_strref }))}") }
+        }
+        v.assert_equal(FILE, "sounds without a text")?
+    }
+}
+
+test "T133 the first and the last biography" {
+    provide { std.sys.Host, gemrb.strings.Iconv, SomeTokens } {
+        let all = [string(1, "", "x") for _ in 0u32..BIOGRAPHY]
+        all.push(string(3, "SND3", "tlk"))
+        let strings = Strings.new(Tlk.parse(make_tlk(all))?, "UTF-8")
+        strings.custom = .Some(CustomStrings.new())
+        assert strings.update(BIOGRAPHY, "bio") == .Some(BIOGRAPHY)
+        let v = gemrb.testkit.Vectors.new(std.u64.MAX)
+        v.line(text_line(strings.line(BIOGRAPHY, .{})))
+        v.assert_equal(FILE, "a biography whose number the tlk file has")?
+        assert strings.update(BIOGRAPHY + 5, "last") == .Some(BIOGRAPHY + 5)
+        assert strings.line(BIOGRAPHY + 5, .{}).text == "last"
+    }
+}
+
+test "T133 a zero ends a custom string" {
+    provide { gemrb.strings.Iconv } {
+        let strings = Strings.new(Tlk.parse(make_tlk([]))?, "UTF-8")
+        strings.custom = .Some(CustomStrings.new())
+        assert strings.update(BIOGRAPHY, "ab\u{0}cd") == .Some(BIOGRAPHY)
+        let .Some(custom) = strings.custom else { fail std.NotFound {} }
+        assert custom.tot()[8..13] == b"ab\0\0\0"
+    }
+}
+
 test "T133 a game without custom strings" {
     provide { gemrb.strings.Iconv, SomeTokens } {
         let strings = Strings.new(Tlk.parse(make_tlk([string(1, "", "zero"), string(1, "", "one")]))?, "UTF-8")
@@ -311,8 +373,10 @@ test "T133 a game without custom strings" {
     }
 }
 
-test "T133 a text that the encoding does not have" {
-    provide { gemrb.strings.Iconv, SomeTokens } {
+test "T134 a text that the encoding does not have" {
+    provide { std.sys.Host, gemrb.strings.Iconv, SomeTokens } {
+        // the empty text leaves the old one, see D29
+        cpp_rows("a custom string that the encoding does not have (D40)", ["62016 'old'", "450000 ''"])?
         let strings = Strings.new(Tlk.parse(make_tlk([string(1, "", "zero"), string(1, "", "one")]))?, "CP1252")
         strings.custom = .Some(CustomStrings.new())
         assert strings.update(BIOGRAPHY, "old") == .Some(BIOGRAPHY)
@@ -334,6 +398,11 @@ test "T134 known differences of strings" {
         let strings = Strings.new(Tlk.parse(make_tlk([string(1, "", ""), TlkString { kind: 1, sound: "", text: ghost.into_vec() }]))?, "UTF-8")
         let line = strings.line(2, .{})
         assert line.text == "" && line.sound.is_empty()
+
+        cpp_rows("a text that ends behind the file (D28)", ["00000000 SND3 1"])?
+        let behind = TlkString { kind: 3, sound: "SND3", text: b"text".to_vec(), shift: 1 }
+        let cut = Strings.new(Tlk.parse(make_tlk([string(1, "", "zero"), string(1, "", "one"), behind]))?, "UTF-8")
+        assert text_line(cut.line(2, .{})) == "- - 0"
 
         cpp_rows("a shorter custom string (D29)", ["byelo world"])?
         strings.custom = .Some(CustomStrings.new())

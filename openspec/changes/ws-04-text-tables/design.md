@@ -1,6 +1,6 @@
 ## Context
 
-See `proposal.md` for the decisions and D26 to D39. `gemrb.streams.Reader` reads lines and encrypted data (WS-02), `gemrb.strings` has
+See `proposal.md` for the decisions and D26 to D41. `gemrb.streams.Reader` reads lines and encrypted data (WS-02), `gemrb.strings` has
 `split`, the names and the encodings (WS-01), and `gemrb.res.Resources` gives the files (WS-03).
 
 ## Code changes
@@ -14,7 +14,7 @@ See `proposal.md` for the decisions and D26 to D39. `gemrb.streams.Reader` reads
 - `blood/e2e/Vectors.cpp`: the files `tables.txt` and `known_differences_tables.txt`. Rules keep static state in C++, so each game runs in its own
   child process. `blood/e2e/vectors_e2e.py` compares all files already.
 - `gemrb/tests/resources/tables/`: tables that are in no game directory, and a spawn file.
-- `blood/AGENTS.md`: D26 to D39 and the replacements. `migration/blood/ws-04-text-tables.md`: the deviations.
+- `blood/AGENTS.md`: D26 to D41 and the replacements. `migration/blood/ws-04-text-tables.md`: the deviations.
 
 No file of the C++ engine changes.
 

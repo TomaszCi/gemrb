@@ -1281,10 +1281,17 @@ static void RandomTables(VectorFile& file)
 			s.Line("{}{}", Dump(*ini), found);
 		}
 	}
+	{
+		Section s(file, "text behind an ids header", Section::ALL);
+		for (const char* bytes : { "IDS V1.0 more text\n1 a\n", "IDS V1.0 5 five\n1 a\n", "IDS V1.0 \n1 a\n" }) {
+			const auto symbols = Parse<SymbolMgr>(IE_IDS_CLASS_ID, bytes);
+			s.Line("{} '{}'", Dump(*symbols), symbols->GetStringIndex(0));
+		}
+	}
 	Section s(file, "numbers", Section::ALL);
 	for (const char* text : { "0", "-0", "+5", "--5", "-", "+", "12abc", "abc", "0x", "0x1F", "0X1f", "-0x10", "0xg", "010", "-010", "08", "\v12", "\f-7",
 				  "2147483647", "2147483648", "-2147483648", "-2147483649", "4294967295", "4294967296", "4294967297", "-1", "-5",
-				  "9223372036854775807", "9223372036854775808", "-9223372036854775808", "-9223372036854775809",
+				  "-99999999999999999999", "9223372036854775807", "9223372036854775808", "-9223372036854775808", "-9223372036854775809",
 				  "18446744073709551615", "18446744073709551616", "99999999999999999999", "0xffffffffffffffffffff", "0xFFFFFFFF", "0x80000000",
 				  "1.5", ".5", "-.5", "5.", ".", "1e2", "1e", "1e+", "1E-3", "1e400", "-1e400", "1e-400", "3.4028236e38", "16777217", "0.1", "1,5", "\xC3\xA4"
 																				    "1" }) {
@@ -1302,6 +1309,8 @@ struct TlkString {
 	int kind;
 	std::string sound;
 	std::string text;
+	// moves the position of the text away
+	uint32_t shift = 0;
 };
 
 static std::string MakeTlk(const std::vector<TlkString>& strings, int language = 0)
@@ -1311,7 +1320,7 @@ static std::string MakeTlk(const std::vector<TlkString>& strings, int language =
 	for (const auto& string : strings) {
 		std::string sound = string.sound;
 		sound.resize(8);
-		table += Number(string.kind, 2) + sound + Number(0) + Number(0) + Number(texts.size()) + Number(string.text.size());
+		table += Number(string.kind, 2) + sound + Number(0) + Number(0) + Number(texts.size() + string.shift) + Number(string.text.size());
 		texts += string.text;
 	}
 	return table + texts;
@@ -1382,7 +1391,7 @@ static void Texts(VectorFile& file)
 			"<ABCDEFGHIJKLMNOPQRSTUVWXYZABCDEF>.", "<ABCDEFGHIJKLMNOPQRSTUVWXYZABCDEFG>.", "<ABCDEFGHIJKLMNOPQRSTUVWXYZABCDEFGHIJ>.",
 			"<ABCDEFGHIJKLMNOP QRSTUVWXYZABCDEF>.",
 			"[SOUND01]text", "a[b]c", "[]x", "a[b", "[", "a]b", "[<FOO>]x", "<FOO[>]x",
-			"%d", "a %d%d b", "%s", "%", "100%", "%%d", "%<FOO>", "<%d>x", "<FOO>\xC3\xA4<FOO>\n", ""
+			"%d", "a %d%d b", "%s", "%", "100%", "%%d", "%<FOO>", "<%d>x", "<FOO>\xC3\xA4<FOO>\n", std::string("a\0b", 3), ""
 		};
 		std::vector<TlkString> strings;
 		// the first two are not used, because 0 has no text and 1 decides about line feeds
@@ -1392,6 +1401,23 @@ static void Texts(VectorFile& file)
 		for (size_t i = 0; i < texts.size(); ++i) {
 			s.Line("{} {}", Hex(texts[i]), Hex(Utf8(tlk->GetString(ieStrRef(i + 2), STRING_FLAGS::RESOLVE_TAGS))));
 		}
+	}
+	{
+		Section s(file, "sounds without a text", Section::ALL);
+		const auto tlk = OpenTlk(MakeTlk({ { 1, "", "zero" }, { 1, "", "one" }, { 2, "SND2", "x", 0x7F7F7F7F }, { 6, "SND6", "x", 0x7F7F7F7F }, { 2, "SND0", "" } }));
+		for (uint32_t strref : { 2, 3, 4 }) {
+			for (STRING_FLAGS flags : { STRING_FLAGS::NONE, STRING_FLAGS::STRREFON }) s.Line("{} {}", strref, TextLine(*tlk, ieStrRef(strref), flags));
+		}
+	}
+	{
+		Section s(file, "a biography whose number the tlk file has", Section::ALL);
+		TempGame game;
+		std::vector<TlkString> strings(62017, { 1, "", "x" });
+		strings.back() = { 3, "SND3", "tlk" };
+		const auto tlk = OpenTlk(MakeTlk(strings));
+		tlk->OpenAux();
+		tlk->UpdateString(ieStrRef::BIO_START, u"bio");
+		s.Line("{}", TextLine(*tlk, ieStrRef::BIO_START, STRING_FLAGS::NONE));
 	}
 	const char* samples[][2] = { { "UTF-8", "\xC3\xA4\xE4\xBD\xA0" }, { "CP1252", "\xE4\x80" }, { "GBK", "\xC4\xE3\xBA\xC3" }, { "SJIS", "\x93\xFA\x96\x7B" } };
 	for (const auto& sample : samples) {
@@ -1834,6 +1860,11 @@ static void Spawns(VectorFile& file)
 	const path_t dir = game.Dir("spawns");
 	WriteAll(dir + "/rspawn.ini", "");
 	if (!gamedata->AddSource(dir, "random spawns", PLUGIN_RESOURCE_DIRECTORY)) exit(1);
+	{
+		Section s(file, "white space in names of variables", Section::ALL);
+		WriteAll(dir + "/rspawn.ini", "[namelessvar]\nn\va\fm\te 1=1\n[locals]\na\vb=2\nc\fd=3\ne\tf=4\ng h=5\n");
+		SpawnFileLines(s, "rspawn", 0);
+	}
 	Section s(file, "random spawns", 60);
 	Inputs in { 142 };
 	for (int i = 0; i < 300; ++i) {
@@ -1871,6 +1902,13 @@ static void Tables(VectorFile& file)
 		if (game != "iwdee" && game != "pstee") InChild([&] { EngineMessages(file, game); });
 	}
 	InChild([&] { EngineMessages(file, "pst", "flags"); });
+	InChild([&] {
+		Section s(file, "names with stars", Section::ALL);
+		UseGame("pst");
+		std::vector<ResRef> names;
+		gamedata->ReadResRefTable("stars", names);
+		for (const auto& name : names) s.Line("{}", Name(name));
+	});
 	InChild([&] { NoRules(file); });
 	InChild([&] { Spawns(file); });
 }
@@ -1903,6 +1941,11 @@ static void KnownTables()
 		const auto tlk = OpenTlk(MakeTlk({ { 1, "", "" }, { 1, "", entry } }));
 		s.Line("{}", Utf8(tlk->GetString(ieStrRef(2))).size());
 	}
+	{
+		Section s(file, "a text that ends behind the file (D28)", Section::ALL);
+		const auto tlk = OpenTlk(MakeTlk({ { 1, "", "zero" }, { 1, "", "one" }, { 3, "SND3", "text", 1 } }));
+		s.Line("{}", TextLine(*tlk, ieStrRef(2), STRING_FLAGS::NONE));
+	}
 	InChild([&] {
 		TempGame game;
 		const auto tlk = OpenTlk(MakeTlk({ { 1, "", "zero" }, { 1, "", "one" } }));
@@ -1919,6 +1962,23 @@ static void KnownTables()
 		}
 		Section s(file, "the block of a custom string (D32)", Section::ALL);
 		s.Line("'{}'", Utf8(tlk->GetStringBlock(strref).text));
+	});
+	InChild([&] {
+		Section s(file, "a custom string that the encoding does not have (D40)", Section::ALL);
+		TempGame game;
+		core->TLKEncoding.encoding = "CP1252";
+		const auto tlk = OpenTlk(MakeTlk({ { 1, "", "zero" }, { 1, "", "one" } }));
+		tlk->OpenAux();
+		tlk->UpdateString(ieStrRef::BIO_START, u"old");
+		for (ieStrRef strref : { ieStrRef::BIO_START, ieStrRef::INVALID }) {
+			const ieStrRef updated = tlk->UpdateString(strref, u"new \u4F60");
+			s.Line("{} '{}'", ieDword(updated), Utf8(tlk->GetString(updated)));
+		}
+	});
+	InChild([&] {
+		Section s(file, "a negative column of attacks (D37)", Section::ALL);
+		UseGame("bg2");
+		s.Line("{}", gamedata->GetWeaponStyleAPRBonus(2, -1));
 	});
 	InChild([&] {
 		Section s(file, "an unknown item type (D34)", Section::ALL);

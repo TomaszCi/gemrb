@@ -8,7 +8,7 @@
 - [x] 2.1 `Table`, `Symbols`, `Ini` (T117 to T126)
 - [x] 2.2 `Tlk`, `CustomStrings`, `Strings` (T127 to T134)
 - [x] 2.3 `Tables` with the rules, `Messages`, `SpawnFile` (T135 to T143)
-- [x] 2.4 D26 to D39 and replacements documented in `blood/AGENTS.md`, plan file corrected
+- [x] 2.4 D26 to D41 and replacements documented in `blood/AGENTS.md`, plan file corrected
 - [x] 2.5 Blood checks and vectors green, and one run of all C++ tests green
 
 ## 3. Review
