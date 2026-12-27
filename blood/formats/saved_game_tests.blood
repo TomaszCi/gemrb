@@ -1,0 +1,130 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace gemrb.formats
+
+const SAVED_GAMES: [str; 7] = ["bg1", "bg2", "tob", "iwd", "ee", "iwd2", "pst"]
+
+priv fn save_features(game: str) -> SaveFeatures {
+    SaveFeatures { ee: game == "ee", sound_folders: game.starts_with("iwd"), kill_vars: game == "pst", beasts: game == "pst" }
+}
+
+priv fn saved_game_dump(bytes: [u8], game: str) -> Option<Dump> {
+    let saved = (try read_saved_game(stream(bytes), save_features(game))).ok()?
+    let d = Dump.new()
+    d.saved_game(saved)
+    .Some(d)
+}
+
+priv fn bg_game_dump(bytes: [u8]) -> Option<Dump> { saved_game_dump(bytes, "bg1") }
+
+priv fn ee_game_dump(bytes: [u8]) -> Option<Dump> { saved_game_dump(bytes, "ee") }
+
+priv fn iwd_game_dump(bytes: [u8]) -> Option<Dump> { saved_game_dump(bytes, "iwd") }
+
+priv fn pst_game_dump(bytes: [u8]) -> Option<Dump> { saved_game_dump(bytes, "pst") }
+
+test "T194 saved games of all versions are read" {
+    provide { std.sys.Host } {
+        for game in SAVED_GAMES {
+            let saved = read_saved_game(stream(format_bytes("gam/$game.gam")?), save_features(game))?
+            let version = match game {
+                "bg1" => GameVersion.Bg1,
+                "bg2" | "ee" => GameVersion.Bg2,
+                "tob" => GameVersion.Tob,
+                "iwd" => GameVersion.Iwd,
+                "iwd2" => GameVersion.Iwd2,
+                _ => GameVersion.Pst,
+            }
+            assert saved.version == version
+            assert saved.party.len() == 2 && saved.others.len() == 1
+            assert saved.party[0].creature is .Some(_)
+            // the name of its file is one of the listed fields
+            assert saved.others[0].creature is .None
+            assert !saved.others[0].creature_name.is_empty()
+            let d = Dump.new()
+            d.saved_game(saved)
+            assert_same(game, d, listed("gam/$game.gam")?)
+        }
+    }
+}
+
+test "T195 saved games come back identical" {
+    provide { std.sys.Host } {
+        for game in SAVED_GAMES {
+            let features = save_features(game)
+            let source = read_saved_game(stream(format_bytes("gam/$game.gam")?), features)?
+            let before = Dump.new()
+            before.saved_game(source)
+            let again = Dump.new()
+            again.saved_game(read_saved_game(stream(write_saved_game(source, features)), features)?)
+            assert_same_but("$game again", again, before, [], true)
+
+            let bytes = format_bytes("expected/$game.gam")?
+            let saved = read_saved_game(stream(bytes), features)?
+            assert_bytes(game, write_saved_game(saved, features), bytes)
+            let after = Dump.new()
+            after.saved_game(saved)
+            // the engine creates the creature of the other character, adds a variable, and counts the time on
+            let changed = saved_creature_changes("party.creature.")
+            changed.append_move([
+                "others.0.creature.*", "others.name", "others.party_order", "party.name", "time", "variables.name", "variables.value",
+            ])
+            if game == "bg1" { changed.push("familiars") }
+            if game == "ee" { changed.append_move(["party.creature.small_portrait", "zoom"]) }
+            // C++ cannot save the other characters of IWD2, so they were removed
+            if game == "iwd2" { changed.append_move(["hard_mode", "others.0.*"]) }
+            if game == "pst" { changed.append_move(["master_area", "other_area"]) }
+            assert_same_but("saved $game", after, before, changed, true)
+        }
+        for (name, path) in [
+            ("baldur", gemrb.testkit.fixture_path("saves/0 - bg1/baldur.gam")), ("gem-demo", "demo/override/gem-demo.gam"),
+        ] {
+            let features = save_features("bg1")
+            let bytes = format_bytes("expected/$name.gam")?
+            assert_bytes(name, write_saved_game(read_saved_game(stream(bytes), features)?, features), bytes)
+            let source = read_saved_game(stream(std.sys.Fs.read(path)?), features)?
+            let before = Dump.new()
+            before.saved_game(source)
+            let again = Dump.new()
+            again.saved_game(read_saved_game(stream(write_saved_game(source, features)), features)?)
+            assert_same_but("$name again", again, before, [], true)
+        }
+    }
+}
+
+test "T198 refused saves" {
+    provide { std.sys.Host } {
+        let bytes = format_bytes("gam/bg1.gam")?
+        let size = bytes.len().to_u32()
+        assert_cut("bg1.gam", bytes, bg_game_dump)
+        assert_cut("ee.gam", format_bytes("gam/ee.gam")?, ee_game_dump)
+        assert_cut("iwd2.gam", format_bytes("gam/iwd2.gam")?, iwd_game_dump)
+        assert_cut("pst.gam", format_bytes("gam/pst.gam")?, pst_game_dump)
+        assert_refused("GAM signature", with_signature(bytes, "GAMEV9.9"), bg_game_dump)
+        assert_refused("GAM V0.0", with_signature(bytes, "GAMEV0.0"), bg_game_dump)
+        for place in [32u64, 48, 56, 80] { assert_refused("GAM place at $place", patched(bytes, place, size), bg_game_dump) }
+        for count in [36u64, 52, 60, 76] { assert_refused("GAM count at $count", patched(bytes, count, HUGE), bg_game_dump) }
+        let member = u32_at(bytes, 32).to_u64()
+        assert_refused("creature of a character", patched(bytes, member + 4, size), bg_game_dump)
+        assert_refused("size of a creature", patched(bytes, member + 8, HUGE), bg_game_dump)
+        let pst = format_bytes("gam/pst.gam")?
+        for place in [84u64, 100, 108] { assert_refused("PST place at $place", patched(pst, place, pst.len().to_u32()), pst_game_dump) }
+        assert_refused("kill variables", patched(pst, 104, HUGE), pst_game_dump)
+
+        let maps = format_bytes("wmp/two.wmp")?
+        assert_cut("two.wmp", maps, world_maps_dump)
+        assert_refused("WMP signature", with_signature(maps, "WMAPV9.9"), world_maps_dump)
+        for place in [12u64, 16 + 36, 16 + 40] { assert_refused("WMP place at $place", patched(maps, place, maps.len().to_u32()), world_maps_dump) }
+        for count in [8u64, 16 + 32, 16 + 44] { assert_refused("WMP count at $count", patched(maps, count, HUGE), world_maps_dump) }
+
+        for version in ["v0", "v1", "v11", "v9"] {
+            let store = format_bytes("sto/$version.sto")?
+            assert_cut("$version.sto", store, store_dump)
+            assert_refused("$version.sto signature", with_signature(store, "STORV9.9"), store_dump)
+            for place in [44u64, 52, 76, 112] { assert_refused("$version.sto place at $place", patched(store, place, store.len().to_u32()), store_dump) }
+            for count in [48u64, 56, 80, 116] { assert_refused("$version.sto count at $count", patched(store, count, HUGE), store_dump) }
+        }
+    }
+}

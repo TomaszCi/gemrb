@@ -1,0 +1,73 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace gemrb.formats
+
+priv fn effect_dump(bytes: [u8]) -> Option<Dump> {
+    let effect = (try read_effect(stream(bytes))).ok()?
+    let d = Dump.new()
+    d.effect("", effect)
+    .Some(d)
+}
+
+test "T179 effects are read and written" {
+    provide { std.sys.Host } {
+        for name in ["v1", "v2", "variable"] {
+            let bytes = format_bytes("eff/$name.eff")?
+            let effect = read_effect(stream(bytes))?
+            let d = Dump.new()
+            d.effect("", effect)
+            assert_same(name, d, listed("eff/$name.eff")?)
+            if name == "v1" {
+                assert_bytes(name, write_effect_v1(effect), bytes)
+            } else {
+                let clean = format_bytes("eff/$name.clean")?
+                assert_bytes(name, write_effect_v2(effect, true), clean)
+                // inside of other files it begins with 8 zeros
+                assert_bytes(name, write_effect_v2(effect, false), clean[8..])
+            }
+        }
+        for path in ["gemrb/unhardcoded/pst/speak.eff", "gemrb/unhardcoded/iwd2/feat1c1.eff", "gemrb/unhardcoded/iwd2/feat1c2.eff"] {
+            let bytes = std.sys.Fs.read(path)?
+            assert_bytes(path, write_effect_v2(read_effect(stream(bytes))?, true), bytes)
+        }
+    }
+}
+
+test "T180 normalized effects equal C++" {
+    provide { std.sys.Host } {
+        let v1 = format_bytes("eff/v1.eff")?
+        let v2 = format_bytes("eff/v2.eff")?
+        let cases: Vec<(str, Vec<u8>)> = []
+        for name in ["feat1c1", "feat1c2"] { cases.push(("$name.eff", std.sys.Fs.read("gemrb/unhardcoded/iwd2/$name.eff")?)) }
+        cases.push(("speak.eff", std.sys.Fs.read("gemrb/unhardcoded/pst/speak.eff")?))
+        for name in ["v1", "v2", "variable"] { cases.push(("$name.eff", format_bytes("eff/$name.eff")?)) }
+        for kind in [0u32, 1, 0x800000, 0x2000000, 0x2800000, 0x2000011] {
+            cases.push(("v1 save $kind", patched(v1, 36, kind)))
+            cases.push(("v2 save $kind", patched(v2, 64, kind)))
+        }
+        for thrown in [0u32, 5] {
+            for sides in [0u32, 6] { cases.push(("v1 dice $thrown $sides", patched(patched(v1, 28, thrown), 32, sides))) }
+        }
+        for opcode in [187u32, 395, 396, 397, 398, 458, 459, 511] { cases.push(("v2 opcode $opcode", patched(v2, 16, opcode))) }
+
+        for ee in [false, true] {
+            let lines = gemrb.testkit.section_lines("formats.txt", "effects ee=${digit(ee)}")?
+            let count: u64 = 0
+            for i in 0..cases.len() {
+                let want = vector_dump(lines, cases[i].0)
+                let effect = read_effect(stream(cases[i].1))?
+                effect.normalize(ee)
+                let got = Dump.new()
+                got.effect("", effect)
+                // C++ has the name of the variable in the place of the resources
+                let skipped: Vec<str> = ["first_apply"]
+                if want.values.contains("variable") { skipped.append_move(["resource", "resource2", "resource3"]) }
+                assert_same_but("${cases[i].0} ee=${digit(ee)}", got, want, skipped)
+                count += want.keys.len()
+            }
+            assert count == lines.len()
+        }
+    }
+}

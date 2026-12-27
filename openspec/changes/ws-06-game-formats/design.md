@@ -36,6 +36,40 @@ Writers return `Vec<u8>`. Fields have the names of the C++ members in Blood styl
 
 `Bg1` and `Bg2` creatures have the same signature. As in C++, the byte that says how effects are stored tells them apart.
 
+## Settled by the tests
+
+The tests compile only with these names. `blood/formats/dump_tests.blood` uses every field, so it is the list of all of them.
+
+- **Fields** have the names, order and integer sizes of the layouts in `make.py`: a dot is a struct inside (`rest.texts`), a number an entry of a `Vec`. `res` is `ResRef`,
+  `var` and `text24` are `VarName`, other `text` and `bytes` are `Vec<u8>`, `point` is `Point`, `region` and `box` are `Region`. A field that a version does not have is 0 or empty.
+- **Shared structs:** `Effect`, `CarriedItem`, `QuickSlots`, `Creature`, `PartyMember` for `party` and `others`, `SavedPlace`, `SavedVariable` (`Variable` is taken by `spawn.blood`).
+- **`Option`:** the `creature` of an actor and of a `PartyMember`, and the `area` of a projectile. `maze` is `Option` in `SavedGame`.
+- **`normalize`** changes the value in place. `Item` and `Effect` have to know their version for it. `ItemAbility.ammunition() -> u32` gives the `ProjectileQualifier`.
+- **Effects:** `EFF V2.0` is version 2 and any other file version 1, as in C++, but one that begins with `EFF ` and another version is refused. In `normalize`, the variable name is
+  emptied if the effect has none.
+- **`Creature`** has the raw `attack_rate` and `kit_value` behind `attacks()` and `kit()`. `iwd2_pages` are the 75 pages of IWD2: 7 classes with 9 levels, 9 levels of domains, innate, song, shape.
+- **`WallPolygon.shape(pst) -> Option<shape>`** gives `flags`, `base: Option<(Point, Point)>` and `vertices`, as C++ makes them: nothing for less than 3 corners or an empty frame.
+  The doors have the numbers of their polygons as `open_polygons` and `closed_polygons`.
+- **`Dialog`:** `states` with `first_transition`, `transition_count` and `trigger`, `transitions` with `trigger` and `actions`, all of them split commands, and `order`. Without its flag, a text
+  or journal entry is 0xffffffff, and a trigger or action empty. The trigger -1 of a state is the first one, as in C++.
+- **`ControlKind`:** `Button`, `Progress`, `Slider`, `Edit`, `TextArea`, `Label`, `ScrollBar`, each with its struct, and `Unknown(u8)`.
+
+What the C++ writers put into bytes that are not fields:
+
+- Creatures other than IWD2 have the armor class twice, at 0x46 and 0x48. The second one is the field.
+- The header of a PST area has 0xffffffff at 0xc4.
+- After the 9 familiars comes the place of the end of this section, then 324 zeros. IWD2 has 4 more zeros at the end of the file.
+
+Where a file saved by C++ is not taken as it is:
+
+- **Tiles of areas:** C++ reads entries of 104 bytes and writes 108, so areas are saved without tiles.
+- **Other characters of IWD2:** C++ counts them but does not write them, so they are removed before the game is saved.
+- **CHR of PST and IWD2:** C++ writes a wrong place of the creature (104 for 108, 540 for 548). T187 corrects it, and removes 8 bytes of IWD2.
+- **Doors of IWD2:** T190 expects zeros where C++ wrote the late fields of D62.
+- **Regions of IWD:** C++ also saves the talk position, dialog name and dialog of a region at the wrong place. The bytes still come back identical.
+- **Windows:** 7 windows stop C++, as the demo game does not have their font or picture. T201 checks only that they are read. The frame of a text area with a scrollbar is not
+  compared, as C++ joins the two.
+
 ## Decisions
 
 - **How C++ is compared.** `FormatVectors.h` runs each fixture through the importer of a live demo game.

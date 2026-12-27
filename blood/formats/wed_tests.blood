@@ -1,0 +1,88 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace gemrb.formats
+
+priv fn wed_dump(bytes: [u8]) -> Option<Dump> {
+    let wed = (try read_wed(stream(bytes))).ok()?
+    let d = Dump.new()
+    d.wed(wed)
+    .Some(d)
+}
+
+/// The numbers of the polygons that have a shape.
+priv fn shaped(wed: Wed, polygons: [u16], pst: bool) -> str {
+    let text = ""
+    for i in polygons {
+        if wed.wall_polygons[i.to_u64()].shape(pst) is .Some(_) { text.push(" $i") }
+    }
+    text
+}
+
+/// The lines of Walls in blood/e2e/FormatVectors.h.
+priv fn add_walls(mut v: gemrb.testkit.Vectors, wed: Wed, pst: bool) {
+    // C++ loads only the overlays that a tile of the first one uses
+    let used: u32 = 1
+    for tile in wed.overlays[0].tiles { used = used | tile.overlays.to_u32() }
+    for i in 0..wed.overlays.len() {
+        let at = "overlays.$i"
+        v.line("$at.width ${wed.overlays[i].width}")
+        v.line("$at.height ${wed.overlays[i].height}")
+        let tileset = res_text(wed.overlays[i].tileset)
+        v.line(if tileset.is_empty() { "$at.tileset" } else { "$at.tileset $tileset" })
+        v.line("$at.unique_tiles ${wed.overlays[i].unique_tiles}")
+        v.line("$at.movement ${wed.overlays[i].movement}")
+        if (used >> i.to_u32()) & 1 == 0 { continue }
+        for n in 0..wed.overlays[i].tiles.len() {
+            let speed = wed.overlays[i].tiles[n].speed
+            let frames = std.num.max(wed.overlays[i].tiles[n].indexes.len(), 1)
+            let secondary = digit(wed.overlays[i].tiles[n].secondary != 0xffff)
+            v.line("$at.tiles.$n overlays ${wed.overlays[i].tiles[n].overlays} speed ${if speed == 0 { 15 } else { speed }} frames $frames secondary $secondary")
+        }
+    }
+    for i in 0..wed.doors.len() {
+        let tiles = ""
+        for tile in wed.doors[i].tiles { tiles.push(" $tile") }
+        let open = shaped(wed, wed.doors[i].open_polygons, pst)
+        let shut = shaped(wed, wed.doors[i].closed_polygons, pst)
+        v.line("doors.$i closed ${digit(wed.doors[i].closed != 0)} tiles$tiles open$open shut$shut")
+    }
+    for i in 0..wed.wall_polygons.len() {
+        let .Some(shape) = wed.wall_polygons[i].shape(pst) else {
+            v.line("wall_polygons.$i none")
+            continue
+        }
+        let line = "wall_polygons.$i flags ${shape.flags} bounds ${region_text(wed.wall_polygons[i].bounds)}"
+        if shape.base is .Some(base) { line.push(" base ${point_text(base.0)} ${point_text(base.1)}") }
+        for p in shape.vertices { line.push(" ${point_text(p)}") }
+        v.line(line)
+    }
+    for i in 0..wed.wall_groups.len() {
+        let group = shaped(wed, wed.wall_groups[i], pst)
+        v.line(if group.is_empty() { "wall_groups.$i" } else { "wall_groups.$i $group" })
+    }
+}
+
+test "T192 tile maps, doors and polygons equal C++" {
+    provide { std.sys.Host } {
+        let bytes = format_bytes("wed/walls.wed")?
+        let wed = read_wed(stream(bytes))?
+        let d = Dump.new()
+        d.wed(wed)
+        assert_same("walls.wed", d, listed("wed/walls.wed")?)
+        let found = if wed.door(gemrb.strings.ResRef.new("wEDdOORb")) is .Some(door) { door.tiles.len() == 1 && door.tiles[0] == 7 } else { false }
+        assert found
+        assert wed.door(gemrb.strings.ResRef.new("WedDoorC")) is .None
+
+        for pst in [false, true] {
+            for name in ["ar0110.wed", "AR0100.WED", "walls.wed"] {
+                let is_fixture = name == "walls.wed"
+                let file = if is_fixture { format_bytes("wed/walls.wed")? } else { std.sys.Fs.read("demo/override/$name")? }
+                let v = gemrb.testkit.Vectors.new(if is_fixture { std.u64.MAX } else { 20 })
+                add_walls(mut v, read_wed(stream(file))?, pst)
+                v.assert_equal("formats.txt", "walls pst=${digit(pst)} $name")?
+            }
+        }
+    }
+}

@@ -1,0 +1,69 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace gemrb.formats
+
+priv fn store_dump(bytes: [u8]) -> Option<Dump> {
+    let store = (try read_store(stream(bytes))).ok()?
+    let d = Dump.new()
+    d.store(store)
+    .Some(d)
+}
+
+priv fn add_stock(mut v: gemrb.testkit.Vectors, name: str, store: Store) {
+    for i in 0..store.items.len() { v.line("$name $i ${store.items[i].stock} ${store.items[i].supply}") }
+}
+
+test "T197 stores" {
+    provide { std.sys.Host } {
+        let v = gemrb.testkit.Vectors.new(std.u64.MAX)
+        for name in ["v0", "v1", "v11", "v9"] {
+            let store = read_store(stream(format_bytes("sto/$name.sto")?))?
+            let version = match name {
+                "v0" => StoreVersion.V0,
+                "v1" => StoreVersion.V1,
+                "v11" => StoreVersion.V11,
+                _ => StoreVersion.V9,
+            }
+            assert store.version == version
+            let before = Dump.new()
+            before.store(store)
+            assert_same(name, before, listed("sto/$name.sto")?)
+            let again = Dump.new()
+            again.store(read_store(stream(write_store(store)))?)
+            assert again.text() == before.text()
+
+            let after = Dump.new()
+            after.store(read_store(stream(format_bytes("expected/$name.sto")?))?)
+            // what normalize changes, the rules for items, and D63; C++ loses the capacity of version 1.1
+            let changed: Vec<str> = ["items.item.expired", "items.item.flags", "items.stock", "items.supply", "unknown2"]
+            if name == "v11" { changed.push("capacity") }
+            assert_same_but("saved $name", after, before, changed, true)
+
+            store.normalize()
+            add_stock(mut v, "$name.sto", store)
+        }
+
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let archive = std.sys.Fs.read(gemrb.testkit.fixture_path("saves/0 - bg1/baldur.sav"))?
+        let r = stream(archive)
+        let _ = gemrb.res.unpack(mut r, t.path())?
+        let names = [entry.name.clone() for entry in gemrb.streams.list(t.path()) if entry.name.ends_with(".sto")]
+        names.sort()
+        assert names.len() == 20
+        for name in names {
+            let store = read_store(stream(std.sys.Fs.read(t.join(name)?)?))?
+            store.normalize()
+            add_stock(mut v, name, store)
+        }
+        v.assert_equal("formats.txt", "stores")?
+
+        for name in ["v0.sto", "v1.sto", "v11.sto", "v9.sto"] { names.push(name.clone()) }
+        for name in names {
+            let bytes = format_bytes("expected/$name")?
+            assert_bytes(name, write_store(read_store(stream(bytes))?), bytes)
+        }
+    }
+}

@@ -1,0 +1,164 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace gemrb.formats
+
+priv fn creature_dump(bytes: [u8]) -> Option<Dump> {
+    let creature = (try read_creature(stream(bytes))).ok()?
+    let d = Dump.new()
+    d.creature("", creature)
+    .Some(d)
+}
+
+priv fn character_dump(bytes: [u8]) -> Option<Dump> {
+    let character = (try read_character(stream(bytes))).ok()?
+    let d = Dump.new()
+    d.character(character)
+    .Some(d)
+}
+
+const GAMES_WITH_CREATURES: [str; 5] = ["bg1", "bg2", "pst", "iwd", "iwd2"]
+
+/// Where BG creatures have the places of their sections.
+const CREATURE_SECTIONS: [u64; 6] = [672, 680, 688, 696, 700, 708]
+
+/// What the rules of WS-11 change when C++ loads and saves a creature: items are in the order of their slots, all pages of spells are there,
+/// effects are as in D64, and IWD2 and PST have fields that the engine sets.
+priv fn saved_creature_changes(at: str) -> Vec<str> {
+    ["$at$name" for name in [
+        "effects.first_apply", "effects.max_level", "effects.min_level", "effects.parameter5", "effects.save_for_half", "effects.timing_high", "effects.variable",
+        "items.expired", "items.flags", "items.name", "items.usages", "slots",
+        "spell_pages.kind", "spell_pages.level", "spell_pages.slots", "spell_pages.slots_with_bonus", "spell_pages.spells.flags", "spell_pages.spells.name",
+        "class_copy", "class_mask", "iwd2_pages.slots", "iwd2_pages.slots_with_bonus", "morale_recovery", "overlay_size", "pst_colors",
+    ]]
+}
+
+test "T184 creatures of all versions are read" {
+    provide { std.sys.Host } {
+        for game in GAMES_WITH_CREATURES {
+            let bytes = format_bytes("cre/$game.cre")?
+            let creature = read_creature(stream(bytes))?
+            let version = match game {
+                "bg1" => CreatureVersion.Bg1,
+                "bg2" => CreatureVersion.Bg2,
+                "pst" => CreatureVersion.Pst,
+                "iwd" => CreatureVersion.Iwd,
+                _ => CreatureVersion.Iwd2,
+            }
+            assert creature.version == version
+            let d = Dump.new()
+            d.creature("", creature)
+            assert_same(game, d, listed("cre/$game.cre")?)
+
+            let attacks_at: u64 = if game == "iwd2" { 0x51 } else { 0x53 }
+            let kit_at: u64 = if game == "iwd2" { 0x270 } else { 0x244 }
+            let v = gemrb.testkit.Vectors.new(std.u64.MAX)
+            for attacks in [0u32, 1, 2, 5, 6, 7, 8, 9, 10, 11, 12] {
+                v.line("attacks $attacks ${read_creature(stream(patched(bytes, attacks_at, attacks, 1)))?.attacks()}")
+            }
+            for kit in [0u32, 1, 0x4000, 0x40010000, 0x12345678] { v.line("kit $kit ${read_creature(stream(patched(bytes, kit_at, kit)))?.kit()}") }
+            v.assert_equal("formats.txt", "attacks and kits of $game")?
+        }
+    }
+}
+
+test "T185 creatures of the C++ writer come back identical" {
+    provide { std.sys.Host } {
+        for name in ["bg1", "bg2", "pst", "iwd", "iwd2", "rabbit", "riddler", "protagon"] {
+            let saved = format_bytes("expected/$name.cre")?
+            let creature = read_creature(stream(saved))?
+            assert_bytes(name, write_creature(creature), saved)
+
+            let is_demo = name == "rabbit" || name == "riddler" || name == "protagon"
+            let source = if is_demo { std.sys.Fs.read("demo/override/$name.cre")? } else { format_bytes("cre/$name.cre")? }
+            let before = Dump.new()
+            before.creature("", read_creature(stream(source))?)
+            let after = Dump.new()
+            after.creature("", creature)
+            let changed: Vec<str> = if is_demo { [] } else { saved_creature_changes("") }
+            // the engine takes its portraits from the animation
+            if name == "rabbit" { changed.append_move(["small_portrait", "large_portrait"]) }
+            assert_same_but(name, after, before, changed, true)
+        }
+    }
+}
+
+test "T186 creatures with another section order" {
+    provide { std.sys.Host } {
+        let creature = read_creature(stream(format_bytes("cre/reversed.cre")?))?
+        let before = Dump.new()
+        before.creature("", creature)
+        assert_same("reversed", before, listed("cre/reversed.cre")?)
+        let written = write_creature(creature)
+        let after = Dump.new()
+        after.creature("", read_creature(stream(written))?)
+        assert after.text() == before.text()
+        assert_order("reversed", written, format_bytes("expected/bg2.cre")?, CREATURE_SECTIONS)
+    }
+}
+
+/// The file that C++ wrote, as it should be. The place of the creature is wrong in those of PST and IWD2, and IWD2 has 8 bytes too many before it.
+priv fn saved_character(game: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = format_bytes("expected/$game.chr")?
+    if game == "pst" { return patched(bytes, 40, 108) }
+    if game != "iwd2" { return bytes }
+    let out = bytes[..540].to_vec()
+    out.append_move(bytes[548..].to_vec())
+    out
+}
+
+test "T187 characters" {
+    provide { std.sys.Host } {
+        for game in GAMES_WITH_CREATURES {
+            let bytes = format_bytes("chr/$game.chr")?
+            let character = read_character(stream(bytes))?
+            let before = Dump.new()
+            before.character(character)
+            assert_same(game, before, listed("chr/$game.chr")?)
+            let again = Dump.new()
+            again.character(read_character(stream(write_character(character)))?)
+            assert again.text() == before.text()
+
+            let saved = saved_character(game)?
+            let after = Dump.new()
+            let from_cpp = read_character(stream(saved))?
+            after.character(from_cpp)
+            assert_bytes(game, write_character(from_cpp), saved)
+            let changed = saved_creature_changes("creature.")
+            // C++ has the innate abilities and songs in the list of the spells too
+            if game == "iwd2" { changed.push("quick.spells") }
+            assert_same_but("saved $game", after, before, changed, true)
+        }
+    }
+}
+
+test "T188 refused creatures" {
+    provide { std.sys.Host } {
+        for game in GAMES_WITH_CREATURES {
+            let bytes = format_bytes("cre/$game.cre")?
+            assert_cut("$game.cre", bytes, creature_dump)
+            assert_refused("$game.cre signature", with_signature(bytes, "CRE V9.9"), creature_dump)
+            assert_refused("$game.cre V0.0", with_signature(bytes, "CRE V0.0"), creature_dump)
+            let character = format_bytes("chr/$game.chr")?
+            assert_cut("$game.chr", character, character_dump)
+            assert_refused("$game.chr signature", with_signature(character, "CHR V9.9"), character_dump)
+            assert_refused("$game.chr V0.0", with_signature(character, "CHR V0.0"), character_dump)
+            assert_refused("$game.chr creature", patched(character, 40, character.len().to_u32()), character_dump)
+            assert_refused("$game.chr size", patched(character, 44, HUGE), character_dump)
+        }
+        let bytes = format_bytes("cre/bg2.cre")?
+        let size = bytes.len().to_u32()
+        let pages = u32_at(bytes, 680).to_u64()
+        // the first of the three slots with an item
+        assert_refused("item index", patched(bytes, u32_at(bytes, 696).to_u64() + 12, 99, 2), creature_dump)
+        assert_refused("memorized spell index", patched(bytes, pages + 8, 99), creature_dump)
+        assert_refused("memorized spell count", patched(bytes, pages + 12, HUGE), creature_dump)
+        assert_refused("effects", patched(bytes, 708, size), creature_dump)
+        for count in [676u64, 684, 692, 704, 712] { assert_refused("count at $count", patched(bytes, count, HUGE), creature_dump) }
+        for place in [672u64, 680, 688, 696, 700] { assert_refused("place at $place", patched(bytes, place, size), creature_dump) }
+        let iwd2 = format_bytes("cre/iwd2.cre")?
+        assert_refused("page of IWD2", patched(iwd2, 954, iwd2.len().to_u32()), creature_dump)
+        for count in [1206u64, 1494, 1534, 1542, 1550, 1562, 1570] { assert_refused("count of IWD2 at $count", patched(iwd2, count, HUGE), creature_dump) }
+    }
+}

@@ -3,11 +3,12 @@
 #
 # SPDX-License-Identifier: GPL-2.0-or-later
 
-"""Scenarios T59, T93, T114, T123 and T175 of openspec/specs: the committed vectors come from the C++ code.
+"""Scenarios T59, T93, T114, T123, T175 and T203 of openspec/specs: the committed vectors come from the C++ code.
 
     vectors_e2e.py path/to/blood_vectors [--update]
 
---update writes the vectors to gemrb/tests/resources/foundations instead of comparing them.
+--update writes the vectors to gemrb/tests/resources/foundations, and the files that C++ saves
+to gemrb/tests/resources/formats/expected, instead of comparing them.
 """
 
 import os
@@ -18,6 +19,8 @@ import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 VECTORS = os.path.join(HERE, "../../gemrb/tests/resources/foundations")
+# the program writes them next to the folder of the vectors
+SAVED = "../formats/expected"
 PROGRAM = os.path.abspath(sys.argv[1])
 
 
@@ -36,14 +39,26 @@ def read(directory):
 
 
 class VectorsTest(unittest.TestCase):
-	def test_T59_vectors_are_current(self):
+	@classmethod
+	def setUpClass(cls):
 		with tempfile.TemporaryDirectory() as directory:
-			generate(directory)
-			fresh, committed = read(directory), read(VECTORS)
+			vectors = os.path.join(directory, "foundations")
+			os.mkdir(vectors)
+			generate(vectors)
+			cls.fresh = read(vectors)
+			cls.saved = read(os.path.join(vectors, SAVED))
+
+	def compare(self, fresh, committed):
 		self.assertTrue(fresh)
 		self.assertEqual(sorted(fresh), sorted(committed))
 		for name, content in fresh.items():
 			self.assertEqual(content, committed[name], name)
+
+	def test_T59_vectors_are_current(self):
+		self.compare(self.fresh, read(VECTORS))
+
+	def test_T203_saved_files_are_current(self):
+		self.compare(self.saved, read(os.path.join(VECTORS, SAVED)))
 
 	def test_T59_refuses_to_build_with_blood(self):
 		build = subprocess.run([os.environ.get("CXX", "c++"), "-fsyntax-only", "-DUSE_BLOOD", os.path.join(HERE, "Vectors.cpp")],

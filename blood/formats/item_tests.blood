@@ -1,0 +1,87 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace gemrb.formats
+
+priv fn item_dump(bytes: [u8]) -> Option<Dump> {
+    let item = (try read_item(stream(bytes))).ok()?
+    let d = Dump.new()
+    d.item(item)
+    .Some(d)
+}
+
+test "T181 items and spells: items" {
+    provide { std.sys.Host } {
+        for name in ["v1", "pst", "iwd2"] {
+            let d = Dump.new()
+            d.item(read_item(stream(format_bytes("itm/$name.itm")?))?)
+            assert_same(name, d, listed("itm/$name.itm")?)
+        }
+        for melee in [false, true] {
+            let lines = gemrb.testkit.section_lines("formats.txt", "items melee=${digit(melee)}")?
+            let count: u64 = 0
+            for path in format_files("itm") {
+                let name = gemrb.streams.file_name(path)
+                let item = read_item(stream(std.sys.Fs.read(path)?))?
+                item.normalize(melee)
+                let got = Dump.new()
+                got.item(item)
+                for i in 0..item.abilities.len() { got.put("abilities.$i.ammunition", "${item.abilities[i].ammunition()}") }
+                let want = vector_dump(lines, name)
+                // these come from tables, or are not in the vectors
+                let skipped = [
+                    "proficiency", "dialog", "dialog_name", "unknown", "abilities.projectile_type", "abilities.arrow", "abilities.bolt", "abilities.bullet",
+                ]
+                assert_same_but("$name melee=${digit(melee)}", got, want, skipped)
+                count += want.keys.len()
+            }
+            assert count == lines.len()
+        }
+    }
+}
+
+test "T183 refused files" {
+    provide { std.sys.Host } {
+        let v1 = format_bytes("eff/v1.eff")?
+        let v2 = format_bytes("eff/v2.eff")?
+        assert_cut("effect of version 1", v1, effect_dump)
+        assert_cut("effect of version 2", v2, effect_dump)
+        // there is no signature in version 1, but this one says that it is another version
+        assert_refused("EFF V3.0", with_signature(v2, "EFF V3.0"), effect_dump)
+
+        for name in ["v1", "pst", "iwd2"] {
+            let bytes = format_bytes("itm/$name.itm")?
+            let title = "$name.itm"
+            let size = bytes.len().to_u32()
+            let first = u32_at(bytes, 100).to_u64()
+            assert_cut(title, bytes, item_dump)
+            assert_refused("$title signature", with_signature(bytes, "ITM V9.9"), item_dump)
+            assert_refused("$title abilities", patched(bytes, 100, size), item_dump)
+            assert_refused("$title ability count", patched(bytes, 104, 0xffff, 2), item_dump)
+            assert_refused("$title effects", patched(bytes, 106, size), item_dump)
+            assert_refused("$title effect", patched(bytes, 110, 0xffff, 2), item_dump)
+            assert_refused("$title effect of an ability", patched(bytes, first + 32, 0xffff, 2), item_dump)
+        }
+        for name in ["v1", "simple", "iwd2"] {
+            let bytes = format_bytes("spl/$name.spl")?
+            let title = "$name.spl"
+            let size = bytes.len().to_u32()
+            let first = u32_at(bytes, 100).to_u64()
+            assert_cut(title, bytes, spell_dump)
+            assert_refused("$title signature", with_signature(bytes, "SPL V9.9"), spell_dump)
+            assert_refused("$title abilities", patched(bytes, 100, size), spell_dump)
+            assert_refused("$title ability count", patched(bytes, 104, 0xffff, 2), spell_dump)
+            assert_refused("$title effects", patched(bytes, 106, size), spell_dump)
+            assert_refused("$title effect", patched(bytes, 110, 0xffff, 2), spell_dump)
+            assert_refused("$title effect of an ability", patched(bytes, first + 32, 0xffff, 2), spell_dump)
+        }
+        for name in ["none", "single", "area", "cone"] {
+            let bytes = format_bytes("pro/$name.pro")?
+            assert_cut("$name.pro", bytes, projectile_dump)
+            assert_refused("$name.pro signature", with_signature(bytes, "PRO V9.9"), projectile_dump)
+        }
+        // a projectile with an area that is not there
+        assert_refused("single.pro of kind 3", patched(format_bytes("pro/single.pro")?, 8, 3, 2), projectile_dump)
+    }
+}

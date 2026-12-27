@@ -1,8 +1,8 @@
 ## 1. E2E tests
 
-- [ ] 1.1 Fixtures and `make.py` in `gemrb/tests/resources/formats`
-- [ ] 1.2 All C++ vectors in one batch: `FormatVectors.h`, one compile, `expected/`, confirmed differences (T203, T204)
-- [ ] 1.3 Tests of T179 to T202 written, failing for the right reason
+- [x] 1.1 Fixtures and `make.py` in `gemrb/tests/resources/formats`
+- [x] 1.2 All C++ vectors in one batch: `FormatVectors.h`, one compile, `expected/`, confirmed differences (T203, T204)
+- [x] 1.3 Tests of T179 to T202 written, failing for the right reason
 
 ## 2. Implementation
 

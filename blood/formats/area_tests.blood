@@ -1,0 +1,188 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace gemrb.formats
+
+const AREA_VERSIONS: [str; 4] = ["bg", "pst", "iwd", "iwd2"]
+
+priv fn area_game(version: str) -> AreaGame { AreaGame { pst: version == "pst", iwd: version.starts_with("iwd") } }
+
+priv fn area_dump(bytes: [u8], version: str) -> Option<Dump> {
+    let area = (try read_area(stream(bytes), area_game(version))).ok()?
+    let d = Dump.new()
+    d.area(area)
+    .Some(d)
+}
+
+priv fn bg_area_dump(bytes: [u8]) -> Option<Dump> { area_dump(bytes, "bg") }
+
+priv fn pst_area_dump(bytes: [u8]) -> Option<Dump> { area_dump(bytes, "pst") }
+
+priv fn iwd_area_dump(bytes: [u8]) -> Option<Dump> { area_dump(bytes, "iwd") }
+
+/// Where the version has the places of its sections.
+priv fn area_sections(version: str) -> Vec<u64> {
+    let places: Vec<u64> = [84, 92, 96, 104, 112, 120, 124, 132, 136, 160, 168, 176, 184, 188, 192, 196, 204]
+    if version == "pst" {
+        places[15] = 200
+        places[16] = 208
+    }
+    if version == "iwd2" {
+        for i in 0..places.len() { places[i] += 16 }
+    }
+    places
+}
+
+test "T189 areas of all games are read" {
+    provide { std.sys.Host } {
+        for version in AREA_VERSIONS {
+            let area = read_area(stream(format_bytes("are/$version.are")?), area_game(version))?
+            assert area.version == (if version == "iwd2" { AreaVersion.V91 } else { AreaVersion.V1 })
+            assert area.actors[0].creature is .Some(_)
+            assert area.actors[1].creature is .None
+            let d = Dump.new()
+            d.area(area)
+            assert_same(version, d, listed("are/$version.are")?)
+        }
+    }
+}
+
+/// Fails unless the area has the same values when it is written and read again.
+priv fn assert_area_again(title: str, bytes: [u8], version: str) needs { std.test.Asserts } fails { BadFormat } {
+    let area = read_area(stream(bytes), area_game(version))?
+    let before = Dump.new()
+    before.area(area)
+    let after = Dump.new()
+    after.area(read_area(stream(write_area(area, area_game(version))), area_game(version))?)
+    if after.text() != before.text() { std.test.fail_msg("$title has other values when it is written and read again") }
+}
+
+/// What C++ changes when it loads and saves an area.
+priv fn saved_area_changes(version: str) -> Vec<str> {
+    // the engine moves values between an actor and its creature, and saves each creature inside of the file
+    let changed = saved_creature_changes("actors.creature.")
+    changed.append_move([
+        "actors.1.creature.*", "actors.creature.dialog", "actors.creature.scripts", "actors.creature.script_name", "actors.creature.intoxication",
+        "actors.creature_name", "actors.dialog", "actors.flags", "actors.name", "actors.scripts", "actors.spawned",
+    ])
+    // D65 and D68, and values that the engine sets
+    changed.append_move([
+        "regions.trigger_value", "regions.sound", "animations.start_range", "animations.unknown", "animations.frame", "containers.items.flags", "doors.flags",
+        "notes.id", "traps.*",
+    ])
+    // C++ cannot read more than one tile, so they were removed
+    changed.push("tiles.*")
+    // C++ writes the last fields of a region of IWD to the wrong place
+    if version.starts_with("iwd") { changed.append_move(["regions.talk_position", "regions.dialog_name", "regions.dialog"]) }
+    if version == "iwd2" {
+        // and those of a door (D62)
+        changed.append_move(["doors.name_text", "doors.dialog", "actors.creature.area_script", "actors.creature.specifics_script"])
+    }
+    changed
+}
+
+/// The saved area with zeros after the linked names of its doors. C++ writes the name string and dialog of an IWD2 door 8 bytes too late (D62).
+priv fn without_late_fields(bytes: [u8]) -> Vec<u8> {
+    let out = bytes.to_vec()
+    for i in 0..place_at(bytes, 180) {
+        let end = place_at(bytes, 184) + 200 * (i + 1)
+        for at in end - 20..end { out[at] = 0 }
+    }
+    out
+}
+
+test "T190 saved areas come back identical" {
+    provide { std.sys.Host } {
+        for name in ["bg", "pst", "iwd", "iwd2", "ar0100", "ar0110"] {
+            let version = if name.starts_with("ar") { "bg" } else { name }
+            let saved = format_bytes("expected/$name.are")?
+            let area = read_area(stream(saved), area_game(version))?
+            let written = write_area(area, area_game(version))
+            assert_bytes(name, written, if version == "iwd2" { without_late_fields(saved) } else { saved.clone() })
+            if name == version {
+                let source = format_bytes("are/$name.are")?
+                let before = Dump.new()
+                before.area(read_area(stream(source), area_game(version))?)
+                let after = Dump.new()
+                after.area(area)
+                assert_same_but("saved $name", after, before, saved_area_changes(version), true)
+
+                assert_area_again(name, source, version)?
+                let own = write_area(read_area(stream(source), area_game(version))?, area_game(version))
+                assert_order(name, own, saved, area_sections(version))
+            }
+        }
+        for name in ["ar0100", "ar0110"] { assert_area_again(name, std.sys.Fs.read("demo/override/$name.are")?, "bg")? }
+
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let archive = std.sys.Fs.read(gemrb.testkit.fixture_path("saves/0 - bg1/baldur.sav"))?
+        let r = stream(archive)
+        let areas = gemrb.res.unpack(mut r, t.path())?
+        assert areas.len() == 141
+        for area in areas {
+            let member = stream(archive)
+            member.seek(area.position)?
+            let size = member.read_u32()?.to_u64()
+            let count = member.read_u32()?.to_u64()
+            let bytes = std.compress.deflate.inflate_zlib(member.read(count)?, std.compress.deflate.Options.default())?
+            assert bytes.len() == size
+            assert_area_again(area.name, bytes, "bg")?
+        }
+    }
+}
+
+test "T191 door flags of IWD2" {
+    provide { std.sys.Host } {
+        let numbers: Vec<u32> = [0]
+        for i in 0u32..32 { numbers.push(1u32 << i) }
+        let inputs = gemrb.testkit.Inputs.new(191)
+        for _ in 0..1000 {
+            let high = inputs.pick(0, 0xffff).to_u32()
+            let low = inputs.pick(0, 0xffff).to_u32()
+            numbers.push((high << 16) | low)
+        }
+        let v = gemrb.testkit.Vectors.new()
+        for flags in numbers { v.line("$flags ${door_flags_from_iwd2(flags)} ${door_flags_to_iwd2(flags)}") }
+        v.assert_equal("formats.txt", "door flags of IWD2")?
+    }
+}
+
+test "T193 refused areas and maps" {
+    provide { std.sys.Host } {
+        let bytes = format_bytes("are/bg.are")?
+        assert_cut("bg.are", bytes, bg_area_dump)
+        assert_cut("pst.are", format_bytes("are/pst.are")?, pst_area_dump)
+        assert_cut("iwd.are", format_bytes("are/iwd.are")?, iwd_area_dump)
+        assert_cut("iwd2.are", format_bytes("are/iwd2.are")?, iwd_area_dump)
+        assert_refused("signature", with_signature(bytes, "AREAV0.0"), bg_area_dump)
+        let size = bytes.len().to_u32()
+        assert_refused("vertex of a region", patched(bytes, place_at(bytes, 92) + 44, 60000), bg_area_dump)
+        assert_refused("vertex of a container", patched(bytes, place_at(bytes, 112) + 80, 60000), bg_area_dump)
+        assert_refused("vertex of a door", patched(bytes, place_at(bytes, 168) + 44, 60000), bg_area_dump)
+        assert_refused("cell of a door", patched(bytes, place_at(bytes, 168) + 72, 60000), bg_area_dump)
+        assert_refused("item of a container", patched(bytes, place_at(bytes, 112) + 64, 99), bg_area_dump)
+        assert_refused("creature", patched(bytes, place_at(bytes, 84) + 136, size), bg_area_dump)
+        assert_refused("size of a creature", patched(bytes, place_at(bytes, 84) + 140, HUGE), bg_area_dump)
+        assert_refused("effects of a trap", patched(bytes, place_at(bytes, 204) + 8, size), bg_area_dump)
+        for place in area_sections("bg") { assert_refused("place at $place", patched(bytes, place, size), bg_area_dump) }
+        for count in [100u64, 108, 140, 156, 164, 172, 180, 200, 208] { assert_refused("count at $count", patched(bytes, count, HUGE), bg_area_dump) }
+        for count in [88u64, 90, 116, 130] { assert_refused("count at $count", patched(bytes, count, 0xffff, 2), bg_area_dump) }
+
+        let wed = format_bytes("wed/walls.wed")?
+        let end = wed.len().to_u32()
+        let walls = u32_at(wed, 20).to_u64()
+        let doors = u32_at(wed, 24).to_u64()
+        assert_cut("walls.wed", wed, wed_dump)
+        assert_refused("WED signature", with_signature(wed, "WED V9.9"), wed_dump)
+        assert_refused("tile map", patched(wed, 32 + 16, end), wed_dump)
+        assert_refused("tile", patched(wed, u32_at(wed, 32 + 16).to_u64(), 60000, 2), wed_dump)
+        assert_refused("vertex of a polygon", patched(wed, u32_at(wed, walls + 4).to_u64(), 60000), wed_dump)
+        assert_refused("group of polygons", patched(wed, u32_at(wed, walls + 12).to_u64(), 60000, 2), wed_dump)
+        assert_refused("polygon of a group", patched(wed, u32_at(wed, walls + 16).to_u64(), 999, 2), wed_dump)
+        assert_refused("tile of a door", patched(wed, doors + 10, 60000, 2), wed_dump)
+        assert_refused("polygon of a door", patched(wed, doors + 18, end), wed_dump)
+        for count in [8u64, 12, walls] { assert_refused("WED count at $count", patched(wed, count, HUGE), wed_dump) }
+    }
+}

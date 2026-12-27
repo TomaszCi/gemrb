@@ -1,0 +1,120 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace gemrb.formats
+
+priv fn dialog_dump(bytes: [u8]) -> Option<Dump> {
+    let dialog = (try read_dialog(stream(bytes), false)).ok()?
+    let d = Dump.new()
+    d.dialog(dialog)
+    .Some(d)
+}
+
+/// The number of commands, and -1 for a condition that is not there.
+priv fn condition_size(trigger: [Vec<u8>]) -> str { if trigger.is_empty() { "-1" } else { "${trigger.len()}" } }
+
+/// The fields of Dialogs in blood/e2e/FormatVectors.h, which has the transitions inside of the states.
+priv fn add_dialog(mut d: Dump, dialog: Dialog) {
+    d.put("flags", "${dialog.flags}")
+    for i in 0..dialog.order.len() { d.put("order.$i", "${dialog.order[i]}") }
+    for i in 0..dialog.states.len() {
+        d.put("states.$i.text", "${dialog.states[i].text}")
+        d.put("states.$i.triggers", condition_size(dialog.states[i].trigger))
+        for n in 0..dialog.states[i].transition_count.to_u64() {
+            let at = "states.$i.transitions.$n"
+            let k = dialog.states[i].first_transition.to_u64() + n
+            d.put("$at.flags", "${dialog.transitions[k].flags}")
+            d.put("$at.text", "${dialog.transitions[k].text}")
+            d.put("$at.journal", "${dialog.transitions[k].journal}")
+            d.put("$at.triggers", condition_size(dialog.transitions[k].trigger))
+            d.put("$at.actions", "${dialog.transitions[k].actions.len()}")
+            d.put("$at.dialog", res_text(dialog.transitions[k].dialog))
+            d.put("$at.state", "${dialog.transitions[k].state}")
+        }
+    }
+}
+
+test "T199 dialogs equal C++" {
+    provide { std.sys.Host } {
+        for name in ["bg2", "plain"] {
+            let d = Dump.new()
+            let dialog = read_dialog(stream(format_bytes("dlg/$name.dlg")?), false)?
+            d.dialog(dialog)
+            // without its flag, a text or journal entry is 0xffffffff
+            let without = ["transitions.1.journal", "transitions.2.text", "transitions.2.journal", "transitions.3.journal", "transitions.4.text"]
+            assert_same_but(name, d, listed("dlg/$name.dlg")?, without)
+            for key in without { assert d.value(key) == "4294967295" }
+        }
+        for pause in [false, true] {
+            let lines = gemrb.testkit.section_lines("formats.txt", "dialogs pause=${digit(pause)}")?
+            let count: u64 = 0
+            for name in ["riddler.dlg", "bg2.dlg", "plain.dlg"] {
+                let bytes = if name == "riddler.dlg" { std.sys.Fs.read("demo/override/$name")? } else { format_bytes("dlg/$name")? }
+                let got = Dump.new()
+                add_dialog(mut got, read_dialog(stream(bytes), pause)?)
+                let want = vector_dump(lines, name)
+                assert_same("$name pause=${digit(pause)}", got, want)
+                count += want.keys.len()
+            }
+            assert count == lines.len()
+        }
+    }
+}
+
+const COMMAND_TEXTS: [str; 20] = [
+    "", " ", "True()", "True()False()", "True()\r\nFalse()\r\n", "  True ( )\n\nFalse()", "Global(\"a b\",\"GLOBAL\",1)",
+    "Global(\"a\r\n,\"GLOBAL\",1)\r\nTrue()", "Global(\"a\",\r\n\"GLOBAL\",1)\r\nTrue()", "SetGlobal(\"a\",\"GLOBAL\",1\r\nTrue()", "True(", "True", "()",
+    "// Global(\"a\",\"GLOBAL\",1)\r\nTrue()", "True()\r\n// False()\r\nFalse()", "CheckStatGT(Protagonist,13.,INT)",
+    "A(\"Tankard\", \"TankardF\",1,0,0);\r\nSetGlobal(\"M\",\"GLOBAL\",10)", "A();B()", "Say(\"(\")Say(\")\")", "Or(2) A(B(C)) !D()",
+]
+
+test "T200 commands are split as in C++" {
+    provide { std.sys.Host } {
+        let texts = [text.clone() for text in COMMAND_TEXTS]
+        let parts = ["True()", "!Global(\"a\",\"GLOBAL\",1)", " ", "\r\n", "\n", ";", "13.,", "\"", "(", ")", ",", "x", "Dead(\"b c\")"]
+        let inputs = gemrb.testkit.Inputs.new(200)
+        for _ in 0..1000 { texts.push(pick(mut inputs, parts, 0, 9)) }
+        let v = gemrb.testkit.Vectors.new()
+        for text in texts {
+            let line = "${hex(std.bytes.of_str(text))} ="
+            for command in split_commands(std.bytes.of_str(text)) { line.push(" ${hex(command)}") }
+            v.line(line)
+        }
+        v.assert_equal("formats.txt", "commands")?
+    }
+}
+
+test "T202 refused dialogs and windows" {
+    provide { std.sys.Host } {
+        for name in ["bg2.dlg", "plain.dlg"] {
+            let bytes = format_bytes("dlg/$name")?
+            let size = bytes.len().to_u32()
+            let states = u32_at(bytes, 12).to_u64()
+            let transitions = u32_at(bytes, 20).to_u64()
+            assert_cut(name, bytes, dialog_dump)
+            assert_refused("$name signature", with_signature(bytes, "DLG V9.9"), dialog_dump)
+            for place in [12u64, 20, 24, 32, 40] { assert_refused("$name place at $place", patched(bytes, place, size), dialog_dump) }
+            for count in [8u64, 16, 28, 36, 44] { assert_refused("$name count at $count", patched(bytes, count, HUGE), dialog_dump) }
+            assert_refused("$name transition", patched(bytes, states + 4, 99), dialog_dump)
+            assert_refused("$name transition count", patched(bytes, states + 8, HUGE), dialog_dump)
+            // the second text is that of the first state
+            assert_refused("$name text", patched(bytes, u32_at(bytes, 24).to_u64() + 8, size), dialog_dump)
+            assert_refused("$name size of a text", patched(bytes, u32_at(bytes, 24).to_u64() + 12, HUGE), dialog_dump)
+            // these may be refused or not, but do not trap
+            for at in [states + 12, transitions + 12, transitions + 16, transitions + 28] { let _ = dialog_dump(patched(bytes, at, 99)) }
+        }
+        let bytes = format_bytes("chu/all.chu")?
+        let size = bytes.len().to_u32()
+        let controls = u32_at(bytes, 12)
+        let windows = u32_at(bytes, 16).to_u64()
+        assert_cut("all.chu", bytes, windows_dump)
+        assert_refused("CHU signature", with_signature(bytes, "CHUIV9  "), windows_dump)
+        assert_refused("windows", patched(bytes, 16, size), windows_dump)
+        assert_refused("window count", patched(bytes, 8, HUGE), windows_dump)
+        assert_refused("controls", patched(bytes, 12, size), windows_dump)
+        assert_refused("control count", patched(bytes, windows + 14, 0xffff, 2), windows_dump)
+        assert_refused("first control", patched(bytes, windows + 24, 0xffff, 2), windows_dump)
+        assert_refused("place of a control", patched(bytes, controls.to_u64(), size), windows_dump)
+    }
+}

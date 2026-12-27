@@ -1,0 +1,111 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace gemrb.formats
+
+priv fn cpp_shows(section: str, want: [str]) -> Vec<str> needs { std.sys.Fs, std.test.Asserts } fails { std.sys.IoError, std.Malformed, NotFound } {
+    let lines = gemrb.testkit.section_lines("known_differences_formats.txt", section)?
+    if lines.len() != want.len() { std.test.fail_msg("$section has ${lines.len()} lines") }
+    for i in 0..want.len() { std.test.assert_eq(section, lines[i], want[i]) }
+    lines
+}
+
+priv fn door_line(area: Area) -> str {
+    "${var_text(area.doors[0].linked)} ${area.doors[0].name_text} ${res_text(area.doors[0].dialog)}"
+}
+
+test "T204 known differences are confirmed" {
+    provide { std.sys.Host } {
+        let bg2 = format_bytes("cre/bg2.cre")?
+        // D60: C++ loses the item
+        cpp_shows("an item index outside of the table (D60)", ["items 4", "items 3"])?
+        assert creature_dump(bg2) is .Some(_)
+        assert_refused("D60", patched(bg2, u32_at(bg2, 0x2b8).to_u64() + 12, 99, 2), creature_dump)
+
+        // D61: C++ cannot read what it has written
+        cpp_shows("a creature of version V0.0 (D61)", ["strength 17 class 2 items 4", "CRE V0.0", "read again: crash"])?
+        assert_refused("D61 CRE", with_signature(bg2, "CRE V0.0"), creature_dump)
+        assert_refused("D61 CHR", with_signature(format_bytes("chr/bg2.chr")?, "CHR V0.0"), character_dump)
+        assert_refused("D61 GAM", with_signature(format_bytes("gam/bg2.gam")?, "GAMEV0.0"), bg_game_dump)
+
+        // D62: the name string and the dialog of the door are lost
+        let iwd2 = read_area(stream(format_bytes("are/iwd2.are")?), area_game("iwd2"))?
+        let doors = gemrb.testkit.section_lines("known_differences_formats.txt", "a door of IWD2 that is saved (D62)")?
+        assert doors.len() == 2 && doors[0] != doors[1]
+        std.test.assert_eq("D62", door_line(iwd2), doors[0])
+        std.test.assert_eq("D62 saved", door_line(read_area(stream(write_area(iwd2, area_game("iwd2"))), area_game("iwd2"))?), doors[0])
+
+        // D63: another field is written over the unknown bytes
+        let store = read_store(stream(format_bytes("sto/v9.sto")?))?
+        let unknown = gemrb.testkit.section_lines("known_differences_formats.txt", "unknown bytes of a store (D63)")?
+        assert unknown.len() == 2 && unknown[0] != unknown[1]
+        std.test.assert_eq("D63", hex_text(store.unknown2), unknown[0])
+        std.test.assert_eq("D63 saved", hex_text(write_store(store)[0x78..0x78 + 36]), unknown[0])
+
+        // D64: C++ writes zeros
+        cpp_shows("an effect that is saved (D64)", [
+            "save for half 4649 levels 37258875 3154011217", "save for half 0 levels 0 0", "version 1: is variable 1 save for half 39576",
+            "version 1: is variable 0 save for half 0",
+        ])?
+        let effect = write_effect_v2(read_effect(stream(format_bytes("eff/v2.eff")?))?, false)
+        assert u32_at(effect, 0x40) >> 16 == 4649
+        assert u32_at(effect, 0x4c) == 37258875 && u32_at(effect, 0x50) == 3154011217
+        let bg1 = format_bytes("cre/bg1.cre")?
+        let creature = write_creature(read_creature(stream(patched(bg1, u32_at(bg1, 0x2c4).to_u64() + 44, 1, 2)))?)
+        let flags = u32_at(creature, u32_at(creature, 0x2c4).to_u64() + 44)
+        assert flags & 0xffff == 1 && flags >> 16 == 39576
+
+        // D65, D68, and the second tile, which C++ reads from the wrong place
+        cpp_shows("trigger value of a region (D65)", ["3053746542", "0"])?
+        cpp_shows("start frames of an animation (D68)", ["102", "0"])?
+        let area = read_area(stream(format_bytes("are/bg.are")?), area_game("bg"))?
+        let saved = write_area(area, area_game("bg"))
+        assert u32_at(saved, u32_at(saved, 0x5c).to_u64() + 0x30) == 3053746542
+        assert u32_at(saved, u32_at(saved, 0xb0).to_u64() + 0x3c) & 0xffff == 102
+        let tiles = gemrb.testkit.section_lines("known_differences_formats.txt", "two tiles of an area")?
+        let names = listed("are/bg.are")?
+        assert tiles[0] == names.value("tiles.0.name") && tiles[1] != names.value("tiles.1.name")
+        assert var_text(area.tiles[1].name) == names.value("tiles.1.name")
+
+        // the sound, dialog name and dialog of a region are lost in IWD
+        let ends = gemrb.testkit.section_lines("known_differences_formats.txt", "the last fields of a region of IWD")?
+        assert ends.len() == 2 && ends[0] != ends[1]
+        let iwd = write_area(read_area(stream(format_bytes("are/iwd.are")?), area_game("iwd"))?, area_game("iwd"))
+        let last = u32_at(iwd, 0x5c).to_u64() + 0xac
+        std.test.assert_eq("region of IWD", hex_text(iwd[last..last + 24]), ends[0])
+
+        // D66: C++ drops the innate ability
+        cpp_shows("unknown spells of IWD2 (D66)", ["innate 1 song 1", "innate 0 song 1"])?
+        let cre = format_bytes("cre/iwd2.cre")?
+        let unlisted = read_creature(stream(patched(cre, u32_at(cre, 0x5fa).to_u64(), 999)))?
+        assert unlisted.iwd2_pages[72].spells[0].index == 999
+        assert read_creature(stream(write_creature(unlisted)))?.iwd2_pages[72].spells[0].index == 999
+
+        // D67: C++ gives empty commands
+        cpp_shows("a command after a comment without brackets (D67)", ["2 '' ''", "4 'True()' 'True()' '' ''"])?
+        let one = [bytes_text(command) for command in split_commands(std.bytes.of_str("// note\nTrue()"))]
+        std.test.assert_eq("D67", std.text.join(one, "|"), "True()")
+        let three = [bytes_text(command) for command in split_commands(std.bytes.of_str("True()\n// note\nFalse()\nTrue()"))]
+        std.test.assert_eq("D67", std.text.join(three, "|"), "True()|False()|True()")
+
+        // D69: the control is missing in C++
+        cpp_shows("an unknown kind of control (D69)", ["4 controls in the file, 3 in the window"])?
+        let pack = read_windows(stream(format_bytes("chu/all.chu")?))?
+        assert pack.windows[1].controls.len() == 4
+        assert pack.windows[1].controls[3].kind is .Unknown(9)
+
+        // C++ cannot read the characters of PST and IWD2 that it has written
+        cpp_shows("the creature in a saved character of pst", ["offset 104 place 108"])?
+        cpp_shows("the creature in a saved character of iwd2", ["offset 540 place 548"])?
+        for game in ["pst", "iwd2"] {
+            let written = write_character(read_character(stream(format_bytes("chr/$game.chr")?))?)
+            let place = u32_at(written, 40).to_u64()
+            std.test.assert_eq("creature of $game", bytes_text(written[place..place + 5]), "CRE V")
+        }
+
+        cpp_shows("capacity of a store of PST", ["1275", "0"])?
+        let v11 = write_store(read_store(stream(format_bytes("sto/v11.sto")?))?)
+        assert u32_at(v11, 0x20) >> 16 == 1275
+    }
+}
