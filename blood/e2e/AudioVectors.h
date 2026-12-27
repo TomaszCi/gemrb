@@ -191,6 +191,10 @@ struct MusicFiles {
 #define ResourceManager MusicFiles
 #include "../../gemrb/plugins/MUSImporter/MUSImporter.cpp"
 #undef ResourceManager
+#undef END_PLUGIN
+#undef PLUGIN_CLASS
+#undef GEMRB_PLUGIN
+#undef PLUGINDEF_H
 #undef private
 #undef core
 
