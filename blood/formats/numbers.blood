@@ -1,0 +1,121 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// The numbers of strtol, strtoul, atoi and atof, as the text tables use them.
+namespace gemrb.formats
+
+/// The digits at the start of a text. A magnitude that does not fit is the largest one.
+@derive(Copy)
+priv struct Digits { negative: bool, magnitude: u64, fits: bool }
+
+priv fn digit_value(byte: u8) -> u64 {
+    if byte >= '0' && byte <= '9' { return (byte - '0').to_u64() }
+    let lower = std.text.ascii_lower(byte)
+    if lower >= 'a' && lower <= 'f' { (lower - 'a').to_u64() + 10 } else { 16 }
+}
+
+/// Behind the white space at the start, as isspace of C sees it.
+priv fn skip_space(text: [u8], from: u64 = 0) -> u64 {
+    let i = from
+    while i < text.len() && (text[i] == ' ' || (text[i] >= 9 && text[i] <= 13)) { i += 1 }
+    i
+}
+
+/// The number at the start of the text, or `.None` without a digit. Base 0 takes 0x and 0 for hexadecimal and octal.
+priv fn read_digits(text: [u8], base: u64) -> Option<Digits> {
+    let i = skip_space(text)
+    let negative = i < text.len() && text[i] == '-'
+    if negative || (i < text.len() && text[i] == '+') { i += 1 }
+    let radix = base
+    if base == 0 {
+        radix = 10
+        if i < text.len() && text[i] == '0' {
+            radix = 8
+            if i + 2 < text.len() && std.text.ascii_lower(text[i + 1]) == 'x' && digit_value(text[i + 2]) < 16 {
+                radix = 16
+                i += 2
+            }
+        }
+    }
+    let start = i
+    let magnitude: u64 = 0
+    let fits = true
+    while i < text.len() && digit_value(text[i]) < radix {
+        let digit = digit_value(text[i])
+        if magnitude > (std.u64.MAX - digit) / radix { fits = false }
+        magnitude = if fits { magnitude * radix + digit } else { std.u64.MAX }
+        i += 1
+    }
+    if i == start { .None } else { .Some(Digits { negative, magnitude, fits }) }
+}
+
+/// The value of strtol.
+priv fn signed(digits: Digits) -> i64 {
+    let limit = std.i64.MAX.to_u64()
+    if digits.magnitude > limit { return if digits.negative { std.i64.MIN } else { std.i64.MAX } }
+    if digits.negative { -digits.magnitude.to_i64() } else { digits.magnitude.to_i64() }
+}
+
+/// The number that a text starts with, in any base, or `.None`.
+priv fn parse_long(text: str) -> Option<i64> {
+    let .Some(digits) = read_digits(text, 0) else { return .None }
+    .Some(signed(digits))
+}
+
+/// Like parse_long, cut to the range of the type, and 0 without a number.
+priv fn parse_int(text: str) -> i32 {
+    std.num.clamp(parse_long(text) ?? 0, std.i32.MIN.to_i64(), std.i32.MAX.to_i64()).to_i32()
+}
+
+/// Like parse_int. As in C, negative numbers wrap around in 64 bits before they are cut.
+priv fn parse_uint(text: str) -> Option<u32> {
+    let .Some(digits) = read_digits(text, 0) else { return .None }
+    let value = if digits.negative && digits.fits { digits.magnitude.wrapping_neg() } else { digits.magnitude }
+    .Some(std.num.min(value, std.u32.MAX.to_u64()).to_u32())
+}
+
+/// The low 32 bits of a number.
+priv fn low_bits(number: i64) -> i32 {
+    let low = number & 0xFFFFFFFF
+    (if low > std.i32.MAX.to_i64() { low - (1 << 32) } else { low }).to_i32()
+}
+
+/// The two's complement bits of a number.
+priv fn to_bits(number: i32) -> u32 { (number.to_i64() & 0xFFFFFFFF).to_u32() }
+
+/// The value of atoi: decimal, and too large numbers lose their high bits.
+priv fn parse_decimal(text: str) -> i32 {
+    let .Some(digits) = read_digits(text, 10) else { return 0 }
+    low_bits(signed(digits))
+}
+
+/// The decimal float that a text starts with, or 0.
+priv fn parse_float(text: str) -> f32 {
+    let bytes = std.bytes.of_str(text)
+    let start = skip_space(bytes)
+    let i = start
+    if i < bytes.len() && (bytes[i] == '-' || bytes[i] == '+') { i += 1 }
+    let number = if bytes.get_cloned(start) == .Some('-') { "-0" } else { "0" }
+    let whole = i
+    while i < bytes.len() && digit_value(bytes[i]) < 10 { i += 1 }
+    let digits = i - whole
+    number.push(text[whole..i])
+    if i < bytes.len() && bytes[i] == '.' {
+        let fraction = i + 1
+        i = fraction
+        while i < bytes.len() && digit_value(bytes[i]) < 10 { i += 1 }
+        digits += i - fraction
+        if i > fraction { number.push(".${text[fraction..i]}") }
+    }
+    if digits == 0 { return 0.0 }
+    if i < bytes.len() && std.text.ascii_lower(bytes[i]) == 'e' {
+        let exponent = i
+        i += 1
+        if i < bytes.len() && (bytes[i] == '-' || bytes[i] == '+') { i += 1 }
+        let first = i
+        while i < bytes.len() && digit_value(bytes[i]) < 10 { i += 1 }
+        if i > first { number.push(text[exponent..i]) }
+    }
+    (std.num.parse_f64(number) ?? 0.0).to_f32()
+}

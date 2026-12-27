@@ -1,0 +1,60 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace gemrb.formats
+
+/// The file is not a TLK file, or a header of custom strings is damaged.
+@derive(Copy, Eq, Show)
+pub struct BadTlk {}
+
+const TLK_HEADER: u64 = 18
+const TLK_ENTRY: u64 = 26
+
+/// Bits of Entry.kind.
+const HAS_TEXT: u16 = 1
+const HAS_SOUND: u16 = 2
+const HAS_TAGS: u16 = 4
+
+/// A string of a TLK file. The text is in the encoding of the game.
+@derive(Copy)
+pub struct Entry { pub kind: u16, pub sound: gemrb.strings.ResRef, pub text: [u8] }
+
+/// A `dialog.tlk`. The strings are read when they are needed.
+pub struct Tlk { priv bytes: Vec<u8>, priv language: u16, priv count: u32, priv offset: u32 }
+
+pub fn Tlk.parse(move bytes: Vec<u8>) -> Tlk fails { BadTlk } {
+    let header = try {
+        let r = gemrb.streams.Reader.new(bytes)
+        if r.read(8)? != b"TLK V1  " { fail BadTlk {} }
+        (r.read_u16()?, r.read_u32()?, r.read_u32()?)
+    } catch { gemrb.streams.OutOfBounds {} | BadTlk {} => fail BadTlk {} }
+    let (language, count, offset) = header
+    if count >= ieStrRef.OVERRIDE_START { fail BadTlk {} }
+    Tlk { bytes, language, count, offset }
+}
+
+/// 0 is English. Only the other languages have a second file for female speakers.
+pub fn Tlk.language(tlk: Tlk) -> u16 { tlk.language }
+
+pub fn Tlk.count(tlk: Tlk) -> u32 { tlk.count }
+
+/// The string with this number, or `.None` if it is not in the file.
+pub fn Tlk.entry(tlk: Tlk, strref: u32) -> Option<Entry> {
+    if strref >= tlk.count { return .None }
+    let r = gemrb.streams.Reader.new(tlk.bytes)
+    try {
+        r.seek(TLK_HEADER + strref.to_u64() * TLK_ENTRY)?
+        let kind = r.read_u16()?
+        let sound = gemrb.strings.ResRef.from_bytes(r.read_name(8)?)
+        // the variance of volume and pitch, which the games do not use
+        r.skip(8)?
+        let start = tlk.offset.to_u64() + r.read_u32()?.to_u64()
+        let end = start + r.read_u32()?.to_u64()
+        // without a text its position has no meaning
+        let has_text = kind & HAS_TEXT != 0 || end <= tlk.bytes.len()
+        if !has_text { return .Some(Entry { kind, sound, text: tlk.bytes[..0] }) }
+        if end > tlk.bytes.len() { return .None }
+        .Some(Entry { kind, sound, text: tlk.bytes[start..end] })
+    } catch { gemrb.streams.OutOfBounds {} => .None }
+}

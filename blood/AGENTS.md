@@ -124,6 +124,20 @@ The modules reproduce C++, including its oddities, except for these defects:
 | D23 | after `AddPathToSource` replaced an archive, a second call cannot replace it again | it can |
 | D24 | `IE_LUA_CLASS_ID` has no extension, so directories are searched for a file without one | the extension is `lua` |
 | D25 | a member of a SAV archive whose name is not UTF-8 is unpacked | the archive is refused |
+| D26 | bytes of a text table that are not UTF-8 are kept | each malformed sequence becomes U+FFFD |
+| D27 | a 2DA file that ends before its column names takes the previous line for them, and one that ends after its signature takes `2DA` as default | no columns, and an empty default |
+| D28 | a number behind the last string of a TLK file is looked up in the bytes behind the table | there is no such string |
+| D29 | a custom string that is replaced by a shorter one keeps the end of the old one | the rest is filled with zeros |
+| D30 | a custom string whose size is a multiple of 512 bytes loses its last byte | it is complete |
+| D31 | a chain of segments in a TOT file that has a loop never ends, and one that leaves the file gives undefined text | the string is empty |
+| D32 | `GetStringBlock` gives no text for custom strings | it gives their text |
+| D33 | a tag without `>` at the end of a text reads behind the text | the text ends there |
+| D34 | `GetItemSound` reads outside its table for the PST animations `1A` to `4A`, and an unknown item type adds a row to it | no sound, and the table does not change |
+| D35 | `GetSpecialSpell` without `splspec.2da` gives 0 at first, then -1, which sets all flags | always 0 |
+| D36 | `inf`, `nan` and hexadecimal numbers in INI files are floats | they are 0, as other text |
+| D37 | `GetWeaponStyleAPRBonus` with a negative row and `GetBonusSpells` above the highest ability read outside their tables | 0, and no bonus |
+| D38 | spawn keys with a variable that is shorter than its context, `spec = [`, and spawn points that are cut off read undefined values | the variable is empty, there are no fields, and the point is 0.0 |
+| D39 | the variables of `point_select_var`, `spawn_point_global` and `spawn_facing_global`, and explicit ones of `save_selected_point` and `save_selected_facing`, keep `GLOBAL::` with its colons as context, so that they are never found and count as 0 | the context is `GLOBAL` |
 
 D1 also affects paths: `ResolveCase` in C++ takes `ä.txt` for a file `Ö.txt`. Blood does not, also in
 C++ with `USE_BLOOD`.
@@ -159,9 +173,21 @@ These headers have no counterpart. Use instead:
 | `PluginMgr`, `PluginLoader`, `plugindef.h` | packages that are linked in; a service with one layer per driver where there is a choice |
 | `ImporterPlugin.h` | a function from a `Reader` to a value |
 | `Factory`, `FactoryObject` | a `Map` of the package that owns the objects |
+| `TableMgr`, `2DAImporter`, `AutoTable` | `gemrb.formats.Table`, lent as a view by `Tables.load` |
+| `SymbolMgr`, `IDSImporter` | `gemrb.formats.Symbols` and `load_symbols`; the caller keeps the result |
+| `DataFileMgr`, `INIImporter` | `gemrb.formats.Ini` and `load_ini` |
+| `StringMgr`, `TLKImporter`, `TlkOverride` | `gemrb.formats.Strings`, with `Tlk` and `CustomStrings`; the game gives the values of tags with a layer of the service `Tokens` |
+| the tables and rules of `GameData` | methods of `gemrb.formats.Tables`, which take the values of the actor as parameters |
+| `DisplayMessage::GetStringReference` | `gemrb.formats.Messages.strref` |
+| the parser of `IniSpawn` | `gemrb.formats.SpawnFile`, with the names of variables where C++ looks up their values |
 
 A `Resource` is linear, because it is a mapped file: read it through `reader()`, and close it. To test code that needs
 `Resources`, write a layer for it that gives files with `Resource.open`, as in `res_tests.blood`.
+
+A view from `Tables` ends with the next call that can load a table. Copy what you need from it before that call.
+
+`Strings.update` gives `.None` and changes nothing if the encoding of the game does not have the characters. It does not log
+this, so the caller must.
 
 ## Trace and replay
 

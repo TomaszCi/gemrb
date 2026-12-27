@@ -1,0 +1,166 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace gemrb.formats
+
+const TOH_HEADER: u64 = 20
+const TOH_ENTRY: u64 = 28
+
+/// A segment has the next free segment, the previous one, 512 bytes of text, and the next one.
+const SEGMENT: u64 = 524
+const SEGMENT_TEXT: u64 = 512
+const NO_SEGMENT: u32 = 0xFFFFFFFF
+
+const LONGEST_TEXT: u64 = 65535
+
+/// The strings that the player made, as the bytes of `default.toh`, a list of numbers, and `default.tot`, the texts.
+pub struct CustomStrings { priv toh: Vec<u8>, priv tot: Vec<u8>, priv next: Option<u32> }
+
+pub fn CustomStrings.new() -> CustomStrings {
+    let w = gemrb.streams.Writer.new()
+    w.push_name(b"TLK ", TOH_HEADER)
+    CustomStrings { toh: w.into_vec(), tot: [], next: .None }
+}
+
+/// Reads both files of a saved game. If the texts are damaged, there are no strings.
+pub fn CustomStrings.parse(toh: [u8], tot: [u8]) -> CustomStrings needs { std.Log } fails { BadTlk } {
+    if toh.len() < TOH_HEADER || toh[..4] != b"TLK " { fail BadTlk {} }
+    if tot.len() % SEGMENT != 0 {
+        gemrb.log.error("TLKImporter", "Defective default.tot detected. Discarding.")
+        return CustomStrings.new()
+    }
+    // the list can be cut off
+    let count = std.num.min(get_u32(toh, 12).to_u64(), (toh.len() - TOH_HEADER) / TOH_ENTRY)
+    let custom = CustomStrings { toh: toh[..TOH_HEADER + count * TOH_ENTRY].to_vec(), tot: tot.to_vec(), next: .None }
+    put_u32(mut custom.toh, 12, count.to_u32())
+    custom
+}
+
+pub fn CustomStrings.toh(custom: CustomStrings) -> [u8] { custom.toh }
+
+pub fn CustomStrings.tot(custom: CustomStrings) -> [u8] { custom.tot }
+
+priv fn get_u32(bytes: [u8], at: u64) -> u32 {
+    bytes[at].to_u32() | bytes[at + 1].to_u32() << 8 | bytes[at + 2].to_u32() << 16 | bytes[at + 3].to_u32() << 24
+}
+
+priv fn put_u32(mut bytes: [u8], at: u64, value: u32) {
+    for i in 0u64..4 { bytes[at + i] = (value >> (i * 8).to_u32() & 0xFF).to_u8() }
+}
+
+/// The number of entries in the list.
+priv fn CustomStrings.count(custom: CustomStrings) -> u64 { (custom.toh.len() - TOH_HEADER) / TOH_ENTRY }
+
+/// The position of the first entry for the number.
+priv fn CustomStrings.locate(custom: CustomStrings, strref: u32) -> Option<u64> {
+    for i in 0..custom.count() {
+        let at = TOH_HEADER + i * TOH_ENTRY
+        if get_u32(custom.toh, at) == strref { return .Some(at) }
+    }
+    .None
+}
+
+/// The segments of an entry in their order. None if they leave the file or have a loop.
+priv fn CustomStrings.segments(custom: CustomStrings, entry: u64) -> Vec<u32> {
+    let segments: Vec<u32> = []
+    let at = get_u32(custom.toh, entry + 24)
+    while at != NO_SEGMENT {
+        if at.to_u64() + SEGMENT > custom.tot.len() || segments.len() == custom.tot.len() / SEGMENT { return [] }
+        segments.push(at)
+        at = get_u32(custom.tot, at.to_u64() + SEGMENT - 4)
+    }
+    segments
+}
+
+/// The bytes of a string up to the first zero, in the encoding of the game.
+pub fn CustomStrings.get(custom: CustomStrings, strref: u32) -> Option<Vec<u8>> {
+    let .Some(entry) = custom.locate(strref) else { return .None }
+    let text: Vec<u8> = []
+    for at in custom.segments(entry) {
+        let start = at.to_u64() + 8
+        text.append_move(custom.tot[start..start + SEGMENT_TEXT].to_vec())
+    }
+    text.truncate(std.bytes.find_byte(text, 0, text.len(), 0))
+    .Some(text)
+}
+
+/// The number for the next new string. Each call gives another one.
+@overflow(wrap)
+pub fn CustomStrings.next_strref(mut custom: CustomStrings) -> u32 {
+    let last: u32 = 0
+    let i = custom.count()
+    // biographies can be behind the last string
+    while custom.next.is_none() && i > 0 && last < ieStrRef.OVERRIDE_START {
+        i -= 1
+        last = get_u32(custom.toh, TOH_HEADER + i * TOH_ENTRY)
+    }
+    let strref = custom.next ?? std.num.max(ieStrRef.OVERRIDE_START, last + 1)
+    custom.next = .Some(strref + 1)
+    strref
+}
+
+/// Adds an entry without text and gives its position.
+priv fn CustomStrings.add(mut custom: CustomStrings, strref: u32) -> u64 {
+    let entry = custom.toh.len()
+    let w = gemrb.streams.Writer.new()
+    w.push_u32(strref)
+    w.push_filling(TOH_ENTRY - 8)
+    w.push_u32(NO_SEGMENT)
+    custom.toh.append_move(w.into_vec())
+    let count = custom.count().to_u32()
+    put_u32(mut custom.toh, 12, count)
+    entry
+}
+
+/// The first free segment, whose position is at the start of the file.
+priv fn CustomStrings.free(custom: CustomStrings) -> u32 {
+    if custom.tot.is_empty() { NO_SEGMENT } else { get_u32(custom.tot, 0) }
+}
+
+/// Takes a free segment, or adds one to the file.
+priv fn CustomStrings.claim(mut custom: CustomStrings) -> u32 {
+    let at = custom.free()
+    if at == NO_SEGMENT || at.to_u64() + SEGMENT > custom.tot.len() {
+        at = custom.tot.len().to_u32()
+        custom.tot.append_move(std.Vec.zeroed_u8(SEGMENT))
+        if at == 0 { put_u32(mut custom.tot, 0, NO_SEGMENT) }
+        return at
+    }
+    let next = get_u32(custom.tot, at.to_u64())
+    put_u32(mut custom.tot, at.to_u64(), 0)
+    put_u32(mut custom.tot, 0, next)
+    at
+}
+
+/// Changes the string, or adds one if the number is not in use. Only biographies get the number that they ask for.
+/// Gives the number. Text behind 65535 bytes is cut off.
+pub fn CustomStrings.update(mut custom: CustomStrings, strref: u32, bytes: [u8]) -> u32 {
+    let is_bio = strref >= ieStrRef.BIO_START && strref <= ieStrRef.BIO_END
+    let result = strref
+    let entry: u64 = 0
+    if custom.locate(strref) is .Some(found) {
+        entry = found
+    } else {
+        if !is_bio { result = custom.next_strref() }
+        entry = custom.add(result)
+    }
+    let text = bytes[..std.num.min(bytes.len(), LONGEST_TEXT)]
+    let segments = custom.segments(entry)
+    let used = std.num.max(1, (text.len() + SEGMENT_TEXT - 1) / SEGMENT_TEXT)
+    while segments.len() < used { segments.push(custom.claim()) }
+    put_u32(mut custom.toh, entry + 24, segments[0])
+    for i in 0..used {
+        let at = segments[i].to_u64()
+        put_u32(mut custom.tot, at + 4, if i == 0 { NO_SEGMENT } else { segments[i - 1] })
+        let start = i * SEGMENT_TEXT
+        for j in 0..SEGMENT_TEXT { custom.tot[at + 8 + j] = if start + j < text.len() { text[start + j] } else { 0 } }
+        put_u32(mut custom.tot, at + SEGMENT - 4, if i + 1 < used { segments[i + 1] } else { NO_SEGMENT })
+    }
+    for at in segments[used..] {
+        let free = custom.free()
+        put_u32(mut custom.tot, at.to_u64(), free)
+        put_u32(mut custom.tot, 0, at)
+    }
+    result
+}

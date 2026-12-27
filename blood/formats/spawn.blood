@@ -1,0 +1,386 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace gemrb.formats
+
+const SPAWN_OWNER: str = "IniSpawn"
+
+/// Bits of Critter.flags.
+pub const CF_IGNORECANSEE: u32 = 1
+pub const CF_DEATHVAR: u32 = 2
+pub const CF_NO_DIFF_1: u32 = 4
+pub const CF_NO_DIFF_2: u32 = 8
+pub const CF_NO_DIFF_3: u32 = 16
+pub const CF_INC_INDEX: u32 = 64
+pub const CF_HOLD_POINT: u32 = 128
+pub const CF_CHECK_NAME: u32 = 256
+/// The first of the four death counters, whose bits follow each other.
+pub const CF_GOOD: u32 = 512
+pub const CF_FACTION: u32 = 8192
+pub const CF_TEAM: u32 = 16384
+pub const CF_BUDDY: u32 = 0x8000
+pub const CF_DISABLE_RENDERER: u32 = 0x10000
+pub const CF_SAFEST_POINT: u32 = 0x20000
+
+/// A variable of the game. The context is `GLOBAL`, `LOCALS` or an area. Without a variable the name is empty.
+pub struct Variable { pub context: str, pub name: str }
+
+pub struct VariableValue { pub name: str, pub value: u32 }
+
+/// A malformed point is 0.0.
+@derive(Copy)
+pub struct SpawnPoint { pub point: gemrb.geom.Point, pub orientation: Option<i32> }
+
+/// Creatures to spawn, as in CritterEntry of C++. WS-11 checks the conditions and chooses the file and the point.
+pub struct Critter {
+    pub cre_file: Vec<gemrb.strings.ResRef>
+    /// The kind of creature to count before spawning.
+    pub spec: [u8; 9]
+    /// The kind that the creature gets, where it is not 0.
+    pub set_spec: [u8; 9]
+    pub script_name: str
+    pub spec_var: Variable
+    /// One of `gemrb.ie.DiffMode`.
+    pub spec_var_operator: i32
+    pub spec_var_value: i32
+    pub spec_var_inc: i32
+    pub override_script: gemrb.strings.ResRef
+    pub class_script: gemrb.strings.ResRef
+    pub race_script: gemrb.strings.ResRef
+    pub general_script: gemrb.strings.ResRef
+    pub default_script: gemrb.strings.ResRef
+    pub area_script: gemrb.strings.ResRef
+    pub specific_script: gemrb.strings.ResRef
+    pub dialog: gemrb.strings.ResRef
+    /// The index of the point to use.
+    pub point_select_var: Variable
+    /// Where the point and the orientation come from in the mode `e`.
+    pub spawn_point_global: Variable
+    pub spawn_facing_global: Variable
+    pub save_selected_point: Variable
+    pub save_selected_facing: Variable
+    pub points: Vec<SpawnPoint>
+    /// `s` for a single point, `r` for a random, `i` for an indexed and `e` for a preset one, or 0.
+    pub spawn_mode: u8
+    /// The orientation for points without one, or -1.
+    pub facing: i32
+    pub flags: u32
+    pub total_quantity: i32
+    pub spawn_count: i32
+    /// A bit for each hour.
+    pub time_of_day: u32
+    pub death_counters: [u8; 4]
+}
+
+pub struct SpawnEntry { pub name: str, pub interval: u32, pub critters: Vec<Critter> }
+
+/// The spawn INI file of an area.
+pub struct SpawnFile {
+    pub nameless_area: gemrb.strings.ResRef
+    pub nameless_point: gemrb.geom.Point
+    pub nameless_state: i32
+    pub party_area: gemrb.strings.ResRef
+    pub party_point: gemrb.geom.Point
+    pub nameless_vars: Vec<VariableValue>
+    pub locals: Vec<VariableValue>
+    pub enter: SpawnEntry
+    pub exit: SpawnEntry
+    pub events: Vec<SpawnEntry>
+}
+
+priv fn no_entry() -> SpawnEntry { SpawnEntry { name: "", interval: 0, critters: [] } }
+
+priv fn no_variable() -> Variable { Variable { context: "", name: "" } }
+
+/// For an area without a file.
+pub fn SpawnFile.empty(area: str) -> SpawnFile {
+    SpawnFile {
+        nameless_area: gemrb.strings.ResRef.new(area),
+        nameless_point: gemrb.geom.Point.new(0, 0),
+        // already standing
+        nameless_state: 35,
+        party_area: gemrb.strings.ResRef.new(""),
+        party_point: gemrb.geom.Point.new(0, 0),
+        nameless_vars: [],
+        locals: [],
+        enter: no_entry(),
+        exit: no_entry(),
+        events: [],
+    }
+}
+
+/// The detail level is 0 for low to 2 for high. Creatures for a higher one are left out.
+pub fn SpawnFile.parse(ini: Ini, area: str, detail_level: i32) -> SpawnFile needs { std.Log } {
+    let file = SpawnFile.empty(area)
+    file.nameless_area = gemrb.strings.ResRef.new(ini.text("nameless", "destare") ?? area)
+    file.nameless_point = parse_place(ini.text("nameless", "point") ?? "[0.0]") ?? file.nameless_point
+    file.party_area = gemrb.strings.ResRef.new(ini.text("nameless", "partyarea") ?? area)
+    file.party_point = parse_place(ini.text("nameless", "partypoint") ?? "[0.0]") ?? file.nameless_point
+    // getting up
+    file.nameless_state = ini.int("nameless", "state", 36)
+    file.nameless_vars = variables(ini, "namelessvar")
+    file.locals = variables(ini, "locals")
+    if ini.text("spawn_main", "enter") is .Some(name) { file.enter = read_entry(ini, name.to_owned(), detail_level) }
+    if ini.text("spawn_main", "exit") is .Some(name) { file.exit = read_entry(ini, name.to_owned(), detail_level) }
+    if ini.text("spawn_main", "events") is .Some(names) {
+        file.events = [read_entry(ini, part(name, 0, NAME), detail_level) for name in gemrb.strings.split(names)]
+    }
+    file
+}
+
+/// The number of bytes in the name of a variable.
+const NAME: u64 = 32
+
+/// Up to `count` bytes of a text from a position that can be behind its end.
+priv fn part(text: str, from: u64, count: u64) -> str {
+    let bytes = std.bytes.of_str(text)
+    let start = std.num.min(from, bytes.len())
+    std.text.from_utf8_lossy(bytes[start..std.num.min(start + count, bytes.len())])
+}
+
+priv fn variables(ini: Ini, name: str) -> Vec<VariableValue> {
+    let .Some(section) = ini.section(name) else { return [] }
+    let all: Vec<VariableValue> = []
+    for key in section.keys() {
+        // the games ignore white space here
+        let bytes: Vec<u8> = []
+        for byte in std.bytes.of_str(part(key.as_str(), 0, NAME)) { if byte != ' ' { bytes.push(byte) } }
+        all.push(VariableValue { name: std.text.from_utf8_lossy(bytes), value: to_bits(section.int(key.as_str(), 0)) })
+    }
+    all
+}
+
+/// Reads text as sscanf of C does.
+priv struct Scanner { bytes: Vec<u8>, at: u64 }
+
+priv fn Scanner.new(text: str) -> Scanner { Scanner { bytes: std.bytes.of_str(text), at: 0 } }
+
+/// Takes the byte if it is next.
+priv fn Scanner.take(mut s: Scanner, byte: u8) -> bool {
+    let is_next = s.at < s.bytes.len() && s.bytes[s.at] == byte
+    if is_next { s.at += 1 }
+    is_next
+}
+
+/// Takes a decimal number.
+priv fn Scanner.number(mut s: Scanner) -> Option<i32> {
+    let .Some(digits) = read_digits(s.bytes[s.at..], 10) else { return .None }
+    s.at = skip_space(s.bytes, s.at)
+    if s.bytes[s.at] == '-' || s.bytes[s.at] == '+' { s.at += 1 }
+    while s.at < s.bytes.len() && digit_value(s.bytes[s.at]) < 10 { s.at += 1 }
+    .Some(low_bits(signed(digits)))
+}
+
+/// A place such as `[10.20]`. What follows the numbers does not count.
+priv fn parse_place(text: str) -> Option<gemrb.geom.Point> {
+    let s = Scanner.new(text)
+    if !s.take('[') { return .None }
+    let .Some(x) = s.number() else { return .None }
+    if !s.take('.') { return .None }
+    let .Some(y) = s.number() else { return .None }
+    .Some(gemrb.geom.Point.new(x, y))
+}
+
+/// A place with an optional orientation, such as `[10.20:3]`.
+priv fn parse_spawn_point(text: str) -> SpawnPoint needs { std.Log } {
+    let s = Scanner.new(text)
+    if s.take('[') && s.number() is .Some(x) {
+        let separated = false
+        while s.take(',') || s.take('.') { separated = true }
+        if separated && s.number() is .Some(y) {
+            let orientation: Option<i32> = if s.take(':') { s.number() } else { .None }
+            if orientation == .Some(-1) { orientation = .None }
+            return SpawnPoint { point: gemrb.geom.Point.new(x, y), orientation }
+        }
+    }
+    gemrb.log.error(SPAWN_OWNER, "Malformed spawn point definition: $text")
+    SpawnPoint { point: gemrb.geom.Point.new(0, 0), orientation: .None }
+}
+
+priv fn read_entry(ini: Ini, name: str, detail_level: i32) -> SpawnEntry needs { std.Log } {
+    let critters: Vec<Critter> = []
+    let names = gemrb.strings.split(ini.text(name, "critters") ?? "")
+    // from the last one, as in C++
+    names.reverse()
+    for critter in names {
+        let found = read_critter(ini, part(critter, 0, NAME), detail_level)
+        if move found is .Some(one) { critters.push(one) }
+    }
+    // the shortest interval of the original
+    SpawnEntry { name: name.clone(), interval: std.num.max(15, to_bits(ini.int(name, "interval", 0))), critters }
+}
+
+/// The variable of a key that always has a context, such as `GLOBAL::Name`.
+priv fn full_variable(section: Section, key: str) -> Variable {
+    let .Some(text) = section.text(key) else { return no_variable() }
+    Variable { context: part(text, 0, 6), name: part(text, 8, NAME) }
+}
+
+/// The variable of a key whose context can be missing, which is then `GLOBAL`.
+priv fn any_variable(section: Section, key: str) -> Variable {
+    let .Some(text) = section.text(key) else { return no_variable() }
+    if text.len() > 9 && text.byte(6) == ':' && text.byte(7) == ':' { return full_variable(section, key) }
+    Variable { context: "GLOBAL", name: part(text, 0, NAME) }
+}
+
+/// The value of the first key, or of the second one if it is there.
+priv fn script(section: Section, key: str, stronger: str) -> gemrb.strings.ResRef {
+    gemrb.strings.ResRef.new(section.text(stronger) ?? section.text(key) ?? "")
+}
+
+priv fn diff_mode(text: str) -> i32 {
+    match std.text.ascii_lower_str(text) {
+        "less_or_equal_to" => gemrb.ie.DiffMode.LESS_OR_EQUALS,
+        "equal_to" => gemrb.ie.DiffMode.EQUALS,
+        "less_than" => gemrb.ie.DiffMode.LESS_THAN,
+        "greater_than" => gemrb.ie.DiffMode.GREATER_THAN,
+        "greater_or_equal_to" => gemrb.ie.DiffMode.GREATER_OR_EQUALS,
+        "not_equal_to" => gemrb.ie.DiffMode.NOT_EQUALS,
+        _ => gemrb.ie.DiffMode.NO_OPERATION,
+    }
+}
+
+/// All hours, or those that have neither `0` nor `o` in a text of 24 characters.
+priv fn read_hours(section: Section) -> u32 {
+    let hours = to_bits(section.int("time_of_day", -1))
+    let text = section.text("time_of_day") ?? ""
+    if text.len() < 24 { return hours }
+    for i in 0u64..24 { if text.byte(i) == '0' || text.byte(i) == 'o' { hours = hours ^ (1u32 << i.to_u32()) } }
+    hours
+}
+
+priv fn detail_of(section: Section) -> i32 {
+    let .Some(text) = section.text("detail_level") else { return 0 }
+    match std.text.ascii_lower(text.byte(0)) {
+        'h' => 2,
+        'm' => 1,
+        _ => 0,
+    }
+}
+
+const STATS: [str; 9] = [
+    "ai_ea", "ai_faction", "ai_team", "ai_general", "ai_race", "ai_class", "ai_specifics", "ai_gender", "ai_alignment",
+]
+
+const COUNTERS: [str; 4] = ["good_mod", "law_mod", "lady_mod", "murder_mod"]
+
+priv fn low_byte(number: i32) -> u8 { (to_bits(number) & 0xFF).to_u8() }
+
+/// `.None` if the creature is missing, disabled, for a higher detail level, or without a file.
+priv fn read_critter(ini: Ini, name: str, detail_level: i32) -> Option<Critter> needs { std.Log } {
+    let .Some(section) = ini.section(name) else {
+        gemrb.log.error(SPAWN_OWNER, "Missing spawn entry: $name")
+        return .None
+    }
+    if section.len() == 0 {
+        gemrb.log.error(SPAWN_OWNER, "Missing spawn entry: $name")
+        return .None
+    }
+    if section.bool("do_not_spawn", false) || detail_of(section) > detail_level { return .None }
+    let .Some(files) = section.text("cre_file") else {
+        gemrb.log.error(SPAWN_OWNER, "Invalid spawn entry: $name")
+        return .None
+    }
+    let quantity = section.int("spec_qty", 1)
+    let critter = Critter {
+        cre_file: [gemrb.strings.ResRef.new(file) for file in gemrb.strings.split(files)],
+        spec: [0; 9],
+        set_spec: [0; 9],
+        script_name: "",
+        spec_var: any_variable(section, "spec_var"),
+        spec_var_operator: diff_mode(section.text("spec_var_operation") ?? ""),
+        spec_var_value: section.int("spec_var_value", 0),
+        spec_var_inc: section.int("spec_var_inc", 0),
+        // the names of IWD2, and then the stronger ones of PST
+        override_script: script(section, "script_override", "script_override"),
+        class_script: script(section, "script_special_2", "script_class"),
+        race_script: script(section, "script_combat", "script_race"),
+        general_script: script(section, "script_special_3", "script_general"),
+        default_script: script(section, "script_movement", "script_default"),
+        area_script: script(section, "script_special_1", "script_area"),
+        specific_script: script(section, "script_team", "script_specifics"),
+        dialog: script(section, "dialog", "dialog"),
+        point_select_var: no_variable(),
+        spawn_point_global: no_variable(),
+        spawn_facing_global: no_variable(),
+        save_selected_point: any_variable(section, "save_selected_point"),
+        save_selected_facing: any_variable(section, "save_selected_facing"),
+        points: [],
+        spawn_mode: 0,
+        facing: section.int("facing", -1),
+        flags: 0,
+        total_quantity: quantity,
+        spawn_count: section.int("create_qty", quantity),
+        time_of_day: read_hours(section),
+        death_counters: [0; 4],
+    }
+    critter.read_points(section, name)
+    critter.read_spec(section)
+    if section.text("script_name") is .Some(script_name) { critter.script_name = part(script_name, 0, NAME) }
+    critter.read_flags(section)
+    .Some(critter)
+}
+
+/// Without points the other keys about them do not count.
+priv fn Critter.read_points(mut critter: Critter, section: Section, name: str) needs { std.Log } {
+    if section.text("point_select") is .Some(mode) { critter.spawn_mode = mode.byte(0) }
+    let .Some(points) = section.text("spawn_point") else {
+        gemrb.log.error(SPAWN_OWNER, "No spawn points defined, skipping creature: $name")
+        return
+    }
+    critter.points = [parse_spawn_point(point) for point in gemrb.strings.split(points)]
+    critter.point_select_var = full_variable(section, "point_select_var")
+    if critter.spawn_mode == 'e' {
+        critter.spawn_point_global = full_variable(section, "spawn_point_global")
+        critter.spawn_facing_global = full_variable(section, "spawn_facing_global")
+    }
+    let ignores_view = section.bool("ignore_can_see", false)
+    if critter.spawn_mode == 'i' && section.bool("inc_spawn_point_index", false) { critter.flags |= CF_INC_INDEX }
+    if ignores_view { critter.flags |= CF_IGNORECANSEE }
+    if !ignores_view && section.bool("find_safest_point", false) { critter.flags |= CF_SAFEST_POINT }
+    if section.bool("hold_selected_point_key", false) { critter.flags |= CF_HOLD_POINT }
+}
+
+/// Reads the numbers to count creatures by, or a name in their place, and the numbers to set.
+priv fn Critter.read_spec(mut critter: Critter, section: Section) {
+    for i in 0u64..9 {
+        let value = section.int(STATS[i], -1)
+        if value != -1 { critter.set_spec[i] = low_byte(value) }
+    }
+    let .Some(text) = section.text("spec") else { return }
+    let s = Scanner.new(text)
+    let is_open = s.take('[')
+    // C++ has no defined result for this
+    if is_open && s.at == text.len() { return }
+    let count: u64 = 0
+    while is_open && count < 9 && (count == 0 || s.take('.')) {
+        let .Some(value) = s.number() else { break }
+        critter.spec[count] = low_byte(value)
+        count += 1
+    }
+    if count == 0 {
+        critter.script_name = part(text, 0, NAME)
+        critter.flags |= CF_CHECK_NAME
+        critter.spec = [255; 9]
+    }
+}
+
+priv fn Critter.read_flags(mut critter: Critter, section: Section) {
+    if section.bool("disable_renderer", false) { critter.flags |= CF_DISABLE_RENDERER }
+    if section.bool("death_scriptname", false) { critter.flags |= CF_DEATHVAR }
+    if section.bool("death_faction", false) { critter.flags |= CF_FACTION }
+    if section.bool("death_team", false) { critter.flags |= CF_TEAM }
+    if section.bool("auto_buddy", false) { critter.flags |= CF_BUDDY }
+    // IWD2 spawns at all difficulties by default
+    if !section.bool("area_diff_1", true) { critter.flags |= CF_NO_DIFF_1 }
+    if !section.bool("area_diff_2", true) { critter.flags |= CF_NO_DIFF_2 }
+    if !section.bool("area_diff_3", true) { critter.flags |= CF_NO_DIFF_3 }
+    for i in 0u64..4 {
+        let value = section.int(COUNTERS[i], 0)
+        if value != 0 {
+            critter.flags |= CF_GOOD << i.to_u32()
+            critter.death_counters[i] = low_byte(value)
+        }
+    }
+}

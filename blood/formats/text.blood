@@ -1,0 +1,125 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace gemrb.formats
+
+/// The values of tags such as `<CHARNAME>`, which depend on the game that runs.
+pub service Tokens {
+    /// The name comes without spaces, and with at most 32 characters. Its case does not count.
+    fn resolve(name: str) -> Option<str>
+}
+
+const LONGEST_TAG: u64 = 32
+
+/// Replaces tags by their values, and `%d` by `{}`. Leaves out unknown tags and the names of sounds in brackets.
+pub fn resolve_tags(text: str) -> str needs { Tokens } {
+    let out = ""
+    let at: u64 = 0
+    while at < text.len() {
+        let decoded = std.text.decode_char(text, at)
+        let next = at + decoded.len
+        if decoded.c == 0 { break }
+        if decoded.c == '<' {
+            let name = ""
+            at = next
+            let length: u64 = 0
+            while at < text.len() && text.byte(at) != '>' && length < LONGEST_TAG {
+                let size = std.text.decode_char(text, at).len
+                if text.byte(at) != ' ' { name.push(text[at..at + size]) }
+                at += size
+                length += 1
+            }
+            // behind the `>`, or as in C++ behind the next character of a name that is too long
+            if at < text.len() { at += std.text.decode_char(text, at).len }
+            out.push(Tokens.resolve(name) ?? "")
+            continue
+        }
+        if decoded.c == '[' {
+            at = (text.find_from("]", next) ?? break) + 1
+            continue
+        }
+        if decoded.c == '%' && next < text.len() && text.byte(next) == 'd' {
+            out.push("{}")
+            at = next + 1
+            continue
+        }
+        out.push(text[at..next])
+        at = next
+    }
+    out
+}
+
+@derive(Copy)
+pub struct LineOptions {
+    /// Also replaces the tags of strings that are not marked for it.
+    pub resolve_tags: bool = false
+    /// 0 is a string and not the lack of one.
+    pub allow_zero: bool = false
+    /// Puts the number before the text.
+    pub show_strref: bool = false
+}
+
+pub struct Line {
+    pub text: str
+    pub sound: gemrb.strings.ResRef
+    /// The sound is to be played with the text.
+    pub plays: bool
+}
+
+/// The strings of a game. Custom strings are only there while a game is loaded that supports them.
+pub struct Strings { priv tlk: Tlk, priv encoding: str, priv ends_with_line_feed: bool, pub custom: Option<CustomStrings> }
+
+/// The encoding is one that iconv knows.
+pub fn Strings.new(move tlk: Tlk, encoding: str) -> Strings {
+    // some games end each string with a line feed, and the second one tells
+    let ends_with_line_feed = false
+    if tlk.entry(1) is .Some(first) {
+        let size = first.text.len()
+        ends_with_line_feed = first.kind & HAS_TEXT != 0 && size > 0 && first.text[size - 1] == '\n'
+    }
+    Strings { tlk, encoding: encoding.clone(), ends_with_line_feed, custom: .None }
+}
+
+/// The string with this number. It is empty if there is none, or if it is malformed in the encoding of the game.
+pub fn Strings.line(strings: Strings, strref: u32, options: LineOptions) -> Line needs { gemrb.strings.Iconv, Tokens } {
+    let line = Line { text: "", sound: gemrb.strings.ResRef.new(""), plays: false }
+    let is_missing = strref == 0 && !options.allow_zero
+    let kind: u16 = 0
+    if !is_missing && strings.tlk.entry(strref) is .Some(entry) {
+        line.sound = entry.sound
+        kind = entry.kind
+        if kind & HAS_TEXT != 0 { line.text = strings.decode(entry.text) }
+        if !is_custom(strref) && entry.text.is_empty() { return line }
+    } else {
+        if !is_missing && !is_custom(strref) { return line }
+    }
+    if is_missing || is_custom(strref) {
+        kind = 0
+        line.text = ""
+        if strings.custom is .Some(custom) { line.text = strings.decode(custom.get(strref) ?? []) }
+    }
+    if options.resolve_tags || kind & HAS_TAGS != 0 { line.text = resolve_tags(line.text) }
+    line.plays = kind & HAS_SOUND != 0 && !line.sound.is_empty()
+    if options.show_strref { line.text = "$strref: ${line.text}" }
+    if strings.ends_with_line_feed { line.text = gemrb.strings.trim_end(line.text, "\n") }
+    line
+}
+
+priv fn is_custom(strref: u32) -> bool { strref >= ieStrRef.OVERRIDE_START || (strref >= ieStrRef.BIO_START && strref <= ieStrRef.BIO_END) }
+
+priv fn Strings.decode(strings: Strings, bytes: [u8]) -> str needs { gemrb.strings.Iconv } {
+    gemrb.strings.decode(bytes, strings.encoding) ?? ""
+}
+
+/// Changes or adds a custom string, see CustomStrings.update.
+/// `.None` if the game has no custom strings, or if its encoding does not have the characters: then nothing changes.
+pub fn Strings.update(mut strings: Strings, strref: u32, text: str) -> Option<u32> needs { gemrb.strings.Iconv } {
+    let bytes = gemrb.strings.encode(text, strings.encoding) ?? return .None
+    bytes.truncate(std.bytes.find_byte(bytes, 0, bytes.len(), 0))
+    let taken = std.mem.replace(mut strings.custom, .None)
+    let .Some(custom) = move taken else { return .None }
+    let result = custom.update(strref, bytes)
+    strings.custom = .Some(custom)
+    .Some(result)
+}

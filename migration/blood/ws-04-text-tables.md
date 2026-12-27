@@ -13,17 +13,23 @@
 
 ## Design notes
 
-- Tables are immutable after load: store in a `GameData` cache keyed by
-  `ResRef`, return views (`get_view`), never clones.
-- TLK: token substitution (`<CHARNAME>`, ...) needs game state; keep the parser
-  here and the substitution hook as a service implemented in WS-11.
+- Tables are immutable after load: `gemrb.formats.Tables` keeps them, keyed by
+  `ResRef`, and returns views (`get_view`), never clones. The rules that
+  `GameData` reads from tables are its methods.
+- TLK: token substitution (`<CHARNAME>`, ...) needs game state. The parser is
+  here, and WS-11 implements the service `Tokens` for the values.
+- Custom strings (`TlkOverride.cpp`) are kept in memory. WS-11 reads and writes the
+  TOH and TOT files.
+- `SpawnFile` has the names of variables. WS-11 looks up their values and spawns.
+- The C++ engine does not call this code, also not with `USE_BLOOD`.
 
 ## Tests
 
 `Test_2DAImporter` (12), `Test_IDSImporter` (8), `Test_INIImporter` (9).
 Add: TLK read from `demo/dialog.tlk` and `tests/minimal/dialog.tlk`; load every
-`.2da` under `gemrb/unhardcoded/` without error (all games).
+`.2da` under `gemrb/unhardcoded/` without error (all games). Vectors from the C++
+code for the files, random files, strings, rules, messages and spawn files.
 
 ## Split
 
-One person per format; GameData cache last.
+One person per format; the cache and the rules last.

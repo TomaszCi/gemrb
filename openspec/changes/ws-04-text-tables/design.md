@@ -76,6 +76,8 @@ More types of the tests:
 - `load_symbols`, `load_ini` and `translate_stat` are functions of the package. `Messages.new` borrows the table.
 - `parse` of `Table`, `Symbols` and `Ini` does the check for encrypted data itself, for the first two.
 - `Strings.line` does not fail: text that is malformed in its encoding is empty, as in C++.
+- `Strings.update` gives `.None` and changes nothing if the game has no custom strings, or if its encoding does not have the characters of the text.
+  It needs only `Iconv`, so the caller logs this.
 - A layer of `Tokens` gets the name of a tag without spaces and with at most 32 characters.
 
 If the implementation shows that Blood cannot express a signature as written, the smallest change is made and reported.

@@ -1,0 +1,357 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// The rules that GameData reads from tables. Without its table a rule has the value that the games without it need.
+namespace gemrb.formats
+
+/// Like load, but looks for a missing table only once, because rules are asked for all the time.
+priv fn Tables.rule(mut tables: Tables, name: str, silent: bool = true) -> Option<view Table> needs {
+    std.Log
+    gemrb.res.Resources
+} {
+    let key = gemrb.strings.ResRef.new(name)
+    if tables.absent.contains(key) { return .None }
+    if tables.load(name, silent).is_none() {
+        let _ = tables.absent.insert(key)
+        return .None
+    }
+    tables.tables.get_view(key)
+}
+
+/// A position from a number that can be negative, which is outside of every table.
+priv fn position(number: i32) -> u64 { if number < 0 { std.u64.MAX } else { number.to_u64() } }
+
+/// The name in a field, or an empty one for `*`.
+priv fn Table.res_ref(table: Table, row: u64, column: u64) -> gemrb.strings.ResRef {
+    let field = table.field(row, column)
+    if field == "*" { return gemrb.strings.ResRef.new("") }
+    gemrb.strings.ResRef.new(field)
+}
+
+/// The number of sounds of an item type.
+priv fn sound_count(table: Table, item_type: u64) -> u64 {
+    if item_type >= table.row_count() { return 0 }
+    for i in 0..table.field_count(0) { if table.field(item_type, i) == "*" { return i } }
+    table.field_count(0)
+}
+
+/// The animations `1A` to `4A` of PST have their sounds in the last four rows.
+pub fn Tables.item_sound(mut tables: Tables, item_type: u32, animation: str, column: u64) -> Option<gemrb.strings.ResRef> needs {
+    std.Log
+    gemrb.res.Resources
+} {
+    let .Some(table) = tables.rule("itemsnd", false) else { return .None }
+    let row = item_type.to_u64()
+    if column >= sound_count(table, row) { return .None }
+    if animation.len() > 1 && animation.byte(1) == 'A' {
+        let last = table.row_count() + digit_value(animation.byte(0))
+        if last < 5 { return .None }
+        row = last - 5
+        if column >= sound_count(table, row) { return .None }
+    }
+    .Some(gemrb.strings.ResRef.new(table.field(row, column)))
+}
+
+/// The number of sounds of an item type without the two that are not for swings.
+pub fn Tables.swing_count(mut tables: Tables, item_type: u32) -> i32 needs { std.Log, gemrb.res.Resources } {
+    let .Some(table) = tables.rule("itemsnd", false) else { return -2 }
+    sound_count(table, item_type.to_u64()).to_i32() - 2
+}
+
+pub fn Tables.racial_thac0_bonus(mut tables: Tables, proficiency: u32, race: str) -> i32 needs { std.Log, gemrb.res.Resources } {
+    let .Some(table) = tables.rule("racethac") else { return 0 }
+    table.int_named("$proficiency", race)
+}
+
+pub fn Tables.has_infravision(mut tables: Tables, race: str) -> bool needs { std.Log, gemrb.res.Resources } {
+    let .Some(table) = tables.rule("racedata") else { return false }
+    table.int_named(race, "HASINFRA") & 1 == 1
+}
+
+pub fn Tables.spell_ability_die(mut tables: Tables, class: u32, which: u64) -> i32 needs { std.Log, gemrb.res.Resources } {
+    let .Some(table) = tables.rule("clssplab") else { return 6 }
+    let row = class.to_u64()
+    table.int(if row < table.row_count() { row } else { 0 }, which)
+}
+
+pub fn Tables.trap_save_bonus(mut tables: Tables, level: i32, class: i32, rules_3ed: bool) -> i32 needs {
+    std.Log
+    gemrb.res.Resources
+} {
+    if !rules_3ed { return 0 }
+    let .Some(table) = tables.rule("trapsave") else { return 0 }
+    table.int(position(level - 1), position(class - 1))
+}
+
+/// The row is the name of the kit or class, and `.None` for traps that no actor made.
+pub fn Tables.trap_limit(mut tables: Tables, row: Option<str>) -> i32 needs { std.Log, gemrb.res.Resources } {
+    let .Some(name) = row else { return 6 }
+    // not the default of the table, which is 0 in the enhanced editions
+    let .Some(table) = tables.rule("traplimt") else { return 6 }
+    table.int_named(name, "LIMIT")
+}
+
+pub fn Tables.summoning_limit(mut tables: Tables, sex: u32) -> i32 needs { std.Log, gemrb.res.Resources } {
+    let .Some(table) = tables.rule("summlimt") else { return 6 }
+    let row = if sex == gemrb.ie.SEX_SUMMON || sex == gemrb.ie.SEX_SUMMON_DEMON {
+        0u64
+    } else {
+        if sex == gemrb.ie.SEX_BOTH { 1u64 } else { std.u64.MAX }
+    }
+    table.int(row, 0)
+}
+
+/// The colors of the GUI by their name, whose case counts.
+pub struct Colors { priv colors: Map<str, u32> }
+
+const RED: u32 = 0xFF0000FF
+
+/// A color as red, green, blue and alpha from the highest byte, or red if it is missing.
+pub fn Colors.get(colors: Colors, name: str) -> u32 { colors.colors.lookup(name) ?? RED }
+
+pub fn Colors.set(mut colors: Colors, name: str, color: u32) { colors.colors.insert(name.clone(), color) }
+
+pub fn Tables.colors(mut tables: Tables) -> Colors needs { std.Log, gemrb.res.Resources } {
+    let colors = Colors { colors: Map.new() }
+    if tables.rule("colors") is .Some(table) {
+        for row in 0..table.row_count() { colors.colors.insert(table.row_name(row).to_owned(), table.uint(row, 0)) }
+    }
+    colors
+}
+
+/// Twice the bonus. Negative fields are halves: -1 is one half, and -3 is three halves.
+@overflow(wrap)
+pub fn Tables.weapon_style_apr_bonus(mut tables: Tables, row: i32, column: i32) -> i32 needs { std.Log, gemrb.res.Resources } {
+    let .Some(table) = tables.rule("wspatck") else { return 0 }
+    let columns = table.field_count(0)
+    if row < 0 || column < 0 || columns == 0 { return 0 }
+    let bonus = table.int(std.num.min(row.to_u64(), table.row_count() - 1), std.num.min(column.to_u64(), columns - 1))
+    if bonus < 0 { -2 * bonus - 1 } else { bonus * 2 }
+}
+
+@derive(Copy, Eq, Show)
+pub enum WeaponStyle { None, TwoHanded, SingleWeapon, SwordAndShield, TwoWeapons }
+
+@derive(Copy, Eq, Show)
+pub enum StyleBonus { DamageRight, DamageLeft, THAC0Left, THAC0Right, ACBase, ACMissile, Speed, CriticalRoll }
+
+pub fn Tables.weapon_style_bonus(mut tables: Tables, style: WeaponStyle, stars: u64, bonus: StyleBonus) -> i32 needs {
+    std.Log
+    gemrb.res.Resources
+} {
+    let name = match style {
+        .None => return 0,
+        .TwoHanded => "TWOHANDED",
+        .SingleWeapon => "SINGLEWEAPON",
+        .SwordAndShield => "SWORDANDSHIELD",
+        .TwoWeapons => "TWOWEAPON",
+    }
+    let column = match bonus {
+        .DamageRight => "DAMAGE_RIGHT",
+        .DamageLeft => "DAMAGE_LEFT",
+        // the names are exchanged, as in C++
+        .THAC0Left => "THAC0_RIGHT",
+        .THAC0Right => "THAC0_LEFT",
+        .ACBase => "AC_BASE",
+        .ACMissile => "AC_MISSILE",
+        .Speed => "SPEED",
+        .CriticalRoll => "CRITICALROLL",
+    }
+    let .Some(table) = tables.rule("stylbonu") else { return 0 }
+    table.int_named("$name-$stars", column)
+}
+
+/// More stars than the table has count as its last row.
+pub fn Tables.weapon_special_bonus(mut tables: Tables, bonus_type: u64, stars: u64) -> i32 needs { std.Log, gemrb.res.Resources } {
+    let .Some(table) = tables.rule("wspecial") else { return 0 }
+    let rows = table.row_count()
+    table.int(if stars >= rows && rows > 0 { rows - 1 } else { stars }, bonus_type)
+}
+
+/// The names in the first column of a table, which are empty for `*`.
+pub fn Tables.res_refs(mut tables: Tables, name: str) -> Option<Vec<gemrb.strings.ResRef>> needs { std.Log, gemrb.res.Resources } {
+    let .Some(table) = tables.load(name) else {
+        gemrb.log.error("GameData", "Cannot find $name.2da.")
+        return .None
+    }
+    .Some([table.res_ref(row, 0) for row in 0..table.row_count()])
+}
+
+/// The number of a stat from its name in `stats.ids`, or from a number as text.
+pub fn translate_stat(symbols: Symbols, name: str) -> u32 needs { std.Log } {
+    if parse_uint(name) is .Some(number) { return number }
+    let .Some(stat) = symbols.value(name) else {
+        gemrb.log.warning("Core", "Cannot translate symbol: $name")
+        return std.u32.MAX
+    }
+    to_bits(stat)
+}
+
+/// The creatures that a spell cannot affect. The relation is one of `gemrb.ie.DiffMode`.
+@derive(Copy)
+pub struct SpellProtection { pub stat: u16, pub value: u32, pub relation: i32 }
+
+pub fn Tables.spell_protections(mut tables: Tables, symbols: Symbols) -> Vec<SpellProtection> needs { std.Log, gemrb.res.Resources } {
+    let .Some(table) = tables.rule("splprot", false) else { return [] }
+    [
+        SpellProtection {
+            stat: (translate_stat(symbols, table.field(row, 0)) & 0xFFFF).to_u16(),
+            value: table.uint(row, 1),
+            relation: std.num.min(table.uint(row, 2), 0xFFFF).to_i32(),
+        } for row in 0..table.row_count()
+    ]
+}
+
+/// How a stat decides who can use an item: the column of the table with the stat, that with the bit, and the field of the item.
+@derive(Copy)
+pub struct ItemUse { pub table: gemrb.strings.ResRef, pub stat: u32, pub mcol: u32, pub vcol: u32, pub which: u32 }
+
+pub fn Tables.item_uses(mut tables: Tables, symbols: Symbols) -> Vec<ItemUse> needs { std.Log, gemrb.res.Resources } {
+    let .Some(table) = tables.rule("itemuse", false) else { return [] }
+    [
+        ItemUse {
+            table: gemrb.strings.ResRef.new(table.field(row, 1)),
+            stat: translate_stat(symbols, table.field(row, 0)) & 0xFF,
+            mcol: std.num.min(table.uint(row, 2), 0xFF),
+            vcol: std.num.min(table.uint(row, 3), 0xFF),
+            which: if table.uint(row, 4) == 1 { 1 } else { 0 },
+        } for row in 0..table.row_count()
+    ]
+}
+
+/// The reputation is ten times the one that the player sees.
+pub fn Tables.reputation_mod(mut tables: Tables, reputation: i32, column: u64) -> i32 needs { std.Log, gemrb.res.Resources } {
+    let .Some(table) = tables.rule("reputati") else { return 0 }
+    table.int(std.num.clamp(reputation / 10 - 1, 0, 19).to_u64(), column)
+}
+
+/// The entry of a sub-area on the world map of PST.
+pub fn Tables.area_alias(mut tables: Tables, name: str) -> Option<u32> needs { std.Log, gemrb.res.Resources } {
+    let .Some(table) = tables.rule("wmaplay") else { return .None }
+    let area = gemrb.strings.ResRef.new(name)
+    for row in 0..table.row_count() {
+        if gemrb.strings.ResRef.new(table.row_name(row)) == area {
+            let entry = table.uint(row, 0)
+            // -1 stands for none, as in C++
+            return if entry == std.u32.MAX { .None } else { .Some(entry) }
+        }
+    }
+    .None
+}
+
+@derive(Copy)
+pub struct SpecialSpell { pub name: gemrb.strings.ResRef, pub flags: i32, pub amount: i32, pub bonus_limit: i32 }
+
+pub fn Tables.special_spells(mut tables: Tables) -> Vec<SpecialSpell> needs { std.Log, gemrb.res.Resources } {
+    let .Some(table) = tables.rule("splspec", false) else { return [] }
+    [
+        SpecialSpell {
+            name: gemrb.strings.ResRef.new(table.row_name(row)),
+            flags: table.int(row, 0),
+            amount: table.int(row, 1),
+            bonus_limit: table.int(row, 2),
+        } for row in 0..table.row_count()
+    ]
+}
+
+/// The flags of a spell in `splspec.2da`, 0 for others.
+pub fn Tables.special_spell(mut tables: Tables, name: str) -> i32 needs { std.Log, gemrb.res.Resources } {
+    let .Some(table) = tables.rule("splspec", false) else { return 0 }
+    let spell = gemrb.strings.ResRef.new(name)
+    for row in 0..table.row_count() {
+        if gemrb.strings.ResRef.new(table.row_name(row)) == spell { return table.int(row, 0) }
+    }
+    0
+}
+
+@derive(Copy)
+pub struct SurgeSpell { pub spell: gemrb.strings.ResRef, pub message: u32 }
+
+pub fn Tables.surge_spell(mut tables: Tables, index: u64) -> Option<SurgeSpell> needs { std.Log, gemrb.res.Resources } {
+    let .Some(table) = tables.rule("wildmag", false) else { return .None }
+    if index >= table.row_count() { return .None }
+    .Some(SurgeSpell { spell: gemrb.strings.ResRef.new(table.field(index, 0)), message: table.uint(index, 1) })
+}
+
+/// The item for attacks without a weapon. The enhanced editions have their own table, only for monks.
+pub fn Tables.fist(mut tables: Tables, class: i32, level: i32, ee_effects: bool) -> gemrb.strings.ResRef needs {
+    std.Log
+    gemrb.res.Resources
+} {
+    if tables.rule("fistweap") is .Some(table) {
+        // the last column is for all higher levels
+        let column = std.num.min(level, table.field_count(0).to_i32() - 1)
+        return gemrb.strings.ResRef.new(table.field(table.row_index("$class") ?? std.u64.MAX, position(column)))
+    }
+    if ee_effects && class == 20 && tables.rule("monkfist") is .Some(table) {
+        return gemrb.strings.ResRef.new(table.field_named("$level", "RESREF"))
+    }
+    gemrb.strings.ResRef.new("FIST")
+}
+
+/// The bonus of a monk of this level. The names are only for type 0, the attacks per round.
+pub fn Tables.monk_bonus(mut tables: Tables, bonus_type: i32, level: i32, class_name: str, kit_name: str) -> i32 needs {
+    std.Log
+    gemrb.res.Resources
+} {
+    if level == 0 { return 0 }
+    let .Some(table) = tables.rule("monkbon") else { return 0 }
+    if bonus_type != 0 {
+        // the last column is for all higher levels
+        let column = std.num.min(level, table.field_count(0).to_i32()) - 1
+        return table.int(position(bonus_type), position(column))
+    }
+    let .Some(divisors) = tables.rule("clswpbon") else { return 0 }
+    let divisor = divisors.int_named(class_name, "UNARMED_DIVISOR").to_i64() + divisors.int_named(kit_name, "UNARMED_DIVISOR").to_i64()
+    if divisor == 0 { 0 } else { std.num.min(6, level.to_i64() / divisor).to_i32() }
+}
+
+/// The additional spells of each level. Rows above the highest ability do not count.
+pub fn Tables.bonus_spells(mut tables: Tables, ability: i32, highest_ability: i32, rules_3ed: bool) -> Vec<i32> needs {
+    std.Log
+    gemrb.res.Resources
+} {
+    let none: Vec<i32> = Vec.filled(9, 0)
+    if ability < 1 || ability > highest_ability { return none }
+    let .Some(table) = tables.rule(if rules_3ed { "mxsplbon" } else { "mxsplwis" }, false) else { return none }
+    let row = table.row_count()
+    while row > 0 {
+        row -= 1
+        if parse_decimal(table.row_name(row)) == ability { return [table.int(row, i) for i in 0..table.field_count(0)] }
+    }
+    []
+}
+
+pub fn Tables.item_animation(mut tables: Tables, name: str) -> u8 needs { std.Log, gemrb.res.Resources } {
+    let .Some(table) = tables.rule("itemanim", false) else { return 0 }
+    let item = gemrb.strings.ResRef.new(name)
+    let row = table.row_count()
+    while row > 0 {
+        row -= 1
+        if gemrb.strings.ResRef.new(table.row_name(row)) == item { return std.num.min(table.uint(row, 0), 255).to_u8() }
+    }
+    0
+}
+
+pub fn Tables.misc_rule(mut tables: Tables, name: str) -> i32 needs { std.Log, gemrb.res.Resources } {
+    let .Some(table) = tables.rule("miscrule") else { return 0 }
+    table.int_named(name, "VALUE")
+}
+
+/// A detail of the verbal constants.
+pub fn Tables.vb_data(mut tables: Tables, name: str) -> i32 needs { std.Log, gemrb.res.Resources } {
+    let .Some(table) = tables.rule("vcdetail") else { return 0 }
+    table.int_named(name, "VALUE")
+}
+
+pub fn Tables.difficulty_mod(mut tables: Tables, modifier: u64, difficulty: u64) -> i32 needs { std.Log, gemrb.res.Resources } {
+    let .Some(table) = tables.rule("difflvls", false) else { return 0 }
+    table.int(modifier, difficulty)
+}
+
+/// Levels above the last column have its bonus.
+pub fn Tables.xp_bonus(mut tables: Tables, bonus_type: u64, level: i32) -> i32 needs { std.Log, gemrb.res.Resources } {
+    let .Some(table) = tables.rule("xpbonus", false) else { return 0 }
+    table.int(bonus_type, position(std.num.min(level, table.field_count(0).to_i32()) - 1))
+}
