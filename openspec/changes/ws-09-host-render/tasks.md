@@ -16,7 +16,7 @@
 
 ## 3. Review
 
-- [ ] 3.1 Address findings from both review rounds (user limit of two)
+- [x] 3.1 Address findings from both review rounds (user limit of two)
 
 ## 4. User verification
 

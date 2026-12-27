@@ -161,30 +161,64 @@ test "T409 mirroring sprites without a palette" {
     }
 }
 
-test "T408 blending rows of any length" {
-    let inputs = gemrb.testkit.Inputs.new(911)
-    for width in 1i32..=17 {
-        let pixels: Vec<u8> = []
-        for _ in 0..width * 8 * 4 { pixels.push(inputs.pick(0, 255).to_u8()) }
-        let sprite = gemrb.image.Sprite.rgba(gemrb.geom.Region.new(0, 0, width, 8), move pixels)
-        // the target is transparent in part too
-        let surface = Surface.new(gemrb.geom.Size { w: width, h: 8 })
-        let before = Surface.new(gemrb.geom.Size { w: width, h: 8 })
-        for y in 0i32..8 {
-            for x in 0i32..width {
-                let r = inputs.pick(0, 255).to_u8()
-                let g = inputs.pick(0, 255).to_u8()
-                let b = inputs.pick(0, 255).to_u8()
-                let c = gemrb.image.Color { r, g, b, a: inputs.pick(0, 255).to_u8() }
-                surface.point(spot(x, y), c)
-                before.point(spot(x, y), c)
-            }
+/// Pixels with any alpha.
+priv fn random_target(seed: u64, w: i32, h: i32) -> Surface {
+    let surface = Surface.new(gemrb.geom.Size { w, h })
+    let inputs = gemrb.testkit.Inputs.new(seed)
+    for y in 0..h {
+        for x in 0..w {
+            let r = inputs.pick(0, 255).to_u8()
+            let g = inputs.pick(0, 255).to_u8()
+            let b = inputs.pick(0, 255).to_u8()
+            surface.point(spot(x, y), gemrb.image.Color { r, g, b, a: inputs.pick(0, 255).to_u8() })
         }
-        surface.draw(sprite, spot(0, 0), BLENDED)
-        for y in 0i32..8 {
-            for x in 0i32..width {
-                let at = spot(x, y)
-                std.test.assert_eq("$width at $x,$y", surface.pixel(at), gemrb.image.blend(sprite.pixel(at), before.pixel(at), true))
+    }
+    surface
+}
+
+/// What a blend mode makes of one pixel, for the modes that `gemrb.image` does not have.
+priv fn blended_pixel(mode: u32, s: gemrb.image.Color, d: gemrb.image.Color) -> gemrb.image.Color {
+    let out = d
+    let alpha = s.a.to_u32()
+    for (src, dst, channel) in [(s.r.to_u32(), d.r.to_u32(), 0u64), (s.g.to_u32(), d.g.to_u32(), 1), (s.b.to_u32(), d.b.to_u32(), 2)] {
+        let value = if mode == ADD {
+            dst + src * alpha / 255
+        } else if mode == MOD {
+            src * dst / 255
+        } else {
+            dst * (src + 255 - alpha) / 255
+        }
+        let v = std.num.min(value, 255).to_u8()
+        if channel == 0 { out.r = v } else if channel == 1 { out.g = v } else { out.b = v }
+    }
+    out
+}
+
+test "T408 blending rows of any length" {
+    for mode in [BLENDED, ADD, MOD, MUL, SRC, DST, ONE_MINUS_DST] {
+        for width in 1i32..=17 {
+            let sprite = random_target(911 + width.to_u64(), width, 8).sprite(gemrb.geom.Region.new(0, 0, width, 8))
+            // the target is transparent in part too
+            let surface = random_target(940, width, 8)
+            let before = random_target(940, width, 8)
+            surface.draw(sprite, spot(0, 0), mode)
+            for y in 0i32..8 {
+                for x in 0i32..width {
+                    let src = sprite.pixel(spot(x, y))
+                    let dst = before.pixel(spot(x, y))
+                    let want = if mode == BLENDED {
+                        gemrb.image.blend(src, dst, true)
+                    } else if mode == SRC {
+                        gemrb.image.blend_src(src, dst)
+                    } else if mode == DST {
+                        gemrb.image.blend_dst(src, dst)
+                    } else if mode == ONE_MINUS_DST {
+                        gemrb.image.blend_one_minus_dst(src, dst)
+                    } else {
+                        blended_pixel(mode, src, dst)
+                    }
+                    std.test.assert_eq("mode $mode, width $width at $x,$y", surface.pixel(spot(x, y)), want)
+                }
             }
         }
     }
@@ -288,6 +322,35 @@ test "T411 stencils with blend modes that ignore the alpha" {
                             }
                         }
                     }
+                }
+            }
+        }
+    }
+}
+
+test "T411 stencils mix with what is under the sprite" {
+    let sprite = random_target(941, 11, 6).sprite(gemrb.geom.Region.new(0, 0, 11, 6))
+    // the red channel has any value, and there are 5 columns and 3 rows from 6,2 on
+    let stencil = random_target(942, 5, 3)
+    let before = random_target(943, 16, 9)
+    for mode in [MOD, SRC, DST, ONE_MINUS_DST] {
+        let whole = random_target(943, 16, 9)
+        whole.draw(sprite, spot(3, 1), mode)
+        assert whole.pixels() != before.pixels()
+        let surface = random_target(943, 16, 9)
+        surface.draw_masked(sprite, spot(3, 1), mode | STENCIL_RED, WHITE_PIXEL, stencil, spot(6, 2))
+        for y in 0i32..9 {
+            for x in 0i32..16 {
+                // 0 outside of the stencil
+                let hidden = stencil.pixel(spot(x - 6, y - 2)).r.to_i32()
+                let got = surface.pixel(spot(x, y))
+                let shown = whole.pixel(spot(x, y))
+                let under = before.pixel(spot(x, y))
+                for (g, a, b) in [(got.r, shown.r, under.r), (got.g, shown.g, under.g), (got.b, shown.b, under.b), (got.a, shown.a, under.a)] {
+                    let want = (a.to_i32() * (255 - hidden) + b.to_i32() * hidden) / 255
+                    // only a mixture is rounded
+                    let allowed: i32 = if hidden == 0 || hidden == 255 { 0 } else { 2 }
+                    std.test.assert_eq("mode $mode, stencil $hidden at $x,$y: $g is near $want", (g.to_i32() - want).abs() <= allowed, true)
                 }
             }
         }

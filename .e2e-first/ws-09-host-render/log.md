@@ -10,3 +10,4 @@
 2026-12-27 fixes for review 1: blood/check.sh green (465 of 465), host_e2e and vectors_e2e green; reviewer started for round 2 of 2
 2026-12-27 decision: the user approved pushing WS-09 and merging it into blood-migration once it is done
 2026-12-27 review 2: 12 of 12 findings of round 1 settled, 7 new ones, all low; 1 and 6 to the implementation coder, 2 to 4 to the test coder, 5 and 7 accepted
+2026-12-27 review 2 closed: fixes and tests in, 63 of 63 host tests; blood/check.sh full started

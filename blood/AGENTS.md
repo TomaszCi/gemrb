@@ -412,8 +412,8 @@ and a package that uses it writes `Dep { name: "gemrb.host", caps: [.Env, .Fs], 
   `Delivery` also tells if the mouse is to be captured or the text input is to end: the caller asks `Host` for it.
   `Host.poll` reads all events at once, so it already ends the text input at a press, a finger or a redraw, for the keys behind them.
 - `fog_shapes` says what the fog covers, and `Surface.draw_fog` draws it.
-- All blend modes are done for 8 pixels at once. A sprite of 1920 by 1080 takes about 2 ms with `BLENDED`, 3 with `ADD`, `MUL` and `MOD`, and
-  4 with `SRC`, `DST` and `ONE_MINUS_DST`.
+- All blend modes are done for 8 pixels at once. A sprite of 1920 by 1080 takes 2 to 3 ms with `BLENDED`, about 5 with `ADD`,
+  `MUL` and `MOD`, and about 6 with `SRC`, `DST` and `ONE_MINUS_DST`, measured with `blood test --release`. It depends on the machine.
 - Tests need no display: set `SDL_VIDEODRIVER` to `dummy` with `Sdl.set_env` before `Window.open`, and send input with
   `Sdl.push_event`. `Window.shown` gives what the window shows.
 
