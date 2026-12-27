@@ -281,4 +281,4 @@ An animation holds sprite numbers, so keep its BAM or tile set for drawing.
 | D64 | image sizes depend on available memory | BMP, PNG, MOS, PLT and PVRZ are limited to 32 million pixels each, BAM to 67,108,864 pixels across all frames, and decompressed game data to 256 MiB per file |
 | D65 | libpng can read some defective PNG files with a warning | the decoder rejects a damaged or misplaced `tRNS`, surplus image data and files with more than 4096 chunks |
 | D66 | a TIS with PVRZ pages can have tiles of any size | only 64 by 64 is accepted, the size of all tiles in the games |
-| D67 | a BMP whose data offset lies inside of its header or color table takes these bytes as pixels | it is refused if the offset lies inside of the header |
+| D67 | a BMP whose data offset lies inside of its header or color table takes these bytes as pixels | it is refused if the offset lies inside of the header; inside of the color table, the colors from the offset on are opaque black |

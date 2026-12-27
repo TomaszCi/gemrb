@@ -15,7 +15,7 @@
 
 ## 3. Review
 
-- [ ] 3.1 Review without open findings, at most 3 rounds
+- [x] 3.1 Review without open findings, at most 3 rounds
 
 ## 4. User verification
 
