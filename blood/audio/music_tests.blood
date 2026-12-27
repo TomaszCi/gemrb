@@ -1,0 +1,391 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace gemrb.audio
+
+priv const LISTS: [str; 8] = ["ending", "loop", "missing", "mx0000", "mx9000", "one", "spaces", "tags"]
+
+test "T322 playlists equal C++" {
+    provide { std.sys.Host } {
+        let lines: Vec<str> = []
+        let paths = ["gemrb/tests/resources/audio/music/$name.mus" for name in LISTS]
+        paths.push("demo/music/mx0100.mus")
+        paths.push("demo/music/theme.mus")
+        for path in paths {
+            let list = Playlist.parse(std.sys.Fs.read(path)?)
+            lines.push("${gemrb.streams.file_name(path).replace(".mus", "")} 1")
+            lines.push("'${list.name}'")
+            for e in list.entries { lines.push("'${e.file}' '${e.next}' '${e.tag}' '${e.end}'") }
+        }
+        assert lines == gemrb.testkit.section_lines("audio.txt", "playlists")?
+    }
+}
+
+test "T323 damaged playlists" {
+    provide { std.sys.Host } {
+        for (name, count) in [("empty", 0u64), ("name_only", 0), ("negative", 0), ("zero", 0), ("many", 2), ("text", 0), ("long", 2), ("bytes", 1), ("counted", 2)] {
+            let list = Playlist.parse(audio_bytes("music_bad/$name.mus")?)
+            std.test.assert_eq(name, list.entries.len(), count)
+        }
+        let long = Playlist.parse(audio_bytes("music_bad/long.mus")?)
+        let e = long.entries[0].clone()
+        assert e.file == "aaaaaaaaa" && e.tag == "bbbbbbbbb" && e.next == "ccccccccc" && e.end == "ddddddddd"
+        assert Playlist.parse(audio_bytes("music_bad/bytes.mus")?).entries[0].file.contains("\u{FFFD}")
+    }
+}
+
+test "T324 order equals C++" {
+    provide { std.sys.Host, std.Log.Null } {
+        let v = gemrb.testkit.Vectors.new(60)
+        for name in LISTS {
+            for action in 0..4 {
+                for at in [0u64, 1, 5] {
+                    v.line("$name $action $at")
+                    let s = Sequence.new("gemrb/tests/resources/audio/music")
+                    assert s.switch_to("$name.mus", true)
+                    v.line(cue_line(mut s))
+                    for step in 0..20 {
+                        if step == at {
+                            match action {
+                                0 => s.end(),
+                                1 => s.end_now(),
+                                _ => { let _ = s.switch_to("tags.mus", action == 3) }
+                            }
+                            v.line(cue_line(mut s))
+                        }
+                        s.next()
+                        v.line(cue_line(mut s))
+                    }
+                }
+            }
+        }
+        v.assert_equal("audio.txt", "music")?
+        let s = Sequence.new("gemrb/tests/resources/audio/music")
+        assert !s.switch_to("nothing.mus", false) && !s.switch_to("*", false) && !s.is_playing()
+        assert s.switch_to("TAGS.mus", false) && s.is_playing() && s.is_current("tags.mus") && !s.is_current("one.mus")
+    }
+}
+
+priv fn cue_line(mut s: Sequence) -> str {
+    let line = flag(s.is_playing())
+    for cue in s.take_cues() {
+        match cue {
+            .Load(path) => line.push(" load $path"),
+            .Stop => line.push(" stop"),
+        }
+    }
+    line
+}
+
+/// A WAV file with one channel, whose samples count up from `first`.
+priv fn counting(first: i16, count: u64, rate: u32) -> Vec<u8> {
+    let out = silence(count).clone()
+    out = with_number(with_number(out, 24, rate, 4), 28, rate * 2, 4)
+    for i in 0..count { out = put_sample(move out, 44 + 2 * i, first + i.to_i16()) }
+    out
+}
+
+priv fn put_sample(move bytes: Vec<u8>, at: u64, value: i16) -> Vec<u8> {
+    let bits = (value.to_i32() + 0x10000) & 0xffff
+    bytes[at] = (bits & 0xff).to_u8()
+    bytes[at + 1] = (bits >> 8).to_u8()
+    bytes
+}
+
+/// A folder with the list "x", which plays the pieces A and B again and again, and "gone", whose piece is missing.
+/// "long" has one piece of 3 s, and "soft" a piece of 3 s that asks for the piece Z at the end of the music.
+/// "mixed" is like "soft", but its piece Z has another format, and 2 s.
+priv fn music_folder() -> std.r#test.TempDir needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let t = std.r#test.TempDir.with_prefix("gemrb")?
+    errdefer std.r#test.TempDir.close_quiet(move t)
+    std.sys.Fs.make_dir_all(t.join("x")?)?
+    std.sys.Fs.write(t.join("x.mus")?, b"x\n2\nA\nB\n".to_vec())?
+    std.sys.Fs.write(t.join("gone.mus")?, b"gone\n1\nA\n".to_vec())?
+    std.sys.Fs.make_dir_all(t.join("long")?)?
+    std.sys.Fs.write(t.join("long.mus")?, b"long\n1\nA\n".to_vec())?
+    std.sys.Fs.write(t.join("long/longA.wav")?, counting(0, 6000, 2000))?
+    std.sys.Fs.make_dir_all(t.join("soft")?)?
+    std.sys.Fs.write(t.join("soft.mus")?, b"soft\n1\nA @TAG Z\n".to_vec())?
+    std.sys.Fs.write(t.join("soft/softA.wav")?, counting(0, 6000, 2000))?
+    std.sys.Fs.write(t.join("soft/softZ.wav")?, counting(7000, 500, 2000))?
+    std.sys.Fs.make_dir_all(t.join("mixed")?)?
+    std.sys.Fs.write(t.join("mixed.mus")?, b"mixed\n1\nA @TAG Z\n".to_vec())?
+    std.sys.Fs.write(t.join("mixed/mixedA.wav")?, counting(0, 6000, 2000))?
+    std.sys.Fs.write(t.join("mixed/mixedZ.wav")?, counting(7000, 8000, 4000))?
+    std.sys.Fs.write(t.join("x/xA.acm")?, counting(0, 2000, 2000))?
+    std.sys.Fs.write(t.join("x/xB.wav")?, counting(5000, 4000, 4000))?
+    t
+}
+
+test "T325 pieces without a gap" {
+    provide { std.sys.Host, Vorbis } {
+        let t = music_folder()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        provide { std.sys.Clock.Test, Recorded, std.Log.Null } {
+            let music = Music.open(t.path(), 100)
+            defer Music.close(move music)
+            assert music.switch_to("x.mus", false) && music.is_playing()
+            music.step()
+            assert Recording.parts() == [(250, 1, 2000) for _ in 0..8]
+            music.step()
+            assert Recording.parts().len() == 8
+            // the parts of the second piece have to wait until the first one was played
+            for _ in 0..60 {
+                if Recording.parts().len() > 8 { break }
+                Recording.play_parts(1)
+                music.step()
+            }
+            // it also begins with 8 parts in advance
+            music.step()
+            std.test.assert_eq("parts in advance", Recording.parts().len(), 16)
+            let fed = Recording.fed()
+            std.test.assert_eq("samples of both pieces", fed.len() >= 6000, true)
+            if fed.len() < 6000 { return }
+            for i in 0..2000 { assert fed[i] == i.to_i16() }
+            for i in 0..4000 { assert fed[2000 + i] == 5000 + i.to_i16() }
+            let formats: Vec<(u64, u8, u32)> = [(250, 1, 2000) for _ in 0..8]
+            for _ in 0..8 { formats.push((500, 1, 4000)) }
+            assert Recording.parts()[0..16].to_vec() == formats
+        }
+        // a piece with more than 8 parts
+        provide { std.sys.Clock.Test, Recorded, std.Log.Null } {
+            let music = Music.open(t.path(), 100)
+            defer Music.close(move music)
+            assert music.switch_to("long.mus", false)
+            music.step()
+            for count in 8..24 {
+                assert Recording.parts().len() == count
+                music.step()
+                assert Recording.parts().len() == count
+                Recording.play_parts(1)
+                music.step()
+            }
+            assert Recording.fed()[0..6000].to_vec() == [i.to_i16() for i in 0..6000]
+        }
+        // the end of the music does not cut the piece that plays
+        provide { std.sys.Clock.Test, Recorded, std.Log.Null } {
+            let music = Music.open(t.path(), 100)
+            defer Music.close(move music)
+            assert music.switch_to("soft.mus", false)
+            music.step()
+            assert Recording.fed().len() == 2000
+            music.end()
+            for _ in 0..60 {
+                Recording.play_parts(1)
+                music.step()
+            }
+            let want: Vec<i16> = [i.to_i16() for i in 0..6000]
+            for i in 0..500 { want.push(7000 + i.to_i16()) }
+            assert Recording.fed() == want && !music.is_playing()
+        }
+        // the last piece has another format, and still begins with at least 8 parts in advance
+        provide { std.sys.Clock.Test, Recorded, std.Log.Null } {
+            let music = Music.open(t.path(), 100)
+            defer Music.close(move music)
+            assert music.switch_to("mixed.mus", false)
+            music.step()
+            music.end()
+            for _ in 0..60 {
+                if Recording.fed().len() > 6000 { break }
+                Recording.play_parts(1)
+                music.step()
+            }
+            music.step()
+            std.test.assert_eq("parts in advance of the last piece", Recording.fed().len() >= 6000 + 8 * 500, true)
+            for _ in 0..30 {
+                Recording.play_parts(1)
+                music.step()
+            }
+            let want: Vec<i16> = [i.to_i16() for i in 0..6000]
+            for i in 0..8000 { want.push(7000 + i.to_i16()) }
+            assert Recording.fed() == want && !music.is_playing()
+        }
+    }
+}
+
+/// Plays the list "x" until the first piece is fed and a part of the second one waits, as it has another format.
+priv fn start_waiting(mut music: Music) needs { AudioBackend, Recording, std.Log, std.sys.Fs, std.test.Asserts, Vorbis } {
+    assert music.switch_to("x.mus", false)
+    music.step()
+    Recording.play_parts(1)
+    music.step()
+    assert Recording.fed().len() == 2000
+}
+
+test "T326 pause, volume and missing pieces" {
+    provide { std.sys.Host, Vorbis } {
+        let t = music_folder()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        provide { std.sys.Clock.Test, Recorded, std.Log.Null } {
+            let music = Music.open(t.path(), 100)
+            defer Music.close(move music)
+            music.step()
+            assert Recording.parts().is_empty()
+            assert music.switch_to("x.mus", false)
+            music.step()
+            let _ = Recording.take()
+            music.pause()
+            music.step()
+            assert Recording.take() == ["pause", "stream volume 100 100"]
+            music.volume = 30
+            music.resume()
+            // the second piece has another format, so the first one has to end
+            Recording.play_parts(8)
+            music.step()
+            assert Recording.take() == ["resume", "stream volume 30 100", "feed 500"]
+            music.end_now()
+            music.step()
+            assert Recording.take() == ["stop stream"] && !music.is_playing()
+            assert music.switch_to("gone.mus", false)
+            music.step()
+            assert Recording.take() == ["stop stream"] && music.is_playing()
+            assert !music.switch_to("nothing.mus", true) && !music.is_playing()
+        }
+        // the second piece waits for the end of the first one, but is not fed during a pause
+        provide { std.sys.Clock.Test, Recorded, std.Log.Null } {
+            let music = Music.open(t.path(), 100)
+            defer Music.close(move music)
+            start_waiting(mut music)
+            music.pause()
+            Recording.play_parts(8)
+            for _ in 0..3 { music.step() }
+            assert Recording.fed().len() == 2000
+            music.resume()
+            music.step()
+            assert Recording.fed().len() > 2000 && Recording.fed()[2000] == 5000
+        }
+        // nothing of the piece that waits is heard after a stop, or after a missing piece
+        for change in ["stop", "gone.mus"] {
+            provide { std.sys.Clock.Test, Recorded, std.Log.Null } {
+                let music = Music.open(t.path(), 100)
+                defer Music.close(move music)
+                start_waiting(mut music)
+                if change == "stop" { music.end_now() } else { assert music.switch_to(change, true) }
+                music.step()
+                assert music.switch_to("long.mus", true)
+                music.step()
+                let fed = Recording.fed()
+                std.test.assert_eq("samples after $change", fed[2000..fed.len()].to_vec() == [i.to_i16() for i in 0..2000], true)
+            }
+        }
+        // nothing is decoded if nobody can hear it
+        provide { std.sys.Clock.Test, Recorded, std.Log.Null } {
+            Recording.set_silent(true)
+            let music = Music.open(t.path(), 100)
+            defer Music.close(move music)
+            assert music.switch_to("x.mus", false)
+            for _ in 0..3 { music.step() }
+            assert Recording.take() == ["stop stream"] && music.is_playing()
+        }
+    }
+}
+
+test "T327 music in a task" {
+    provide { std.sys.Host, Vorbis, Al, std.tasks.PoolTasks, std.Log.Null } {
+        let t = music_folder()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        // demo/ has no pieces for its lists
+        std.sys.Fs.write(t.join("theme.mus")?, std.sys.Fs.read("demo/music/theme.mus")?)?
+        std.sys.Fs.make_dir_all(t.join("THEME")?)?
+        std.sys.Fs.write(t.join("THEME/THEMEA.wav")?, tone_file(22050, 440))?
+        let device = Device.loopback(22050)?
+        provide { AudioBackend.OpenAl(device) } {
+            let music = std.sync.Mutex.new(Music.open(t.path(), 100))
+            defer close_shared(move music)
+            let cancelled: u64 = 0
+            scope {
+                let token = std.tasks.scope_token()
+                let task = fork { run_music(music) }
+                assert !music.with { mut m => m.is_playing() }
+                assert music.with { mut m => m.switch_to("theme.mus", false) }
+                assert becomes_loud(device)
+                assert music.with { mut m => m.is_playing() && m.is_current("theme.mus") }
+                assert music.with { mut m => m.switch_to("gone.mus", true) }
+                assert becomes_silent(device)
+                assert music.with { mut m => m.is_playing() && m.is_current("gone.mus") }
+                cancelled = std.sys.Clock.now()
+                token.cancel()
+                let _ = std.tasks.Task.join(move task)
+            }
+            assert std.sys.Clock.now() - cancelled < 1000000000
+        }
+    }
+}
+
+/// What is heard in these samples: nothing, or a tone below or above 1000 Hz.
+@derive(Copy)
+priv enum Heard { Nothing, Low, High }
+
+priv fn heard_in(samples: [i16], rate: u32) -> Heard {
+    if loudness(samples) < 100 { return .Nothing }
+    let changes: u64 = 0
+    for i in 1..samples.len() { if (samples[i] < 0) != (samples[i - 1] < 0) { changes += 1 } }
+    if changes * rate.to_u64() / (2 * samples.len()) < 1000 { .Low } else { .High }
+}
+
+test "T334 pieces of different rates on a device" {
+    provide { std.sys.Host, Vorbis, Al, std.Log.Null } {
+        let t = music_folder()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        std.sys.Fs.make_dir_all(t.join("two")?)?
+        std.sys.Fs.write(t.join("two.mus")?, b"two\n2\nA\nB\n".to_vec())?
+        std.sys.Fs.write(t.join("two/twoA.wav")?, tone_file(11025, 440))?
+        std.sys.Fs.write(t.join("two/twoB.wav")?, tone_file(22050, 2000))?
+        let device = Device.loopback(22050)?
+        provide { AudioBackend.OpenAl(device) } {
+            let music = Music.open(t.path(), 100)
+            defer Music.close(move music)
+            assert music.switch_to("two.mus", false)
+            // the lengths of the tones that follow each other, in parts of 10 ms
+            let tones: Vec<(str, u64)> = []
+            let quiet: u64 = 0
+            for _ in 0..330 {
+                music.step()
+                let name = match heard_in(split(device.render(220)).0, 22050) {
+                    .Low => "A",
+                    .High => "B",
+                    .Nothing => "",
+                }
+                if name.is_empty() {
+                    quiet += 1
+                    continue
+                }
+                if tones.is_empty() || tones[tones.len() - 1].0 != name { tones.push((name.clone(), 0)) }
+                let last = tones.len() - 1
+                tones[last] = (name, tones[last].1 + 1)
+            }
+            let text = std.text.join(["${tone.0}${tone.1}" for tone in tones], " ")
+            std.test.assert_eq("tones $text", tones.len() >= 3, true)
+            if tones.len() < 3 { return }
+            for i in 0..3 {
+                std.test.assert_eq("tone $i of $text", tones[i].0, if i == 1 { "B" } else { "A" })
+                std.test.assert_eq("length of tone $i of $text", tones[i].1 >= 95 && tones[i].1 <= 107, true)
+            }
+            // the pieces follow each other closely
+            std.test.assert_eq("$quiet quiet parts", quiet <= 15, true)
+        }
+    }
+}
+
+/// Renders until the music is heard, for 5 s at most.
+priv fn becomes_loud(device: Device) -> bool needs { Al, std.sys.Clock } {
+    let start = now_ms()
+    while now_ms() - start < 5000 { if loudness(device.render(2205)) > 1000 { return true } }
+    false
+}
+
+/// Renders until nothing is heard for 200 ms, for 5 s at most. Music that still plays feeds a part every 30 ms.
+priv fn becomes_silent(device: Device) -> bool needs { Al, std.sys.Clock } {
+    let start = now_ms()
+    let loud = start
+    while now_ms() - start < 5000 {
+        if loudness(device.render(2205)) > 0 { loud = now_ms() }
+        if now_ms() - loud >= 200 { return true }
+    }
+    false
+}
+
+priv fn close_shared(move music: std.sync.Mutex<Music>) needs { AudioBackend, Vorbis } {
+    Music.close(std.sync.Mutex.into_inner(move music))
+}

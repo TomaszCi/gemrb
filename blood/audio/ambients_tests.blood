@@ -1,0 +1,334 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace gemrb.audio
+
+/// The lines of one step in the vectors: the calls, without those that C++ makes in another way.
+priv fn step_text(calls: [str], mut gain: i32) -> str {
+    let text = ""
+    let plays = false
+    for call in calls {
+        let words = call.split(" ")
+        match words[0].clone() {
+            "new" => { text.push(" $call"); gain = (std.num.parse_i64(words[4]) ?? -1).to_i32() }
+            "volume" => { gain = (std.num.parse_i64(words[2]) ?? -1).to_i32() }
+            "play" => { text.push(" play s${words[1]}"); plays = true }
+            "pitch" | "stop" => text.push(" $call"),
+            _ => {}
+        }
+    }
+    if plays { text.push(" gain $gain") }
+    text
+}
+
+priv fn set_clock(ms: u64) needs { std.sys.Clock.TestControl } {
+    std.sys.Clock.Test.reset()
+    std.sys.Clock.Test.advance(milliseconds(ms))
+}
+
+/// An ambient that is on at all hours, everywhere, without pauses.
+priv fn simple_ambient(name: str, sounds: [str]) -> Ambient {
+    Ambient {
+        name: name.clone(), origin: gemrb.geom.Point.new(0, 0), sounds: [ref_of(s) for s in sounds], radius: 0, gain: 50, gain_variance: 0,
+        interval: 0, interval_variance: 0, pitch_variance: 0, hours: 0xffffff, flags: Ambient.ENABLED | Ambient.MAIN,
+    }
+}
+
+test "T328 schedule equals C++" {
+    provide { std.sys.Host, Vorbis } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.path().clone()
+        provide { std.sys.Clock.Test, Recorded, Silences(move dir), std.Log.Null } {
+            let inputs = gemrb.testkit.Inputs.new(701)
+            let settings = Settings.new()
+            settings.ambients = 70
+            settings.environmental = true
+            settings.set_channel("AREA_AMB", 90)
+            settings.set_channel("AMBIENTN", 80)
+            let ambients = Ambients.new(gemrb.rng.Rng.new(77), settings)
+            let v = gemrb.testkit.Vectors.new(60)
+            for round in 0..60 {
+                let sounds: Vec<str> = []
+                for _ in 0..inputs.pick(0, 4) { sounds.push("s${inputs.pick(1, 3000)}") }
+                let a = simple_ambient("a", sounds)
+                a.origin = random_point(mut inputs, 500)
+                a.radius = inputs.pick(0, 900).to_u16()
+                a.gain = inputs.pick(0, 100).to_u16()
+                a.gain_variance = picked_product(mut inputs, 1, 0, 60).to_u16()
+                a.interval = picked_product(mut inputs, 2, 1, 2000)
+                a.interval_variance = picked_product(mut inputs, 1, 0, 1500)
+                a.pitch_variance = picked_product(mut inputs, 1, 0, 90).to_u32()
+                a.hours = if inputs.pick(0, 1) == 1 { 0xffffff } else { 0xff00ff }
+                let flags = inputs.pick(0, 15).to_u32()
+                a.flags = flags | (if inputs.pick(0, 3) != 0 { Ambient.ENABLED } else { 0 })
+                let clock: u64 = 1000
+                ambients.listener = random_point(mut inputs, 500)
+                ambients.set([a])
+                let _ = Recording.take()
+                let gain: i32 = 0
+                v.line("ambient $round")
+                for _ in 0..200 {
+                    ambients.hours = if inputs.pick(0, 9) != 0 { 1 << 2 } else { 1 << 10 }
+                    set_clock(clock)
+                    let delay = ambients.step(clock)
+                    v.line("$clock $delay${step_text(Recording.take(), mut gain)}")
+                    clock += if inputs.pick(0, 3) != 0 { delay } else { inputs.pick(1, delay.to_i32()).to_u64() }
+                    if inputs.pick(0, 9) == 0 { ambients.listener = random_point(mut inputs, 500) }
+                }
+            }
+            v.assert_equal("audio.txt", "ambients")?
+        }
+    }
+}
+
+/// pick(0, a) * pick(lo, hi). C++ leaves the order of the two open, GCC takes them from left to right.
+priv fn picked_product(mut inputs: gemrb.testkit.Inputs, a: i32, lo: i32, hi: i32) -> u64 {
+    let factor = inputs.pick(0, a)
+    (factor * inputs.pick(lo, hi)).to_u64()
+}
+
+test "T329 switching ambients" {
+    provide { std.sys.Host, Vorbis } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.path().clone()
+        provide { std.sys.Clock.Test, Recorded, Silences(move dir), std.Log.Null } {
+            let settings = Settings.new()
+            settings.set_channel("AMBIENTN", 100)
+            let ambients = Ambients.new(gemrb.rng.Rng.new(1), settings)
+            ambients.hours = 1
+            assert ambients.step(1000) == 60000
+            let all = [simple_ambient("one", ["s1000"]), simple_ambient("two", ["s2000"]), simple_ambient("three", ["s3000"])]
+            ambients.set(all)
+            set_clock(1000)
+            assert ambients.step(1000) == 1000
+            assert count_of(Recording.take(), "play") == 3
+
+            assert ambients.is_active("two") && !ambients.is_active("four")
+            ambients.deactivate("TWO")
+            assert !ambients.is_active("two")
+            set_clock(1100)
+            let _ = ambients.step(1100)
+            assert Recording.take() == ["stop"]
+            ambients.activate("two")
+            assert ambients.is_active("two")
+            set_clock(3000)
+            let _ = ambients.step(3000)
+            assert count_of(Recording.take(), "play 2000") == 1
+
+            ambients.set_volume(80)
+            assert Recording.take() == ["volume 80 50", "volume 80 50", "volume 80 50"]
+            ambients.remove([all[0].clone()])
+            assert Recording.take() == ["free"] && !ambients.is_active("one") && ambients.is_active("three")
+            set_clock(3100)
+            assert ambients.step(3100) > 0 && Recording.take().is_empty()
+
+            ambients.deactivate_all()
+            assert count_of(Recording.take(), "free") == 2
+            assert ambients.step(3200) == 60000 && Recording.take().is_empty()
+            ambients.activate_all()
+            set_clock(9000)
+            let _ = ambients.step(9000)
+            assert count_of(Recording.take(), "play") == 2
+            ambients.clear()
+            assert count_of(Recording.take(), "free") == 2 && !ambients.is_active("three")
+
+            // one that was turned off is still found
+            ambients.set(all)
+            let _ = ambients.step(9000)
+            ambients.deactivate("two")
+            let _ = ambients.step(9000)
+            let _ = Recording.take()
+            ambients.remove([all[1].clone()])
+            assert Recording.take() == ["free"]
+            ambients.activate("two")
+            assert !ambients.is_active("two") && ambients.is_active("one") && ambients.is_active("three")
+
+            // it is heard at exactly its radius
+            let edge = placed_ambient("edge", 0)
+            edge.radius = 50
+            ambients.set([edge])
+            let _ = Recording.take()
+            let _ = ambients.step(9000)
+            assert count_of(Recording.take(), "play") == 1
+
+            // of two that are equal, only one is removed
+            ambients.set([all[0].clone(), all[0].clone()])
+            let _ = ambients.step(9000)
+            assert count_of(Recording.take(), "play") == 2
+            ambients.remove([all[0].clone()])
+            std.test.assert_eq("freed sources", count_of(Recording.take(), "free"), 1)
+            assert ambients.is_active("one")
+            ambients.set_volume(70)
+            assert count_of(Recording.take(), "volume 70") == 1
+            ambients.remove([all[0].clone()])
+            assert Recording.take() == ["free"] && !ambients.is_active("one")
+        }
+    }
+}
+
+test "T330 unusual ambients" {
+    provide { std.sys.Host, Vorbis } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.path().clone()
+        provide { std.sys.Clock.Test, Recorded, Silences(move dir), std.Log.Null } {
+            let settings = Settings.new()
+            for name in ["AMBIENTN", "AREA_AMB"] { settings.set_channel(name, 100) }
+            for sounds in [["s500", "missing"], ["s500", "s0"]] {
+                let ambients = Ambients.new(gemrb.rng.Rng.new(1), settings.clone())
+                ambients.hours = 1
+                ambients.set([simple_ambient("a", sounds)])
+                let clock: u64 = 1000
+                for _ in 0..200 {
+                    set_clock(clock)
+                    let delay = ambients.step(clock)
+                    assert delay == 500 || delay == 1000
+                    clock += delay
+                }
+                assert count_of(Recording.take(), "play 500") == 100
+            }
+            let wide = simple_ambient("wide", ["s1"])
+            wide.interval = 400000
+            wide.interval_variance = 100000
+            wide.pitch_variance = 300
+            let ambients = Ambients.new(gemrb.rng.Rng.new(2), settings.clone())
+            ambients.hours = 1
+            ambients.set([wide])
+            let clock: u64 = 1000
+            let started: Vec<u64> = []
+            let pitches: Vec<i64> = []
+            for _ in 0..2000 {
+                set_clock(clock)
+                let delay = ambients.step(clock)
+                assert delay > 0
+                for call in Recording.take() {
+                    if call.starts_with("play") { started.push(clock) }
+                    if call.starts_with("pitch ") { pitches.push(std.num.parse_i64(call[6..])?) }
+                }
+                clock += delay
+            }
+            let gaps = [started[i] - started[i - 1] for i in 1..started.len()]
+            gaps.sort()
+            pitches.sort()
+            assert gaps[0] < 320000 && gaps[0] >= 300000 && gaps[gaps.len() - 1] > 480000 && gaps[gaps.len() - 1] <= 500000
+            assert pitches[0] == 1 && pitches[pitches.len() - 1] > 350
+
+            // a pitch above the numbers that OpenAL takes does not become negative
+            let shrill = simple_ambient("shrill", ["s1"])
+            shrill.pitch_variance = std.u32.MAX
+            ambients.set([shrill])
+            for i in 0..100 {
+                set_clock(1000 + 10 * i)
+                let _ = ambients.step(1000 + 10 * i)
+            }
+            let calls = Recording.take()
+            assert count_of(calls, "pitch ") > 50 && count_of(calls, "pitch -") == 0 && count_of(calls, "pitch 0") == 0
+        }
+    }
+}
+
+/// An ambient at (x, 50) that is heard up to 1000 away.
+priv fn placed_ambient(name: str, x: i32) -> Ambient {
+    let a = simple_ambient(name, ["s5000"])
+    a.origin = gemrb.geom.Point.new(x, 50)
+    a.radius = 1000
+    a.flags = Ambient.ENABLED
+    a
+}
+
+test "T332 occlusion of ambients" {
+    provide { std.sys.Host, Vorbis } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.path().clone()
+        provide { std.sys.Clock.Test, Recorded, Silences(move dir), std.Log.Null } {
+            let ambients = Ambients.new(gemrb.rng.Rng.new(1), Settings.new())
+            ambients.hours = 1
+            // too far away to be heard, so it never gets a sound
+            let far = placed_ambient("far", 50)
+            far.radius = 1
+            ambients.set([
+                simple_ambient("main", ["s5000"]), placed_ambient("seen", 50), far, placed_ambient("hidden", 150), placed_ambient("outside", 350),
+            ])
+            set_clock(1000)
+            let _ = ambients.step(1000)
+            assert count_of(Recording.take(), "play") == 4
+
+            ambients.update_occlusion(gemrb.geom.Region.new(0, 0, 300, 100)) { p => p.x < 100 || p.x > 300 }
+            assert [call.split(" ")[2].clone() for call in Recording.take()] == ["0", "1", "1"]
+            ambients.update_occlusion(gemrb.geom.Region.new(100, 0, 300, 100)) { p => p.x < 100 || p.x > 300 }
+            assert [call.split(" ")[2].clone() for call in Recording.take()] == ["1", "1", "0"]
+
+            ambients.deactivate("seen")
+            set_clock(1100)
+            let _ = ambients.step(1100)
+            assert Recording.take() == ["stop"]
+            ambients.update_occlusion(gemrb.geom.Region.new(0, 0, 300, 100)) { _ => true }
+            assert [call.split(" ")[2].clone() for call in Recording.take()] == ["0", "1"]
+        }
+    }
+}
+
+test "T333 ambients in a task" {
+    provide { std.sys.Host, Vorbis } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.path().clone()
+        // a sound that started late still plays when the next one is due
+        provide { std.sys.Clock.Test, Recorded, Silences(dir.clone()), std.Log.Null } {
+            let ambients = Ambients.new(gemrb.rng.Rng.new(1), Settings.new())
+            ambients.hours = 1
+            ambients.set([simple_ambient("a", ["s300", "s100", "s200"])])
+            set_clock(1010)
+            assert ambients.step(1000) == 100
+            assert count_of(Recording.take(), "play 100") == 1
+            set_clock(1100)
+            let delay = ambients.step(1100)
+            assert Recording.take().is_empty()
+            std.test.assert_eq("tries again after $delay ms", delay > 0 && delay <= 50, true)
+            set_clock(1100 + delay)
+            let _ = ambients.step(1100 + delay)
+            assert count_of(Recording.take(), "play 200") == 1
+        }
+        provide { Recorded, Silences(move dir), std.tasks.PoolTasks, std.Log.Null } {
+            let own = Ambients.new(gemrb.rng.Rng.new(1), Settings.new())
+            own.hours = 1
+            // all have 100 ms, and each is loaded when it starts
+            own.set([simple_ambient("a", ["s100", "s0100", "s00100", "s000100", "s0000100"])])
+            let ambients = std.sync.Mutex.new(move own)
+            defer drop_ambients(move ambients)
+            let cancelled: u64 = 0
+            scope {
+                let token = std.tasks.scope_token()
+                let task = fork { run_ambients(ambients) }
+                assert has_started(token, 7)
+                ambients.with { mut a => a.deactivate("a") }
+                let count = Recording.started()
+                let _ = token.wait_timeout(250000000)
+                assert Recording.started() == count
+                ambients.with { mut a => a.activate("a") }
+                assert has_started(token, count + 2)
+                cancelled = now_ms()
+                token.cancel()
+                let _ = std.tasks.Task.join(move task)
+            }
+            // a busy machine can keep the task from running for a while
+            assert now_ms() - cancelled < 5000
+        }
+    }
+}
+
+/// Waits until this many sounds were started, for 30 s at most.
+priv fn has_started(token: std.tasks.CancelToken, count: u64) -> bool needs { Recording, std.sys.Clock, std.tasks.Tasks } {
+    let start = now_ms()
+    while now_ms() - start < 30000 {
+        if Recording.started() >= count { return true }
+        let _ = token.wait_timeout(5000000)
+    }
+    false
+}
+
+priv fn drop_ambients(move ambients: std.sync.Mutex<Ambients>) { let _ = std.sync.Mutex.into_inner(move ambients) }

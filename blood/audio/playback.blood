@@ -1,0 +1,196 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace gemrb.audio
+
+@derive(Copy)
+priv struct LoadedSound { buffer: Buffer, length_ms: u64, mono: bool }
+
+/// The sounds that were played last, by name. They are loaded when they are played.
+priv struct BufferCache {
+    entries: gemrb.collections.LruCache<LoadedSound>
+    /// Pushed out of the full cache while they played, to free later.
+    retired: Vec<Buffer>
+}
+
+pub fn BufferCache.new(size: u64) -> BufferCache { BufferCache { entries: gemrb.collections.LruCache.new(size), retired: [] } }
+
+/// Frees the buffers that had to leave the cache and have ended.
+pub fn BufferCache.free_retired(mut cache: BufferCache) needs { AudioBackend } {
+    let playing: Vec<Buffer> = []
+    for buffer in cache.retired { if !AudioBackend.free_buffer(buffer) { playing.push(buffer) } }
+    cache.retired = playing
+}
+
+/// The sound with this name, split into channels if it is stereo and has a place (D115).
+pub fn BufferCache.load(mut cache: BufferCache, name: str, spatial: bool) -> Option<LoadedSound> needs {
+    AudioBackend
+    gemrb.res.Resources
+    std.Log
+    Vorbis
+} {
+    // no sound of the games ends in this
+    let split_key = "$name/split"
+    if cache.entries.get_view(if spatial { split_key } else { name }) is .Some(found) { return .Some(found.to_owned()) }
+    // a mono sound is the same for both uses
+    if spatial && cache.entries.get_view(name) is .Some(found) && found.mono { return .Some(found.to_owned()) }
+
+    let .Some(sound) = load_sound(name) else { return .None }
+    let samples = sound.read_all()
+    let channels = sound.channels()
+    let rate = sound.rate()
+    let length_ms = sound.length_ms()
+    Sound.close(move sound)
+    let split = spatial && channels == 2
+    let .Some(buffer) = AudioBackend.load(samples, channels, rate, split) else { return .None }
+    let loaded = LoadedSound { buffer, length_ms, mono: channels == 1 }
+    let freed = false
+    let evicted = cache.entries.insert(if split { split_key } else { name }, loaded) { old =>
+        freed = AudioBackend.free_buffer(old.buffer)
+        freed
+    }
+    if evicted is .Some(old) && !freed { cache.retired.push(old.buffer) }
+    .Some(loaded)
+}
+
+/// A sound that was started. The number is never used again, so it does nothing after the sound has ended.
+@derive(Copy, Eq, Show)
+pub struct Handle { priv id: u64 }
+
+@derive(Copy)
+pub struct Played { pub handle: Handle, pub length_ms: u64 }
+
+@derive(Copy)
+priv struct ActiveSound {
+    id: u64
+    source: Source
+    /// The area of a sound with a place, whose occlusion is updated.
+    area: Option<gemrb.strings.ResRef>
+    position: gemrb.geom.Point
+    height: i32
+}
+
+/// Plays effects and speech by name.
+pub struct Sounds {
+    priv defaults: Vec<gemrb.strings.ResRef>
+    priv buffers: BufferCache
+    priv speech: Option<Source>
+    priv active: Vec<ActiveSound>
+    priv next_id: u64
+}
+
+/// `defaults` are the sounds of `play_default`.
+pub fn Sounds.new(move defaults: Vec<gemrb.strings.ResRef>) -> Sounds {
+    Sounds { defaults, buffers: BufferCache.new(40), speech: .None, active: [], next_id: 1 }
+}
+
+priv fn Sounds.free_ended(mut sounds: Sounds) needs { AudioBackend } {
+    let active: Vec<ActiveSound> = []
+    for sound in sounds.active {
+        if AudioBackend.is_playing(sound.source) { active.push(sound) } else { AudioBackend.free_source(sound.source) }
+    }
+    sounds.active = active
+    sounds.buffers.free_retired()
+}
+
+priv fn Sounds.start(mut sounds: Sounds, name: str, config: Playback, area: Option<gemrb.strings.ResRef>) -> Option<Played> needs {
+    AudioBackend
+    gemrb.res.Resources
+    std.Log
+    Vorbis
+} {
+    sounds.free_ended()
+    let .Some(loaded) = sounds.buffers.load(name, config.spatial) else { return .None }
+    let .Some(source) = AudioBackend.create_source(config) else { return .None }
+    let _ = AudioBackend.enqueue(source, loaded.buffer)
+    let id = sounds.next_id
+    sounds.next_id += 1
+    sounds.active.push(ActiveSound { id, source, area, position: config.position, height: config.height })
+    .Some(Played { handle: Handle { id }, length_ms: loaded.length_ms })
+}
+
+/// Plays a sound in an area. None if there is no such sound.
+pub fn Sounds.play(mut sounds: Sounds, name: str, config: Playback, area: gemrb.strings.ResRef) -> Option<Played> needs {
+    AudioBackend
+    gemrb.res.Resources
+    std.Log
+    Vorbis
+} {
+    sounds.start(name, config, if config.spatial { .Some(area) } else { .None })
+}
+
+/// Plays the default sound with this number, which is never occluded.
+pub fn Sounds.play_default(mut sounds: Sounds, index: u64, config: Playback) -> Option<Played> needs {
+    AudioBackend
+    gemrb.res.Resources
+    std.Log
+    Vorbis
+} {
+    let name = if sounds.defaults.get_view(index) is .Some(sound) { sound.to_str() ?? "" } else { "" }
+    sounds.start(name, config, .None)
+}
+
+/// Plays a line of speech and gives its length in ms, or 0 if there is none.
+/// Without `interrupt` it comes after the line that plays now.
+pub fn Sounds.speak(mut sounds: Sounds, name: str, config: Playback, interrupt: bool = true) -> u64 needs {
+    AudioBackend
+    gemrb.res.Resources
+    std.Log
+    Vorbis
+} {
+    sounds.free_ended()
+    // a source with a place has two channels, which all configurations can use (D115)
+    // shortcut: a split line queued behind an unsplit one plays only its left channel, start both together if a game queues such lines
+    if sounds.speech.is_none() { sounds.speech = AudioBackend.create_source(Playback { spatial: true, ..config }) }
+    let .Some(source) = sounds.speech else { return 0 }
+    let .Some(loaded) = sounds.buffers.load(name, config.spatial) else { return 0 }
+    if interrupt { AudioBackend.stop(source) }
+    AudioBackend.configure(source, config)
+    let _ = AudioBackend.enqueue(source, loaded.buffer)
+    loaded.length_ms
+}
+
+pub fn Sounds.stop_speech(sounds: Sounds) needs { AudioBackend } {
+    if sounds.speech is .Some(source) { AudioBackend.stop(source) }
+}
+
+priv fn Sounds.find(sounds: Sounds, handle: Handle) -> Option<u64> { sounds.active.find_index { sound => sound.id == handle.id } }
+
+pub fn Sounds.is_playing(sounds: Sounds, handle: Handle) -> bool needs { AudioBackend } {
+    let .Some(at) = sounds.find(handle) else { return false }
+    AudioBackend.is_playing(sounds.active[at].source)
+}
+
+pub fn Sounds.stop(mut sounds: Sounds, handle: Handle) needs { AudioBackend } {
+    let .Some(at) = sounds.find(handle) else { return }
+    AudioBackend.free_source(sounds.active[at].source)
+    let _ = sounds.active.try_remove(at)
+}
+
+/// Lets a looped sound end.
+pub fn Sounds.stop_looping(sounds: Sounds, handle: Handle) needs { AudioBackend } {
+    if sounds.find(handle) is .Some(at) { AudioBackend.stop_looping(sounds.active[at].source) }
+}
+
+/// Moves a sound. Its height stays.
+pub fn Sounds.set_position(mut sounds: Sounds, handle: Handle, position: gemrb.geom.Point) needs { AudioBackend } {
+    let .Some(at) = sounds.find(handle) else { return }
+    sounds.active[at].position = position
+    AudioBackend.set_position(sounds.active[at].source, position, sounds.active[at].height)
+}
+
+/// Muffles the sounds of other areas, outside of the view, and at places that are not visible. Call it for each frame.
+pub fn Sounds.update_occlusion(
+    mut sounds: Sounds,
+    area: gemrb.strings.ResRef,
+    view: gemrb.geom.Region,
+    is_visible: gemrb.geom.Point -> bool,
+) needs { AudioBackend } {
+    sounds.free_ended()
+    for sound in sounds.active {
+        let .Some(of) = sound.area else { continue }
+        let is_here = of.is_empty() || of == area
+        AudioBackend.set_occluded(sound.source, !(is_here && view.contains(sound.position) && is_visible(sound.position)))
+    }
+}

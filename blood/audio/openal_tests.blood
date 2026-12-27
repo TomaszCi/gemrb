@@ -1,0 +1,378 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace gemrb.audio
+
+priv const RATE: u32 = 22050
+
+/// A tone of `count` samples, with 10000 as its highest value.
+priv fn tone(count: u64, frequency: f64, rate: u32 = RATE) -> Vec<i16> {
+    [((6.283185307179586 * frequency * i.to_f64() / rate.to_f64()).sin() * 10000.0).to_i16() for i in 0..count]
+}
+
+/// One second of a tone as a WAV file.
+priv fn tone_file(rate: u32, frequency: u64) -> Vec<u8> {
+    let bytes = with_number(with_number(silence(rate.to_u64()), 24, rate, 4), 28, rate * 2, 4)
+    let samples = tone(rate.to_u64(), frequency.to_f64(), rate)
+    for i in 0..samples.len() { bytes = put_sample(move bytes, 44 + 2 * i, samples[i]) }
+    bytes
+}
+
+priv fn flat_config(master: i32 = 100) -> Playback {
+    let settings = Settings.new()
+    settings.effects = master
+    let c = settings.for_music()
+    c.master = master
+    c
+}
+
+priv fn at(x: i32, efx: bool = false) -> Playback {
+    let settings = Settings.new()
+    settings.environmental = efx
+    settings.set_channel("GUI", 100)
+    settings.for_effect(.Gui, gemrb.geom.Point.new(x, 0))
+}
+
+/// The loudness of the left and of the right side of the next `ms`.
+priv fn sides(device: Device, ms: u64) -> (i64, i64) needs { Al } {
+    let (left, right) = split(device.render(RATE.to_u64() * ms / 1000))
+    (loudness(left), loudness(right))
+}
+
+/// Plays samples on a new source.
+priv fn started(samples: [i16], config: Playback, channels: u8 = 1) -> Source needs { AudioBackend, std.test.Asserts } {
+    let .Some(source) = AudioBackend.create_source(config) else { std.test.fail_msg("no source"); return Source { first: 0, second: 0 } }
+    let .Some(buffer) = AudioBackend.load(samples, channels, RATE, config.spatial && channels == 2) else { std.test.fail_msg("no buffer"); return source }
+    assert AudioBackend.enqueue(source, buffer)
+    source
+}
+
+test "T311 volume and position" {
+    provide { std.sys.Host, Al, std.Log.Null } {
+        let device = Device.loopback(RATE)?
+        provide { AudioBackend.OpenAl(device) } {
+            let long = tone(22050, 440.0)
+            let levels: Vec<i64> = []
+            for master in [100i32, 50, 0] {
+                let source = started(long, flat_config(master))
+                let (left, right) = sides(device, 100)
+                assert left - right < 5 && right - left < 5
+                levels.push(left)
+                AudioBackend.free_source(source)
+            }
+            assert levels[0] > 1000 && levels[1] * 21 / 10 > levels[0] && levels[1] * 19 / 10 < levels[0] && levels[2] == 0
+
+            // the volume of a sound that plays
+            let changed = started(long, flat_config())
+            let (full, _) = sides(device, 100)
+            AudioBackend.set_volume(changed, 50, 100)
+            let _ = sides(device, 50)
+            let (half, _) = sides(device, 100)
+            AudioBackend.set_volume(changed, 50, 0)
+            let _ = sides(device, 50)
+            assert full > 1000 && half * 21 / 10 > full && half * 19 / 10 < full && sides(device, 100) == (0, 0)
+            AudioBackend.free_source(changed)
+
+            AudioBackend.set_listener(gemrb.geom.Point.new(1000, 0))
+            for (x, side) in [(850i32, -1i32), (1150, 1), (3000, 0)] {
+                let source = started(long, at(x))
+                let _ = sides(device, 50)
+                let (left, right) = sides(device, 100)
+                match side {
+                    0 => { assert left == 0 && right == 0 }
+                    1 => { assert right > left && right > 100 }
+                    _ => { assert left > right && left > 100 }
+                }
+                // moved to the other side
+                AudioBackend.set_position(source, gemrb.geom.Point.new(2000 - x, 0), 0)
+                let _ = sides(device, 100)
+                let (new_left, new_right) = sides(device, 100)
+                if side == 1 { assert new_left > new_right }
+                if side == -1 { assert new_right > new_left }
+                AudioBackend.free_source(source)
+            }
+            // the listener is north of the speaker: a voice is loudest if it faces north (0), and quietest if it faces south (8)
+            let voice = Settings.new()
+            voice.set_channel("CASTING", 100)
+            let facing: Vec<i64> = []
+            for index in 0..16 {
+                let config = voice.for_casting(.Casting, gemrb.geom.Point.new(1000, 100), gemrb.geom.Orientation.from_index(index.to_i32()))
+                let source = started(long, config)
+                let _ = sides(device, 50)
+                let (left, right) = sides(device, 100)
+                facing.push(left + right)
+                AudioBackend.free_source(source)
+            }
+            let low = facing.clone()
+            low.sort()
+            assert facing[0] > facing[8] && low[15] == facing[0] && low[0] == facing[8]
+        }
+    }
+}
+
+test "T312 life of a source" {
+    provide { std.sys.Host, Al, std.Log.Null } {
+        let device = Device.loopback(RATE)?
+        provide { AudioBackend.OpenAl(device) } {
+            let short = tone(2205, 440.0)
+            let source = started(short, flat_config())
+            assert AudioBackend.is_playing(source)
+            let _ = sides(device, 80)
+            assert AudioBackend.is_playing(source)
+            let _ = sides(device, 80)
+            assert !AudioBackend.is_playing(source)
+
+            // only the second sound is heard, which is silent (D111)
+            let quiet = Vec.filled<i16>(2205, 0)
+            let .Some(second) = AudioBackend.load(quiet, 1, RATE, false) else { std.test.fail_msg("no buffer"); return }
+            assert AudioBackend.enqueue(source, second)
+            assert !AudioBackend.free_buffer(second)
+            assert sides(device, 80) == (0, 0)
+            let _ = sides(device, 80)
+            assert !AudioBackend.is_playing(source)
+            // another format
+            let .Some(stereo) = AudioBackend.load(tone(4410, 440.0), 2, RATE, false) else { std.test.fail_msg("no buffer"); return }
+            assert AudioBackend.enqueue(source, stereo)
+            let (left, _) = sides(device, 50)
+            assert left > 1000
+            AudioBackend.stop(source)
+            assert !AudioBackend.is_playing(source) && AudioBackend.free_buffer(second) && AudioBackend.free_buffer(stereo)
+
+            // another format while a sound plays: the new one replaces it
+            let busy = started(tone(22050, 440.0), flat_config())
+            let _ = sides(device, 50)
+            let .Some(right_only) = AudioBackend.load(on_one_side(tone(11025, 440.0), true), 2, RATE, false) else {
+                std.test.fail_msg("no buffer")
+                return
+            }
+            assert AudioBackend.enqueue(busy, right_only)
+            let _ = sides(device, 50)
+            let (busy_left, busy_right) = sides(device, 100)
+            assert busy_left == 0 && busy_right > 1000
+            AudioBackend.free_source(busy)
+            let _ = sides(device, 50)
+
+            let looped = flat_config()
+            looped.looped = true
+            let loop_source = started(short, looped)
+            let _ = sides(device, 950)
+            assert AudioBackend.is_playing(loop_source)
+            AudioBackend.stop_looping(loop_source)
+            let _ = sides(device, 200)
+            assert !AudioBackend.is_playing(loop_source)
+
+            let fast = started(short, flat_config())
+            AudioBackend.set_pitch(fast, 200)
+            let _ = sides(device, 80)
+            assert !AudioBackend.is_playing(fast)
+
+            let freed = started(short, flat_config())
+            AudioBackend.free_source(freed)
+            let _ = sides(device, 50)
+            assert sides(device, 20) == (0, 0)
+        }
+    }
+}
+
+/// A stereo sound with silence on one of its channels.
+priv fn on_one_side(mono: [i16], right: bool) -> Vec<i16> {
+    let samples: Vec<i16> = []
+    for s in mono {
+        samples.push(if right { 0 } else { s })
+        samples.push(if right { s } else { 0 })
+    }
+    samples
+}
+
+test "T313 positional stereo" {
+    provide { std.sys.Host, Al, std.Log.Null } {
+        let device = Device.loopback(RATE)?
+        provide { AudioBackend.OpenAl(device) } {
+            let mono = tone(11025, 440.0)
+            // both channels are heard from the position
+            let other = started(on_one_side(mono, true), at(150), 2)
+            let _ = sides(device, 50)
+            let (other_left, other_right) = sides(device, 100)
+            assert other_right > other_left && other_right > 100
+            AudioBackend.free_source(other)
+            let _ = sides(device, 50)
+
+            let samples = on_one_side(mono, false)
+            let source = started(samples, at(150), 2)
+            let _ = sides(device, 50)
+            let (left, right) = sides(device, 100)
+            assert right > left && right > 100
+            // as loud as the other channel was
+            assert right * 10 > other_right * 9 && right * 9 < other_right * 10
+            AudioBackend.set_position(source, gemrb.geom.Point.new(-150, 0), 0)
+            let _ = sides(device, 50)
+            let (moved_left, moved_right) = sides(device, 100)
+            assert moved_left > moved_right
+            AudioBackend.free_source(source)
+            let _ = sides(device, 50)
+            let flat = started(samples, flat_config(), 2)
+            let (flat_left, flat_right) = sides(device, 100)
+            assert flat_left > 1000 && flat_right == 0
+            AudioBackend.free_source(flat)
+        }
+    }
+}
+
+test "T314 streams" {
+    provide { std.sys.Host, Al, std.Log.Null } {
+        let device = Device.loopback(RATE)?
+        provide { AudioBackend.OpenAl(device) } {
+            let .Some(stream) = AudioBackend.create_stream(flat_config()) else { std.test.fail_msg("no stream"); return }
+            // each part has its own level
+            let parts = [[(1000 * (i + 1)).to_i16() for _ in 0..2756] for i in 0..8]
+            for part in parts { assert AudioBackend.feed(stream, part, 1, RATE) }
+            assert !AudioBackend.has_processed(stream)
+            let heard = split(device.render(2756)).0
+            let first = loudness(heard[100..2700])
+            assert AudioBackend.has_processed(stream)
+            AudioBackend.pause(stream)
+            let _ = device.render(500)
+            assert AudioBackend.feed(stream, parts[0], 1, RATE)
+            assert loudness(device.render(2000)) == 0
+            AudioBackend.resume(stream)
+            let _ = device.render(500)
+            let rest = split(device.render(2756 * 9)).0
+            // the levels of the parts 2 to 8, and then of the one that was fed during the pause
+            for i in 0..8 {
+                let want = first * (if i == 7 { 1 } else { i.to_i64() + 2 })
+                for at in [100u64, 1100] {
+                    let level = loudness(rest[(i * 2756 + at)..(i * 2756 + at + 1000)])
+                    std.test.assert_eq("part $i at $at: $level, not $want", level * 100 > want * 98 && level * 100 < want * 102, true)
+                }
+            }
+            assert loudness(rest[(2756 * 9 - 1000)..(2756 * 9)]) == 0
+            assert AudioBackend.feed(stream, parts[7], 1, RATE)
+            AudioBackend.set_stream_volume(stream, 0, 100)
+            let _ = device.render(500)
+            assert loudness(device.render(500)) == 0
+            AudioBackend.set_stream_volume(stream, 100, 100)
+            let _ = device.render(500)
+            assert loudness(device.render(500)) > 1000
+            AudioBackend.stop_stream(stream)
+            let _ = device.render(500)
+            assert loudness(device.render(500)) == 0
+            // parts that were played take no memory
+            let long = tone(88200, 440.0)
+            let before: u64 = 0
+            for i in 0..110 {
+                if i == 10 { before = resident_kib()? }
+                assert AudioBackend.feed(stream, long, 1, RATE * 4)
+                let _ = device.render(23000)
+            }
+            let grown = std.u64.saturating_sub(resident_kib()?, before)
+            std.test.assert_eq("$grown KiB more", grown < 4000, true)
+            AudioBackend.free_stream(stream)
+        }
+    }
+}
+
+test "T335 speech of both kinds" {
+    provide { std.sys.Host, Al, Vorbis, std.Log.Null } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let samples = on_one_side(tone(22050, 440.0), true)
+        let bytes = with_number(with_number(silence(22050, 2), 24, RATE, 4), 28, RATE * 4, 4)
+        for i in 0..samples.len() { bytes = put_sample(move bytes, 44 + 2 * i, samples[i]) }
+        std.sys.Fs.write(t.join("line.wav")?, bytes)?
+        let manager = gemrb.res.Manager.new()
+        manager.add("sounds", gemrb.res.Source.directory(t.path())?)
+        let settings = Settings.new()
+        settings.set_channel("DIALOG", 100)
+        let flat = settings.for_dialog(.Dialog)
+        let placed = settings.for_voice(.Dialog, gemrb.geom.Point.new(-20, 0))
+        assert !flat.spatial && placed.spatial
+        let device = Device.loopback(RATE)?
+        provide { AudioBackend.OpenAl(device), gemrb.res.Live(manager) } {
+            let sounds = Sounds.new([])
+            for (name, config) in [("flat", flat), ("placed", placed), ("flat again", flat), ("placed again", placed)] {
+                assert sounds.speak("line", config) == 1000
+                let _ = sides(device, 100)
+                let (left, right) = sides(device, 100)
+                std.test.assert_eq("$name is heard: $left $right", left + right > 100, true)
+                // its place is on the left, and without one it stays on its channel
+                std.test.assert_eq("$name on the left: $left $right", left > right, config.spatial)
+            }
+        }
+    }
+}
+
+test "T315 occlusion and reverb" {
+    provide { std.sys.Host, Al, std.Log.Null } {
+        let device = Device.loopback(RATE)?
+        provide { AudioBackend.OpenAl(device) } {
+            let source = started(tone(44100, 6000.0), at(20))
+            let _ = sides(device, 100)
+            let (_, open) = sides(device, 100)
+            AudioBackend.set_occluded(source, true)
+            let _ = sides(device, 100)
+            let (_, occluded) = sides(device, 100)
+            AudioBackend.set_occluded(source, false)
+            let _ = sides(device, 100)
+            let (_, again) = sides(device, 100)
+            assert occluded * 3 < open * 2 && again * 10 > open * 9
+            AudioBackend.free_source(source)
+
+            let hall = Reverb.GENERIC
+            hall.off = false
+            hall.decay_time = 2.9
+            let none = Reverb.GENERIC
+            let echoes: Vec<i64> = []
+            for (reverb, efx) in [(hall, true), (none, true), (hall, false)] {
+                AudioBackend.set_reverb(reverb)
+                // what is left of the one before
+                let _ = sides(device, 6000)
+                let click = started(tone(1000, 1000.0), at(20, efx))
+                let _ = sides(device, 100)
+                let (left, right) = sides(device, 200)
+                echoes.push(left + right)
+                AudioBackend.free_source(click)
+            }
+            assert echoes[0] > 5 && echoes[1] == 0 && echoes[2] == 0
+        }
+    }
+}
+
+test "T316 no device" {
+    provide { std.sys.Host, Al, std.Log.Null } {
+        let device: Option<Device> = try { .Some(Device.open("a device that does not exist")?) } catch { NoDevice {} => .None }
+        assert device.is_none()
+        provide { AudioBackend.Null } {
+            let source = started([1, 2], flat_config())
+            assert AudioBackend.is_silent() && !AudioBackend.is_playing(source)
+        }
+    }
+}
+
+test "T317 null" {
+    provide { std.sys.Host, AudioBackend.Null } {
+        let config = flat_config()
+        assert AudioBackend.is_silent()
+        let .Some(source) = AudioBackend.create_source(config) else { std.test.fail_msg("no source"); return }
+        let .Some(buffer) = AudioBackend.load([1, 2], 1, RATE, false) else { std.test.fail_msg("no buffer"); return }
+        assert AudioBackend.enqueue(source, buffer) && !AudioBackend.is_playing(source)
+        AudioBackend.configure(source, config)
+        AudioBackend.set_occluded(source, true)
+        AudioBackend.set_pitch(source, 50)
+        AudioBackend.set_position(source, gemrb.geom.Point.new(1, 2), 3)
+        AudioBackend.set_volume(source, 1, 2)
+        AudioBackend.stop_looping(source)
+        AudioBackend.stop(source)
+        AudioBackend.free_source(source)
+        assert AudioBackend.free_buffer(buffer)
+        let .Some(stream) = AudioBackend.create_stream(config) else { std.test.fail_msg("no stream"); return }
+        assert AudioBackend.feed(stream, [1, 2], 1, RATE) && AudioBackend.has_processed(stream)
+        AudioBackend.pause(stream)
+        AudioBackend.resume(stream)
+        AudioBackend.set_stream_volume(stream, 1, 2)
+        AudioBackend.stop_stream(stream)
+        AudioBackend.free_stream(stream)
+        AudioBackend.set_listener(gemrb.geom.Point.new(1, 2))
+        AudioBackend.set_reverb(Reverb.GENERIC)
+    }
+}

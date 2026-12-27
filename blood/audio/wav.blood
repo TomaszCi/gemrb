@@ -1,0 +1,67 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace gemrb.audio
+
+priv struct WavReader {
+    bytes: Vec<u8>
+    at: u64
+    end: u64
+    wide: bool
+}
+
+priv fn open_wav(move bytes: Vec<u8>) -> (WavReader, SoundFormat) fails { BadSound } {
+    let header = read_wav_header(bytes) catch { gemrb.streams.OutOfBounds { .. } => fail BadSound {} }
+    let .Some((format, start, end, wide)) = header else { fail BadSound {} }
+    (WavReader { bytes, at: start, end, wide }, format)
+}
+
+/// The format, where the samples start and end, and if they have 16 bits.
+priv fn read_wav_header(bytes: [u8]) -> Option<(SoundFormat, u64, u64, bool)> fails { gemrb.streams.OutOfBounds } {
+    let r = gemrb.streams.Reader.new(bytes)
+    r.skip(8)?
+    if !starts_with(r.read(4)?, "WAVE") || !starts_with(r.read(4)?, "fmt ") { return .None }
+    let size = r.read_u32()?
+    if size < 16 || size > 20 { return .None }
+    let after = r.position() + size.to_u64()
+    let tag = r.read_u16()?
+    let channels = r.read_u16()?
+    let rate = r.read_u32()?
+    r.skip(6)?
+    let bits = r.read_u16()?
+    if tag != 1 || channels > 2 || (bits != 8 && bits != 16) { return .None }
+    r.seek(after)?
+    let name = r.read(4)?
+    let length = r.read_u32()?.to_u64()
+    if starts_with(name, "fact") {
+        r.skip(length.to_i64())?
+        name = r.read(4)?
+        length = r.read_u32()?.to_u64()
+    }
+    if !starts_with(name, "data") { return .None }
+    let start = r.position()
+    let width: u64 = if bits == 16 { 2 } else { 1 }
+    let samples = std.num.min(length, r.remaining()) / width
+    .Some((SoundFormat { channels: channels.to_u8(), rate, samples }, start, start + samples * width, bits == 16))
+}
+
+pub fn WavReader.decode_samples(mut wav: WavReader, mut out: [i16]) -> u64 {
+    let width: u64 = if wav.wide { 2 } else { 1 }
+    let count = std.num.min(out.len(), (wav.end - wav.at) / width)
+    for i in 0..count {
+        out[i] = if wav.wide {
+            to_i16(wav.bytes[wav.at + 2 * i].to_i32() | (wav.bytes[wav.at + 2 * i + 1].to_i32() << 8))
+        } else {
+            (wav.bytes[wav.at + i].to_i16() - 128) * 256
+        }
+    }
+    wav.at += count * width
+    count
+}
+
+/// The low 16 bits.
+priv fn to_i16(value: i32) -> i16 {
+    let low = value & 0xffff
+    (if low >= 0x8000 { low - 0x10000 } else { low }).to_i16()
+}

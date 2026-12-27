@@ -1,0 +1,322 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace gemrb.audio
+
+priv fn audio_bytes(rel: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.read(gemrb.testkit.fixture_path("audio/$rel"))?
+}
+
+/// The paths of the fixtures or of the demo files in a directory with this extension, sorted.
+priv fn sound_files(dir: str, extension: str) -> Vec<str> needs { std.sys.Fs } {
+    ["$dir/${entry.name}" for entry in gemrb.streams.list(dir) if entry.name.ends_with(extension)]
+}
+
+/// Reads the whole sound in parts of this size.
+priv fn read_in_parts(mut sound: Sound, size: u64) -> Vec<i16> needs { Vorbis } {
+    let all: Vec<i16> = []
+    let part = Vec.filled<i16>(size, 0)
+    loop {
+        let count = sound.read(mut part.items.slice_mut(0, size))
+        if count == 0 { return all }
+        all.append_copy(part[0..count].to_vec())
+    }
+}
+
+priv fn pcm_text(samples: [i16]) -> str { gemrb.testkit.hex64(gemrb.testkit.hash_pcm(samples)) }
+
+priv fn opened(bytes: [u8]) -> Vec<i16> needs { Vorbis } fails { BadSound } {
+    let sound = Sound.open(bytes.to_vec())?
+    let samples = sound.read_all()
+    Sound.close(move sound)
+    samples
+}
+
+priv fn refused(bytes: [u8]) -> bool needs { Vorbis } {
+    match try opened(bytes) {
+        .Ok(_) => false,
+        .Err(_) => true,
+    }
+}
+
+/// How many samples the file claims, and how many it gives.
+priv fn claimed_and_read(bytes: [u8]) -> (u64, u64) needs { Vorbis } fails { BadSound } {
+    let sound = Sound.open(bytes.to_vec())?
+    let claimed = sound.sample_count()
+    let count = sound.read_all().len()
+    Sound.close(move sound)
+    (claimed, count)
+}
+
+/// The bytes with a little-endian number of `size` bytes at `at`.
+priv fn with_number(bytes: [u8], at: u64, value: u32, size: u64) -> Vec<u8> {
+    let out = bytes.to_vec()
+    for i in 0..size { out[at + i] = ((value >> (8 * i).to_u32()) & 0xff).to_u8() }
+    out
+}
+
+/// Compares the files with the lines of C++: path, channels, rate, length, number of samples, how many C++ gave, and their hash.
+priv fn compare_sounds(section: str, part_sizes: [u64]) -> u64 needs {
+    std.sys.Fs
+    Vorbis
+    std.test.Asserts
+} fails { std.sys.IoError, std.Malformed, NotFound, BadSound } {
+    let lines = gemrb.testkit.section_lines("audio.txt", section)?
+    for line in lines {
+        let words = line.split(" ")
+        for size in part_sizes {
+            let sound = Sound.open(std.sys.Fs.read(words[0])?)?
+            let head = "${words[0]} ${sound.channels()} ${sound.rate()} ${sound.length_ms()} ${sound.sample_count()}"
+            let samples = if size == 0 { sound.read_all() } else { read_in_parts(mut sound, size) }
+            let claimed = sound.sample_count()
+            Sound.close(move sound)
+            // C++ ends the stereo files too early (D100)
+            let count = std.num.parse_u64(words[5]) ?? 0
+            let whole = section == "ogg" || samples.len() == count
+            std.test.assert_eq("${words[0]} is complete", whole && (samples.len() == claimed || words[0].contains("stopped")), true)
+            std.test.assert_eq("parts of $size", "$head $count ${pcm_text(samples[0..count])}", line)
+        }
+    }
+    lines.len()
+}
+
+test "T300 ACM equals C++" {
+    provide { std.sys.Host, Vorbis } {
+        assert compare_sounds("acm", [0, 1, 7, 4096])? == 41
+        let plain = Sound.open(audio_bytes("acm/levels3.acm")?)?
+        assert plain.channels() == 2
+        Sound.close(move plain)
+    }
+}
+
+test "T301 damaged ACM" {
+    provide { std.sys.Host, Vorbis } {
+        let files: [(str, u64); 2] = [("acm/method19.acm", 14), ("acm/mono.wavc", 42)]
+        for (name, header) in files {
+            let whole = audio_bytes(name)?
+            let bytes = if header == 14 { whole } else { whole[0..100].to_vec() }
+            let (most, _) = claimed_and_read(bytes)?
+            let shorter: u64 = 0
+            for size in 0..bytes.len() {
+                if size < header {
+                    assert refused(bytes[0..size])
+                } else {
+                    let (claimed, count) = claimed_and_read(bytes[0..size])?
+                    assert claimed == most && count <= most
+                    assert size > header || count == 0
+                    if count > 0 && count < most { shorter += 1 }
+                }
+            }
+            // some of them end with their data
+            assert shorter > 0
+            for at in 0..bytes.len() {
+                let changed = with_number(bytes, at, (bytes[at] ^ 0xff).to_u32(), 1)
+                if (try claimed_and_read(changed)) is .Ok((claimed, count)) { assert count <= claimed }
+            }
+            let start = header - 14
+            assert refused(with_number(bytes, start + 12, 2, 2))
+            assert refused(with_number(bytes, start + 4, 4294967295, 4))
+            // the sound ends with its data
+            let long = opened(with_number(bytes, start + 4, 100000000, 4))?.len()
+            std.test.assert_eq("$name of $most", long >= std.num.min(most, 28) && long < 100000, true)
+        }
+        // no pauses, method 19 with the code 31, method 22 with 127 and method 29 with 127
+        for method in [19u64, 22, 29] {
+            let head = audio_bytes("acm/method19.acm")?[0..14].to_vec()
+            // 4 bits, 16 bits, 5 bits for the method, and then only ones
+            let bits: u64 = 15 | (3 << 4) | (method << 20) | (0x7f << 25)
+            for i in 0..8 { head.push(((bits >> (8 * i).to_u32()) & 0xff).to_u8()) }
+            for _ in 0..200 { head.push(0xff) }
+            assert opened(head)?.len() == 0
+        }
+    }
+}
+
+test "T302 WAV equals C++" {
+    provide { std.sys.Host, Vorbis } {
+        assert compare_sounds("wav", [0, 1, 7, 4096])? == 12
+    }
+}
+
+test "T303 refused and cut off WAV" {
+    provide { std.sys.Host, Vorbis } {
+        for name in ["adpcm", "bits24", "channels0", "channels3", "no_data"] {
+            assert refused(audio_bytes("wav_bad/$name.wav")?)
+        }
+        assert refused([])
+        let files: [(str, u64, u64); 3] = [("frames1023.wav", 44, 2), ("fact.wav", 56, 2), ("mono8.wav", 44, 1)]
+        for (name, header, sample) in files {
+            let bytes = audio_bytes("wav/$name")?
+            let whole = opened(bytes)?
+            for size in 0..bytes.len() {
+                if size < header {
+                    assert refused(bytes[0..size])
+                } else {
+                    // a chunk can follow the samples
+                    let count = std.num.min((size - header) / sample, whole.len())
+                    assert opened(bytes[0..size])? == whole[0..count].to_vec()
+                }
+            }
+        }
+    }
+}
+
+test "T304 Ogg equals C++" {
+    provide { std.sys.Host, Vorbis } {
+        let files = sound_files("demo/override", ".ogg").len() + sound_files("demo/sounds", ".ogg").len()
+        assert compare_sounds("ogg", [0, 1000])? == files
+        let line = gemrb.testkit.section_lines("known_differences_audio.txt", "a stereo ogg (D100)")?[0].split(" ")
+        let samples = opened(audio_bytes("ogg/stereo.ogg")?)?
+        assert samples.len() == 17640
+        assert line[5] == "8820" && line[6] == pcm_text(samples[0..8820])
+        // the right channel gets louder until the end
+        let (_, right) = split(samples)
+        assert loudness(right[7820..8820]) > 2 * loudness(right[3000..4000])
+    }
+}
+
+/// The mean of the absolute values.
+priv fn loudness(samples: [i16]) -> i64 {
+    let sum: i64 = 0
+    for s in samples { sum += if s < 0 { -s.to_i64() } else { s.to_i64() } }
+    if samples.is_empty() { 0 } else { sum / samples.len().to_i64() }
+}
+
+/// Memory of this process in KiB.
+priv fn resident_kib() -> u64 needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, NotFound, std.Overflow } {
+    let status = std.sys.Fs.read_text("/proc/self/status")?
+    let at = status.find("VmRSS:")? + 6
+    std.num.parse_u64(status[at..status.find_from("kB", at)?].trim())?
+}
+
+test "T305 damaged Ogg" {
+    provide { std.sys.Host, Vorbis } {
+        let bytes = std.sys.Fs.read("demo/override/btnpress.ogg")?
+        let whole = opened(bytes)?
+        assert refused([])
+        for i in 0..64 {
+            let size = bytes.len() * i / 64
+            match try opened(bytes[0..size]) {
+                .Ok(samples) => { assert size > 1000 && samples.len() < whole.len() }
+                .Err(_) => { assert size < 6000 }
+            }
+        }
+        let broken = bytes.clone()
+        for at in 6000..6100 { broken[at] = broken[at] ^ 0x55 }
+        assert opened(broken)?.len() < whole.len()
+        // of 10 pages with samples, only the damaged one is lost
+        let long = std.sys.Fs.read("demo/override/spell_02.ogg")?
+        let complete = opened(long)?.len()
+        for at in 23000..23100 { long[at] = long[at] ^ 0x55 }
+        let rest = opened(long)?.len()
+        assert rest < complete && rest > complete * 3 / 4
+        let before: u64 = 0
+        for i in 0..220 {
+            if i == 20 { before = resident_kib()? }
+            let _ = opened(bytes[0..7000])?
+            assert refused(bytes[0..500])
+        }
+        let grown = std.u64.saturating_sub(resident_kib()?, before)
+        std.test.assert_eq("$grown KiB more", grown < 2000, true)
+    }
+}
+
+/// If the header is refused. The sound is not decoded, as that could take minutes.
+priv fn refused_at_once(bytes: [u8]) -> bool needs { Vorbis } {
+    match try Sound.open(bytes.to_vec()) {
+        .Ok(sound) => {
+            Sound.close(move sound)
+            false
+        }
+        .Err(_) => true,
+    }
+}
+
+test "T336 files that claim too much" {
+    provide { std.sys.Host, Vorbis } {
+        let acm = audio_bytes("acm/method19.acm")?[0..14].to_vec()
+        for _ in 0..4 { acm.push(0) }
+        // the rows and the levels of a block, with 1048576 values at most
+        for (levels, rows, bad) in [(10u32, 1024u32, false), (10, 1025, true), (15, 32, false), (15, 33, true), (15, 4095, true)] {
+            std.test.assert_eq("ACM $levels $rows", refused_at_once(with_number(acm, 12, rows << 4 | levels, 2)), bad)
+        }
+        let wav = audio_bytes("wav/mono16.wav")?
+        for (rate, bad) in [(1000u32, false), (384000, false), (384001, true), (4294967295, true), (0, true), (8, true), (999, true)] {
+            std.test.assert_eq("WAV $rate", refused_at_once(with_number(wav, 24, rate, 4)), bad)
+        }
+        let ogg = audio_bytes("ogg_bad/claims20.ogg")?
+        for size in [16384u64, 20, 8, 6] {
+            let sound = Sound.open(ogg.clone())?
+            let claimed = sound.sample_count()
+            let count = read_in_parts(mut sound, size).len()
+            Sound.close(move sound)
+            std.test.assert_eq("Ogg in parts of $size", (claimed, count), (20, 20))
+        }
+        assert opened(ogg)?.len() == 20
+    }
+}
+
+test "T306 split channels" {
+    provide { std.sys.Host, Vorbis } {
+        for name in [
+            "wav/frames1.wav", "wav/frames1023.wav", "wav/frames1024.wav", "wav/frames1025.wav", "wav/frames5000.wav", "wav/stereo8.wav",
+            "wav/tail.wav", "ogg/stereo.ogg",
+        ] {
+            let samples = opened(audio_bytes(name)?)?
+            assert !samples.is_empty()
+            let (left, right) = split(samples)
+            assert left.len() * 2 == samples.len() && right.len() == left.len()
+            for i in 0..left.len() { assert left[i] == samples[2 * i] && right[i] == samples[2 * i + 1] }
+        }
+        for line in gemrb.testkit.section_lines("audio.txt", "split acm")? {
+            let words = line.split(" ")
+            let (left, right) = split(opened(std.sys.Fs.read(words[0])?)?)
+            assert "${words[0]} ${left.len()} ${pcm_text(left)} ${pcm_text(right)}" == line
+        }
+        let (left, right) = split([1, 2, 3])
+        assert left == [1] && right == [2]
+    }
+}
+
+test "T307 load sounds" {
+    provide { std.sys.Host, Vorbis } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let ogg = std.sys.Fs.read("demo/override/btnpress.ogg")?
+        for (name, bytes) in [
+            ("a.wav", ogg.clone()),
+            ("b.wav", audio_bytes("acm/stereo.wavc")?),
+            ("c.acm", audio_bytes("acm/levels3.acm")?),
+            ("d.ogg", ogg.clone()),
+            ("e.wav", b"RIFF".to_vec()),
+            ("f.acm", audio_bytes("acm/levels3.acm")?),
+            ("f.wav", audio_bytes("wav/mono8.wav")?),
+            ("g.acm", b"damaged".to_vec()),
+            ("g.wav", audio_bytes("wav/mono8.wav")?),
+        ] {
+            std.sys.Fs.write(t.join(name)?, bytes)?
+        }
+        let manager = gemrb.res.Manager.new()
+        manager.add("sounds", gemrb.res.Source.directory(t.path())?)
+        provide { gemrb.res.Live(manager), std.sys.Stdio.Capture, gemrb.log.Stdout(.Debug) } {
+            let found: [(str, u32, u64); 6] = [
+                ("a", 44100, 30840), ("b", 44100, 12286), ("c", 22050, 576), ("d", 44100, 30840), ("f", 22050, 576), ("g", 11025, 3001),
+            ]
+            for (name, rate, count) in found {
+                let loaded = load_sound(name)
+                let .Some(sound) = move loaded else { std.test.fail_msg("$name is missing"); return }
+                std.test.assert_eq(name, (sound.rate(), sound.sample_count()), (rate, count))
+                Sound.close(move sound)
+            }
+            for name in ["e", "nothing", ""] {
+                match load_sound(name) {
+                    .Some(sound) => { Sound.close(move sound); std.test.fail_msg("$name is a sound") }
+                    .None => {}
+                }
+            }
+            let log = std.sys.Stdio.CaptureControl.stdout_text() ?? ""
+            assert log.contains("e.wav") && log.contains("nothing")
+        }
+    }
+}

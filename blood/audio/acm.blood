@@ -1,0 +1,247 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace gemrb.audio
+
+const ACM_SIGNATURE: u32 = 0x01032897
+/// Where the value 0 is in the table of values.
+const MIDDLE: i32 = 0x8000
+
+/// Files of the games have much smaller blocks. A larger one would let a few bytes reserve much memory (D107).
+const MAX_BLOCK: u64 = 1048576
+
+/// A block of an ACM file is a matrix: each column holds one frequency band, and each row 1 << levels samples.
+priv struct AcmReader {
+    bytes: Vec<u8>
+    /// The next byte, and the bits of the previous ones that are not used yet.
+    at: u64
+    bits: u32
+    bit_count: u32
+    levels: u32
+    rows: u64
+    left: u64
+    /// The decoded block, and how much of it was read.
+    block: Vec<i32>
+    used: u64
+    ready: u64
+    values: Vec<i16>
+    /// The last two values of each band.
+    memory: Vec<i32>
+}
+
+priv fn open_acm(move bytes: Vec<u8>) -> (AcmReader, SoundFormat) fails { BadSound } {
+    let (format, levels, rows, at) = read_acm_header(bytes) catch { gemrb.streams.OutOfBounds { .. } => fail BadSound {} }
+    let columns = power_of_2(levels)
+    if rows == 0 || columns * rows > MAX_BLOCK || format.samples > MAX_SAMPLES { fail BadSound {} }
+    let acm = AcmReader {
+        bytes, at, bits: 0, bit_count: 0, levels, rows, left: format.samples, block: Vec.filled(columns * rows, 0), used: 0, ready: 0,
+        values: Vec.filled(0x10000, 0), memory: Vec.filled(2 * columns, 0),
+    }
+    (acm, format)
+}
+
+/// The format, the levels, the rows, and where the blocks start. WAVC is a header in front of an ACM file.
+priv fn read_acm_header(bytes: [u8]) -> (SoundFormat, u32, u64, u64) fails { gemrb.streams.OutOfBounds } {
+    let r = gemrb.streams.Reader.new(bytes)
+    let wavc = starts_with(bytes, "WAVC")
+    if wavc { r.seek(28)? }
+    if r.read_u32()? != ACM_SIGNATURE { fail gemrb.streams.OutOfBounds {} }
+    let samples = r.read_u32()?.to_u64()
+    let channels = r.read_u16()?
+    let rate = r.read_u16()?.to_u32()
+    let packed = r.read_u16()?
+    // plain ACM headers often claim mono for stereo music
+    let channels = if wavc { std.num.min(channels, 255).to_u8() } else { 2 }
+    (SoundFormat { channels, rate, samples }, (packed & 15).to_u32(), (packed >> 4).to_u64(), r.position())
+}
+
+pub fn AcmReader.decode_samples(mut acm: AcmReader, mut out: [i16]) -> u64 {
+    for i in 0..out.len() {
+        if acm.used == acm.ready && !acm.next_block() { return i }
+        out[i] = to_i16(acm.block[acm.used] >> acm.levels.to_i32())
+        acm.used += 1
+    }
+    out.len()
+}
+
+/// Decodes the next block, or gives false at the end.
+priv fn AcmReader.next_block(mut acm: AcmReader) -> bool {
+    acm.used = 0
+    acm.ready = 0
+    if acm.left == 0 || acm.at >= acm.bytes.len() { return false }
+    if !acm.unpack() {
+        acm.left = 0
+        return false
+    }
+    acm.join_bands()
+    acm.ready = std.num.min(acm.left, acm.block.len())
+    acm.left -= acm.ready
+    true
+}
+
+priv fn power_of_2(exponent: u32) -> u64 {
+    let one: u64 = 1
+    one << exponent.to_u64()
+}
+
+/// The next bits, the lowest first. Behind the end they are 0.
+priv fn AcmReader.take(mut acm: AcmReader, count: u32) -> u32 {
+    while acm.bit_count < count {
+        if acm.at < acm.bytes.len() { acm.bits = acm.bits | (acm.bytes[acm.at].to_u32() << acm.bit_count) }
+        acm.at += 1
+        acm.bit_count += 8
+    }
+    let taken = acm.bits & ((1 << count) - 1)
+    acm.bits = acm.bits >> count
+    acm.bit_count -= count
+    taken
+}
+
+/// Fills the block. False if a column ends the sound, or has a code that does not exist.
+priv fn AcmReader.unpack(mut acm: AcmReader) -> bool {
+    let count = power_of_2(acm.take(4)).to_i32()
+    let step = acm.take(16).to_i32()
+    let value: i32 = 0
+    for i in 0..count {
+        acm.values[(MIDDLE + i).to_u64()] = to_i16(value)
+        value = wrapping_add(value, step)
+        acm.values[(MIDDLE - i - 1).to_u64()] = to_i16(wrapping_sub(0, value))
+    }
+    for column in 0..power_of_2(acm.levels) {
+        if !acm.fill_column(column) { return false }
+    }
+    true
+}
+
+@overflow(wrap)
+priv fn wrapping_add(a: i32, b: i32) -> i32 { a + b }
+
+@overflow(wrap)
+priv fn wrapping_sub(a: i32, b: i32) -> i32 { a - b }
+
+/// Puts the value with this number, which can be negative, into a row. Rows behind the end are dropped.
+priv fn AcmReader.put(mut acm: AcmReader, column: u64, row: u64, number: i32) {
+    if row < acm.rows { acm.block[row * power_of_2(acm.levels) + column] = acm.values[(MIDDLE + number).to_u64()].to_i32() }
+}
+
+priv fn AcmReader.fill_column(mut acm: AcmReader, column: u64) -> bool {
+    let method = acm.take(5)
+    match method {
+        0 => {
+            for row in 0..acm.rows { acm.block[row * power_of_2(acm.levels) + column] = 0 }
+            true
+        }
+        m if m >= 3 && m <= 16 => {
+            for row in 0..acm.rows {
+                let number = acm.take(method).to_i32() - power_of_2(method - 1).to_i32()
+                acm.put(column, row, number)
+            }
+            true
+        }
+        17 | 18 | 20 | 21 | 23 | 24 | 26 | 27 => {
+            acm.fill_prefixed(column, method)
+            true
+        }
+        19 => acm.fill_packed(column, 5, 3, 3),
+        22 => acm.fill_packed(column, 7, 5, 3),
+        29 => acm.fill_packed(column, 7, 11, 2),
+        _ => false,
+    }
+}
+
+/// Short codes for zeros. Methods 17, 20, 23 and 26 have one for two zeros and one for a single zero.
+priv fn AcmReader.fill_prefixed(mut acm: AcmReader, column: u64, method: u32) {
+    let pairs = method == 17 || method == 20 || method == 23 || method == 26
+    let row: u64 = 0
+    while row < acm.rows {
+        if acm.take(1) == 0 {
+            acm.zero(column, row)
+            if pairs { acm.zero(column, row + 1) }
+            row += if pairs { 2 } else { 1 }
+            continue
+        }
+        if pairs && acm.take(1) == 0 {
+            acm.zero(column, row)
+            row += 1
+            continue
+        }
+        let number = match method {
+            17 | 18 => without_zero(acm.take(1), 1),
+            20 | 21 => without_zero(acm.take(2), 2),
+            23 | 24 => if acm.take(1) == 0 {
+                without_zero(acm.take(1), 1)
+            } else {
+                // -3, -2, 2, 3
+                let code = acm.take(2).to_i32()
+                if code < 2 { code - 3 } else { code }
+            },
+            _ => without_zero(acm.take(3), 4),
+        }
+        acm.put(column, row, number)
+        row += 1
+    }
+}
+
+/// The value 0 is not in the table: it can be another number there if the block has a step.
+priv fn AcmReader.zero(mut acm: AcmReader, column: u64, row: u64) {
+    if row < acm.rows { acm.block[row * power_of_2(acm.levels) + column] = 0 }
+}
+
+/// The codes for -limit to limit, without 0.
+priv fn without_zero(code: u32, limit: i32) -> i32 {
+    let number = code.to_i32() - limit
+    if number < 0 { number } else { number + 1 }
+}
+
+/// Each code holds the values of several rows, as digits.
+priv fn AcmReader.fill_packed(mut acm: AcmReader, column: u64, bits: u32, base: u32, digits: u64) -> bool {
+    let row: u64 = 0
+    while row < acm.rows {
+        let code = acm.take(bits)
+        for i in 0..digits {
+            acm.put(column, row + i, (code % base).to_i32() - (base / 2).to_i32())
+            code = code / base
+        }
+        if code != 0 { return false }
+        row += digits
+    }
+    true
+}
+
+/// Joins two bands to one with twice the rate, until there is only one.
+priv fn AcmReader.join_bands(mut acm: AcmReader) {
+    let bands = power_of_2(acm.levels) / 2
+    let rows = acm.rows * 2
+    // each level has its own part of the memory
+    let start: u64 = 0
+    let first = true
+    while bands > 0 {
+        for band in 0..bands { acm.join_band(band, bands, rows, start + 2 * band) }
+        if first {
+            for row in 0..rows { acm.block[row * bands] = wrapping_add(acm.block[row * bands], 1) }
+        }
+        first = false
+        start += 2 * bands
+        bands = bands >> 1
+        rows = rows * 2
+    }
+}
+
+@overflow(wrap)
+priv fn AcmReader.join_band(mut acm: AcmReader, band: u64, bands: u64, rows: u64, memory: u64) {
+    let before = acm.memory[memory]
+    let last = acm.memory[memory + 1]
+    let at = band
+    for _ in 0..(rows / 2) {
+        let low = acm.block[at]
+        let high = acm.block[at + bands]
+        acm.block[at] = before + 2 * last + low
+        acm.block[at + bands] = 2 * low - last - high
+        before = low
+        last = high
+        at += 2 * bands
+    }
+    acm.memory[memory] = before
+    acm.memory[memory + 1] = last
+}

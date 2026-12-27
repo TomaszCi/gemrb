@@ -1,0 +1,350 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace gemrb.audio
+
+/// What the backend was asked to do, for the tests.
+priv struct Record {
+    calls: Vec<str>
+    next: u32
+    /// Of each source: when its sound ends in ms, or .None if none was played, and if it loops.
+    ends: Map<u32, (Option<u64>, bool)>
+    /// Of each buffer: its length in ms.
+    lengths: Map<u32, u64>
+    /// The sources and the buffers that they play.
+    queued: Vec<(u32, u32)>
+    fed: Vec<i16>
+    /// Of each part that was fed: the number of samples, the channels and the rate.
+    parts: Vec<(u64, u8, u32)>
+    /// The channels and the rate of each part that waits in the stream, and how many were played since the last one was fed.
+    waiting: Vec<(u8, u32)>
+    played: u64
+    silent: bool
+    /// How many sounds were started.
+    started: u64
+}
+
+priv service Recording {
+    fn take() -> Vec<str>
+    fn fed() -> Vec<i16>
+    fn parts() -> Vec<(u64, u8, u32)>
+    /// The stream plays this many of its parts.
+    fn play_parts(count: u64)
+    fn set_silent(yes: bool)
+    fn started() -> u64
+    fn buffer_count() -> u64
+}
+
+/// If a sound was started on the source, and it was neither stopped nor freed and has not finished.
+priv fn Record.is_busy(r: Record, source: u32, now: u64) -> bool {
+    match r.ends.lookup(source) {
+        .Some((.Some(end), looped)) => looped || now < end,
+        _ => false,
+    }
+}
+
+priv fn now_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1000000 }
+
+/// Writes down all calls. A source finishes after the length of its sound, unless it loops.
+priv layer Recorded: AudioBackend, Recording needs { std.sys.Clock } {
+    let state: std.sync.Mutex<Record> = std.sync.Mutex.new(Record {
+        calls: [], next: 1, ends: Map.new(), lengths: Map.new(), queued: [], fed: [], parts: [], waiting: [], played: 0, silent: false, started: 0,
+    })
+    fn create_source(config: Playback) -> Option<Source> {
+        state.with { mut r =>
+            r.next += 1
+            r.calls.push("new ${config_text(config)}")
+            r.ends.insert(r.next, (.None, config.looped))
+            .Some(Source { first: r.next, second: 0 })
+        }
+    }
+    fn free_source(source: Source) {
+        state.with { mut r =>
+            r.calls.push("free")
+            let _ = r.ends.remove(source.first)
+        }
+    }
+    fn load(samples: [i16], channels: u8, rate: u32, split: bool) -> Option<Buffer> {
+        state.with { mut r =>
+            r.next += 1
+            r.calls.push("load ${samples.len()} ${flag(split)}")
+            r.lengths.insert(r.next, samples.len() * 1000 / (channels.to_u64() * rate.to_u64()))
+            .Some(Buffer { first: r.next, second: 0 })
+        }
+    }
+    fn free_buffer(buffer: Buffer) -> bool {
+        let now = now_ms()
+        state.with { mut r =>
+            for (source, used) in r.queued { if used == buffer.first && r.is_busy(source, now) { return false } }
+            let _ = r.lengths.remove(buffer.first)
+            true
+        }
+    }
+    fn enqueue(source: Source, buffer: Buffer) -> bool {
+        let now = now_ms()
+        state.with { mut r =>
+            let length = r.lengths.lookup(buffer.first) ?? 0
+            let (_, looped) = r.ends.lookup(source.first) ?? (.None, false)
+            r.calls.push("play $length")
+            r.started += 1
+            // what has ended there does not play again
+            if !r.is_busy(source.first, now) { r.queued = [q for q in r.queued if q.0 != source.first] }
+            r.queued.push((source.first, buffer.first))
+            r.ends.insert(source.first, (.Some(now + length), looped))
+            true
+        }
+    }
+    fn is_playing(source: Source) -> bool {
+        let now = now_ms()
+        state.with { mut r => r.is_busy(source.first, now) }
+    }
+    fn configure(source: Source, config: Playback) {
+        state.with { mut r => r.calls.push("configure ${source.first} ${config_text(config)}") }
+    }
+    fn stop(source: Source) {
+        state.with { mut r =>
+            r.calls.push("stop")
+            let (_, looped) = r.ends.lookup(source.first) ?? (.None, false)
+            r.ends.insert(source.first, (.None, looped))
+        }
+    }
+    fn stop_looping(source: Source) {
+        state.with { mut r =>
+            let (end, _) = r.ends.lookup(source.first) ?? (.None, false)
+            r.ends.insert(source.first, (end, false))
+        }
+    }
+    fn set_occluded(source: Source, occluded: bool) { state.with { mut r => r.calls.push("occluded ${source.first} ${flag(occluded)}") } }
+    fn set_pitch(_source: Source, percent: i32) { state.with { mut r => r.calls.push("pitch $percent") } }
+    fn set_position(source: Source, position: gemrb.geom.Point, height: i32) {
+        state.with { mut r => r.calls.push("position ${source.first} ${position.x},${position.y},$height") }
+    }
+    fn set_volume(_source: Source, master: i32, channel: i32) { state.with { mut r => r.calls.push("volume $master $channel") } }
+    fn create_stream(_config: Playback) -> Option<Stream> { .Some(Stream { source: 1 }) }
+    fn free_stream(_stream: Stream) {}
+    fn feed(_stream: Stream, samples: [i16], channels: u8, rate: u32) -> bool {
+        state.with { mut r =>
+            r.played = 0
+            // as OpenAL, which has one format for all parts that wait
+            for part in r.waiting { if part != (channels, rate) { return false } }
+            r.waiting.push((channels, rate))
+            r.calls.push("feed ${samples.len()}")
+            r.fed.append_copy(samples.to_vec())
+            r.parts.push((samples.len(), channels, rate))
+            true
+        }
+    }
+    fn has_processed(_stream: Stream) -> bool { state.with { mut r => r.played > 0 } }
+    fn pause(_stream: Stream) { state.with { mut r => r.calls.push("pause") } }
+    fn resume(_stream: Stream) { state.with { mut r => r.calls.push("resume") } }
+    fn stop_stream(_stream: Stream) {
+        state.with { mut r =>
+            r.calls.push("stop stream")
+            r.waiting.clear()
+            r.played = 0
+        }
+    }
+    fn set_stream_volume(_stream: Stream, master: i32, channel: i32) { state.with { mut r => r.calls.push("stream volume $master $channel") } }
+    fn set_listener(_position: gemrb.geom.Point) {}
+    fn set_reverb(_reverb: Reverb) {}
+    fn is_silent() -> bool { state.with { mut r => r.silent } }
+    fn take() -> Vec<str> { state.with { mut r => std.mem.take(mut r.calls) } }
+    fn fed() -> Vec<i16> { state.with { mut r => r.fed.clone() } }
+    fn parts() -> Vec<(u64, u8, u32)> { state.with { mut r => r.parts.clone() } }
+    fn play_parts(count: u64) {
+        state.with { mut r =>
+            let played = std.num.min(count, r.waiting.len())
+            r.waiting = r.waiting.slice(played, r.waiting.len())
+            r.played += played
+        }
+    }
+    fn set_silent(yes: bool) { state.with { mut r => { r.silent = yes } } }
+    fn started() -> u64 { state.with { mut r => r.started } }
+    fn buffer_count() -> u64 { state.with { mut r => r.lengths.len() } }
+}
+
+/// A WAV file of silence with 1000 samples per second.
+priv fn silence(length_ms: u64, channels: u8 = 1) -> Vec<u8> {
+    let size = length_ms.to_u32() * channels.to_u32() * 2
+    let out = std.bytes.Bytes.new()
+    out.push_str("RIFF")
+    out.push_u32_le(size + 36)
+    out.push_str("WAVEfmt ")
+    out.push_u32_le(16)
+    out.push_u16_le(1)
+    out.push_u16_le(channels.to_u16())
+    out.push_u32_le(1000)
+    out.push_u32_le(1000 * channels.to_u32() * 2)
+    out.push_u16_le(channels.to_u16() * 2)
+    out.push_u16_le(16)
+    out.push_str("data")
+    out.push_u32_le(size)
+    for _ in 0..size { out.push_byte(0) }
+    out.into_vec()
+}
+
+/// Gives a sound of N ms for the name sN, a stereo one for tN, and nothing for others.
+priv layer Silences(move dir: str): gemrb.res.Resources needs { std.sys.Fs } {
+    fn has(_name: str, _format: gemrb.res.Format, _silent: bool) -> bool { false }
+    fn find(name: str, format: gemrb.res.Format, _silent: bool) -> Option<gemrb.res.Resource> {
+        if format.extension != "wav" || name.is_empty() || !(name.starts_with("s") || name.starts_with("t")) { return .None }
+        let length = std.num.parse_u64(name[1..]) ?? 0
+        let path = "$dir/$name"
+        std.sys.Fs.write(path, silence(length, if name.starts_with("t") { 2 } else { 1 })) catch { std.sys.IoError { .. } => return .None }
+        .Some(gemrb.res.Resource.open(path, name) catch { std.sys.IoError { .. } => return .None })
+    }
+}
+
+priv fn milliseconds(ms: u64) -> std.time.Duration { std.time.Duration { ns: ms.to_i64() * 1000000 } }
+
+priv fn ref_of(name: str) -> gemrb.strings.ResRef { gemrb.strings.ResRef.new(name) }
+
+priv fn count_of(calls: [str], start: str) -> u64 {
+    let count: u64 = 0
+    for call in calls { if call.starts_with(start) { count += 1 } }
+    count
+}
+
+test "T318 effects" {
+    provide { std.sys.Host, Vorbis } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.path().clone()
+        provide { std.sys.Clock.Test, Recorded, Silences(dir.clone()), std.Log.Null } {
+            let settings = Settings.new()
+            settings.set_channel("GUI", 60)
+            let here = settings.for_effect(.Gui, gemrb.geom.Point.new(10, 20))
+            let flat = settings.for_screen(.Gui)
+            let area = ref_of("AR0100")
+            let sounds = Sounds.new([ref_of("s70"), ref_of("missing")])
+
+            let .Some(first) = sounds.play("s100", flat, area) else { std.test.fail_msg("no sound"); return }
+            assert first.length_ms == 100 && sounds.is_playing(first.handle)
+            assert Recording.take() == ["load 100 0", "new ${config_text(flat)}", "play 100"]
+            assert sounds.play("s100", flat, area).is_some()
+            assert count_of(Recording.take(), "load") == 0
+
+            // both have finished, so the next call frees them
+            std.sys.Clock.Test.advance(milliseconds(100))
+            assert !sounds.is_playing(first.handle)
+            assert sounds.play("", flat, area).is_none()
+            assert count_of(Recording.take(), "free") == 2
+            sounds.stop(first.handle)
+            sounds.set_position(first.handle, gemrb.geom.Point.new(1, 1))
+            assert Recording.take().is_empty()
+            assert sounds.play("missing", flat, area).is_none()
+
+            assert sounds.play("t50", here, area).is_some() && sounds.play("t50", flat, area).is_some() && sounds.play("t50", here, area).is_some()
+            let calls = Recording.take()
+            assert calls[0] == "load 100 1" && count_of(calls, "load 100 0") == 1 && count_of(calls, "load") == 2
+
+            let .Some(chosen) = sounds.play_default(0, flat) else { std.test.fail_msg("no default sound"); return }
+            assert chosen.length_ms == 70
+            assert sounds.play_default(1, flat).is_none() && sounds.play_default(2, flat).is_none()
+
+            let .Some(moved) = sounds.play("s100", here, area) else { std.test.fail_msg("no sound"); return }
+            let _ = Recording.take()
+            sounds.set_position(moved.handle, gemrb.geom.Point.new(5, 6))
+            assert Recording.take()[0].ends_with(" 5,6,0")
+            sounds.stop(moved.handle)
+            assert !sounds.is_playing(moved.handle)
+
+            assert sounds.play("s100", flat, area).is_some()
+            for i in 0..45 { assert sounds.play("s${200 + i}", flat, area).is_some() }
+            // everything is in use, so nothing was freed
+            assert Recording.buffer_count() == 45 + 4
+            // all have finished, so the cache shrinks to its size and keeps it
+            std.sys.Clock.Test.advance(milliseconds(1000))
+            for i in 0..5 {
+                assert sounds.play("s${300 + i}", flat, area).is_some()
+                assert Recording.buffer_count() == 40
+            }
+        }
+        provide { std.sys.Clock.Test, Recorded, Silences(dir.clone()), std.Log.Null } {
+            let sounds = Sounds.new([])
+            let settings = Settings.new()
+            let here = settings.for_effect(.Gui, gemrb.geom.Point.new(10, 20))
+            let flat = settings.for_screen(.Gui)
+            let area = ref_of("AR0100")
+            // the other way round: a stereo sound is loaded again for its place, a mono one is not
+            for (name, place) in [("t60", false), ("t60", true), ("t60", false), ("t60", true), ("s60", false), ("s60", true)] {
+                assert sounds.play(name, if place { here } else { flat }, area).is_some()
+            }
+            assert [call.clone() for call in Recording.take() if call.starts_with("load")] == ["load 120 0", "load 120 1", "load 60 0"]
+
+            let looped = flat
+            looped.looped = true
+            let .Some(endless) = sounds.play("s50", looped, area) else { std.test.fail_msg("no sound"); return }
+            std.sys.Clock.Test.advance(milliseconds(500))
+            assert sounds.is_playing(endless.handle)
+            sounds.stop_looping(endless.handle)
+            assert !sounds.is_playing(endless.handle)
+        }
+        provide { std.sys.Clock.Test, Recorded, Silences(move dir), std.Log.Null } {
+            let sounds = Sounds.new([])
+            for i in 0..45 { let _ = sounds.speak("s${200 + i}", Settings.new().for_dialog(.Dialog)) }
+            // each line interrupts the one before
+            assert Recording.buffer_count() == 40
+        }
+    }
+}
+
+test "T319 speech" {
+    provide { std.sys.Host, Vorbis } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.path().clone()
+        provide { std.sys.Clock.Test, Recorded, Silences(move dir), std.Log.Null } {
+            let settings = Settings.new()
+            settings.set_channel("DIALOG", 100)
+            let config = settings.for_dialog(.Dialog)
+            settings.set_channel("DIALOG", 40)
+            let quiet = settings.for_dialog(.Dialog)
+            assert config_text(quiet) != config_text(config)
+            let sounds = Sounds.new([])
+            sounds.stop_speech()
+            assert sounds.speak("s100", config) == 100
+            let calls = Recording.take()
+            assert count_of(calls, "new") == 1 && calls[calls.len() - 1] == "play 100"
+            assert sounds.speak("s200", config, false) == 200
+            let queued = Recording.take()
+            assert count_of(queued, "stop") == 0 && count_of(queued, "new") == 0 && count_of(queued, "play 200") == 1
+            assert sounds.speak("s300", quiet) == 300
+            let interrupted = Recording.take()
+            // the line has its own configuration
+            assert count_of(interrupted, "configure") == 1
+            for call in interrupted { if call.starts_with("configure") { assert call.ends_with(" ${config_text(quiet)}") } }
+            assert count_of(interrupted, "stop") == 1 && count_of(interrupted, "new") == 0
+            assert sounds.speak("missing", config) == 0
+            assert count_of(Recording.take(), "stop") == 0
+            sounds.stop_speech()
+            assert Recording.take() == ["stop"]
+        }
+    }
+}
+
+test "T320 occlusion" {
+    provide { std.sys.Host, Vorbis } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.path().clone()
+        provide { std.sys.Clock.Test, Recorded, Silences(move dir), std.Log.Null } {
+            let settings = Settings.new()
+            let sounds = Sounds.new([])
+            let play = [(50i32, "AR0100", "s100"), (150, "AR0100", "s200"), (350, "AR0100", "s200"), (50, "AR0200", "s200")]
+            for (x, area, name) in play { let _ = sounds.play(name, settings.for_effect(.Gui, gemrb.geom.Point.new(x, 50)), ref_of(area)) }
+            let _ = sounds.play("s200", settings.for_screen(.Gui), ref_of("AR0100"))
+            let _ = Recording.take()
+            let area = ref_of("ar0100")
+            sounds.update_occlusion(area, gemrb.geom.Region.new(0, 0, 300, 100)) { p => p.x < 100 || p.x > 300 }
+            let seen = [call.split(" ")[2].clone() for call in Recording.take()]
+            assert seen == ["0", "1", "1", "1"]
+            sounds.update_occlusion(area, gemrb.geom.Region.new(100, 0, 300, 100)) { p => p.x < 100 || p.x > 300 }
+            assert [call.split(" ")[2].clone() for call in Recording.take()] == ["1", "1", "0", "1"]
+            std.sys.Clock.Test.advance(milliseconds(150))
+            sounds.update_occlusion(area, gemrb.geom.Region.new(0, 0, 300, 100)) { _ => true }
+            assert [call.split(" ")[2].clone() for call in Recording.take() if call.starts_with("occluded")] == ["0", "1", "1"]
+        }
+    }
+}

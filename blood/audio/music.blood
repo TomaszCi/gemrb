@@ -1,0 +1,292 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace gemrb.audio
+
+/// What the player has to do.
+pub enum Cue {
+    /// Play the piece with this path, without extension, after the one that plays now.
+    Load(str)
+    /// Be silent at once.
+    Stop
+}
+
+/// Which pieces of the playlists in a folder are played, and in which order.
+pub struct Sequence {
+    priv dir: str
+    /// Of the list that plays. Empty if the music is about to end or has ended.
+    priv name: str
+    priv entries: Vec<PlaylistEntry>
+    priv playing: bool
+    priv current: u64
+    /// None if the music ends after this piece.
+    priv following: Option<u64>
+    /// The list to play after the end of this one.
+    priv pending: str
+    priv cues: Vec<Cue>
+}
+
+/// `dir` has the MUS files, and the folders with their pieces.
+pub fn Sequence.new(dir: str) -> Sequence {
+    Sequence { dir: dir.clone(), name: "", entries: [], playing: false, current: 0, following: .None, pending: "", cues: [] }
+}
+
+pub fn Sequence.is_playing(s: Sequence) -> bool { s.playing }
+
+/// If the list of this MUS file plays.
+pub fn Sequence.is_current(s: Sequence, file: str) -> bool { std.text.eq_ignore_ascii_case(file, "${s.name}.mus") }
+
+/// The cues since the last call, in order.
+pub fn Sequence.take_cues(mut s: Sequence) -> Vec<Cue> { std.mem.take(mut s.cues) }
+
+/// Plays the list of this MUS file, with `hard` at once, or else after an end that suits the current piece.
+/// False if there is no such file.
+pub fn Sequence.switch_to(mut s: Sequence, file: str, hard: bool) -> bool needs { std.Log, std.sys.Fs } {
+    if s.playing {
+        if s.is_current(file) { return true }
+        if hard { s.end_now() } else { s.end() }
+        if s.playing {
+            s.pending = file.clone()
+            return true
+        }
+    }
+    s.start(file)
+}
+
+/// Loads the list and plays its first piece.
+priv fn Sequence.start(mut s: Sequence, file: str) -> bool needs { std.Log, std.sys.Fs } {
+    s.name = ""
+    s.entries = []
+    s.current = 0
+    s.following = .None
+    if file == "*" { return false }
+    let path = gemrb.streams.join_resolved([s.dir.clone(), file.clone()])
+    let bytes = std.sys.Fs.read(path) catch {
+        std.sys.IoError { .. } => {
+            gemrb.log.error("Music", "Cannot read the playlist $path")
+            return false
+        }
+    }
+    let Playlist { name, entries } = Playlist.parse(bytes)
+    s.name = name
+    s.entries = entries
+    if s.entries.is_empty() { return true }
+    s.play_entry(0)
+    // as in C++, only here "end" does not lead back to the first piece
+    if s.entries[0].next.is_empty() { s.following = .Some(1 % s.entries.len()) }
+    s.playing = true
+    true
+}
+
+priv fn Sequence.play_entry(mut s: Sequence, at: u64) {
+    let file = s.entries[at].file.clone()
+    s.cue_piece(file)
+    s.current = at
+    if !s.entries[at].next.is_empty() {
+        // as in C++, an unknown piece changes nothing: the music ends after the first piece, and others are repeated
+        let found = s.entries.find_index { entry => entry.file == s.entries[at].next }
+        if found.is_some() { s.following = found }
+    } else {
+        // as in C++, "end" does not end the music, but starts it again
+        s.following = .Some(if s.entries[at].end == "end" { 0 } else { (at + 1) % s.entries.len() })
+    }
+}
+
+priv fn Sequence.cue_piece(mut s: Sequence, file: str) {
+    let start = std.text.ascii_lower_str(file)
+    let path = if start.starts_with("mx9000") {
+        gemrb.streams.join(["mx9000", file.clone()])
+    } else if start.starts_with("mx0000") {
+        gemrb.streams.join(["mx0000", file.clone()])
+    } else if start.starts_with("spc") {
+        file.clone()
+    } else {
+        gemrb.streams.join([s.name.clone(), "${s.name}$file"])
+    }
+    s.cues.push(.Load(path))
+}
+
+/// Ends the music, after the last piece that the current one asks for.
+pub fn Sequence.end(mut s: Sequence) {
+    if !s.playing { return }
+    let last = s.entries[s.current].end.clone()
+    if last.is_empty() || last == "end" { s.end_now() } else { s.cue_piece(last) }
+    s.name = ""
+    s.following = .None
+}
+
+/// Ends the music at once.
+pub fn Sequence.end_now(mut s: Sequence) {
+    s.cues.push(.Stop)
+    s.playing = false
+    s.name = ""
+    s.current = 0
+}
+
+/// The current piece has ended.
+pub fn Sequence.next(mut s: Sequence) needs { std.Log, std.sys.Fs } {
+    if !s.playing { return }
+    if s.following is .Some(at) {
+        s.play_entry(at)
+        return
+    }
+    s.playing = false
+    let pending = std.mem.take(mut s.pending)
+    if !pending.is_empty() { let _ = s.start(pending) }
+}
+
+/// A part that is fed to the stream at once.
+const PART_MS: u64 = 125
+
+priv struct Part { samples: Vec<i16>, channels: u8, rate: u32 }
+
+/// Plays the music of a folder. Call `step` every 30 ms, or use `run_music`.
+pub linear struct Music {
+    /// In percent. It counts from the next step on.
+    pub volume: i32
+    priv sequence: Sequence
+    priv dir: str
+    /// None if there are too many sources.
+    priv stream: Option<Stream>
+    priv piece: Option<Sound>
+    /// The parts that were read but not fed yet.
+    priv waiting: Vec<Part>
+    /// The piece has just begun, so several parts are fed in advance.
+    priv starting: bool
+    priv paused: bool
+}
+
+/// `dir` has the playlists and their pieces.
+pub fn Music.open(dir: str, volume: i32) -> Music needs { AudioBackend } {
+    let settings = Settings.new()
+    settings.music = volume
+    Music {
+        volume, sequence: Sequence.new(dir), dir: dir.clone(), stream: AudioBackend.create_stream(settings.for_music()), piece: .None, waiting: [],
+        starting: false, paused: false,
+    }
+}
+
+pub fn Music.close(move music: Music) needs { AudioBackend, Vorbis } {
+    let Music { stream, piece, .. } = move music
+    if move piece is .Some(sound) { Sound.close(move sound) }
+    if stream is .Some(s) { AudioBackend.free_stream(s) }
+}
+
+/// See `Sequence.switch_to`.
+pub fn Music.switch_to(mut music: Music, file: str, hard: bool) -> bool needs { std.Log, std.sys.Fs } { music.sequence.switch_to(file, hard) }
+
+/// See `Sequence.end`.
+pub fn Music.end(mut music: Music) { music.sequence.end() }
+
+pub fn Music.end_now(mut music: Music) { music.sequence.end_now() }
+
+/// If a list plays, even if its piece is missing.
+pub fn Music.is_playing(music: Music) -> bool { music.sequence.is_playing() }
+
+/// If the list of this MUS file plays.
+pub fn Music.is_current(music: Music, file: str) -> bool { music.sequence.is_current(file) }
+
+pub fn Music.pause(mut music: Music) needs { AudioBackend } {
+    music.paused = true
+    if music.stream is .Some(stream) { AudioBackend.pause(stream) }
+}
+
+pub fn Music.resume(mut music: Music) needs { AudioBackend } {
+    music.paused = false
+    if music.stream is .Some(stream) { AudioBackend.resume(stream) }
+}
+
+/// Follows the changes since the last step, and feeds a part for the one that was played.
+pub fn Music.step(mut music: Music) needs { AudioBackend, std.Log, std.sys.Fs, Vorbis } {
+    let .Some(stream) = music.stream else { return }
+    music.follow_cues(stream)
+    if music.piece.is_none() { return }
+    AudioBackend.set_stream_volume(stream, music.volume, 100)
+    if music.paused || !music.feed_waiting(stream) { return }
+    if music.starting {
+        for _ in 0..8 {
+            let has_more = music.read_part()
+            // the stream still plays another format, so the start is not over
+            if !music.feed_waiting(stream) { return }
+            if !has_more { break }
+        }
+        music.starting = false
+        return
+    }
+    if !AudioBackend.has_processed(stream) { return }
+    if !music.read_part() {
+        music.sequence.next()
+        music.follow_cues(stream)
+        let _ = music.read_part()
+    }
+    let _ = music.feed_waiting(stream)
+}
+
+priv fn Music.follow_cues(mut music: Music, stream: Stream) needs { AudioBackend, std.Log, std.sys.Fs, Vorbis } {
+    for cue in music.sequence.take_cues() {
+        let next: Option<Sound> = if cue is .Load(path) && !AudioBackend.is_silent() { find_piece(music.dir, path) } else { .None }
+        if next.is_some() {
+            // the end of the old piece is still heard
+            while music.read_part() {}
+            music.starting = true
+        } else {
+            AudioBackend.stop_stream(stream)
+            music.waiting.clear()
+        }
+        music.hold(move next)
+    }
+}
+
+/// Replaces the piece and closes the old one.
+priv fn Music.hold(mut music: Music, move next: Option<Sound>) needs { Vorbis } {
+    if std.mem.replace(mut music.piece, move next) is .Some(old) { Sound.close(move old) }
+}
+
+/// Reads the next part. False if the piece has ended.
+priv fn Music.read_part(mut music: Music) -> bool needs { Vorbis } {
+    let .Some(piece) = move std.mem.replace(mut music.piece, .None) else { return false }
+    let channels = piece.channels()
+    let rate = piece.rate()
+    let size = std.num.max(rate.to_u64() * PART_MS / 1000, 1) * channels.to_u64()
+    let samples = Vec.filled<i16>(size, 0)
+    let count = Sound.read(mut piece, mut samples.items.slice_mut(0, size))
+    music.hold(.Some(move piece))
+    samples.truncate(count)
+    if count > 0 { music.waiting.push(Part { samples, channels, rate }) }
+    count == size
+}
+
+/// Feeds the parts that were read. False if the stream refuses one: it does not mix formats, so
+/// this one has to wait until the others were played (D116).
+priv fn Music.feed_waiting(mut music: Music, stream: Stream) -> bool needs { AudioBackend } {
+    while !music.waiting.is_empty() {
+        let part = music.waiting[0]
+        if !AudioBackend.feed(stream, part.samples, part.channels, part.rate) { return false }
+        let _ = music.waiting.try_remove(0)
+    }
+    true
+}
+
+/// Opens the piece with this path. The formats are in the order of `load_sound`.
+priv fn find_piece(dir: str, path: str) -> Option<Sound> needs { std.Log, std.sys.Fs, Vorbis } {
+    for extension in ["acm", "wav", "ogg"] {
+        let bytes = std.sys.Fs.read(gemrb.streams.join_resolved([dir.clone(), "$path.$extension"])) catch { std.sys.IoError { .. } => continue }
+        match try Sound.open(bytes) {
+            .Ok(sound) => {
+                gemrb.log.message("Music", "Playing $path")
+                return .Some(sound)
+            }
+            .Err(_) => gemrb.log.error("Music", "Cannot decode $path.$extension"),
+        }
+    }
+    .None
+}
+
+/// Plays the music until the task is cancelled.
+pub fn run_music(music: std.sync.Mutex<Music>) needs { AudioBackend, std.Log, std.sys.Fs, std.tasks.Tasks, Vorbis } {
+    loop {
+        std.tasks.sleep(std.time.Duration { ns: 30000000 }) catch { std.tasks.Cancelled {} => return }
+        music.with { mut m => m.step() }
+    }
+}

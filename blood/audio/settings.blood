@@ -1,0 +1,175 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace gemrb.audio
+
+/// What a sound is for. Each has its own volume in `sndchann.2da`.
+@derive(Copy, Eq, Show)
+pub enum Channel {
+    Narrator
+    MainAmbient
+    Actions
+    Swings
+    Casting
+    Gui
+    Dialog
+    Char0
+    Char1
+    Char2
+    Char3
+    Char4
+    Char5
+    Char6
+    Char7
+    Char8
+    Char9
+    Monster
+    Hits
+    Missile
+    AmbientLoop
+    AmbientOther
+    WalkChar
+    WalkMonster
+    Armor
+}
+
+const CHANNELS: [(str, Channel); 25] = [
+    ("NARRATIO", .Narrator), ("AREA_AMB", .MainAmbient), ("ACTIONS", .Actions), ("SWINGS", .Swings), ("CASTING", .Casting), ("GUI", .Gui),
+    ("DIALOG", .Dialog), ("CHARACT0", .Char0), ("CHARACT1", .Char1), ("CHARACT2", .Char2), ("CHARACT3", .Char3), ("CHARACT4", .Char4),
+    ("CHARACT5", .Char5), ("CHARACT6", .Char6), ("CHARACT7", .Char7), ("CHARACT8", .Char8), ("CHARACT9", .Char9), ("MONSTER", .Monster),
+    ("HITS", .Hits), ("MISSILE", .Missile), ("AMBIENTL", .AmbientLoop), ("AMBIENTN", .AmbientOther), ("WALKINGC", .WalkChar),
+    ("WALKINGM", .WalkMonster), ("ARMOR", .Armor),
+]
+
+/// The channel with this name in `sndchann.2da`. The Icewind Dale games write two of them in another way.
+pub fn Channel.named(name: str) -> Option<Channel> {
+    let known = if name == "ACTION" { "ACTIONS" } else if name == "SWING" { "SWINGS" } else { name }
+    for (text, channel) in CHANNELS { if text == known { return .Some(channel) } }
+    .None
+}
+
+priv fn Channel.index(channel: Channel) -> u64 {
+    for i in 0..CHANNELS.len() { if CHANNELS[i].1 == channel { return i } }
+    0
+}
+
+/// How a sound is played. The volumes are in percent and are multiplied.
+@derive(Copy)
+pub struct Playback {
+    pub looped: bool = false
+    /// With the reverb of the area.
+    pub efx: bool = false
+    pub master: i32 = 100
+    pub channel: i32 = 100
+    /// If the sound comes from `position` and `height`, and gets silent at `mute_distance`.
+    pub spatial: bool = false
+    pub position: gemrb.geom.Point
+    pub height: i32 = 0
+    pub mute_distance: u16 = 1
+    /// Where a voice speaks to: x and y.
+    pub direction: Option<(f32, f32)> = .None
+}
+
+/// The volumes that the player chose, and those of the channels, in percent.
+pub struct Settings {
+    pub music: i32
+    pub movie: i32
+    pub voices: i32
+    pub ambients: i32
+    pub effects: i32
+    pub environmental: bool
+    pub screen: gemrb.geom.Size
+    priv channels: Vec<i32>
+}
+
+/// All volumes are 100, but those of the channels are 0 until they are set.
+pub fn Settings.new() -> Settings {
+    Settings {
+        music: 100, movie: 100, voices: 100, ambients: 100, effects: 100, environmental: false, screen: gemrb.geom.Size { w: 640, h: 480 },
+        channels: Vec.filled(CHANNELS.len(), 0),
+    }
+}
+
+/// Sets the volume of the channel with this name, if there is one.
+pub fn Settings.set_channel(mut s: Settings, name: str, volume: i32) {
+    if Channel.named(name) is .Some(channel) { s.channels[channel.index()] = std.num.clamp(volume, 0, 100) }
+}
+
+/// Reads `sndchann.2da`. False if there is none.
+pub fn Settings.load_channels(mut s: Settings, mut tables: gemrb.formats.Tables) -> bool needs { std.Log, gemrb.res.Resources } {
+    let .Some(table) = tables.load("sndchann") else { return false }
+    let column = table.column_index("VOLUME") ?? 0
+    for row in 0..table.row_count() { s.set_channel(table.row_name(row), table.int(row, column)) }
+    true
+}
+
+priv fn Settings.volume(s: Settings, channel: Channel) -> i32 { s.channels[channel.index()] }
+
+priv fn playback(master: i32, channel: i32) -> Playback { Playback { master, channel, position: gemrb.geom.Point.new(0, 0) } }
+
+priv fn Settings.placed(s: Settings, c: Playback, channel: Channel, position: gemrb.geom.Point) -> Playback {
+    let placed = c
+    placed.efx = s.environmental
+    placed.spatial = true
+    placed.position = position
+    placed.height = if channel == .Actions { 100 } else { 0 }
+    placed.mute_distance = std.num.min(s.screen.w, s.screen.h).to_u16()
+    placed
+}
+
+pub fn Settings.for_music(s: Settings) -> Playback { playback(s.music, 100) }
+
+pub fn Settings.for_movie(s: Settings) -> Playback { playback(s.movie, 100) }
+
+/// The lines of dialogs.
+pub fn Settings.for_dialog(s: Settings, channel: Channel) -> Playback { playback(s.voices, s.volume(channel)) }
+
+/// The user interface and other sounds without a place.
+pub fn Settings.for_screen(s: Settings, channel: Channel) -> Playback { playback(s.volume(channel), 100) }
+
+/// What characters say when they are selected.
+pub fn Settings.for_selection(s: Settings, channel: Channel) -> Playback {
+    let c = playback(s.voices, s.volume(channel))
+    c.efx = s.environmental
+    c
+}
+
+/// Sounds of the world.
+pub fn Settings.for_effect(s: Settings, channel: Channel, position: gemrb.geom.Point) -> Playback {
+    let c = s.placed(playback(s.effects, s.volume(channel)), channel, position)
+    if channel == .WalkChar || channel == .WalkMonster {
+        c.mute_distance = (std.num.min(s.screen.w, s.screen.h) * 3 / 2).to_u16()
+    }
+    c
+}
+
+/// Voices in the world.
+pub fn Settings.for_voice(s: Settings, channel: Channel, position: gemrb.geom.Point) -> Playback {
+    s.placed(playback(s.voices, s.volume(channel)), channel, position)
+}
+
+/// Voices that are louder in front of the speaker.
+pub fn Settings.for_casting(s: Settings, channel: Channel, position: gemrb.geom.Point, facing: gemrb.geom.Orientation) -> Playback {
+    let c = s.for_voice(channel, position)
+    // 0 is south, and a quarter to the right is west
+    let angle = -(facing.index().to_f64() / 16.0 * 2.0 + 0.5) * std.f64.PI
+    c.direction = .Some((angle.cos().to_f32(), angle.sin().to_f32()))
+    c
+}
+
+/// An ambient with a place, which is heard up to `range`.
+pub fn Settings.for_point_ambient(s: Settings, gain: i32, position: gemrb.geom.Point, range: u16, looped: bool) -> Playback {
+    let channel: Channel = if looped { .MainAmbient } else { .AmbientOther }
+    let c = s.placed(playback(s.ambients, std.num.max(45, gain) * s.volume(channel) / 100 * 2), channel, position)
+    c.mute_distance = range
+    c.looped = looped
+    c
+}
+
+/// An ambient of the whole area.
+pub fn Settings.for_main_ambient(s: Settings, gain: i32, looped: bool) -> Playback {
+    let c = playback(s.ambients, gain * s.volume(if looped { .MainAmbient } else { .AmbientOther }) / 100)
+    c.looped = looped
+    c
+}

@@ -339,3 +339,60 @@ These rules of the importers need tables, other files or live objects, and are n
 | WS-11, areas and stores | tile sets of a WED, difficulty of areas, scripts, default door sounds, `door_flags_from_iwd2` for IWD2, `autonote.ini`, `var.var`, `startare.2da`, items without a name in stores of IWD2 |
 | WS-13 | compiling the triggers and actions of dialogs, and the triggers of stores |
 | WS-14 | collecting the live state for a save, and its SAV archive |
+
+## Audio
+
+`gemrb.audio` decodes ACM, WAVC, WAV and Ogg Vorbis, and plays sounds, speech, music and ambients. It links `libopenal` and
+`libvorbisfile`, so building it needs their development files, and a package that uses it writes
+`Dep { name: "gemrb.audio", caps: [.Env, .Fs], allow_ffi: true }`.
+
+- Provide `Vorbis` to decode, and `Al` with `AudioBackend.OpenAl(device)` to play. The layer closes the device at its end.
+  `Device.open` fails with `NoDevice` if there is none: use `AudioBackend.Null` then, and for `AudioDriver = none`.
+- `Music` and `Ambients` do nothing by themselves. `step` does what is due, and `Ambients.step` gives the time until the next call.
+  To run them in a task, put them into a `std.sync.Mutex` and `fork { run_music(music) }` or `run_ambients`. They end when the
+  task is cancelled. Close `Music` afterwards.
+- `run_ambients` cannot run in a task with `gemrb.res.Live`. The compiler refuses it, because the layer holds a view of the
+  `Manager`. A layer of `Resources` that owns its data works. WS-16 has to solve this.
+- Call `update_occlusion` of `Sounds` and of `Ambients` for each frame. A hidden sound is muffled only with the next
+  call, so its start can be heard.
+- OpenAL has one current context for the process, and all threads share its errors. As in C++, a call can see the error of
+  another thread.
+- Tests need no sound card: `Device.loopback(rate)` with `Device.render` gives the samples that would be heard. Compare levels, not
+  samples, as they depend on the version of OpenAL. To test what is played and when, write a layer of `AudioBackend` that
+  records its calls, as in `playback_tests.blood`, with `std.sys.Clock.Test`.
+
+| C++ | Blood |
+|---|---|
+| `SoundMgr`, `ACMReader`, `WavPCMReader`, `OGGReader` | `Sound.open` and `read`; `load_sound` through `Resources` |
+| `ReadSamplesIntoChannels` | `split` |
+| `AudioSettings`, `AudioPlaybackConfig`, `AudioPreset`, `SFXChannel` | `Settings` with one method per preset, `Playback`, `Channel` |
+| `MapReverb`, `MapReverbProperties` | `reverb_of`, `reverb_profile` and `Reverb` |
+| `AudioBackend` and its handles | the service `AudioBackend`, with numbers for sources, buffers and streams |
+| `OpenALBackend`, `NullSound` | the layers `AudioBackend.OpenAl` and `AudioBackend.Null` |
+| `SDLAudio` | not ported, except for `RingBuffer` |
+| `AudioPlayback`, `PlaybackHandle` | `Sounds` and `Handle`, a number that does nothing after its sound has ended |
+| `SpatialMonitor` | `update_occlusion` of `Sounds` and `Ambients`; the caller gives the view and what is visible |
+| `MUSImporter`, `MusicMgr` | `Playlist.parse` and `Sequence` |
+| `MusicLoop` | `Music` and `run_music` |
+| `Ambient`, `AmbientMgr` | `Ambient`, `Ambients` and `run_ambients`; the caller sets the listener and the hours |
+
+| Id | C++ behaviour | Blood behaviour |
+|---|---|---|
+| D100 | a stereo Ogg file that is not positional ends after half of its samples, because frames are counted as samples | it is complete |
+| D101 | a positional stereo WAV loses what is behind its last full 4096 bytes, and gets silence at its end | it is complete, without silence |
+| D102 | splitting an 8-bit stereo WAV reads the right channel at offset +2 instead of +1, past the end of each full buffer. T331 records this undefined case without running the split | the samples are right |
+| D103 | chunks behind the samples of a positional stereo WAV are played as noise | they are ignored |
+| D104 | a WAV that is cut off gives an undefined number of samples | the samples that are there |
+| D105 | a WAV that has neither 8 nor 16 bits is read as 8 bits, and sounds without channels or with more than 2 are undefined | they are refused |
+| D106 | an ACM file with codes outside of its tables, or without rows, reads outside of memory or never ends | the sound ends there, or is refused |
+| D107 | a sound can claim any length, memory is reserved for it, and an ACM that is cut off is continued with silence | more than 256 MiB of samples, ACM blocks of more than 1048576 values and rates below 1000 or above 384000 Hz are refused, and the sound ends with its data, or at the claimed length |
+| D108 | a playlist with a negative count fills the memory, one with a count that is too high gets empty entries, only the first 4 bytes of the count are read, and names above 9 bytes are written behind their end | the list ends with the file, and names are cut |
+| D109 | feeding the music resumes it while it is paused | it stays paused |
+| D110 | an ambient whose first sound is missing never tries its other sounds, and one without pauses whose sound is empty makes the thread fail an assertion or spin | it tries the next one, after a second if it has no pauses |
+| D111 | an ambient that plays its second sound plays the first one again before it, and so on | only the new sound is played |
+| D112 | after a change of the ambient volume, the volume of the channel counts twice for sounds that play | it counts once |
+| D113 | the random part of an interval is cut to 16 bits | it is complete |
+| D114 | a pitch variance above 100 can give a pitch below 0, which OpenAL refuses | the lowest pitch is 1 % |
+| D115 | the cache does not know for which use a stereo sound was split: one that was first played positional has only its left channel later, and the other way round it is not positional. The source of speech has the same defect | both uses work, except that a positional stereo speech line queued behind an unsplit line still plays only its left channel |
+| D116 | a piece of music with another format than the one before it loses its first samples, because OpenAL refuses to queue both | it is complete |
+| D117 | an ambient without pauses whose sound still plays when the next one is due waits another second, which is heard as a gap | it tries again after at most 50 ms, with the same next sound |

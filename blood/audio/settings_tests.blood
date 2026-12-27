@@ -1,0 +1,139 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace gemrb.audio
+
+priv fn flag(yes: bool) -> str { if yes { "1" } else { "0" } }
+
+/// A configuration as Str(AudioPlaybackConfig) in blood/e2e/AudioVectors.h.
+priv fn config_text(c: Playback) -> str {
+    let place = "${c.position.x},${c.position.y},${c.height}"
+    let cone = if c.direction.is_some() { "1 120" } else { "0 0" }
+    "${flag(c.looped)} ${flag(c.efx)} ${c.master} ${c.channel} ${flag(c.spatial)} $place ${c.mute_distance} $cone"
+}
+
+const CHANNEL_NAMES: [str; 25] = [
+    "NARRATIO", "AREA_AMB", "ACTIONS", "SWINGS", "CASTING", "GUI", "DIALOG", "CHARACT0", "CHARACT1", "CHARACT2", "CHARACT3", "CHARACT4", "CHARACT5",
+    "CHARACT6", "CHARACT7", "CHARACT8", "CHARACT9", "MONSTER", "HITS", "MISSILE", "AMBIENTL", "AMBIENTN", "WALKINGC", "WALKINGM", "ARMOR",
+]
+
+priv fn random_point(mut inputs: gemrb.testkit.Inputs, range: i32) -> gemrb.geom.Point {
+    let x = inputs.pick(-range, range)
+    gemrb.geom.Point.new(x, inputs.pick(-range, range))
+}
+
+test "T308 presets equal C++" {
+    provide { std.sys.Host } {
+        let v = gemrb.testkit.Vectors.new()
+        let inputs = gemrb.testkit.Inputs.new(700)
+        for round in 0..3 {
+            let s = Settings.new()
+            s.screen = if round == 1 { gemrb.geom.Size { w: 1920, h: 1080 } } else { gemrb.geom.Size { w: 640, h: 480 } }
+            s.music = inputs.pick(0, 100)
+            s.movie = inputs.pick(0, 100)
+            s.voices = inputs.pick(0, 100)
+            s.ambients = inputs.pick(0, 100)
+            s.effects = inputs.pick(0, 100)
+            s.environmental = round % 2 == 1
+            for name in CHANNEL_NAMES { s.set_channel(name, inputs.pick(-10, 120)) }
+            v.line("music ${config_text(s.for_music())}")
+            v.line("movie ${config_text(s.for_movie())}")
+            for name in CHANNEL_NAMES {
+                let .Some(channel) = Channel.named(name) else { std.test.fail_msg(name); return }
+                let p = random_point(mut inputs, 3000)
+                v.line("$name ${config_text(s.for_effect(channel, p))}")
+                v.line(config_text(s.for_dialog(channel)))
+                v.line(config_text(s.for_screen(channel)))
+                v.line(config_text(s.for_selection(channel)))
+                v.line(config_text(s.for_voice(channel, p)))
+                v.line(config_text(s.for_casting(channel, p, gemrb.geom.Orientation.from_index(inputs.pick(0, 15)))))
+            }
+            for i in 0..20 {
+                let gain = inputs.pick(0, 100)
+                let p = random_point(mut inputs, 3000)
+                let range = inputs.pick(0, 2000).to_u16()
+                v.line(config_text(s.for_point_ambient(gain, p, range, i % 2 == 1)))
+                v.line(config_text(s.for_main_ambient(gain, i % 2 == 1)))
+            }
+        }
+        v.assert_equal("audio.txt", "presets")?
+        let lines = gemrb.testkit.section_lines("audio.txt", "directions")?
+        assert lines.len() == 16
+        for i in 0..16 {
+            let c = Settings.new().for_casting(.Casting, gemrb.geom.Point.new(0, 0), gemrb.geom.Orientation.from_index(i.to_i32()))
+            let .Some((x, y)) = c.direction else { std.test.fail_msg("no direction"); return }
+            let want = lines[i].split(" ")
+            assert is_close(x, want[0], 0.00001) && is_close(y, want[1], 0.00001)
+        }
+    }
+}
+
+priv fn is_close(got: f32, want: str, tolerance: f64) -> bool {
+    let difference = got.to_f64() - (std.num.parse_f64(want) ?? 1000.0)
+    difference < tolerance && -difference < tolerance
+}
+
+priv fn with_rules(game: str) -> gemrb.res.Manager needs { std.sys.Fs } fails { std.sys.IoError } {
+    let manager = gemrb.res.Manager.new()
+    for dir in [game.clone(), "shared"] { manager.add(dir, gemrb.res.Source.directory("gemrb/unhardcoded/$dir")?) }
+    manager
+}
+
+test "T309 channels by name" {
+    provide { std.sys.Host } {
+        let manager = with_rules("bg2")?
+        provide { gemrb.res.Live(manager), std.Log.Null } {
+            let s = Settings.new()
+            assert s.for_screen(.Armor).master == 0
+            let tables = gemrb.formats.Tables.new()
+            assert s.load_channels(mut tables)
+            let .Some(table) = tables.load("sndchann") else { std.test.fail_msg("no table"); return }
+            assert table.row_count() > 20
+            for row in 0..table.row_count() {
+                let .Some(channel) = Channel.named(table.row_name(row)) else { std.test.fail_msg(table.row_name(row)); return }
+                assert s.for_screen(channel).master == table.int(row, 0)
+            }
+            s.set_channel("GUI", -5)
+            assert s.for_screen(.Gui).master == 0
+            s.set_channel("GUI", 200)
+            assert s.for_screen(.Gui).master == 100
+            let before = [s.for_screen(Channel.named(name) ?? .Gui).master for name in CHANNEL_NAMES]
+            s.set_channel("NOTHING", 7)
+            assert before == [s.for_screen(Channel.named(name) ?? .Gui).master for name in CHANNEL_NAMES]
+            // the names in the Icewind Dale games
+            s.set_channel("ACTION", 31)
+            s.set_channel("SWING", 32)
+            assert s.for_screen(.Actions).master == 31 && s.for_screen(.Swings).master == 32
+        }
+    }
+}
+
+test "T310 reverb equals C++" {
+    provide { std.sys.Host } {
+        let manager = with_rules("bg2")?
+        provide { gemrb.res.Live(manager), std.Log.Null } {
+            let tables = gemrb.formats.Tables.new()
+            let lines = gemrb.testkit.section_lines("audio.txt", "reverb")?
+            assert lines.len() == 6 * 23 + 5
+            for line in lines {
+                let words = line.split(" ")
+                let numbers = words.len() == 16
+                let r = if numbers {
+                    reverb_of(mut tables, (std.num.parse_u64(words[1]) ?? 0).to_u32(), (std.num.parse_u64(words[0]) ?? 0).to_u32())
+                } else {
+                    let profile = reverb_profile(mut tables, words[0])
+                    reverb_of(mut tables, profile, 1)
+                }
+                let values = words[(words.len() - 14)..words.len()].to_vec()
+                std.test.assert_eq("$line: off", flag(r.off), values[0])
+                let got = [
+                    r.density, r.diffusion, r.gain, r.gain_hf, r.decay_time, r.decay_hf_ratio, r.reflections_gain, r.reflections_delay,
+                    r.late_gain, r.late_delay, r.air_absorption_hf, r.room_rolloff,
+                ]
+                for i in 0..12 { std.test.assert_eq("$line: $i", is_close(got[i], values[i + 1], 0.0006), true) }
+                assert flag(r.decay_hf_limit) == values[13]
+            }
+        }
+    }
+}

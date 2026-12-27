@@ -1,0 +1,253 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace gemrb.audio
+
+/// Sounds of an area that are played again and again.
+@derive(Eq)
+pub struct Ambient {
+    pub name: str
+    pub origin: gemrb.geom.Point
+    pub sounds: Vec<gemrb.strings.ResRef>
+    /// How far it is heard.
+    pub radius: u16
+    /// In percent, and by how much it changes at random.
+    pub gain: u16
+    pub gain_variance: u16
+    /// The time between the starts of two sounds in ms, or 0 to play them without pauses.
+    pub interval: u64
+    pub interval_variance: u64
+    /// In percent.
+    pub pitch_variance: u32
+    /// A bit for each hour in which it is heard.
+    pub hours: u32
+    pub flags: u32
+}
+
+pub const Ambient.ENABLED: u32 = 1
+pub const Ambient.LOOPING: u32 = 2
+/// It is heard everywhere.
+pub const Ambient.MAIN: u32 = 4
+/// The sounds are played in random order.
+pub const Ambient.RANDOM: u32 = 8
+
+priv fn Ambient.has(a: Ambient, flag: u32) -> bool { a.flags & flag != 0 }
+
+/// If both are the same ambient, turned on or off.
+priv fn Ambient.is_same(a: Ambient, b: Ambient) -> bool {
+    let other = b.clone()
+    other.flags = other.flags ^ ((a.flags ^ b.flags) & Ambient.ENABLED)
+    a == other
+}
+
+priv struct AmbientState {
+    ambient: Ambient
+    source: Option<Source>
+    /// When the last sound was due. None before the first step.
+    last: Option<u64>
+    /// The time from there to the next sound.
+    delay: u64
+    /// The number of the last sound.
+    current: u64
+    /// The volume of the channel for the last sound.
+    channel: i32
+}
+
+/// Plays the ambients of an area. Call `step` again after the time that it gives, or use `run_ambients`.
+pub struct Ambients {
+    pub listener: gemrb.geom.Point
+    /// The bit of the current hour.
+    pub hours: u32
+    /// `set_volume` also changes sounds that play.
+    pub settings: Settings
+    priv rng: gemrb.rng.Rng
+    priv states: Vec<AmbientState>
+    priv active: bool
+    priv buffers: BufferCache
+}
+
+pub fn Ambients.new(move rng: gemrb.rng.Rng, move settings: Settings) -> Ambients {
+    Ambients { listener: gemrb.geom.Point.new(0, 0), hours: 0, settings, rng, states: [], active: false, buffers: BufferCache.new(60) }
+}
+
+/// Replaces all ambients, and activates them.
+pub fn Ambients.set(mut all: Ambients, ambients: [Ambient]) needs { AudioBackend } {
+    all.clear()
+    for ambient in ambients {
+        all.states.push(AmbientState { ambient: ambient.clone(), source: .None, last: .None, delay: 0, current: 0, channel: 0 })
+    }
+    all.active = true
+}
+
+/// Removes one ambient for each of these. The others play on.
+pub fn Ambients.remove(mut all: Ambients, old: [Ambient]) needs { AudioBackend } {
+    for ambient in old {
+        let .Some(at) = all.states.find_index({ state => ambient.is_same(state.ambient) }) else { continue }
+        all.states[at].free_source()
+        let _ = all.states.try_remove(at)
+    }
+}
+
+pub fn Ambients.clear(mut all: Ambients) needs { AudioBackend } {
+    for state in mut all.states { state.free_source() }
+    all.states.clear()
+}
+
+priv fn Ambients.find(all: Ambients, name: str) -> Option<u64> {
+    all.states.find_index { state => std.text.eq_ignore_ascii_case(state.ambient.name, name) }
+}
+
+/// Turns on the first ambient with this name.
+pub fn Ambients.activate(mut all: Ambients, name: str) {
+    if all.find(name) is .Some(at) { all.states[at].ambient.flags = all.states[at].ambient.flags | Ambient.ENABLED }
+}
+
+/// Turns off the first ambient with this name. It ends with the next step.
+pub fn Ambients.deactivate(mut all: Ambients, name: str) {
+    if all.find(name) is .Some(at) { all.states[at].ambient.flags = all.states[at].ambient.flags & (Ambient.ENABLED ^ std.u32.MAX) }
+}
+
+pub fn Ambients.activate_all(mut all: Ambients) { all.active = true }
+
+/// Ends all sounds at once, until `activate_all`.
+pub fn Ambients.deactivate_all(mut all: Ambients) needs { AudioBackend } {
+    all.active = false
+    for state in mut all.states { state.free_source() }
+}
+
+/// If the first ambient with this name is turned on.
+pub fn Ambients.is_active(all: Ambients, name: str) -> bool {
+    let .Some(at) = all.find(name) else { return false }
+    all.states[at].ambient.has(Ambient.ENABLED)
+}
+
+/// Sets the volume of all ambients in percent.
+pub fn Ambients.set_volume(mut all: Ambients, volume: i32) needs { AudioBackend } {
+    all.settings.ambients = volume
+    for state in all.states { if state.source is .Some(source) { AudioBackend.set_volume(source, volume, state.channel) } }
+}
+
+/// Muffles the ambients whose place is outside of the view or not visible. Call it for each frame.
+pub fn Ambients.update_occlusion(all: Ambients, view: gemrb.geom.Region, is_visible: gemrb.geom.Point -> bool) needs { AudioBackend } {
+    for state in all.states {
+        if state.ambient.has(Ambient.MAIN) || !state.is_playing() { continue }
+        let origin = state.ambient.origin
+        if state.source is .Some(source) { AudioBackend.set_occluded(source, !(view.contains(origin) && is_visible(origin))) }
+    }
+}
+
+/// Starts and ends the sounds that are due at the time `now` in ms, and gives the time until the next step in ms.
+/// It may be called earlier.
+pub fn Ambients.step(mut all: Ambients, now: u64) -> u64 needs { AudioBackend, gemrb.res.Resources, std.Log, Vorbis } {
+    let delay: u64 = 60000
+    if !all.active { return delay }
+    BufferCache.free_retired(mut all.buffers)
+    let states = std.mem.take(mut all.states)
+    for state in mut states {
+        if all.step_one(mut state, now) is .Some(next) { delay = std.num.min(delay, next) }
+    }
+    all.states = states
+    delay
+}
+
+/// When to look again if a sound is due while the last one still plays.
+const RETRY_MS: u64 = 10
+
+/// None if this ambient is off. The random numbers are drawn in the order of C++.
+priv fn Ambients.step_one(mut all: Ambients, mut state: AmbientState, now: u64) -> Option<u64> needs {
+    AudioBackend
+    gemrb.res.Resources
+    std.Log
+    Vorbis
+} {
+    let a = state.ambient.clone()
+    if a.sounds.is_empty() { return .None }
+    if !a.has(Ambient.ENABLED) || a.hours & all.hours == 0 {
+        state.stop()
+        return .None
+    }
+    if state.last.is_none() {
+        state.last = .Some(now)
+        if a.interval > 0 { state.delay = all.random_interval(a) }
+    }
+    let due = (state.last ?? now) + state.delay
+    if due > now { return .Some(due - now) }
+
+    let is_heard = a.has(Ambient.MAIN) || gemrb.geom.distance(all.listener, a.origin) <= a.radius.to_u32()
+    // the last sound started a bit late (D117)
+    if a.interval == 0 && !a.has(Ambient.LOOPING) && is_heard && state.is_playing() { return .Some(RETRY_MS) }
+
+    state.last = .Some(now)
+    state.current = if a.has(Ambient.RANDOM) { all.rng.between_u64(0, a.sounds.len() - 1) ?? 0 } else { (state.current + 1) % a.sounds.len() }
+    // without an interval, it is a second if anything goes wrong (D110)
+    state.delay = if a.interval > 0 { all.random_interval(a) } else { 1000 }
+    if !is_heard {
+        state.stop()
+        return .Some(state.delay)
+    }
+    if state.is_playing() { return .Some(state.delay) }
+
+    let gain = all.varied(a.gain.to_i64(), std.num.min(a.gain_variance, a.gain / 2).to_i64()).to_i32()
+    let looped = a.has(Ambient.LOOPING)
+    let config = if a.has(Ambient.MAIN) {
+        all.settings.for_main_ambient(gain, looped)
+    } else {
+        all.settings.for_point_ambient(gain, a.origin, a.radius, looped)
+    }
+    state.channel = config.channel
+    if state.source is .Some(source) {
+        if a.gain_variance != 0 { AudioBackend.set_volume(source, config.master, config.channel) }
+    } else {
+        state.source = AudioBackend.create_source(config)
+    }
+    let .Some(source) = state.source else { return .Some(state.delay) }
+    // OpenAL refuses a pitch of 0 or less (D114)
+    if a.pitch_variance != 0 { AudioBackend.set_pitch(source, std.num.clamp(all.varied(100, a.pitch_variance.to_i64()), 1, std.i32.MAX.to_i64()).to_i32()) }
+    if BufferCache.load(mut all.buffers, a.sounds[state.current].to_str() ?? "", config.spatial) is .Some(loaded) {
+        let _ = AudioBackend.enqueue(source, loaded.buffer)
+        if a.interval == 0 && loaded.length_ms > 0 { state.delay = loaded.length_ms }
+    }
+    .Some(state.delay)
+}
+
+/// The value, changed at random by up to `variance`.
+priv fn Ambients.varied(mut all: Ambients, value: i64, variance: i64) -> i64 {
+    if variance == 0 { value } else { value - variance + (all.rng.between(0, 2 * variance) ?? variance) }
+}
+
+priv fn Ambients.random_interval(mut all: Ambients, a: Ambient) -> u64 {
+    all.varied(a.interval.to_i64(), std.num.min(a.interval_variance, a.interval / 2).to_i64()).to_u64()
+}
+
+priv fn AmbientState.is_playing(state: AmbientState) -> bool needs { AudioBackend } {
+    if state.source is .Some(source) { AudioBackend.is_playing(source) } else { false }
+}
+
+priv fn AmbientState.stop(state: AmbientState) needs { AudioBackend } {
+    if state.is_playing() && state.source is .Some(source) { AudioBackend.stop(source) }
+}
+
+priv fn AmbientState.free_source(mut state: AmbientState) needs { AudioBackend } {
+    if state.source is .Some(source) { AudioBackend.free_source(source) }
+    state.source = .None
+}
+
+/// Changes take effect after this time at the latest, as nothing wakes the task.
+const LONGEST_SLEEP_MS: u64 = 50
+
+/// Plays the ambients until the task is cancelled.
+pub fn run_ambients(ambients: std.sync.Mutex<Ambients>) needs {
+    AudioBackend
+    gemrb.res.Resources
+    std.Log
+    std.sys.Clock
+    std.tasks.Tasks
+    Vorbis
+} {
+    loop {
+        let delay = ambients.with { mut a => a.step(std.sys.Clock.now() / 1000000) }
+        let sleep = std.num.min(delay, LONGEST_SLEEP_MS)
+        std.tasks.sleep(std.time.Duration { ns: sleep.to_i64() * 1000000 }) catch { std.tasks.Cancelled {} => return }
+    }
+}
