@@ -37,12 +37,16 @@ A result that differs and is not on this list is a defect of the port.
 | D842 | an actor that a door pushes away keeps its old tile until it moves again: its mark comes back there when a neighbour leaves | its mark comes back where it stands |
 | D843 | an item on a pile whose file is missing shows the picture that its place had before | it has no picture |
 | D844 | the time of the game in milliseconds wraps around after 4294967 ticks, about 40 days of the game, and a text over a head that shows then vanishes and stays pending | it goes on |
-| D845 | a member whose area name changes while its area is loaded is afterwards in the lists of both areas (to confirm) | it leaves the old area |
-| D846 | resting until all are healed never ends if a rest heals nobody, for example with a lasting penalty on hit points, and closing the gaps in the party never ends if two members share a slot (to confirm) | both end |
-| D847 | a recovery rate of 0 in `intoxcon.2da` divides by zero (to confirm) | it removes no intoxication |
-| D848 | the experience limit of a class in IWD2 is stored by the internal index of the class and read by its number, so each class has the limit of another one (`Actor.cpp:1936` and `8228`, to confirm) | each class has its own limit |
-| D849 | the bonus of a negative ability is computed from the unsigned number: -4 gives 2147483641 (`Actor.cpp:10425`, to confirm) | -7, as the formula says |
-| D851 | a creature file with a page of spells whose level or book the game does not have crashes (to confirm) | the page is left out, with a line in the log |
+| D845 | a member whose area name changes while its area is loaded is afterwards in the lists of both areas | it leaves the old area |
+| D846 | resting until all are healed never ends if a rest heals nobody, for example with a lasting penalty on hit points, and closing the gaps in the party never ends if two members share a slot | both end |
+| D847 | a recovery rate of 0 in `intoxcon.2da` divides by zero | it removes no intoxication |
+| D848 | the experience limit of a class in IWD2 is stored by the internal index of the class and read by its number, so each class has the limit of another one (`Actor.cpp:1936` and `8228`) | each class has its own limit |
+| D849 | the bonus of a negative ability is computed from the unsigned number: -4 gives 2147483641 (`Actor.cpp:10425`) | -7, as the formula says |
+| D851 | a creature file with a page of spells whose level or book the game does not have crashes | the page is left out, with a line in the log |
+| D852 | a group of `spawngrp.2da` without anything in it, not even a level, counts below 0 and writes outside of its list (`Map.cpp:69`) | there is no such group |
+| D853 | a `skillsta.2da` whose first row lacks a value makes C++ read outside of a list for every skill (`Actor.cpp:10453`, the run gave 0 instead of 2) | the row has the default value of the table |
+| D854 | until something loads the list of special spells, resting until all are healed rests only once (`Game.cpp:2079`) | the list is always there, so the party rests until all are healed |
+| D855 | with the option `SaveAsOriginal` set to 0 loading an actor of IWD2 crashes (`Actor.cpp:10622`, `CREImporter.cpp:867`) | it is loaded as usual |
 | D860 | a stance that the kind of animation lacks, or an unknown kind, ends the program | there is no picture, and the animation goes on with other stances |
 | D861 | equipment in true color crashes | it is drawn without a palette |
 | D862 | the program ends without `avatars.2da` | an error in the log, and no avatars |

@@ -171,6 +171,15 @@ fn assert_lines(got: [str], section: str, left_out: [str]) needs { std.sys.Fs, s
     }
 }
 
+/// Compares lines that are a part of a section, with `before` lines in front of them and `after` lines behind.
+fn assert_part(got: [str], section: str, before: u64, after: u64) needs { std.sys.Fs, std.test.Asserts } fails { std.sys.IoError, std.Malformed, NotFound } {
+    let want = gemrb.testkit.section_lines("world.txt", section)?
+    if want.len() != before + got.len() + after { std.test.fail_msg("$section has ${want.len()} lines and not ${before + got.len() + after}") }
+    for i in 0..got.len() {
+        if got[i] != want[before + i] { std.test.fail_msg("$section, line ${before + i + 1}: got ${got[i]}, C++ has ${want[before + i]}") }
+    }
+}
+
 fn without_events(line: str, left_out: [str]) -> str {
     let .Some(at) = (try { Option.Some(line.find(" | ")?) } catch { NotFound {} => .None }) else { return line.clone() }
     let kept: Vec<str> = []
@@ -340,4 +349,74 @@ test "T590 bits of the control" {
     }
     world.game.control_status = 0b1100
     assert !world.set_control_status(0b1010, 9) && world.game.control_status == 0b1100 && world.take_events().is_empty()
+}
+
+/// PlayAreaSong with the lists of songs of the game, as in AreaSongs of WorldVectors5.h.
+test "T593 songs of an area" {
+    provide { std.sys.Host, std.Log.Null } {
+        for game in ["bg1", "bg2"] {
+            provide { gemrb.res.Live(game_files(game)?), Creatures.Files, Noted } {
+                let probe = new_world(1)
+                let (table, column) = if probe.rules.has(gemrb.ie.GFFlags.HAS_SONGLIST) { ("songlist", 1u64) } else { ("music", 0u64) }
+                let lists = probe.tables.load(table).get()?
+                let lines: Vec<str> = []
+                for last in 0i32..3 {
+                    let world = new_world(1)
+                    let area = demo_area(mut world, "ar0110")?
+                    let master = if last == 2 { "NOWHERE" } else { "AR0100" }
+                    if last == 0 {
+                        let there = world.load_area(resource("AR0100"))?
+                        world.areas[world.find_area(there).get()?].songs = [2u32; 10]
+                    }
+                    for state in 0i32..4 { for kind in [0i32, 1, 3, 0xffff] { for song in [-1i32, -2, 0, 2, 9] {
+                        // a song can load the master area, which changes the places
+                        let index = world.find_area(area).get()?
+                        let hour = if state & 2 != 0 { 22u32 } else { 8 }
+                        world.game.time = hour * world.rules.time.hour_size
+                        world.areas[index].master = state & 1 != 0
+                        world.areas[index].songs = [1u32; 10]
+                        world.areas[index].songs[if kind == 0xffff { 0 } else { kind.to_u64() }] = song.to_u32()
+                        // all that a song leaves behind, so one world is enough for all cases
+                        world.game.silent_areas = []
+                        world.game.last_master_area = resource(master)
+                        let _ = world.take_events()
+                        for _i in 0i32..2 { world.play_area_song(area, if kind == 0xffff { .None } else { .Some(kind.to_u64()) }, false, false) }
+                        let names: Vec<str> = []
+                        for number in songs_of(mut world) {
+                            let name: str = if number.to_u64() < lists.row_count() { lists.field(number.to_u64(), column).to_owned() } else { "*" }
+                            names.push(if name.starts_with("*") { "end" } else { name })
+                        }
+                        lines.push("$master ${bit(last == 0)} ${state & 1} $hour $kind $song ${std.text.join(names, " ")}")
+                    } } }
+                }
+                assert_lines(lines, "songs of an area in $game", [])?
+            }
+        }
+    }
+}
+
+/// EveryoneDead, as in PartyQuestions of WorldVectors5.h.
+test "T590 the end of the game in all modes" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { gemrb.res.Live(game_files("bg2")?), Scripts.Off, Creatures.Files, Noted } {
+            let world = vector_world(1)?
+            for i in 0i32..3 { add_member(mut world, world.game.current.get()?, at(400 + 40 * i, 1000))? }
+            let party = world.game.party.clone()
+            let lines: Vec<str> = []
+            for (mode, number) in [(ProtagonistMode.No, 0i32), (.Yes, 1), (.Team, 2)] {
+                for first in 0i32..4 { for rest in 0u64..4 {
+                    world.game.protagonist = mode
+                    let _ = world.modify_actor(party[0]) { mut a =>
+                        set_both(mut a, gemrb.ie.IE_STATE_ID, if first == 1 { gemrb.ie.STATE_DEAD } else if first == 2 { gemrb.ie.STATE_PETRIFIED } else { 0 })
+                        a.core.flags = if first == 3 { a.core.flags | IF_JUSTDIED } else { a.core.flags & ~IF_JUSTDIED }
+                    }
+                    for i in 1u64..3 { let _ = world.modify_actor(party[i]) { mut a => set_both(mut a, gemrb.ie.IE_STATE_ID, if rest & i != 0 { gemrb.ie.STATE_DEAD } else { 0 }) } }
+                    let _ = world.take_events()
+                    world.update_game()
+                    lines.push("$number $first $rest ${bit(world.take_events().any { event => event is .Window(.Death) })}")
+                } }
+            }
+            assert_lines(lines, "the end of the game", [])?
+        }
+    }
 }

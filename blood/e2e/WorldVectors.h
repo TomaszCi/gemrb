@@ -719,8 +719,8 @@ static std::vector<std::string> WorldFiles(const std::string& dir)
 // unhardcoded/<game>, unhardcoded/shared (all in gemrb), gemrb/tests/resources/world, formats/tables of the tests for iwd2 only,
 // the files of formats/{cre,chr,itm,spl,pro,sto} of the tests, demo/override. The two areas of the demo have no actors
 // there, as creatures differ between the games. The palettes are pal16.png and palette.png of the demo. The files of the games themselves are not in the
-// repository, so gemrb/tests/resources/world has invented tables in their place.
-static void StartEngine(const std::string& game)
+// repository, so gemrb/tests/resources/world has invented tables in their place. The files given here, name to contents, come before all others.
+static void StartEngine(const std::string& game, const std::map<std::string, std::string>& files = {})
 {
 	// Its destructor would wait for the thread of the ambient sounds, which a forked process does not have.
 	LiveGameTest::Engine().release();
@@ -766,6 +766,11 @@ static void StartEngine(const std::string& game)
 	config.GamePath = dir;
 	config.CachePath = dir + "/cache";
 	config.SavePath = dir + "/save";
+	if (!files.empty()) {
+		if (!MakeDirectories(dir + "/files")) Fail(__LINE__);
+		for (const auto& entry : files) WriteAll(dir + "/files/" + entry.first, entry.second);
+		config.ModPath.push_back(dir + "/files");
+	}
 	LiveGameTest::Engine() = std::make_unique<Interface>(std::move(config));
 	// The table of the animations is loaded once per process, so it is still that of the demo. This is its constructor, on the same place.
 	const auto load = reinterpret_cast<void (*)(void*)>(dlsym(RTLD_DEFAULT, "_ZN5GemRB14CharAnimations17AvatarTableLoaderC1Ev"));
@@ -6254,6 +6259,9 @@ static void KnownStageEleven(VectorFile& file)
 	});
 }
 
+#include "WorldVectors6.h"
+#include "WorldVectors5.h"
+
 static void WorldVectors()
 {
 	TempGame game;
@@ -6366,6 +6374,7 @@ static void WorldVectors()
 		World(file, "projectile casting pst", [&] { Casting(file, "pst", 6192); });
 		World(file, "projectile particles", [&] { Sparks(file); });
 		StageElevenVectors(file);
+		StageSixVectors(file);
 		Joined(file);
 	}
 	{
@@ -6381,8 +6390,10 @@ static void WorldVectors()
 		VectorFile file("known_differences_world.txt");
 		KnownWorld(file);
 		KnownStageEleven(file);
+		KnownStageSix(file);
 		Joined(file);
 	}
+	StageFiveVectors();
 	if (failed) _Exit(1);
 }
 

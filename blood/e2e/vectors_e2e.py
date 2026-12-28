@@ -26,8 +26,8 @@ SAVED = "../formats/expected"
 PROGRAM = os.path.abspath(sys.argv[1])
 BUILD = os.path.dirname(os.path.dirname(PROGRAM))
 WORLD = ["known_differences_world.txt", "world.txt", "world_ticks.txt"]
-# seconds, for each process
-LIMIT = 240
+# seconds, for each process: the world takes about 180, and the second run has a loaded machine
+LIMIT = 480
 
 
 def generate(directory):

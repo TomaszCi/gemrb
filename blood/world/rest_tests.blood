@@ -564,3 +564,127 @@ test "T593 how long the time stands still" {
         assert world.remaining_time_stop() == left && world.is_time_stopped() == (left != 0)
     }
 }
+
+/// Inputs as in InterruptedRests of WorldVectors5.h.
+test "T593 interrupted rests" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { gemrb.res.Live(game_files("bg2")?), Scripts.Off, Creatures.Files, Noted } {
+            let world = vector_world(1)?
+            let area = world.game.current.get()?
+            world.control.options.insert("Bored Timeout", 0)
+            let actors: Vec<ActorId> = []
+            for i in 0i32..3 { actors.push(add_member(mut world, area, at(400 + 40 * i, 1000))?) }
+            actors.push(put_creature(mut world, area, .Rabbit, at(520, 1000))?)
+            let _ = world.modify_actor(actors[3]) { mut a => set_both(mut a, gemrb.ie.IE_EA, gemrb.ie.EA_FAMILIAR) }
+            let _ = world.add_npc(actors[3])
+            for i in 0u64..4 {
+                let _ = world.modify_actor(actors[i]) { mut a =>
+                    set_both(mut a, gemrb.ie.IE_CON, [19u32, 10, 25, 10][i])
+                    a.core.triggers.clear()
+                }
+            }
+            world.areas[0].flags = 0
+            world.areas[0].kind = 0x20
+            let _ = game_events_text(mut world)
+            let inputs = gemrb.testkit.Inputs.new(5934)
+            world.rng = gemrb.rng.Rng.new(5934)
+            let before = world.rng.clone()
+            let v = gemrb.testkit.Vectors.new(60)
+            for n in 0i32..150 {
+                let has_penalty = false
+                for id in actors {
+                    let points = inputs.pick(1, 20)
+                    let bonus = inputs.pick(0, 8)
+                    let most = inputs.pick(0, bonus)
+                    let less = inputs.pick(0, 3)
+                    if inputs.pick(0, 2) == 0 {
+                        bonus = -std.num.min(less, points - 1)
+                        most = 0
+                    }
+                    has_penalty = has_penalty || bonus < 0
+                    let fatigue = inputs.pick(0, 10).to_u32()
+                    let intoxication = inputs.pick(0, 100).to_u32()
+                    let _ = world.modify_actor(id) { mut a =>
+                        a.base[gemrb.ie.IE_MAXHITPOINTS.to_u64()] = 20
+                        a.modified[gemrb.ie.IE_MAXHITPOINTS.to_u64()] = (20 + most).to_u32()
+                        a.base[gemrb.ie.IE_HITPOINTS.to_u64()] = points.to_u32()
+                        a.modified[gemrb.ie.IE_HITPOINTS.to_u64()] = (points + bonus).to_u32()
+                        set_both(mut a, gemrb.ie.IE_FATIGUE, fatigue)
+                        set_both(mut a, gemrb.ie.IE_INTOXICATION, intoxication)
+                    }
+                }
+                let chance = 100 * inputs.pick(0, 1).to_u16()
+                let maximum = inputs.pick(1, 2).to_u16()
+                world.areas[0].rest = gemrb.formats.RestEncounters {
+                    creature_count: 4, creatures: [resource("NOBODY"), resource("NOBODY"), resource("NOBODY"), resource("RABBIT")], texts: [100, 101, 102, 103],
+                    enabled: 1, day_chance: chance, night_chance: chance, maximum, difficulty: inputs.pick(0, 2).to_u16(),
+                }
+                let checks = if inputs.pick(0, 3) != 0 { REST_AREA } else { 0 }
+                let hit_points = inputs.pick(0, 10)
+                let until_healed = inputs.pick(0, 1) != 0
+                world.control.options.insert("Heal Party on Rest", if until_healed && !has_penalty { 1 } else { 0 })
+                let time = world.game.time
+                let count = world.areas[0].actors.len()
+                let answer = bit(world.rest_party(checks, .None, hit_points))
+                let members: Vec<str> = []
+                let triggers: Vec<str> = []
+                for id in actors {
+                    let who = world.actor(id).get()?
+                    let shown = who.modified[gemrb.ie.IE_HITPOINTS.to_u64()].to_i32()
+                    members.push("${stat(world, id, gemrb.ie.IE_HITPOINTS).to_i32()}/$shown/${stat(world, id, gemrb.ie.IE_FATIGUE)}/${stat(world, id, gemrb.ie.IE_INTOXICATION)}")
+                    triggers.push(core_triggers_text(who.core))
+                    let _ = world.modify_actor(id) { mut a => a.core.triggers.clear() }
+                }
+                let came = world.areas[0].actors.len() - count
+                let draws = draws_after(mut before, world.rng)
+                let state = "${world.game.time - time} ${std.text.join(members, " ")} came $came ${std.text.join(triggers, " ")}"
+                // nobody fights, so each song is that of its hour, which can be another one when the rest is over
+                let events = game_events_text(mut world).replace("song 0 ", "song 65535 ").replace("song 1 ", "song 65535 ")
+                v.line("$n $answer $state draws $draws$events")
+                for id in world.areas[0].actors[count..].to_vec() { let _ = world.remove_actor(id) }
+            }
+            v.assert_equal("world.txt", "interrupted rests")?
+        }
+    }
+}
+
+/// D846 and D847, as in KnownEndless and KnownRecovery of WorldVectors5.h. That the same cases end in Blood is in "T593 rests end if they heal nobody", and here for the slots and the rate.
+test "T593 rests, slots and rates that stop C++ (D846, D847)" {
+    provide { std.sys.Host, std.Log.Null } {
+        assert gemrb.testkit.section_lines("known_differences_world.txt", "rests and slots without an end (D846)")? == [
+            "rest with 2 ends", "rest with 0 ends", "rest with -5 endless", "slots 2 5 ends", "slots 1 1 endless", "slots 3 3 endless",
+        ]
+        // C++ rests only once until something loads the list of special spells, as in CastOnRest. Blood always has the list
+        assert gemrb.testkit.section_lines("known_differences_world.txt", "rests before the special spells are loaded")? == ["before 36000", "after 144000"]
+        provide { gemrb.res.Live(game_files("bg2")?), Scripts.Off, Creatures.Files, Noted } {
+            let world = vector_world(1)?
+            for (x, points) in [(600i32, 17u32), (640, 20)] {
+                let id = add_member(mut world, world.game.current.get()?, at(x, 900))?
+                let _ = world.modify_actor(id) { mut a =>
+                    set_both(mut a, gemrb.ie.IE_MAXHITPOINTS, 20)
+                    set_both(mut a, gemrb.ie.IE_HITPOINTS, points)
+                }
+            }
+            world.control.options.insert("Heal Party on Rest", 1)
+            let time = world.game.time
+            let _ = world.rest_party(0, .None, 1)
+            assert world.game.time - time == 144000
+        }
+        assert gemrb.testkit.section_lines("known_differences_world.txt", "a recovery rate of 0 (D847)")? == ["constitution 18 ends", "constitution 19 crash"]
+
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        std.sys.Fs.write("${t.path()}/intoxcon.2da", std.bytes.of_str("2DA V1.0\n0\n RECOVERY_RATE INTOXICATION_CAP INTOXICATION_RATE\n18 10 100 10\n19 0 100 10\n"))?
+        provide { gemrb.res.Live(game_files("bg2", t.path())?), Scripts.Off, Creatures.Files, Noted } {
+            let world = vector_world(1)?
+            let area = world.game.current.get()?
+            for x in [600i32, 640] { add_member(mut world, area, at(x, 900))? }
+            let party = world.game.party.clone()
+            for (first, second) in [(1u8, 1u8), (3, 3)] {
+                for (id, slot) in [(party[0], first), (party[1], second)] { let _ = world.modify_actor(id) { mut a => a.party_slot = slot } }
+                world.consolidate_party()
+                assert [world.actor(id).get()?.party_slot for id in party] == [1, 1]
+            }
+        }
+    }
+}

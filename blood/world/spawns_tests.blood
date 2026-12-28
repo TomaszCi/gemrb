@@ -587,3 +587,237 @@ test "T597 who comes first into an area" {
         }
     }
 }
+
+/// Enters the area by a spawn file whose only critter has these keys. Those who came.
+priv fn critters(mut world: World, area: AreaId, keys: str) -> Vec<ActorId> needs { GuiRules, Effects, std.Log, gemrb.res.Resources, Creatures } fails { AreaError } {
+    let before = world.areas[0].actors.len()
+    let reader = gemrb.streams.Reader.new(std.bytes.of_str("[spawn_main]\nenter=in\n[in]\ncritters=first\n[first]\n$keys"))
+    world.enter_spawns(area, gemrb.formats.SpawnFile.parse(gemrb.formats.Ini.parse(mut reader, "case"), "case", 0))?
+    world.areas[0].actors[before..].to_vec()
+}
+
+priv fn places_of(world: World, ids: [ActorId]) -> str fails { NotFound } {
+    let places: Vec<str> = []
+    for id in ids {
+        let who = world.actor(id).get()?
+        places.push("${point_text(who.core.position)}:${who.motion.orientation.index()}")
+    }
+    list_or_dash(places)
+}
+
+/// Inputs as in KindsOfCritters of WorldVectors5.h.
+test "T597 critters by their kind" {
+    provide { std.sys.Host, std.Log.Null } {
+        for (game, seed) in [("pst", 5972u64), ("iwd2", 5973u64)] {
+            provide { gemrb.res.Live(game_files(game)?), Creatures.Files, Noted } {
+                let world = vector_world(1)?
+                let area = world.game.current.get()?
+                let actors: Vec<ActorId> = []
+                for i in 0i32..6 { actors.push(put_creature(mut world, area, .Rabbit, at(400 + 60 * i, 900))?) }
+                let allegiances = [
+                    gemrb.ie.EA_PC, gemrb.ie.EA_GOODCUTOFF, gemrb.ie.EA_NOTGOOD, gemrb.ie.EA_ANYTHING, gemrb.ie.EA_NEUTRAL, gemrb.ie.EA_NOTEVIL,
+                    gemrb.ie.EA_EVILCUTOFF, gemrb.ie.EA_ENEMY,
+                ]
+                let alignment = if game == "iwd2" { 6i32 } else { 8i32 }
+                let inputs = gemrb.testkit.Inputs.new(seed)
+                world.rng = gemrb.rng.Rng.new(seed)
+                let v = gemrb.testkit.Vectors.new(60)
+                for n in 0i32..150 {
+                    for id in actors {
+                        let stats = [(gemrb.ie.IE_EA, allegiances[inputs.pick(0, 7).to_u64()])].to_vec()
+                        for number in [
+                            gemrb.ie.IE_FACTION, gemrb.ie.IE_TEAM, gemrb.ie.IE_GENERAL, gemrb.ie.IE_RACE, gemrb.ie.IE_CLASS, gemrb.ie.IE_SPECIFIC, gemrb.ie.IE_SEX,
+                            gemrb.ie.IE_SUBRACE,
+                        ] { stats.push((number, inputs.pick(1, 2).to_u32())) }
+                        let law = inputs.pick(1, 2)
+                        stats.push((gemrb.ie.IE_ALIGNMENT, (law + 16 * inputs.pick(1, 2)).to_u32()))
+                        stats.push((gemrb.ie.IE_STATE_ID, if inputs.pick(0, 4) != 0 { 0u32 } else { gemrb.ie.STATE_DEAD }))
+                        let _ = world.modify_actor(id) { mut a => for (number, value) in stats { set_both(mut a, number, value) } }
+                    }
+                    let spec = "${if inputs.pick(0, 1) != 0 { 0u32 } else { allegiances[inputs.pick(0, 7).to_u64()] }}"
+                    for i in 1i32..9 {
+                        let value = if inputs.pick(0, 4) != 0 { 0 } else { inputs.pick(1, 2) }
+                        if i == alignment { value += 16 * inputs.pick(0, 2) }
+                        spec = "$spec.$value"
+                    }
+                    let wanted = inputs.pick(1, 5)
+                    let came = critters(mut world, area, "cre_file=$game\nspec=[$spec]\nspec_qty=$wanted\ncreate_qty=4\nspawn_point=[400.700:3]\nignore_can_see=1\n")?
+                    v.line("$n [$spec] $wanted ${came.len()}")
+                    for id in came { let _ = world.remove_actor(id) }
+                }
+                v.assert_equal("world.txt", "critters by their kind in $game")?
+            }
+        }
+    }
+}
+
+/// Inputs as in PlacesOfCritters of WorldVectors5.h. Zero bytes stand for "::" there, as C++ finds no variable with it (D39).
+test "T597 places of critters" {
+    provide { std.sys.Host } {
+        gemrb.testkit.world.with_demo_game() { mut _world, files =>
+            provide { gemrb.res.Live(files), std.Log.Null, Creatures.Files, Noted } {
+                let world = vector_world(1)?
+                let area = world.game.current.get()?
+                let inputs = gemrb.testkit.Inputs.new(5974)
+                world.rng = gemrb.rng.Rng.new(5974)
+                let rng = world.rng.clone()
+                let v = gemrb.testkit.Vectors.new(100)
+                for n in 0i32..200 {
+                    world.areas[0].visible = Vec.filled(world.areas[0].visible.len(), 0u8)
+                    let points: Vec<str> = []
+                    let shown: Vec<str> = []
+                    for _i in 0..inputs.pick(1, 4) {
+                        let kind = inputs.pick(0, 7)
+                        let x = 100 * inputs.pick(1, 12)
+                        let p = at(x, 100 * inputs.pick(5, 9))
+                        let face = inputs.pick(0, 15)
+                        let is_seen = inputs.pick(0, 1) != 0
+                        if kind == 0 { p = at(0, 0) }
+                        let point = match kind { 1 => "[${p.x}.${p.y}]", 2 => "oops", _ => "[${p.x}.${p.y}:$face]" }
+                        if is_seen {
+                            let cell = world.areas[0].fog_cell(p).get()?
+                            world.areas[0].visible[cell / 8] |= 1u8 << (cell % 8).to_u8()
+                        }
+                        shown.push("$point${if is_seen { "+" } else { "" }}")
+                        points.push(point)
+                    }
+                    let mode = ["", "s", "r", "i", "e"][inputs.pick(0, 4).to_u64()]
+                    let flags = [inputs.pick(0, 1) for _ in 0i32..4]
+                    let facing = inputs.pick(-1, 15)
+                    let count = inputs.pick(1, 3)
+                    world.game.core.locals.clear()
+                    world.game.core.locals.insert(variable("Next"), inputs.pick(0, 9).to_u32())
+                    let x = 100 * inputs.pick(1, 12)
+                    world.game.core.locals.insert(variable("P"), (x + 65536 * 100 * inputs.pick(5, 9)).to_u32())
+                    world.game.core.locals.insert(variable("F"), inputs.pick(0, 15).to_u32())
+                    let all = std.text.join(points, ",")
+                    let keys = "cre_file=rabbit\nspec_qty=99\ncreate_qty=$count\nspawn_point=$all\nfind_safest_point=${flags[0]}\nignore_can_see=${flags[1]}\n"
+                    keys = "${keys}hold_selected_point_key=${flags[2]}\ninc_spawn_point_index=${flags[3]}\nfacing=$facing\n"
+                    if mode != "" { keys = "${keys}point_select=$mode\n" }
+                    for (key, name) in [("point_select_var", "Next"), ("spawn_point_global", "P"), ("spawn_facing_global", "F")] { keys = "$keys$key=GLOBAL\0\0$name\n" }
+                    let came = critters(mut world, area, keys)?
+                    let next = world.game.core.locals.get_cloned(variable("Next")) ?? 0
+                    let draws = draws_after(mut rng, world.rng)
+                    let name = if mode == "" { "-" } else { mode }
+                    v.line("$n $name ${std.text.join(["$flag" for flag in flags], "")} $facing ${std.text.join(shown, ",")} ${places_of(world, came)?} next $next draws $draws")
+                    for id in came { let _ = world.remove_actor(id) }
+                }
+                v.assert_equal("world.txt", "places of critters")?
+            }
+        }?
+    }
+}
+
+/// What C++ makes of the scope "GLOBAL::" (D39), as in KnownScopes of WorldVectors5.h, and what Blood does.
+test "T597 scopes in a file of spawns (D39)" {
+    provide { std.sys.Host } {
+        gemrb.testkit.world.with_demo_game() { mut _world, files =>
+            provide { gemrb.res.Live(files), std.Log.Null, Creatures.Files, Noted } {
+                let known = gemrb.testkit.section_lines("known_differences_world.txt", "scopes in a file of spawns (D39)")?
+                let old = "F=9,Next=1,P=58983100"
+                let cases = [
+                    // the key and more of its kind, the line of C++, and that of Blood
+                    ("point_select_var", "point_select=i\ninc_spawn_point_index=1\npoint_select_var=GLOBAL::Next\n", "400,900:3 game $old", "600,900:5 game F=9,Next=2,P=58983100"),
+                    ("spawn_point_global", "point_select=e\nspawn_point_global=GLOBAL::P\nspawn_facing_global=GLOBAL::F\n", "", "700,900:9 game $old"),
+                    ("save_selected_point", "save_selected_point=GLOBAL::Place\n", "400,900:3 game $old", "400,900:3 game F=9,Next=1,P=58983100,Place=58982800"),
+                    ("save_selected_facing", "save_selected_facing=GLOBAL::Facing\n", "400,900:3 game $old", "400,900:3 game F=9,Facing=3,Next=1,P=58983100"),
+                    // the only one that both can read
+                    ("spec_var", "spec_var=GLOBAL::Next\nspec_var_inc=2\n", "400,900:3 game F=9,Next=3,P=58983100", "400,900:3 game F=9,Next=3,P=58983100"),
+                ]
+                assert known.len() == cases.len()
+                for i in 0..cases.len() {
+                    let (key, keys, cpp, blood) = cases[i]
+                    let world = vector_world(1)?
+                    let area = world.game.current.get()?
+                    world.game.core.locals.clear()
+                    for (name, value) in [("Next", 1u32), ("P", 900 * 65536 + 700), ("F", 9)] { world.game.core.locals.insert(variable(name), value) }
+                    let came = critters(mut world, area, "cre_file=rabbit\nspec_qty=99\ncreate_qty=1\nignore_can_see=1\nspawn_point=[400.900:3],[600.900:5]\n$keys")?
+                    let got = "${places_of(world, came)?} game ${variables_text(world.game.core)}"
+                    if got != blood { std.test.fail_msg("$key: got $got") }
+                    // in the mode e, C++ takes the free place nearest to 0,0
+                    if cpp != "" { assert known[i] == "$key $cpp" } else { assert known[i].starts_with("$key ") && known[i] != "$key $blood" }
+                }
+            }
+        }?
+    }
+}
+
+/// Inputs and table as in GroupsWithGaps of WorldVectors5.h.
+test "T597 groups of creatures with gaps" {
+    provide { std.sys.Host, std.Log.Null } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let rows = [
+            "2DA V1.0", "*", "RDLEVEL RDHOLE RDFREE RDEND RDTWICE RDTWICE RDGONE", "0 2 3 * 4 1 2 1", "1 * RABBIT RABBIT PROTAGON RABBIT PROTAGON NOBODY",
+            "2 * * * * * PROTAGON RABBIT", "3 * PROTAGON RABBIT * * * NOBODY",
+        ]
+        std.sys.Fs.write("${t.path()}/spawngrp.2da", std.bytes.of_str("${std.text.join(rows.to_vec(), "\n")}\n"))?
+        provide { gemrb.res.Live(game_files("bg2", t.path())?), Creatures.Files, Noted } {
+            let world = vector_world(1)?
+            let area = world.game.current.get()?
+            let member = add_member(mut world, area, at(600, 900))?
+            let inputs = gemrb.testkit.Inputs.new(5975)
+            world.rng = gemrb.rng.Rng.new(5975)
+            let rng = world.rng.clone()
+            let v = gemrb.testkit.Vectors.new(60)
+            for n in 0i32..120 {
+                set_level(mut world, member, inputs.pick(1, 6).to_u32())
+                let name = ["RDLEVEL", "RDHOLE", "RDFREE", "RDEND", "RDTWICE", "RDGONE"][inputs.pick(0, 5).to_u64()]
+                let difficulty = inputs.pick(0, 6)
+                let limits = SpawnLimits { difficulty, count: inputs.pick(0, 1).to_u32() }
+                let asked: Option<SpawnLimits> = if inputs.pick(0, 1) != 0 { .Some(limits) } else { .None }
+                let before = world.areas[0].actors.len()
+                let last = world.spawn_creature(area, at(600, 600), resource(name), mut asked, .{})
+                let after = asked ?? limits
+                let text = ""
+                for id in world.areas[0].actors[before..] {
+                    let who = world.actor(id).get()?
+                    text = "$text ${var_text(who.core.name)}@${point_text(who.core.position)}"
+                }
+                let draws = draws_after(mut rng, world.rng)
+                v.line("$n $name ${if last.is_some() { "spawned" } else { "-" }} ${after.difficulty} ${after.count}$text draws $draws")
+                remove_new(mut world, before)
+            }
+            v.assert_equal("world.txt", "groups of creatures with gaps")?
+        }
+
+        // a column without anything, for which C++ writes in front of its list. Blood goes on
+        assert gemrb.testkit.section_lines("known_differences_world.txt", "a group of creatures without anything")? == ["level 3 ends", "level * crash"]
+        std.sys.Fs.write("${t.path()}/spawngrp.2da", std.bytes.of_str("2DA V1.0\n*\n RDEMPTY RDWOLF\n0 * 2\n1 * RABBIT\n"))?
+        provide { gemrb.res.Live(game_files("bg2", t.path())?), Creatures.Files, Noted } {
+            let world = vector_world(1)?
+            let limits: Option<SpawnLimits> = .None
+            for (name, comes) in [("RDWOLF", true), ("RDEMPTY", false)] {
+                assert world.spawn_creature(world.game.current.get()?, at(600, 600), resource(name), mut limits, .{}).is_some() == comes
+            }
+        }
+    }
+}
+
+/// CheckVariable and SetVariable, as in ScopesOfAreas of WorldVectors5.h.
+test "T597 variables as areas see them" {
+    provide { std.sys.Host, std.Log.Null } {
+        for game in ["pst", "bg2"] {
+            provide { gemrb.res.Live(game_files(game)?), Creatures.Files, Noted } {
+                let lines: Vec<str> = []
+                for scope in ["GLOBAL", "LOCALS", "MYAREA", "AR0100", "KAPUTZ", "AR9999"] {
+                    let world = vector_world(1)?
+                    let area = world.game.current.get()?
+                    let known = variable("Known")
+                    world.game.core.locals.clear()
+                    world.areas[0].core.locals.clear()
+                    world.game.core.locals.insert(known, 1)
+                    world.areas[0].core.locals.insert(known, 2)
+                    world.game.kill_vars.insert(known, 3)
+                    let value = world.area_variable(area, .{ context: scope.clone(), name: "Known" })
+                    world.set_area_variable(area, .{ context: scope.clone(), name: "Known" }, 7)
+                    world.set_area_variable(area, .{ context: scope.clone(), name: "New" }, 8)
+                    let (of_game, of_area) = (variables_text(world.game.core), variables_text(world.areas[0].core))
+                    world.game.core.locals = world.game.kill_vars.clone()
+                    lines.push("$scope $value game $of_game area $of_area kaputz ${variables_text(world.game.core)}")
+                }
+                assert_lines(lines, "variables as areas see them in $game", [])?
+            }
+        }
+    }
+}

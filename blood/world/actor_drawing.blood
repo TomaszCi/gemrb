@@ -115,10 +115,19 @@ fn World.put_animation(mut world: World, id: ActorId, move animation: CharacterA
     let _ = world.modify_actor(id) { mut a => std.mem.swap(mut a.drawing.animation, mut back) }
 }
 
-/// The files of the world, which has them again when the caller puts them back.
-fn World.take_files(mut world: World) -> AnimationFiles needs { std.Log, gemrb.res.Resources } {
-    let taken = world.animation_files.take()
-    if move taken is .Some(files) { files } else { AnimationFiles.load(mut world.tables) }
+/// Changes the animation with the files of the world. Nothing for an actor without one.
+fn World.change_animation(mut world: World, id: ActorId, change: |mut World, mut CharacterAnimation, mut AnimationFiles| -> ()) needs {
+    std.Log
+    gemrb.res.Resources
+} {
+    let taken = world.take_animation(id)
+    let .Some(found) = move taken else { return }
+    let animation = move found
+    let kept = world.animation_files.take()
+    let files = if move kept is .Some(files) { files } else { AnimationFiles.load(mut world.tables) }
+    change(mut world, mut animation, mut files)
+    world.animation_files = .Some(move files)
+    world.put_animation(id, move animation)
 }
 
 fn Actor.modify_animation(mut actor: Actor, f: |mut CharacterAnimation| -> ()) {
@@ -132,40 +141,32 @@ fn Actor.modify_animation(mut actor: Actor, f: |mut CharacterAnimation| -> ()) {
 
 /// SetColors, or LockPalette with `locks`.
 fn World.color_figure(mut world: World, id: ActorId, colors: [u32; 7], locks: bool) needs { std.Log, gemrb.res.Resources } {
-    let taken = world.take_animation(id)
-    let .Some(found) = move taken else { return }
-    let animation = move found
-    let files = world.take_files()
-    if locks { animation.lock_palette(colors, mut files, mut world.rng) } else { animation.set_colors(colors, mut files) }
-    world.animation_files = .Some(move files)
-    world.put_animation(id, move animation)
+    world.change_animation(id) { mut w, mut animation, mut files =>
+        if locks { animation.lock_palette(colors, mut files, mut w.rng) } else { animation.set_colors(colors, mut files) }
+    }
 }
 
 /// SetUsedWeapon: `letters` are those of the item in the names of files, `moves` the chances of the three attacks.
 // shortcut: the stance of an attack and the kind of a ranged weapon stay as they are, until stage 9 has GetWeapon
+// shortcut: the time is 0, which is right only before the first update. The shadow and the pulses of an actor on the screen need the present one, until stage 9
 fn World.use_weapon(mut world: World, id: ActorId, letters: str, moves: [u16; 3], kind: u8) needs { std.Log, gemrb.res.Resources } {
-    let drawing = ActorDrawing {}
     let in_party = false
     let _ = world.modify_actor(id) { mut a =>
         a.figure.weapon = letters.clone()
         in_party = a.party_slot != 0
-        std.mem.swap(mut a.drawing, mut drawing)
     }
-    let taken = drawing.animation.take()
-    let has_animation = taken.is_some()
-    if move taken is .Some(found) {
-        let animation = move found
+    let has_animation = false
+    world.change_animation(id) { mut w, mut animation, mut files =>
+        has_animation = true
         animation.set_weapon(letters)
         animation.set_weapon_type(kind)
-        let files = world.take_files()
-        // the clock of the pictures begins with the first update
-        let _ = world.advance_stance(id, 0, mut animation, mut drawing, mut files)
-        world.animation_files = .Some(move files)
-        drawing.animation = .Some(move animation)
-    }
-    let _ = world.modify_actor(id) { mut a =>
-        std.mem.swap(mut a.drawing, mut drawing)
-        if has_animation { a.motion.attack_moves = moves }
+        let drawing = ActorDrawing {}
+        let _ = w.modify_actor(id) { mut a => std.mem.swap(mut a.drawing, mut drawing) }
+        let _ = w.advance_stance(id, 0, mut animation, mut drawing, mut files)
+        let _ = w.modify_actor(id) { mut a =>
+            std.mem.swap(mut a.drawing, mut drawing)
+            a.motion.attack_moves = moves
+        }
     }
     if has_animation && in_party { world.report(.Refresh(EF_UPDATEANIM)) }
 }
@@ -184,12 +185,12 @@ fn World.hide_or_emerge(mut world: World, id: ActorId, emerge: bool) {
 
 /// UpdateDrawingState. `now` is in ms. False without pictures, and then the boxes stay as they are.
 pub fn World.update_drawing(mut world: World, id: ActorId, now: u64, mut files: AnimationFiles) -> bool needs { std.Log, gemrb.res.Resources } {
+    let taken = world.take_animation(id)
     let drawing = ActorDrawing {}
     let is_there = world.modify_actor(id) { mut a => drawing = std.mem.replace(mut a.drawing, ActorDrawing {}) }
     if !is_there { return false }
     world.update_scripted(id, now, mut drawing)
     let is_shown = false
-    let taken = std.mem.replace(mut drawing.animation, .None)
     if move taken is .Some(found) {
         let animation = move found
         is_shown = world.advance_stance(id, now, mut animation, mut drawing, mut files)

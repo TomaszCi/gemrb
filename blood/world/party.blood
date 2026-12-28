@@ -247,7 +247,12 @@ priv fn Rules.first_slot(rules: Rules, effects: u32) -> u16 {
 }
 
 const FIST_SLOT: u32 = 2
+const MAGIC_SLOT: u32 = 3
 const MELEE_SLOT: u32 = 4
+
+// kinds of abilities (ITEM_AT_*)
+const PROJECTILE_ABILITY: u8 = 2
+const BOW_ABILITY: u8 = 4
 
 /// GetEquippedSlot: the place in the inventory of what the actor fights with. Arrows have a negative number.
 priv fn Rules.equipped_slot(rules: Rules, equipped: i16) -> i32 {
@@ -326,6 +331,7 @@ pub fn World.leave_party(mut world: World, id: ActorId) -> Option<u64> needs { G
 }
 
 /// AddNPC: the place among the NPCs. None for a member of the party, and for all new ones in IWD2.
+// shortcut: C++ takes new ones in IWD2 if the option SaveAsOriginal is 0 (its default is 1), until WS-16 has the configuration
 pub fn World.add_npc(mut world: World, id: ActorId) -> Option<u64> needs { std.Log, gemrb.res.Resources } {
     if world.actor(id).is_none() { return .None }
     if world.game.npcs.find_index({ npc => npc == id }) is .Some(place) { return .Some(place) }
@@ -554,23 +560,36 @@ priv fn World.first_entry(mut world: World, id: ActorId) needs { std.Log, gemrb.
     GuiRules.apply_feats(mut world, id)
     for (spell, level) in spells { Effects.apply_spell(mut world, spell, id, id, level) }
     let .Some(actor) = world.actor(id) else { return }
-    let equipped = actor.inventory.equipped
-    let slot = world.rules.equipped_slot(equipped)
-    if world.rules.has(gemrb.ie.GFFlags.HAS_WEAPON_SETS) && equipped != NO_EQUIPPED && equipped.to_i32() >= QUICK_WEAPONS.to_i32() {
-        // for a number behind the last set C++ equips the first set, and if that has no usable item, the slot that many places behind it
-        let fits = false
-        if slot.to_u64() < actor.inventory.slots.len() {
-            if actor.inventory.slots[slot.to_u64()] is .Some(carried) {
-                if find_item(carried.item.name) is .Some(item) { fits = !item.abilities.is_empty() }
-            }
-        }
-        if fits { equipped = 0 } else { slot += equipped.to_i32() }
-    }
+    let slot = world.rules.equipped_slot(actor.inventory.equipped)
+    let is_changed = world.equip_weapon(id, slot)
+    // SetEquippedQuickSlot
+    let first = world.rules.first_slot(MELEE_SLOT).to_i32()
     let fist = world.rules.equipped_slot(NO_EQUIPPED).to_u64()
+    let has_sets = world.rules.has(gemrb.ie.GFFlags.HAS_WEAPON_SETS)
+    let magic: Option<i16> = if world.actor(id) is .Some(other) { world.rules.magic_weapon(other.inventory) } else { .None }
     let used: Option<(gemrb.strings.ResRef, u32)> = .None
     let _ = world.modify_actor(id) { mut a =>
-        a.inventory.equipped = equipped
+        let (equipped, header) = (a.inventory.equipped, a.inventory.equipped_header)
+        if equipped >= 0 && equipped.to_u64() < 2 * QUICK_WEAPONS {
+            a.modify_personal() { mut p =>
+                make_weapons(mut p.quick)
+                p.quick.weapon_abilities[equipped.to_u64()] = header
+            }
+        }
+        // a number behind the last set is the slot that many places behind the first one
+        if has_sets && equipped >= QUICK_WEAPONS.to_i16() { slot = first + equipped.to_i32() }
         let count = a.inventory.slots.len()
+        if magic is .Some(number) {
+            // members keep the ability only for a number that is among their quick weapons
+            if a.personal is .Some(personal) {
+                let is_quick = equipped != number || personal.quick.weapons.contains((first + number.to_i32()).to_u16())
+                if equipped == NO_EQUIPPED || !is_quick { a.inventory.equipped_header = 0 }
+            }
+            a.inventory.equipped = number
+            slot = first + number.to_i32()
+        } else if equipped == NO_EQUIPPED || slot < 0 || slot.to_u64() > count {
+            a.inventory.equipped_header = 0
+        }
         // without a weapon in its slot the actor fights with the fists
         if slot < 0 || slot.to_u64() >= count || a.inventory.slots[slot.to_u64()].is_none() { a.inventory.equipped = NO_EQUIPPED }
         let place = if a.inventory.equipped == NO_EQUIPPED { fist } else { slot.to_u64() }
@@ -579,7 +598,59 @@ priv fn World.first_entry(mut world: World, id: ActorId) needs { std.Log, gemrb.
     let .Some((name, item_flags)) = used else { return }
     let .Some(item) = find_item(name) else { return }
     world.refresh_effects(id)
+    // C++ makes the pictures again each time that it equips
+    if is_changed { world.show_weapon(id, item, item_flags) }
     world.show_weapon(id, item, item_flags)
+}
+
+/// MagicSlotEquipped: the number of the magic weapon, which goes before every other one. None if there is none.
+priv fn Rules.magic_weapon(rules: Rules, inventory: Inventory) -> Option<i16> {
+    let slot = rules.first_slot(MAGIC_SLOT)
+    let .Some(carried) = inventory.slots.get_view(slot.to_u64()) else { return .None }
+    if carried.is_none() { return .None }
+    .Some((slot.to_i32() - rules.first_slot(MELEE_SLOT).to_i32()).to_i16())
+}
+
+/// EquipItem for the weapon that is equipped already. True if its number or its ability changes.
+// shortcut: a bow keeps its own number in place of the one of its arrows, and equipped arrows change nothing, until stage 9
+priv fn World.equip_weapon(mut world: World, id: ActorId, slot: i32) -> bool needs { gemrb.res.Resources } {
+    let .Some(actor) = world.actor(id) else { return false }
+    let inventory = actor.inventory
+    if slot < 0 || slot.to_u64() >= inventory.slots.len() { return false }
+    let .Some(carried) = inventory.slots[slot.to_u64()] else { return false }
+    let .Some(item) = find_item(carried.item.name) else { return false }
+    let effects = if world.rules.slots.get_view(slot.to_u64()) is .Some(rule) { rule.effects } else { 0 }
+    if effects != FIST_SLOT && effects != MELEE_SLOT { return false }
+
+    let (number, header, launches) = (NO_EQUIPPED, 0u16, false)
+    if effects == MELEE_SLOT {
+        number = if world.rules.has(gemrb.ie.GFFlags.HAS_WEAPON_SETS) && inventory.equipped >= QUICK_WEAPONS.to_i16() { 0 } else { inventory.equipped }
+        if actor.personal is .Some(personal) { header = personal.quick.ability_for(slot.to_u16()) }
+        let .Some(ability) = item.abilities.get_view(header.to_u64()) else { return false }
+        launches = ability.kind == BOW_ABILITY || (ability.kind == PROJECTILE_ABILITY && ability.charges == 0)
+    }
+    if number == inventory.equipped && header == inventory.equipped_header && !launches { return false }
+    let shown = world.rules.magic_weapon(inventory) ?? number
+    if actor.personal.is_some() && !launches && number >= 0 && number.to_u64() < QUICK_WEAPONS {
+        world.set_quick_weapon(id, number.to_u64(), slot.to_u16())
+    }
+    let _ = world.modify_actor(id) { mut a =>
+        a.inventory.equipped = shown
+        a.inventory.equipped_header = header
+    }
+    true
+}
+
+/// GetHeaderForSlot, or 0 for a slot without one.
+priv fn gemrb.formats.QuickSlots.ability_for(quick: gemrb.formats.QuickSlots, slot: u16) -> u16 {
+    let ability = NO_QUICK_SLOT
+    if quick.items.find_index({ other => other == slot }) is .Some(i) {
+        ability = quick.item_abilities.get(i) ?? NO_QUICK_SLOT
+    } else if quick.weapons.find_index({ other => other == slot }) is .Some(i) {
+        ability = quick.weapon_abilities.get(i) ?? NO_QUICK_SLOT
+    }
+    // C++ reads the number with a sign
+    if ability < 0x8000 { ability } else { 0 }
 }
 
 /// PlacePersistents: the NPCs who belong to an area that was not there.

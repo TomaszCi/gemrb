@@ -4,7 +4,7 @@
 
 namespace gemrb.world
 
-// No vector has these cases, the values come from reading Actor.cpp. The vectors `[refreshing in ...]` cover the usual ones.
+// Rare cases, each kind with a section of its own. The vectors `[refreshing in ...]` cover the usual ones.
 
 const STAT_LEVEL: u32 = gemrb.ie.IE_LEVEL
 const STAT_LEVEL2: u32 = gemrb.ie.IE_LEVEL2
@@ -32,6 +32,12 @@ priv fn class_text(world: World, id: ActorId) -> str fails { NotFound } {
 
 priv fn class_number(world: World, name: str) -> u32 fails { NotFound } { world.rules.classes.find_index({ class => class.name == name }).get()?.to_u32() }
 
+/// SpellsOn of WorldVectors6.h: the spells that an actor applied to himself, with their levels.
+fn spells_on(texts: [str], id: ActorId) -> str {
+    let own = " on ${id_text(id.id)} by ${id_text(id.id)} level "
+    list_or_dash([text[6..].clone().replace(own, " ") for text in texts if text.starts_with("spell ") && text.contains(own)], ",")
+}
+
 test "T600 two classes one after the other" {
     provide { std.sys.Host, std.Log.Null } {
         provide { gemrb.res.Live(game_files("bg2")?), Creatures.Files, Noted } {
@@ -39,6 +45,7 @@ test "T600 two classes one after the other" {
             // a fighter/mage has the level of the fighter first
             let class = class_number(world, "FIGHTER_MAGE")?
             let (fighter, mage) = (class_number(world, "FIGHTER")?, class_number(world, "MAGE")?)
+            let lines: Vec<str> = []
             for (flags, first, second, expected) in [
                 // the old class sleeps until the new one has more levels, and the average rounds up
                 (gemrb.ie.MC_WAS_FIGHTER, 9u32, 1u32, "$mage 11 5 1:1"), (gemrb.ie.MC_WAS_FIGHTER, 9, 9, "$mage 11 9 1:9"),
@@ -52,8 +59,11 @@ test "T600 two classes one after the other" {
                 (gemrb.ie.MC_EXPORTABLE, 9, 2, "$class 00 6 0:9,1:2"),
             ] {
                 let id = person(mut world, [(gemrb.ie.IE_CLASS, class), (gemrb.ie.IE_MC_FLAGS, flags), (STAT_LEVEL, first), (STAT_LEVEL2, second)])?
-                assert class_text(world, id)? == expected
+                let got = class_text(world, id)?
+                assert got == expected
+                lines.push("${hex_text(flags)} $first $second = $got")
             }
+            assert_part(lines, "levels by class", 0, 6)?
         }
     }
 }
@@ -62,23 +72,31 @@ test "T600 creatures without a class of players" {
     provide { std.sys.Host, std.Log.Null } {
         provide { gemrb.res.Live(game_files("bg2")?), Creatures.Files, Noted } {
             let world = vector_world(1)?
-            for class in [0u32, world.rules.classes.len().to_u32(), 155] {
+            let lines: Vec<str> = []
+            for class in [0u32, world.rules.classes.len().to_u32(), 99, 155] {
                 let id = person(mut world, [(gemrb.ie.IE_CLASS, class), (gemrb.ie.IE_MC_FLAGS, gemrb.ie.MC_WAS_MAGE), (STAT_LEVEL, 7), (STAT_LEVEL2, 9)])?
-                assert class_text(world, id)? == "$class 00 7 "
-                assert !world.apply_kit(id, false, 0, 0) || class == 0
+                let got = class_text(world, id)?
+                assert got == "$class 00 7 "
+                let has_kit = world.apply_kit(id, false, 0, 0)
+                assert !has_kit || class == 0
+                if class != world.rules.classes.len().to_u32() { lines.push("class $class = $got kit ${bit(has_kit)}") }
             }
+            assert_part(lines, "levels by class", 10, 3)?
         }
     }
 }
 
 test "T600 barbarians and the nameless one" {
     provide { std.sys.Host, std.Log.Null } {
+        let lines: Vec<str> = []
         provide { gemrb.res.Live(game_files("bg2")?), Creatures.Files, Noted } {
             let world = vector_world(1)?
             // a barbarian is a kit of the fighter
             let fighter = class_number(world, "FIGHTER")?
             let id = person(mut world, [(gemrb.ie.IE_CLASS, fighter), (gemrb.ie.IE_KIT, 0x401F), (STAT_LEVEL, 7)])?
-            assert class_text(world, id)? == "$fighter 00 7 0:7,3:7"
+            let got = class_text(world, id)?
+            assert got == "$fighter 00 7 0:7,3:7"
+            lines.push("barbarian = $got")
         }
         provide { gemrb.res.Live(game_files("pst")?), Creatures.Files, Noted } {
             let world = vector_world(1)?
@@ -87,9 +105,12 @@ test "T600 barbarians and the nameless one" {
                 let id = person(mut world, [
                     (gemrb.ie.IE_CLASS, 2), (gemrb.ie.IE_SPECIFIC, specific), (STAT_LEVEL, 7), (STAT_LEVEL2, 4), (gemrb.ie.IE_LEVEL3, 5),
                 ])?
-                assert class_text(world, id)? == expected
+                let got = class_text(world, id)?
+                assert got == expected
+                lines.push("nameless $specific = $got")
             }
         }
+        assert_part(lines, "levels by class", 13, 0)?
     }
 }
 
@@ -109,6 +130,14 @@ priv fn abilities_text(world: World, id: ActorId) -> str fails { NotFound } {
     "${std.text.join(names, ",")} $slots"
 }
 
+/// BG2 sorts what it learns by the names in the texts, which is stage 8, so only the content is compared with the vectors.
+priv fn in_order(abilities: str) -> str {
+    let parts = abilities.split(" ")
+    let names = parts[0].split(",")
+    names.sort()
+    "${std.text.join(names, ",")} ${parts[1]}"
+}
+
 priv fn forget(mut world: World, id: ActorId) { let _ = world.modify_actor(id) { mut a => for book in mut a.spellbook.books { book = [] } } }
 
 /// The tables of the tests: a fighter gets SIMPLE at 1 and V1 at 9, KIT_ONE of the fighter has one more SIMPLE at 3.
@@ -117,6 +146,7 @@ test "T600 abilities of the kit for a new member" {
         provide { gemrb.res.Live(game_files("bg2")?), Creatures.Files, Noted } {
             let world = vector_world(1)?
             let fighter = class_number(world, "FIGHTER")?
+            let lines: Vec<str> = []
             for (kit, level, flags, expected) in [
                 (0u32, 1u32, JP_JOIN, "simple 1"), (0, 9, JP_JOIN, "simple,v1 2"), (1, 1, JP_JOIN, "simple 1"), (1, 3, JP_JOIN, "simple,simple 2"),
                 (1, 9, JP_JOIN, "simple,simple,v1 3"),
@@ -128,12 +158,16 @@ test "T600 abilities of the kit for a new member" {
                 let id = person(mut world, [(gemrb.ie.IE_CLASS, fighter), (gemrb.ie.IE_KIT, kit), (STAT_LEVEL, level)])?
                 forget(mut world, id)
                 let _ = world.join_party(id, flags)
-                assert abilities_text(world, id)? == expected
+                let once = abilities_text(world, id)?
+                assert once == expected
                 // a member does not join again
                 let _ = world.join_party(id, JP_JOIN)
-                assert abilities_text(world, id)? == expected
+                let again = abilities_text(world, id)?
+                assert again == expected
+                lines.push("join ${hex_text(kit)} $level $flags = $once again $again")
                 let _ = world.remove_actor(id)
             }
+            assert_part(lines, "kits", 0, 13)?
         }
         provide { gemrb.res.Live(game_files("how")?), Creatures.Files, Noted } {
             let world = vector_world(1)?
@@ -141,7 +175,9 @@ test "T600 abilities of the kit for a new member" {
             let _ = game_events_text(mut world)
             let _ = world.join_party(id, JP_JOIN)
             let who = id_text(id.id)
-            assert game_events_text(mut world).contains("spell POISIMM on $who by $who level 0; spell FATIIMM on $who by $who level 0")
+            let events = game_events_text(mut world)
+            assert events.contains("spell POISIMM on $who by $who level 0; spell FATIIMM on $who by $who level 0")
+            assert_part(["how = ${spells_on(events.replace(" | ", "; ").split("; "), id)}"], "kits", 18, 1)?
         }
     }
 }
@@ -153,15 +189,21 @@ test "T600 abilities when levels are gained and lost" {
             let fighter = class_number(world, "FIGHTER")?
             let id = person(mut world, [(gemrb.ie.IE_CLASS, fighter), (gemrb.ie.IE_KIT, 1), (STAT_LEVEL, 3)])?
             forget(mut world, id)
-            // three new levels: nothing to take away first, so the second time adds the same again
-            assert world.apply_kit(id, false, 0, 3) && abilities_text(world, id)? == "simple,simple 2"
-            assert world.apply_kit(id, false, 0, 3) && abilities_text(world, id)? == "simple,simple,simple,simple 4"
-            // without new levels the old abilities go first, but not their slots
-            assert world.apply_kit(id, false, 0, 0) && abilities_text(world, id)? == "simple,simple 6"
-            // fewer levels are no new levels
-            assert world.apply_kit(id, false, 0, -2) && abilities_text(world, id)? == "simple,simple 8"
-            assert world.apply_kit(id, true, 0, 3) && abilities_text(world, id)? == "simple,simple 8"
-            assert world.apply_kit(id, true, 0, 0) && abilities_text(world, id)? == " 8"
+            let lines: Vec<str> = []
+            for (is_lost, difference, expected) in [
+                // three new levels: nothing to take away first, so the second time adds the same again
+                (false, 3i32, "simple,simple 2"), (false, 3, "simple,simple,simple,simple 4"),
+                // without new levels the old abilities go first, but not their slots
+                (false, 0, "simple,simple 6"),
+                // fewer levels are no new levels
+                (false, -2, "simple,simple 8"), (true, 3, "simple,simple 8"), (true, 0, " 8"),
+            ] {
+                assert world.apply_kit(id, is_lost, 0, difference)
+                let got = abilities_text(world, id)?
+                assert got == expected
+                lines.push("${if is_lost { "lost" } else { "gained" }} $difference = 1 $got")
+            }
+            assert_part(lines, "kits", 7, 7)?
             assert !world.apply_kit(ActorId { id: 99999 }, false, 0, 0)
         }
     }
@@ -173,6 +215,7 @@ test "T600 abilities of several classes" {
         provide { gemrb.res.Live(game_files("bg2")?), Creatures.Files, Noted } {
             let world = vector_world(1)?
             let class = class_number(world, "FIGHTER_MAGE")?
+            let lines: Vec<str> = []
             for (kit, flags, fighter, mage, expected) in [
                 // by the number of the class: the mage first, who has V1 at 5
                 (0u32, 0u32, 3u32, 5u32, "v1,simple 2"), (1, 0, 3, 1, "simple,simple 2"),
@@ -185,7 +228,10 @@ test "T600 abilities of several classes" {
                     (gemrb.ie.IE_CLASS, class), (gemrb.ie.IE_KIT, kit), (gemrb.ie.IE_MC_FLAGS, flags), (STAT_LEVEL, fighter), (STAT_LEVEL2, mage),
                 ])?
                 forget(mut world, id)
-                assert world.apply_kit(id, false, 0, 0) && abilities_text(world, id)? == expected
+                assert world.apply_kit(id, false, 0, 0)
+                let got = abilities_text(world, id)?
+                assert got == expected
+                lines.push("two ${hex_text(kit)} ${hex_text(flags)} $fighter $mage = 1 ${in_order(got)}")
             }
             // the abilities of the kit of a dual class are never taken back first, those of the other class are
             let id = person(mut world, [
@@ -193,7 +239,10 @@ test "T600 abilities of several classes" {
             ])?
             forget(mut world, id)
             for _ in 0..2 { let _ = world.apply_kit(id, false, 0, 0) }
-            assert abilities_text(world, id)? == "simple,simple,v1,simple,simple 6"
+            let got = abilities_text(world, id)?
+            assert got == "simple,simple,v1,simple,simple 6"
+            lines.push("two twice = ${in_order(got)}")
+            assert_part(lines, "kits", 13, 2)?
         }
     }
 }
@@ -212,7 +261,10 @@ test "T600 a kit that two classes share" {
             let id = person(mut world, [(gemrb.ie.IE_CLASS, class), (gemrb.ie.IE_KIT, 1), (STAT_LEVEL, 3), (STAT_LEVEL2, 2)])?
             forget(mut world, id)
             // the thief takes SIMPLE of the fighter away before he learns his own, and the slots stay
-            assert world.apply_kit(id, false, 0, 0) && abilities_text(world, id)? == "simple 3"
+            assert world.apply_kit(id, false, 0, 0)
+            let got = abilities_text(world, id)?
+            assert got == "simple 3"
+            assert_part(["shared = 1 $got"], "kits", 19, 0)?
         }
     }
 }
@@ -244,6 +296,7 @@ test "T600 books for the abilities of a class" {
         let t = std.r#test.TempDir.with_prefix("gemrb")?
         defer std.r#test.TempDir.close_quiet(move t)
         for kind in 0u8..8 { std.sys.Fs.write("${t.path()}/kind$kind.spl", spell_bytes(kind, 2)?)? }
+        let lines: Vec<str> = []
         for (game, name, file, expected) in [
             // by the kind of the spell
             ("bg2", "FIGHTER", "clabfi01", ["2/1:1,1,1", "1/1:1,0,0", "0/1:1,0,0", "1/1:1,0,0", "2/1:1,1,1", "", "2/0:1,1,1", "2/0:1,1,1"]),
@@ -260,7 +313,21 @@ test "T600 books for the abilities of a class" {
                     if got != expected[kind] { std.test.fail_msg("$game, kind $kind: $got") }
                 }
             }
+            // one more at each level
+            let abilities = std.text.join(["GA_KIND$kind" for kind in 0u64..8], " ")
+            std.sys.Fs.write("${t.path()}/$file.2da", std.bytes.of_str("2DA V1.0\n****\n 1 2 3 4 5 6 7 8\nA1 $abilities\n"))?
+            provide { gemrb.res.Live(game_files(game, t.path())?), Creatures.Files, Noted } {
+                let world = vector_world(1)?
+                for level in 1u32..=8 {
+                    let id = person(mut world, [(gemrb.ie.IE_CLASS, class_number(world, name)?), (gemrb.ie.IE_KIT, 0), (STAT_LEVEL, level)])?
+                    forget(mut world, id)
+                    let _ = world.apply_kit(id, false, 0, 0)
+                    let got = books_text(world, id)?
+                    lines.push("$game $level = ${if got == "" { "-" } else { got }}")
+                }
+            }
         }
+        assert_part(lines, "books", 0, 2)?
     }
 }
 
@@ -280,18 +347,23 @@ test "T600 abilities with a name of their own" {
             let _ = game_events_text(mut world)
             assert world.apply_kit(id, false, class, 1)
             // IE_IWD2_SPELL_INNATE and IE_IWD2_SPELL_SONG
-            assert books_text(world, id)? == "8/2:0,0,1 9/0:0,0,1"
+            let books = books_text(world, id)?
+            assert books == "8/2:0,0,1 9/0:0,0,1"
             let who = id_text(id.id)
-            assert game_events_text(mut world).contains("spell POWER on $who by $who level 0; spell SONG on $who by $who level 0")
+            let events = game_events_text(mut world)
+            assert events.contains("spell POWER on $who by $who level 0; spell SONG on $who by $who level 0")
+            let given = "given = 1 $books ${spells_on(events.replace(" | ", "; ").split("; "), id)}"
             // taking them away only takes the effects
             for name in ["POWER", "SONG", "OTHER"] {
                 let effect = gemrb.formats.Effect { opcode: 1, timing: 1, source_name: gemrb.strings.ResRef.new(name) }
                 let _ = world.modify_actor(id) { mut a => a.effects.effects.push(LiveEffect { effect: effect.clone() }) }
             }
             assert world.apply_kit(id, true, class, 0)
-            assert books_text(world, id)? == "8/2:0,0,1 9/0:0,0,1" && !game_events_text(mut world).contains("spell")
+            let (books_after, events_after) = (books_text(world, id)?, game_events_text(mut world))
+            assert books_after == "8/2:0,0,1 9/0:0,0,1" && !events_after.contains("spell")
             let left = [name_of(e.effect.source_name) for e in world.actor(id).get()?.effects.effects if is_live(e.effect)]
             assert left == ["OTHER"]
+            assert_part([given, "taken = 1 $books_after - left ${std.text.join(left, " ")}"], "books", 16, 0)?
         }
     }
 }
@@ -321,14 +393,18 @@ test "T595 experience up to the limit of the active class" {
             let world = vector_world(1)?
             let class = class_number(world, "FIGHTER_MAGE")?
             // 2005000 for the mage and 2010000 for both
+            let lines: Vec<str> = []
             for (flags, fighter, mage, old, expected) in [
                 (gemrb.ie.MC_WAS_FIGHTER, 9u32, 5u32, 2004900u32, 100u32), (gemrb.ie.MC_WAS_FIGHTER, 9, 10, 2004900, 1000),
                 (gemrb.ie.MC_WAS_FIGHTER, 9, 10, 2009900, 100), (0, 9, 5, 2004900, 1000),
             ] {
-                assert gained(mut world, [
+                let got = gained(mut world, [
                     (gemrb.ie.IE_CLASS, class), (gemrb.ie.IE_MC_FLAGS, flags), (STAT_LEVEL, fighter), (STAT_LEVEL2, mage), (gemrb.ie.IE_XP, old),
-                ])? == expected
+                ])?
+                assert got == expected
+                lines.push("${hex_text(flags)} $fighter $mage $old = $got")
             }
+            assert_part(lines, "experience", 0, 16)?
         }
     }
 }
@@ -356,14 +432,18 @@ test "T595 less experience for levels far apart" {
                 // an elf has the mage in both cases
                 ((2, 0, 2), [(MAGE, 1), (CLERIC, 10), (THIEF, 2)], 800),
             ]
+            let lines: Vec<str> = []
             for ((race, subrace, sex), levels, expected) in cases {
                 let stats: Vec<(u32, u32)> = [
                     (gemrb.ie.IE_CLASS, 5u32), (gemrb.ie.IE_RACE, race), (gemrb.ie.IE_SUBRACE, subrace), (gemrb.ie.IE_SEX, sex), (gemrb.ie.IE_XP, 1000),
                 ]
                 for stat in LEVEL_STATS { stats.push((stat, 0)) }
                 for (stat, level) in levels { stats.push((stat, level)) }
-                assert gained(mut world, stats)? == expected
+                let got = gained(mut world, stats)?
+                assert got == expected
+                lines.push("$race $subrace $sex ${std.text.join(["$stat:$level" for (stat, level) in levels], " ")} = $got")
             }
+            assert_part(lines, "experience", 4, 0)?
         }
     }
 }
