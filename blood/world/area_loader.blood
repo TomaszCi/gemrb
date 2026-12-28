@@ -1,0 +1,624 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+/// Areas from their files.
+namespace gemrb.world
+
+/// What an area needs and is missing or broken: a file, or a map without its extension.
+@derive(Show)
+pub struct AreaError { pub file: str }
+
+// bits of the type of an area
+const AT_OUTDOOR: u16 = 1
+const AT_DAYNIGHT: u16 = 2
+const AT_CITY: u16 = 8
+const AT_EXTENDED_NIGHT: u16 = 0x40
+const AT_PST_DAYNIGHT: u16 = 0x400
+
+const DOOR_OPEN: u32 = 1
+const DOOR_DETECTABLE: u32 = 8
+const DOOR_SECRET: u32 = 128
+const DOOR_TRANSPARENT: u32 = 512
+const DOOR_HIDDEN: u32 = 8192
+
+/// The door that this region belongs to is shut.
+const INFO_DOOR: u32 = 2048
+
+/// EF_TARGETMODE
+const TARGET_CHANGED: u32 = 0x1000
+
+const TILE_PIXELS: i32 = 64
+
+/// The hours from 6 to 18 as bits.
+const DAY_HOURS: u32 = 0x3ffc0
+const ALL_HOURS: u32 = 0x1ffffff
+
+/// IE_AMBI_ENABLED, IE_AMBI_LOOPING, IE_AMBI_MAIN and IE_AMBI_NOSAVE
+const MAIN_AMBIENT: u32 = 0x27
+
+/// ANI_PRI_BACKGROUND
+const BACKGROUND_HEIGHT: i32 = -9999
+
+/// SPF_BGT: the difficulty of a spawn is in percent.
+const SPAWN_PERCENT: u16 = 8
+
+const MAX_NOTE_COLOR: u16 = 8
+
+/// The PathMapFlags of the materials, if terrain.2da has no others.
+const PASSABLE: [u8; 16] = [4, 1, 1, 1, 1, 1, 1, 1, 0, 1, 8, 0, 0, 0, 3, 1]
+
+/// Two doors of IWD2 that are switches, whose traps can be detected without having the flag.
+const SWITCHES: [str; 2] = ["AR6051_Lava_Switch", "AR6051_Acid_Switch"]
+
+/// Game::LoadMap without the actors who come with the party. Gives the area that is loaded already.
+pub fn World.load_area(mut world: World, name: gemrb.strings.ResRef) -> AreaId needs { std.Log, gemrb.res.Resources } fails { AreaError } {
+    for area in world.areas { if area.name == name { return AreaId { id: area.core.id } } }
+    let data = world.read_file(name)?
+    let hour = hour_of(world.game.time)
+    let id = world.build_area(name, move data, hour >= 6 && hour <= 20)?
+    // C++ has the master areas first
+    let index = world.areas.len() - 1
+    if world.areas[index].master {
+        let area = world.areas.try_remove(index)
+        if move area is .Some(first) { world.areas.insert(0, move first) ?? () }
+    }
+    id
+}
+
+priv fn World.read_file(world: World, name: gemrb.strings.ResRef) -> gemrb.formats.Area needs { gemrb.res.Resources } fails { AreaError } {
+    let missing = AreaError { file: "${name_of(name)}.are" }
+    let found = gemrb.res.Resources.find(name_of(name), gemrb.res.ResType.Are.format(), false)
+    let .Some(file) = move found else { fail missing }
+    defer gemrb.res.Resource.close(move file)
+    let game = gemrb.formats.AreaGame { pst: world.rules.has(gemrb.ie.GFFlags.AUTOMAP_INI), iwd: world.rules.has(gemrb.ie.GFFlags.IWD2_SCRIPTNAME) }
+    try { gemrb.formats.read_area(file.reader(), game)? } catch { gemrb.formats.BadFormat { .. } => fail missing }
+}
+
+/// AREImporter::GetMap without actors, items and traps. `day`: whether it is day, which counts only for areas with a map of the night.
+pub fn World.build_area(mut world: World, name: gemrb.strings.ResRef, move data: gemrb.formats.Area, day: bool) -> AreaId needs {
+    std.Log
+    gemrb.res.Resources
+} fails { AreaError } {
+    // C++ looks at the flags, not at the type
+    let night = !day && data.flags & AT_EXTENDED_NIGHT.to_u32() != 0
+    let wed = load_wed(data.wed)?
+    let size = map_size(wed)
+    let terrain = world.load_terrain(data.wed, size, night)?
+
+    // nothing fails from here on, so no number is lost
+    let id = world.add_area(name)
+    let index = world.areas.len() - 1
+    let fog_size = world.fog_size_of(size)
+    let difficulty = world.area_difficulty(data)
+    let tracking = world.tracking_of(name)
+    let master = world.game.master_areas.contains(name)
+    let script = if data.script.is_empty() && world.rules.has(gemrb.ie.GFFlags.FORCE_AREA_SCRIPT) { name } else { data.script }
+    world.areas[index].fill_header(data)
+    world.areas[index].terrain = move terrain
+    world.areas[index].map_size = size
+    world.areas[index].start_fog(fog_size, data.explored)
+    world.areas[index].night = night
+    world.areas[index].master = master
+    world.areas[index].difficulty = difficulty
+    world.areas[index].tracking = tracking
+    // scripts of areas run from the last slot
+    world.areas[index].core.scripts[7] = script
+
+    for entry in data.regions { world.load_region(id, index, entry) }
+    for entry in data.containers {
+        let core = ScriptCore.new(world.take_id(), script_name(entry.name), .Some(id))
+        world.areas[index].containers.push(container_of(move core, entry))
+    }
+    world.load_doors(id, index, data, wed)
+    for entry in data.spawns { world.areas[index].spawns.push(spawn_of(entry)) }
+    for entry in data.animations { world.load_animation(id, entry) }
+    let variables = if data.variables.is_empty() { initial_values(name) } else { data.variables.clone() }
+    for variable in variables { world.areas[index].core.locals.insert(variable.name, variable.value) }
+    world.load_notes(index, data, night)
+    world.areas[index].wed = move wed
+    let reverse = world.rules.has(gemrb.ie.GFFlags.REVERSE_DOOR)
+    let doors = [(door.core.id, door.flags & DOOR_OPEN != 0) for door in world.areas[index].doors]
+    for (door, flag) in doors { world.place_door(DoorId { area: id, id: door }, flag != reverse) }
+    id
+}
+
+/// The name as text. A name that is not UTF-8 finds no file.
+fn name_of(name: gemrb.strings.ResRef) -> str { name.to_str() ?? "" }
+
+/// MakeVariable: names of objects have no white space, unlike those in files.
+priv fn script_name(name: gemrb.strings.VarName) -> gemrb.strings.VarName { gemrb.strings.VarName.from_bytes(name.to_bytes()) }
+
+/// The hour of the day, from 0 to 23.
+fn hour_of(time: u32) -> u32 { time / (HOUR_SECONDS * TICKS_PER_SECOND) % 24 }
+
+/// The bits of a negative number, as in a conversion of C++.
+fn to_bits(number: i32) -> u32 { (number.to_i64() & 0xFFFFFFFF).to_u32() }
+
+priv fn load_wed(name: gemrb.strings.ResRef) -> gemrb.formats.Wed needs { gemrb.res.Resources } fails { AreaError } {
+    let missing = AreaError { file: "${name_of(name)}.wed" }
+    let found = gemrb.res.Resources.find(name_of(name), gemrb.res.ResType.Wed.format(), false)
+    let .Some(file) = move found else { fail missing }
+    defer gemrb.res.Resource.close(move file)
+    let wed = try { gemrb.formats.read_wed(file.reader())? } catch { gemrb.formats.BadFormat { .. } => fail missing }
+    if wed.overlays.is_empty() { fail missing }
+    wed
+}
+
+/// In pixels: the largest of the overlays that a tile of the first one uses.
+priv fn map_size(wed: gemrb.formats.Wed) -> gemrb.geom.Size {
+    let used: u32 = 0
+    for tile in wed.overlays[0].tiles { used |= tile.overlays.to_u32() }
+    let size = gemrb.geom.Size { w: 0, h: 0 }
+    for i in 0..wed.overlays.len() {
+        if i > 0 && (i > 7 || used & (1u32 << i.to_u32()) == 0) { continue }
+        size.w = std.num.max(size.w, wed.overlays[i].width.to_i32() * TILE_PIXELS)
+        size.h = std.num.max(size.h, wed.overlays[i].height.to_i32() * TILE_PIXELS)
+    }
+    size
+}
+
+/// An image of numbers, such as a search map.
+priv struct NumberMap {
+    size: gemrb.geom.Size
+    numbers: Vec<u8>
+    colors: Vec<gemrb.image.Color>
+}
+
+/// The first 6 letters of the WED file and the kind of the map are the name.
+priv fn load_map(wed: gemrb.strings.ResRef, kind: str) -> NumberMap needs { std.Log, gemrb.res.Resources } fails { AreaError } {
+    let bytes = wed.to_bytes()
+    let name = "${name_of(gemrb.strings.ResRef.from_bytes(bytes[..std.num.min(bytes.len(), 6)]))}$kind"
+    let .Some(image) = gemrb.image.load_image(name) else { fail AreaError { file: name } }
+    // C++ stops at an image without a palette
+    let .Some(numbers) = image.indices() else { fail AreaError { file: name } }
+    let .Some(palette) = image.palette() else { fail AreaError { file: name } }
+    NumberMap {
+        size: gemrb.geom.Size { w: image.bounds.w, h: image.bounds.h }
+        numbers: numbers.to_vec()
+        colors: [palette.color(i.to_u8()) for i in 0u64..256]
+    }
+}
+
+/// MakeTileProps
+priv fn World.load_terrain(mut world: World, wed: gemrb.strings.ResRef, pixels: gemrb.geom.Size, night: bool) -> Terrain needs {
+    std.Log
+    gemrb.res.Resources
+} fails { AreaError } {
+    let light = load_map(wed, if night { "LN" } else { "LM" })?
+    let search = load_map(wed, "SR")?
+    if world.tables.load("smoverri", true) is .Some(table) { override_materials(mut search, table, wed) }
+    let height = load_map(wed, "HT")?
+    let passable = PASSABLE
+    if world.tables.load("terrain") is .Some(table) {
+        for i in 0u64..16 { if !table.field(0, i).starts_with("*") { passable[i] = (table.uint(0, i) & 0xff).to_u8() } }
+    }
+
+    let terrain = Terrain.new(gemrb.geom.Size { w: pixels.w / 16, h: (pixels.h + 11) / 12 })
+    // the maps can be smaller than the area. C++ reads one that is wider without a gap between its rows
+    let (next_search, next_height, next_light) = (0u64, 0u64, 0u64)
+    let cell: u64 = 0
+    for y in 0..terrain.size.h {
+        for x in 0..terrain.size.w {
+            if x < search.size.w && y < search.size.h {
+                let material = search.numbers[next_search]
+                terrain.material[cell] = material
+                terrain.search[cell] = passable[(material & 15).to_u64()]
+                next_search += 1
+            }
+            terrain.height[cell] = 128
+            if x < height.size.w && y < height.size.h {
+                terrain.height[cell] = height.colors[height.numbers[next_height].to_u64()].r
+                next_height += 1
+            }
+            if x < light.size.w && y < light.size.h {
+                terrain.light[cell] = light.numbers[next_light]
+                next_light += 1
+            }
+            cell += 1
+        }
+    }
+    terrain.colors = light.colors
+    terrain
+}
+
+/// OverrideMaterialMap: the rows of smoverri.2da have the names of WED files.
+priv fn override_materials(mut search: NumberMap, table: gemrb.formats.Table, wed: gemrb.strings.ResRef) {
+    for row in 0..table.row_count() {
+        if gemrb.strings.ResRef.new(table.row_name(row)) != wed { continue }
+        let tile = gemrb.geom.Tile { x: table.int(row, 0), y: table.int(row, 1) }
+        if cell_of(search.size, tile) is .Some(cell) { search.numbers[cell] = (table.uint(row, 2) & 0xff).to_u8() }
+    }
+}
+
+/// FogMapSize: tiles of 32 pixels, and in most games one more on each side.
+priv fn World.fog_size_of(world: World, pixels: gemrb.geom.Size) -> gemrb.geom.Size {
+    let more: i32 = if world.rules.has(gemrb.ie.GFFlags.SMALL_FOG) { 0 } else { 1 }
+    gemrb.geom.Size { w: pixels.w / 32 + more, h: pixels.h / 32 + more }
+}
+
+/// The second byte is for a third level, but C++ cuts it off before it compares it.
+priv fn World.area_difficulty(world: World, data: gemrb.formats.Area) -> i32 {
+    if data.version != .V91 { return 0 }
+    let total: u64 = 0
+    for member in world.game.party {
+        if world.actor(member) is .Some(actor) { total += actor.base[gemrb.ie.IE_CLASSLEVELSUM.to_u64()].to_u64() }
+    }
+    let average = if world.game.party.is_empty() { 0 } else { total / world.game.party.len() }
+    let needed = (data.difficulty & 0xff).to_u64()
+    if needed != 0 && average >= needed { 2 } else { 1 }
+}
+
+/// GetTrackString
+priv fn World.tracking_of(mut world: World, name: gemrb.strings.ResRef) -> Tracking needs { std.Log, gemrb.res.Resources } {
+    let can_track = if world.tables.load("strings") is .Some(texts) { texts.int(gemrb.ie.HCStrings.Tracking.to_u64(), 0) != -1 } else { false }
+    let .Some(table) = world.tables.load("tracking", true) else { return Tracking {} }
+    for row in 0..table.row_count() {
+        if gemrb.strings.ResRef.new(table.row_name(row)) != name { continue }
+        let field = table.field(row, 0)
+        let difficulty = table.int(row, 1)
+        if !field.starts_with("O_") { return Tracking { text: to_bits(table.int(row, 0)), enabled: can_track, difficulty } }
+        let number = std.num.parse_u64(field[2..]) ?? 0
+        return Tracking { text: (number & 0xFFFFFFFF).to_u32(), enabled: false, difficulty }
+    }
+    Tracking {}
+}
+
+/// The file can have fewer or more tiles than the area.
+priv fn Area.start_fog(mut area: Area, size: gemrb.geom.Size, explored: [u8]) {
+    let bytes = (size.w * size.h + 7).to_u64() / 8
+    area.fog_size = size
+    area.explored = Vec.filled(bytes, 0)
+    area.visible = Vec.filled(bytes, 0)
+    for i in 0..std.num.min(bytes, explored.len()) { area.explored[i] = explored[i] }
+}
+
+priv fn Area.fill_header(mut area: Area, data: gemrb.formats.Area) {
+    area.version = data.version
+    area.wed_name = data.wed
+    area.flags = data.flags
+    area.kind = data.kind
+    area.rain = data.rain
+    area.snow = data.snow
+    area.fog = data.fog
+    area.lightning = data.lightning
+    area.last_save = data.last_save
+    area.original_difficulty = data.difficulty
+    for i in 0..std.num.min(area.dreams.len(), data.dreams.len()) { area.dreams[i] = data.dreams[i] }
+    for i in 0..std.num.min(area.songs.len(), data.songs.len()) { area.songs[i] = data.songs[i] }
+    // 0 asks for the reverb of the type of the area
+    area.reverb = if data.reverb == 0 { 255 } else { data.reverb }
+    area.rest = data.rest.clone()
+    area.rest.creature_count = std.num.min(area.rest.creature_count, 10)
+    for _ in area.rest.texts.len()..10 { area.rest.texts.push(0) }
+    for _ in area.rest.creatures.len()..10 { area.rest.creatures.push(gemrb.strings.ResRef.new("")) }
+    area.entrances = data.entrances.clone()
+    area.day_music = data.day.clone()
+    area.night_music = data.night.clone()
+    area.ambients = main_ambients(data.day, data.night)
+    for ambient in data.ambients { area.ambients.push(ambient.clone()) }
+}
+
+/// GetSongs: the ambients of the whole area. Without one for the day there is none for the night either.
+priv fn main_ambients(day: gemrb.formats.AreaMusic, night: gemrb.formats.AreaMusic) -> Vec<gemrb.formats.AreaAmbient> {
+    let .Some(first) = main_ambient(day, ALL_HOURS) else { return [] }
+    if day.ambients.get_cloned(1) == night.ambients.get_cloned(1) { return [first] }
+    first.schedule = DAY_HOURS
+    let ambients = [first]
+    if main_ambient(night, ALL_HOURS ^ DAY_HOURS) is .Some(second) { ambients.push(second) }
+    ambients
+}
+
+/// The second sound is the longer one.
+priv fn main_ambient(music: gemrb.formats.AreaMusic, schedule: u32) -> Option<gemrb.formats.AreaAmbient> {
+    let sound = gemrb.strings.ResRef.new("")
+    for name in music.ambients { if !name.is_empty() { sound = name } }
+    if sound.is_empty() { return .None }
+    .Some(gemrb.formats.AreaAmbient {
+        name: gemrb.strings.VarName.from_bytes(sound.to_bytes()), radius: 50, volume: (music.volume & 0xffff).to_u16(),
+        sounds: [sound], schedule, flags: MAIN_AMBIENT,
+    })
+}
+
+priv fn outline_of(corners: [gemrb.geom.Point], box: Option<gemrb.geom.Region>) -> Option<gemrb.geom.Polygon> {
+    if corners.len() == 0 { return .None }
+    try {
+        .Some(if box is .Some(bounds) { gemrb.geom.Polygon.with_bounds(corners, bounds)? } else { gemrb.geom.Polygon.new(corners)? })
+    } catch { gemrb.geom.InvalidPolygon { .. } => .None }
+}
+
+/// The box of an object without an outline. One that is empty gets the box that BG2 gives to piles.
+priv fn box_around(box: gemrb.geom.Region, p: gemrb.geom.Point) -> gemrb.geom.Region {
+    if box.w <= 0 || box.h <= 0 { gemrb.geom.Region.new(p.x - 7, p.y - 5, 16, 12) } else { box }
+}
+
+priv fn World.load_region(mut world: World, id: AreaId, index: u64, data: gemrb.formats.AreaRegion) needs { std.Log, gemrb.res.Resources } {
+    if data.outline.len() == 2 {
+        gemrb.log.error("World", "A region has an outline with 2 corners")
+        return
+    }
+    let outline: Option<gemrb.geom.Polygon> = .None
+    let box = box_around(data.bounds, data.use_point)
+    if data.outline.len() > 2 {
+        outline = outline_of(data.outline, if data.bounds.w <= 0 || data.bounds.h <= 0 { .None } else { .Some(data.bounds) })
+        if outline is .Some(polygon) { box = polygon.bounds() }
+    }
+    let use_flag: u32 = if world.rules.has(gemrb.ie.GFFlags.USEPOINT_400) { 0x400 } else if world.rules.has(gemrb.ie.GFFlags.USEPOINT_200) { 0x200 } else { 0 }
+    let core = ScriptCore.new(world.take_id(), script_name(data.name), .Some(id))
+    core.box = box
+    core.position = if data.flags & use_flag != 0 { data.use_point } else { box.center() }
+    core.scripts[0] = data.script
+    let trap = Trapped {
+        outline, cursor: if data.cursor == gemrb.ie.IE_CURSOR_DOOR { gemrb.ie.IE_CURSOR_PASS } else { data.cursor },
+        detection: data.trap_detection, removal: data.trap_removal, trapped: data.trapped, detected: data.trap_detected,
+        launch: data.launch, key: data.key, original_name: data.name,
+    }
+    let talk_position = gemrb.geom.Point.new(0, 0)
+    if world.rules.has(gemrb.ie.GFFlags.INFOPOINT_DIALOGS) {
+        talk_position = data.talk_position
+        core.dialog_name = data.dialog_name
+        // the files of PST have garbage here
+        if data.dialog.is_ascii() { core.dialog = data.dialog }
+        if data.sound.is_ascii() && gemrb.res.Resources.has(name_of(data.sound), gemrb.res.ResType.Wav.format(), true) { trap.sound = data.sound }
+    }
+    world.areas[index].regions.push(Region {
+        core, trap, kind: if data.kind == 1 { .Info } else if data.kind == 2 { .Travel } else { .Trap },
+        destination: data.destination, entrance: data.entrance, flags: data.flags, text: data.text, talk_position,
+        use_point: data.use_point, other_point: data.other_point,
+    })
+}
+
+/// Without the items.
+priv fn container_of(move core: ScriptCore, data: gemrb.formats.AreaContainer) -> Container {
+    core.box = if data.outline.is_empty() { box_around(data.bounds, data.position) } else { data.bounds }
+    core.position = data.position
+    core.scripts[0] = data.script
+    let trap = Trapped {
+        outline: outline_of(data.outline, .Some(data.bounds)), detection: data.trap_detection, removal: data.trap_removal,
+        trapped: data.trapped, detected: data.trap_detected, launch: data.launch, key: data.key, original_name: data.name,
+    }
+    Container { core, trap, kind: data.kind, flags: data.flags, lock_difficulty: data.lock_difficulty, open_fail: data.open_fail }
+}
+
+/// The walls of the WED file, then the doors, which switch some of them.
+priv fn World.load_doors(mut world: World, id: AreaId, index: u64, data: gemrb.formats.Area, wed: gemrb.formats.Wed) needs {
+    std.Log
+    gemrb.res.Resources
+} {
+    let pst = world.rules.has(gemrb.ie.GFFlags.PST_STATE_FLAGS)
+    // by the number of the polygon, as some of them make no wall
+    let places: Vec<Option<u64>> = []
+    for polygon in wed.wall_polygons {
+        let place: Option<u64> = .None
+        if wall_of(polygon, pst) is .Some(wall) {
+            place = .Some(world.areas[index].walls.len())
+            world.areas[index].walls.push(wall)
+        }
+        places.push(place)
+    }
+    for group in wed.wall_groups { world.areas[index].wall_groups.push(walls_at_places(places, group)) }
+
+    let sounds: Vec<gemrb.strings.ResRef> = []
+    if world.tables.load("defsound") is .Some(table) {
+        for row in 0u64..4 {
+            let field = table.field(row, 0)
+            sounds.push(if field.starts_with("*") { gemrb.strings.ResRef.new("") } else { gemrb.strings.ResRef.new(field) })
+        }
+    }
+    let reverse = world.rules.has(gemrb.ie.GFFlags.REVERSE_DOOR)
+    // C++ gives a door that is not in the WED file the walls that it has read last
+    let (open_walls, closed_walls): (Vec<u64>, Vec<u64>) = ([], [])
+    if !wed.doors.is_empty() {
+        let last = wed.doors[wed.doors.len() - 1]
+        open_walls = walls_at_places(places, last.open_polygons)
+        closed_walls = walls_at_places(places, last.closed_polygons)
+    }
+    for entry in data.doors {
+        let core = ScriptCore.new(world.take_id(), script_name(entry.name), .Some(id))
+        let door = door_of(move core, entry, data, sounds)
+        if wed.door(entry.id) is .Some(tiles) {
+            door.tiles = tiles.tiles.clone()
+            door.closed_index = if (tiles.closed != 0) != reverse { 1 } else { 0 }
+            open_walls = walls_at_places(places, tiles.open_polygons)
+            closed_walls = walls_at_places(places, tiles.closed_polygons)
+        } else {
+            gemrb.log.error("World", "The door ${name_of(entry.id)} is not in the WED file")
+        }
+        door.open_walls = open_walls.clone()
+        door.closed_walls = closed_walls.clone()
+        world.areas[index].doors.push(move door)
+    }
+}
+
+priv fn wall_of(polygon: gemrb.formats.WallPolygon, pst: bool) -> Option<gemrb.geom.Wall> {
+    let .Some(shape) = polygon.shape(pst) else { return .None }
+    let .Some(outline) = outline_of(shape.vertices, .Some(polygon.bounds)) else { return .None }
+    let wall = gemrb.geom.Wall.new(move outline, shape.flags)
+    if shape.base is .Some((a, b)) { wall.set_baseline(a, b) }
+    .Some(wall)
+}
+
+priv fn walls_at_places(places: Vec<Option<u64>>, numbers: [u16]) -> Vec<u64> {
+    let walls: Vec<u64> = []
+    for number in numbers {
+        let place = places.get_cloned(number.to_u64()) ?? .None
+        if place is .Some(wall) { walls.push(wall) }
+    }
+    walls
+}
+
+/// A door without what the WED file knows. place_door sets the state. `sounds`: rows of defsound.2da.
+priv fn door_of(move core: ScriptCore, data: gemrb.formats.AreaDoor, area: gemrb.formats.Area, sounds: Vec<gemrb.strings.ResRef>) -> Door {
+    let flags = if area.version == .V91 { gemrb.formats.door_flags_from_iwd2(data.flags) } else { data.flags }
+    // outside, one can look through the fog behind a door
+    if area.kind & AT_OUTDOOR != 0 { flags |= DOOR_TRANSPARENT }
+    core.box = data.open_bounds
+    core.scripts[0] = data.script
+    core.dialog = data.dialog
+    let trap = Trapped {
+        cursor: data.cursor, detection: data.trap_detection, removal: data.trap_removal, trapped: data.trapped,
+        detected: data.trap_detected, launch: data.launch, key: data.key, original_name: data.name,
+    }
+    for name in SWITCHES {
+        if data.name != gemrb.strings.VarName.new(name) { continue }
+        flags |= DOOR_DETECTABLE
+        trap.detection = 30
+        trap.detected = 0
+    }
+    // open and close, then those of secret doors
+    let first: u64 = if flags & DOOR_SECRET != 0 { 2 } else { 0 }
+    let none = gemrb.strings.ResRef.new("")
+    let door = Door {
+        core, trap, linked: script_name(data.linked), wed_name: data.id, flags,
+        open_outline: outline_of(data.open_outline, .Some(data.open_bounds)),
+        closed_outline: outline_of(data.closed_outline, .Some(data.closed_bounds)),
+        closed_box: data.closed_bounds, open_cells: data.open_cells.clone(), closed_cells: data.closed_cells.clone(),
+        open_sound: if data.open_sound.is_empty() { sounds.get_cloned(first) ?? none } else { data.open_sound },
+        close_sound: if data.close_sound.is_empty() { sounds.get_cloned(first + 1) ?? none } else { data.close_sound },
+        discovery: data.discovery, lock_difficulty: data.lock_difficulty,
+        locked_text: if data.locked_text == 0 { NO_TEXT } else { data.locked_text }, name_text: data.name_text,
+        hit_points: data.hit_points, armor_class: data.armor_class,
+    }
+    for i in 0..std.num.min(door.open_points.len(), data.open_points.len()) { door.open_points[i] = data.open_points[i] }
+    door
+}
+
+/// SetDoorOpen without sound and triggers.
+pub fn World.place_door(mut world: World, door: DoorId, open: bool) {
+    let .Some(index) = world.find_area(door.area) else { return }
+    let .Some(place) = world.areas[index].doors.find_index { other => other.core.id == door.id } else { return }
+    world.areas[index].doors[place].open = open
+    // in PST the flag is the other way around
+    world.areas[index].turn_door(place, open != world.rules.has(gemrb.ie.GFFlags.REVERSE_DOOR))
+    world.report(.Refresh(TARGET_CHANGED))
+}
+
+/// UpdateDoor. `flag` is DOOR_OPEN.
+priv fn Area.turn_door(mut area: Area, place: u64, flag: bool) {
+    let flags = if flag { area.doors[place].flags | DOOR_OPEN } else { area.doors[place].flags & ~DOOR_OPEN }
+    let outline = if flag { area.doors[place].open_outline.clone() } else { area.doors[place].closed_outline.clone() }
+    if outline is .Some(polygon) { area.doors[place].core.position = polygon.bounds().center() }
+    area.doors[place].flags = flags
+    area.doors[place].trap.outline = move outline
+    for wall in area.doors[place].open_walls { area.walls[wall].set_disabled(!flag) }
+    for wall in area.doors[place].closed_walls { area.walls[wall].set_disabled(flag) }
+    let mark = if flags & DOOR_TRANSPARENT != 0 { PathMapFlags.DOOR_IMPASSABLE } else { PathMapFlags.DOOR }
+    // the cells of the other state first, as both can have the same ones
+    if flag {
+        area.terrain.mark_door(area.doors[place].closed_cells, 0)
+        area.terrain.mark_door(area.doors[place].open_cells, mark)
+    } else {
+        area.terrain.mark_door(area.doors[place].open_cells, 0)
+        area.terrain.mark_door(area.doors[place].closed_cells, mark)
+    }
+    let name = area.doors[place].linked
+    if (area.regions.find_index { entry => entry.core.name == name }) is .Some(linked) {
+        let old = area.regions[linked].flags
+        area.regions[linked].flags = if flag { old & ~INFO_DOOR } else { old | INFO_DOOR }
+    }
+}
+
+/// ImpedeBlocks
+priv fn Terrain.mark_door(mut terrain: Terrain, cells: [gemrb.geom.Point], mark: u8) {
+    for cell in cells {
+        let tile = gemrb.geom.Tile { x: cell.x, y: cell.y }
+        terrain.set_flags(tile, (terrain.flags(tile) & ~PathMapFlags.DOOR) | mark)
+    }
+}
+
+priv fn spawn_of(data: gemrb.formats.AreaSpawn) -> LiveSpawn {
+    let spawn = data.clone()
+    spawn.name = script_name(data.name)
+    spawn.frequency = std.num.max(spawn.frequency, 1)
+    if spawn.method & SPAWN_PERCENT != 0 { spawn.difficulty /= 100 }
+    LiveSpawn { data: spawn }
+}
+
+priv fn World.load_animation(mut world: World, id: AreaId, data: gemrb.formats.AreaAnimation) needs { std.Log, gemrb.res.Resources } {
+    let live = data.clone()
+    if world.rules.has(gemrb.ie.GFFlags.IMPLICIT_AREAANIM_BACKGROUND) {
+        live.height = live.height.wrapping_add(BACKGROUND_HEIGHT.to_i16())
+        live.flags |= ANIMATION_NO_WALL
+    }
+    if data.start_range != 0 && data.flags & ANIMATION_RANDOM_START != 0 {
+        live.frame = (world.rng.between_u64(0, data.start_range.to_u64() - 1) ?? 0).to_u16()
+    }
+    live.start_range = 0
+    if world.rules.has(gemrb.ie.GFFlags.AUTOMAP_INI) {
+        // the bits of PST have other meanings: 8 is not behind walls, 0x100 is black without color
+        live.flags = ANIMATION_SYNC | (data.flags & ANIMATION_ACTIVE)
+        if data.flags & 0x100 != 0 { live.flags |= ANIMATION_BLEND_BLACK }
+        if data.flags & 8 != 0 { live.flags |= ANIMATION_NO_WALL }
+    }
+    world.add_animation(id, LiveAnimation { data: move live, original_flags: data.flags })
+}
+
+/// LoadInitialValues: what var.var of PST has for an owner, in upper case as in its saved games.
+priv fn initial_values(owner: gemrb.strings.ResRef) -> Vec<gemrb.formats.SavedVariable> needs { gemrb.res.Resources } {
+    let found = gemrb.res.Resources.find("var", gemrb.res.ResType.Var.format(), true)
+    let .Some(file) = move found else { return [] }
+    defer gemrb.res.Resource.close(move file)
+    let bytes = owner.to_bytes()
+    let start = gemrb.strings.ResRef.from_bytes(bytes[..std.num.min(bytes.len(), 6)])
+    let reader = file.reader()
+    let values: Vec<gemrb.formats.SavedVariable> = []
+    // the first entry has no value
+    let _ = reader.read(44) catch { gemrb.streams.OutOfBounds {} => return values }
+    loop {
+        let entry = reader.read(40) catch { gemrb.streams.OutOfBounds {} => return values }
+        let value = reader.read_u32() catch { gemrb.streams.OutOfBounds {} => return values }
+        if gemrb.strings.ResRef.from_bytes(entry[..6]) != start { continue }
+        let name = gemrb.strings.VarName.from_bytes(entry[8..])
+        values.push(gemrb.formats.SavedVariable { name: gemrb.strings.VarName.new(std.text.upper(name.to_str() ?? "")), value })
+    }
+}
+
+priv fn World.load_notes(mut world: World, index: u64, data: gemrb.formats.Area, night: bool) needs { std.Log, gemrb.res.Resources } {
+    if !world.rules.has(gemrb.ie.GFFlags.AUTOMAP_INI) {
+        for note in data.notes {
+            world.areas[index].add_note(gemrb.formats.AreaNote { position: note.position, text: note.text, color: std.num.min(note.color, MAX_NOTE_COLOR) })
+        }
+        return
+    }
+
+    let size = world.areas[index].map_size
+    // C++ needs the small map here. Without one, places are taken as they are
+    let small = small_map_size(data.wed, night) ?? size
+    for note in data.notes {
+        world.areas[index].add_note(gemrb.formats.AreaNote {
+            position: from_small_map(note.position, size, small), text: NO_TEXT, label: note.label.clone(),
+            read_only: note.read_only, unknown: note.unknown.clone(), color: if note.read_only != 0 { 0 } else { 1 },
+        })
+    }
+    let .Some(ini) = gemrb.formats.load_ini("autonote", true) else { return }
+    let section = name_of(world.areas[index].name)
+    let number = ini.int(section, "count", 0)
+    while number > 0 {
+        let place = gemrb.geom.Point.new(ini.int(section, "xPos$number", 0), ini.int(section, "yPos$number", 0))
+        let position = from_small_map(place, size, small)
+        // the area can have the note already
+        if world.areas[index].note_at(position, 1).is_none() {
+            let text = to_bits(ini.int(section, "text$number", 0))
+            world.areas[index].add_note(gemrb.formats.AreaNote { position, text, read_only: 1 })
+        }
+        number -= 1
+    }
+}
+
+/// The picture that the map window shows, whose pixels are the places of the notes of PST.
+priv fn small_map_size(wed: gemrb.strings.ResRef, night: bool) -> Option<gemrb.geom.Size> needs { std.Log, gemrb.res.Resources } {
+    let bytes = wed.to_bytes()
+    let names = if night { ["${name_of(gemrb.strings.ResRef.from_bytes(bytes[..std.num.min(bytes.len(), 7)]))}N", name_of(wed)].to_vec() } else { [name_of(wed)].to_vec() }
+    for name in names {
+        if gemrb.image.load_image(name, true) is .Some(image) {
+            if image.bounds.w > 0 && image.bounds.h > 0 { return .Some(gemrb.geom.Size { w: image.bounds.w, h: image.bounds.h }) }
+        }
+    }
+    .None
+}
+
+priv fn from_small_map(p: gemrb.geom.Point, size: gemrb.geom.Size, small: gemrb.geom.Size) -> gemrb.geom.Point {
+    let x = p.x.to_f64() * size.w.to_f64() / small.w.to_f64()
+    let y = p.y.to_f64() * size.h.to_f64() / small.h.to_f64()
+    gemrb.geom.Point.new(x.to_i32(), y.to_i32())
+}

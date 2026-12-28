@@ -1,0 +1,299 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace gemrb.world
+
+/// Crowd of WorldVectors.h.
+priv fn add_crowd(mut inputs: gemrb.testkit.Inputs, mut world: World, area: AreaId) fails { NotFound } {
+    let size = world.areas[0].size()
+    let last = at(300, 300)
+    for _ in 0..24 {
+        let x = inputs.pick(0, size.w - 1)
+        let y = inputs.pick(0, size.h - 1)
+        if inputs.pick(0, 2) != 0 { last = at(x, y) }
+        let name = CROWD_NAMES[inputs.pick(0, 3).to_u64()]
+        let who = put_creature(mut world, area, if inputs.pick(0, 1) != 0 { .Rabbit } else { .Protagon }, last)?
+        let allegiance = [gemrb.ie.EA_PC, gemrb.ie.EA_CHARMED, gemrb.ie.EA_NEUTRAL, gemrb.ie.EA_ENEMY][inputs.pick(0, 3).to_u64()]
+        let state = inputs.pick(0, 5)
+        let bits = [0u32, 0, gemrb.ie.STATE_INVISIBLE, gemrb.ie.STATE_DEAD, gemrb.ie.STATE_SLEEP, 0][state.to_u64()]
+        let slot: u8 = if inputs.pick(0, 3) != 0 { 0 } else { 1 }
+        let schedule: u32 = if inputs.pick(0, 2) == 1 { 0 } else { 0xFFFFFFFF }
+        assert world.modify_actor(who) { mut a =>
+            a.core.name = variable(name)
+            a.modified[gemrb.ie.IE_EA.to_u64()] = allegiance
+            a.modified[gemrb.ie.IE_STATE_ID.to_u64()] = bits
+            a.modified[gemrb.ie.IE_SANCTUARY.to_u64()] = bit(state == 5)
+            a.party_slot = slot
+            a.schedule = schedule
+        }
+    }
+}
+
+const CROWD_NAMES: [str; 4] = ["A", "B", "C", "D"]
+const TARGET_KINDS: [u32; 7] = [GA_DEFAULT, GA_TALK, GA_ATTACK, GA_SPELL, GA_DEFEND, GA_PICK, GA_ACTION]
+
+priv fn who_text(who: Option<ScriptableRef>) -> str {
+    let .Some(found) = who else { return "-" }
+    match found {
+        .Actor(id) => id_text(id.id),
+        .Door(id) => id_text(id.id),
+        .Container(id) => id_text(id.id),
+        .Region(id) => id_text(id.id),
+        .Area(_) => "map",
+        .Game => "game",
+    }
+}
+
+priv fn actor_text(who: Option<ActorId>) -> str { if who is .Some(id) { id_text(id.id) } else { "-" } }
+
+priv fn actors_text(who: [ActorId]) -> str { list_or_dash([id_text(id.id) for id in who], ",") }
+
+priv fn door_text(door: Option<DoorId>) -> str { if door is .Some(id) { id_text(id.id) } else { "-" } }
+
+priv fn container_text(container: Option<ContainerId>) -> str { if container is .Some(id) { id_text(id.id) } else { "-" } }
+
+priv fn region_id_text(found: Option<RegionId>) -> str { if found is .Some(id) { id_text(id.id) } else { "-" } }
+
+priv fn color_text(c: gemrb.image.Color) -> str {
+    let text = ""
+    for part in [c.r, c.g, c.b, c.a] { text.push(std.text.to_hex([part])) }
+    text
+}
+
+priv fn edge_number(edge: Option<Edge>) -> u32 {
+    let .Some(side) = edge else { return 255 }
+    match side { .North => 0, .West => 1, .South => 2, .East => 3 }
+}
+
+test "T579 looking up objects" {
+    provide { std.sys.Host } {
+        gemrb.testkit.world.with_demo_game() { mut _world, files =>
+            provide { gemrb.res.Live(files), std.Log.Null } {
+                look_up("ar0100", 579)?
+                look_up("ar0110", 5790)?
+            }
+        }?
+    }
+}
+
+/// Lookups of WorldVectors.h.
+priv fn look_up(name: str, seed: u64) needs { std.Log, std.sys.Fs, gemrb.res.Resources, std.test.Asserts } fails {
+    AreaError
+    NotFound
+    std.Malformed
+    std.sys.IoError
+} {
+    let world = new_world(1)
+    let area = demo_area(mut world, name)?
+    let inputs = gemrb.testkit.Inputs.new(seed)
+    add_crowd(mut inputs, mut world, area)?
+    let size = world.areas[0].size()
+    let all = world.areas[0].actors.clone()
+    let things: Vec<gemrb.geom.Point> = []
+    for door in world.areas[0].doors { things.push(door.core.position) }
+    for container in world.areas[0].containers { things.push(container.core.position) }
+    for entry in world.areas[0].regions { things.push(entry.core.position) }
+    world.areas[0].add_note(gemrb.formats.AreaNote { position: at(size.w / 2, size.h / 2), color: 3, text: 77 })
+    world.areas[0].fill_explored(false)
+    world.explore(area, gemrb.geom.Tile { x: 50, y: 40 }, 30, false)
+    world.areas[0].visible = Vec.filled(world.areas[0].visible.len(), 0)
+    world.explore(area, gemrb.geom.Tile { x: 40, y: 45 }, 15, false)
+
+    let lines = gemrb.testkit.Vectors.new(90)
+    for n in 0..300 {
+        let x = inputs.pick(-20, size.w + 20)
+        let y = inputs.pick(-20, size.h + 20)
+        let p = at(x, y)
+        if n % 3 != 0 {
+            if n % 3 == 1 {
+                let .Some(who) = world.actor(all[inputs.pick(0, all.len().to_i32() - 1).to_u64()]) else { fail NotFound {} }
+                p = who.core.position
+            } else {
+                p = things[inputs.pick(0, things.len().to_i32() - 1).to_u64()]
+            }
+            let dx = inputs.pick(-20, 20)
+            p = p.add(at(dx, inputs.pick(-20, 20)))
+        }
+        let flags = inputs.pick(0, 0x3ffff).to_u32()
+        flags &= inputs.pick(0, 0x3ffff).to_u32() & ~(GA_NO_LOS | 15)
+        flags |= TARGET_KINDS[inputs.pick(0, 6).to_u64()]
+        let asking: Option<ActorId> = .Some(all[inputs.pick(0, all.len().to_i32() - 1).to_u64()])
+        let radius = inputs.pick(0, 60).to_u32()
+        let w = inputs.pick(0, 600)
+        let h = inputs.pick(0, 600)
+        let wanted = variable(CROWD_NAMES[inputs.pick(0, 3).to_u64()])
+        let near = actors_text(world.actors_near(area, p, flags, radius))
+        let near_asking = actors_text(world.actors_near(area, p, flags, radius, asking))
+        let near_hidden = actors_text(world.actors_near(area, p, flags | GA_NO_LOS, radius, asking))
+        let inside = actors_text(world.actors_in(area, gemrb.geom.Region.new(p.x, p.y, w, h), flags))
+        lines.line("$n actors ${actor_text(world.actor_at(area, p, flags, asking))} ${actor_text(world.actor_near(area, p, flags, radius, asking))} $near $near_asking $near_hidden $inside ${actor_text(world.last_actor_named(area, wanted, flags))}")
+        let around = list_or_dash([who_text(.Some(who)) for who in world.objects_near(area, p, radius * 2)], ",")
+        lines.line("$n things ${who_text(world.object_at(area, p, flags, asking))} $around ${door_text(world.door_at(area, p))} ${container_text(world.container_at(area, p))} ${region_id_text(world.region_at(area, p, false))} ${region_id_text(world.region_at(area, p, true))} ${door_text(world.door_opened_from(area, p))} ${container_text(world.container_placed_at(area, p))}")
+        let sound = res_text(world.terrain_sound(area, resource("SOUND"), p))
+        let level = world.light_level(area, p)
+        let map = world.areas[0]
+        let note = if map.note_at(p, radius) is .Some(found) { point_text(found.position) } else { "-" }
+        let box = gemrb.geom.Region.new(p.x - 10, p.y - 40, 20, 50)
+        lines.line("$n place ${edge_number(map.edge_at(p))} ${map.cursor_at(p)} ${map.search_at(p)} ${map.height_at(p)} ${color_text(map.light_at(p))} $level $sound ${bit(map.is_explored(p))} ${bit(map.is_visible(p))} ${bit(map.is_behind_wall(p, box))} $note")
+    }
+    // questions draw nothing. WorldVectors.h has to call Draws() once behind the crowd
+    lines.line("draws 0")
+    for wanted in ["A", "B", "C", "D", "none"] {
+        lines.line("name $wanted ${actor_text(world.actor_named(area, variable(wanted)))} ${door_text(world.door_named(area, variable(wanted)))}")
+    }
+    let by_resource = [actor_text(world.actor_of_resource(area, resource(wanted))) for wanted in ["rabbit", "protagon", "none"]]
+    lines.line("resource ${std.text.join(by_resource, " ")}")
+    for id in all {
+        let .Some(who) = world.actor(id) else { fail NotFound {} }
+        let dialog = who.core.dialog
+        if !dialog.is_empty() { lines.line("dialog ${dialog.to_str()?} ${who_text(world.object_with_dialog(area, dialog))}") }
+    }
+    lines.line("counts ${all.len()} ${world.unkept_actors(area).len()} enemies near ${bit(world.is_enemy_near(area, at(300, 300)))} seen ${bit(world.is_enemy_seen(area))}")
+    for n in -2i32..60 {
+        let id = (10000 + n).to_u32()
+        let found = world.find(id)
+        // C++ asks the area, which does not know the game
+        let here: Option<ScriptableRef> = if found == .Some(.Game) { .None } else { found }
+        let kinds = ["-", "-", "-"]
+        if here is .Some(.Actor(_)) { kinds[0] = id_text(id) }
+        if here is .Some(.Door(_)) { kinds[1] = id_text(id) }
+        if here is .Some(.Container(_)) { kinds[2] = id_text(id) }
+        lines.line("id $n ${who_text(here)} ${kinds[0]} ${kinds[1]} ${kinds[2]}")
+    }
+    lines.assert_equal("world.txt", "lookups in $name")?
+}
+
+priv fn box_outline(x: i32, y: i32, w: i32, h: i32) -> Option<gemrb.geom.Polygon> {
+    try { .Some(gemrb.geom.Polygon.new([at(x, y), at(x + w, y), at(x + w, y + h), at(x, y + h)])?) } catch { gemrb.geom.InvalidPolygon { .. } => .None }
+}
+
+test "T579 overlapping objects" {
+    let world = World.new(Rules.new(), 579)
+    let area = world.add_area(resource("ar0100"))
+    let doors = [world.add_door(area, variable("Hidden"))?, world.add_door(area, variable("Door"))?, world.add_door(area, variable("Door"))?]
+    let chest = world.add_container(area, variable("Chest"))?
+    let heap = world.add_container(area, variable("Heap"))?
+    let trap = world.add_region(area, variable("Trap"))?
+    let info = world.add_region(area, variable("Info"))?
+    let p = at(105, 105)
+    let outline = box_outline(100, 100, 40, 40)
+    for door in mut world.areas[0].doors {
+        door.closed_outline = outline.clone()
+        door.trap.outline = outline.clone()
+        door.core.box = gemrb.geom.Region.new(100, 100, 40, 40)
+    }
+    world.areas[0].doors[0].flags = 8192
+    world.areas[0].doors[2].open_points = [at(1, 2), at(3, 4)]
+    world.areas[0].containers[0].trap.outline = outline.clone()
+    for container in mut world.areas[0].containers { container.core.box = gemrb.geom.Region.new(100, 100, 40, 40) }
+    world.areas[0].containers[1].kind = IE_CONTAINER_PILE
+    for entry in mut world.areas[0].regions {
+        entry.trap.outline = outline.clone()
+        entry.core.box = gemrb.geom.Region.new(100, 100, 40, 40)
+    }
+    world.areas[0].regions[1].kind = .Info
+
+    // a hidden door is not found by its place, but by its name
+    assert world.door_at(area, p) == .Some(doors[1]) && world.door_at(area, at(5, 5)) == .None
+    assert world.door_named(area, variable("DOOR")) == .Some(doors[1]) && world.door_named(area, variable("Hidden")) == .Some(doors[0])
+    assert world.door_opened_from(area, at(3, 4)) == .Some(doors[2]) && world.door_opened_from(area, at(1, 2)) == .Some(doors[2])
+    // the object at a point does not look at the flags of the door
+    assert world.object_at(area, p, 0) == .Some(.Door(doors[0]))
+    assert world.objects_near(area, p, 10) == [.Door(doors[0]), .Door(doors[1]), .Door(doors[2]), .Container(chest), .Container(heap), .Region(trap), .Region(info)]
+
+    // an empty pile is found only by those who look for piles
+    assert world.container_at(area, p) == .Some(chest) && world.container_at(area, p, .Some(IE_CONTAINER_PILE)) == .Some(heap)
+    world.areas[0].containers[0].kind = IE_CONTAINER_PILE
+    assert world.container_at(area, p) == .None
+
+    // nobody sees a trap that is not detected
+    assert world.region_at(area, p, false) == .Some(info)
+    world.areas[0].regions[1].flags = 1
+    let seen = world.region_at(area, p, false)
+    world.areas[0].regions[1].flags = TRAP_SILENT
+    assert seen == .Some(info) && world.region_at(area, p, true) == .None && world.region_at(area, p, false) == .Some(info)
+    world.areas[0].regions[1].core.flags &= ~IF_ACTIVE
+    assert world.region_at(area, p, false) == .None
+    world.areas[0].regions[0].flags = 8
+    world.areas[0].regions[0].trap.trapped = 1
+    world.areas[0].regions[0].trap.detected = 1
+    assert world.region_at(area, p, false) == .None
+    world.areas[0].regions[0].core.scripts[0] = resource("trap")
+    assert world.region_at(area, p, false) == .Some(trap)
+}
+
+test "T579 actors by name, flags and state" {
+    let world = World.new(Rules.new(), 579)
+    let area = world.add_area(resource("ar0100"))
+    let p = at(104, 102)
+    let who = [
+        put_creature(mut world, area, .Rabbit, p)?, put_creature(mut world, area, .Protagon, p)?,
+        put_creature(mut world, area, .Protagon, p)?, put_creature(mut world, area, .Rabbit, at(400, 400))?,
+    ]
+    for id in who { assert world.modify_actor(id) { mut a => a.core.name = variable("Twin") } }
+    // the first one by name, and the last one that fits the flags
+    assert world.actor_named(area, variable("twin")) == .Some(who[0])
+    assert world.last_actor_named(area, variable("twin"), 0) == .Some(who[3])
+    assert world.last_actor_named(area, variable("twin"), GA_NO_NEUTRAL) == .Some(who[2])
+    assert world.modify_actor(who[2]) { mut a => a.modified[gemrb.ie.IE_STATE_ID.to_u64()] = gemrb.ie.STATE_DEAD }
+    assert world.last_actor_named(area, variable("twin"), GA_NO_NEUTRAL | GA_NO_DEAD) == .Some(who[1])
+    assert world.actor_of_resource(area, resource("twi")) == .Some(who[0]) && world.actor_of_resource(area, resource("win")) == .None
+
+    assert world.actor_at(area, p, 0) == .Some(who[0]) && world.actor_at(area, p, GA_NO_SELF, .Some(who[0])) == .Some(who[1])
+    assert world.actor_at(area, p, GA_NO_NEUTRAL) == .Some(who[1]) && world.actor_at(area, p, GA_NO_ALLY) == .Some(who[0])
+    assert world.actor_at(area, at(-300, -300), 0) == .None
+    let box = gemrb.geom.Region.new(0, 0, 200, 200)
+    assert world.actors_in(area, box, 0) == [who[0], who[1], who[2]] && world.actors_in(area, box, GA_NO_DEAD) == [who[0], who[1]]
+
+    // nobody in the party is saved with the area
+    assert world.modify_actor(who[1]) { mut a => a.party_slot = 1 }
+    assert world.unkept_actors(area) == [who[0], who[2], who[3]]
+    // an area that is gone answers nothing
+    let gone = AreaId { id: 5 }
+    assert world.actor_at(gone, p, 0) == .None && world.actors_in(gone, box, 0).is_empty() && world.door_at(gone, p) == .None
+}
+
+/// The values are from the files, read without GemRB.
+test "T579 places of the demo area" {
+    provide { std.sys.Host } {
+        gemrb.testkit.world.with_demo_game() { mut _world, files =>
+            provide { gemrb.res.Live(files), std.Log.Null } {
+                let world = new_world(1)
+                let area = demo_area(mut world, "ar0100")?
+                let map = world.areas[0]
+                assert color_text(map.light_at(at(525, 315)))[0..6] == "c9c9f8" && color_text(map.light_at(at(200, 950)))[0..6] == "ffff96"
+                assert map.height_at(at(200, 950)) == -7 && map.height_at(at(-20, 5)) == 0
+                assert map.search_at(at(546, 366)) == PathMapFlags.DOOR_IMPASSABLE && map.search_at(at(-20, 5)) == 0 && map.search_at(at(1600, 5)) == 0
+                assert map.edge_at(at(200, 950)) == .None
+                assert map.cursor_at(at(300, 950)) == gemrb.ie.IE_CURSOR_INVALID
+                world.areas[0].fill_explored(true)
+                assert world.areas[0].cursor_at(at(300, 950)) == gemrb.ie.IE_CURSOR_WALK.to_i32()
+                // an actor of the area stands there
+                assert world.areas[0].cursor_at(at(200, 950)) == gemrb.ie.IE_CURSOR_BLOCKED.to_i32()
+                // the fog rounds a place left of the map to its first tile
+                assert world.areas[0].cursor_at(at(-20, 5)) == gemrb.ie.IE_CURSOR_BLOCKED.to_i32() && world.areas[0].cursor_at(at(-40, 5)) == gemrb.ie.IE_CURSOR_INVALID
+                assert world.terrain_sound(area, resource("SOUND"), at(200, 950)) == resource("fs_dirt")
+                assert world.terrain_sound(area, resource("other"), at(200, 950)) == resource("")
+
+                // at noon and at midnight, whose tint of 80, 80, e0 is taken away: ff, ff and 96 are left as 7f, 7f and -4a
+                world.game.time = 54000
+                assert world.light_level(area, at(200, 950)) == (255 * 114 + 255 * 587 + 150 * 299) / 2550
+                world.game.time = 2400
+                assert world.light_level(area, at(200, 950)) == (127 * 114 + 127 * 587 - 74 * 299) / 2550
+
+                // each quarter of a square of travel tiles is another edge
+                world.areas[0].terrain.search = Vec.filled(9600, 3)
+                let open = world.areas[0]
+                assert open.edge_at(at(800, 6)) == .Some(.North) && open.edge_at(at(800, 1146)) == .Some(.South)
+                assert open.edge_at(at(8, 576)) == .Some(.West) && open.edge_at(at(1592, 576)) == .Some(.East)
+                assert open.cursor_at(at(800, 6)) == gemrb.ie.IE_CURSOR_TRAVEL.to_i32()
+
+                // a new note takes the place of one that can be changed
+                for text in [1u32, 2] { world.areas[0].add_note(gemrb.formats.AreaNote { position: at(50, 50), text }) }
+                assert [note.text for note in world.areas[0].notes] == [2]
+                assert world.areas[0].note_at(at(53, 54), 6).is_some() && world.areas[0].note_at(at(53, 54), 5).is_none()
+            }
+        }?
+    }
+}

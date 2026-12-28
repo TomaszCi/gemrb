@@ -1,0 +1,172 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace gemrb.world
+
+/// An empty pile, as Map::GetPile makes it. Stage 4 has a function for it.
+priv fn put_pile(mut world: World, area: AreaId, place: gemrb.geom.Point) -> ContainerId fails { NotFound } {
+    let tile = place.to_tile()
+    for container in world.areas[0].containers { if container.core.position == tile.center() { return ContainerId { area, id: container.core.id } } }
+    let id = world.add_container(area, variable("heap_${tile.x}.${tile.y}"))?
+    let index = world.areas[0].containers.len() - 1
+    world.areas[0].containers[index].kind = IE_CONTAINER_PILE
+    world.areas[0].containers[index].core.position = tile.center()
+    let corner = tile.origin()
+    world.areas[0].containers[index].core.box = gemrb.geom.Region.new(corner.x, corner.y, 16, 12)
+    id
+}
+
+/// Before those with the same height, as in AddProjectile and Sparkle. One without a file flies 50 pixels above the ground.
+priv fn put_projectile(mut world: World, place: gemrb.geom.Point) fails { NotFound } {
+    let index = world.areas[0].projectiles.find_index { p => p.position.y >= place.y } ?? world.areas[0].projectiles.len()
+    world.areas[0].projectiles.insert(index, Projectile { position: place, origin: place, destination: place, height: 50 })?
+}
+
+priv fn put_sparks(mut world: World, place: gemrb.geom.Point) fails { NotFound } {
+    let index = world.areas[0].particles.find_index { p => p.area.y + p.area.h >= place.y } ?? world.areas[0].particles.len()
+    world.areas[0].particles.insert(index, Particles { area: gemrb.geom.Region.new(place.x - 20, place.y - 30, 40, 30) })?
+}
+
+priv fn walls_text(area: Area, item: DrawItem) -> str {
+    let text = " behind"
+    if item.covering.len() == 0 { text.push(" -") }
+    for index in item.covering { text.push(" ${point_text(area.walls[index].polygon.bounds().origin())}") }
+    text.push(" before")
+    if item.covered.len() == 0 { text.push(" -") }
+    for index in item.covered { text.push(" ${point_text(area.walls[index].polygon.bounds().origin())}") }
+    text
+}
+
+priv fn item_text(world: World, item: DrawItem) -> str {
+    let area = world.areas[0]
+    match item.object {
+        // the box of an actor is that of its picture, which stage 11 has
+        .Actor(id) => "actor ${id_text(id.id)}",
+        .Pile(id) => "pile ${id_text(id.id)}${walls_text(area, item)}",
+        .Animation(index) => "animation ${var_text(area.animations[index].data.name)}${walls_text(area, item)}",
+        .Projectile(index) => "projectile ${point_text(area.projectiles[index].position)}",
+        .Particles(index) => "spark ${area.particles[index].area.y + area.particles[index].area.h}",
+        .Scripted(index) => "scripted $index",
+    }
+}
+
+/// The first picture of C++ also moves its sparks, and some of them end (stage 12).
+priv const MOVED_SPARKS: str = "0 spark "
+
+test "T581 order of drawing" {
+    provide { std.sys.Host } {
+        gemrb.testkit.world.with_demo_game() { mut _world, files =>
+            provide { gemrb.res.Live(files), std.Log.Null } {
+                let world = new_world(1)
+                let area = demo_area(mut world, "ar0100")?
+                let size = world.areas[0].size()
+                world.areas[0].fill_explored(true)
+                world.areas[0].visible = Vec.filled(world.areas[0].visible.len(), 0xff)
+                let inputs = gemrb.testkit.Inputs.new(581)
+                let got: Vec<str> = []
+                for n in 0..40 {
+                    for id in world.areas[0].actors.clone() { assert world.remove_actor(id) }
+                    world.areas[0].animations.clear()
+                    world.areas[0].projectiles.clear()
+                    world.areas[0].particles.clear()
+                    world.areas[0].containers.clear()
+                    let heights = [inputs.pick(100, 900) for _ in 0..8]
+                    for i in 0..29 {
+                        // in this order: 10 actors, 5 piles, 6 animations, 4 projectiles, 4 sparks
+                        let x = inputs.pick(0, 900)
+                        let y = heights[inputs.pick(0, 7).to_u64()]
+                        let place = at(x, y + inputs.pick(-1, 1))
+                        if i < 10 {
+                            let who = put_creature(mut world, area, if inputs.pick(0, 1) != 0 { .Protagon } else { .Rabbit }, place)?
+                            assert world.modify_actor(who) { mut a => a.core.flags |= IF_ACTIVE }
+                            if inputs.pick(0, 4) == 0 {
+                                assert world.modify_actor(who) { mut a =>
+                                    a.base[gemrb.ie.IE_STATE_ID.to_u64()] = gemrb.ie.STATE_DEAD
+                                    a.modified[gemrb.ie.IE_STATE_ID.to_u64()] = gemrb.ie.STATE_DEAD
+                                    a.core.flags |= IF_REALLYDIED
+                                }
+                            }
+                        } else if i < 15 {
+                            put_pile(mut world, area, place)?
+                        } else if i < 21 {
+                            let flags = [1u32, 257, 65][inputs.pick(0, 2).to_u64()]
+                            world.add_animation(area, animation_named("${i - 15}", "carot", place, flags, inputs.pick(-5, 5).to_i16()))
+                        } else if i < 25 {
+                            put_projectile(mut world, place)?
+                        } else {
+                            let _ = inputs.pick(1, 3)
+                            put_sparks(mut world, place)?
+                        }
+                    }
+                    for item in world.draw_list(area, gemrb.geom.Region.new(0, 0, size.w, size.h)) {
+                        let line = "$n ${item_text(world, item)}"
+                        if !line.starts_with(MOVED_SPARKS) { got.push(line) }
+                    }
+                }
+                let want: Vec<str> = []
+                for line in gemrb.testkit.section_lines("world.txt", "order of drawing")? {
+                    if line.contains(" draws ") || line.starts_with("#") || line.starts_with(MOVED_SPARKS) { continue }
+                    // what covers an actor needs its picture, which comes with stage 11
+                    let end = if line.contains(" actor ") { line.find(" behind ") ?? line.len() } else { line.len() }
+                    want.push(line[0..end].clone())
+                }
+                for i in 0..std.num.min(got.len(), want.len()) {
+                    if got[i] != want[i] { std.test.fail_msg("line ${i + 1}: got ${got[i]}, C++ has ${want[i]}") }
+                }
+                // the section shows only its first lines, and its hashes include the draws
+                assert want.len() > 90 && got.len() >= want.len()
+            }
+        }?
+    }
+}
+
+/// By hand from SelectObject: the dead and piles come at once, then the lowest height, and for the same height in the order of the comparisons.
+test "T581 objects at the same height" {
+    provide { std.sys.Host } {
+        gemrb.testkit.world.with_demo_game() { mut _world, files =>
+            provide { gemrb.res.Live(files), std.Log.Null } {
+                let world = new_world(1)
+                let area = demo_area(mut world, "ar0100")?
+                for id in world.areas[0].actors.clone() { assert world.remove_actor(id) }
+                world.areas[0].animations.clear()
+                world.areas[0].containers.clear()
+                world.areas[0].fill_explored(true)
+                world.areas[0].visible = Vec.filled(world.areas[0].visible.len(), 0xff)
+                let view_all = gemrb.geom.Region.new(0, 0, 1600, 1152)
+
+                let near = put_creature(mut world, area, .Protagon, at(300, 501))?
+                let first = put_creature(mut world, area, .Protagon, at(300, 500))?
+                let second = put_creature(mut world, area, .Rabbit, at(320, 500))?
+                let far = put_creature(mut world, area, .Protagon, at(340, 499))?
+                for id in [near, first, second, far] { assert world.modify_actor(id) { mut a => a.core.flags |= IF_ACTIVE } }
+                let pile = put_pile(mut world, area, at(300, 800))?
+                world.add_animation(area, animation_named("ground", "carot", at(300, 900), 1 | 256))
+                let list = [item.object for item in world.draw_list(area, view_all)]
+                assert list == [.Animation(0), .Pile(pile), .Actor(far), .Actor(first), .Actor(second), .Actor(near)]
+
+                // a corpse that comes first is drawn before the pile
+                assert world.modify_actor(far) { mut a =>
+                    a.modified[gemrb.ie.IE_STATE_ID.to_u64()] = gemrb.ie.STATE_DEAD
+                    a.core.flags |= IF_REALLYDIED
+                }
+                let corpse = [item.object for item in world.draw_list(area, view_all)]
+                assert corpse == [.Animation(0), .Actor(far), .Pile(pile), .Actor(first), .Actor(second), .Actor(near)]
+
+                // a projectile above the ground, one on the ground (PSF_BACKGROUND), and one behind its target (PEF_BACKGROUND)
+                world.areas[0].projectiles = [
+                    Projectile { position: at(300, 450), height: 50 }
+                    Projectile { position: at(300, 900), height: 50, data: gemrb.formats.ProjectileFile { flags: 32 } }
+                    Projectile { position: at(300, 550), height: 50, data: gemrb.formats.ProjectileFile { ext_flags: 0x10000 } }
+                ]
+                let shots = [item.object for item in world.draw_list(area, view_all)]
+                assert shots == [.Animation(0), .Actor(far), .Pile(pile), .Projectile(0), .Projectile(1), .Projectile(2), .Actor(first), .Actor(second), .Actor(near)]
+                world.areas[0].projectiles.clear()
+
+                // actors in the fog are not drawn, the dead are, if the place was explored
+                world.areas[0].visible = Vec.filled(world.areas[0].visible.len(), 0)
+                assert [item.object for item in world.draw_list(area, view_all)] == [.Animation(0), .Actor(far), .Pile(pile)]
+            }
+        }?
+    }
+}

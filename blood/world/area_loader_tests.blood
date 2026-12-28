@@ -1,0 +1,548 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace gemrb.world
+
+// Shared by the tests of areas. The texts are those of blood/e2e/WorldVectors.h.
+
+fn variable(text: str) -> gemrb.strings.VarName { gemrb.strings.VarName.new(text) }
+
+fn resource(text: str) -> gemrb.strings.ResRef { gemrb.strings.ResRef.new(text) }
+
+fn at(x: i32, y: i32) -> gemrb.geom.Point { gemrb.geom.Point.new(x, y) }
+
+/// A world without areas, with the rules of the files and the time of day in ticks.
+fn new_world(seed: u64, time: u32 = 36000) -> World needs { std.Log, gemrb.res.Resources } {
+    let tables = gemrb.formats.Tables.new()
+    let world = World.new(Rules.load(mut tables), seed)
+    world.game.time = time
+    // mastarea.2da, which C++ reads in the constructor of the game
+    world.game.master_areas = [resource("AR0100")]
+    world
+}
+
+fn point_text(p: gemrb.geom.Point) -> str { "${p.x},${p.y}" }
+
+fn region_text(r: gemrb.geom.Region) -> str { "${r.x},${r.y} ${r.w}x${r.h}" }
+
+fn hex_text(number: u32) -> str {
+    let digits = gemrb.testkit.hex64(number.to_u64())
+    let first: u64 = 0
+    while first < 15 && digits.byte(first) == '0' { first += 1 }
+    digits[first..].clone()
+}
+
+fn bit(value: bool) -> u32 { if value { 1 } else { 0 } }
+
+/// Text() of WorldVectors.h.
+fn name_text(bytes: [u8]) -> str {
+    if bytes.len() == 0 { return "-" }
+    let out = std.bytes.Bytes.new()
+    for b in bytes {
+        if b > 32 && b < 127 {
+            out.push_byte(b)
+        } else {
+            out.push_str("\\")
+            out.push_str(std.text.to_hex([b]))
+        }
+    }
+    out.to_str() ?? "?"
+}
+
+fn res_text(name: gemrb.strings.ResRef) -> str { name_text(name.to_bytes()) }
+
+fn var_text(name: gemrb.strings.VarName) -> str { name_text(name.to_bytes()) }
+
+/// The number of an object after `base`, where the first one is #1.
+fn id_text(id: u32, base: u32 = 10000) -> str { "#${id.to_i64() - base.to_i64()}" }
+
+fn list_or_dash(parts: [str], separator: str = " ") -> str { if parts.len() == 0 { "-" } else { std.text.join(parts.to_vec(), separator) } }
+
+priv fn scripts_text(core: ScriptCore) -> str { std.text.join([res_text(name) for name in core.scripts], ",") }
+
+priv fn names_text(names: [gemrb.strings.ResRef]) -> str {
+    let text = ""
+    for name in names { text.push(" ${res_text(name)}") }
+    text
+}
+
+priv fn cells_text(cells: [gemrb.geom.Point]) -> str { list_or_dash([point_text(p) for p in cells]) }
+
+priv fn outline_text(outline: Option<gemrb.geom.Polygon>) -> str {
+    let .Some(polygon) = outline else { return "-" }
+    "[${region_text(polygon.bounds())}] ${cells_text(polygon.corners())}"
+}
+
+priv fn trap_text(trap: Trapped) -> str {
+    "trap ${trap.trapped} ${trap.detected} ${trap.detection} ${trap.removal} at ${point_text(trap.launch)} key ${res_text(trap.key)} cursor ${trap.cursor}"
+}
+
+fn hash_text(bytes: [u8]) -> str { gemrb.testkit.hex64(gemrb.testkit.hash_bytes(bytes)) }
+
+/// AreaLines of WorldVectors.h, without the actors, which stage 6 loads, and the contents of containers, which stage 9 loads.
+priv fn area_lines(world: World, id: AreaId, base: u32) -> Vec<str> fails { NotFound } {
+    let .Some(area) = world.area(id) else { fail NotFound {} }
+    let lines: Vec<str> = []
+    let size = area.size()
+    let t = area.terrain
+    let weather = "${area.rain} ${area.snow} ${area.fog} ${area.lightning}"
+    lines.push("area ${size.w},${size.h} ${t.size.w},${t.size.h} flags ${hex_text(area.flags)} type ${hex_text(area.kind.to_u32())} weather $weather master ${bit(area.master)} day ${bit(!area.night)} dreams ${res_text(area.dreams[0])} ${res_text(area.dreams[1])} difficulty ${area.difficulty} ${area.original_difficulty} wed ${res_text(area.wed_name)} scripts ${scripts_text(area.core)}")
+    let search = if area.actors.is_empty() { "-" } else { hash_text(t.search) }
+    lines.push("hashes $search ${hash_text(t.material)} ${hash_text(t.height)} ${hash_text(t.light)} ${hash_text(area.explored)} ${hash_text(area.visible)}")
+    let songs = "songs"
+    for song in area.songs { songs.push(" ${song.to_i32()}") }
+    lines.push(songs)
+    let rest = "rest"
+    for i in 0u64..10 { rest.push(" ${area.rest.texts[i].to_i32()}:${res_text(area.rest.creatures[i])}") }
+    let r = area.rest
+    rest.push(" ${r.creature_count} ${r.difficulty} ${r.duration} ${r.walk_distance} ${r.follow_distance} ${r.maximum} ${r.enabled} ${r.day_chance} ${r.night_chance}")
+    lines.push(rest)
+    // C++ never sets the name in `tracking`
+    lines.push("tracking - ${area.tracking.text.to_i32()} ${bit(area.tracking.enabled)} ${area.tracking.difficulty}")
+    for door in area.doors {
+        let sounds = "${res_text(door.open_sound)} ${res_text(door.close_sound)} ${res_text(door.lock_sound)} ${res_text(door.unlock_sound)}"
+        lines.push("door ${id_text(door.core.id, base)} ${var_text(door.core.name)} id ${res_text(door.wed_name)} flags ${hex_text(door.flags)} open ${bit(door.open)} box ${region_text(door.core.box)} ${region_text(door.closed_box)} at ${point_text(door.core.position)} ${point_text(door.open_points[0])} ${point_text(door.open_points[1])} tiles ${door.tiles.len()} index ${door.closed_index} sounds $sounds lock ${door.lock_difficulty} secret ${door.discovery} strings ${door.locked_text.to_i32()} ${door.name_text.to_i32()} hp ${door.hit_points} ac ${door.armor_class} link ${var_text(door.linked)} dialog ${res_text(door.core.dialog)} ${trap_text(door.trap)} scripts ${scripts_text(door.core)}")
+        lines.push("door open ${outline_text(door.open_outline)} blocks ${cells_text(door.open_cells)}")
+        lines.push("door closed ${outline_text(door.closed_outline)} blocks ${cells_text(door.closed_cells)}")
+    }
+    for c in area.containers {
+        lines.push("container ${id_text(c.core.id, base)} ${var_text(c.core.name)} type ${c.kind} flags ${hex_text(c.flags)} at ${point_text(c.core.position)} ${point_text(c.open_point)} lock ${c.lock_difficulty} string ${c.open_fail.to_i32()} ${trap_text(c.trap)} outline ${outline_text(c.trap.outline)} scripts ${scripts_text(c.core)}")
+    }
+    for p in area.regions {
+        let kind: u32 = match p.kind { .Trap => 1, .Info => 2, .Travel => 3 }
+        let text = if p.text == NO_TEXT { "" } else { "$$${p.text}" }
+        lines.push("region ${id_text(p.core.id, base)} ${var_text(p.core.name)} type $kind flags ${hex_text(p.flags)} at ${point_text(p.core.position)} use ${point_text(p.use_point)} talk ${point_text(p.talk_position)} to ${res_text(p.destination)} ${var_text(p.entrance)} string ${p.text.to_i32()} dialog ${res_text(p.core.dialog)} wav ${res_text(p.trap.sound)} ${trap_text(p.trap)} text $text outline ${outline_text(p.trap.outline)} scripts ${scripts_text(p.core)}")
+    }
+    for e in area.entrances { lines.push("entrance ${var_text(e.name)} ${point_text(e.position)} ${e.face}") }
+    for spawn in area.spawns {
+        let s = spawn.data
+        lines.push("spawn ${var_text(s.name)} ${point_text(s.position)}${names_text(s.creatures)} ${s.difficulty} ${s.frequency} ${s.method} ${s.duration} ${s.walk_distance} ${s.follow_distance} ${s.maximum} ${s.enabled} ${hex_text(s.schedule)} ${s.day_chance} ${s.night_chance} ${spawn.next}")
+    }
+    for a in area.ambients {
+        // milliseconds of 32 bits in C++, seconds here
+        let wait = (a.interval.to_u64() * 1000).to_u32()
+        let variance = (a.interval_variance.to_u64() * 1000).to_u32()
+        lines.push("ambient ${var_text(a.name)} ${point_text(a.position)}${names_text(a.sounds)} ${a.radius} ${a.volume} ${a.volume_variance} $wait $variance ${a.pitch_variance} ${hex_text(a.schedule)} ${hex_text(a.flags)}")
+    }
+    for n in area.notes {
+        let label = std.text.from_utf8_slice(n.label[0..std.bytes.find_byte(n.label, 0, n.label.len(), 0)]) ?? "?"
+        let text = if label.len() > 0 { label } else if n.text == NO_TEXT { "" } else { "$$${n.text}" }
+        lines.push("note ${point_text(n.position)} ${n.color} ${n.text.to_i32()} ${bit(n.read_only != 0)} $text")
+    }
+    for a in area.animations {
+        let d = a.data
+        let frames = if a.parts.len() == 0 { 0 } else { a.parts[0].frame_count() }
+        lines.push("animation ${var_text(d.name)} ${point_text(d.position)} ${res_text(d.image)} ${region_text(a.drawing_region())} cycle ${d.sequence} frame ${d.frame} appearance ${hex_text(d.schedule)} flags ${hex_text(d.flags)} ${hex_text(a.original_flags)} height ${d.height} ${a.height()} transparency ${d.transparency} start ${d.start_range} ${d.skipped_cycles} ${d.start_chance} palette ${res_text(d.palette)} parts ${a.parts.len()} frames $frames")
+    }
+    let seen: Set<u64> = Set.new()
+    for group in 0..area.wall_groups.len() {
+        for index in area.wall_groups[group] {
+            if !seen.insert(index) { continue }
+            let wall = area.walls[index]
+            // C++ keeps the left end first, the port the right one
+            let (b, a) = wall.baseline()
+            lines.push("wall $group flags ${hex_text(wall.flags)} base ${point_text(a)} ${point_text(b)} [${region_text(wall.polygon.bounds())}] ${cells_text(wall.polygon.corners())}")
+        }
+    }
+    lines
+}
+
+/// What `area_lines` gives of a line of C++. The reverb is a hash of the numbers that gemrb.audio finds for it.
+/// `marked`: the actors are there and mark the search map, whose hash is the first one.
+priv fn comparable(line: str, marked: bool, section: str) -> Option<str> {
+    let is_iwd = section.contains("in how") || section.contains("in iwd")
+    for start in ["actor ", "draws ", "#", "reverb "] { if line.starts_with(start) { return .None } }
+    // the generator still has the large fog of the demo here, see the test of the small fog
+    if line.starts_with("hashes ") && section.ends_with("in pst") { return .Some(line[line.len() - 85..line.len() - 34].clone()) }
+    if line.starts_with("hashes ") && !line.starts_with("hashes -") && !marked { return .Some("hashes -${line[23..line.len()]}") }
+    // C++ leaves this value to chance for a door that is not in the WED file
+    if line.starts_with("door ") {
+        let at = line.find(" tiles 0 index ") ?? line.len()
+        return .Some("${line[0..at]}${line[(line.find_from(" sounds ", at) ?? line.len())..line.len()]}")
+    }
+    // a random first frame (flag 20) comes after the draws for items and actors, which are of stages 6 and 9
+    if line.starts_with("animation ") {
+        // the second digit from the right of the flags in the file
+        let end = line.find(" height ") ?? line.len()
+        if "2367abef".contains(line[end - 2..end - 1]) {
+            let frame = line.find(" frame ") ?? line.len()
+            return .Some("${line[0..frame]}${line[(line.find_from(" appearance ", frame) ?? line.len())..line.len()]}")
+        }
+    }
+    // the script that an area takes from its name depends on UseAsLibrary in C++, see the test of the scripts
+    if is_iwd && line.starts_with("area ") { return .Some(line[0..line.find(" scripts ") ?? line.len()].clone()) }
+    // the generator still has the flag for the use point of the demo here, see the test of the places
+    if section.ends_with("in pst") && line.starts_with("region ") {
+        let place = line.find(" at ") ?? line.len()
+        return .Some("${line[0..place]}${line[(line.find_from(" use ", place) ?? line.len())..line.len()]}")
+    }
+    // "the last fields of a region of IWD" of known_differences_formats.txt: C++ reads them 2 bytes too early
+    if is_iwd && line.starts_with("region ") {
+        let talk = line.find(" talk ") ?? line.len()
+        let to = line.find_from(" to ", talk) ?? line.len()
+        let dialog = line.find_from(" dialog ", to) ?? line.len()
+        return .Some("${line[0..talk]}${line[to..dialog]}${line[(line.find_from(" trap ", dialog) ?? line.len())..line.len()]}")
+    }
+    // C++ keeps the zeros behind the text of PST
+    if line.starts_with("note ") { return .Some(line[0..line.find("\\00") ?? line.len()].clone()) }
+    if !line.starts_with("container ") { return .Some(line.clone()) }
+    let start = line.find(" equipped ") ?? line.len()
+    let end = line.find_from(" scripts ", start) ?? line.len()
+    .Some("${line[0..start]}${line[end..line.len()]}")
+}
+
+priv fn assert_area(world: World, id: AreaId, base: u32, section: str) needs { std.sys.Fs, std.test.Asserts } fails {
+    std.sys.IoError
+    std.Malformed
+    NotFound
+} {
+    let marked = if world.area(id) is .Some(area) { !area.actors.is_empty() } else { false }
+    let got: Vec<str> = []
+    for line in area_lines(world, id, base)? { if comparable(line, marked, section) is .Some(text) { got.push(text) } }
+    let want: Vec<str> = []
+    for line in gemrb.testkit.section_lines("world.txt", section)? { if comparable(line, marked, section) is .Some(text) { want.push(text) } }
+    for i in 0..std.num.min(got.len(), want.len()) {
+        if got[i] != want[i] { std.test.fail_msg("$section, line ${i + 1}: got ${got[i]}, C++ has ${want[i]}") }
+    }
+    assert got.len() == want.len()
+}
+
+// T574 and T575: the interface of stage 2
+
+const BAD_PATHS: [gemrb.geom.Point; 4] = [
+    gemrb.geom.Point { x: 1270, y: 640 }, gemrb.geom.Point { x: 1071, y: 699 }, gemrb.geom.Point { x: 1170, y: 967 }, gemrb.geom.Point { x: 1126, y: 601 },
+]
+const GOOD_PATHS: [gemrb.geom.Point; 4] = [
+    gemrb.geom.Point { x: 1126, y: 601 }, gemrb.geom.Point { x: 685, y: 655 }, gemrb.geom.Point { x: 720, y: 496 }, gemrb.geom.Point { x: 1056, y: 336 },
+]
+
+test "MapTest.GetBlockedInLineTest1" {
+    provide { std.sys.Host } {
+        gemrb.testkit.world.with_demo_game() { mut world, _files =>
+            let map = world.areas[0].terrain
+            assert map.can_see(BAD_PATHS[0], BAD_PATHS[0])
+            for i in 0u64..3 {
+                assert !map.can_see(BAD_PATHS[i], BAD_PATHS[i + 1])
+                assert map.can_see(GOOD_PATHS[i], GOOD_PATHS[i + 1])
+            }
+        }?
+    }
+}
+
+test "MapTest.GetBlockedInLineTileTest1" {
+    provide { std.sys.Host } {
+        gemrb.testkit.world.with_demo_game() { mut world, _files =>
+            let map = world.areas[0].terrain
+            assert map.can_see_tile(BAD_PATHS[0].to_tile(), BAD_PATHS[0].to_tile())
+            for i in 0u64..3 {
+                assert !map.can_see_tile(BAD_PATHS[i].to_tile(), BAD_PATHS[i + 1].to_tile())
+                assert map.can_see_tile(GOOD_PATHS[i].to_tile(), GOOD_PATHS[i + 1].to_tile())
+            }
+        }?
+    }
+}
+
+test "MapTest.GetBlockedInLineTestDouble" {
+    provide { std.sys.Host } {
+        gemrb.testkit.world.with_demo_game() { mut world, _files =>
+            let map = world.areas[0].terrain
+            assert map.can_see(BAD_PATHS[0], BAD_PATHS[0])
+            for path in [BAD_PATHS, GOOD_PATHS] {
+                for i in 0u64..3 {
+                    assert map.can_see(path[i], path[i + 1]) == map.can_see_tile(path[i].to_tile(), path[i + 1].to_tile())
+                }
+            }
+        }?
+    }
+}
+
+test "MapTest.FindPathTest" {
+    provide { std.sys.Host } {
+        gemrb.testkit.world.with_demo_game() { mut world, _files =>
+            let map = world.areas[0].terrain
+            // the actors of the area are far away from these paths
+            let actors = Traversability.new(map.size)
+            let finder = PathFinder.new()
+            let rng = gemrb.rng.Rng.new(574)
+            // straight path
+            assert finder.find_path(map, actors, GOOD_PATHS[0], GOOD_PATHS[1], mut rng, circle_size: 2).len() == 1
+
+            // curvy path, which does not end exactly at the goal
+            let path = finder.find_path(map, actors, BAD_PATHS[0], BAD_PATHS[1], mut rng, circle_size: 2)
+            assert [node.point for node in path] == [at(1224, 690), at(1208, 702), at(1160, 714), at(1064, 702)]
+
+            // a leg inside of one tile is not a question about a line
+            let previous = BAD_PATHS[0]
+            for node in path {
+                if previous.to_tile() != node.point.to_tile() { assert map.can_walk(previous, node.point, true, 2) }
+                previous = node.point
+            }
+
+            let again = finder.find_path(map, actors, BAD_PATHS[0], BAD_PATHS[1], mut rng, circle_size: 2)
+            assert [node.point for node in again] == [node.point for node in path]
+
+            // does not tunnel through the monolith
+            assert finder.find_path(map, actors, at(1217, 690), at(1111, 715), mut rng, circle_size: 2).len() > 1
+        }?
+    }
+}
+
+test "T576 areas of the demo game" {
+    provide { std.sys.Host } {
+        gemrb.testkit.world.with_demo_game() { mut _world, files =>
+            provide { gemrb.res.Live(files), std.Log.Null } {
+                for name in ["ar0100", "ar0110"] {
+                    for (part, time) in [("day", 54000u32), ("night", 0u32)] {
+                        let world = new_world(576, time)
+                        let id = world.load_area(resource(name))?
+                        assert_area(world, id, 10000, "area $name $part")?
+                    }
+                }
+            }
+        }?
+    }
+}
+
+/// The hashes and values are from the files, read without GemRB.
+test "T576 the maps of the demo areas" {
+    provide { std.sys.Host } {
+        gemrb.testkit.world.with_demo_game() { mut _world, files =>
+            provide { gemrb.res.Live(files), std.Log.Null } {
+                let world = new_world(576)
+                let first = world.load_area(resource("ar0100"))?
+                assert world.load_area(resource("AR0100"))? == first && world.areas.len() == 1
+                let area = world.areas[0]
+                assert area.size() == gemrb.geom.Size { w: 1600, h: 1152 } && area.terrain.size == gemrb.geom.Size { w: 100, h: 96 }
+                assert hash_text(area.terrain.material) == "97c8d97b7ff1a320"
+                assert hash_text(area.terrain.height) == "1679c52cd5075125"
+                assert hash_text(area.terrain.light) == "20a3631eb7e95c28"
+                // the 23 cells of the shut door are marked
+                assert area.terrain.search.filter { cell => cell & 32 != 0 }.len() == 23
+                assert !area.doors[0].open && area.doors[0].flags == 0x200
+                assert area.explored.len() == 236 && area.explored == area.visible
+                assert [entry.core.id for entry in area.regions] == [10003, 10004, 10005, 10006, 10007, 10008, 10009]
+                assert area.containers[0].core.id == 10010 && area.doors[0].core.id == 10011
+
+                world.load_area(resource("ar0110"))?
+                let cave = world.areas[1]
+                // the maps of height and light are smaller than the search map
+                assert cave.terrain.size == gemrb.geom.Size { w: 164, h: 166 }
+                assert hash_text(cave.terrain.search) == "23a4b2fb8d93e813"
+                assert hash_text(cave.terrain.material) == "ceec777e5d8972bd"
+                assert hash_text(cave.terrain.height) == "5491563b71841a65"
+                assert hash_text(cave.terrain.light) == "1a112655d3d93005"
+            }
+        }?
+    }
+}
+
+/// The folders of StartEngine in WorldVectors.h, without those that only creatures and items need.
+priv fn game_files(game: str, first: str = "") -> gemrb.res.Manager needs { std.Log, std.sys.Fs } fails { std.sys.IoError } {
+    let manager = gemrb.res.Manager.new()
+    if first != "" { manager.add(first, gemrb.res.Source.cached(first)?) }
+    for dir in [
+        "gemrb/override/$game", "gemrb/override/shared", "gemrb/unhardcoded/$game", "gemrb/unhardcoded/shared",
+        "gemrb/tests/resources/world", "demo/override",
+    ] {
+        if std.sys.Fs.exists(dir)? { manager.add(dir, gemrb.res.Source.cached(dir)?) }
+    }
+    manager
+}
+
+test "T577 area files of all games" {
+    provide { std.sys.Host, std.Log.Null } {
+        for (file, game) in [("bg", "bg1"), ("bg", "bg2"), ("bg", "how"), ("iwd", "iwd"), ("iwd2", "iwd2"), ("pst", "pst")] {
+            let files = game_files(game)?
+            provide { gemrb.res.Live(files) } {
+                let world = new_world(577)
+                let bytes = std.sys.Fs.read(gemrb.testkit.fixture_path("formats/are/$file.are"))?
+                let data = gemrb.formats.read_area(gemrb.streams.Reader.new(bytes), .{ pst: file == "pst", iwd: world.rules.has(gemrb.ie.GFFlags.IWD2_SCRIPTNAME) })?
+                let base = world.next_id
+                let id = world.build_area(resource("AR0100"), data, true)?
+                assert_area(world, id, base, "area file $file in $game")?
+                assert world.areas[0].reverb == 3
+            }
+        }
+    }
+}
+
+/// An area on the maps of ar0100.
+priv fn small_area() -> gemrb.formats.Area { gemrb.formats.Area { wed: resource("AR0100"), kind: 1, songs: Vec.filled(10, 0) } }
+
+priv fn sound_door(name: str, flags: u32, open: str, close: str) -> gemrb.formats.AreaDoor {
+    gemrb.formats.AreaDoor { name: variable(name), id: resource("SWIRDOOR"), flags, open_sound: resource(open), close_sound: resource(close) }
+}
+
+test "T577 doors" {
+    provide { std.sys.Host, std.Log.Null } {
+        // the names of the games are all the same, so this one has its own
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        std.sys.Fs.write("${t.path()}/defsound.2da", std.bytes.of_str("2DA V1.0\n*\n RESREF\nOPEN o1\nCLOSE c1\nHOPEN o2\nHCLOSE c2\n"))?
+        for game in ["bg2", "iwd2"] {
+            let files = game_files(game, t.path())?
+            provide { gemrb.res.Live(files) } {
+                let world = new_world(577)
+                let data = small_area()
+                data.doors = [sound_door("Plain", 0, "", ""), sound_door("Secret", 128, "", ""), sound_door("Own", 0, "MINE", "YOURS")]
+                data.doors[2].locked_text = 5
+                if game == "iwd2" {
+                    data.version = .V91
+                    data.doors[0].flags = 512 | 1024 | 2048 | 0x4000
+                }
+                world.build_area(resource("AR0100"), data, true)?
+                let doors = world.areas[0].doors
+                assert doors[0].open_sound == resource("o1") && doors[0].close_sound == resource("c1")
+                assert doors[1].open_sound == resource("o2") && doors[1].close_sound == resource("c2")
+                assert doors[2].open_sound == resource("MINE") && doors[2].close_sound == resource("YOURS")
+                // 0 is no text for a locked door, and doors outside are transparent
+                assert doors[0].locked_text == NO_TEXT && doors[2].locked_text == 5
+                assert doors[1].flags == 128 | 512
+                assert doors[0].flags == if game == "iwd2" { 0x8000 | 512 | 0x10000 | 1024 } else { 512 }
+            }
+        }
+    }
+}
+
+/// Flag 400 or 200 puts a region on its use point, which depends on the game. PST has no such flag.
+test "T577 places of regions" {
+    provide { std.sys.Host, std.Log.Null } {
+        for (game, flag) in [("bg2", 0x400u32), ("iwd2", 0x200), ("pst", 0), ("bg1", 0)] {
+            let files = game_files(game)?
+            provide { gemrb.res.Live(files) } {
+                let world = new_world(577)
+                let data = small_area()
+                for flags in [0u32, 0x200, 0x400] {
+                    data.regions.push(gemrb.formats.AreaRegion { name: variable("r$flags"), kind: 1, flags, bounds: gemrb.geom.Region.new(100, 200, 40, 20), use_point: at(7, 9) })
+                }
+                world.build_area(resource("AR0100"), data, true)?
+                for entry in world.areas[0].regions {
+                    let expected = if entry.flags != 0 && entry.flags == flag { at(7, 9) } else { at(120, 210) }
+                    assert entry.core.position == expected && entry.use_point == at(7, 9)
+                }
+                assert world.areas[0].regions.len() == 3
+            }
+        }
+    }
+}
+
+test "T577 difficulty of IWD2" {
+    provide { std.sys.Host, std.Log.Null } {
+        let files = game_files("iwd2")?
+        provide { gemrb.res.Live(files) } {
+            // the second byte is for the third difficulty, but C++ stores it in 8 bits, so it never counts
+            for (level, difficulty) in [(9u32, 1i32), (10, 2), (11, 2), (200, 2)] {
+                let world = new_world(577)
+                let hero = world.add_actor()
+                assert world.modify_actor(hero) { mut a =>
+                    a.party_slot = 1
+                    a.version = .Iwd2
+                    a.base[gemrb.ie.IE_LEVEL.to_u64()] = level
+                    a.base[gemrb.ie.IE_CLASSLEVELSUM.to_u64()] = level
+                }
+                world.game.party = [hero]
+                let data = small_area()
+                data.version = .V91
+                data.difficulty = 0x0b0a
+                world.build_area(resource("AR0100"), data, true)?
+                assert world.areas[0].difficulty == difficulty && world.areas[0].original_difficulty == 0x0b0a
+            }
+        }
+    }
+}
+
+test "T577 scripts, tracking, reverb, spawns and notes" {
+    provide { std.sys.Host, std.Log.Null } {
+        for game in ["bg2", "iwd", "pst"] {
+            let files = game_files(game)?
+            provide { gemrb.res.Live(files) } {
+                let world = new_world(577)
+                let expected = world.rng.clone()
+                let data = small_area()
+                data.spawns = [gemrb.formats.AreaSpawn { difficulty: 250, method: 8 }, gemrb.formats.AreaSpawn { difficulty: 250, frequency: 3 }]
+                data.animations = [gemrb.formats.AreaAnimation { image: resource("carot"), flags: 1 | 8 | 256, height: 5 }, gemrb.formats.AreaAnimation { image: resource("carot"), flags: 1 | 32, height: 9, start_range: 1000 }]
+                world.build_area(resource("AR0100"), data, true)?
+                let area = world.areas[0]
+                // an area without a script takes its name only in some games, and in the last slot
+                assert area.core.scripts[7] == resource(if world.rules.has(gemrb.ie.GFFlags.FORCE_AREA_SCRIPT) { "AR0100" } else { "" })
+                assert area.tracking.text == 811 && !area.tracking.enabled && area.tracking.difficulty == 30
+                assert area.reverb == 255
+                assert area.spawns[0].data.difficulty == 2 && area.spawns[0].data.frequency == 1
+                assert area.spawns[1].data.difficulty == 250 && area.spawns[1].data.frequency == 3
+                let animation = area.animations[0]
+                assert area.animations[1].data.frame.to_u64() == expected.between_u64(0, 999)?
+                // the fog of PST has no tile more than the map
+                assert area.explored.len() == (if game == "pst" { 225u64 } else { 236 }) && area.visible.len() == area.explored.len()
+                if game == "pst" {
+                    // only the notes of autonote.ini, the last one first. The bits of an animation have another meaning
+                    assert [note.text for note in area.notes] == [4712, 4711] && area.notes[0].read_only != 0
+                    assert animation.data.flags == 1 | 2 | 16 | 64 && animation.original_flags == 1 | 8 | 256
+                } else {
+                    assert area.notes.is_empty()
+                }
+                if game == "iwd" { assert animation.data.height == 5 - 9999 && animation.data.flags == 1 | 8 | 64 | 256 }
+                if game == "bg2" { assert animation.data.height == 5 && animation.height() == -9999 }
+            }
+        }
+    }
+}
+
+/// The demo files that ar0100 needs, without one of them.
+priv fn missing_file(without: str, flags: u8 = 0) -> str needs { std.sys.Env, std.sys.Fs, std.Log, std.test.Asserts } fails { std.sys.IoError } {
+    let t = std.r#test.TempDir.with_prefix("gemrb")?
+    defer std.r#test.TempDir.close_quiet(move t)
+    for name in ["ar0100.are", "AR0100.WED", "AR0100LM.BMP", "AR0100SR.BMP", "AR0100HT.BMP", "terrain.2da", "gemrb.ini", "defsound.2da", "gametime.2da"] {
+        if name == without { continue }
+        let bytes = std.sys.Fs.read("demo/override/$name")?
+        if name == "ar0100.are" { bytes[0x14] = flags }
+        std.sys.Fs.write("${t.path()}/$name", bytes)?
+    }
+    let files = gemrb.res.Manager.new()
+    files.add("files", gemrb.res.Source.cached(t.path())?)
+    files.add("rules", gemrb.res.Source.cached("gemrb/unhardcoded/shared")?)
+    provide { gemrb.res.Live(files), std.Log.Null } {
+        // at midnight
+        let world = new_world(577, 2400)
+        let refused = try {
+            world.load_area(resource("ar0100"))?
+            ""
+        } catch { AreaError { file } => std.text.ascii_lower_str(file) }
+        // no area, and no number is taken
+        if refused != "" { assert world.areas.is_empty() && world.next_id == 10001 }
+        refused
+    }
+}
+
+test "T577 areas that do not load" {
+    provide { std.sys.Host, std.Log.Null } {
+        assert missing_file("")? == ""
+        assert missing_file("ar0100.are")? == "ar0100.are"
+        assert missing_file("AR0100.WED")? == "ar0100.wed"
+        // a picture can have several formats
+        assert missing_file("AR0100LM.BMP")? == "ar0100lm"
+        assert missing_file("AR0100SR.BMP")? == "ar0100sr"
+        assert missing_file("AR0100HT.BMP")? == "ar0100ht"
+        // C++ looks for AT_EXTENDED_NIGHT in the flags, not in the type
+        assert missing_file("", 0x40)? == "ar0100ln"
+        assert gemrb.testkit.section_lines("world.txt", "areas that do not load")? == ["ar0100 loaded", "missing nothing", "walls nothing"]
+    }
+}
+
+test "T577 changed tiles of the search map" {
+    provide { std.sys.Host, std.Log.Null } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        std.sys.Fs.write("${t.path()}/smoverri.2da", std.bytes.of_str("2DA V1.0\n*\n X Y MATERIAL\nar0100 20 80 8\nar0100 21 80 14\nar0110 22 80 8\n"))?
+        let files = game_files("bg2", t.path())?
+        provide { gemrb.res.Live(files) } {
+            let world = new_world(577)
+            world.build_area(resource("OTHER"), small_area(), true)?
+            let map = world.areas[0].terrain
+            // the row has the name of the WED file. Material 8 blocks, 14 is for travel
+            let tiles = [gemrb.geom.Tile { x, y: 80 } for x in 20i32..23]
+            assert [map.material_at(tile) for tile in tiles] == [8u8, 14, 1]
+            assert [map.flags(tile) for tile in tiles] == [0u8, 3, 1]
+        }
+    }
+}

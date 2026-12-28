@@ -1,0 +1,91 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+/// The demo game for the tests of packages that need a world.
+namespace gemrb.testkit.world
+
+/// What the game does not have, or what is broken.
+@derive(Show)
+pub struct MissingFile { pub file: str }
+
+const TICKS_PER_SECOND: u32 = 15
+
+/// Starts demo/ as a new game with its first area. Run the tests from the workspace root.
+/// The body gets the files too, and provides `gemrb.res.Live(files)` itself if it needs them.
+pub fn with_demo_game(body: |mut gemrb.world.World, gemrb.res.Manager| -> () fails E) needs { std.sys.Fs } fails {
+    MissingFile
+    std.sys.IoError
+    E
+} { with_game("demo", body)? }
+
+/// The same for a copy of the demo in another directory.
+pub fn with_game(path: str, body: |mut gemrb.world.World, gemrb.res.Manager| -> () fails E) needs { std.sys.Fs } fails {
+    MissingFile
+    std.sys.IoError
+    E
+} {
+    provide { std.Log.Null } {
+        let files = game_files(path)?
+        let world = provide { gemrb.res.Live(files) } { new_game()? }
+        body(mut world, files)?
+    }
+}
+
+/// In the order of Interface::SetupResources, without the cache and mods.
+priv fn game_files(path: str) -> gemrb.res.Manager needs { std.Log, std.sys.Fs } fails { MissingFile, std.sys.IoError } {
+    let key_path = gemrb.streams.join_resolved([path.clone(), "chitin.key"])
+    if !gemrb.streams.file_exists(key_path) { fail MissingFile { file: "chitin.key" } }
+    let files = gemrb.res.Manager.new()
+    for dir in ["gemrb/override/demo", "gemrb/override/shared"] { add_cached(mut files, dir)? }
+    for dir in ["lang/en_US/movies", "movies"] { add_directory(mut files, "$path/$dir")? }
+    add_cached(mut files, "$path/portraits")?
+    for dir in ["lang/en_US/sounds", "sounds"] { add_directory(mut files, "$path/$dir")? }
+    for dir in ["scripts", "override", "data", "data/Data"] { add_cached(mut files, "$path/$dir")? }
+    // the demo has no archives, so nothing is written to the cache
+    let key = gemrb.res.Key.open(key_path, [path.clone(), "$path/data"], path) catch {
+        gemrb.res.BadArchive {} => fail MissingFile { file: "chitin.key" }
+        _ => ?
+    }
+    files.add("chitin.key", gemrb.res.Source.key(move key))
+    for dir in ["gemrb/unhardcoded/demo", "gemrb/unhardcoded/shared"] { add_cached(mut files, dir)? }
+    files
+}
+
+priv fn add_cached(mut files: gemrb.res.Manager, dir: str) needs { std.Log, std.sys.Fs } fails { std.sys.IoError } {
+    if gemrb.streams.dir_exists(gemrb.streams.resolve_case(dir)) { files.add(dir, gemrb.res.Source.cached(dir)?) }
+}
+
+priv fn add_directory(mut files: gemrb.res.Manager, dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if gemrb.streams.dir_exists(gemrb.streams.resolve_case(dir)) { files.add(dir, gemrb.res.Source.directory(dir)?) }
+}
+
+/// The start of a game without a party. WS-14 loads the other fields of saved games.
+priv fn new_game() -> gemrb.world.World needs { std.Log, gemrb.res.Resources } fails { MissingFile } {
+    let tables = gemrb.formats.Tables.new()
+    let world = gemrb.world.World.new(gemrb.world.Rules.load(mut tables), 1)
+    let saved = read_game(world.rules)?
+    world.game.time = saved.time * TICKS_PER_SECOND
+    // the version stays, as C++ takes the one of the file only with SaveAsOriginal
+    if world.tables.load("mastarea") is .Some(table) {
+        world.game.master_areas = [gemrb.strings.ResRef.new(table.row_name(row)) for row in 0..table.row_count()]
+    }
+    let .Some(starts) = world.tables.load("startare") else { fail MissingFile { file: "startare.2da" } }
+    let start = gemrb.strings.ResRef.new(starts.field(0, 0))
+    let area = world.load_area(start) catch { gemrb.world.AreaError { file } => fail MissingFile { file } }
+    world.game.current = .Some(area)
+    world.game.current_area = start
+    let _ = world.take_events()
+    world
+}
+
+priv fn read_game(rules: gemrb.world.Rules) -> gemrb.formats.SavedGame needs { gemrb.res.Resources } fails { MissingFile } {
+    let found = gemrb.res.Resources.find("gem-demo", gemrb.res.ResType.Gam.format(), true)
+    let .Some(file) = move found else { fail MissingFile { file: "gem-demo.gam" } }
+    defer gemrb.res.Resource.close(move file)
+    let features = gemrb.formats.SaveFeatures {
+        ee: rules.has(gemrb.ie.GFFlags.HAS_EE_EFFECTS), sound_folders: rules.has(gemrb.ie.GFFlags.SOUNDFOLDERS),
+        kill_vars: rules.has(gemrb.ie.GFFlags.HAS_KAPUTZ), beasts: rules.has(gemrb.ie.GFFlags.HAS_BEASTS_INI),
+    }
+    try { gemrb.formats.read_saved_game(file.reader(), features)? } catch { gemrb.formats.BadFormat { .. } => fail MissingFile { file: "gem-demo.gam" } }
+}

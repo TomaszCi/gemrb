@@ -1,0 +1,153 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+/// The order in which the objects of an area are drawn, and the walls around them.
+namespace gemrb.world
+
+/// Numbers are positions in the lists of the area. `Scripted` are the animations of scripts and spells (stage 12).
+@derive(Copy, Eq, Show)
+pub enum DrawnObject {
+    Actor(ActorId)
+    Pile(ContainerId)
+    Animation(u64)
+    Projectile(u64)
+    Particles(u64)
+    Scripted(u64)
+}
+
+/// The walls are positions in `walls` of the area: those in front of the object cover it, those behind it are covered.
+pub struct DrawItem {
+    pub object: DrawnObject
+    pub covering: Vec<u64> = []
+    pub covered: Vec<u64> = []
+}
+
+/// IE_ANI_DIE and IE_ANI_TWITCH, the stances of the dead.
+const DYING: u8 = 5
+const LYING: u8 = 9
+
+/// DNJ_BIRD: either bit of IE_DONOTJUMP makes a creature fly above everything.
+const BIRD: u32 = 3
+
+const PSF_BACKGROUND: u32 = 32
+const PEF_BACKGROUND: u32 = 0x10000
+
+/// Later than any height.
+const NOTHING_LEFT: i32 = 0x7fffffff
+
+/// An actor in one of the two queues of C++. The bodies come first and have the height 0.
+@derive(Copy)
+priv struct QueuedActor { id: ActorId, y: i32, height: i32 }
+
+/// DrawMap, which only reads the world: nothing is activated, moved or removed here.
+pub fn World.draw_list(world: World, area: AreaId, viewport: gemrb.geom.Region) -> Vec<DrawItem> {
+    let .Some(map) = world.area(area) else { return [] }
+    let items: Vec<DrawItem> = []
+    let animations = world.shown_animations(area)
+    let next_animation: u64 = 0
+    while next_animation < animations.len() && map.animations[animations[next_animation]].height() == BACKGROUND_HEIGHT {
+        items.push(map.animation_item(animations[next_animation], viewport))
+        next_animation += 1
+    }
+
+    let queue = world.actor_queue(map)
+    // a picture over the whole area hides the piles
+    let has_background = !map.background.is_empty() && map.background_duration >= world.game.time
+    let piles = [i for i in 0..map.containers.len() if map.containers[i].kind == IE_CONTAINER_PILE && !has_background]
+    let (next_actor, next_projectile, next_particles) = (0u64, 0u64, 0u64)
+    let next_pile: u64 = 0
+    loop {
+        let actor_height = if next_actor < queue.len() { queue[next_actor].height } else { NOTHING_LEFT }
+        // piles come before all others, except if there is a corpse in the way
+        let is_corpse = if next_actor < queue.len() && world.actor(queue[next_actor].id) is .Some(actor) {
+            actor.stat(gemrb.ie.IE_STATE_ID) & gemrb.ie.STATE_DEAD != 0
+        } else { false }
+        if !is_corpse && next_pile < piles.len() {
+            let pile = map.containers[piles[next_pile]]
+            items.push(map.item(.Pile(ContainerId { area, id: pile.core.id }), pile.core.box, pile.core.position, viewport))
+            next_pile += 1
+            continue
+        }
+
+        let animation_height = if next_animation < animations.len() {
+            let animation = map.animations[animations[next_animation]]
+            animation.data.position.y + animation.height()
+        } else { NOTHING_LEFT }
+        let projectile_height = if next_projectile < map.projectiles.len() { map.projectiles[next_projectile].drawing_height() } else { NOTHING_LEFT }
+        let particles_height = if next_particles < map.particles.len() { map.particles[next_particles].area.maximum().y } else { NOTHING_LEFT }
+        let lowest = std.num.min(std.num.min(actor_height, animation_height), std.num.min(projectile_height, particles_height))
+        // of the same height, the first one in this order is drawn first
+        if is_corpse {
+            world.push_actor(mut items, map, queue[next_actor].id, viewport)
+            next_actor += 1
+        } else if lowest == NOTHING_LEFT {
+            return items
+        } else if lowest == projectile_height {
+            items.push(DrawItem { object: .Projectile(next_projectile) })
+            next_projectile += 1
+        } else if lowest == particles_height {
+            items.push(DrawItem { object: .Particles(next_particles) })
+            next_particles += 1
+        } else if lowest == animation_height {
+            items.push(map.animation_item(animations[next_animation], viewport))
+            next_animation += 1
+        } else {
+            world.push_actor(mut items, map, queue[next_actor].id, viewport)
+            next_actor += 1
+        }
+    }
+    items
+}
+
+/// GenerateQueues and SortQueues. C++ also takes scheduled actors in the fog every third tick, but does not draw them.
+priv fn World.actor_queue(world: World, area: Area) -> Vec<QueuedActor> {
+    let bodies: Vec<QueuedActor> = []
+    let others: Vec<QueuedActor> = []
+    for id in area.actors {
+        let .Some(actor) = world.actor(id) else { continue }
+        let y = actor.core.position.y
+        let stance = actor.motion.stance
+        let is_active = actor.core.flags & IF_ACTIVE != 0
+        let is_body = if is_active { stance == LYING && actor.core.flags & IF_IDLE != 0 } else { stance == LYING || stance == DYING }
+        if is_body {
+            bodies.push(QueuedActor { id, y, height: 0 })
+        } else if is_hour_of(actor.schedule, world.game.time) && (is_active || area.is_visible(actor.core.position)) {
+            others.push(QueuedActor { id, y, height: y })
+        }
+    }
+    bodies.sort_by { a, b => a.y.cmp(b.y) }
+    others.sort_by { a, b => a.y.cmp(b.y) }
+    bodies.append_move(move others)
+    bodies
+}
+
+/// The dead and birds show in the fog too.
+priv fn World.push_actor(world: World, mut items: Vec<DrawItem>, area: Area, id: ActorId, viewport: gemrb.geom.Region) {
+    let .Some(actor) = world.actor(id) else { return }
+    let p = actor.core.position
+    let is_bird = actor.stat(gemrb.ie.IE_DONOTJUMP) & BIRD != 0
+    if !area.is_explored(p) || !(area.is_visible(p) || is_bird || actor.core.flags & IF_REALLYDIED != 0) { return }
+    items.push(if is_bird { DrawItem { object: .Actor(id) } } else { area.item(.Actor(id), actor.figure.bounds, p, viewport) })
+}
+
+priv fn Area.animation_item(area: Area, index: u64, viewport: gemrb.geom.Region) -> DrawItem {
+    let animation = area.animations[index]
+    let p = animation.data.position
+    area.item(.Animation(index), animation.drawing_region(), gemrb.geom.Point.new(p.x, p.y + animation.data.height.to_i32()), viewport)
+}
+
+/// Outside of the viewport the walls do not matter.
+priv fn Area.item(area: Area, object: DrawnObject, box: gemrb.geom.Region, p: gemrb.geom.Point, viewport: gemrb.geom.Region) -> DrawItem {
+    if !box.intersects(viewport) { return DrawItem { object } }
+    let (covering, covered) = area.walls_around(box, p)
+    DrawItem { object, covering, covered }
+}
+
+/// GetHeight
+priv fn Projectile.drawing_height(projectile: Projectile) -> i32 {
+    if projectile.data.flags & PSF_BACKGROUND != 0 { return 0 }
+    // behind its target, but not behind everyone
+    if projectile.data.ext_flags & PEF_BACKGROUND != 0 { return projectile.position.y - 50 }
+    projectile.position.y + projectile.height
+}
