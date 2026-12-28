@@ -16,7 +16,11 @@ WS-06 can read their files, but nothing in Blood holds or advances the live stat
 
 ## Known differences from C++
 
-Blood has the correct behaviour and the C++ code keeps the defect, as before. The numbers start at D830. None is known yet, so the list is empty:
+Blood has the correct behaviour and the C++ code keeps the defect, as before. The numbers start at D830. Those marked "read" come from reading the C++ code and are not confirmed by a run yet:
+
+| Id | C++ behaviour | Blood behaviour |
+|---|---|---|
+| D830 (read) | taking the mark of an actor off the search map paints its neighbours again within 9 feet (144 by 108 pixels) in immediate searches, but within a circle of 144 pixels, also those outside of their schedule, in queued ones | 9 feet, and only scheduled neighbours, in both modes |
 a difference is added only when a vector or a test shows it, together with its line in `known_differences_world.txt` (T625).
 A result that differs and is not on that list is a defect of the port.
 
