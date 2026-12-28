@@ -48,7 +48,7 @@ World
 | Interface | Operations | Used for | Taken by |
 |---|---|---|---|
 | service `Effects`, layer `Effects.Off` | `apply_all(mut world, actor)`, `apply(mut world, effects, target, caster, at)`, `clean_up(mut world, actor)` | `ApplyAllEffects`, `core->ApplyEffect`, `ApplyEffectQueue`, `Cleanup`, dispelling | WS-12 |
-| service `Scripts`, layer `Scripts.Off` | `run(mut world, who, slot) -> bool`, `execute(mut world, who, action)`, `compile(text) -> Option<Action>`, `check(mut world, who, trigger) -> bool` | `GameScript::Update`, `ExecuteAction`, `GenerateAction`, triggers of stores | WS-13 |
+| service `Scripts`, layer `Scripts.Off` | `run(mut world, who, slot, continuing) -> ScriptResult`, `execute(mut world, who, action)`, `compile(text) -> Option<Action>`, `check(mut world, who, trigger) -> bool` | `GameScript::Update`, `ExecuteAction`, `GenerateAction`, triggers of stores | WS-13 |
 | service `GuiRules`, layer `GuiRules.Off` | `can_level_up(world, actor) -> bool`, `apply_feats(mut world, actor)` | `LUCommon.CanLevelUp` and `ApplyFeats`, whose result the world needs at once | WS-15 |
 | list `World.events` of `WorldEvent` | `Message` (text or reference, color, speaker, tokens), `Sound` (name, preset, channel, place), `StopSound`, `Song`, `Refresh` (flags `EF_*`), `Window` (death, reform, load screen, clock, maze), `Pause`, `Fade`, `Viewport`, `Ambients`, `Movie` | `displaymsg`, audio, `SetEventFlag`, `RunFunction` without a result, `GameControl` | WS-10, WS-15, WS-16 |
 | data `World.control` | viewport, flags of the dialog, cutscene, frozen scripts, options of the player, difficulty | questions to `GameControl`, the dictionary and `core->HasFeedback` | WS-16 sets it |
@@ -270,7 +270,9 @@ The tests in `blood/world/{world,events,services,effects,rules}_tests.blood` com
 
 - `Effects`: `apply_all(mut world: World, actor: ActorId)`, `clean_up` with the same parameters, and
   `apply(mut world: World, effects: EffectList, target: ActorId, caster: Option<ScriptableRef>, at: Point)`.
-- `Scripts`: `run(mut world: World, who: ScriptableRef, slot: u64) -> bool`, `execute(mut world: World, who: ScriptableRef, action: Action)`, `compile(text: str) -> Option<Action>`,
+- `ScriptResult` (`Copy`, `Eq`, `Show`) is what `GameScript::Update` returns together with its `continuing` and `done`: `Unmatched` (no block, 0 0 0), `Continues` (1 1 0), `Ended` (1 0 1), and
+  `Stopped` (0 0 1, the same block still matches or the action cannot be interrupted). `continuing` is true if the script before it gave `Continues`; `Off` hands it on.
+- `Scripts`: `run(mut world: World, who: ScriptableRef, slot: u64, continuing: bool) -> ScriptResult`, `execute(mut world: World, who: ScriptableRef, action: Action)`, `compile(text: str) -> Option<Action>`,
   `check(mut world: World, who: ScriptableRef, trigger: Trigger) -> bool`.
 - `GuiRules`: `can_level_up(world: World, actor: ActorId) -> bool`, `apply_feats(mut world: World, actor: ActorId)`.
 - `Action` and `Trigger` have `id: u16` and defaults for all fields.
