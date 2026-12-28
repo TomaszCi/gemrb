@@ -1,0 +1,150 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+/// Texts over the heads of actors and other objects: OverHeadText of C++.
+namespace gemrb.world
+
+/// In ms.
+const TEXT_TIME: u64 = 6000
+// shortcut: C++ scales the times of PST with the frame rate, here they are those of 30 pictures per second
+const SCROLLING_TEXT_TIME: u64 = 1800
+const TEXT_GAP: u64 = 150
+const LINE_GAP: u64 = 30
+
+/// In pixels: how far a text of PST goes up at first, and in each picture.
+const SCROLL_START: i32 = 100
+const SCROLL_STEP: i32 = 2
+
+const NOWHERE: gemrb.geom.Point = gemrb.geom.Point.new(-1, -1)
+
+/// A text to draw, centered at the top of the box.
+@derive(Eq)
+pub struct HeadPrint {
+    /// On the screen.
+    pub box: gemrb.geom.Region
+    pub color: u32
+    pub text: str
+    /// Behind the text, for better contrast.
+    pub has_background: bool
+}
+
+/// Ticks2Ms of the time of the game.
+priv fn World.game_ms(world: World) -> u64 { world.game.time.to_u64() * 1000 / TICKS_PER_SECOND.to_u64() }
+
+/// Display. Hiding the first of several texts removes it, also the one that is the usual one.
+priv fn Overhead.show(mut head: Overhead, shown: bool, index: u64, now: u64) -> bool {
+    if index >= head.texts.len() || (!shown && !head.shown) { return false }
+    if shown {
+        head.shown = true
+        head.texts[index].start = now
+    } else if head.texts.len() == 1 {
+        head.shown = false
+        head.texts[index].start = 0
+    } else {
+        head.drop_text(index)
+        head.shown = head.texts.any { text => text.start != 0 }
+    }
+    true
+}
+
+priv fn Overhead.drop_text(mut head: Overhead, index: u64) { let _ = head.texts.remove(index) catch { NotFound {} => return } }
+
+/// SetText. An empty text hides the first one. In PST, `append` puts the text of an actor or an area after the others.
+pub fn World.set_head_text(mut world: World, who: ScriptableRef, text: str, shown: bool = true, append: bool = true, color: u32 = BLACK) {
+    let now = world.game_ms()
+    let is_actor = if who is .Actor(_) { true } else { false }
+    let is_area = if who is .Area(_) { true } else { false }
+    let is_added = append && (is_actor || is_area) && world.rules.has(gemrb.ie.GFFlags.ONSCREEN_TEXT)
+    let _ = world.modify_core(who) { mut core =>
+        if text.is_empty() {
+            core.overhead.texts[0].position = NOWHERE
+            let _ = core.overhead.show(false, 0, now)
+            return
+        }
+        if is_added { core.overhead.texts.push(OverheadText {}) }
+        let index = if is_added { core.overhead.texts.len() - 1 } else { 0 }
+        core.overhead.texts[index] = OverheadText {
+            color, text: text.clone(), start: core.overhead.texts[index].start,
+            scroll: if is_added && is_actor { gemrb.geom.Point.new(0, SCROLL_START) } else { NOWHERE },
+        }
+        let _ = core.overhead.show(shown, index, now)
+        // the first place is the one of the usual text, so nobody has to wait for it
+        if is_added && index > 1 && index < core.overhead.texts.len() { core.overhead.wait_for_previous(index) }
+    }
+}
+
+/// So that the texts do not cover each other.
+priv fn Overhead.wait_for_previous(mut head: Overhead, index: u64) {
+    let previous = head.texts[index - 1].start
+    // not lines(), which leaves out a line break at the end
+    let breaks = head.texts[index - 1].text.split("\n").len() - 1
+    let next = previous + TEXT_GAP + LINE_GAP * breaks
+    head.texts[index].start = std.num.max(head.texts[index].start, next)
+}
+
+/// Display: false if nothing changes. A text that is shown starts anew.
+pub fn World.show_head_text(mut world: World, who: ScriptableRef, shown: bool, index: u64 = 0) -> bool {
+    let now = world.game_ms()
+    let is_changed = false
+    let _ = world.modify_core(who) { mut core => is_changed = core.overhead.show(shown, index, now) }
+    is_changed
+}
+
+/// FixPos: the text stays at this point of the area and does not follow its owner.
+pub fn World.fix_head_text(mut world: World, who: ScriptableRef, p: gemrb.geom.Point, index: u64 = 0) {
+    let _ = world.modify_core(who) { mut core => if index < core.overhead.texts.len() { core.overhead.texts[index].position = p } }
+}
+
+/// GetHeightOffset: how far over its owner a text begins.
+pub fn World.head_height(world: World, who: ScriptableRef) -> i32 {
+    if who is .Actor(id) { if world.actor(id) is .Some(actor) { return actor.motion.circle_size * 50 } }
+    100
+}
+
+/// Draw: the texts that show now, once for each picture, as those of PST go up. Texts that are over end here.
+pub fn World.draw_head_texts(mut world: World, who: ScriptableRef) -> Vec<HeadPrint> {
+    let now = world.game_ms()
+    let origin = gemrb.geom.Point.new(100, world.head_height(who)).add(world.control.viewport.origin())
+    let can_scroll = world.rules.has(gemrb.ie.GFFlags.ONSCREEN_TEXT)
+    let has_background = world.rules.has(gemrb.ie.GFFlags.RULES_3ED) || world.rules.has(gemrb.ie.GFFlags.HAS_EE_EFFECTS)
+    let usual_color = world.rules.colors.get(match who { .Actor(_) => "FLOAT_TXT_ACTOR", .Region(_) => "FLOAT_TXT_INFO", _ => "FLOAT_TXT_OTHER" })
+    let prints: Vec<HeadPrint> = []
+    let _ = world.modify_core(who) { mut core =>
+        if !core.overhead.shown { return }
+        let is_shown = false
+        let index: u64 = 0
+        while index < core.overhead.texts.len() {
+            let text = core.overhead.texts[index].clone()
+            index += 1
+            if text.start == 0 { continue }
+            if text.color == BLACK { text.color = usual_color }
+            let scrolls = can_scroll && text.scroll != NOWHERE
+            let end = text.start + (if scrolls { SCROLLING_TEXT_TIME } else { TEXT_TIME })
+            if now >= end {
+                text.start = 0
+                // only the place of the usual text stays
+                if index > 1 {
+                    index -= 1
+                    core.overhead.drop_text(index)
+                    continue
+                }
+            } else {
+                is_shown = true
+                if now >= text.start {
+                    let place = (if text.position == NOWHERE { core.position } else { text.position }).sub(origin)
+                    if scrolls {
+                        place.y -= SCROLL_START - text.scroll.y
+                        text.scroll.y -= SCROLL_STEP
+                    }
+                    let left = (end - now) / 10
+                    let color = if left < 256 { (text.color & ~0xFFu32) | (255 - left).to_u32() } else { text.color }
+                    prints.push(HeadPrint { box: gemrb.geom.Region.new(place.x, place.y, 200, 400), color, text: text.text.clone(), has_background })
+                }
+            }
+            core.overhead.texts[index - 1] = text
+        }
+        core.overhead.shown = is_shown
+    }
+    prints
+}

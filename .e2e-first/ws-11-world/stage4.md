@@ -1,5 +1,7 @@
 # Resume WS-11 Stage 4
 
+**Finished on 2026-12-28, see `log.md`.** Do not apply the two patches again. What follows is the old handoff.
+
 OpenSpec task 2.4 remains open. The two patches preserve unfinished work on top of Stage 3 (`adb539d1d`). Both applied cleanly in sequence to a fresh export. Neither draft passes Blood checks yet. No Claude session or scratch directory is needed.
 
 ## Restore movement and scripting first

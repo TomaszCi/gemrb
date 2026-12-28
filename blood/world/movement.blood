@@ -1,0 +1,727 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+/// How actors walk, step aside and give up: Movable of C++, with the walking parts of Actor and Map.
+namespace gemrb.world
+
+const MAX_PATH_TRIES: i32 = 8
+const MAX_BUMP_BACK_TRIES: i32 = 16
+const MAX_RANDOM_WALKS: i32 = 10
+
+/// In tiles.
+const RANDOM_WALK_DISTANCE: i32 = 5
+
+/// How many tiles away someone steps aside.
+const BUMP_REACH: i32 = 2
+
+/// DNJ_FIT: stands also where there is no room.
+const ALWAYS_FITS: u32 = 1
+
+/// The option "Bored Timeout", in ticks.
+const BORED_TIMEOUT: i32 = 3000
+
+// IE_ANI_*
+const ATTACKING: u8 = 0
+const AWAKE: u8 = 1
+const TURNING_HEAD: u8 = 6
+const READY: u8 = 7
+const SLASHING: u8 = 11
+const BACKSLASHING: u8 = 12
+const JABBING: u8 = 13
+
+/// MAX_ANIMS
+const STANCES: u8 = 19
+
+/// InMove: walks, or waits for a path.
+pub fn Actor.is_in_move(actor: Actor) -> bool { actor.motion.state == .Moving || actor.motion.state == .FindPathScheduled }
+
+/// IsInMovingStance
+pub fn Actor.is_walking(actor: Actor) -> bool { actor.motion.stance == WALKING || actor.motion.stance == RUNNING }
+
+/// IsInExtendedParty
+fn Actor.is_with_party(actor: Actor) -> bool { actor.party_slot != 0 || actor.stat(gemrb.ie.IE_EA) <= gemrb.ie.EA_FAMILIAR }
+
+/// IsInCombat
+priv fn Actor.is_in_combat(actor: Actor) -> bool {
+    let last = actor.core.last
+    last.target != 0 || last.spell_target != 0 || last.target_position != gemrb.geom.Point.new(-1, -1) ||
+        actor.stat(gemrb.ie.IE_STATE_ID) & gemrb.ie.STATE_PANIC != 0
+}
+
+/// The place in `areas` of the area where the actor is.
+priv fn World.area_index_of(world: World, id: ActorId) -> Option<u64> {
+    let .Some(actor) = world.actor(id) else { return .None }
+    let .Some(area) = actor.core.area else { return .None }
+    world.find_area(area)
+}
+
+/// RAND
+fn World.draw(mut world: World, low: i32, high: i32) -> i32 { (world.rng.between(low.to_i64(), high.to_i64()) ?? 0).to_i32() }
+
+// orders
+
+/// Orders that come while a search runs, or in the tick after the last one, are ignored. `flags`: IF_RUNFLAGS.
+pub fn World.walk_to(mut world: World, id: ActorId, goal: gemrb.geom.Point, flags: u32 = 0, min_distance: u32 = 0) {
+    world.order_walk(id, goal, flags, min_distance, .WalkTo)
+}
+
+/// Actor::WalkTo
+priv fn World.order_walk(mut world: World, id: ActorId, goal: gemrb.geom.Point, flags: u32, min_distance: u32, kind: PathKind) {
+    let can_walk = false
+    let _ = world.modify_actor(id) { mut a =>
+        a.motion.path_tries = 0
+        can_walk = a.core.flags & IF_REALLYDIED == 0 && a.figure.walk_scale != 0
+        if can_walk { a.core.flags = (a.core.flags & ~IF_RUNFLAGS) | (flags & IF_RUNFLAGS) }
+    }
+    if !can_walk { return }
+    world.delay_comment(id)
+    world.begin_walk(id, goal, min_distance, kind)
+}
+
+/// ResetCommentTime: when the actor is bored next.
+priv fn World.delay_comment(mut world: World, id: ActorId) {
+    let timeout = world.control.options.get_cloned("Bored Timeout") ?? BORED_TIMEOUT
+    if timeout == 0 { world.game.next_bored = 0 }
+    let (rolls, sides, delay) = if timeout != 0 { (5i32, 1000i32, timeout / 2) } else { (10i32, 500i32, 150i32) }
+    for _ in 0..rolls { delay += world.draw(1, sides) }
+    let time = world.game.time.wrapping_add(delay.to_u32())
+    let _ = world.modify_actor(id) { mut a => a.timers.next_comment = time }
+}
+
+/// Movable::WalkTo
+priv fn World.begin_walk(mut world: World, id: ActorId, goal: gemrb.geom.Point, min_distance: u32, kind: PathKind) {
+    let .Some(actor) = world.actor(id) else { return }
+    let motion = actor.motion
+    let from = actor.core.position
+    let ticks = actor.core.ticks
+    if motion.state == .FindPathScheduled { return }
+    if motion.state == .Moving && motion.previous_ticks != 0 && ticks < motion.previous_ticks + 2 { return }
+    // who ordered the last walk learns only now that there is no way
+    let has_failed = motion.state == .PathSearchFailed && motion.failed_destination == goal
+    let is_abandoned = motion.path_abandoned
+    let _ = world.modify_actor(id) { mut a =>
+        if a.motion.state == .PathSearchFailed { a.motion.state = .NoMovement }
+        a.motion.destination = goal
+        if !has_failed { a.motion.previous_ticks = ticks }
+    }
+    if has_failed { return }
+    if is_abandoned {
+        world.clear_path(id)
+    } else if from.to_tile() == goal.to_tile() {
+        world.clear_path(id)
+        world.set_stance(id, TURNING_HEAD)
+    } else {
+        world.ask_for_path(id, kind, from, goal, min_distance)
+    }
+}
+
+/// ScheduleFindPath
+priv fn World.ask_for_path(
+    mut world: World, id: ActorId, kind: PathKind, source: gemrb.geom.Point, destination: gemrb.geom.Point, min_distance: u32,
+    more_flags: u32 = 0,
+) {
+    let .Some(actor) = world.actor(id) else { return }
+    let .Some(area) = actor.core.area else { return }
+    let priority: PathPriority = if actor.is_with_party() { .Highest } else if actor.is_in_combat() { .High } else { .Normal }
+    // the later searches of a walk look only for walls
+    let is_first = kind == .WalkTo
+    let flags = PF_SIGHT | more_flags | (if is_first { PF_ACTORS_ARE_BLOCKING } else { 0 })
+    let may_ignore_actors = is_first && world.is_target(actor, GA_CAN_BUMP, .None)
+    let tick = world.game.core.ticks
+    let _ = world.request_path(PathRequest { id: 0, actor: id, area, kind, priority, source, destination, min_distance, flags, may_ignore_actors, tick })
+    if world.paths.mode == .Immediate { if world.take_path(id) is .Some(found) { world.accept_path(id, found) } }
+}
+
+/// Goes on to this place after the end of the path. Without a path, it is a new walk.
+pub fn World.add_waypoint(mut world: World, id: ActorId, goal: gemrb.geom.Point) {
+    let .Some(actor) = world.actor(id) else { return }
+    let nodes = actor.motion.path.nodes
+    if nodes.is_empty() {
+        // a new order, which has nothing to do with a search that failed
+        let _ = world.modify_actor(id) { mut a => if a.motion.state == .PathSearchFailed { a.motion.state = .NoMovement } }
+        world.begin_walk(id, goal, 0, .WalkTo)
+        return
+    }
+    let end = nodes[nodes.len() - 1].point
+    let _ = world.modify_actor(id) { mut a => a.motion.destination = goal }
+    world.ask_for_path(id, .AddWaypoint, end, goal, 0)
+}
+
+/// At most `length` tiles.
+pub fn World.run_away_from(mut world: World, id: ActorId, threat: gemrb.geom.Point, length: i32, back_away: bool = false) {
+    world.clear_path(id)
+    let .Some(index) = world.area_index_of(id) else { return }
+    let .Some(actor) = world.actor(id) else { return }
+    let from = actor.core.position
+    let size = actor.motion.circle_size
+    let speed = actor.figure.walk_scale
+    let found = world.areas[index].terrain.run_away_point(from, threat, length, speed, size, world.rules.step_time, mut world.rng)
+    let .Some(goal) = found else { return }
+    world.ask_for_path(id, .RunAway, from, goal, size.to_u32(), if back_away { PF_BACKAWAY } else { 0 })
+}
+
+/// `can_stop`: also turns around or waits, and does so always outside of the viewport.
+pub fn World.random_walk(mut world: World, id: ActorId, can_stop: bool, run: bool) needs { Scripts } {
+    let .Some(actor) = world.actor(id) else { return }
+    if actor.is_in_move() || (can_stop && world.pauses_walk(id)) { return }
+    if world.counts_last_walk(id) {
+        world.release_action(.Actor(id))
+        return
+    }
+
+    let is_tired = false
+    let _ = world.modify_actor(id) { mut a =>
+        a.motion.random_walks += 1
+        is_tired = a.motion.random_walks > MAX_RANDOM_WALKS
+        if run && !is_tired { a.core.flags |= IF_RUNNING }
+    }
+    let step: Option<PathNode> = if is_tired { .None } else { world.random_step_of(id) }
+    if step is .Some(node) {
+        let _ = world.modify_actor(id) { mut a =>
+            a.motion.destination = node.point
+            a.motion.path = WalkPath { nodes: [node] }
+            a.motion.wanted_distance = 0
+            a.motion.state = .Moving
+        }
+        return
+    }
+    let home = gemrb.geom.Point.new(0, 0)
+    let _ = world.modify_actor(id) { mut a =>
+        a.motion.random_walks = 0
+        home = a.motion.home
+    }
+    world.begin_walk(id, home, 0, .WalkTo)
+}
+
+/// True if the actor waits or turns around instead of walking.
+priv fn World.pauses_walk(mut world: World, id: ActorId) -> bool needs { Scripts } {
+    let .Some(actor) = world.actor(id) else { return true }
+    if !world.control.viewport.contains(actor.core.position) {
+        let wait = TICKS_PER_SECOND.to_u64() * world.draw(1, 40).to_u64()
+        let _ = world.modify_actor(id) { mut a => a.core.wait = wait }
+        return true
+    }
+    if world.draw(0, 1) == 0 { return false }
+    let walk: Option<Action> = .None
+    let _ = world.modify_actor(id) { mut a => walk = a.core.current.action.clone() }
+    let who = ScriptableRef.Actor(id)
+    world.release_action(who)
+    world.clear_path(id, false)
+    // the turn comes first
+    if walk is .Some(action) { world.add_action_in_front(who, action) }
+    if Scripts.compile("RandomTurn()") is .Some(turn) {
+        turn.int0 = 3
+        world.add_action_in_front(who, turn)
+    }
+    true
+}
+
+/// The variants of the action with a number of walks count them in the action itself. True if that was the last one.
+priv fn World.counts_last_walk(mut world: World, id: ActorId) -> bool {
+    let is_last = false
+    let _ = world.modify_actor(id) { mut a =>
+        let .Some(action) = a.core.current.action.clone() else { return }
+        if action.int0 != 0 && action.int1 == 0 {
+            action.int1 = 1
+            action.int0 += 1
+        }
+        if action.int0 != 0 { action.int0 -= 1 }
+        is_last = action.int1 != 0 && action.int0 == 0
+        a.core.current.action = .Some(action)
+    }
+    is_last
+}
+
+priv fn World.random_step_of(mut world: World, id: ActorId) -> Option<PathNode> {
+    let .Some(index) = world.area_index_of(id) else { return .None }
+    let .Some(actor) = world.actor(id) else { return .None }
+    let from = actor.core.position
+    let size = actor.motion.circle_size
+    let speed = actor.figure.walk_scale
+    let radius = if actor.motion.max_walk_distance != 0 { actor.motion.max_walk_distance.to_i32() } else { RANDOM_WALK_DISTANCE }
+    let is_marked = actor.blocks_search_map()
+    if is_marked { world.clear_mark_of(id) }
+    let step = world.areas[index].terrain.random_walk_point(from, size, radius, speed, world.rules.step_time, mut world.rng)
+    if is_marked { world.mark_actor(id) }
+    step
+}
+
+/// Straight ahead, up to the next wall. Nothing if the actor is moving.
+pub fn World.move_line(mut world: World, id: ActorId, steps: i32, orientation: gemrb.geom.Orientation) {
+    let .Some(actor) = world.actor(id) else { return }
+    if actor.is_in_move() || steps == 0 { return }
+    let .Some(index) = world.area_index_of(id) else { return }
+    let end = world.areas[index].terrain.line_end(actor.core.position, steps, orientation)
+    let _ = world.modify_actor(id) { mut a =>
+        a.motion.path.nodes.push(end)
+        a.motion.state = .Moving
+    }
+}
+
+/// Drops the path and the request for one. `reset_destination`: the actor stops here, and does not only change its way.
+pub fn World.clear_path(mut world: World, id: ActorId, reset_destination: bool = true) {
+    let _ = world.modify_actor(id) { mut a =>
+        a.motion.path_abandoned = false
+        if reset_destination {
+            a.motion.destination = a.core.position
+            if a.is_walking() { a.motion.stance = AWAKE }
+            a.core.flags &= ~IF_NORETICLE
+        }
+        a.motion.path = WalkPath {}
+        a.motion.step_fraction_x = 0.0
+        a.motion.step_fraction_y = 0.0
+        a.motion.state = .NoMovement
+    }
+    world.cancel_path(id)
+}
+
+// places
+
+/// `jump`: to a free tile nearby if this one is not free.
+pub fn World.set_position(mut world: World, id: ActorId, p: gemrb.geom.Point, jump: bool = true) {
+    let _ = world.modify_actor(id) { mut a => a.motion.path_tries = 0 }
+    world.clear_path(id)
+    let .Some(actor) = world.actor(id) else { return }
+    let to = p
+    if jump && actor.stat(gemrb.ie.IE_DONOTJUMP) & ALWAYS_FITS == 0 {
+        world.clear_mark_of(id)
+        if world.area_index_of(id) is .Some(index) {
+            // C++ asks for the tile only, whatever the size of the actor is
+            let tile = world.areas[index].terrain.adjust_position(p.to_tile(), mut world.rng)
+            if tile != p.to_tile() { to = tile.center() }
+        }
+    }
+    world.move_to(id, to)
+}
+
+/// Puts the actor there, whatever is there.
+pub fn World.move_to(mut world: World, id: ActorId, p: gemrb.geom.Point) {
+    world.clear_mark_of(id)
+    let is_marked = false
+    let _ = world.modify_actor(id) { mut a =>
+        a.core.position = p
+        a.motion.old_position = p
+        a.motion.destination = p
+        is_marked = a.blocks_search_map()
+    }
+    if is_marked { world.mark_actor(id) }
+}
+
+/// ClearSearchMapFor
+pub fn World.clear_mark_of(mut world: World, id: ActorId) {
+    let .Some(index) = world.area_index_of(id) else { return }
+    let .Some(actor) = world.actor(id) else { return }
+    let own = actor.marked()
+    let others = world.marks_in(index)
+    world.areas[index].terrain.clear_mark(own, others)
+}
+
+/// The marks of all living and scheduled actors of an area.
+fn World.marks_in(world: World, index: u64) -> Vec<MarkedActor> {
+    let marks: Vec<MarkedActor> = []
+    for id in world.areas[index].actors {
+        let .Some(actor) = world.actor(id) else { continue }
+        if actor.blocks_search_map() && world.is_target(actor, GA_NO_DEAD | GA_NO_UNSCHEDULED, .None) { marks.push(actor.marked()) }
+    }
+    marks
+}
+
+/// BlockSearchMapFor
+pub fn World.mark_actor(mut world: World, id: ActorId) {
+    let .Some(index) = world.area_index_of(id) else { return }
+    let .Some(actor) = world.actor(id) else { return }
+    let own = actor.marked()
+    world.areas[index].terrain.paint_actor(own)
+}
+
+/// An attack becomes one of its three kinds, and the dead stay as they are.
+pub fn World.set_stance(mut world: World, id: ActorId, stance: u8) {
+    let .Some(actor) = world.actor(id) else { return }
+    let old = actor.motion.stance
+    let chances = actor.motion.attack_moves
+    if (old == LYING || old == DYING) && stance != LYING && actor.core.flags & IF_REALLYDIED != 0 { return }
+    let new = if stance >= STANCES { AWAKE } else { stance }
+    if new == ATTACKING {
+        let roll = world.draw(0, 99)
+        let first = chances[0].to_i32()
+        new = if roll < first { BACKSLASHING } else if roll < first + chances[1].to_i32() { SLASHING } else { JABBING }
+    }
+    let _ = world.modify_actor(id) { mut a => a.motion.stance = new }
+}
+
+// answers
+
+/// OnPathCalculated
+pub fn World.accept_path(mut world: World, id: ActorId, found: FoundPath) {
+    let request = found.request
+    let _ = world.modify_actor(id) { mut a => a.motion.request = 0 }
+    match request.kind {
+        .WalkTo | .WalkToFromNewPath => world.accept_walk(id, request, world.without_stale_nodes(id, found)),
+        .AddWaypoint => {
+            let _ = world.modify_actor(id) { mut a =>
+                let path = a.motion.path.nodes.len()
+                if !found.nodes.is_empty() {
+                    if path != 0 { a.motion.path.nodes[path - 1].waypoint = true }
+                    for node in found.nodes { a.motion.path.nodes.push(node) }
+                    a.motion.wanted_distance = request.min_distance
+                }
+                a.motion.state = a.state_of_path()
+            }
+        }
+        .RunAway => {
+            let _ = world.modify_actor(id) { mut a =>
+                a.motion.path = WalkPath { nodes: found.nodes.clone() }
+                a.motion.wanted_distance = 0
+                a.motion.state = a.state_of_path()
+            }
+        }
+    }
+}
+
+priv fn Actor.state_of_path(actor: Actor) -> MovementState { if actor.motion.path.nodes.is_empty() { .NoMovement } else { .Moving } }
+
+priv fn World.accept_walk(mut world: World, id: ActorId, request: PathRequest, nodes: Vec<PathNode>) {
+    let .Some(actor) = world.actor(id) else { return }
+    let is_new = !nodes.is_empty() && !actor.motion.path.is_same(nodes)
+    if is_new { world.clear_path(id, false) }
+    let _ = world.modify_actor(id) { mut a =>
+        a.motion.distance = std.num.max(a.motion.circle_size, request.min_distance.to_i32())
+        if is_new {
+            a.motion.path = WalkPath { nodes: nodes.clone() }
+            // a new path of the same walk has a distance of at least the size of the actor, which nobody asked for
+            if request.kind == .WalkTo { a.motion.wanted_distance = request.min_distance }
+        }
+        a.motion.state = .Moving
+        if a.motion.path.nodes.is_empty() {
+            a.motion.state = .PathSearchFailed
+            a.motion.failed_destination = request.destination
+            if request.kind == .WalkToFromNewPath { a.motion.path_tries += 1 }
+        }
+    }
+}
+
+/// True if the actor is at the start of a path with these nodes. The marks of waypoints do not count.
+priv fn WalkPath.is_same(path: WalkPath, nodes: Vec<PathNode>) -> bool {
+    if path.step != 0 || path.nodes.len() != nodes.len() { return false }
+    for i in 0..nodes.len() {
+        if path.nodes[i].point != nodes[i].point || path.nodes[i].orientation != nodes[i].orientation { return false }
+    }
+    true
+}
+
+/// TrimStaleLeadingSteps: the actor may have walked on during the search. Leaves out the first nodes if they are behind it now.
+priv fn World.without_stale_nodes(world: World, id: ActorId, found: FoundPath) -> Vec<PathNode> {
+    let nodes = found.nodes
+    let .Some(actor) = world.actor(id) else { return nodes.clone() }
+    let at = actor.core.position
+    let .Some(index) = world.area_index_of(id) else { return nodes.clone() }
+    if at == found.request.source { return nodes.clone() }
+    let dropped: u64 = 0
+    while nodes.len() - dropped >= 2 {
+        let first = nodes[dropped].point
+        let second = nodes[dropped + 1].point
+        let there = first.sub(at)
+        let onward = second.sub(first)
+        let is_behind = there.x.to_i64() * onward.x.to_i64() + there.y.to_i64() * onward.y.to_i64() < 0
+        if !is_behind || !world.areas[index].terrain.can_walk(at, second, false, actor.motion.circle_size) { break }
+        dropped += 1
+    }
+    let left = nodes.slice(dropped, nodes.len())
+    if dropped != 0 { left[0].orientation = gemrb.geom.Orientation.facing(at, left[0].point) }
+    left
+}
+
+// steps
+
+/// What Map::UpdateScripts does for the movement of an actor in the frame `tick`.
+pub fn World.advance_actor(mut world: World, id: ActorId, tick: u32) {
+    let .Some(actor) = world.actor(id) else { return }
+    if actor.motion.backoff != 0 {
+        let is_over = actor.motion.backoff == 1 && actor.figure.walk_scale > 0
+        let _ = world.modify_actor(id) { mut a => a.motion.backoff -= 1 }
+        if is_over { world.renew_path(id) }
+        return
+    }
+    let is_held = world.is_immobile(actor) || actor.figure.walk_scale == 0 || actor.is_dead()
+    if !is_held && actor.base[gemrb.ie.IE_STATE_ID.to_u64()] & gemrb.ie.STATE_CANTMOVE == 0 { world.step(id, tick) }
+}
+
+/// NewPath: to the same destination, around those who are in the way now.
+priv fn World.renew_path(mut world: World, id: ActorId) {
+    let .Some(actor) = world.actor(id) else { return }
+    let motion = actor.motion
+    if motion.destination == actor.core.position { return }
+    if motion.path_tries > MAX_PATH_TRIES {
+        world.clear_path(id)
+        let _ = world.modify_actor(id) { mut a => a.motion.path_tries = 0 }
+        return
+    }
+    let goal = motion.destination
+    let distance = motion.distance.to_u32()
+    let flags = actor.core.flags
+    world.order_walk(id, goal, flags, distance, .WalkToFromNewPath)
+}
+
+/// DoStep
+priv fn World.step(mut world: World, id: ActorId, tick: u32) {
+    let .Some(before) = world.actor(id) else { return }
+    if !before.is_in_move() {
+        if before.motion.bumped { world.bump_back(id) }
+        return
+    }
+    if tick <= before.motion.step_start { return }
+    // until the answer comes, the actor follows the path that it has
+    if before.motion.state == .FindPathScheduled { if world.take_path(id) is .Some(found) { world.accept_path(id, found) } }
+    if !world.skip_reached_nodes(id) { return }
+
+    let .Some(index) = world.area_index_of(id) else { return }
+    let .Some(actor) = world.actor(id) else { return }
+    let motion = actor.motion
+    let node = motion.path.nodes[motion.path.step]
+    // the exact place, with the parts of a pixel that earlier frames have left
+    let x = actor.core.position.x.to_f32() + motion.step_fraction_x
+    let y = actor.core.position.y.to_f32() + motion.step_fraction_y
+    let factor = world.rules.step_time.to_f32() / actor.figure.walk_scale.to_f32()
+    let (dx, dy) = scale_step(node.point.x.to_f32() - x, node.point.y.to_f32() - y, factor)
+    let next = gemrb.geom.Point.new(std.f32.floor(x + dx).to_i32(), std.f32.floor(y + dy).to_i32())
+    let is_marked = actor.blocks_search_map()
+    let mark = MarkedActor { is_pc: actor.is_with_party(), position: next, tile: next.to_tile(), ..actor.marked() }
+    let _ = world.modify_actor(id) { mut a =>
+        a.motion.step_fraction_x = x + dx - next.x.to_f32()
+        a.motion.step_fraction_y = y + dy - next.y.to_f32()
+    }
+    if dx == 0.0 && dy == 0.0 {
+        world.clear_path(id)
+        let _ = world.modify_actor(id) { mut a => a.motion.path_abandoned = true }
+        return
+    }
+
+    if is_marked {
+        if !world.make_way(id, node.point, next, dx, dy) { return }
+        if world.areas[index].terrain.is_in_wall(next) && !world.is_in_cutscene() {
+            world.clear_path(id)
+            // actions that try again would never end
+            world.release_action(.Actor(id))
+            let _ = world.modify_actor(id) { mut a => a.motion.new_orientation = a.motion.orientation }
+            return
+        }
+        world.clear_mark_of(id)
+    }
+    let _ = world.modify_actor(id) { mut a =>
+        a.motion.stance = if a.core.flags & IF_RUNNING != 0 { RUNNING } else { WALKING }
+        a.core.position = next
+        a.motion.old_position = next
+        a.motion.orientation = node.orientation
+        a.motion.new_orientation = node.orientation
+        a.motion.step_start = tick
+    }
+    if is_marked { world.areas[index].terrain.paint_actor(mark) }
+    if next == node.point { let _ = world.pass_node(id) }
+}
+
+/// False if there is no path, or if the actor is at its end already.
+priv fn World.skip_reached_nodes(mut world: World, id: ActorId) -> bool {
+    loop {
+        let .Some(actor) = world.actor(id) else { return false }
+        let path = actor.motion.path
+        if path.nodes.is_empty() { return false }
+        if path.nodes[path.step].point != actor.core.position { return true }
+        if !world.pass_node(id) { return false }
+    }
+}
+
+/// AdvancePastReachedStep: false at the end of the path.
+priv fn World.pass_node(mut world: World, id: ActorId) -> bool {
+    let has_more = false
+    let is_searching = false
+    let _ = world.modify_actor(id) { mut a =>
+        a.motion.step_fraction_x = 0.0
+        a.motion.step_fraction_y = 0.0
+        a.motion.path.nodes[a.motion.path.step].waypoint = false
+        a.motion.path.step += 1
+        has_more = a.motion.path.step < a.motion.path.nodes.len()
+        is_searching = a.motion.state == .FindPathScheduled
+        // the walk goes on with the answer, so the request has to stay
+        if !has_more && is_searching { a.motion.path = WalkPath {} }
+    }
+    if has_more { return true }
+    if !is_searching { world.clear_path(id) }
+    let _ = world.modify_actor(id) { mut a =>
+        a.motion.new_orientation = a.motion.orientation
+        a.motion.distance = a.motion.circle_size
+    }
+    false
+}
+
+/// Only if all four pixels around the exact place are in a wall. One of them alone can be on the other side of an edge.
+priv fn Terrain.is_in_wall(terrain: Terrain, p: gemrb.geom.Point) -> bool {
+    for y in p.y..=p.y + 1 {
+        for x in p.x..=p.x + 1 {
+            if terrain.blocked(gemrb.geom.Point.new(x, y).to_tile()) & PathMapFlags.SIDEWALL == 0 { return false }
+        }
+    }
+    true
+}
+
+/// Pushes aside who stands at the next place. False if the actor cannot go on: it gives up near its goal, or else waits.
+priv fn World.make_way(mut world: World, id: ActorId, node: gemrb.geom.Point, next: gemrb.geom.Point, dx: f32, dy: f32) -> bool {
+    let .Some(actor) = world.actor(id) else { return false }
+    let .Some(area) = actor.core.area else { return false }
+    let .Some(other_id) = world.actor_at(area, next, GA_NO_DEAD | GA_NO_UNSCHEDULED | GA_NO_SELF, .Some(id)) else { return true }
+    let .Some(other) = world.actor(other_id) else { return true }
+    if !other.blocks_search_map() { return true }
+
+    let motion = actor.motion
+    let at = actor.core.position
+    // never outside of the distance that was asked for, or the action would give up too
+    let is_in_range = motion.wanted_distance == 0 || gemrb.geom.distance(motion.destination, at) <= motion.wanted_distance
+    let is_near = actor.distance_from(node).to_f32() <= foot_towards(at, node)
+    if motion.path.nodes.len() == 1 && is_in_range && is_near {
+        world.clear_path(id)
+        let _ = world.modify_actor(id) { mut a =>
+            a.motion.new_orientation = a.motion.orientation
+            a.motion.path_abandoned = true
+        }
+        return false
+    }
+    if world.is_target(actor, GA_CAN_BUMP, .None) && world.is_target(other, GA_ONLY_BUMPABLE, .None) {
+        world.bump_away(other_id, id, dx, dy)
+        return true
+    }
+    world.back_off(id)
+    false
+}
+
+/// Waits for a random time before looking for another way.
+priv fn World.back_off(mut world: World, id: ActorId) {
+    let .Some(actor) = world.actor(id) else { return }
+    let ticks = if actor.core.flags & IF_RUNNING != 0 {
+        world.draw(MAX_PATH_TRIES * 2 / 3, MAX_PATH_TRIES * 4 / 3)
+    } else {
+        world.draw(MAX_PATH_TRIES, MAX_PATH_TRIES * 2)
+    }
+    let _ = world.modify_actor(id) { mut a =>
+        a.motion.stance = READY
+        a.motion.backoff = ticks
+    }
+}
+
+// stepping aside
+
+/// The actor makes way for `bumper`, who walks in the direction of `dx` and `dy`.
+priv fn World.bump_away(mut world: World, id: ActorId, bumper: ActorId, dx: f32, dy: f32) {
+    world.clear_mark_of(id)
+    let _ = world.modify_actor(id) { mut a =>
+        if !a.motion.bumped { a.motion.old_position = a.core.position }
+        a.motion.bumped = true
+        a.motion.bump_back_tries = 0
+    }
+    let .Some(index) = world.area_index_of(id) else { return }
+    let .Some(actor) = world.actor(id) else { return }
+    let .Some(other) = world.actor(bumper) else { return }
+    let from = actor.core.position.to_tile()
+    let is_marked = actor.blocks_search_map()
+    let to = if world.areas[index].terrain.bump_spot(actor, other, dx, dy) is .Some(spot) {
+        spot
+    } else {
+        world.areas[index].terrain.adjust_position(from, mut world.rng, radius: gemrb.geom.Size { w: 1, h: 1 }).center()
+    }
+    let _ = world.modify_actor(id) { mut a => a.core.position = to }
+    if is_marked { world.mark_actor(id) }
+}
+
+/// FindBumpSpot: the nearest free tile that is not in the way of the other one, if possible not ahead of it and on the same side.
+priv fn Terrain.bump_spot(terrain: Terrain, actor: Actor, bumper: Actor, dx: f32, dy: f32) -> Option<gemrb.geom.Point> {
+    // all of this is in tiles
+    let hx = dx / 16.0
+    let hy = dy / 12.0
+    let length = std.f32.hypot(hx, hy)
+    if length == 0.0 { return .None }
+    hx /= length
+    hy /= length
+    let at = actor.core.position
+    let size = actor.motion.circle_size
+    let off = at.sub(bumper.core.position)
+    let side = hx * (off.y.to_f32() / 12.0) - hy * (off.x.to_f32() / 16.0)
+    let tile = at.to_tile()
+    let best: Option<gemrb.geom.Point> = .None
+    let best_score: f32 = 0.0
+    for sy in -BUMP_REACH..=BUMP_REACH {
+        for sx in -BUMP_REACH..=BUMP_REACH {
+            if sx == 0 && sy == 0 { continue }
+            let near = gemrb.geom.Tile { x: tile.x + sx, y: tile.y + sy }
+            let spot = near.center()
+            if terrain.blocked_around(near, size) & PathMapFlags.PASSABLE == 0 || !actor.is_clear_of(bumper, spot) { continue }
+            if !terrain.can_walk(at, spot, false, size) { continue }
+            let x = sx.to_f32()
+            let y = sy.to_f32()
+            let score = std.f32.hypot(x, y) + std.num.max(x * hx + y * hy, 0.0)
+            if (hx * y - hy * x) * side < 0.0 { score += 0.25 }
+            if best.is_none() || score < best_score {
+                best = .Some(spot)
+                best_score = score
+            }
+        }
+    }
+    best
+}
+
+/// IsOutOfTheWayOf: at this place, the actor is beside the rest of the path and the destination of the other one.
+priv fn Actor.is_clear_of(actor: Actor, bumper: Actor, spot: gemrb.geom.Point) -> bool {
+    let clearance = std.num.max(1, actor.motion.circle_size - 1).to_f32()
+    let path = bumper.motion.path
+    let from = bumper.core.position
+    for i in path.step..path.nodes.len() {
+        let to = path.nodes[i].point
+        if tiles_to_segment(spot, from, to) <= clearance { return false }
+        from = to
+    }
+    tiles_to_segment(spot, bumper.motion.destination, bumper.motion.destination) > clearance
+}
+
+/// TileDistanceToSegment
+priv fn tiles_to_segment(p: gemrb.geom.Point, a: gemrb.geom.Point, b: gemrb.geom.Point) -> f32 {
+    let px = p.x.to_f32() / 16.0
+    let py = p.y.to_f32() / 12.0
+    let ax = a.x.to_f32() / 16.0
+    let ay = a.y.to_f32() / 12.0
+    let abx = b.x.to_f32() / 16.0 - ax
+    let aby = b.y.to_f32() / 12.0 - ay
+    let squared = abx * abx + aby * aby
+    let t: f32 = if squared > 0.0 { std.num.clamp(((px - ax) * abx + (py - ay) * aby) / squared, 0.0, 1.0) } else { 0.0 }
+    std.f32.hypot(px - (ax + t * abx), py - (ay + t * aby))
+}
+
+/// Back to the old place if it is free. The party and its friends give up after some tries.
+priv fn World.bump_back(mut world: World, id: ActorId) {
+    world.clear_mark_of(id)
+    let .Some(index) = world.area_index_of(id) else { return }
+    let .Some(actor) = world.actor(id) else { return }
+    let old = actor.motion.old_position
+    // C++ also looks for a tile with the marks of a PC and an NPC, which no tile has
+    if world.areas[index].terrain.blocked(old.to_tile()) & PathMapFlags.PASSABLE != 0 {
+        let _ = world.modify_actor(id) { mut a =>
+            a.motion.bumped = false
+            a.motion.bump_back_tries = 0
+        }
+        world.move_to(id, old)
+        return
+    }
+
+    world.mark_actor(id)
+    let stays = false
+    let _ = world.modify_actor(id) { mut a =>
+        if a.stat(gemrb.ie.IE_EA) >= gemrb.ie.EA_GOODCUTOFF { return }
+        a.motion.bump_back_tries += 1
+        let reach = a.motion.circle_size * 32
+        let near = (reach * reach).to_u32()
+        let at = a.core.position
+        if a.motion.bump_back_tries <= MAX_BUMP_BACK_TRIES || gemrb.geom.squared_distance(at, old) >= near { return }
+        a.motion.old_position = at
+        a.motion.bumped = false
+        a.motion.bump_back_tries = 0
+        stays = gemrb.geom.squared_distance(at, a.motion.destination) < near
+    }
+    if stays { world.clear_path(id) }
+}

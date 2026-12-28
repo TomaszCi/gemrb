@@ -26,7 +26,7 @@ The world SHALL report messages, sounds, songs, windows and changes for the GUI 
 #### Scenario: T563 Events of a tick
 - **GIVEN** a world with an empty list
 - **WHEN** a Blood test opens a locked door, unlocks it with its key and opens it again
-- **THEN** the list has the message about the lock, then the one about the key, then the sound of the door with its place, and taking the events leaves the list empty
+- **THEN** the list has the message about the lock and the sound of a door that does not open, with its place, then for the key the sounds of the lock and of the door, both with the place of the door, and the refresh of the target, but no message about the key, and taking the events leaves the list empty
 - **AND** the world works without audio, window and GUI scripts
 
 ### Requirement: R230 Services for effects and scripts

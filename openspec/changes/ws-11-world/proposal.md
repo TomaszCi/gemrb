@@ -34,6 +34,7 @@ A result that differs and is not on this list is a defect of the port.
 | D839 | smoke without an animation clears all travel flags except the one for smoke | clears only the flag for smoke |
 | D840 | a wild surge that rolls again fires nothing if the target is a place | fires the new spell at the place |
 | D841 | with `SaveAsOriginal` 0, the flags of the doors of IWD2 are not converted on loading | always converts them |
+| D842 | an actor that a door pushes away keeps its old tile until it moves again: its mark comes back there when a neighbour leaves (the vectors of the doors of IWD2 show it, its own line in known_differences_world.txt is to confirm) | its mark comes back where it stands |
 
 ## Out of scope
 

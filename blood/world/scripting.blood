@@ -1,0 +1,408 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+/// The scripts, actions, triggers and timers of everything that can have them: Scriptable of C++.
+namespace gemrb.world
+
+/// The action comes from an ActionOverride.
+pub const ACF_OVERRIDE: u32 = 1
+
+/// Actions that get the slot of the script as their first number.
+pub const AF_SCRIPTLEVEL: u32 = 64
+/// Actions that run at once, in a dialog and outside of it.
+pub const AF_DLG_INSTANT: u32 = 4096
+pub const AF_SCR_INSTANT: u32 = 8192
+pub const AF_IWD2_OVERRIDE: u32 = 16384
+
+/// The object of such a trigger is kept as the last one.
+pub const TF_SAVED: u32 = 2
+
+pub const DF_IN_DIALOG: u32 = 1
+pub const DF_POSTPONE_SCRIPTS: u32 = 256
+pub const SCREEN_CUTSCENE: u32 = 4
+pub const CS_PARTY_AI: u32 = 1
+pub const EF_PORTRAIT: u32 = 4
+
+/// The number of ClearActions(), the same in all games.
+const CLEAR_ACTIONS: u16 = 133
+
+/// Each script runs once in so many ticks.
+const SCRIPT_INTERVAL: u32 = 16
+
+/// In feet: who hears of a trigger for all.
+const TRIGGER_RADIUS: u32 = 15
+
+/// A script changes the marks of a creature that cannot be selected at all.
+const NEVER_SELECTED: u16 = 0x80
+
+/// disarmTrap of an actor who disarms nothing.
+const NO_TRAP: u32 = 0xFFFFFFFF
+
+/// Which actions stay, by the numbers of C++ (0 to 4).
+@derive(Copy, Eq, Show)
+pub enum KeptActions {
+    None
+    /// Those of an ActionOverride.
+    Overrides
+    /// Those with AF_IWD2_OVERRIDE.
+    DialogOverrides
+    /// The running one, if nothing may interrupt it.
+    Uninterruptible
+    /// None, but the actor keeps its projectile.
+    Projectile
+}
+
+/// False, without a call, if the object is gone.
+pub fn World.modify_core(mut world: World, who: ScriptableRef, f: |mut ScriptCore| -> ()) -> bool {
+    match who {
+        .Actor(id) => { return world.modify_actor(id) { mut a => f(mut a.core) } }
+        .Game => {
+            f(mut world.game.core)
+            return true
+        }
+        .Area(id) => {
+            let .Some(index) = world.find_area(id) else { return false }
+            f(mut world.areas[index].core)
+            return true
+        }
+        .Door(id) => {
+            let .Some(index) = world.find_area(id.area) else { return false }
+            let .Some(place) = world.areas[index].doors.find_index { door => door.core.id == id.id } else { return false }
+            f(mut world.areas[index].doors[place].core)
+            return true
+        }
+        .Container(id) => {
+            let .Some(index) = world.find_area(id.area) else { return false }
+            let .Some(place) = world.areas[index].containers.find_index { container => container.core.id == id.id } else { return false }
+            f(mut world.areas[index].containers[place].core)
+            return true
+        }
+        .Region(id) => {
+            let .Some(index) = world.find_area(id.area) else { return false }
+            let .Some(place) = world.areas[index].regions.find_index { entry => entry.core.id == id.id } else { return false }
+            f(mut world.areas[index].regions[place].core)
+            return true
+        }
+    }
+}
+
+// ticks
+
+/// Update: one tick of the scripts and actions.
+pub fn World.update_scriptable(mut world: World, who: ScriptableRef) needs { Scripts } {
+    let is_free = false
+    let _ = world.modify_core(who) { mut core =>
+        core.ticks = core.ticks.wrapping_add(1)
+        core.adjusted_ticks = core.adjusted_ticks.wrapping_add(1)
+        core.aura_ticks = core.aura_ticks.saturating_sub(1)
+        if core.unselectable_ticks != 0 {
+            core.unselectable_ticks -= 1
+            is_free = core.unselectable_ticks == 0
+            if is_free { core.unselectable_kind = 0 }
+        }
+    }
+    if is_free { if who is .Actor(id) { world.select_again(id) } }
+    world.tick_scripts(who)
+    world.process_actions(who)
+    let _ = world.modify_core(who) { mut core => core.spell.interrupted = false }
+}
+
+/// A member of the party can be selected again, and is.
+priv fn World.select_again(mut world: World, id: ActorId) {
+    let .Some(actor) = world.actor(id) else { return }
+    if actor.party_slot == 0 { return }
+    if actor.motion.selected != 1 && world.is_target(actor, GA_SELECT | GA_NO_DEAD, .None) {
+        world.game.selected.push(id)
+        let _ = world.modify_actor(id) { mut a => if a.motion.selected != NEVER_SELECTED { a.motion.selected = 1 } }
+    }
+    world.report(.Refresh(EF_PORTRAIT))
+}
+
+/// TickScripting
+priv fn World.tick_scripts(mut world: World, who: ScriptableRef) needs { Scripts } {
+    let .Some(core) = world.core(who) else { return }
+    let is_new_area = who is .Area(_) && core.ticks <= 1
+    if core.ticks % SCRIPT_INTERVAL != core.id % SCRIPT_INTERVAL && !is_new_area { return }
+    // the dead get one more chance
+    if core.flags & (IF_REALLYDIED | IF_JUSTDIED) == IF_REALLYDIED { return }
+
+    let is_explored = world.is_place_explored(who)
+    let is_due = core.current.action.is_none() || core.trigger_countdown > 0 || core.idle_ticks > 15 || core.flags & IF_FORCEUPDATE != 0 ||
+        (is_explored && world.control.viewport.contains(core.position))
+    let is_asleep = false
+    if who is .Actor(id) {
+        let .Some(actor) = world.actor(id) else { return }
+        is_asleep = !world.runs_unseen(actor) && !(is_explored && actor.figure.bounds.intersects(world.control.viewport))
+        if actor.stat(gemrb.ie.IE_STATE_ID) & gemrb.ie.STATE_CHARMED != 0 && core.idle_ticks < 5 { is_due = false }
+    }
+    let _ = world.modify_core(who) { mut core =>
+        core.script_ticks = core.script_ticks.wrapping_add(1)
+        core.flags &= ~IF_FORCEUPDATE
+        if is_asleep { return }
+        if !is_due {
+            core.idle_ticks += 1
+            return
+        }
+        if !core.triggers.is_empty() { core.trigger_countdown = 5 }
+        core.idle_ticks = 0
+        core.flags &= ~IF_JUSTDIED
+        core.trigger_countdown = core.trigger_countdown.saturating_sub(1)
+    }
+    if is_due && !is_asleep { world.run_scripts(who) }
+}
+
+/// Without an area, everything is. One corner of an actor is enough, as it can be larger than a tile of the fog.
+priv fn World.is_place_explored(world: World, who: ScriptableRef) -> bool {
+    let .Some(core) = world.core(who) else { return false }
+    let .Some(id) = core.area else { return true }
+    let .Some(area) = world.area(id) else { return true }
+    if who is .Actor(actor_id) {
+        let .Some(actor) = world.actor(actor_id) else { return false }
+        let box = actor.figure.bounds
+        let end = box.maximum()
+        for x in [box.x, end.x] { for y in [box.y, end.y] { if area.is_explored(gemrb.geom.Point.new(x, y)) { return true } } }
+        return false
+    }
+    area.is_explored(core.position)
+}
+
+/// Neutral actors do nothing until somebody sees them, but not in all games.
+priv fn World.runs_unseen(world: World, actor: Actor) -> bool {
+    let allegiance = actor.stat(gemrb.ie.IE_EA)
+    world.rules.has(gemrb.ie.GFFlags.START_ACTIVE) || allegiance <= gemrb.ie.EA_CONTROLLABLE || allegiance >= gemrb.ie.EA_EVILCUTOFF ||
+        actor.stat(gemrb.ie.IE_MC_FLAGS) & gemrb.ie.MC_IGNORE_INHIBIT_AI != 0 || actor.stat(gemrb.ie.IE_ENABLEOFFSCREENAI) != 0
+}
+
+/// ExecuteScript
+priv fn World.run_scripts(mut world: World, who: ScriptableRef) needs { Scripts } {
+    if !world.may_run_scripts(who) { return }
+    let .Some(core) = world.core(who) else { return }
+    let slots = core.scripts.len()
+    // without its AI, the party has only the scripts of an override
+    if who is .Actor(id) {
+        if world.actor(id) is .Some(actor) { if actor.party_slot != 0 && world.game.control_status & CS_PARTY_AI == 0 { slots = 1 } }
+    }
+    let changed = false
+    let continuing = false
+    let done = false
+    for slot in 0..slots {
+        let _ = world.modify_core(who) { mut core => core.script_level = slot.to_i32() }
+        // a script can remove its owner
+        let .Some(now) = world.core(who) else { return }
+        if now.scripts[slot].is_empty() { continue }
+        match Scripts.run(mut world, who, slot, continuing) {
+            .Unmatched => {}
+            .Continues => {
+                changed = true
+                continuing = true
+            }
+            .Ended => {
+                changed = true
+                done = true
+            }
+            .Stopped => done = true,
+        }
+        if done { break }
+    }
+    if !done { let _ = world.modify_core(who) { mut core => core.script_level = slots.to_i32() } }
+    if changed { world.clear_triggers(who) }
+}
+
+priv fn World.may_run_scripts(world: World, who: ScriptableRef) -> bool {
+    let .Some(core) = world.core(who) else { return false }
+    let is_area = who is .Area(_)
+    let in_cutscenes = world.rules.has(gemrb.ie.GFFlags.CUTSCENE_AREASCRIPTS)
+    if world.control.screen_flags & SCREEN_CUTSCENE != 0 {
+        let is_trap = if who is .Region(id) { if world.region(id) is .Some(entry) { entry.kind == .Trap } else { false } } else { false }
+        if !in_cutscenes || !(is_area || is_trap) { return false }
+    }
+
+    let is_busy = core.current.action.is_some() || !core.actions.is_empty()
+    if core.flags & IF_NOINT != 0 && is_busy || !core.current.interruptible { return false }
+    if core.current.action is .Some(action) { if action.flags & ACF_OVERRIDE != 0 { return false } }
+
+    let ignores_dialogs = false
+    // his quests go on while he cannot be selected
+    let is_edwin = false
+    if who is .Actor(id) {
+        let .Some(actor) = world.actor(id) else { return false }
+        if actor.stat(gemrb.ie.IE_CASTERHOLD) != 0 || actor.stat(gemrb.ie.IE_SUMMONDISABLE) != 0 { return false }
+        ignores_dialogs = actor.stat(gemrb.ie.IE_IGNOREDIALOGPAUSE) != 0
+        is_edwin = actor.party_slot != 0 && actor.short_name == "Edwin"
+    }
+    if core.unselectable_ticks != 0 && core.unselectable_kind & 1 == 0 && !is_edwin { return false }
+    // the last actions of a dialog are still to come
+    if is_area && !in_cutscenes && world.control.dialog_flags & DF_POSTPONE_SCRIPTS != 0 { return false }
+    world.control.dialog_flags & DF_IN_DIALOG == 0 || ignores_dialogs || !world.control.talking.contains(core.id)
+}
+
+// actions
+
+priv fn World.has_action_flag(world: World, action: Action, flag: u32) -> bool {
+    (world.rules.action_flags.get(action.id.to_u64()) ?? 0) & flag != 0
+}
+
+/// An instant action runs inside of the call if the object has nothing else to do.
+pub fn World.add_action(mut world: World, who: ScriptableRef, move action: Action) needs { Scripts } {
+    let starts_active = world.rules.has(gemrb.ie.GFFlags.START_ACTIVE)
+    let tells_level = world.has_action_flag(action, AF_SCRIPTLEVEL)
+    let is_instant = world.has_action_flag(action, if world.control.dialog_flags & DF_IN_DIALOG != 0 { AF_DLG_INSTANT } else { AF_SCR_INSTANT })
+    let passes_overrides = world.rules.has(gemrb.ie.GFFlags.RULES_3ED)
+    let runs_now = false
+    let _ = world.modify_core(who) { mut core =>
+        core.flags |= IF_ACTIVE
+        if starts_active { core.flags &= ~IF_IDLE }
+        if tells_level { action.int0 = core.script_level }
+        let is_next = core.actions.is_empty() || (passes_overrides && core.actions[0].objects[0].is_some())
+        runs_now = is_instant && is_next && core.current.action.is_none() && core.area.is_some()
+        if runs_now { core.current.action = .Some(action.clone()) } else { core.actions.push(action.clone()) }
+    }
+    if runs_now { Scripts.execute(mut world, who, action) }
+}
+
+pub fn World.add_action_in_front(mut world: World, who: ScriptableRef, move action: Action) {
+    let _ = world.modify_core(who) { mut core =>
+        core.flags |= IF_ACTIVE
+        core.actions.insert(0, action.clone()) ?? ()
+    }
+}
+
+/// Runs actions until one of them takes time.
+pub fn World.process_actions(mut world: World, who: ScriptableRef) needs { Scripts } {
+    let is_waiting = false
+    let _ = world.modify_core(who) { mut core =>
+        core.wait = core.wait.saturating_sub(1)
+        is_waiting = core.wait != 0
+    }
+    if is_waiting { return }
+    loop {
+        let next: Option<Action> = .None
+        let _ = world.modify_core(who) { mut core =>
+            core.current.interruptible = true
+            if core.current.action.is_some() { core.current.ticks += 1 } else { core.current.action = core.actions.try_remove(0) }
+            next = core.current.action.clone()
+        }
+        let .Some(action) = next else {
+            world.clear_actions(who, .Projectile)
+            return
+        }
+        Scripts.execute(mut world, who, action)
+        let .Some(core) = world.core(who) else { return }
+        if core.wait != 0 || core.current.action.is_some() || world.game.timer.is_fading() { return }
+        if who is .Actor(id) { if world.actor(id) is .Some(actor) { if actor.is_in_move() { return } } }
+    }
+}
+
+/// ReleaseCurrentAction: the action is done.
+pub fn World.release_action(mut world: World, who: ScriptableRef) {
+    let _ = world.modify_core(who) { mut core => core.current = CurrentAction {} }
+    if who is .Actor(id) { let _ = world.modify_actor(id) { mut a => a.disarming = NO_TRAP } }
+}
+
+/// If the running action stays, its target and its wait do too.
+pub fn World.clear_actions(mut world: World, who: ScriptableRef, kept: KeptActions = .None) {
+    let .Some(core) = world.core(who) else { return }
+    // PST clears its queue in the middle of a cutscene, which has to go on
+    let ends_itself = world.rules.has(gemrb.ie.GFFlags.PST_STATE_FLAGS) &&
+        (if core.current.action is .Some(action) { action.id == CLEAR_ACTIONS } else { false })
+    let stays = !ends_itself && (if kept == .Uninterruptible {
+        !core.current.interruptible || core.flags & IF_NOINT != 0
+    } else if core.current.action is .Some(action) {
+        world.is_kept_action(action, kept)
+    } else {
+        false
+    })
+    if !ends_itself {
+        let left = [action.clone() for action in core.actions if world.is_kept_action(action, kept)]
+        let _ = world.modify_core(who) { mut core => core.actions = left.clone() }
+    }
+    if stays { return }
+
+    world.release_action(who)
+    let is_actor = who is .Actor(_)
+    let _ = world.modify_core(who) { mut core =>
+        core.wait = 0
+        core.last.target = 0
+        core.last.target_position = gemrb.geom.Point.new(-1, -1)
+        core.last.spell_target = 0
+        core.flags = if is_actor { core.flags & ~IF_NOINT } else { core.flags | IF_NOINT }
+    }
+    if kept != .Projectile { if who is .Actor(id) { let _ = world.modify_actor(id) { mut a => a.attack_projectile = .None } } }
+}
+
+/// The kinds that can stay in the queue.
+priv fn World.is_kept_action(world: World, action: Action, kept: KeptActions) -> bool {
+    match kept {
+        .Overrides => action.flags & ACF_OVERRIDE != 0,
+        .DialogOverrides => world.has_action_flag(action, AF_IWD2_OVERRIDE),
+        .None | .Uninterruptible | .Projectile => false,
+    }
+}
+
+/// Also ends the walk of an actor, whatever stays.
+pub fn World.stop(mut world: World, who: ScriptableRef, kept: KeptActions = .None) {
+    world.clear_actions(who, kept)
+    if who is .Actor(id) { world.clear_path(id) }
+}
+
+// triggers
+
+/// The object of the trigger does not have to exist.
+pub fn World.add_trigger(mut world: World, who: ScriptableRef, entry: TriggerEntry) {
+    let is_saved = (world.rules.trigger_flags.get(entry.id.to_u64()) ?? 0) & TF_SAVED != 0
+    let _ = world.modify_core(who) { mut core =>
+        core.triggers.push(entry)
+        core.flags |= IF_FORCEUPDATE
+        if is_saved { core.last.trigger = entry.parameter1 }
+    }
+}
+
+pub fn World.clear_triggers(mut world: World, who: ScriptableRef) { let _ = world.modify_core(who) { mut core => core.triggers.clear() } }
+
+/// Parameter 0 is any.
+pub fn World.matches_trigger(world: World, who: ScriptableRef, id: u16, parameter: u32 = 0) -> bool {
+    let .Some(core) = world.core(who) else { return false }
+    core.triggers.any { entry => entry.id == id && (parameter == 0 || entry.parameter1 == parameter) }
+}
+
+/// The first one with none of these flags.
+pub fn World.matching_trigger(world: World, who: ScriptableRef, id: u16, without_flags: u32 = 0) -> Option<TriggerEntry> {
+    let .Some(core) = world.core(who) else { return .None }
+    for entry in core.triggers { if entry.id == id && entry.flags & without_flags == 0 { return .Some(entry) } }
+    .None
+}
+
+/// To everything near, the object itself and its area. `more_flags`: GA_* that the actors must match.
+pub fn World.send_trigger_to_all(mut world: World, who: ScriptableRef, entry: TriggerEntry, more_flags: u32 = 0) {
+    let .Some(core) = world.core(who) else { return }
+    let .Some(area) = core.area else { return }
+    let at = core.position
+    let others = world.objects_near(area, at, TRIGGER_RADIUS)
+    for id in world.actors_near(area, at, GA_NO_DEAD | GA_NO_UNSCHEDULED | more_flags, TRIGGER_RADIUS) { world.add_trigger(.Actor(id), entry) }
+    for other in others { world.add_trigger(other, entry) }
+    world.add_trigger(.Area(area), entry)
+}
+
+// timers
+
+/// A timer that runs already starts again.
+@overflow(wrap)
+pub fn World.start_timer(mut world: World, who: ScriptableRef, id: u32, seconds: u32) {
+    let end = world.game.time + seconds * TICKS_PER_SECOND
+    let _ = world.modify_core(who) { mut core => core.timers.insert(id, end) }
+}
+
+pub fn World.timer_active(world: World, who: ScriptableRef, id: u32) -> bool {
+    let .Some(core) = world.core(who) else { return false }
+    if core.timers.get_cloned(id) is .Some(end) { end > world.game.time } else { false }
+}
+
+/// True only once, as it removes the timer.
+pub fn World.timer_expired(mut world: World, who: ScriptableRef, id: u32) -> bool {
+    let .Some(core) = world.core(who) else { return false }
+    let .Some(end) = core.timers.get_cloned(id) else { return false }
+    if end > world.game.time { return false }
+    let _ = world.modify_core(who) { mut core => let _ = core.timers.remove(id) }
+    true
+}

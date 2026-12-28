@@ -391,3 +391,148 @@ fn path_line(path: [PathNode]) -> str {
     }
     if text.is_empty() { "-" } else { text }
 }
+
+// The port of gemrb/tests/core/TestGameMap.h: a world whose area is a drawing, with a creature for each actor of it.
+
+/// A drawing in a world. The actors are in reading order, as in `drawing.actors`.
+struct LiveMap {
+    world: World
+    area: AreaId
+    drawing: DrawnMap
+    actors: Vec<ActorId> = []
+}
+
+fn live_map(rows: [str], mode: PathMode = .Immediate, seed: u64 = 585) -> LiveMap fails { BadDrawing, NotFound } {
+    let world = World.new(Rules.new(), seed)
+    world.paths.mode = mode
+    // no area of the game yet, but it is replaced at once
+    let live = LiveMap { world, area: AreaId { id: 0 }, drawing: draw_map(rows, false)? }
+    live.redraw(rows)?
+    live
+}
+
+/// Another drawing in the same world. The old area is gone, and the numbers of objects go on.
+fn LiveMap.redraw(mut live: LiveMap, rows: [str]) fails { BadDrawing, NotFound } {
+    let _ = live.world.remove_area(live.area)
+    live.drawing = draw_map(rows, false)?
+    live.area = live.world.add_area(gemrb.strings.ResRef.new(""))
+    let index = live.index()?
+    live.world.areas[index].terrain = live.drawing.terrain.clone()
+    live.actors = []
+    let drawn = live.drawing.actors.clone()
+    for actor in drawn { let _ = live.spawn(actor.circle_size, actor.mark == PathMapFlags.PC, actor.tile.center())? }
+}
+
+fn LiveMap.index(live: LiveMap) -> u64 fails { NotFound } {
+    let id = live.area.id
+    live.world.areas.find_index({ area => area.core.id == id }).get()?
+}
+
+/// SpawnActor: size 1 is the rabbit of the demo, size 2 its protagon, and the others are protagons with a larger figure.
+/// Who is in the party has nothing to do with the allegiance, which is that of the file.
+fn LiveMap.spawn(mut live: LiveMap, circle_size: i32, in_party: bool, place: gemrb.geom.Point) -> ActorId fails { NotFound } {
+    let id = live.world.add_actor()
+    live.world.move_actor(id, .Some(live.area))?
+    let rabbit = circle_size == 1
+    let animation: u32 = if rabbit { 0xd000 } else if circle_size == 2 { 0xc800 } else { 0x9000 + circle_size.to_u32() }
+    let _ = live.world.modify_actor(id) { mut a =>
+        a.motion.circle_size = circle_size
+        a.motion.stance = STANDING
+        a.party_slot = if in_party { 1 } else { 0 }
+        a.schedule = 0xFFFFFFFF
+        a.core.flags |= IF_ACTIVE
+        if !rabbit { a.core.scripts[4] = gemrb.strings.ResRef.new("dplayer3") }
+    }
+    live.set_stat(id, gemrb.ie.IE_ANIMATION_ID, animation)
+    live.set_stat(id, gemrb.ie.IE_EA, if rabbit { gemrb.ie.EA_NEUTRAL } else { gemrb.ie.EA_PC })
+    live.set_stat(id, gemrb.ie.IE_MOVEMENTRATE, if rabbit { 5 } else { 10 })
+    live.set_speed(id)
+    live.world.set_position(id, place, false)
+    live.actors.push(id)
+    id
+}
+
+/// IE_ANI_AWAKE
+const STANDING: u8 = 1
+
+/// SetBase
+fn LiveMap.set_stat(mut live: LiveMap, id: ActorId, stat: u32, value: u32) {
+    let _ = live.world.modify_actor(id) { mut a =>
+        a.base[stat.to_u64()] = value
+        a.modified[stat.to_u64()] = value
+    }
+}
+
+/// CalculateSpeedFromRate, which stage 6 brings, for someone who carries little.
+fn LiveMap.set_speed(mut live: LiveMap, id: ActorId) {
+    let _ = live.world.modify_actor(id) { mut a =>
+        let rate = a.modified[gemrb.ie.IE_MOVEMENTRATE.to_u64()].to_i32()
+        a.figure.walk_scale = if rate == 0 { 0 } else { 1500 / rate }
+    }
+}
+
+fn LiveMap.actor(live: LiveMap, id: ActorId) -> view Actor fails { NotFound } { live.world.actor(id).get()? }
+
+fn LiveMap.place(live: LiveMap, id: ActorId) -> gemrb.geom.Point fails { NotFound } { live.actor(id)?.core.position }
+
+fn LiveMap.is_in_move(live: LiveMap, id: ActorId) -> bool fails { NotFound } { live.actor(id)?.is_in_move() }
+
+fn LiveMap.has_path(live: LiveMap, id: ActorId) -> bool fails { NotFound } { !live.actor(id)?.motion.path.nodes.is_empty() }
+
+/// As it is now, with the marks of the actors.
+fn LiveMap.terrain(live: LiveMap) -> Terrain fails { NotFound } { live.world.areas[live.index()?].terrain.clone() }
+
+/// StateAt: the actors on the tile, as a search counts them.
+fn LiveMap.state_at(live: LiveMap, p: gemrb.geom.Point) -> u8 { actors_at(live.world.traversability(live.area), p) }
+
+/// The drawing with the marks that the actors have now.
+fn LiveMap.now(live: LiveMap) -> DrawnMap fails { NotFound } {
+    DrawnMap { terrain: live.terrain()?, start: live.drawing.start, end: live.drawing.end }
+}
+
+/// TestGameLoop::RunFrame, with those parts of the tick of an area that move actors. Stage 13 has the whole tick.
+fn LiveMap.run_frame(mut live: LiveMap) needs { Scripts } fails { NotFound } {
+    live.world.game.core.ticks += 1
+    let tick = live.world.game.core.ticks
+    // from top to bottom, and nobody moves in an area without a member of the party
+    let order: Vec<(i32, ActorId)> = []
+    let has_party = false
+    for id in live.world.area(live.area).get()?.actors {
+        let who = live.actor(id)?
+        order.push((who.core.position.y, id))
+        if who.party_slot != 0 { has_party = true }
+    }
+    if has_party {
+        order.sort_by_key { entry => entry.0 }
+        for entry in order {
+            let id = entry.1
+            live.world.update_scriptable(.Actor(id))
+            // PlayWalkSound of stage 11: only the figure of the protagon has steps in walksnd.2da of the demo
+            let steps = live.actor(id)?
+            if steps.motion.stance == WALKING && steps.motion.circle_size == 2 { let _ = live.world.rng.next() }
+            live.set_speed(id)
+            live.world.advance_actor(id, tick)
+        }
+    }
+    live.world.search_paths(tick)
+    live.world.game.time = 1
+}
+
+/// StoodClearOfWalls: the place is in a wall only if all four pixels around it are. Gives the place, or .None.
+fn wall_around(terrain: Terrain, p: gemrb.geom.Point) -> Option<str> {
+    for (x, y) in [(0i32, 0i32), (1i32, 0i32), (0i32, 1i32), (1i32, 1i32)] {
+        if terrain.blocked(gemrb.geom.Point.new(p.x + x, p.y + y).to_tile()) & PathMapFlags.SIDEWALL == 0 { return .None }
+    }
+    .Some("${p.x},${p.y} is inside a wall")
+}
+
+/// WalkUntilStopped: the number of frames, or the budget.
+fn LiveMap.walk_until_stopped(mut live: LiveMap, id: ActorId, budget: u32 = 200) -> u32 needs { Scripts, std.test.Asserts } fails { NotFound } {
+    let frames: u32 = 0
+    while frames < budget && live.is_in_move(id)? {
+        live.run_frame()?
+        assert wall_around(live.terrain()?, live.place(id)?) == .None
+        frames += 1
+    }
+    frames
+}

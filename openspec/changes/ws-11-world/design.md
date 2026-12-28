@@ -67,7 +67,7 @@ Everything of the files named in `migration/blood/ws-11-world.md` is ported in t
 | `Map`: tile maps, search map, height, light, `MapNote`, `Entrance`, `Spawn`, `RestHeader`, tracking, fog, queues, all lookups, containers, projectiles, animations | stages 3, 4, 5, 12, 13 | |
 | `Map::DrawMap` and all `Draw*`, `RedrawScreenStencil`, `SetDrawingStencil*`, `DrawDebugOverlay` | order, boxes, covering walls (`SelectObject`, `WallsIntersectingRegion`), stage 3 | pixels, stencils, debug overlay: WS-16. `DrawPortal` creates its animation in the tick, so it is here |
 | `Map::PlayAreaSong`, `SetupAmbients`, `MapReverb.*` | choice of the song and list of ambients as events; the reverb exists as `gemrb.audio.reverb_of` | playing: WS-16 |
-| `Map::MoveToNewArea`, `UseExit`, `ClearTrap`, `SeeSpellCast`, `Shout` | stages 4, 5 | the action that travel gives to an actor runs with WS-13 |
+| `Map::MoveToNewArea`, `UseExit`, `ClearTrap`, `SeeSpellCast`, `Shout` | stage 5, as stage 4 did not need them | the action that travel gives to an actor runs with WS-13 |
 | `Map::UpdateEffects` | the call at its place in the tick | `apply_all`: WS-12 |
 | `TileMap.*`, `TileOverlay.*`, `Tile.h` | objects, sizes, overlays, tiles of doors, stage 3 | `DrawOverlays`: WS-16 |
 | `TileProps.*`, `OccupancyBitmap.h`, `PathFinder.*`, `PathFinderRequest.h` | stage 2 | |
@@ -466,6 +466,135 @@ Everything is `pub` in `gemrb.world` unless noted. `needs {files}` stands for `n
 - `blood/world/package.blood`: the dependencies `gemrb.collections`, `gemrb.image` and `gemrb.streams`, the last two with `caps: [.Env, .Fs]`, the test dependency `gemrb.testkit.world` with the same `caps`,
   and `test_caps: [.Process, .Stdio]`.
 
+### Stage 4, movement
+
+**`movement.blood`**, methods of `World` unless said otherwise. All do nothing for an actor that is gone.
+
+- `Actor.is_in_move() -> bool` (moving or waiting for a path), `Actor.is_walking() -> bool` (the stance is walk or run).
+- `walk_to(mut, id: ActorId, goal: Point, flags: u32 = 0, min_distance: u32 = 0)`, `add_waypoint(mut, id, goal: Point)`,
+  `run_away_from(mut, id, threat: Point, length: i32, back_away: bool = false)`, `random_walk(mut, id, can_stop: bool, run: bool) needs { Scripts }`,
+  `move_line(mut, id, steps: i32, orientation: Orientation)`, `clear_path(mut, id, reset_destination: bool = true)`.
+- `set_position(mut, id, p: Point, jump: bool = true)`, `move_to(mut, id, p)`, `clear_mark_of(mut, id)`, `mark_actor(mut, id)`, `set_stance(mut, id, stance: u8)`.
+- `accept_path(mut, id, found: FoundPath)` gives the actor the answer to its request (`OnPathCalculated`).
+- `advance_actor(mut, id, tick: u32)` is the movement of one frame: the backoff and the new path after it, or else a step.
+
+The tests also use `World.update_scriptable(mut, who: ScriptableRef) needs { Scripts }` and `release_action(mut, who)` of the scripting part of this stage.
+
+**Changes of files of earlier stages**
+
+- `paths.blood`: `World.traversability(area: AreaId) -> Traversability` becomes public, with unchanged behaviour. `Actor.blocks_search_map` and `Actor.marked` lose `priv`.
+- `area_queries.blood`: `Actor.is_over` becomes public, `World.is_target` and `Actor.distance_from` lose `priv`, all with unchanged behaviour.
+  New: `World.is_valid_target(id, flags: u32, asking: Option<ActorId> = .None) -> bool` (`ValidTarget`).
+- `rules.blood`: `Rules.step_time: i32 = 566` (`GetStepTime` of the demo).
+- `services.blood`: `Scripts.Off.execute` releases the current action.
+
+**The frame of a queued answer.** T573 stays: a request is searched at the end of its own tick, and the actor takes the path in the next one. This is C++ with worker threads, the
+default: they search between two ticks, and `DrainCompletedPathsEarly` (`Game.cpp:1611`) hands the path over at the head of the next one. Only C++ without threads searches a tick
+later, so the generator runs the search of a worker after each tick. The search clears the mark of the actor at the place where it stood when it asked, so `PathRequest` keeps that
+place, and the rest of its newer mark stays an obstacle. It works on a copy, so the mark in the area does not change. An immediate search clears and paints it there. The tests leave the new
+field of `PathRequest` out: it has a default, and `request_path` fills it.
+
+**What the implementation has to know**
+
+- A step marks the actor as PC if it is in the party or at most `EA_FAMILIAR`. Every other mark asks for at most `EA_CHARMED`.
+- The speed is set in each tick: 1500 divided by the movement rate. Nobody moves in an area without a member of the party. Actors move from top to bottom.
+- `walk_to` draws 5 numbers for the next bored comment (10 without `Bored Timeout`), even if the walk is refused afterwards. `run_away_point` of stage 2 agrees with C++.
+- An immediate search answers inside of `walk_to`, so the actor steps in the same tick.
+- Two paths are equal if points, orientations and the current step are equal. The marks of waypoints do not count.
+- A crowd is pushed only if there is no way around it. This is why `BumpTest.DISABLED_ABumpableCrowdIsPushedAsideAndComesBack` is an expected failure.
+
+**The walks of T586** follow `Walks` of `blood/e2e/WorldVectors.h` and read `walks immediate` and `walks queued` of `world_ticks.txt`: the first 200 lines and a hash for each 100 lines.
+Until later stages do it, the test draws what else draws in C++: 6 numbers for loading a rabbit and 9 for a protagon, one for each footstep of a walking protagon,
+and one for each run of the script `dplayer3` of a protagon outside of the party. It also writes the `spell detect` of the first tick.
+
+### Stage 4, objects
+
+The tests in `blood/world/scripting_tests.blood` compile only with these names, those of stages 1 to 3 and `World.advance_actor`, `walk_to`, `clear_path` and `Actor.is_in_move` of the movement.
+
+**`scripting.blood`**, all on `World` and `pub`
+
+| Function | C++ |
+|---|---|
+| `modify_core(mut, who, f: \|mut ScriptCore\| -> ()) -> bool` | none. False, without a call, if the object is gone |
+| `update_scriptable(mut, who) needs { Scripts }` | `Update` with `TickScripting` and `ExecuteScript` |
+| `add_action(mut, who, move action: Action) needs { Scripts }` | `AddAction`. An instant action runs inside of the call |
+| `add_action_in_front(mut, who, move action: Action)` | `AddActionInFront` |
+| `process_actions(mut, who) needs { Scripts }` | `ProcessActions` |
+| `release_action(mut, who)` | `ReleaseCurrentAction` |
+| `clear_actions(mut, who, kept: KeptActions = .None)` | `ClearActions`, except D831 |
+| `stop(mut, who, kept: KeptActions = .None)` | `Stop`, which also ends the walk of an actor |
+| `add_trigger(mut, who, entry: TriggerEntry)` | `AddTrigger` with `SetLastTrigger` |
+| `clear_triggers(mut, who)` | `ClearTriggers` |
+| `matches_trigger(who, id: u16, parameter: u32 = 0) -> bool` | `MatchTrigger`, 0 is any parameter |
+| `matching_trigger(who, id: u16, without_flags: u32 = 0) -> Option<TriggerEntry>` | `GetMatchingTrigger` |
+| `send_trigger_to_all(mut, who, entry: TriggerEntry, more_flags: u32 = 0)` | `SendTriggerToAll` |
+| `start_timer(mut, who, id: u32, seconds: u32)` | `StartTimer` |
+| `timer_active(who, id: u32) -> bool` | `TimerActive` |
+| `timer_expired(mut, who, id: u32) -> bool` | `TimerExpired`, which removes the timer |
+
+- `KeptActions { None, Overrides, DialogOverrides, Uninterruptible, Projectile }` are the flags 0 to 4 of `ClearActions`, `Copy`, `Eq` and `Show`.
+- D831: `Overrides` and `DialogOverrides` keep the marked actions of the queue wherever they stand, and remove all others. `Uninterruptible` always empties the queue, also in C++.
+- `Scripts.execute` releases the action if it is done. `process_actions` goes on until an action stays, waits, starts a fade or a walk.
+- `figure.bounds` is the region in the area where the actor was drawn, as in the draw list. While it is empty, nobody sees the actor, and a neutral one without START_ACTIVE runs no scripts.
+- Constants, all `u32`: `ACF_OVERRIDE` 1, `AF_SCRIPTLEVEL` 64, `AF_DLG_INSTANT` 4096, `AF_SCR_INSTANT` 8192, `AF_IWD2_OVERRIDE` 16384, `TF_SAVED` 2 (4 is `TF_ADDED`), `DF_IN_DIALOG` 1, `DF_POSTPONE_SCRIPTS` 256,
+  `SCREEN_CUTSCENE` 4, `CS_PARTY_AI` 1, `EF_PORTRAIT` 4.
+- Not tested here: `OverrideActions`, `IdleActions` and `nextBored` (stage 8), `SetCircleSize` after an actor can be selected again (stage 6), Edwin, who runs scripts while he cannot be selected.
+
+**Changes of the files of earlier stages, for the orchestrator**
+
+- `rules.blood`: `Rules.action_flags: Vec<u32>` and `Rules.trigger_flags: Vec<u32>`, by number, `pub`. Too short a list means no flags.
+- `world.blood`: `Control.talking: Vec<u32>`, the numbers of those who talk in the dialog.
+- `services.blood`: `Scripts.Off.execute` releases the action, else `process_actions` would never get past it.
+- `area_loader.blood`: C++ gives a loaded door the trigger of `SetDoorOpen` with the object 0: 0x9e for a closed door without a trap.
+
+**`lock.blood`, `door.blood`, `container.blood`, `region.blood` and `overhead.blood`**, methods of `World` unless said otherwise. All do nothing for an object or an actor that is gone.
+
+| Function | C++ |
+|---|---|
+| `trap_of(who: ScriptableRef) -> Option<view Trapped>` | the fields of `Highlightable` |
+| `trigger_trap(mut, who, by: u32) -> bool` | `TriggerTrap`, for regions the one of `InfoPoint` |
+| `sees_trap(who, all: bool = false) -> bool` | `VisibleTrap` |
+| `set_trap_detected(mut, who, detected: u16)` | `SetTrapDetected` |
+| `detect_trap(mut, who, skill: i32, id: ActorId)`, `disarm_trap(mut, who, id: ActorId)` | `DetectTrap`, `TryDisarm` |
+| `Door.is_visible() -> bool`, `Door.tile_index() -> i32`, `Door.nearest_point(p: Point) -> Point` | `Visible`, `ToggleTiles`, `GetClosestApproach` |
+| `door_cursor(id, mode: TargetMode, last: i32) -> i32` | `Door::GetCursor` |
+| `set_door_open(mut, id, open: bool, sound: bool, opener: u32 = 0, triggers: bool = true)` | `SetDoorOpen` |
+| `set_door_locked(mut, id, locked: bool, sound: bool)` | `SetDoorLocked` |
+| `use_door(mut, id, actor) -> bool` | `ToggleDoor` for an actor who is near enough. False if the door is locked |
+| `unlock_door(mut, id, actor) -> bool`, `pick_door_lock(mut, id, actor)`, `bash_door(mut, id, actor)` | `TryUnlock`, `TryPickLock`, `TryBashLock` |
+| `detect_secret_door(mut, id, skill: i32, actor)`, `jump_actors(mut, area, jump: bool)` | `TryDetectSecret`, `Map::JumpActors` |
+| `container_cursor(id, mode, last: i32) -> i32`, `set_container_locked(mut, id, locked: bool)` | `Container::GetCursor`, `SetContainerLocked` |
+| `unlock_container(mut, id, actor) -> bool`, `pick_container_lock(mut, id, actor)`, `bash_container(mut, id, actor)` | as for doors |
+| `add_to_container(mut, id, move item: InventoryItem) needs { Resources }` | `Container::AddItem` |
+| `take_from_container(mut, id, slot: u64, count: u32) -> Option<InventoryItem> needs { Resources }` | `Container::RemoveItem`, 0 is the whole stack |
+| `pile_at(mut, area, p) -> Option<ContainerId>`, `drop_item(mut, area, p, move item) needs { Resources }` | `GetPile`, `AddItemToLocation` |
+| `clean_piles(mut, area) -> u64`, `gather_piles(mut, area, p) needs { Resources }` | `ConsolidateContainers`, `MoveVisibleGroundPiles` |
+| `region_cursor(id, mode) -> i32`, `check_travel(id, actor) -> Travel`, `enter_region(mut, id, actor) -> bool` | `InfoPoint::GetCursor`, `CheckTravel`, `Entered` |
+| `is_everyone_near(area, p, flags: u32) -> bool`, `is_everyone_stopped() -> bool` | `EveryoneNearPoint`, `EveryoneStopped` |
+| `operating_distance() -> u32` | `MAX_OPERATING_DISTANCE`, 120 in PST and else 40 |
+| `set_head_text(mut, who, text: str, shown: bool = true, append: bool = true, color: u32 = BLACK)` | `OverHeadText::SetText` |
+| `show_head_text(mut, who, shown: bool, index: u64 = 0) -> bool`, `fix_head_text(mut, who, p, index: u64 = 0)` | `Display`, `FixPos` |
+| `head_height(who) -> i32`, `draw_head_texts(mut, who) -> Vec<HeadPrint>` | `GetHeightOffset`, `Draw`, once for each picture |
+
+- `TargetMode { None, Talk, Attack, Cast, Defend, Pick }`, `Travel { CannotMove, Active, GoCloser, Whole, Selected, MoveSelected }` (`CT_*`), both `Copy`, `Eq` and `Show`.
+  `HeadPrint { box: Region, color: u32, text: str, has_background: bool }`.
+- Constants, `u32`: `ENP_CAN_MOVE` 1, `ENP_ONLY_SELECTED` 2, `ENP_FAMILIARS` 4, `CONT_LOCKED` 1, `DOOR_LOCKED` 2, `DOOR_BROKEN` 16, `DOOR_FOUND` 256, `DOOR_KEY` 1024, `DOOR_SLIDE` 2048, `DOOR_LOCKEDINFOTEXT` 0x8000.
+- `WorldEvent.DefaultSound(DefaultSound { index: u32, channel: str, place: Option<Point> = .None })` is a line of `defsound.2da`, and `MessageText.Constant(u32)` one of `HCStrings`.
+- `Message.over_head: Option<ScriptableRef>`: with ONSCREEN_TEXT, a message belongs over this head. The world has no texts, so the one who shows the events finds the text and calls `set_head_text`.
+  `speaker` is then the one whose version of the text PST takes. A `Reference` of a lock also plays the sound of its text.
+- The caller does what belongs to the action or the windows: walking to the door, `SetModal`, `SetWait(1)`, releasing the action, `ResetTargetMode`, the pause for a trap (`AUTOPAUSE::TRAP`),
+  and closing the window of a container whose pile is gone.
+- T563: C++ says nothing about the key. The events are the message about the lock and the failed sound, and with the key the sounds of the lock and of the door and the refresh.
+- The number of a roll to bash a lock has no sign in C++, so a sum below 0 breaks each lock but those of 100. This stays, with a test.
+- D842: `Map::JumpActors` (`Map.cpp:1984`) moves an actor and leaves `SMPos` behind, so until the actor moves again C++ paints its mark on the old tile when a neighbour leaves,
+  and finds it there. Blood uses the new tile. As in C++, the push itself only takes the mark off. "T587 doors of the games" keeps the old tiles itself (`OldTiles` in `door_tests.blood`) for the comparison.
+- For later stages: experience for locks and traps (5, `share_experience`), the contents that an area file gives to containers, keys in bags and filling up stacks when piles come together (9).
+
+**Changes of files of earlier stages, for these objects**
+
+- `rules.blood`: `Rules.colors`, `Rules.strength`, `Rules.extra_strength` and `Rules.strength_bonus(column: u64, strength: i32, extra: i32) -> i32` (`GetStrengthBonus`). `blood/formats/rules.blood`: `Colors.new()`.
+- `movement.blood`: `World.draw` and `Actor.is_with_party` lose `priv`, with unchanged behaviour.
+
 ### Stage 5
 
 The tests in `blood/world/{game,party,rest,timer,calendar,journal,world_map,spawns}_tests.blood` compile only with these names and those of stages 2 to 4.
@@ -538,6 +667,7 @@ Everything is `pub` in `gemrb.world`, functions are methods of `World`, and `nee
   Stage 6 has the layer that reads files. Until then `Noted` in `game_tests.blood` makes the three creatures of the demo by hand, with the random numbers that C++ takes for them.
 - `world.blood`: `World.maps: Vec<LiveWorldMap>`. `remove_actor` and `move_actor` take the mark of the actor off the search map of the area that it leaves, as `Map::RemoveActor`.
 - `area.blood`: `Area.spawn_file: Option<LiveSpawnFile>`, a type of `spawns.blood` with the times of the last spawns.
-- `events.blood`: `WorldEvent.DefaultSound(u32)`, here with the line of `defsound.2da`, and `MessageText.Constant(u32)`, both from stage 4.
+- `events.blood`: `WorldEvent.DefaultSound(DefaultSound { index, channel, place })` and `MessageText.Constant(u32)`, both from stage 4. The tests of this stage were written with a bare number
+  and have to use the struct.
 - `game_state.blood`: two counters for the songs, private to the package.
 - `movement.blood` of stage 4: `set_position` needs a `radius: Size` for the creatures of a rest (20 by 20). C++ looks at a single tile there, not at the circle of the actor.

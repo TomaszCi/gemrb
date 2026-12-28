@@ -1,0 +1,706 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace gemrb.world
+
+const MODES: [TargetMode; 6] = [.None, .Talk, .Attack, .Cast, .Defend, .Pick]
+
+priv fn door_outline(x: i32, y: i32, w: i32, h: i32) -> gemrb.geom.Polygon fails { gemrb.geom.InvalidPolygon } {
+    gemrb.geom.Polygon.new([at(x, y), at(x + w, y), at(x + w, y + h), at(x, y + h)])?
+}
+
+/// A door as those of WorldVectors.h, which is 60 pixels wide if it is open and 60 pixels high if it is closed.
+priv fn new_door(mut world: World, area: AreaId, name: str, x: i32, flags: u32) -> DoorId fails { NotFound, gemrb.geom.InvalidPolygon } {
+    let id = world.add_door(area, variable(name))?
+    let door = world.areas[0].doors.len() - 1
+    let open_outline = door_outline(x, 900, 60, 20)?
+    let closed_outline = door_outline(x, 900, 20, 60)?
+    for y in [900i32, 912, 924, 936, 948] {
+        for tile in [x, x + 16, x + 32, x + 48] {
+            let cell = at(tile / 16, y / 12)
+            if y < 920 { world.areas[0].doors[door].open_cells.push(cell) }
+            if tile < x + 20 { world.areas[0].doors[door].closed_cells.push(cell) }
+        }
+    }
+    world.areas[0].doors[door].open_outline = .Some(open_outline)
+    world.areas[0].doors[door].closed_outline = .Some(closed_outline)
+    world.areas[0].doors[door].open_points = [at(x - 30, 910), at(x + 90, 910)]
+    world.areas[0].doors[door].open_sound = resource("OPEN")
+    world.areas[0].doors[door].close_sound = resource("CLOSE")
+    world.areas[0].doors[door].lock_sound = resource("LOCK")
+    world.areas[0].doors[door].unlock_sound = resource("UNLOCK")
+    world.areas[0].doors[door].core.ticks = 1
+    world.areas[0].doors[door].flags = flags
+    world.place_door(id, (flags & 1 != 0) != world.rules.has(gemrb.ie.GFFlags.REVERSE_DOOR))
+    let _ = world.take_events()
+    id
+}
+
+/// D842: C++ keeps the old tile of an actor that a door pushes, and marks and finds it there until it moves again.
+priv struct OldTiles { tiles: Map<u32, gemrb.geom.Tile>, actors: Vec<ActorId> }
+
+priv fn OldTiles.marked(old: OldTiles, actor: Actor) -> MarkedActor {
+    let own = actor.marked()
+    if old.tiles.get_cloned(actor.core.id) is .Some(tile) { own.tile = tile }
+    own
+}
+
+/// ClearSearchMapFor of C++
+priv fn OldTiles.clear_mark(old: OldTiles, mut world: World, id: ActorId) {
+    let .Some(leaving) = world.actor(id) else { return }
+    let own = old.marked(leaving)
+    let others: Vec<MarkedActor> = []
+    for other in old.actors { if world.actor(other) is .Some(a) { if a.blocks_search_map() { others.push(old.marked(a)) } } }
+    world.areas[0].terrain.clear_mark(own, others)
+}
+
+/// BlockedOpen of C++: who stands in the way.
+priv fn OldTiles.in_the_way(old: OldTiles, world: World, door: Door, open: bool) -> Vec<ActorId> {
+    let found: Vec<ActorId> = []
+    for id in old.actors {
+        let .Some(actor) = world.actor(id) else { continue }
+        if actor.base[gemrb.ie.IE_DONOTJUMP.to_u64()] != 0 { continue }
+        let mark = old.marked(actor)
+        let is_there = false
+        for cell in if open { door.open_cells } else { door.closed_cells } {
+            let tile = gemrb.geom.Tile { x: cell.x, y: cell.y }
+            if world.areas[0].terrain.flags(tile) & PathMapFlags.ACTOR == 0 { continue }
+            // IsOver of a small circle is about its tile only
+            let is_over = if mark.circle_size < 2 { mark.tile == tile } else { tile.origin().is_within_ellipse(mark.circle_size - 1, mark.tile.center()) }
+            if is_over || mark.position.to_tile() == tile { is_there = true }
+        }
+        if is_there { found.push(id) }
+    }
+    found
+}
+
+priv fn set_do_not_jump_of(mut world: World, id: ActorId, bits: u32) {
+    let _ = world.modify_actor(id) { mut a =>
+        a.base[gemrb.ie.IE_DONOTJUMP.to_u64()] = bits
+        a.modified[gemrb.ie.IE_DONOTJUMP.to_u64()] = bits
+    }
+}
+
+/// JumpActors of C++
+priv fn OldTiles.push_aside(mut old: OldTiles, mut world: World, pushed: [ActorId]) {
+    for id in pushed { set_do_not_jump_of(mut world, id, 4) }
+    for id in pushed {
+        old.clear_mark(mut world, id)
+        let from = place_of(world, id).to_tile()
+        let to = world.areas[0].terrain.adjust_position(from, mut world.rng).center()
+        if !old.tiles.contains(id.id) { old.tiles.insert(id.id, from) }
+        let _ = world.modify_actor(id) { mut a =>
+            a.core.position = to
+            a.motion.old_position = to
+            a.motion.bumped = false
+        }
+        set_do_not_jump_of(mut world, id, 0)
+    }
+}
+
+/// set_door_open with D842. Blood alone does it, except if an old tile makes a difference: then the actors are pushed here, and it finds none.
+priv fn OldTiles.set_door_open(mut old: OldTiles, mut world: World, id: DoorId, open: bool, sound: bool, opener: u32, triggers: bool) {
+    let .Some(door) = world.door(id) else { return }
+    let pushed: Vec<ActorId> = if sound { old.in_the_way(world, door, open) } else { [] }
+    let stays = !pushed.is_empty() && !open && door.flags & DOOR_SLIDE == 0
+    if stays { pushed = [] }
+    if !sound || old.tiles.is_empty() && pushed.len() < 2 {
+        let from = [place_of(world, who).to_tile() for who in pushed]
+        world.set_door_open(id, open, sound, opener, triggers)
+        for i in 0..pushed.len() { old.tiles.insert(pushed[i].id, from[i]) }
+        return
+    }
+    if stays { return }
+    old.push_aside(mut world, pushed)
+    let hidden: Vec<(ActorId, u32)> = []
+    for who in old.actors {
+        let _ = world.modify_actor(who) { mut a =>
+            hidden.push((who, a.base[gemrb.ie.IE_DONOTJUMP.to_u64()]))
+            a.base[gemrb.ie.IE_DONOTJUMP.to_u64()] = 3
+        }
+    }
+    world.set_door_open(id, open, sound, opener, triggers)
+    for (who, bits) in hidden { let _ = world.modify_actor(who) { mut a => a.base[gemrb.ie.IE_DONOTJUMP.to_u64()] = bits } }
+}
+
+/// set_position with D842: the marks as C++ paints them, and from then on the actor has its own tile again.
+priv fn OldTiles.set_position(mut old: OldTiles, mut world: World, id: ActorId, p: gemrb.geom.Point) {
+    if old.tiles.is_empty() {
+        world.set_position(id, p, false)
+        return
+    }
+    old.clear_mark(mut world, id)
+    let marks = world.areas[0].terrain.search.clone()
+    world.set_position(id, p, false)
+    world.areas[0].terrain.search = marks
+    let _ = old.tiles.remove(id.id)
+    if world.actor(id) is .Some(a) { if a.blocks_search_map() { world.mark_actor(id) } }
+}
+
+/// All steps of WorldVectors.h with four doors.
+priv fn door_steps(mut world: World, area: AreaId, game: str, seed: u64) needs { std.sys.Fs, std.test.Asserts } fails {
+    std.sys.IoError
+    std.Malformed
+    NotFound
+    gemrb.geom.InvalidPolygon
+} {
+    // C++ has not read the colors there
+    world.rules.colors = gemrb.formats.Colors.new()
+    world.control.feedback = 0xffff
+    // the first door has the number 15 in the demo and 12 in the other games, which load no actors
+    let base = world.next_id + 1 - (if game == "demo" { 15 } else { 12 })
+    let inputs = gemrb.testkit.Inputs.new(seed)
+    let doors: Vec<DoorId> = []
+    let first = world.areas[0].doors.len()
+    for i in 0..4 {
+        let flags = inputs.pick(0, 0x3fff).to_u32()
+        let id = new_door(mut world, area, "door$i", 400 + 200 * i.to_i32(), flags)?
+        let place = first + doors.len()
+        world.areas[0].doors[place].lock_difficulty = [0u32, 40, 80, 100][inputs.pick(0, 3).to_u64()]
+        world.areas[0].doors[place].discovery = inputs.pick(0, 60).to_u32()
+        draw_trap(mut inputs, mut world.areas[0].doors[place].trap, mut world.areas[0].doors[place].core)
+        doors.push(id)
+    }
+    let actors = three_actors(mut world, area, game)?
+    for id in actors { draw_skills(mut inputs, mut world, id) }
+    give_item(mut world, actors[1], "RUBY")
+    let _ = world.take_events()
+    world.rng = gemrb.rng.Rng.new(seed)
+    let before = world.rng.clone()
+    let old = OldTiles { tiles: Map.new(), actors: actors.clone() }
+    let v = gemrb.testkit.Vectors.new(60)
+    for n in 0..400 {
+        let number = inputs.pick(0, 3).to_u64()
+        let id = doors[number]
+        let who = actors[inputs.pick(0, 2).to_u64()]
+        let kind = inputs.pick(0, 11)
+        let answer = false
+        match kind {
+            0 | 1 | 2 => {
+                let open = inputs.pick(0, 1) != 0
+                let sound = inputs.pick(0, 1) != 0
+                old.set_door_open(mut world, id, open, sound, who.id, inputs.pick(0, 1) != 0)
+            }
+            3 => {
+                let locked = inputs.pick(0, 1) != 0
+                world.set_door_locked(id, locked, inputs.pick(0, 1) != 0)
+            }
+            4 => world.pick_door_lock(id, who),
+            5 => world.bash_door(id, who),
+            6 => answer = world.unlock_door(id, who),
+            7 => world.detect_secret_door(id, inputs.pick(0, 60), who),
+            8 => world.detect_trap(.Door(id), inputs.pick(0, 256), who),
+            9 => world.disarm_trap(.Door(id), who),
+            10 => {
+                let x = inputs.pick(-40, 40)
+                let y = inputs.pick(-40, 40)
+                let p = if world.door(id) is .Some(d) { d.core.position } else { at(0, 0) }
+                old.set_position(mut world, who, at(p.x + x, p.y + y))
+            }
+            _ => {
+                draw_skills(mut inputs, mut world, who)
+                draw_trap(mut inputs, mut world.areas[0].doors[first + number].trap, mut world.areas[0].doors[first + number].core)
+                if inputs.pick(0, 1) != 0 { world.areas[0].doors[first + number].flags ^= DOOR_LOCKED }
+            }
+        }
+        let places: Vec<str> = []
+        for actor in actors { if world.actor(actor) is .Some(a) { places.push(point_text(a.core.position)) } }
+        let cursors = ["${world.door_cursor(id, mode, 7)}" for mode in MODES]
+        let .Some(door) = world.door(id) else { fail NotFound {} }
+        let outline = if door.trap.outline is .Some(polygon) { region_text(polygon.bounds()) } else { "-" }
+        let state = "${hex_text(door.flags)} ${bit(door.open)} ${door.trap.trapped},${door.trap.detected} ${point_text(door.core.position)} [$outline]"
+        let shown = "${hash_text(world.areas[0].terrain.search)} ${std.text.join(places, ";")} ${std.text.join(cursors, ",")} ${bit(door.is_visible())}"
+        let triggers = triggers_text(world, .Door(id), base)
+        let drawn = draws(mut before, world.rng)
+        v.line("$n ${id_text(id.id, base)} ${id_text(who.id, base)} $kind ${bit(answer)} $state $shown $triggers draws $drawn${events_text(mut world, game)}")
+        world.clear_triggers(.Door(id))
+    }
+    v.assert_equal("world.txt", "doors in $game")?
+}
+
+priv fn doors_of(game: str, seed: u64) needs { std.sys.Fs, std.Log, std.test.Asserts } fails {
+    AreaError
+    std.sys.IoError
+    std.Malformed
+    NotFound
+    gemrb.geom.InvalidPolygon
+} {
+    let files = game_files(game)?
+    provide { gemrb.res.Live(files) } {
+        let (world, area) = game_world(game)?
+        door_steps(mut world, area, game, seed)?
+    }
+}
+
+test "T587 doors of the games" {
+    provide { std.sys.Host } {
+        gemrb.testkit.world.with_demo_game() { mut _world, files =>
+            provide { gemrb.res.Live(files), std.Log.Null } {
+                let (world, area) = game_world("demo")?
+                door_steps(mut world, area, "demo", 587)?
+            }
+        }?
+        provide { std.Log.Null } {
+            doors_of("bg2", 5870)?
+            doors_of("pst", 5871)?
+            doors_of("iwd2", 5872)?
+        }
+    }
+}
+
+/// A world without files, with a door at 400,900. The first actor is the first member of the party.
+priv struct DoorScene { world: World, area: AreaId, door: DoorId, hero: ActorId }
+
+priv fn door_scene(flags: u32, feature: Option<u32> = .None) -> DoorScene fails { NotFound, gemrb.geom.InvalidPolygon } {
+    let world = World.new(Rules.new(), 587)
+    if feature is .Some(key) { set_feature(mut world, key, true) }
+    world.rules.colors.set("LIGHT_GREY", 0xD7D7BEFF)
+    world.rules.colors.set("GOT_XP", 0xBCEFBCFF)
+    world.control.feedback = 0xffff
+    let area = open_area(mut world)
+    let door = new_door(mut world, area, "Door", 400, flags)?
+    let hero = put_member(mut world, area, at(500, 910))?
+    let _ = world.modify_core(.Door(door)) { mut c => c.triggers.clear() }
+    let _ = world.take_events()
+    DoorScene { world, area, door, hero }
+}
+
+fn put_member(mut world: World, area: AreaId, place: gemrb.geom.Point) -> ActorId fails { NotFound } {
+    let id = put_walker(mut world, area, .Protagon, place)?
+    let slot = world.game.party.len().to_u8() + 1
+    let _ = world.modify_actor(id) { mut a => a.party_slot = slot }
+    world.game.party.push(id)
+    id
+}
+
+priv fn DoorScene.change(mut scene: DoorScene, f: |mut Door| -> ()) { f(mut scene.world.areas[0].doors[0]) }
+
+priv fn DoorScene.flags(scene: DoorScene) -> u32 { scene.world.areas[0].doors[0].flags }
+
+priv fn DoorScene.is_open(scene: DoorScene) -> bool { scene.world.areas[0].doors[0].open }
+
+/// The numbers of the triggers of the door, each with its object, which are taken.
+priv fn DoorScene.triggers(mut scene: DoorScene) -> Vec<(u16, u32)> {
+    let found = [(t.id, t.parameter1) for t in scene.world.areas[0].doors[0].core.triggers]
+    scene.world.clear_triggers(.Door(scene.door))
+    found
+}
+
+priv fn sound_at_door(name: str) -> WorldEvent {
+    .Sound(Sound { name: resource(name), preset: .Spatial, channel: "ACTIONS", place: .Some(at(370, 910)) })
+}
+
+fn place_of(world: World, id: ActorId) -> gemrb.geom.Point { if world.actor(id) is .Some(a) { a.core.position } else { at(-1, -1) } }
+
+test "T587 tiles of a door" {
+    for closed in [0i32, 1] {
+        let scene = door_scene(0)?
+        scene.change() { mut d => d.closed_index = closed }
+        assert scene.world.areas[0].doors[0].tile_index() == closed
+        scene.world.set_door_open(scene.door, true, false)
+        assert scene.world.areas[0].doors[0].tile_index() == 1 - closed
+
+        // PST turns the flag around, but not what the player sees
+        let other = door_scene(0, .Some(gemrb.ie.GFFlags.REVERSE_DOOR))?
+        other.change() { mut d => d.closed_index = closed }
+        assert other.is_open() && other.world.areas[0].doors[0].tile_index() == 1 - closed
+        other.world.set_door_open(other.door, false, false)
+        assert other.flags() == 1 && other.world.areas[0].doors[0].tile_index() == closed
+    }
+}
+
+test "T587 the region of a door is shut with it" {
+    let scene = door_scene(0)?
+    let _ = scene.world.add_region(scene.area, variable("Exit"))?
+    let _ = scene.world.add_region(scene.area, variable("Other"))?
+    scene.change() { mut d => d.linked = variable("Exit") }
+    scene.world.areas[0].regions[0].flags = TRAP_SILENT
+    scene.world.set_door_open(scene.door, false, false)
+    assert [entry.flags for entry in scene.world.areas[0].regions] == [TRAP_SILENT | INFO_DOOR, 0]
+    scene.world.set_door_open(scene.door, true, false)
+    assert [entry.flags for entry in scene.world.areas[0].regions] == [TRAP_SILENT, 0]
+}
+
+test "T587 a door does not close on an actor" {
+    let blocked = at(403, 926)
+    let scene = door_scene(1)?
+    scene.world.move_to(scene.hero, blocked)
+    scene.world.set_door_open(scene.door, false, true, scene.hero.id)
+    assert scene.is_open() && place_of(scene.world, scene.hero) == blocked
+    assert scene.world.take_events().is_empty() && scene.triggers().is_empty()
+    let .Some(kept) = scene.world.actor(scene.hero) else { fail NotFound {} }
+    assert kept.base[gemrb.ie.IE_DONOTJUMP.to_u64()] == 0 && kept.modified[gemrb.ie.IE_DONOTJUMP.to_u64()] == 0
+
+    // without a sound, as scripts do it, nobody is asked
+    scene.world.set_door_open(scene.door, false, false, scene.hero.id)
+    assert !scene.is_open() && place_of(scene.world, scene.hero) == blocked
+    assert scene.triggers() == [(0x9eu16, scene.hero.id)]
+}
+
+// C++ looks for a free place before the cells of the door are blocked, so the actor only goes to the middle of its tile.
+test "T587 a sliding door closes on an actor" {
+    let scene = door_scene(1 | DOOR_SLIDE)?
+    scene.world.move_to(scene.hero, at(403, 926))
+    scene.world.set_door_open(scene.door, false, true, scene.hero.id)
+    assert !scene.is_open() && scene.triggers() == [(0x9eu16, scene.hero.id)]
+    assert place_of(scene.world, scene.hero) == at(408, 930)
+    assert scene.world.take_events() == [sound_at_door("CLOSE"), .Refresh(TARGET_CHANGED)]
+}
+
+test "T587 a door opens on an actor" {
+    let scene = door_scene(0)?
+    scene.world.move_to(scene.hero, at(435, 901))
+    let _ = scene.world.modify_actor(scene.hero) { mut a => a.motion.bumped = true }
+    scene.world.set_door_open(scene.door, true, true)
+    assert scene.is_open() && place_of(scene.world, scene.hero) == at(440, 906)
+    let .Some(hero) = scene.world.actor(scene.hero) else { fail NotFound {} }
+    assert hero.motion.old_position == at(440, 906) && !hero.motion.bumped
+    assert hero.base[gemrb.ie.IE_DONOTJUMP.to_u64()] == 0
+}
+
+test "T587 a pushed actor is marked on its new tile (D842)" {
+    let scene = door_scene(0)?
+    let other = put_member(mut scene.world, scene.area, at(440, 930))?
+    // a mark of one tile, on which the mark of the other one lies too, so there is no room to stay
+    scene.world.clear_mark_of(scene.hero)
+    let _ = scene.world.modify_actor(scene.hero) { mut a => a.motion.circle_size = 1 }
+    let old = at(440, 918)
+    scene.world.move_to(scene.hero, old)
+    scene.world.set_door_open(scene.door, true, true)
+    let new = place_of(scene.world, scene.hero)
+    assert scene.is_open() && new.to_tile() != old.to_tile() && place_of(scene.world, other) == at(440, 930)
+
+    // the marks of the neighbours are painted again when someone leaves
+    scene.world.move_to(other, at(700, 700))
+    let terrain = scene.world.areas[0].terrain.clone()
+    assert terrain.flags(new.to_tile()) & PathMapFlags.ACTOR == PathMapFlags.PC
+    assert terrain.flags(old.to_tile()) & PathMapFlags.ACTOR == 0
+    assert scene.world.actor_at(scene.area, new, 0) == .Some(scene.hero) && scene.world.actor_at(scene.area, old, 0).is_none()
+}
+
+test "T587 the dead and birds do not hold a door" {
+    for (is_bird, is_dead) in [(true, false), (false, true)] {
+        let scene = door_scene(1)?
+        scene.world.move_to(scene.hero, at(403, 926))
+        let _ = scene.world.modify_actor(scene.hero) { mut a =>
+            if is_dead { a.core.flags |= IF_REALLYDIED }
+            // DNJ_BIRD, and still with a mark
+            if is_bird { a.base[gemrb.ie.IE_DONOTJUMP.to_u64()] = 3 }
+        }
+        scene.world.set_door_open(scene.door, false, true)
+        assert !scene.is_open() && place_of(scene.world, scene.hero) == at(403, 926)
+    }
+}
+
+test "T587 opening unlocks a door that has been there for a tick" {
+    for (feature, ticks, stays) in [
+        (Option<u32>.None, 1u32, false), (.None, 0, true), (.Some(gemrb.ie.GFFlags.REVERSE_DOOR), 1, true), (.Some(gemrb.ie.GFFlags.RULES_3ED), 1, true),
+    ] {
+        let scene = door_scene(DOOR_LOCKED, feature)?
+        scene.change() { mut d => d.core.ticks = ticks }
+        scene.world.set_door_open(scene.door, true, true)
+        assert (scene.flags() & DOOR_LOCKED != 0) == stays
+        let sounds: Vec<WorldEvent> = if stays { [sound_at_door("OPEN")] } else { [sound_at_door("UNLOCK"), sound_at_door("OPEN")] }
+        sounds.push(.Refresh(TARGET_CHANGED))
+        assert scene.world.take_events() == sounds
+    }
+}
+
+test "T587 a door without sounds" {
+    let scene = door_scene(0)?
+    scene.change() { mut d =>
+        d.open_sound = resource("")
+        d.lock_sound = resource("")
+    }
+    scene.world.set_door_open(scene.door, true, true)
+    scene.world.set_door_locked(scene.door, true, true)
+    assert scene.is_open() && scene.flags() & DOOR_LOCKED != 0
+    assert scene.world.take_events() == [.Refresh(TARGET_CHANGED)]
+}
+
+/// Everything that can be done with a door.
+priv fn try_all(mut world: World, door: DoorId, who: ActorId) -> bool {
+    let used = world.unlock_door(door, who)
+    world.pick_door_lock(door, who)
+    world.bash_door(door, who)
+    world.detect_secret_door(door, 100, who)
+    world.detect_trap(.Door(door), 256, who)
+    world.disarm_trap(.Door(door), who)
+    world.use_door(door, who) || used
+}
+
+test "T587 doors and actors that are gone" {
+    let scene = door_scene(DOOR_LOCKED | DOOR_DETECTABLE)?
+    scene.change() { mut d =>
+        d.trap.trapped = 1
+        d.trap.detected = 1
+        d.trap.key = resource("RUBY")
+        d.core.scripts[0] = resource("TRAP")
+    }
+    let before = scene.world.rng.clone()
+    let missing = DoorId { area: scene.area, id: 1 }
+    let nowhere = DoorId { area: AreaId { id: 1 }, id: scene.door.id }
+    for door in [missing, nowhere] {
+        assert !try_all(mut scene.world, door, scene.hero)
+        scene.world.set_door_open(door, true, true)
+        scene.world.set_door_locked(door, false, true)
+        assert scene.world.door_cursor(door, .Pick, 7) == 7 && !scene.world.trigger_trap(.Door(door), scene.hero.id)
+        assert !scene.world.sees_trap(.Door(door))
+    }
+    let ghost = scene.world.add_actor()
+    assert scene.world.remove_actor(ghost)
+    assert !try_all(mut scene.world, scene.door, ghost)
+    assert scene.flags() == DOOR_LOCKED | DOOR_DETECTABLE && scene.world.areas[0].doors[0].trap.trapped == 1
+    assert scene.world.take_events().is_empty() && scene.triggers().is_empty() && draws(mut before, scene.world.rng) == 0
+
+    // the other end of a jump
+    scene.world.jump_actors(AreaId { id: 1 }, true)
+    assert scene.world.take_events().is_empty()
+}
+
+priv fn names_of(world: World, id: ActorId) -> Vec<str> {
+    let .Some(a) = world.actor(id) else { return [] }
+    [if slot is .Some(entry) { entry.item.name.to_str() ?? "?" } else { "-" } for slot in a.inventory.slots]
+}
+
+test "T587 the key of a door" {
+    // the flags of the door, the feature, and what is left of the items of the second member
+    for (flags, feature, left) in [
+        (DOOR_LOCKED | DOOR_KEY, Option<u32>.None, ["RUBY", "FIST", "-"]),
+        (DOOR_LOCKED, .None, ["RUBY", "FIST", "RUBY"]),
+        (DOOR_LOCKED | DOOR_KEY, .Some(gemrb.ie.GFFlags.REVERSE_DOOR), ["RUBY", "FIST", "RUBY"]),
+    ] {
+        let scene = door_scene(flags, feature)?
+        scene.change() { mut d => d.trap.key = resource("ruby") }
+        let friend = put_member(mut scene.world, scene.area, at(550, 910))?
+        let third = put_member(mut scene.world, scene.area, at(600, 910))?
+        let stranger = put_walker(mut scene.world, scene.area, .Rabbit, at(650, 910))?
+        for name in ["RUBY", "FIST", "RUBY"] { give_item(mut scene.world, friend, name) }
+        give_item(mut scene.world, third, "RUBY")
+        // only members of the party share their keys
+        assert !scene.world.unlock_door(scene.door, stranger)
+        assert scene.world.unlock_door(scene.door, scene.hero)
+        assert names_of(scene.world, friend) == left && names_of(scene.world, third) == ["RUBY"]
+        // the door itself does not change
+        assert scene.flags() & DOOR_LOCKED != 0 && scene.world.take_events().is_empty()
+
+        give_item(mut scene.world, stranger, "RUBY")
+        assert scene.world.unlock_door(scene.door, stranger)
+        assert names_of(scene.world, stranger) == [if left[2] == "-" { "-" } else { "RUBY" }]
+    }
+}
+
+test "T587 the key comes from the first slot of the party" {
+    let scene = door_scene(DOOR_LOCKED | DOOR_KEY)?
+    scene.change() { mut d => d.trap.key = resource("RUBY") }
+    let friend = put_member(mut scene.world, scene.area, at(550, 910))?
+    let third = put_member(mut scene.world, scene.area, at(600, 910))?
+    for id in [friend, third] { give_item(mut scene.world, id, "RUBY") }
+    // the order in which they joined does not count
+    let _ = scene.world.modify_actor(friend) { mut a => a.party_slot = 3 }
+    let _ = scene.world.modify_actor(third) { mut a => a.party_slot = 2 }
+    assert scene.world.unlock_door(scene.door, scene.hero)
+    assert names_of(scene.world, friend) == ["RUBY"] && names_of(scene.world, third) == ["-"]
+}
+
+test "T587 a door without a key or without a lock" {
+    let scene = door_scene(DOOR_LOCKED)?
+    give_item(mut scene.world, scene.hero, "")
+    assert !scene.world.unlock_door(scene.door, scene.hero)
+    scene.world.set_door_locked(scene.door, false, false)
+    assert scene.world.unlock_door(scene.door, scene.hero)
+}
+
+test "T587 a key that cannot be dropped opens the door and stays" {
+    for (feature, left) in [(Option<u32>.None, "RUBY"), (.Some(gemrb.ie.GFFlags.NO_DROP_CAN_MOVE), "-")] {
+        let scene = door_scene(DOOR_LOCKED | DOOR_KEY, feature)?
+        scene.change() { mut d => d.trap.key = resource("RUBY") }
+        let _ = scene.world.modify_actor(scene.hero) { mut a =>
+            a.inventory.slots.push(.Some(InventoryItem { item: gemrb.formats.CarriedItem { name: resource("RUBY"), flags: UNDROPPABLE } }))
+        }
+        assert scene.world.unlock_door(scene.door, scene.hero) && names_of(scene.world, scene.hero) == [left.clone()]
+    }
+}
+
+test "T587 a secret door in the enhanced editions" {
+    for (feature, trigger) in [(Option<u32>.None, 0x54u16), (.Some(gemrb.ie.GFFlags.HAS_EE_EFFECTS), 0x100)] {
+        let scene = door_scene(DOOR_SECRET, feature)?
+        scene.change() { mut d => d.discovery = 20 }
+        scene.world.detect_secret_door(scene.door, 20, scene.hero)
+        assert scene.flags() == DOOR_SECRET && scene.triggers().is_empty()
+        scene.world.detect_secret_door(scene.door, 21, scene.hero)
+        assert scene.flags() == DOOR_SECRET | DOOR_FOUND
+        assert scene.triggers() == [(trigger, if trigger == 0x54 { scene.hero.id } else { scene.door.id })]
+        assert scene.world.take_events() == [.DefaultSound(DefaultSound { index: 10, channel: "HITS" })]
+        // only once
+        scene.world.detect_secret_door(scene.door, 99, scene.hero)
+        assert scene.triggers().is_empty()
+    }
+}
+
+test "T587 the text of a lock that cannot be picked" {
+    for (own, text) in [(NO_TEXT, MessageText.Constant(67)), (0u32, MessageText.Constant(67)), (4711u32, MessageText.Reference(4711))] {
+        let scene = door_scene(DOOR_LOCKED)?
+        scene.change() { mut d =>
+            d.lock_difficulty = 100
+            d.locked_text = own
+        }
+        set_skills(mut scene.world, scene.hero, 200, 0, 10)
+        scene.world.pick_door_lock(scene.door, scene.hero)
+        assert scene.world.take_events() == [.Message(Message { text: text.clone(), color: 0xBCEFBCFF, speaker: .Some(.Actor(scene.hero)) })]
+        assert scene.flags() == DOOR_LOCKED && scene.triggers().is_empty()
+    }
+}
+
+priv fn roll(who: ActorId, text: u32, numbers: [i32]) -> WorldEvent {
+    let tokens = [Token { name: "$i", value: "${numbers[i]}" } for i in 0..numbers.len()]
+    .Message(Message { text: .Reference(text), color: 0xD7D7BEFF, speaker: .Some(.Actor(who)), tokens })
+}
+
+priv fn next_of_20(rng: gemrb.rng.Rng) -> i32 {
+    let copy = rng.clone()
+    (copy.between(1, 20) ?? 0).to_i32()
+}
+
+/// The rolls that the player can have shown, which only IWD2 has.
+test "T587 rolls of IWD2" {
+    let scene = door_scene(DOOR_LOCKED | DOOR_DETECTABLE, .Some(gemrb.ie.GFFlags.RULES_3ED))?
+    scene.world.rules.skill_stats = [
+        [stat.to_i32(), ability.to_i32(), 0]
+        for (stat, ability) in [(gemrb.ie.IE_TRAPS, gemrb.ie.IE_INT), (gemrb.ie.IE_LOCKPICKING, gemrb.ie.IE_DEX)]
+    ]
+    set_skills(mut scene.world, scene.hero, 10, 12, 18)
+    let _ = scene.world.modify_actor(scene.hero) { mut a =>
+        a.modified[gemrb.ie.IE_INT.to_u64()] = 14
+        a.modified[gemrb.ie.IE_DEX.to_u64()] = 16
+    }
+    let _ = scene.world.control.options.insert("EnableRollFeedback", 1)
+    scene.change() { mut d =>
+        d.core.scripts[0] = resource("TRAP")
+        d.trap.trapped = 1
+        d.trap.detection = 42
+        d.trap.removal = 21
+        d.lock_difficulty = 60
+    }
+    scene.world.detect_trap(.Door(scene.door), 6, scene.hero)
+    // 6 * 7 is not more than 42
+    assert scene.world.take_events() == [roll(scene.hero, 39303, [4, 8, 2])]
+    scene.world.detect_trap(.Door(scene.door), 7, scene.hero)
+    assert scene.world.take_events()[0] == roll(scene.hero, 39303, [5, 8, 2])
+    let thrown = next_of_20(scene.world.rng)
+    scene.world.disarm_trap(.Door(scene.door), scene.hero)
+    // the skill has its bonus already, which counts twice
+    assert scene.world.take_events()[0] == roll(scene.hero, 39266, [thrown, 12, 2, 13])
+    scene.world.pick_door_lock(scene.door, scene.hero)
+    assert scene.world.take_events()[0] == roll(scene.hero, 39301, [67, 60, 3])
+    scene.change() { mut d => d.flags |= DOOR_LOCKED }
+    thrown = next_of_20(scene.world.rng)
+    scene.world.bash_door(scene.door, scene.hero)
+    assert scene.world.take_events()[0] == roll(scene.hero, 20460, [thrown + 4, 4, 19])
+}
+
+// C++ keeps the sum in an unsigned number, so a sum below 0 breaks every lock
+test "T587 the weak break a lock with their worst rolls" {
+    let scene = door_scene(DOOR_LOCKED, .Some(gemrb.ie.GFFlags.RULES_3ED))?
+    scene.change() { mut d => d.lock_difficulty = 60 }
+    set_skills(mut scene.world, scene.hero, 0, 0, 1)
+    let broken: u64 = 0
+    for _ in 0..60 {
+        let sum = next_of_20(scene.world.rng) - 5
+        scene.world.bash_door(scene.door, scene.hero)
+        assert (scene.flags() & DOOR_LOCKED == 0) == (sum < 0)
+        if sum < 0 { broken += 1 }
+        scene.change() { mut d => d.flags = DOOR_LOCKED }
+    }
+    assert broken > 0 && broken < 60
+}
+
+test "T587 a trap is found once" {
+    let scene = door_scene(0)?
+    for (detected, sounds) in [(0u16, 0u64), (1, 1), (1, 0), (0, 0), (1, 1)] {
+        scene.world.set_trap_detected(.Door(scene.door), detected)
+        assert scene.world.areas[0].doors[0].trap.detected == detected && scene.world.take_events().len() == sounds
+    }
+}
+
+test "T587 who has not learned to disarm traps in IWD2" {
+    for (untrained, disarmed) in [(0i32, false), (1, true)] {
+        let scene = door_scene(0, .Some(gemrb.ie.GFFlags.RULES_3ED))?
+        scene.world.rules.skill_stats = [[gemrb.ie.IE_TRAPS.to_i32(), gemrb.ie.IE_INT.to_i32(), untrained]]
+        set_skills(mut scene.world, scene.hero, 0, 0, 10)
+        let _ = scene.world.modify_actor(scene.hero) { mut a => a.modified[gemrb.ie.IE_INT.to_u64()] = 40 }
+        scene.change() { mut d =>
+            d.trap.trapped = 1
+            d.trap.detected = 1
+        }
+        scene.world.disarm_trap(.Door(scene.door), scene.hero)
+        assert (scene.world.areas[0].doors[0].trap.trapped == 0) == disarmed
+        assert scene.triggers() == [(if disarmed { 0x56u16 } else { 0x5f }, scene.hero.id)]
+    }
+}
+
+test "T587 messages that the player does not want" {
+    let scene = door_scene(DOOR_LOCKED)?
+    // FT_MISC, which the text of a locked door belongs to
+    scene.world.control.feedback = 0xffff & ~32
+    assert !scene.world.use_door(scene.door, scene.hero)
+    assert scene.world.take_events() == [.DefaultSound(DefaultSound { index: 7, channel: "ACTIONS", place: .Some(at(490, 910)) })]
+    scene.world.control.feedback = 0
+    set_skills(mut scene.world, scene.hero, 100, 0, 10)
+    scene.world.pick_door_lock(scene.door, scene.hero)
+    assert scene.world.take_events() == [.DefaultSound(DefaultSound { index: 11, channel: "HITS" }), sound_at_door("UNLOCK")]
+}
+
+test "T587 PST shows the messages over the head" {
+    let scene = door_scene(DOOR_LOCKED | 1, .Some(gemrb.ie.GFFlags.ONSCREEN_TEXT))?
+    assert !scene.world.use_door(scene.door, scene.hero)
+    let events = scene.world.take_events()
+    assert events[0] == .Message(Message { text: .Constant(2), color: 0xD7D7BEFF, speaker: .Some(.Actor(scene.hero)), over_head: .Some(.Door(scene.door)) })
+    set_skills(mut scene.world, scene.hero, 100, 0, 10)
+    scene.world.pick_door_lock(scene.door, scene.hero)
+    assert scene.world.take_events()[0] == .Message(Message { text: .Constant(71), color: 0xD7D7BEFF, speaker: .Some(.Actor(scene.hero)), over_head: .Some(.Actor(scene.hero)) })
+}
+
+test "T563 a locked door, its key and the door again" {
+    let scene = door_scene(DOOR_LOCKED | DOOR_KEY)?
+    scene.change() { mut d => d.trap.key = resource("RUBY") }
+    let refused: Vec<WorldEvent> = [
+        .Message(Message { text: .Constant(2), color: 0xD7D7BEFF }),
+        .DefaultSound(DefaultSound { index: 7, channel: "ACTIONS", place: .Some(at(490, 910)) }),
+    ]
+    assert !scene.world.use_door(scene.door, scene.hero)
+    assert scene.world.take_events() == refused && scene.triggers() == [(0xafu16, scene.hero.id)] && !scene.is_open()
+    let .Some(hero) = scene.world.actor(scene.hero) else { fail NotFound {} }
+    assert hero.motion.orientation == gemrb.geom.Orientation.facing(at(500, 910), at(490, 910))
+
+    give_item(mut scene.world, scene.hero, "RUBY")
+    assert scene.world.use_door(scene.door, scene.hero)
+    assert scene.is_open() && scene.flags() & DOOR_LOCKED == 0 && names_of(scene.world, scene.hero) == ["-"]
+    assert scene.triggers() == [(0x9du16, scene.hero.id)]
+    // C++ says nothing about the key
+    assert scene.world.take_events() == [sound_at_door("UNLOCK"), sound_at_door("OPEN"), .Refresh(TARGET_CHANGED)]
+    assert scene.world.take_events().is_empty()
+
+    // from now on it needs no key
+    assert scene.world.use_door(scene.door, scene.hero) && !scene.is_open()
+    assert scene.world.take_events() == [sound_at_door("CLOSE"), .Refresh(TARGET_CHANGED)]
+}
+
+test "T563 a locked door that is open, and one with a text of its own" {
+    let scene = door_scene(DOOR_LOCKED | 1, .Some(gemrb.ie.GFFlags.RULES_3ED))?
+    // the flag alone is not enough
+    for (flags, own, text) in [
+        (0u32, 4711u32, MessageText.Constant(2)), (DOOR_LOCKEDINFOTEXT, NO_TEXT, .Constant(2)), (DOOR_LOCKEDINFOTEXT, 4711, .Reference(4711)),
+    ] {
+        scene.change() { mut d =>
+            d.flags = DOOR_LOCKED | 1 | flags
+            d.locked_text = own
+        }
+        assert !scene.world.use_door(scene.door, scene.hero)
+        assert scene.world.take_events() == [
+            .Message(Message { text: text.clone(), color: 0xD7D7BEFF }),
+            .DefaultSound(DefaultSound { index: 8, channel: "ACTIONS", place: .Some(at(490, 910)) }),
+        ]
+    }
+}

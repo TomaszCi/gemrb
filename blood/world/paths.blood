@@ -26,9 +26,10 @@ const RUNNING: u8 = 15
 pub fn World.request_path(mut world: World, request: PathRequest) -> u16 {
     world.cancel_path(request.actor)
     if !world.can_answer(request) { return 0 }
+    let asked_at = if world.actor(request.actor) is .Some(actor) { actor.core.position } else { request.source }
     // 65535 is never used, as in C++
     world.paths.last_id = if world.paths.last_id >= 65534 { 1 } else { world.paths.last_id + 1 }
-    let numbered = PathRequest { id: world.paths.last_id, ..request }
+    let numbered = PathRequest { id: world.paths.last_id, asked_at, ..request }
     let _ = world.modify_actor(request.actor) { mut a =>
         a.motion.request = numbered.id
         a.motion.state = .FindPathScheduled
@@ -95,33 +96,55 @@ priv fn priority_rank(priority: PathPriority) -> u8 {
 
 /// Searches with the actors as they are now. Does nothing if the actor or the area is gone.
 priv fn World.answer_request(mut world: World, request: PathRequest) {
-    let .Some(index) = world.areas.find_index { area => area.core.id == request.area.id } else { return }
+    let .Some(index) = world.find_area(request.area) else { return }
     let .Some(mover) = world.actor(request.actor) else { return }
-    let hour = schedule_hour(world.game.time)
-    let fighting = world.game.combat_counter != 0
-    let actors = Traversability.new(world.areas[index].terrain.size)
-    let marked: Vec<MarkedActor> = []
-    for id in world.areas[index].actors {
-        let .Some(other) = world.actor(id) else { continue }
-        if other.is_dead() || !other.is_scheduled(hour) { continue }
-        actors.add(other.core.position, other.motion.circle_size, other.is_bumpable(fighting))
-        if other.blocks_search_map() { marked.push(other.marked()) }
-    }
+    let actors = world.traversability(request.area)
     let own = mover.marked()
     // who has left the area has no mark there
     let has_mark = mover.blocks_search_map() && mover.core.area == .Some(request.area)
     let options = PathOptions {
-        circle_size: mover.motion.circle_size, bumpable: mover.is_bumpable(fighting), min_distance: request.min_distance, flags: request.flags,
+        circle_size: mover.motion.circle_size, bumpable: mover.is_bumpable(world.game.combat_counter != 0), min_distance: request.min_distance,
+        flags: request.flags,
     }
 
-    if has_mark { world.areas[index].terrain.clear_mark(own, marked) }
-    let nodes = world.paths.finder.find_path(world.areas[index].terrain, actors, request.source, request.destination, mut world.rng, options)
-    if nodes.is_empty() && request.may_ignore_actors {
-        options.flags &= ~PF_ACTORS_ARE_BLOCKING
-        nodes = world.paths.finder.find_path(world.areas[index].terrain, actors, request.source, request.destination, mut world.rng, options)
+    if world.paths.mode == .Immediate {
+        if has_mark { world.clear_mark_of(request.actor) }
+        let nodes = search(mut world.paths.finder, world.areas[index].terrain, actors, request, options, mut world.rng)
+        if has_mark { world.areas[index].terrain.paint_actor(own) }
+        world.paths.found.push(FoundPath { request, nodes })
+        return
     }
-    if has_mark { world.areas[index].terrain.paint_actor(own) }
+    // as in C++, only the mark where the actor asked is cleared, in a copy of the map: what is left of a newer one is in its way
+    let terrain = world.areas[index].terrain.clone()
+    if has_mark {
+        terrain.clear_mark(MarkedActor { position: request.asked_at, tile: request.asked_at.to_tile(), ..own }, world.marks_in(index))
+    }
+    let nodes = search(mut world.paths.finder, terrain, actors, request, options, mut world.rng)
     world.paths.found.push(FoundPath { request, nodes })
+}
+
+/// PerformPathCalculation
+priv fn search(
+    mut finder: PathFinder, terrain: Terrain, actors: Traversability, request: PathRequest, options: PathOptions, mut rng: gemrb.rng.Rng,
+) -> Vec<PathNode> {
+    let nodes = finder.find_path(terrain, actors, request.source, request.destination, mut rng, options)
+    if !nodes.is_empty() || !request.may_ignore_actors { return nodes }
+    let alone = PathOptions { flags: options.flags & ~PF_ACTORS_ARE_BLOCKING, ..options }
+    finder.find_path(terrain, actors, request.source, request.destination, mut rng, alone)
+}
+
+/// Who stands where, for a search. Without tiles if the area is gone.
+pub fn World.traversability(world: World, area: AreaId) -> Traversability {
+    let .Some(map) = world.area(area) else { return Traversability.new(gemrb.geom.Size { w: 0, h: 0 }) }
+    let actors = Traversability.new(map.terrain.size)
+    let hour = schedule_hour(world.game.time)
+    let fighting = world.game.combat_counter != 0
+    for id in map.actors {
+        let .Some(actor) = world.actor(id) else { continue }
+        if actor.is_dead() || !actor.is_scheduled(hour) { continue }
+        actors.add(actor.core.position, actor.motion.circle_size, actor.is_bumpable(fighting))
+    }
+    actors
 }
 
 /// The bit of a schedule at this time, whose hours begin at half past. Before the first one it wraps around, as in C++.
@@ -149,13 +172,13 @@ fn Actor.is_bumpable(actor: Actor, fighting: bool) -> bool {
 }
 
 /// BlocksSearchMap
-priv fn Actor.blocks_search_map(actor: Actor) -> bool {
+fn Actor.blocks_search_map(actor: Actor) -> bool {
     actor.modified[gemrb.ie.IE_DONOTJUMP.to_u64()] < UNHINDERED && actor.core.flags & (IF_REALLYDIED | IF_JUSTDIED) == 0 &&
         actor.modified[gemrb.ie.IE_AVATARREMOVAL.to_u64()] == 0
 }
 
 /// IsPC of C++ is about the allegiance, not about the party.
-priv fn Actor.marked(actor: Actor) -> MarkedActor {
+fn Actor.marked(actor: Actor) -> MarkedActor {
     MarkedActor {
         actor: ActorId { id: actor.core.id }, position: actor.core.position, tile: actor.core.position.to_tile(), circle_size: actor.motion.circle_size,
         is_pc: actor.modified[gemrb.ie.IE_EA.to_u64()] <= gemrb.ie.EA_CHARMED,

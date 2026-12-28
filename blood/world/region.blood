@@ -1,0 +1,132 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+/// Traps, texts and exits on the ground: InfoPoint of C++, with the questions about the party that exits ask.
+namespace gemrb.world
+
+const TRAVEL_PARTY: u32 = 4
+const TRAP_NPC: u32 = 64
+/// Only for the party. In IWD2 this is the bit for the place to use.
+const TRAVEL_NONPC: u32 = 512
+const TRAP_USEPOINT: u32 = 1024
+
+/// MAX_TRAVELING_DISTANCE
+const TRAVELING_DISTANCE: u32 = 400
+
+// what is_everyone_near also asks (ENP)
+pub const ENP_CAN_MOVE: u32 = 1
+pub const ENP_ONLY_SELECTED: u32 = 2
+pub const ENP_FAMILIARS: u32 = 4
+
+/// CT_*: what happens to an actor who enters an exit.
+@derive(Copy, Eq, Show)
+pub enum Travel {
+    CannotMove
+    /// It goes alone.
+    Active
+    /// The whole party has to go, and is not near.
+    GoCloser
+    Whole
+    /// Not all who are selected are near.
+    Selected
+    MoveSelected
+}
+
+fn World.modify_region(mut world: World, id: RegionId, f: |mut Region| -> ()) {
+    let .Some(index) = world.find_area(id.area) else { return }
+    let .Some(place) = world.areas[index].regions.find_index { entry => entry.core.id == id.id } else { return }
+    f(mut world.areas[index].regions[place])
+}
+
+/// MAX_OPERATING_DISTANCE: how far away someone can use a door, a container or an exit.
+pub fn World.operating_distance(world: World) -> u32 { if world.rules.has(gemrb.ie.GFFlags.AREA_OVERRIDE) { 120 } else { 40 } }
+
+/// The bit for the place to use, which PST does not have.
+priv fn World.use_point_bit(world: World) -> u32 {
+    if world.rules.has(gemrb.ie.GFFlags.USEPOINT_400) { return TRAP_USEPOINT }
+    if world.rules.has(gemrb.ie.GFFlags.USEPOINT_200) { TRAVEL_NONPC } else { 0 }
+}
+
+/// GetCursor
+pub fn World.region_cursor(world: World, id: RegionId, mode: TargetMode) -> i32 {
+    let .Some(entry) = world.region(id) else { return gemrb.ie.IE_CURSOR_INVALID }
+    let cursor = if mode == .Pick {
+        if world.sees_trap(.Region(id)) { gemrb.ie.IE_CURSOR_TRAP } else { gemrb.ie.IE_CURSOR_STEALTH | gemrb.ie.IE_CURSOR_GRAY }
+    } else if entry.kind == .Trap { gemrb.ie.IE_CURSOR_WALK } else { entry.trap.cursor }
+    cursor.to_i32()
+}
+
+/// CheckTravel
+pub fn World.check_travel(world: World, id: RegionId, actor: ActorId) -> Travel {
+    let .Some(entry) = world.region(id) else { return .CannotMove }
+    let .Some(who) = world.actor(actor) else { return .CannotMove }
+    let .Some(area) = who.core.area else { return .CannotMove }
+    if entry.flags & TRAP_DEACTIVATED != 0 { return .CannotMove }
+    let place = who.core.position
+    let is_member = who.is_with_party()
+    if !is_member && entry.flags & TRAVEL_NONPC != 0 && world.use_point_bit() != TRAVEL_NONPC { return .CannotMove }
+    // the party of PST always travels together, wherever its members are
+    let is_team = world.rules.has(gemrb.ie.GFFlags.TEAM_MOVEMENT)
+    if is_member && (is_team || entry.flags & TRAVEL_PARTY != 0) {
+        return if is_team || world.is_everyone_near(area, place, ENP_CAN_MOVE | ENP_FAMILIARS) { .Whole } else { .GoCloser }
+    }
+    if who.motion.selected != 1 { return .Active }
+    if world.is_everyone_near(area, place, ENP_CAN_MOVE | ENP_ONLY_SELECTED) { .MoveSelected } else { .Selected }
+}
+
+/// Whether the actor is where the region works.
+priv fn World.is_at_region(world: World, actor: Actor, entry: Region) -> bool {
+    let p = actor.core.position
+    let is_travel = entry.kind == .Travel
+    let reach = world.operating_distance()
+    let is_inside = if entry.trap.outline is .Some(outline) { outline.contains(p) || (is_travel && outline.bounds().contains(p)) } else { entry.core.box.contains(p) }
+    // some exits, such as the one of ar1405 of PST, can only be reached by these places
+    let is_near = is_travel && (actor.distance_from(entry.trap.launch) < reach || actor.distance_from(entry.talk_position) < reach)
+    is_inside || is_near || (entry.flags & world.use_point_bit() != 0 && actor.distance_from(entry.use_point) < reach)
+}
+
+/// Entered: true if the actor is there and the region works for it, which sets off its trap. Travelling is for the caller.
+pub fn World.enter_region(mut world: World, id: RegionId, actor: ActorId) -> bool {
+    let .Some(entry) = world.region(id) else { return false }
+    let .Some(who) = world.actor(actor) else { return false }
+    if !world.is_at_region(who, entry) { return false }
+    if entry.kind != .Travel {
+        if who.core.flags & IF_INTRAP != 0 { return false }
+        // who disarms a trap may walk into it
+        if entry.kind == .Trap && who.disarming == id.id { return false }
+        if entry.flags & TRAP_NPC == 0 && !who.is_with_party() { return false }
+        if !world.trigger_trap(.Region(id), actor.id) { return false }
+    }
+    let _ = world.modify_actor(actor) { mut a => a.core.last.marked = id.id }
+    true
+}
+
+// the party
+
+/// EveryoneStopped
+pub fn World.is_everyone_stopped(world: World) -> bool {
+    for id in world.game.party { if world.actor(id) is .Some(actor) { if actor.is_in_move() { return false } } }
+    true
+}
+
+/// EveryoneNearPoint. `flags`: ENP_*. The dead do not count.
+pub fn World.is_everyone_near(world: World, area: AreaId, p: gemrb.geom.Point, flags: u32) -> bool {
+    for id in world.game.party { if world.actor(id) is .Some(actor) { if !actor.is_near(area, p, flags) { return false } } }
+    if flags & ENP_FAMILIARS == 0 { return true }
+    for id in world.game.npcs {
+        let .Some(actor) = world.actor(id) else { continue }
+        if actor.base[gemrb.ie.IE_EA.to_u64()] == gemrb.ie.EA_FAMILIAR && !actor.is_near(area, p, flags) { return false }
+    }
+    true
+}
+
+priv fn Actor.is_near(actor: Actor, area: AreaId, p: gemrb.geom.Point, flags: u32) -> bool {
+    let state = actor.stat(gemrb.ie.IE_STATE_ID)
+    if state & gemrb.ie.STATE_DEAD != 0 || (flags & ENP_ONLY_SELECTED != 0 && actor.motion.selected == 0) { return true }
+    let is_uncontrollable = actor.stat(gemrb.ie.IE_EA) > gemrb.ie.EA_GOODCUTOFF || state & gemrb.ie.STATE_CANTMOVE != 0
+    if flags & ENP_CAN_MOVE != 0 && is_uncontrollable { return false }
+    // a familiar in the bag of its master is in no area
+    let .Some(own) = actor.core.area else { return true }
+    own == area && gemrb.geom.distance(p, actor.core.position) <= TRAVELING_DISTANCE
+}

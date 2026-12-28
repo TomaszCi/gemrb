@@ -1,0 +1,192 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace gemrb.world
+
+/// All steps of WorldVectors.h, with texts over an actor, a door and the area.
+priv fn text_steps(mut world: World, area: AreaId, name: str, features: [u32]) needs { std.sys.Fs, std.test.Asserts } fails {
+    std.sys.IoError
+    std.Malformed
+    NotFound
+} {
+    world.rules.colors = gemrb.formats.Colors.new()
+    for feature in features { world.rules.features[feature.to_u64()] = true }
+    let base = world.next_id + 1 - 15
+    let actor = put_walker(mut world, area, .Protagon, at(600, 900))?
+    let owners: Vec<ScriptableRef> = [.Actor(actor), .Door(DoorId { area, id: world.areas[0].doors[0].core.id }), .Area(area)]
+    let inputs = gemrb.testkit.Inputs.new(589)
+    let v = gemrb.testkit.Vectors.new(60)
+    for n in 0..300 {
+        let owner = owners[inputs.pick(0, 2).to_u64()]
+        let kind = inputs.pick(0, 5)
+        match kind {
+            0 | 1 => {
+                let text = "text $n"
+                if inputs.pick(0, 1) != 0 { text.push("\nmore") }
+                let shown = inputs.pick(0, 3) != 0
+                let append = inputs.pick(0, 1) != 0
+                world.set_head_text(owner, text, shown, append, if inputs.pick(0, 1) != 0 { 0x0A141EFF } else { 0xFF })
+            }
+            2 => world.set_head_text(owner, ""),
+            3 => { let _ = world.show_head_text(owner, inputs.pick(0, 1) != 0) }
+            4 => {
+                let x = inputs.pick(0, 900)
+                world.fix_head_text(owner, at(x, inputs.pick(0, 900)))
+            }
+            _ => {}
+        }
+        world.game.time += inputs.pick(0, 40).to_u32()
+        let drawn = world.draw_head_texts(owner)
+        let .Some(core) = world.core(owner) else { fail NotFound {} }
+        let line = "$n ${if owner is .Area(_) { "map" } else { id_text(core.id, base) }} $kind ${bit(core.overhead.shown)} ${world.head_height(owner)}"
+        for text in core.overhead.texts {
+            line.push(" ${text.start}:${point_text(text.position)}:${point_text(text.scroll)}:${rgba_text(text.color)}:${text.text.replace("\n", "/")}")
+        }
+        let first = true
+        for print in drawn {
+            line.push("${if first { " | " } else { "; " }}print [${region_text(print.box)}] ${rgba_text(print.color)} 11 ${print.text.replace("\n", "/")}")
+            first = false
+        }
+        v.line(line)
+    }
+    v.assert_equal("world.txt", "texts over heads$name")?
+}
+
+priv fn rgba_text(color: u32) -> str { gemrb.testkit.hex64(color.to_u64())[8..].clone() }
+
+test "T589 texts over heads" {
+    provide { std.sys.Host } {
+        gemrb.testkit.world.with_demo_game() { mut _world, files =>
+            provide { gemrb.res.Live(files), std.Log.Null } {
+                let features = [gemrb.ie.GFFlags.ONSCREEN_TEXT, gemrb.ie.GFFlags.RULES_3ED]
+                for (name, count) in [("", 0u64), (" with ONSCREEN_TEXT", 1), (" with ONSCREEN_TEXT and RULES_3ED", 2)] {
+                    let (world, area) = game_world("demo")?
+                    text_steps(mut world, area, name, features[..count])?
+                }
+            }
+        }?
+    }
+}
+
+/// A world without files at the time 0 with an actor at 600,400.
+priv fn text_scene(feature: Option<u32> = .None) -> (World, ActorId) fails { NotFound } {
+    let world = World.new(Rules.new(), 589)
+    if feature is .Some(key) { set_feature(mut world, key, true) }
+    let area = open_area(mut world)
+    let id = put_walker(mut world, area, .Protagon, at(600, 400))?
+    world.game.time = 150
+    (world, id)
+}
+
+priv fn starts(world: World, id: ActorId) -> Vec<u64> { if world.actor(id) is .Some(a) { [text.start for text in a.core.overhead.texts] } else { [] } }
+
+priv fn alpha_of(drawn: [HeadPrint]) -> Option<u32> { if drawn.len() == 0 { .None } else { .Some(drawn[0].color & 0xff) } }
+
+test "T589 a text fades in six seconds and ends" {
+    let (world, id) = text_scene()?
+    let who: ScriptableRef = .Actor(id)
+    world.set_head_text(who, "Hello", true, true, 0x01020304)
+    // 15 ticks are a second. As in C++, the text is clear 2.56 seconds before the end and comes back until then
+    for (tick, alpha) in [(150u32, Option<u32>.Some(4)), (201, .Some(4)), (202, .Some(2)), (239, .Some(249)), (240, .None), (241, .None)] {
+        world.game.time = tick
+        let drawn = world.draw_head_texts(who)
+        assert alpha_of(drawn) == alpha
+        assert drawn.is_empty() || (drawn[0].color >> 8 == 0x010203 && drawn[0].text == "Hello")
+    }
+    let .Some(core) = world.core(who) else { fail NotFound {} }
+    assert !core.overhead.shown && core.overhead.texts.len() == 1 && core.overhead.texts[0].text == "Hello" && core.overhead.texts[0].start == 0
+    // and shows again
+    assert world.show_head_text(who, true) && world.draw_head_texts(who).len() == 1
+    assert world.show_head_text(who, false) && !world.show_head_text(who, false) && world.draw_head_texts(who).is_empty()
+}
+
+test "T589 the place of a text" {
+    let (world, id) = text_scene()?
+    let who: ScriptableRef = .Actor(id)
+    world.control.viewport = gemrb.geom.Region.new(50, 60, 640, 480)
+    world.set_head_text(who, "Hello")
+    // the circle of a protagon has the size 2
+    assert world.draw_head_texts(who)[0].box == gemrb.geom.Region.new(450, 240, 200, 400)
+    let _ = world.modify_actor(id) { mut a => a.motion.circle_size = 3 }
+    world.move_to(id, at(610, 420))
+    assert world.draw_head_texts(who)[0].box == gemrb.geom.Region.new(460, 210, 200, 400)
+    // from now on it does not follow
+    world.fix_head_text(who, at(300, 300))
+    world.move_to(id, at(700, 500))
+    assert world.draw_head_texts(who)[0].box == gemrb.geom.Region.new(150, 90, 200, 400)
+    world.set_head_text(who, "Again")
+    assert world.draw_head_texts(who)[0].box == gemrb.geom.Region.new(550, 290, 200, 400)
+}
+
+test "T589 colors that nobody chose" {
+    let (world, id) = text_scene()?
+    let area = world.areas[0].core.id
+    let map = AreaId { id: area }
+    let door = world.add_door(map, variable("Door"))?
+    let entry = world.add_region(map, variable("Info"))?
+    for (name, color) in [("FLOAT_TXT_ACTOR", 0x010101FFu32), ("FLOAT_TXT_INFO", 0x020202FF), ("FLOAT_TXT_OTHER", 0x030303FF)] { world.rules.colors.set(name, color) }
+    let owners: Vec<(ScriptableRef, u32)> = [(.Actor(id), 0x010101FF), (.Region(entry), 0x020202FF), (.Door(door), 0x030303FF), (.Area(map), 0x030303FF)]
+    for (owner, color) in owners {
+        world.set_head_text(owner, "Hello")
+        assert world.draw_head_texts(owner)[0].color == color
+    }
+}
+
+test "T589 PST has one text after the other" {
+    let (world, id) = text_scene(.Some(gemrb.ie.GFFlags.ONSCREEN_TEXT))?
+    let who: ScriptableRef = .Actor(id)
+    // 10 seconds after the start of the game. A line more takes 30 ms more
+    for text in ["one", "two\nlines", "three", "four"] { world.set_head_text(who, text) }
+    assert starts(world, id) == [0u64, 10000, 10150, 10330, 10480]
+    assert [text.text.clone() for text in world.draw_head_texts(who)] == ["one"]
+    world.game.time = 154
+    let drawn = world.draw_head_texts(who)
+    // 2 pixels up with each picture
+    assert [text.box.y for text in drawn] == [298i32, 300] && [text.text.clone() for text in drawn] == ["one", "two\nlines"]
+    // each stays 1.8 seconds, and what is over goes away
+    world.game.time = 178
+    assert world.draw_head_texts(who).len() == 3 && starts(world, id) == [0u64, 10150, 10330, 10480]
+    world.game.time = 190
+    assert world.draw_head_texts(who).is_empty() && starts(world, id) == [0u64]
+    let .Some(core) = world.core(who) else { fail NotFound {} }
+    assert !core.overhead.shown
+
+    // the text of a health bar replaces the first one
+    world.set_head_text(who, "10/20", true, false)
+    world.set_head_text(who, "9/20", true, false)
+    assert starts(world, id).len() == 1 && world.draw_head_texts(who)[0].text == "9/20"
+}
+
+test "T589 each line break of a text makes the next one wait longer" {
+    for (text, wait) in [("one", 150u64), ("two\nlines", 180), ("one\n", 180), ("\n", 180), ("\n\n", 210)] {
+        let (world, id) = text_scene(.Some(gemrb.ie.GFFlags.ONSCREEN_TEXT))?
+        world.set_head_text(.Actor(id), text)
+        world.set_head_text(.Actor(id), "next")
+        assert starts(world, id) == [0u64, 10000, 10000 + wait]
+    }
+}
+
+test "T589 a dark box behind the texts" {
+    for (feature, dark) in [
+        (gemrb.ie.GFFlags.RULES_3ED, true), (gemrb.ie.GFFlags.HAS_EE_EFFECTS, true), (gemrb.ie.GFFlags.ONSCREEN_TEXT, false),
+    ] {
+        let (world, id) = text_scene(.Some(feature))?
+        world.set_head_text(.Actor(id), "Hello")
+        assert world.draw_head_texts(.Actor(id))[0].has_background == dark
+    }
+}
+
+test "T589 texts of those who are gone" {
+    let (world, id) = text_scene()?
+    assert world.remove_actor(id)
+    let who: ScriptableRef = .Actor(id)
+    world.set_head_text(who, "Hello")
+    world.fix_head_text(who, at(1, 1))
+    assert !world.show_head_text(who, true) && world.draw_head_texts(who).is_empty()
+    let area = AreaId { id: world.areas[0].core.id }
+    // a text with a number that does not exist
+    assert !world.show_head_text(.Area(area), true, 5)
+    world.fix_head_text(.Area(area), at(1, 1), 5)
+    assert !world.areas[0].core.overhead.shown
+}

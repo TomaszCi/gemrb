@@ -1,0 +1,231 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+/// Containers and the piles of items on the ground: Container of C++, with the piles of Map.
+namespace gemrb.world
+
+pub const CONT_LOCKED: u32 = 1
+
+/// The bit of BG2 and the one of PST.
+const CONT_DISABLED: u32 = 32 | 128
+
+// bits of items (IE_INV_ITEM_*)
+const ACQUIRED: u32 = 0x10
+const STACKED: u32 = 0x80
+const MOVABLE: u32 = 0x400
+
+// lines of HCStrings
+const CONT_NOT_PICKABLE: u32 = 68
+const CONT_BASH_DONE: u32 = 90
+const CONT_BASH_FAILED: u32 = 91
+
+fn World.modify_container(mut world: World, id: ContainerId, f: |mut Container| -> ()) {
+    if world.container_place(id) is .Some((index, place)) { f(mut world.areas[index].containers[place]) }
+}
+
+/// The places of the area and of the container in it.
+priv fn World.container_place(world: World, id: ContainerId) -> Option<(u64, u64)> {
+    let .Some(index) = world.find_area(id.area) else { return .None }
+    let .Some(place) = world.areas[index].containers.find_index { container => container.core.id == id.id } else { return .None }
+    .Some((index, place))
+}
+
+/// GetCursor. `last` is the one that shows now.
+pub fn World.container_cursor(world: World, id: ContainerId, mode: TargetMode, last: i32) -> i32 {
+    let .Some(container) = world.container(id) else { return last }
+    if container.flags & CONT_DISABLED != 0 { return last }
+    if mode != .Pick { return gemrb.ie.IE_CURSOR_TAKE.to_i32() }
+    if world.sees_trap(.Container(id)) { return gemrb.ie.IE_CURSOR_TRAP.to_i32() }
+    let cursor = if container.flags & CONT_LOCKED != 0 { gemrb.ie.IE_CURSOR_LOCK2 } else { gemrb.ie.IE_CURSOR_STEALTH | gemrb.ie.IE_CURSOR_GRAY }
+    cursor.to_i32()
+}
+
+// locks
+
+/// Without a sound, unlike a door.
+pub fn World.set_container_locked(mut world: World, id: ContainerId, locked: bool) {
+    world.modify_container(id) { mut c => c.flags = if locked { c.flags | CONT_LOCKED } else { c.flags & ~CONT_LOCKED } }
+}
+
+/// TryUnlock: true if the container is not locked or the actor has the key, which stays.
+pub fn World.unlock_container(mut world: World, id: ContainerId, actor: ActorId) -> bool {
+    let .Some(container) = world.container(id) else { return false }
+    container.flags & CONT_LOCKED == 0 || world.has_key(.Container(id), actor, false)
+}
+
+/// TryPickLock
+pub fn World.pick_container_lock(mut world: World, id: ContainerId, actor: ActorId) {
+    let .Some(container) = world.container(id) else { return }
+    let difficulty = container.lock_difficulty.to_i32()
+    if world.picks_lock(.Container(id), actor, difficulty, container.open_fail, CONT_NOT_PICKABLE) { world.set_container_locked(id, false) }
+}
+
+/// TryBashLock
+pub fn World.bash_container(mut world: World, id: ContainerId, actor: ActorId) {
+    let .Some(container) = world.container(id) else { return }
+    if !world.breaks_lock(.Container(id), actor, container.lock_difficulty.to_i32(), CONT_BASH_FAILED) { return }
+    world.tell_about(.Actor(actor), actor, CONT_BASH_DONE)
+    world.set_container_locked(id, false)
+}
+
+// items
+
+priv fn load_item(name: gemrb.strings.ResRef) -> Option<gemrb.formats.Item> needs { gemrb.res.Resources } {
+    let found = gemrb.res.Resources.find(name_of(name), gemrb.res.ResType.Itm.format(), true)
+    let .Some(file) = move found else { return .None }
+    defer gemrb.res.Resource.close(move file)
+    try { .Some(gemrb.formats.read_item(file.reader())?) } catch { gemrb.formats.BadFormat { .. } => .None }
+}
+
+/// FindItem: the first one with this name and none of these flags, after `skip` others.
+fn Inventory.find_item(inventory: Inventory, name: gemrb.strings.ResRef, without_flags: u32 = 0, skip: u64 = 0) -> Option<u64> {
+    let left = skip
+    for slot in 0..inventory.slots.len() {
+        let .Some(entry) = inventory.slots[slot] else { continue }
+        if entry.item.name != name || entry.item.flags & without_flags != 0 { continue }
+        if left == 0 { return .Some(slot) }
+        left -= 1
+    }
+    .None
+}
+
+/// CalculateWeight: an item that comes for the first time also gets its own weight and the bit that it cannot be dropped.
+priv fn Inventory.weigh(mut inventory: Inventory) needs { gemrb.res.Resources } {
+    let weight: i32 = 0
+    for slot in 0..inventory.slots.len() {
+        let .Some(entry) = inventory.slots[slot].clone() else { continue }
+        if entry.weight == -1 {
+            entry.weight = 0
+            if load_item(entry.item.name) is .Some(file) {
+                entry.weight = file.weight.to_i32()
+                if entry.item.flags & MOVABLE == 0 { entry.item.flags |= UNDROPPABLE }
+            }
+        } else {
+            entry.item.flags &= ~ACQUIRED
+        }
+        let count = (entry.item.usages.get_cloned(0) ?? 0).to_i32()
+        weight += std.num.max(entry.weight, 0) * (if entry.max_stack != 0 { std.num.max(count, 1) } else { 1 })
+        inventory.slots[slot] = .Some(entry)
+    }
+    inventory.weight = weight
+}
+
+/// RefreshGroundIcons: the pictures of the first items of a pile. An item without one leaves its place empty.
+priv fn Container.refresh_icons(mut container: Container) needs { gemrb.res.Resources } {
+    if container.kind != IE_CONTAINER_PILE { return }
+    for i in 0..container.ground_icons.len() {
+        let icon = gemrb.strings.ResRef.new("")
+        if container.inventory.slots.get_cloned(i) is .Some(.Some(entry)) {
+            if load_item(entry.item.name) is .Some(file) {
+                let is_there = !file.ground_icon.is_empty() && gemrb.res.Resources.has(name_of(file.ground_icon), gemrb.res.ResType.Bam.format(), true)
+                if is_there { icon = file.ground_icon }
+            }
+        }
+        container.ground_icons[i] = icon
+    }
+}
+
+priv fn Container.add(mut container: Container, move item: InventoryItem) needs { gemrb.res.Resources } {
+    container.inventory.slots.push(.Some(move item))
+    container.inventory.weigh()
+    if container.inventory.slots.len() <= container.ground_icons.len() { container.refresh_icons() }
+}
+
+/// 0 or too many of a stack take all of it, and what is no stack goes as a whole.
+priv fn Container.take(mut container: Container, slot: u64, count: u32) -> Option<InventoryItem> needs { gemrb.res.Resources } {
+    let .Some(.Some(taken)) = container.inventory.slots.get_cloned(slot) else { return .None }
+    let all = (taken.item.usages.get_cloned(0) ?? 0).to_u32()
+    if count == 0 || count >= all || taken.item.flags & STACKED == 0 {
+        let _ = container.inventory.slots.remove(slot) catch { NotFound {} => .None }
+    } else {
+        let rest = taken.clone()
+        rest.item.usages[0] = (all - count).to_u16()
+        container.inventory.slots[slot] = .Some(rest)
+        taken.item.usages[0] = count.to_u16()
+    }
+    container.inventory.weigh()
+    if slot < container.ground_icons.len() { container.refresh_icons() }
+    .Some(taken)
+}
+
+/// AddItem: there is always room.
+pub fn World.add_to_container(mut world: World, id: ContainerId, move item: InventoryItem) needs { gemrb.res.Resources } {
+    if world.container_place(id) is .Some((index, place)) { world.areas[index].containers[place].add(move item) }
+}
+
+/// RemoveItem: `count` of a stack, or all with 0.
+pub fn World.take_from_container(mut world: World, id: ContainerId, slot: u64, count: u32) -> Option<InventoryItem> needs { gemrb.res.Resources } {
+    let .Some((index, place)) = world.container_place(id) else { return .None }
+    world.areas[index].containers[place].take(slot, count)
+}
+
+// piles
+
+/// GetPile: the pile of this tile, which is made if there is none.
+pub fn World.pile_at(mut world: World, area: AreaId, p: gemrb.geom.Point) -> Option<ContainerId> {
+    let tile = p.to_tile()
+    if world.container_at(area, tile.center(), .Some(IE_CONTAINER_PILE)) is .Some(id) { return .Some(id) }
+    let id = try { world.add_container(area, gemrb.strings.VarName.new("heap_${tile.x}.${tile.y}"))? } catch { NotFound {} => return .None }
+    world.modify_container(id) { mut pile =>
+        pile.kind = IE_CONTAINER_PILE
+        pile.core.position = tile.center()
+        pile.core.box = gemrb.geom.Region.from_points(tile.origin(), gemrb.geom.Tile { x: tile.x + 1, y: tile.y + 1 }.origin())
+    }
+    .Some(id)
+}
+
+/// AddItemToLocation
+pub fn World.drop_item(mut world: World, area: AreaId, p: gemrb.geom.Point, move item: InventoryItem) needs { gemrb.res.Resources } {
+    if world.pile_at(area, p) is .Some(id) { world.add_to_container(id, move item) }
+}
+
+/// ConsolidateContainers: removes empty piles, and counts the items in all containers.
+pub fn World.clean_piles(mut world: World, area: AreaId) -> u64 {
+    let .Some(index) = world.find_area(area) else { return 0 }
+    world.areas[index].containers.retain { container => container.kind != IE_CONTAINER_PILE || !container.inventory.slots.is_empty() }
+    let count: u64 = 0
+    for container in world.areas[index].containers { count += container.inventory.slots.len() }
+    count
+}
+
+/// MoveVisibleGroundPiles: all piles that the party has seen become one at this point.
+// shortcut: stacks are not filled up, until stage 9 has MergeItems
+pub fn World.gather_piles(mut world: World, area: AreaId, p: gemrb.geom.Point) needs { gemrb.res.Resources } {
+    let .Some(target) = world.pile_at(area, p) else { return }
+    let .Some(index) = world.find_area(area) else { return }
+    let place = world.areas[index].containers.len()
+    while place > 0 {
+        place -= 1
+        let pile = world.areas[index].containers[place]
+        if pile.kind != IE_CONTAINER_PILE || pile.core.id == target.id || !world.areas[index].is_explored(pile.core.position) { continue }
+        let slot = pile.inventory.slots.len()
+        while slot > 0 {
+            slot -= 1
+            if world.areas[index].containers[place].take(slot, 0) is .Some(item) { world.add_to_container(target, item) }
+        }
+        let _ = world.areas[index].containers.remove(place) catch { NotFound {} => continue }
+    }
+    world.sort_pile(target)
+}
+
+/// Puts the copies of each item next to each other, except those that cannot be dropped.
+priv fn World.sort_pile(mut world: World, id: ContainerId) needs { gemrb.res.Resources } {
+    let .Some((index, place)) = world.container_place(id) else { return }
+    let kept = world.rules.kept_items()
+    let slot = world.areas[index].containers[place].inventory.slots.len()
+    if slot < 3 { return }
+    while slot > 0 {
+        slot -= 1
+        let slots = world.areas[index].containers[place].inventory.slots
+        let .Some(entry) = slots[slot] else { continue }
+        let name = entry.item.name
+        let left = (slots.filter { other => if other is .Some(o) { o.item.name == name } else { false } }).len()
+        if left == 1 { continue }
+        while left > 0 {
+            left -= 1
+            let .Some(found) = world.areas[index].containers[place].inventory.find_item(name, kept, left) else { continue }
+            if world.areas[index].containers[place].take(found, 0) is .Some(item) { world.areas[index].containers[place].add(item) }
+        }
+    }
+}

@@ -1,0 +1,354 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+/// Traps, locks and keys: Highlightable of C++, which doors, containers and regions share.
+namespace gemrb.world
+
+// kinds of messages (FT_*)
+const FT_MISC: u32 = 32
+const FT_ANY: u32 = 0xffff
+
+// rows of defsound.2da (DS_*)
+const FOUND_SOUND: u32 = 10
+const PICKED_SOUND: u32 = 11
+const PICK_FAILED_SOUND: u32 = 12
+const DISARMED_SOUND: u32 = 13
+
+// lines of HCStrings
+const LOCKPICK_DONE: u32 = 71
+const LOCKPICK_FAILED: u32 = 72
+const DISARM_DONE: u32 = 86
+const DISARM_FAILED: u32 = 87
+const TRAP_FOUND: u32 = 189
+
+// texts of IWD2 for the rolls (ieStrRef::ROLL*)
+const BASH_ROLL: u32 = 20460
+const DISARM_ROLL: u32 = 39266
+const PICK_ROLL: u32 = 39301
+const DETECT_ROLL: u32 = 39303
+
+// triggers (trigger_*)
+const ENTERED: u16 = 0x4c
+const DETECTED: u16 = 0x54
+const RESET: u16 = 0x55
+const DISARMED: u16 = 0x56
+const UNLOCKED: u16 = 0x57
+const DISARM_HAS_FAILED: u16 = 0x5f
+const PICK_HAS_FAILED: u16 = 0x60
+const TRAP_TRIGGERED: u16 = 0x87
+const HARMLESS_ENTERED: u16 = 0x9f
+
+const DOOR_RESET: u32 = 4
+const CONT_RESET: u32 = 8
+const TRAP_RESET: u32 = 2
+
+/// Nobody finds, disarms or opens what is this difficult.
+const IMPOSSIBLE: i32 = 100
+
+/// The skill of a spell, which finds every trap.
+const SURE: i32 = 256
+
+/// IE_INV_ITEM_UNDROPPABLE
+const UNDROPPABLE: u32 = 8
+
+/// Bits of items that stay with their owner.
+fn Rules.kept_items(rules: Rules) -> u32 { if rules.has(gemrb.ie.GFFlags.NO_DROP_CAN_MOVE) { 0 } else { UNDROPPABLE } }
+
+/// core->Roll with one die.
+priv fn World.roll_die(mut world: World, sides: i32) -> i32 { if sides < 1 { 0 } else { world.draw(1, sides) } }
+
+// messages
+
+/// DisplayMsgAtLocation: a line of HCStrings about `owner`, for what `reader` did. `kind`: FT_*.
+fn World.tell_about(mut world: World, owner: ScriptableRef, reader: ActorId, text: u32, kind: u32 = FT_ANY, color: str = "LIGHT_GREY") {
+    if world.control.feedback & kind == 0 { return }
+    let who: ScriptableRef = .Actor(reader)
+    let is_over_head = world.rules.has(gemrb.ie.GFFlags.ONSCREEN_TEXT)
+    world.report(.Message(Message {
+        text: .Constant(text), color: world.rules.colors.get(color),
+        // PST has other texts for some of the readers
+        speaker: if is_over_head || owner == who { .Some(who) } else { .None },
+        over_head: if is_over_head { .Some(owner) } else { .None },
+    }))
+}
+
+/// DisplayRollStringName
+priv fn World.tell_roll(mut world: World, id: ActorId, text: u32, numbers: [i32]) {
+    if (world.control.options.get_cloned("EnableRollFeedback") ?? 0) == 0 { return }
+    let tokens = [Token { name: "$i", value: "${numbers[i]}" } for i in 0..numbers.len()]
+    world.report(.Message(Message { text: .Reference(text), color: world.rules.colors.get("LIGHT_GREY"), speaker: .Some(.Actor(id)), tokens }))
+}
+
+/// PlayDefaultSound
+fn World.default_sound(mut world: World, index: u32, channel: str = "HITS", place: Option<gemrb.geom.Point> = .None) {
+    world.report(.DefaultSound(DefaultSound { index, channel: channel.clone(), place }))
+}
+
+// skills
+
+/// GetAbilityBonus of IWD2.
+priv fn Actor.ability_bonus(actor: Actor, stat: u32) -> i32 { actor.stat(stat).to_i32() / 2 - 5 }
+
+/// GetSkill of IWD2: the bonus of dexterity is already in the stat. 0 for those who have to learn the skill first.
+priv fn World.skill_of(world: World, actor: Actor, stat: u32) -> i32 {
+    for row in world.rules.skill_stats {
+        if row[0] != stat.to_i32() { continue }
+        if actor.base[stat.to_u64()] == 0 && row[2] == 0 { return 0 }
+        let bonus = if row[1] == gemrb.ie.IE_DEX.to_i32() { 0 } else { actor.ability_bonus(row[1].to_u32()) }
+        return std.num.max(actor.stat(stat).to_i32() + bonus, 0)
+    }
+    -1
+}
+
+/// FaceTarget
+fn World.face(mut world: World, id: ActorId, p: gemrb.geom.Point) {
+    let _ = world.modify_actor(id) { mut a =>
+        a.motion.orientation = gemrb.geom.Orientation.facing(a.core.position, p)
+        a.motion.new_orientation = a.motion.orientation
+    }
+}
+
+// traps
+
+/// None for those without a trap, such as actors.
+pub fn World.trap_of(world: World, who: ScriptableRef) -> Option<view Trapped> {
+    match who {
+        .Door(id) => { if world.door(id) is .Some(door) { return .Some(door.trap) } }
+        .Container(id) => { if world.container(id) is .Some(container) { return .Some(container.trap) } }
+        .Region(id) => { if world.region(id) is .Some(entry) { return .Some(entry.trap) } }
+        _ => {}
+    }
+    .None
+}
+
+priv fn World.modify_trap(mut world: World, who: ScriptableRef, f: |mut Trapped| -> ()) {
+    match who {
+        .Door(id) => world.modify_door(id) { mut door => f(mut door.trap) },
+        .Container(id) => world.modify_container(id) { mut container => f(mut container.trap) },
+        .Region(id) => world.modify_region(id) { mut entry => f(mut entry.trap) },
+        _ => {}
+    }
+}
+
+/// TrapResets
+priv fn World.trap_resets(world: World, who: ScriptableRef) -> bool {
+    match who {
+        .Door(id) => { if world.door(id) is .Some(door) { return door.flags & DOOR_RESET != 0 } }
+        .Container(id) => { if world.container(id) is .Some(container) { return container.flags & CONT_RESET != 0 } }
+        .Region(id) => { if world.region(id) is .Some(entry) { return entry.flags & TRAP_RESET != 0 } }
+        _ => {}
+    }
+    false
+}
+
+/// CanDetectTrap
+priv fn World.can_detect_trap(world: World, who: ScriptableRef) -> bool {
+    match who {
+        .Door(id) => { if world.door(id) is .Some(door) { return door.flags & DOOR_DETECTABLE != 0 && door.trap.trapped != 0 } }
+        .Container(id) => {
+            let .Some(container) = world.container(id) else { return false }
+            return container.trap.trapped != 0 && (container.trap.detection != 0 || world.rules.has(gemrb.ie.GFFlags.RULES_3ED))
+        }
+        .Region(id) => {
+            if world.region(id) is .Some(entry) { return entry.flags & (TRAP_DETECTABLE | TRAP_DEACTIVATED) == TRAP_DETECTABLE }
+        }
+        _ => {}
+    }
+    false
+}
+
+/// VisibleTrap: the player sees the trap. `all`: also one that nobody has found.
+pub fn World.sees_trap(world: World, who: ScriptableRef, all: bool = false) -> bool {
+    let .Some(core) = world.core(who) else { return false }
+    let .Some(trap) = world.trap_of(who) else { return false }
+    // of the regions, only the traps show theirs
+    let is_shown = if who is .Region(id) { if world.region(id) is .Some(entry) { entry.kind == .Trap } else { false } } else { true }
+    is_shown && trap.trapped != 0 && world.can_detect_trap(who) && !core.scripts[0].is_empty() && (all || trap.detected != 0)
+}
+
+/// TriggerTrap: false if nothing goes off. `by` is the number of the one who did it.
+pub fn World.trigger_trap(mut world: World, who: ScriptableRef, by: u32) -> bool {
+    if who is .Region(id) {
+        let .Some(entry) = world.region(id) else { return false }
+        if entry.kind != .Trap { return true }
+        if entry.flags & TRAP_DEACTIVATED != 0 { return false }
+        if entry.trap.trapped == 0 {
+            world.add_trigger(who, TriggerEntry { id: HARMLESS_ENTERED, parameter1: by })
+            return true
+        }
+    }
+    let .Some(core) = world.core(who) else { return false }
+    let .Some(trap) = world.trap_of(who) else { return false }
+    // containers always run their scripts, and keep their traps
+    let is_container = if who is .Container(_) { true } else { false }
+    if trap.trapped == 0 && !is_container { return false }
+    if core.scripts[0].is_empty() && trap.sound.is_empty() { return false }
+    let id = core.id
+    // the lava of ar1401 of BG2 goes off again and again without the bit for it
+    let is_lava = core.name == gemrb.strings.VarName.new("muck") && !world.rules.has(gemrb.ie.GFFlags.RULES_3ED)
+    if world.trap_resets(who) {
+        world.add_trigger(who, TriggerEntry { id: RESET, parameter1: id })
+    } else if !is_container && !is_lava {
+        world.modify_trap(who) { mut t => t.trapped = 0 }
+    }
+    // these come last, so that the last trigger is the one who did it
+    world.add_trigger(who, TriggerEntry { id: ENTERED, parameter1: by })
+    world.add_trigger(who, TriggerEntry { id: TRAP_TRIGGERED, parameter1: by })
+    true
+}
+
+pub fn World.set_trap_detected(mut world: World, who: ScriptableRef, detected: u16) {
+    let .Some(trap) = world.trap_of(who) else { return }
+    if trap.detected == detected { return }
+    world.modify_trap(who) { mut t => t.detected = detected }
+    if detected != 0 { world.default_sound(FOUND_SOUND) }
+}
+
+/// DetectTrap. `skill` counts all bonuses, and 256 finds each trap that can be found.
+pub fn World.detect_trap(mut world: World, who: ScriptableRef, skill: i32, id: ActorId) {
+    let .Some(core) = world.core(who) else { return }
+    let .Some(trap) = world.trap_of(who) else { return }
+    let .Some(actor) = world.actor(id) else { return }
+    if !world.can_detect_trap(who) || trap.detected != 0 || core.scripts[0].is_empty() { return }
+    let used = if skill == SURE { skill } else { std.num.min(skill, IMPOSSIBLE) }
+    let difficulty = trap.detection.to_i32()
+    let sum = if world.rules.has(gemrb.ie.GFFlags.RULES_3ED) {
+        let bonus = actor.ability_bonus(gemrb.ie.IE_INT)
+        world.tell_roll(id, DETECT_ROLL, [used - bonus, difficulty / 5, bonus])
+        used * 7
+    } else {
+        used / 2 + world.roll_die(used / 2)
+    }
+    if sum <= difficulty { return }
+    world.set_trap_detected(who, 1)
+    world.add_trigger(who, TriggerEntry { id: DETECTED, parameter1: id.id })
+    world.tell_about(.Actor(id), id, TRAP_FOUND, FT_ANY, "WHITE")
+}
+
+/// TryDisarm. A trap that nobody has found cannot be disarmed, and one that stays goes off.
+// shortcut: no experience for traps and locks, until stage 5 has share_experience
+pub fn World.disarm_trap(mut world: World, who: ScriptableRef, id: ActorId) {
+    let .Some(trap) = world.trap_of(who) else { return }
+    let .Some(actor) = world.actor(id) else { return }
+    if trap.trapped == 0 || trap.detected == 0 { return }
+    let difficulty = trap.removal.to_i32()
+    let is_disarmed = false
+    if world.rules.has(gemrb.ie.GFFlags.RULES_3ED) {
+        let skill = world.skill_of(actor, gemrb.ie.IE_TRAPS)
+        let bonus = actor.ability_bonus(gemrb.ie.IE_INT)
+        let needed = if skill == 0 { IMPOSSIBLE } else { difficulty / 7 + 10 }
+        let roll = world.roll_die(20)
+        // C++ counts the bonus twice
+        is_disarmed = skill + roll + bonus > needed
+        world.tell_roll(id, DISARM_ROLL, [roll, skill - bonus, bonus, needed])
+    } else {
+        let half = actor.stat(gemrb.ie.IE_TRAPS).to_i32() / 2
+        is_disarmed = half + world.roll_die(half) > difficulty
+    }
+    world.add_trigger(who, TriggerEntry { id: if is_disarmed { DISARMED } else { DISARM_HAS_FAILED }, parameter1: id.id })
+    world.tell_about(.Actor(id), id, if is_disarmed { DISARM_DONE } else { DISARM_FAILED })
+    if is_disarmed {
+        world.modify_trap(who) { mut t => t.trapped = 0 }
+        world.default_sound(DISARMED_SOUND)
+    } else {
+        let _ = world.trigger_trap(who, id.id)
+    }
+}
+
+// locks
+
+/// TryUnlock: the actor, or for a member of the party anyone in it, has the key. `remove`: the key is used up.
+// shortcut: no keys in bags, until stage 9 has stores
+fn World.has_key(mut world: World, who: ScriptableRef, id: ActorId, remove: bool) -> bool {
+    let .Some(trap) = world.trap_of(who) else { return false }
+    let key = trap.key
+    if key.is_empty() { return false }
+    let .Some(actor) = world.actor(id) else { return false }
+    let .Some(owner) = (if actor.party_slot == 0 { world.first_with([id], key) } else { world.first_with(world.members_by_slot(), key) }) else { return false }
+    if !remove { return true }
+    let kept = world.rules.kept_items()
+    let _ = world.modify_actor(owner) { mut a =>
+        let last: Option<u64> = .None
+        for i in 0..a.inventory.slots.len() {
+            if a.inventory.slots[i] is .Some(entry) { if entry.item.name == key && entry.item.flags & kept == 0 { last = .Some(i) } }
+        }
+        if last is .Some(i) { a.inventory.slots[i] = .None }
+    }
+    true
+}
+
+/// As FindPC: the order of the slots, not the one in which they joined.
+priv fn World.members_by_slot(world: World) -> Vec<ActorId> {
+    let members: Vec<ActorId> = []
+    for slot in 1..world.game.party.len() + 1 {
+        for id in world.game.party {
+            if world.actor(id) is .Some(actor) { if actor.party_slot.to_u64() == slot { members.push(id) } }
+        }
+    }
+    members
+}
+
+priv fn World.first_with(world: World, ids: [ActorId], name: gemrb.strings.ResRef) -> Option<ActorId> {
+    for id in ids {
+        let .Some(actor) = world.actor(id) else { continue }
+        if actor.inventory.find_item(name) is .Some(_) { return .Some(id) }
+    }
+    .None
+}
+
+/// TryBashLock: true if the lock breaks, which the caller then opens. `fail_text`: a line of HCStrings.
+fn World.breaks_lock(mut world: World, who: ScriptableRef, id: ActorId, difficulty: i32, fail_text: u32) -> bool {
+    let .Some(actor) = world.actor(id) else { return false }
+    let .Some(core) = world.core(who) else { return false }
+    let place = core.position
+    let is_third = world.rules.has(gemrb.ie.GFFlags.RULES_3ED)
+    let luck = actor.stat(gemrb.ie.IE_LUCK).to_i32()
+    let bonus = if is_third { actor.ability_bonus(gemrb.ie.IE_STR) } else {
+        world.rules.strength_bonus(BEND_BARS, actor.stat(gemrb.ie.IE_STR).to_i32(), actor.stat(gemrb.ie.IE_STREXTRA).to_i32())
+    }
+    let needed = if is_third { difficulty / 6 + 9 } else { difficulty }
+    let sum = bonus + (if is_third { world.roll_die(20) } else { std.num.clamp(world.roll_die(10) + luck, 1, 10) })
+    world.face(id, place)
+    if is_third { world.tell_roll(id, BASH_ROLL, [sum, bonus, needed]) }
+    // a sum below 0 is a large one in C++, where it has no sign
+    if (sum >= 0 && sum < needed) || difficulty == IMPOSSIBLE {
+        world.tell_about(.Actor(id), id, fail_text, FT_ANY, "GOT_XP")
+        return false
+    }
+    world.add_trigger(who, TriggerEntry { id: UNLOCKED, parameter1: id.id })
+    true
+}
+
+/// The column of Rules.strength_bonus.
+const BEND_BARS: u64 = 2
+
+/// TryPickLock: true if the lock opens, which the caller then does. `own_text` is the one of the object for a lock that nobody
+/// can pick, and `fail_text` the usual one, a line of HCStrings.
+fn World.picks_lock(mut world: World, who: ScriptableRef, id: ActorId, difficulty: i32, own_text: u32, fail_text: u32) -> bool {
+    let .Some(actor) = world.actor(id) else { return false }
+    let me: ScriptableRef = .Actor(id)
+    if difficulty == IMPOSSIBLE {
+        if own_text != 0 && own_text != NO_TEXT {
+            world.report(.Message(Message { text: .Reference(own_text), color: world.rules.colors.get("GOT_XP"), speaker: .Some(me) }))
+        } else {
+            world.tell_about(me, id, fail_text, FT_ANY, "GOT_XP")
+        }
+        return false
+    }
+    let skill = actor.stat(gemrb.ie.IE_LOCKPICKING).to_i32()
+    if world.rules.has(gemrb.ie.GFFlags.RULES_3ED) {
+        if world.skill_of(actor, gemrb.ie.IE_LOCKPICKING) == 0 {
+            skill = 0
+        } else {
+            skill *= 7
+            let bonus = actor.ability_bonus(gemrb.ie.IE_DEX)
+            world.tell_roll(id, PICK_ROLL, [skill - bonus, difficulty, bonus])
+        }
+    }
+    let is_open = skill >= difficulty
+    if is_open { world.tell_about(me, id, LOCKPICK_DONE) } else { world.tell_about(me, id, LOCKPICK_FAILED, FT_ANY, "GOT_XP") }
+    world.default_sound(if is_open { PICKED_SOUND } else { PICK_FAILED_SOUND })
+    world.add_trigger(who, TriggerEntry { id: if is_open { UNLOCKED } else { PICK_HAS_FAILED }, parameter1: id.id })
+    is_open
+}
