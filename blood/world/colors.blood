@@ -1,0 +1,122 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+/// Changes of the colors in palettes.
+namespace gemrb.world
+
+@derive(Copy, Eq, Show)
+pub enum ColorChange { None, Add, Tint, Brighten }
+
+/// RGBModifier of C++.
+@derive(Copy, Eq, Show)
+pub struct ColorMod {
+    pub kind: ColorChange = .None
+    pub color: gemrb.image.Color
+    /// -1 changes the colors at once, a positive number is half of a pulse, and others change nothing.
+    pub speed: i32 = 0
+    pub phase: i32 = 0
+    pub locked: bool = false
+}
+
+/// Rows of 16 and of 32 colors, for the colors that a creature chooses.
+pub struct Gradients { pub short: Vec<Vec<gemrb.image.Color>> = [], pub long: Vec<Vec<gemrb.image.Color>> = [] }
+
+/// Where the places of the changes in a part end, from the color 4 on. Those from 0xa8 to 0xaf never change.
+const CHANGE_PLACES: [(u64, Option<u64>); 17] = [
+    (0x10, .Some(0)), (0x1c, .Some(1)), (0x28, .Some(2)), (0x34, .Some(3)), (0x40, .Some(4)), (0x4c, .Some(5)), (0x58, .Some(6)), (0x60, .Some(1)),
+    (0x68, .Some(2)), (0x70, .Some(1)), (0x78, .Some(0)), (0x88, .Some(4)), (0x90, .Some(1)), (0xa8, .Some(4)), (0xb0, .None), (0xb8, .Some(3)),
+    (0x100, .Some(4)),
+]
+
+/// Eight colors of a creature that are copies of others: to, and from.
+const COPIED_COLORS: [(u64, u64); 20] = [
+    (0x58, 0x11), (0x60, 0x1d), (0x68, 0x11), (0x70, 0x05), (0x78, 0x35), (0x80, 0x35), (0x88, 0x11), (0x90, 0x35), (0x98, 0x35), (0xa0, 0x35),
+    (0xb0, 0x29), (0xb8, 0x35), (0xc0, 0x35), (0xc8, 0x35), (0xd0, 0x35), (0xd8, 0x35), (0xe0, 0x35), (0xe8, 0x35), (0xf0, 0x35), (0xf8, 0x35),
+]
+
+pub fn Gradients.load() -> Gradients needs { std.Log, gemrb.res.Resources } {
+    let .Some(ini) = gemrb.formats.load_ini("gemrb") else { return Gradients {} }
+    Gradients { short: gradient_rows(ini.text("resources", "Palette16") ?? "", 16), long: gradient_rows(ini.text("resources", "Palette32") ?? "", 32) }
+}
+
+/// LoadPalette
+priv fn gradient_rows(name: str, count: i32) -> Vec<Vec<gemrb.image.Color>> needs { std.Log, gemrb.res.Resources } {
+    if name.is_empty() { return [] }
+    let .Some(image) = gemrb.image.load_image(name) else { return [] }
+    [[image.pixel(gemrb.geom.Point.new(x, y)) for x in 0..count] for y in 0..image.bounds.h]
+}
+
+/// GetPalette16 and GetPalette32. The first row stands for those that are missing.
+pub fn gradient(rows: [Vec<gemrb.image.Color>], index: u8) -> view Vec<gemrb.image.Color>
+    requires rows.len() > 0
+{
+    rows[if index.to_u64() < rows.len() { index.to_u64() } else { 0 }]
+}
+
+/// SetupPaperdollColours. Each byte of the colors is for one part: 0 is the body, 1 the weapon, 2 the second hand, and the others the helmet.
+pub fn doll_palette(gradients: Gradients, colors: [u32; 7], part: u32) -> gemrb.image.Palette {
+    if gradients.short.is_empty() { return gemrb.image.Palette.new() }
+    let shift = if part < 4 { 8 * part } else { 31 }
+    let buffer: [gemrb.image.Color; 256] = [gemrb.image.CLEAR; 256]
+    for i in 0u64..7 {
+        let row = gradient(gradients.short, (colors[i] >> shift & 0xff).to_u8())
+        for j in 0u64..12 { buffer[4 + i * 12 + j] = row[j] }
+    }
+    for (to, from) in COPIED_COLORS { for i in 0u64..8 { buffer[to + i] = buffer[from + i] } }
+    // the shadow
+    buffer[1] = gemrb.image.Color { r: 0, g: 0, b: 0, a: 255 }
+    gemrb.image.Palette.from_colors(buffer)
+}
+
+/// SetupRGBModification, with the 8 changes of one part.
+pub fn changed_parts(palette: gemrb.image.Palette, changes: [ColorMod]) -> gemrb.image.Palette {
+    let buffer: [gemrb.image.Color; 256] = [gemrb.image.CLEAR; 256]
+    for i in 0u64..4 { buffer[i] = palette.color(i.to_u8()) }
+    let start: u64 = 4
+    for (end, place) in CHANGE_PLACES {
+        for i in start..end {
+            let color = palette.color(i.to_u8())
+            buffer[i] = if place is .Some(number) { changes[number].apply(color) } else { color }
+        }
+        start = end
+    }
+    gemrb.image.Palette.from_colors(buffer)
+}
+
+/// SetupGlobalRGBModification. The transparent color and the shadow stay.
+pub fn changed_palette(palette: gemrb.image.Palette, change: ColorMod) -> gemrb.image.Palette {
+    gemrb.image.Palette.from_colors([if i < 2 { palette.color(i.to_u8()) } else { change.apply(palette.color(i.to_u8())) } for i in 0u64..256])
+}
+
+/// applyMod
+priv fn ColorMod.apply(change: ColorMod, color: gemrb.image.Color) -> gemrb.image.Color {
+    if change.kind == .None || change.speed == 0 || change.speed < -1 { return color }
+    let (r, g, b) = (color.r.to_i64(), color.g.to_i64(), color.b.to_i64())
+    let (by_r, by_g, by_b) = (change.color.r.to_i64(), change.color.g.to_i64(), change.color.b.to_i64())
+    let (new_r, new_g, new_b) = if change.speed == -1 {
+        match change.kind {
+            .Tint => (r * by_r >> 8, g * by_g >> 8, b * by_b >> 8)
+            .Brighten => (capped(r * by_r, 0x7FF) >> 3, capped(g * by_g, 0x7FF) >> 3, capped(b * by_b, 0x7FF) >> 3)
+            _ => (capped(r + by_r, 255), capped(g + by_g, 255), capped(b + by_b, 255))
+        }
+    } else {
+        let speed = change.speed.to_i64()
+        let phase = change.phase.to_i64() % (2 * speed)
+        // from 0 to 256 and back
+        let part = if phase > speed { 512 - 256 * phase / speed } else { 256 * phase / speed }
+        match change.kind {
+            .Tint => (r * pulsed(by_r, part) >> 16, g * pulsed(by_g, part) >> 16, b * pulsed(by_b, part) >> 16)
+            // C++ adds red instead of multiplying it
+            .Brighten => (capped(r + pulsed(by_r, part), 0x7FFFF) >> 11, capped(g * pulsed(by_g, part), 0x7FFFF) >> 11, capped(b * pulsed(by_b, part), 0x7FFFF) >> 11)
+            _ => (capped(r + (part * by_r >> 8), 255), capped(g + (part * by_g >> 8), 255), capped(b + (part * by_b >> 8), 255))
+        }
+    }
+    gemrb.image.Color { r: new_r.to_u8(), g: new_g.to_u8(), b: new_b.to_u8(), a: color.a }
+}
+
+/// Between 65536 for no change and 256 times the color.
+priv fn pulsed(color: i64, part: i64) -> i64 { 65536 + part * color - 256 * part }
+
+/// Negative numbers are large unsigned ones in C++.
+priv fn capped(value: i64, limit: i64) -> i64 { if value < 0 || value > limit { limit } else { value } }

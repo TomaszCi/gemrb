@@ -20,7 +20,7 @@ The files of each stage are in `design.md`. Which stages may run at the same tim
 - [ ] 2.8 Stage 8, 11e: state, skills, levels and sounds of actors (T604 to T606, T585 with live creatures)
 - [ ] 2.9 Stage 9, 11f: items, inventory and stores (T607 to T609)
 - [ ] 2.10 Stage 10, 11f: spells and spell books (T610, T611)
-- [ ] 2.11 Stage 11, 11h: character and scripted animations (T612 to T615)
+- [x] 2.11 Stage 11, 11h: character and scripted animations (T612 to T615), and drawn actors, ankhegs and paper dolls (T650 to T652)
 - [ ] 2.12 Stage 12, 11i: projectiles, casting and particles (T616 to T620)
 - [ ] 2.13 Stage 13: tick of the game and comparison with C++ per tick (T627 to T629), the ticks of T561 and T564, and `vector_sections_tests` (T625, T626)
 - [ ] 2.14 Replacements, interfaces and differences documented in `blood/AGENTS.md`, plan files corrected

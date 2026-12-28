@@ -5388,6 +5388,872 @@ static void KnownWorld(VectorFile& file)
 	});
 }
 
+// ---- stage 11: drawn actors, paper dolls, boxes and sounds of animations (T614, T615, T650 to T652, D860 to D874) ----
+
+OPEN(TalkTarget, &DialogHandler::targetID, ScriptID DialogHandler::*);
+OPEN(InfraOf, &Game::hasInfra, bool Game::*);
+OPEN(CircleShown, &Actor::ShouldDrawCircle, bool (Actor::*)() const);
+OPEN(HeatShown, &Actor::HasBodyHeat, bool (Actor::*)() const);
+OPEN(AnimsOf, &Actor::anims, std::unique_ptr<CharAnimations> Actor::*);
+OPEN(TablesOf, &GameData::tables, ResRefMap<AutoTable> GameData::*);
+OPEN(SourceOf, &PlaybackHandle::source, Holder<SoundSourceHandle> PlaybackHandle::*);
+
+// While it is set, the parts of an actor go there and nothing is drawn.
+static std::vector<std::string>* partsDrawn = nullptr;
+// "file:number" of the pictures that AddPictures made
+static std::map<const Sprite2D*, std::string> spriteNames;
+
+namespace GemRB {
+
+void Video::BlitGameSpriteWithPalette(const Holder<Sprite2D>& spr, const Holder<Palette>& pal, const Point& p, BlitFlags flags, Color tint)
+{
+	if (partsDrawn) return partsDrawn->push_back(fmt::format("{}@{}/{:x}/{:08x}/{}", spriteNames.at(spr.get()), ::Str(p), uint32_t(flags), tint.Packed(), pal ? std::to_string(pal->GetColorAt(1).a) : "own"));
+	Original<void (*)(Video*, const Holder<Sprite2D>&, const Holder<Palette>&, const Point&, BlitFlags, Color)>("_ZN5GemRB5Video25BlitGameSpriteWithPaletteERKSt10shared_ptrINS_8Sprite2DEERKS1_INS_7PaletteEERKNS_5PointENS_9BlitFlagsENS_5ColorE")(this, spr, pal, p, flags, tint);
+}
+
+void Selectable::DrawCircle(const Point& p) const
+{
+	if (!partsDrawn) return Original<void (*)(const Selectable*, const Point&)>("_ZNK5GemRB10Selectable10DrawCircleERKNS_5PointE")(this, p);
+	if (circleSize > 0) partsDrawn->push_back("circle@" + ::Str(Pos - p));
+}
+
+void GameControl::DrawTargetReticle(const Movable* target, const Point& p, int offset) const
+{
+	if (partsDrawn) return partsDrawn->push_back("reticle@" + ::Str(p));
+	Original<void (*)(const GameControl*, const Movable*, const Point&, int)>("_ZNK5GemRB11GameControl17DrawTargetReticleEPKNS_7MovableERKNS_5PointEi")(this, target, p, offset);
+}
+
+}
+
+using Cycles = std::vector<std::vector<int>>;
+
+// A BAM file. Each cycle lists its pictures. The names are in lower case.
+static void AddPictures(const std::string& name, const std::vector<Holder<Sprite2D>>& pictures, const Cycles& cycles)
+{
+	std::vector<AnimationFactory::CycleEntry> entries;
+	std::vector<Animation::index_t> table;
+	for (const auto& cycle : cycles) {
+		entries.push_back({ Animation::index_t(cycle.size()), Animation::index_t(table.size()) });
+		table.insert(table.end(), cycle.begin(), cycle.end());
+	}
+	for (size_t i = 0; i < pictures.size(); ++i) {
+		if (pictures[i]) spriteNames[pictures[i].get()] = fmt::format("{}:{}", name, i);
+	}
+	gamedata->AddFactoryResource<AnimationFactory>(ResRef(name), pictures, std::move(entries), std::move(table));
+}
+
+// A BAM file with the palette of carot.bam and four pictures. The boxes, with the origin inside of the picture as x,y: 3,9 10x12; -2,4 6x5; 1,1 2x2; the last one is missing.
+static void AddBoxes(const std::string& name, const Cycles& cycles)
+{
+	const auto carot = gamedata->GetFactoryResourceAs<AnimationFactory>(ResRef("carot"), IE_BAM_CLASS_ID);
+	std::vector<Holder<Sprite2D>> pictures;
+	for (const Region& box : { Region(3, 9, 10, 12), Region(-2, 4, 6, 5), Region(1, 1, 2, 2) }) {
+		pictures.push_back(carot->GetFrameWithoutCycle(0)->copy());
+		pictures.back()->Frame = box;
+	}
+	pictures.push_back(nullptr);
+	AddPictures(name, pictures, cycles);
+}
+
+// Two pictures in true color, 4x4 each
+static void AddTrueColor(const std::string& name, const Cycles& cycles)
+{
+	AddPictures(name, { HostSprite(Inputs { 1 }, false, Region(0, 0, 4, 4)), HostSprite(Inputs { 2 }, false, Region(0, 0, 4, 4)) }, cycles);
+}
+
+static void AddCellFiles()
+{
+	AddBoxes("one", { { 0, 1, 2 } });
+	AddBoxes("two", { { 0, 1 }, { 1, 2, 0 } });
+	AddBoxes("three", { { 0, 1 }, { 1, 2, 0 }, { 2, 1 } });
+	AddBoxes("pair", { { 0, 0, 0 }, { 1 }, std::vector<int>(10, 0), { 2, 1 } });
+	AddBoxes("long", { std::vector<int>(10, 0) });
+}
+
+enum StageAvatar { PLAIN = 1,
+		   ANKHEG,
+		   DRESSED,
+		   COLD };
+
+// The first four rows of the avatars are replaced, with these files (100 equal cycles each) in all armors, no palette type and no changed stances:
+//   1 plain: body (pictures 0,1,2), type 1, circle 2    2 ankheg: ankh, type 17, circle 3, with g1 and g2 (0,1,2), dg1 and dg2 (1,2)
+//   3 dressed: old, type 6, circle 2, size L, shadow shad, with oldg1 (0,1,2), wpls1g1 (1,2), wplh1g1 (2), shadg1 (1,0)
+//   4 cold: as 1 with the flag 1
+// For the east the files of 2 and 3 are there again with an "e" at the end and the same pictures.
+static void AddAvatars()
+{
+	struct Row {
+		const char* prefix;
+		int type;
+		int circle;
+		char size;
+		int flags;
+		const char* shadow;
+	};
+	const std::vector<Row> rows { { "BODY", IE_ANI_ONE_FILE, 2, 0, 0, "" }, { "ANKH", IE_ANI_TWO_PIECE, 3, 0, 0, "" }, { "OLD", IE_ANI_TWENTYTWO, 2, 'L', 0, "SHAD" },
+				      { "BODY", IE_ANI_ONE_FILE, 2, 0, AV_NO_BODY_HEAT, "" } };
+	for (size_t i = 0; i < rows.size(); ++i) {
+		AvatarStruct row;
+		row.AnimID = i + 1;
+		for (ResRef& prefix : row.Prefixes) prefix = ResRef(rows[i].prefix);
+		row.AnimationType = rows[i].type;
+		row.CircleSize = rows[i].circle;
+		row.Size = rows[i].size;
+		row.Flags = rows[i].flags;
+		row.ShadowAnimation = ResRef(rows[i].shadow);
+		for (int j = 0; j < MAX_ANIMS; ++j) row.StanceOverride[j] = j;
+		const_cast<AvatarStruct&>(CharAnimations::GetAvatarStruct(i)) = row;
+	}
+	const auto add = [](const std::string& name, const std::vector<int>& cycle) { AddBoxes(name, Cycles(100, cycle)); };
+	add("body", { 0, 1, 2 });
+	for (const char* east : { "", "e" }) {
+		for (const char* name : { "ankhg1", "ankhg2", "oldg1" }) add(std::string(name) + east, { 0, 1, 2 });
+		for (const char* name : { "ankhdg1", "ankhdg2", "wpls1g1" }) add(std::string(name) + east, { 1, 2 });
+		add(std::string("wplh1g1") + east, { 2 });
+		add(std::string("shadg1") + east, { 1, 0 });
+	}
+}
+
+// A protagon at 600,500 with one of the avatars, the stance awake and orientation 0. The dressed one has the weapon S1 and the helmet H1.
+static Actor* AddShown(Map* map, StageAvatar avatar)
+{
+	Actor* who = AddCreature(map, "protagon", Point(600, 500));
+	who->WeaponRef = AnimRef(avatar == DRESSED ? "S1" : "");
+	who->HelmetRef = AnimRef(avatar == DRESSED ? "H1" : "");
+	who->ShieldRef = AnimRef("");
+	who->SetAnimationID(avatar);
+	who->SetStanceDirect(IE_ANI_AWAKE);
+	who->SetOrientation(S, false);
+	who->SetInternalFlag(IF_VISIBLE, BitOp::OR);
+	return who;
+}
+
+static std::unique_ptr<ScriptedAnimation> CellOf(const char* name)
+{
+	auto cell = std::make_unique<ScriptedAnimation>();
+	cell->LoadAnimationFactory(*gamedata->GetFactoryResourceAs<AnimationFactory>(ResRef(name), IE_BAM_CLASS_ID));
+	return cell;
+}
+
+// The tiles 20 to 55 of the rows 25 to 60 are free and level.
+static void LevelGround(Map* map)
+{
+	for (int y = 25; y <= 60; ++y) {
+		for (int x = 20; x <= 55; ++x) {
+			const SearchmapPoint tile(Point(x * 16, y * 12));
+			map->tileProps.SetTileProp(tile, TileProps::Property::SEARCH_MAP, uint8_t(PathMapFlags::PASSABLE));
+			map->tileProps.SetTileProp(tile, TileProps::Property::ELEVATION, 128);
+		}
+	}
+}
+
+// Inputs 650. ar0100, a member of the party at 1000,900. 150 cases, each with a new actor of AddShown and new ground of LevelGround. "a of b" is pick(0,b-1) < a. Draws:
+// avatar from plain, ankheg, dressed and cold; stance from 1,4,5,6,7,9,10,14; orientation 0 to 15; mirror images 0 to 8; rate of movement 0 to 20; state: blurred if 1 of 3, invisible if 1 of 4,
+// frozen (0x40) if 1 of 8, dead (0x800) if 1 of 10; translucent if 1 of 4, then 0 to 300; allegiance from 2,30,31,128,255; no circle if 1 of 2; held if 1 of 10; targeted by the member (LastTarget) if 1 of 4;
+// half transparent (appearance 2) if 1 of 4; locked palette if 1 of 8; translucent shadows if 1 of 2; height of the ground below the actor if 1 of 4, then 0 to 255;
+// 0 to 6 other tiles, each x 34 to 40, y 38 to 44 and flags from 0,1,2,4,8,33,64,129; kind of the area 0 to 1 (outdoor), dream (8) if 1 of 4; hour 0 to 23; infravision of the party if 3 of 4; RULES_3ED if 1 of 2;
+// flags of drawing from 8, 0x11000008, 0x800000, 0x2080008, 2.
+// Then 0 to 3 scripted animations: file from one, two, three, pair and long (as CellOf), offsets x -9 to 9, y -6 to 6, z 0 to 9, higher by the actor (4) if 1 of 4, never covered (0x40) if 1 of 4,
+// each of the drawing flags 2, 8, 0x800, 0x1000, 0x80000, 0x2000000 and 0x30000 if 1 of 5, and the color as r, g, b, a 0 to 255. The other part of a pair keeps its values.
+// The level of feedback is 6, nothing is frozen. 5 steps of 67 ms, the first one too: "n step shown, box of the body, box of all", then what is drawn, in order, in the view 100,50 640x480 with the light 128,64,255,77 and the tint 10,20,30,255.
+// A picture is file:number@x,y/flags/tint/alpha of the color 1 of its palette, "own" without a palette. A circle and a reticle have only their place.
+static void DrawnActors(VectorFile& file)
+{
+	Map* map = GameWorld("demo", 650);
+	AddAvatars();
+	AddCellFiles();
+	Inputs in { 650 };
+	Section s(file, "drawn actors");
+	Game* game = core->GetGame();
+	GameControl* gc = core->GetGameControl();
+	gc->SetDialogueFlags(0, BitOp::SET);
+	core->GetDictionary().Set("GUI Feedback Level", 6);
+	Actor* member = AddMember(map, Point(1000, 900));
+	const auto chance = [&in](int a, int b) { return in.pick(0, b - 1) < a; };
+	for (int n = 0; n < 150; ++n) {
+		static const std::array<StageAvatar, 4> avatars { PLAIN, ANKHEG, DRESSED, COLD };
+		Actor* who = AddShown(map, avatars[in.pick(0, 3)]);
+		// AddActor marks the tiles below the actor
+		LevelGround(map);
+		static const std::array<int, 8> stances { 1, 4, 5, 6, 7, 9, 10, 14 };
+		who->SetStanceDirect(stances[in.pick(0, 7)]);
+		who->SetOrientation(orient_t(in.pick(0, 15)), false);
+		who->Modified[IE_MIRRORIMAGES] = in.pick(0, 8);
+		who->Modified[IE_MOVEMENTRATE] = in.pick(0, 20);
+		ieDword state = chance(1, 3) ? STATE_BLUR : 0;
+		if (chance(1, 4)) state |= STATE_INVISIBLE;
+		if (chance(1, 8)) state |= STATE_FROZEN;
+		if (chance(1, 10)) state |= STATE_DEAD;
+		who->Modified[IE_STATE_ID] = state;
+		who->Modified[IE_TRANSLUCENT] = chance(1, 4) ? in.pick(0, 300) : 0;
+		static const std::array<int, 5> allegiances { 2, 30, 31, 128, 255 };
+		who->Modified[IE_EA] = allegiances[in.pick(0, 4)];
+		who->Modified[IE_NOCIRCLE] = chance(1, 2);
+		who->Modified[IE_HELD] = chance(1, 10);
+		member->objects.LastTarget = chance(1, 4) ? who->GetGlobalID() : 0;
+		who->AppearanceFlags = chance(1, 4) ? APP_HALFTRANS : 0;
+		who->GetAnims()->lockPalette = chance(1, 8);
+		CFGCache.translucentShadows = chance(1, 2);
+		if (chance(1, 4)) map->tileProps.SetTileProp(SearchmapPoint(who->Pos), TileProps::Property::ELEVATION, uint8_t(in.pick(0, 255)));
+		const int tiles = in.pick(0, 6);
+		for (int i = 0; i < tiles; ++i) {
+			const int x = in.pick(34, 40);
+			const int y = in.pick(38, 44);
+			static const std::array<int, 8> kinds { 0, 1, 2, 4, 8, 33, 64, 129 };
+			map->tileProps.SetTileProp(SearchmapPoint(Point(x * 16, y * 12)), TileProps::Property::SEARCH_MAP, uint8_t(kinds[in.pick(0, 7)]));
+		}
+		map->AreaType = MapEnv(in.pick(0, 1));
+		map->AreaFlags = chance(1, 4) ? AF_DREAM : 0;
+		game->GameTime = in.pick(0, 23) * 4500;
+		game->*Get(InfraOf()) = chance(3, 4);
+		Toggle(GFFlags::RULES_3ED, chance(1, 2));
+		static const std::array<uint32_t, 5> drawing { 8, 0x11000008, 0x800000, 0x2080008, 2 };
+		const BlitFlags flags = BlitFlags(drawing[in.pick(0, 4)]);
+		const int cells = in.pick(0, 3);
+		for (int i = 0; i < cells; ++i) {
+			static const std::array<const char*, 5> names { "ONE", "TWO", "THREE", "PAIR", "LONG" };
+			auto cell = CellOf(names[in.pick(0, 4)]);
+			cell->XOffset = in.pick(-9, 9);
+			cell->YOffset = in.pick(-6, 6);
+			cell->ZOffset = in.pick(0, 9);
+			if (chance(1, 4)) cell->SequenceFlags |= IE_VVC_HEIGHT;
+			if (chance(1, 4)) cell->SequenceFlags |= IE_VVC_NOCOVER;
+			for (const uint32_t flag : { 2, 8, 0x800, 0x1000, 0x80000, 0x2000000, 0x30000 }) {
+				if (chance(1, 5)) cell->Transparency |= flag;
+			}
+			const int r = in.pick(0, 255);
+			const int g = in.pick(0, 255);
+			const int b = in.pick(0, 255);
+			cell->Tint = Color(uint8_t(r), uint8_t(g), uint8_t(b), uint8_t(in.pick(0, 255)));
+			who->AddVVCell(std::move(cell));
+		}
+		for (int step = 0; step < 5; ++step) {
+			worldClock += 67;
+			const bool shown = who->UpdateDrawingState();
+			std::vector<std::string> parts;
+			partsDrawn = &parts;
+			who->Draw(Region(100, 50, 640, 480), Color(128, 64, 255, 77), Color(10, 20, 30, 255), flags);
+			partsDrawn = nullptr;
+			std::string text;
+			for (const auto& part : parts) text += " " + part;
+			s.Line("{} {} {} {} {}{}", n, step, int(shown), Str(who->BBox), Str(who->drawingRegion), text);
+		}
+		Toggle(GFFlags::RULES_3ED, false);
+		map->RemoveActor(who);
+	}
+}
+
+// Inputs 6500. A member of the party at 1000,900 and one plain, one ankheg and one cold actor of AddShown. 400 cases. "a of b" is pick(0,b-1) < a. Draws: which of the three; stance walk (10) if 1 of 2, or awake;
+// no circle if 1 of 10; state from 0, 0x10 (invisible), 0x40, 0x80, 0x800 and 0x20000000; really died if 1 of 10; allegiance from 2,4,6,7,30,31,128,199,200,255; cutscene if 1 of 4; the target of the talk if 1 of 3; talking if 1 of 3;
+// frozen scripts if 1 of 5; hovered if 1 of 4; selected if 1 of 4; targeted by the member with LastTarget if 1 of 4; level of feedback 0 to 7; JOURNAL_HAS_SECTIONS if 1 of 2; no reticle (16) if 1 of 4; goal at 700,500 if 1 of 2, or its own place.
+// "n ShouldDrawCircle ShouldDrawReticle HasBodyHeat"
+static void CirclesOfActors(VectorFile& file)
+{
+	Map* map = GameWorld("demo", 6500);
+	AddAvatars();
+	Inputs in { 6500 };
+	Section s(file, "circles of actors");
+	GameControl* gc = core->GetGameControl();
+	Actor* member = AddMember(map, Point(1000, 900));
+	const std::array<Actor*, 3> actors { AddShown(map, PLAIN), AddShown(map, ANKHEG), AddShown(map, COLD) };
+	const auto chance = [&in](int a, int b) { return in.pick(0, b - 1) < a; };
+	const auto change = [&chance](int a, int b) { return chance(a, b) ? BitOp::OR : BitOp::NAND; };
+	for (int n = 0; n < 400; ++n) {
+		Actor* who = actors[in.pick(0, 2)];
+		who->SetStanceDirect(chance(1, 2) ? IE_ANI_WALK : IE_ANI_AWAKE);
+		who->Modified[IE_NOCIRCLE] = chance(1, 10);
+		static const std::array<ieDword, 6> states { 0, 0x10, 0x40, 0x80, 0x800, 0x20000000 };
+		who->Modified[IE_STATE_ID] = states[in.pick(0, 5)];
+		who->SetInternalFlag(IF_REALLYDIED, change(1, 10));
+		static const std::array<int, 10> allegiances { 2, 4, 6, 7, 30, 31, 128, 199, 200, 255 };
+		who->Modified[IE_EA] = allegiances[in.pick(0, 9)];
+		gc->SetScreenFlags(ScreenFlags::Cutscene, change(1, 4));
+		(*gc->dialoghandler).*Get(TalkTarget()) = chance(1, 3) ? who->GetGlobalID() : 0;
+		gc->SetDialogueFlags(DF_IN_DIALOG, change(1, 3));
+		gc->SetDialogueFlags(DF_FREEZE_SCRIPTS, change(1, 5));
+		who->SetOver(chance(1, 4));
+		who->Selected = chance(1, 4);
+		member->objects.LastTarget = chance(1, 4) ? who->GetGlobalID() : 0;
+		core->GetDictionary().Set("GUI Feedback Level", in.pick(0, 7));
+		Toggle(GFFlags::JOURNAL_HAS_SECTIONS, chance(1, 2));
+		who->SetInternalFlag(IF_NORETICLE, change(1, 4));
+		who->Destination = chance(1, 2) ? Point(700, 500) : who->Pos;
+		s.Line("{} {} {} {}", n, int((who->*Get(CircleShown()))()), int(who->ShouldDrawReticle()), int((who->*Get(HeatShown()))()));
+	}
+}
+
+// The answer of a search: a path of one step, or none
+static void AnswerPath(Actor* who, FindPathRequestType type, bool found, const Point& goal)
+{
+	Path walk;
+	if (found) walk.nodes.push_back({ goal, E });
+	FindPathRequest order;
+	order.requestType = type;
+	order.source = who->Pos;
+	order.destination = goal;
+	who->OnPathCalculated(std::move(walk), order);
+}
+
+// No inputs, seed 651. Avatar plain and ankheg, type of the request 0 to 3, stance from 1,5,7,9,10,14,15, an old path 0 to 1 (the answer of a WalkTo to 800,500), a new one 0 to 1 (to 700,500), ClearPath with 0 to 1.
+// The stance is set after the old path, with a wait of 0. "avatar type stance old new: stance wait movement" after OnPathCalculated, then ", " and the same after ClearPath.
+// Then IsInvisibleTo another protagon, for avatar, stance 1 and 10, state 0, 0x10 and STATE_INVIS2, IWD2 0 to 1, seen by the party (MC_SEENPARTY) 0 to 1, talking 0 to 1, a checker who sees the invisible 0 to 1:
+// "avatar stance state in hexadecimal iwd2", then for the other three in this order a number with the answer for the flags 0 to 3 (the first flag is the lowest bit).
+static void Ankhegs(VectorFile& file)
+{
+	Map* map = GameWorld("demo", 651);
+	AddAvatars();
+	Section s(file, "ankhegs");
+	core->GetGameControl()->SetDialogueFlags(0, BitOp::SET);
+	Actor* checker = AddCreature(map, "protagon", Point(1000, 900));
+	const std::array<Actor*, 2> actors { AddShown(map, PLAIN), AddShown(map, ANKHEG) };
+	const auto now = [](const Actor* who) { return fmt::format("{} {} {}", who->GetStance(), who->GetWait(), int(who->GetMovementState())); };
+	for (int avatar = 0; avatar < 2; ++avatar) {
+		Actor* who = actors[avatar];
+		for (int type = 0; type < 4; ++type) {
+			for (const int stance : { 1, 5, 7, 9, 10, 14, 15 }) {
+				for (int n = 0; n < 8; ++n) {
+					who->ClearPath(false);
+					if (n & 4) AnswerPath(who, FindPathRequestType::WalkTo, true, Point(800, 500));
+					who->SetStanceDirect(stance);
+					who->SetWait(0);
+					AnswerPath(who, FindPathRequestType(type), n & 2, Point(700, 500));
+					const std::string after = now(who);
+					who->ClearPath(n & 1);
+					s.Line("{} {} {} {} {} {}: {}, {}", avatar, type, stance, n >> 2, n >> 1 & 1, n & 1, after, now(who));
+				}
+			}
+		}
+	}
+	for (int avatar = 0; avatar < 2; ++avatar) {
+		Actor* who = actors[avatar];
+		for (const int stance : { 1, 10 }) {
+			who->SetStanceDirect(stance);
+			for (const ieDword state : { ieDword(0), ieDword(STATE_INVISIBLE), ieDword(STATE_INVIS2) }) {
+				who->Modified[IE_STATE_ID] = state;
+				for (int iwd2 = 0; iwd2 < 2; ++iwd2) {
+					third = iwd2;
+					std::string text;
+					for (int n = 0; n < 8; ++n) {
+						who->Modified[IE_MC_FLAGS] = n & 4 ? MC_SEENPARTY : 0;
+						core->GetGameControl()->SetDialogueFlags(n & 2 ? DF_IN_DIALOG : 0, BitOp::SET);
+						checker->Modified[IE_SEEINVISIBLE] = n & 1;
+						int answers = 0;
+						for (int flags = 0; flags < 4; ++flags) answers |= int(who->IsInvisibleTo(checker, flags)) << flags;
+						text += fmt::format(" {}", answers);
+					}
+					s.Line("{} {} {:x} {}{}", avatar, stance, state, iwd2, text);
+				}
+			}
+		}
+	}
+}
+
+// Inputs 652. 60 files DOLL00 to DOLL59 as AddBoxes makes them, with the cycle 0 of 2 to 6 pictures 0 to 2 and the cycle 1 of the pictures 0 and 1.
+// Draws: the number of pictures of the cycle 0 and each of them; seven colors of four bytes 0 to 255 each, the lowest first; no colors if pick(0,3) is 0; the part 0 to 4; translucent shadows 0 to 1.
+// "n same" if the cycle 0 has no two different pictures (D865), else "n part shadows", box and hash of the palette of the first and of the second picture. The hash is that of the section "palettes of bg2".
+static void PaperDolls(VectorFile& file)
+{
+	StartWorld(652);
+	Inputs in { 652 };
+	Section s(file, "paper dolls");
+	for (int n = 0; n < 60; ++n) {
+		const std::string name = fmt::format("doll{:02}", n);
+		std::vector<int> cycle(in.pick(2, 6));
+		for (int& picture : cycle) picture = in.pick(0, 2);
+		AddBoxes(name, { cycle, { 0, 1 } });
+		std::array<ieDword, 7> colors {};
+		for (ieDword& color : colors) {
+			for (int i = 0; i < 4; ++i) color |= ieDword(in.pick(0, 255)) << (8 * i);
+		}
+		const bool plain = !in.pick(0, 3);
+		const int part = in.pick(0, 4);
+		const int shadows = in.pick(0, 1);
+		if (std::set<int>(cycle.begin(), cycle.end()).size() == 1) {
+			s.Line("{} same", n);
+			continue;
+		}
+		core->GetDictionary().Set("Translucent Shadows", shadows);
+		Holder<Sprite2D> second;
+		const auto first = GetPaperdollImage(ResRef(name), plain ? nullptr : colors.data(), second, part);
+		s.Line("{} {} {} {} {:016x} {} {:016x}", n, plain ? "-" : std::to_string(part), shadows, Str(first->Frame), PaletteHash(first->GetPalette()), Str(second->Frame), PaletteHash(second->GetPalette()));
+	}
+}
+
+// Inputs 6142. 100 times: a palette of 256 colors, each r, g, b and a 0 to 255, then r, g and b 0 to 255 of the change. Its type is n % 4, its speed -1.
+// "n type hash" of SetupGlobalRGBModification. The hash is that of the section "palettes of bg2".
+static void StaticChanges(VectorFile& file)
+{
+	StartWorld(6142);
+	Inputs in { 6142 };
+	Section s(file, "changes of all colors that stand still");
+	for (int n = 0; n < 100; ++n) {
+		Palette::Colors colors;
+		for (Color& c : colors) {
+			for (uint8_t* part : { &c.r, &c.g, &c.b, &c.a }) *part = uint8_t(in.pick(0, 255));
+		}
+		RGBModifier mod;
+		mod.type = RGBModifier::Type(n % 4);
+		mod.speed = -1;
+		for (uint8_t* part : { &mod.rgb.r, &mod.rgb.g, &mod.rgb.b }) *part = uint8_t(in.pick(0, 255));
+		const auto changed = MakeHolder<Palette>(SetupGlobalRGBModification(MakeHolder<Palette>(colors.begin(), colors.end()), mod));
+		s.Line("{} {} {:016x}", n, n % 4, PaletteHash(changed));
+	}
+}
+
+// A sound that is played for a number of steps, or until it no longer loops
+struct PlayingSound : SoundSourceHandle {
+	int number;
+	int left;
+	bool loop;
+	AudioPoint place;
+
+	PlayingSound(int number, int left, bool loop)
+		: number(number), left(left), loop(loop) {}
+	bool operator==(const SoundSourceHandle& other) override { return this == &other; }
+	bool Enqueue(Holder<SoundBufferHandle>) override { return true; }
+	const AudioPoint& GetPosition() const override { return place; }
+	bool HasFinishedPlaying() const override { return left <= 0; }
+	bool IsSpatial() const override { return true; }
+	void Reconfigure(const AudioPlaybackConfig&) override {}
+	void Stop() override { Seen("stop {}", number); }
+	void StopLooping() override
+	{
+		loop = false;
+		Seen("end loop {}", number);
+	}
+	void SetOccluded(bool) override {}
+	void SetPitch(int) override {}
+	void SetPosition(const AudioPoint& p) override { Seen("move {} {},{},{}", number, p.x, p.y, p.z); }
+	void SetVolume(int) override {}
+};
+
+// Without a table for the phase the box is undefined (D871).
+static std::string CellBox(const ScriptedAnimation& cell)
+{
+	const auto known = [](const ScriptedAnimation& one) { return one.Phase >= P_ONSET && one.Phase <= P_RELEASE; };
+	return known(cell) && (!cell.twin || known(*cell.twin)) ? Str(cell.DrawingRegion()) : "-";
+}
+
+// Inputs and seed 6150. Files BOXES01 to BOXES17 as AddBoxes makes them: 1 to 16 cycles, cycle c has c % 4 + 2 pictures, the picture f is (c + f) % 3; the last file has 4 cycles, of which the third is empty.
+// 80 animations, in turn from a BAM and from a VVC, as in the section "scripted animations". Draws: the file 1 to 17. For a VVC then: each of the drawing flags 0x10, 0x20, 0x10000 and 0x20000 if pick(0,3) is 0; loop 0 to 1 (with 8);
+// light spot (2) if pick(0,3) is 0; x and y offset -20 to 20; frame rate 0 to 40; number of orientations from 0, 1, 5, 9, 16; orientation 0 to 15; a fixed face (8) if pick(0,3) is 0; z offset -5 to 30;
+// light 10 to 30 (both sizes) and 0 to 255; duration -1 to 40; the first, hold and release sequence 0 to 4. For a BAM: "gettwin" 0 to 2 (0 if the file is above 6), offsets x and y -20 to 20, z -5 to 30.
+// Then for both: the sounds ONSET, HOLD and RELEASE with SetSound if pick(0,1) each; delay 0 to 3; default duration 0 to 30 after the time of the game; once 0 to 1. It is at 600,900.
+// "n made draws <number>": those since the last line, all from the files. Then steps until it ends, at most 40: the clock advances 33 ms, the game one tick; a new place, x and y 500 to 700, if pick(0,3) is 0; the orientation is n % 16.
+// "n step ended box, events". A sound that starts is the next one of the section, from 1, and plays for pick(1,12) steps. It counts them down before each step, but not while it loops.
+// "move <sound> x,y,z", "end loop <sound>" and "stop <sound>" are the orders that it gets. At last the animation is deleted: "n gone, events".
+static void BoxesAndSounds(VectorFile& file)
+{
+	StartWorld(6150);
+	DemoArea();
+	Inputs in { 6150 };
+	Section s(file, "boxes and sounds of scripted animations");
+	for (int i = 1; i <= 17; ++i) {
+		Cycles cycles(i == 17 ? 4 : i);
+		for (size_t c = 0; c < cycles.size(); ++c) {
+			if (i == 17 && c == 2) continue;
+			for (size_t f = 0; f < c % 4 + 2; ++f) cycles[c].push_back(int(c + f) % 3);
+		}
+		AddBoxes(fmt::format("boxes{:02}", i), cycles);
+	}
+	Game* game = core->GetGame();
+	int sounds = 0;
+	Draws();
+	for (int n = 0; n < 80; ++n) {
+		const int number = in.pick(1, 17);
+		const ResRef name(fmt::format("BOXES{:02}", number));
+		std::unique_ptr<ScriptedAnimation> cell;
+		if (n % 2) {
+			std::string bytes = "VVC V1.0" + std::string(name.c_str(), 8) + std::string(0x1e4, '\0');
+			const auto put = [&bytes](size_t at, uint32_t value) { bytes = Patched(bytes, at, value); };
+			uint32_t drawing = 0;
+			for (const int flag : { 0x10, 0x20, 0x10000, 0x20000 }) {
+				if (!in.pick(0, 3)) drawing |= flag;
+			}
+			put(0x18, drawing);
+			const uint32_t loop = in.pick(0, 1);
+			put(0x20, 8 | loop | (in.pick(0, 3) ? 0 : 2));
+			put(0x28, in.pick(-20, 20));
+			put(0x2c, in.pick(-20, 20));
+			put(0x34, in.pick(0, 40));
+			static const std::array<int, 5> orientations { 0, 1, 5, 9, 16 };
+			put(0x38, orientations[in.pick(0, 4)]);
+			put(0x3c, in.pick(0, 15));
+			put(0x40, in.pick(0, 3) ? 0 : 8);
+			put(0x4c, in.pick(-5, 30));
+			const int size = in.pick(10, 30);
+			put(0x50, size);
+			put(0x54, size);
+			put(0x58, in.pick(0, 255));
+			put(0x5c, in.pick(-1, 40));
+			for (const size_t at : { 0x68, 0x6c, 0x90 }) put(at, in.pick(0, 4));
+			cell = std::make_unique<ScriptedAnimation>(Memory(bytes).release());
+		} else {
+			const int twin = in.pick(0, 2);
+			cell = std::make_unique<ScriptedAnimation>();
+			cell->LoadAnimationFactory(*gamedata->GetFactoryResourceAs<AnimationFactory>(name, IE_BAM_CLASS_ID), number > 6 ? 0 : twin);
+			cell->XOffset = in.pick(-20, 20);
+			cell->YOffset = in.pick(-20, 20);
+			cell->ZOffset = in.pick(-5, 30);
+		}
+		static const std::array<const char*, 3> soundNames { "ONSET", "HOLD", "RELEASE" };
+		for (int i = 0; i < 3; ++i) {
+			if (in.pick(0, 1)) cell->SetSound(i, ResRef(soundNames[i]));
+		}
+		cell->SetPos(Point(600, 900));
+		cell->SetDelay(in.pick(0, 3));
+		cell->SetDefaultDuration(game->GameTime + in.pick(0, 30));
+		if (in.pick(0, 1)) cell->PlayOnce();
+		s.Line("{} made draws {}", n, Draws());
+		std::shared_ptr<PlayingSound> playing;
+		bool ended = false;
+		for (int step = 0; step < 40 && !ended; ++step) {
+			worldClock += FRAME_MS;
+			game->GameTime++;
+			if (playing && !playing->loop) --playing->left;
+			if (!in.pick(0, 3)) {
+				const int x = in.pick(500, 700);
+				cell->SetPos(Point(x, in.pick(500, 700)));
+			}
+			ended = cell->UpdateDrawingState(orient_t(n % MAX_ORIENT));
+			// Play gives no handle while it is recorded, so the animation gets this one
+			if (!seenEvents.empty() && seenEvents.back().compare(0, 6, "sound ") == 0) {
+				const std::string& event = seenEvents.back();
+				const bool loop = event.size() > 5 && event.compare(event.size() - 5, 5, " loop") == 0;
+				playing = std::make_shared<PlayingSound>(++sounds, in.pick(1, 12), loop);
+				cell->soundHandle = MakeHolder<PlaybackHandle>();
+				(*cell->soundHandle).*Get(SourceOf()) = playing;
+			}
+			s.Line("{} {} {} {}{}", n, step, int(ended), CellBox(*cell), Events());
+		}
+		cell.reset();
+		s.Line("{} gone{}", n, Events());
+	}
+}
+
+// A World whose failure is a line "FAILED" in the vectors and on stderr, as a section that ends the program with an error would lose the vectors of all others.
+template<typename FN>
+static void Guarded(VectorFile& file, const std::string& name, FN fn)
+{
+	World(file, name, [&] {
+		fflush(nullptr);
+		const pid_t child = fork();
+		if (child == 0) {
+			// sooner than the one of World
+			alarm(90);
+			fn();
+			fflush(nullptr);
+			_Exit(0);
+		}
+		int status = 0;
+		if (child < 0 || waitpid(child, &status, 0) != child) Fail(__LINE__);
+		if (!status) return;
+		fprintf(stderr, "world: %s FAILED: %d\n", name.c_str(), status);
+		fprintf(file.f, "\n[%s]\nFAILED %d\n", name.c_str(), status);
+	});
+}
+
+static void StageElevenVectors(VectorFile& file)
+{
+	Guarded(file, "drawing actors", [&] { DrawnActors(file); });
+	Guarded(file, "drawing circles", [&] { CirclesOfActors(file); });
+	Guarded(file, "drawing ankhegs", [&] { Ankhegs(file); });
+	Guarded(file, "drawing paper dolls", [&] { PaperDolls(file); });
+	Guarded(file, "animations static changes", [&] { StaticChanges(file); });
+	Guarded(file, "animations boxes and sounds", [&] { BoxesAndSounds(file); });
+}
+
+// "stop" where error() ends the program
+static const char* StopOrNot(const std::function<void()>& run)
+{
+	static jmp_buf place;
+	if (setjmp(place)) {
+		afterError = nullptr;
+		return "stop";
+	}
+	afterError = &place;
+	run();
+	afterError = nullptr;
+	return "goes on";
+}
+
+// Each uses the avatars and files of the sections above.
+static void KnownStageEleven(VectorFile& file)
+{
+	// The ankheg, the plain avatar, and the plain one with the type 200, which does not exist
+	Guarded(file, "known stances", [&] {
+		StartWorld(860);
+		AddAvatars();
+		Section s(file, "a stance or a kind of animation that is not there (D860)", Section::ALL);
+		for (const int stance : { 1, 18, 19, 255 }) {
+			CharAnimations ankheg(ANKHEG, 0);
+			s.Line("ankheg {} {}", stance, StopOrNot([&] { ankheg.GetAnimation(uint8_t(stance), S); }));
+		}
+		for (const int type : { IE_ANI_ONE_FILE, 200 }) {
+			const_cast<AvatarStruct&>(CharAnimations::GetAvatarStruct(0)).AnimationType = type;
+			CharAnimations plain(PLAIN, 0);
+			s.Line("kind {} {}", type, StopOrNot([&] { plain.GetAnimation(IE_ANI_AWAKE, S); }));
+		}
+	});
+
+	// The dressed one with a weapon S1, which has a palette, and TC, which has none
+	Guarded(file, "known equipment", [&] {
+		StartWorld(861);
+		AddAvatars();
+		AddTrueColor("wpltcg1", Cycles(100, { 0, 1 }));
+		Section s(file, "equipment in true color (D861)", Section::ALL);
+		for (const char* weapon : { "S1", "TC" }) {
+			CharAnimations dressed(DRESSED, 0);
+			dressed.SetWeaponRef(AnimRef(weapon));
+			s.Line("{} {}", weapon, CrashOrNot([&] { dressed.GetAnimation(IE_ANI_AWAKE, S); }));
+		}
+	});
+
+	Guarded(file, "known avatars", [&] {
+		StartWorld(862);
+		Section s(file, "no avatars.2da (D862)", Section::ALL);
+		const auto load = reinterpret_cast<void (*)(void*)>(dlsym(RTLD_DEFAULT, "_ZN5GemRB14CharAnimations17AvatarTableLoaderC1Ev"));
+		void* avatars = dlsym(RTLD_DEFAULT, "_ZZN5GemRB14CharAnimations17AvatarTableLoader3GetEvE6loader");
+		if (!load || !avatars) Fail(__LINE__);
+		s.Line("with the table {}", StopOrNot([&] { load(avatars); }));
+		// a table that was looked for and not found
+		((*gamedata).*Get(TablesOf()))[ResRef("avatars")] = nullptr;
+		s.Line("without it {}", StopOrNot([&] { load(avatars); }));
+	});
+
+	// Plain avatars with the pictures none,0 and 0,none; ankhegs whose first or second part begins with a missing picture; the dressed one with a weapon S2 that does
+	Guarded(file, "known first picture", [&] {
+		StartWorld(863);
+		AddAvatars();
+		const auto add = [](const std::string& name, const std::vector<int>& cycle) { AddBoxes(name, Cycles(100, cycle)); };
+		add("first", { 3, 0 });
+		add("later", { 0, 3 });
+		add("ankfg1", { 3, 0 });
+		add("ankfdg1", { 1, 2 });
+		add("anklg1", { 0, 1 });
+		add("ankldg1", { 3, 0 });
+		add("wpls2g1", { 3, 0 });
+		Section s(file, "an avatar whose first picture is missing (D863)", Section::ALL);
+		const auto line = [&](StageAvatar avatar, const char* prefix, const char* weapon) {
+			const_cast<AvatarStruct&>(CharAnimations::GetAvatarStruct(avatar - 1)).Prefixes[0] = ResRef(prefix);
+			CharAnimations shown(avatar, 0);
+			shown.SetWeaponRef(AnimRef(weapon));
+			s.Line("{} {} {}", prefix, *weapon ? weapon : "-", CrashOrNot([&] { shown.GetAnimation(IE_ANI_AWAKE, S); }));
+		};
+		line(PLAIN, "FIRST", "");
+		line(PLAIN, "LATER", "");
+		line(ANKHEG, "ANKF", "");
+		line(ANKHEG, "ANKL", "");
+		line(DRESSED, "OLD", "S1");
+		line(DRESSED, "OLD", "S2");
+	});
+
+	// A plain actor with this number of images. The number is so large that the place after the table is not in the memory of the program.
+	Guarded(file, "known images", [&] {
+		Map* map = GameWorld("demo", 864);
+		AddAvatars();
+		Section s(file, "more than 8 mirror images (D864)", Section::ALL);
+		Actor* who = AddShown(map, PLAIN);
+		LevelGround(map);
+		for (const int count : { 0, 8, 100000000 }) {
+			who->Modified[IE_MIRRORIMAGES] = count;
+			s.Line("{} {}", count, CrashOrEndless([&] { who->UpdateDrawingState(); }));
+		}
+	});
+
+	Guarded(file, "known dolls", [&] {
+		StartWorld(865);
+		AddBoxes("doll", { { 1, 1, 0, 2 }, { 0, 1 } });
+		AddBoxes("same", { { 1, 1 }, { 0, 1 } });
+		AddBoxes("gap", { { 3, 1, 3, 0 }, { 0, 1 } });
+		AddBoxes("nothing", { {}, { 0, 1 } });
+		AddTrueColor("real", { { 0, 1 } });
+		Section s(file, "paper dolls without two pictures or in true color (D865)", Section::ALL);
+		const std::array<ieDword, 7> colors {};
+		for (const char* name : { "doll", "same", "gap", "nothing", "real" }) {
+			for (int colored = 0; colored < 2; ++colored) {
+				s.Line("{} colors {} {}", name, colored, CrashOrNot([&] {
+					       Holder<Sprite2D> second;
+					       GetPaperdollImage(ResRef(name), colored ? colors.data() : nullptr, second, 0);
+				       }));
+			}
+		}
+	});
+
+	// A plain actor who walks, before and after he loses his animation. HandleAnkhegStance runs in the answer of a search.
+	Guarded(file, "known actor without animation", [&] {
+		Map* map = GameWorld("demo", 866);
+		AddAvatars();
+		Section s(file, "an actor without an animation (D866)", Section::ALL);
+		core->GetGameControl()->SetDialogueFlags(0, BitOp::SET);
+		Actor* who = AddShown(map, PLAIN);
+		who->SetStanceDirect(IE_ANI_WALK);
+		for (int gone = 0; gone < 2; ++gone) {
+			if (gone) (who->*Get(AnimsOf())).reset();
+			const char* has = gone ? "without" : "with";
+			s.Line("{} HandleAnkhegStance {}", has, CrashOrNot([&] { AnswerPath(who, FindPathRequestType::WalkTo, true, Point(700, 500)); }));
+			s.Line("{} ShouldDrawCircle {}", has, CrashOrNot([&] {
+				       // the answer is used, or the call could be left out
+				       if ((who->*Get(CircleShown()))()) _exit(0);
+			       }));
+			s.Line("{} HasBodyHeat {}", has, CrashOrNot([&] {
+				       // the answer is used, or the call could be left out
+				       if ((who->*Get(HeatShown()))()) _exit(0);
+			       }));
+			s.Line("{} IsInvisibleTo {}", has, CrashOrNot([&] {
+				       // the answer is used, or the call could be left out
+				       if (who->IsInvisibleTo(nullptr, 0)) _exit(0);
+			       }));
+		}
+	});
+
+	// The plain avatar with the type 56 and no files, who turns the head (6): first with "ready" (7) as it is, then with "ready" changed to 6
+	Guarded(file, "known stance changes", [&] {
+		StartWorld(867);
+		AddAvatars();
+		Section s(file, "ready is changed to turning the head, without files (D867)", Section::ALL);
+		AvatarStruct& row = const_cast<AvatarStruct&>(CharAnimations::GetAvatarStruct(PLAIN - 1));
+		row.AnimationType = IE_ANI_PST_ANIMATION_1;
+		for (const int ready : { IE_ANI_READY, IE_ANI_HEAD_TURN }) {
+			row.StanceOverride[IE_ANI_READY] = ready;
+			CharAnimations plain(PLAIN, 0);
+			s.Line("{} {}", ready, CrashOrEndless([&] { plain.GetAnimation(IE_ANI_HEAD_TURN, S); }));
+		}
+	});
+
+	// The name of the files of the dressed one. Behind the four names of its row stand the bytes for type 6, circle 2 and size L, which are the name for the armor 4.
+	// A weapon type above 2 is not here: what stands behind its table depends on the linker.
+	Guarded(file, "known armor", [&] {
+		StartWorld(868);
+		AddAvatars();
+		Section s(file, "an armor above 3 (D868)", Section::ALL);
+		for (const int armor : { 0, 3, 4 }) {
+			const CharAnimations dressed(DRESSED, armor);
+			s.Line("{} {}", armor, Text(dressed.ResRefBase));
+		}
+	});
+
+	// The plain avatar with the type 11, awake, and names of 4, 5 and 6 letters. The names of the files of its four parts, of which more than 8 letters overwrite the end. Every file is there.
+	Guarded(file, "known long names", [&] {
+		StartWorld(869);
+		AddAvatars();
+		everyAnimation = true;
+		Section s(file, "four parts with a name of 8 letters (D869)", Section::ALL);
+		for (const char* prefix : { "FOUR", "FIVES", "SIXSIX" }) {
+			const_cast<AvatarStruct&>(CharAnimations::GetAvatarStruct(PLAIN - 1)).AnimationType = IE_ANI_FOUR_FRAMES;
+			const_cast<AvatarStruct&>(CharAnimations::GetAvatarStruct(PLAIN - 1)).Prefixes[0] = ResRef(prefix);
+			CharAnimations plain(PLAIN, 0);
+			std::string text;
+			// not c_str(), as the end may be missing
+			for (const auto& part : *plain.GetAnimation(IE_ANI_AWAKE, S)) text += " " + std::string(animationNames.at(part.get()).first);
+			s.Line("{}{}", prefix, text);
+		}
+	});
+
+	// SHADES.bmp is sample_8bit.bmp of the tests. The change is a static tint of 100,150,200. Lines: the hashes of the palettes of two animations and of both parts of a pair.
+	Guarded(file, "known shared palette", [&] {
+		StartWorld(870);
+		const std::string dir = core->config.CachePath + "/shades";
+		if (!MakeDirectories(dir)) Fail(__LINE__);
+		WriteAll(dir + "/shades.bmp", ReadAll(RepoPath("gemrb/tests/resources/BMPImporter/sample_8bit.bmp")));
+		if (!gamedata->AddSource(dir, "shades", PLUGIN_RESOURCE_DIRECTORY)) Fail(__LINE__);
+		AddCellFiles();
+		Section s(file, "a palette from a file is shared (D870)", Section::ALL);
+		const auto one = CellOf("ONE");
+		const auto other = CellOf("LONG");
+		const auto pair = CellOf("PAIR");
+		for (const auto& cell : { one.get(), other.get(), pair.get() }) cell->SetFullPalette(ResRef("SHADES"));
+		RGBModifier mod;
+		mod.type = RGBModifier::TINT;
+		mod.speed = -1;
+		mod.rgb = Color(100, 150, 200, 0);
+		const auto show = [&](const char* when) {
+			s.Line("{} {:016x} {:016x} {:016x} {:016x}", when, PaletteHash(one->palette), PaletteHash(other->palette), PaletteHash(pair->palette), PaletteHash(pair->twin->palette));
+		};
+		show("loaded");
+		one->AlterPalette(mod);
+		show("the first is altered");
+		pair->AlterPalette(mod);
+		show("the pair is altered");
+	});
+
+	// A pair that plays once, with the gradient 1, for 12 steps of 67 ms: the phases of both and the box. In the phase 3 C++ takes the palette for a picture.
+	// Then a single animation in the phases -1 and 3 with the orientation 1. What stands in front of it is filled with 0x11, and behind the table comes the name of its sound.
+	Guarded(file, "known phases", [&] {
+		StartWorld(871);
+		AddCellFiles();
+		Section s(file, "a box in a phase that is not there (D871)", Section::ALL);
+		const auto pair = CellOf("PAIR");
+		pair->PlayOnce();
+		pair->SetPalette(1);
+		pair->SetPos(Point(600, 500));
+		for (int step = 0; step < 12; ++step) {
+			worldClock += 67;
+			if (pair->UpdateDrawingState(S)) break;
+			s.Line("{} phases {} {} box {}", step, pair->Phase, pair->twin->Phase, Str(pair->DrawingRegion()));
+		}
+		alignas(16) static unsigned char space[1024 + sizeof(ScriptedAnimation)];
+		memset(space, 0x11, sizeof(space));
+		auto* cell = new (space + 1024) ScriptedAnimation();
+		cell->LoadAnimationFactory(*gamedata->GetFactoryResourceAs<AnimationFactory>(ResRef("ONE"), IE_BAM_CLASS_ID));
+		cell->SetSound(P_ONSET, ResRef("LONGNAME"));
+		cell->Orientation = SSW;
+		for (const int phase : { 0, 3, -1 }) {
+			cell->Phase = phase;
+			s.Line("phase {} {}", phase, CrashOrNot([&] { cell->DrawingRegion(); }));
+		}
+	});
+
+	Guarded(file, "known cell in true color", [&] {
+		StartWorld(872);
+		AddCellFiles();
+		AddTrueColor("real", { { 0, 1 } });
+		Section s(file, "a new palette for a picture in true color (D872)", Section::ALL);
+		RGBModifier mod;
+		mod.type = RGBModifier::TINT;
+		mod.speed = -1;
+		for (const char* name : { "ONE", "REAL" }) {
+			const auto cell = CellOf(name);
+			s.Line("{} SetPalette {}", name, CrashOrNot([&] { cell->SetPalette(1); }));
+			s.Line("{} AlterPalette {}", name, CrashOrNot([&] { cell->AlterPalette(mod); }));
+		}
+	});
+
+	// The cycle has the pictures 0, none and 1. Steps of 67 ms.
+	Guarded(file, "known missing picture", [&] {
+		StartWorld(873);
+		Manager();
+		AddBoxes("holes", { { 0, 3, 1 } });
+		Section s(file, "drawing a picture that is missing (D873)", Section::ALL);
+		const VideoBufferPtr buffer = HostBackground(Size(16, 16));
+		const auto cell = CellOf("HOLES");
+		for (int step = 0; step < 4; ++step) {
+			worldClock += 67;
+			cell->UpdateDrawingState(S);
+			// the box of the others is not the size of their pixels, so only the missing one goes to the driver
+			const bool missing = !cell->anims[MAX_ORIENT]->CurrentFrame();
+			s.Line("{} missing {} {}", step, int(missing), CrashOrNot([&] {
+				       std::vector<std::string> parts;
+				       if (!missing) partsDrawn = &parts;
+				       cell->Draw(Region(), ColorWhite, 0, BlitFlags::NONE);
+			       }));
+		}
+	});
+
+	// A VVC of 492 bytes with the animation ONE, a loop, the x offset 1 and nothing else, then its first 0x2c and 0x30 bytes. After the end C++ goes on with the last number that it read.
+	// It is cut only behind the x offset, as the numbers are not defined before. "bytes phase offsets number of pictures"; the last line is a wrong signature.
+	Guarded(file, "known short file", [&] {
+		StartWorld(874);
+		AddCellFiles();
+		Section s(file, "a VVC file that is cut off (D874)", Section::ALL);
+		const std::string whole = Patched(Patched("VVC V1.0ONE" + std::string(481, '\0'), 0x20, 9), 0x28, 1);
+		for (const std::string& bytes : { whole, whole.substr(0, 0x30), whole.substr(0, 0x2c), "X" + whole.substr(1) }) {
+			const ScriptedAnimation cell(Memory(bytes).release());
+			s.Line("{} {} {},{},{} {}", bytes.size(), cell.Phase, cell.XOffset, cell.YOffset, cell.ZOffset, std::count_if(cell.anims.begin(), cell.anims.end(), [](const Holder<Animation>& one) { return bool(one); }));
+		}
+	});
+}
+
 static void WorldVectors()
 {
 	TempGame game;
@@ -5499,6 +6365,7 @@ static void WorldVectors()
 		World(file, "projectile casting iwd2", [&] { Casting(file, "iwd2", 6191); });
 		World(file, "projectile casting pst", [&] { Casting(file, "pst", 6192); });
 		World(file, "projectile particles", [&] { Sparks(file); });
+		StageElevenVectors(file);
 		Joined(file);
 	}
 	{
@@ -5513,6 +6380,7 @@ static void WorldVectors()
 	{
 		VectorFile file("known_differences_world.txt");
 		KnownWorld(file);
+		KnownStageEleven(file);
 		Joined(file);
 	}
 	if (failed) _Exit(1);

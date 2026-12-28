@@ -39,6 +39,7 @@ Most of the time goes into the C++ builds, so:
 - Tests are in `<module>_tests.blood`, next to the module.
 - A ported test keeps its GoogleTest name: `test "DataStream.ReadLE"`. A test name must
   not equal the name of a function in the package.
+- A test that takes minutes with `--guard` has `@tag("slow")`. `check.sh` runs these without the guard, and `check.sh full` also with it.
 - `gemrb.testkit` has `fixture_path`, which is relative to the repository root, and the hashes
   for bytes, pixels and PCM samples.
 - `blood/e2e/` holds the tests that run the C++ side. CTest runs the bridge and trace tests when

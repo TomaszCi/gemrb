@@ -1,0 +1,525 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+/// How creatures look: their pictures, the circle, the sounds of their steps and the paper doll.
+namespace gemrb.world
+
+/// APP_HALFTRANS, of `appearance_flags`.
+const HALF_TRANSPARENT: u32 = 2
+
+/// AV_NO_BODY_HEAT, of `Avatar.flags`.
+const NO_BODY_HEAT: u32 = 1
+
+/// OV_SPELLTRAP and OV_BOUNCE, rows of overlay.2da.
+const STILL_OVERLAYS: [u64; 2] = [2, 24]
+
+/// Keeps its place when the actor moves.
+const IE_VVC_STATIC: u32 = 0x40000000
+
+const BLIT_STENCIL_ALPHA: u32 = 0x800000
+const BLIT_STENCIL_DITHER: u32 = 0x10000000
+const BLIT_STENCIL_BLUE: u32 = 0x20000000
+
+/// The alpha of blurred actors is 255 less this.
+const BLUR_TRANSPARENCY: u8 = 160
+
+/// The circle on the ground around an actor, by direction.
+const RING_X: [i32; 16] = [0, -4, -7, -9, -10, -9, -7, -4, 0, 4, 7, 9, 10, 9, 7, 4]
+const RING_Y: [i32; 16] = [10, 9, 7, 4, 0, -4, -7, -9, -10, -9, -7, -4, 0, 4, 7, 9]
+
+/// The places of the mirror images on the ring. The first ones come first.
+const IMAGE_DIRECTIONS: [u64; 8] = [4, 12, 8, 0, 6, 14, 10, 2]
+
+/// The numbers of the mirror images behind and in front of the actor, in the order of drawing.
+const IMAGES_BEHIND: [u64; 4] = [2, 4, 6, 0]
+const IMAGES_IN_FRONT: [u64; 4] = [1, 7, 5, 3]
+
+/// How many times the distances of the ring a mirror image is away.
+const IMAGE_DISTANCE: i32 = 3
+
+const BLUR_COPIES: i32 = 3
+
+/// The factor of the circle of someone who talks.
+const PULSE_MIDDLE: f32 = 1.1
+const PULSE_HEIGHT: f32 = 0.1
+
+const GREEN: u32 = 0x00FF00FF
+const RED: u32 = 0xFF0000FF
+const CYAN: u32 = 0x00FFFFFF
+const YELLOW: u32 = 0xFFFF00FF
+const MAGENTA: u32 = 0xFF00FFFF
+const WHITE: u32 = 0xFFFFFFFF
+
+/// The option "GUI Feedback Level".
+const FEEDBACK_LEVEL: i32 = 4
+
+/// A place in `CharacterAnimation.sets`.
+pub struct StancePart {
+    pub set: u64
+    pub part: u64
+    /// Without one, the picture has its own.
+    pub palette: Option<gemrb.image.Palette>
+}
+
+pub struct ActorDrawing {
+    pub animation: Option<CharacterAnimation> = .None
+    /// By `y_offset`.
+    pub scripted: Vec<ScriptedAnimation> = []
+    /// What is shown now, from behind to the front. The first one leads the others.
+    pub parts: Vec<StancePart> = []
+    pub shadow: Vec<StancePart> = []
+    /// The box without mirror images, blur and scripted animations.
+    pub body: gemrb.geom.Region = gemrb.geom.Region.new(0, 0, 0, 0)
+}
+
+/// What to draw, with places in the viewport.
+pub enum ActorPart {
+    Picture(CellPart)
+    Circle(gemrb.geom.Point)
+    Reticle(gemrb.geom.Point)
+}
+
+pub struct PaperDoll { pub first: gemrb.image.Sprite, pub second: gemrb.image.Sprite }
+
+/// How the pictures of the actor are drawn.
+@derive(Copy)
+priv struct Blit { flags: u32, tint: gemrb.image.Color, translucent_shadows: bool }
+
+/// AddVVCell: after those with the same `y_offset`.
+pub fn Actor.add_scripted_animation(mut actor: Actor, move cell: ScriptedAnimation) {
+    cell.set_position(actor.core.position)
+    let y = cell.y_offset
+    let place = actor.drawing.scripted.find_index { other => other.y_offset > y } ?? actor.drawing.scripted.len()
+    actor.drawing.scripted.insert(place, move cell) ?? ()
+}
+
+/// Ankhegs walk below the ground.
+fn Actor.is_underground(actor: Actor) -> bool { actor.motion.stance == WALKING && actor.has_two_pieces() }
+
+priv fn Actor.has_two_pieces(actor: Actor) -> bool {
+    if actor.drawing.animation is .Some(animation) { animation.avatar.kind == KIND_TWO_PIECE } else { false }
+}
+
+/// HandleAnkhegStance: only for those who have a path.
+fn World.hide_or_emerge(mut world: World, id: ActorId, emerge: bool) {
+    let .Some(actor) = world.actor(id) else { return }
+    let stance = if emerge { EMERGING } else { HIDING }
+    if actor.motion.path.nodes.is_empty() || actor.motion.stance == stance || !actor.has_two_pieces() { return }
+    world.set_stance(id, stance)
+    // both stances have as many frames
+    let _ = world.modify_actor(id) { mut a => a.core.wait = TICKS_PER_SECOND.to_u64() }
+}
+
+// the pictures of a frame
+
+/// UpdateDrawingState. `now` is in ms. False without pictures, and then the boxes stay as they are.
+pub fn World.update_drawing(mut world: World, id: ActorId, now: u64, mut files: AnimationFiles) -> bool needs { std.Log, gemrb.res.Resources } {
+    let drawing = ActorDrawing {}
+    let is_there = world.modify_actor(id) { mut a => drawing = std.mem.replace(mut a.drawing, ActorDrawing {}) }
+    if !is_there { return false }
+    world.update_scripted(id, now, mut drawing)
+    let is_shown = false
+    let taken = std.mem.replace(mut drawing.animation, .None)
+    if move taken is .Some(found) {
+        let animation = move found
+        is_shown = world.advance_stance(id, now, mut animation, mut drawing, mut files)
+        drawing.animation = .Some(move animation)
+    }
+    let bounds: Option<gemrb.geom.Region> = if is_shown { .Some(world.update_boxes(id, mut drawing)) } else { .None }
+    let _ = world.modify_actor(id) { mut a =>
+        a.drawing = std.mem.replace(mut drawing, ActorDrawing {})
+        if bounds is .Some(box) { a.figure.bounds = box }
+    }
+    is_shown
+}
+
+priv fn World.update_scripted(mut world: World, id: ActorId, now: u64, mut drawing: ActorDrawing) needs { std.Log, gemrb.res.Resources } {
+    if drawing.scripted.is_empty() { return }
+    let .Some(actor) = world.actor(id) else { return }
+    let position = actor.core.position
+    let orientation = actor.motion.orientation
+    let has_overlays = actor.stat(gemrb.ie.IE_DISABLEOVERLAY) == 0
+    let still: Vec<gemrb.strings.ResRef> = []
+    if !has_overlays && world.tables.load("overlay") is .Some(table) {
+        for row in STILL_OVERLAYS { still.push(gemrb.strings.ResRef.new(table.field(row, 0))) }
+    }
+    let clock = CellClock { now, time: world.game.time, frozen: world.is_frozen(), time_stopped: world.is_time_stopped() }
+    let old = std.mem.take(mut drawing.scripted)
+    for entry in move old {
+        let cell = move entry
+        if !still.contains(cell.name) {
+            if cell.sequence_flags & IE_VVC_STATIC == 0 { cell.set_position(position) }
+            if cell.update(orientation, clock, mut world.sounds, mut world.events) {
+                cell.stop_sound(mut world.events)
+                continue
+            }
+            if !cell.active { cell.set_phase(P_RELEASE, mut world.events) }
+        }
+        drawing.scripted.push(move cell)
+    }
+}
+
+/// IsFreezed
+priv fn World.is_frozen(world: World) -> bool { world.control.dialog_flags & DF_FREEZE_SCRIPTS != 0 }
+
+/// AdvanceAnimations
+priv fn World.advance_stance(
+    mut world: World, id: ActorId, now: u64, mut animation: CharacterAnimation, mut drawing: ActorDrawing, mut files: AnimationFiles,
+) -> bool needs { std.Log, gemrb.res.Resources } {
+    animation.pulse(now, mut files)
+    drawing.parts.clear()
+    drawing.shadow.clear()
+    let .Some(actor) = world.actor(id) else { return false }
+    let motion = actor.motion
+    let stance = motion.stance
+    // GetNextFace: turns by one direction, but not in the tick of a step
+    let face = if motion.step_start == world.game.core.ticks { motion.orientation } else { motion.orientation.turned_to(motion.new_orientation) }
+    let is_held = world.is_immobile(actor)
+
+    let found = animation.animation(stance, face, mut files, mut world.rng) catch { MissingStance { .. } => .None }
+    let .Some(set) = found else { return false }
+    let shadow = animation.shadow(stance, face, mut files, mut world.rng)
+    let order = animation.order(face)
+    for i in 0..animation.part_count() {
+        let part = if order.is_empty() { i } else { order[i] }
+        if animation.sets[set][part].is_some() {
+            let palette: Option<gemrb.image.Palette> = if animation.part_palette(part) is .Some(own) { .Some(own.to_owned()) } else { .None }
+            drawing.parts.push(StancePart { set, part, palette })
+        }
+        if shadow is .Some(place) && animation.sets[place][part].is_some() {
+            drawing.shadow.push(StancePart { set: place, part, palette: animation.shadow_palette.clone() })
+        }
+    }
+    let is_frozen = world.is_frozen()
+    animation.advance_parts(drawing.parts, now, is_frozen, is_held)
+    animation.advance_parts(drawing.shadow, now, is_frozen, is_held)
+    !drawing.parts.is_empty()
+}
+
+/// The first part moves on, and the others follow it.
+priv fn CharacterAnimation.advance_parts(mut a: CharacterAnimation, parts: [StancePart], now: u64, is_frozen: bool, is_held: bool) needs { std.Log } {
+    if parts.is_empty() { return }
+    let first = std.mem.replace(mut a.sets[parts[0].set][parts[0].part], .None)
+    let .Some(leader) = move first else { return }
+    let _ = if is_held { leader.animation.last_frame(now, is_frozen) } else { leader.animation.next_frame(now, is_frozen) }
+    for entry in parts[1..] {
+        let other = std.mem.replace(mut a.sets[entry.set][entry.part], .None)
+        let .Some(follower) = move other else { continue }
+        let _ = follower.animation.synced_next_frame(leader.animation)
+        a.sets[entry.set][entry.part] = .Some(move follower)
+    }
+    a.sets[parts[0].set][parts[0].part] = .Some(move leader)
+}
+
+/// UpdateDrawingRegion: sets the box of the body, and gives the one of all pictures.
+priv fn World.update_boxes(world: World, id: ActorId, mut drawing: ActorDrawing) -> gemrb.geom.Region {
+    let .Some(actor) = world.actor(id) else { return drawing.body }
+    let p = actor.core.position
+    let box = gemrb.geom.Region.new(p.x, p.y, 0, 0)
+    for entries in [drawing.parts.view_of(), drawing.shadow.view_of()] {
+        for entry in entries {
+            let .Some((_, frame)) = drawing.shown(entry) else { continue }
+            let b = frame.bounds
+            box.expand_to_region(gemrb.geom.Region.new(p.x - b.x, p.y - b.y, b.w, b.h))
+        }
+    }
+    if actor.core.area is .Some(place) && world.area(place) is .Some(area) { box.y -= area.terrain.elevation_at(p.to_tile()) }
+    let body = box
+
+    for i in 0..actor.image_count() {
+        let by = image_offset(i)
+        box.expand_to_region(gemrb.geom.Region.new(body.x + by.x, body.y + by.y, body.w, body.h))
+    }
+    if actor.stat(gemrb.ie.IE_STATE_ID) & gemrb.ie.STATE_BLUR != 0 {
+        let step = actor.blur_step()
+        box.expand_to_region(gemrb.geom.Region.new(body.x - BLUR_COPIES * step.x, body.y - BLUR_COPIES * step.y, body.w, body.h))
+    }
+    for cell in drawing.scripted {
+        let cell_box = cell.drawing_region()
+        if cell.sequence_flags & IE_VVC_HEIGHT != 0 { cell_box.y -= body.h }
+        box.expand_to_region(cell_box)
+    }
+    drawing.body = body
+    box
+}
+
+/// The file and the frame of a part. Nothing for a frame that cannot be read.
+priv fn ActorDrawing.shown(drawing: ActorDrawing, entry: StancePart) -> Option<(gemrb.strings.ResRef, gemrb.image.Frame)> {
+    let .Some(animation) = drawing.animation else { return .None }
+    // changed equipment leaves the old pictures there until the next update, unless there are none
+    let .Some(set) = animation.sets.get_view(entry.set) else { return .None }
+    let .Some(place) = set.get_view(entry.part) else { return .None }
+    let .Some(part) = place else { return .None }
+    let .Some(frame) = part.animation.current_frame() else { return .None }
+    .Some((part.file, frame))
+}
+
+/// C++ reads outside of its table for more than 8.
+priv fn Actor.image_count(actor: Actor) -> u64 { std.num.min(actor.stat(gemrb.ie.IE_MIRRORIMAGES).to_u64(), IMAGE_DIRECTIONS.len()) }
+
+priv fn image_offset(number: u64) -> gemrb.geom.Point {
+    let direction = IMAGE_DIRECTIONS[number]
+    gemrb.geom.Point.new(IMAGE_DISTANCE * RING_X[direction], IMAGE_DISTANCE * RING_Y[direction])
+}
+
+/// From one copy of a blurred actor to the next one.
+priv fn Actor.blur_step(actor: Actor) -> gemrb.geom.Point {
+    let face = actor.motion.orientation.index().to_u64()
+    let rate = actor.stat(gemrb.ie.IE_MOVEMENTRATE).to_i32()
+    gemrb.geom.Point.new(RING_X[face] * rate / 20, RING_Y[face] * rate / 20)
+}
+
+// drawing
+
+/// Actor::Draw. `base_tint` is the light at the place, `tint` has the global tint too, and `flags` are BlitFlags.
+pub fn World.draw_actor(
+    world: World, id: ActorId, viewport: gemrb.geom.Region, base_tint: gemrb.image.Color, tint: gemrb.image.Color, flags: u32,
+) -> Vec<ActorPart> {
+    let .Some(actor) = world.actor(id) else { return [] }
+    let .Some(area_id) = actor.core.area else { return [] }
+    let .Some(area) = world.area(area_id) else { return [] }
+    if actor.core.flags & IF_VISIBLE == 0 || (!actor.dead_area.is_empty() && actor.dead_area != actor.motion.area_name) { return [] }
+    if actor.stat(gemrb.ie.IE_AVATARREMOVAL) != 0 || !actor.figure.bounds.intersects(viewport) { return [] }
+
+    let drawing = actor.drawing
+    let is_blurred = actor.stat(gemrb.ie.IE_STATE_ID) & gemrb.ie.STATE_BLUR != 0
+    let parts: Vec<ActorPart> = []
+    let cell_flags = cell_flags_of(flags)
+    let cells_behind = drawing.scripted.find_index { cell => cell.y_offset >= 0 } ?? drawing.scripted.len()
+    for cell in drawing.scripted[..cells_behind] {
+        for part in move cell.draw(viewport, base_tint, drawing.body.h, cell_flags) { parts.push(.Picture(move part)) }
+    }
+
+    let ground = actor.core.position.sub(viewport.origin())
+    if world.shows_circle(id) {
+        // attacked, cast at, or talked to
+        if world.is_targeted(id.id) || world.control.dialog_target == id.id {
+            parts.push(.Reticle(ground))
+        } else if actor.motion.circle_size > 0 {
+            parts.push(.Circle(ground))
+        }
+    }
+    // C++ leaves out the other animations too
+    if drawing.parts.is_empty() { return parts }
+
+    let blit = Blit { flags, tint, translucent_shadows: (world.control.options.get_cloned("Translucent Shadows") ?? 0) != 0 }
+    blit.tint.a = 255 - world.transparency_of(actor)
+    if actor.appearance_flags & HALF_TRANSPARENT != 0 { blit.flags |= BLIT_HALFTRANS }
+    let place = ground.sub(gemrb.geom.Point.new(0, area.terrain.elevation_at(actor.core.position.to_tile())))
+
+    for p in actor.image_places(IMAGES_BEHIND, place, viewport, area.terrain) { drawing.push_pictures(mut parts, drawing.parts, p, blit) }
+
+    let face = actor.motion.orientation.index()
+    let faces_away = face >= 4 && face < 12
+    let step = actor.blur_step()
+    if is_blurred && !faces_away {
+        // the farthest one first
+        for i in 0..BLUR_COPIES {
+            let n = BLUR_COPIES - i
+            drawing.push_pictures(mut parts, drawing.parts, place.sub(gemrb.geom.Point.new(n * step.x, n * step.y)), blit)
+        }
+    }
+
+    drawing.push_pictures(mut parts, drawing.shadow, place, blit)
+    // infravision, whatever the light is
+    if world.has_body_heat(id) && world.game.has_infravision && !world.is_day() && area.kind & AT_OUTDOOR != 0 && area.flags & DREAM == 0 {
+        let other: u8 = if world.rules.has(gemrb.ie.GFFlags.RULES_3ED) { 255 } else { 120 }
+        blit.tint = gemrb.image.Color { r: 255, g: other, b: other, a: blit.tint.a }
+    }
+    drawing.push_pictures(mut parts, drawing.parts, place, blit)
+
+    if is_blurred && faces_away {
+        for n in 1..=BLUR_COPIES { drawing.push_pictures(mut parts, drawing.parts, place.sub(gemrb.geom.Point.new(n * step.x, n * step.y)), blit) }
+    }
+    for p in actor.image_places(IMAGES_IN_FRONT, place, viewport, area.terrain) { drawing.push_pictures(mut parts, drawing.parts, p, blit) }
+    for cell in drawing.scripted[cells_behind..] {
+        for part in move cell.draw(viewport, base_tint, drawing.body.h, cell_flags) { parts.push(.Picture(move part)) }
+    }
+    parts
+}
+
+/// Scripted animations are behind the same walls, but nothing dithers them.
+priv fn cell_flags_of(flags: u32) -> u32 {
+    let own = flags & (BLIT_STENCIL_MASK | BLIT_ALPHA_MOD)
+    if own & BLIT_STENCIL_DITHER == 0 { return own }
+    (own & ~(BLIT_STENCIL_ALPHA | BLIT_STENCIL_DITHER)) | BLIT_STENCIL_BLUE
+}
+
+/// 0 is opaque.
+priv fn World.transparency_of(world: World, actor: Actor) -> u8 {
+    if world.is_unseen(actor) { return 255 }
+    if actor.stat(gemrb.ie.IE_STATE_ID) & gemrb.ie.STATE_BLUR != 0 { return BLUR_TRANSPARENCY }
+    // C++ takes the lowest byte
+    (actor.stat(gemrb.ie.IE_TRANSLUCENT) & 0xff).to_u8()
+}
+
+/// Invisible, and not on the side of the party.
+priv fn World.is_unseen(world: World, actor: Actor) -> bool { actor.stat(gemrb.ie.IE_EA) > gemrb.ie.EA_GOODCUTOFF && world.is_invisible(actor) }
+
+/// Where the mirror images with these numbers are in the viewport, without those in walls.
+priv fn Actor.image_places(actor: Actor, numbers: [u64], place: gemrb.geom.Point, viewport: gemrb.geom.Region, terrain: Terrain) -> Vec<gemrb.geom.Point> {
+    let places: Vec<gemrb.geom.Point> = []
+    for number in numbers {
+        if number >= actor.image_count() { continue }
+        let p = place.add(image_offset(number))
+        if terrain.blocked(p.add(viewport.origin()).to_tile()) & (PathMapFlags.PASSABLE | PathMapFlags.ACTOR) != 0 { places.push(p) }
+    }
+    places
+}
+
+/// DrawActorSprite
+priv fn ActorDrawing.push_pictures(drawing: ActorDrawing, mut parts: Vec<ActorPart>, entries: [StancePart], place: gemrb.geom.Point, blit: Blit) {
+    let tint = blit.tint
+    if tint.a == 0 { return }
+    let .Some(animation) = drawing.animation else { return }
+    let flags = blit.flags
+    if !animation.locked { flags |= BLIT_COLOR_MOD | (if tint.a < 255 { BLIT_ALPHA_MOD } else { 0 }) }
+    for entry in entries {
+        let .Some((image, frame)) = drawing.shown(entry) else { continue }
+        let palette: Option<gemrb.image.Palette> = .None
+        if entry.palette is .Some(own) {
+            let shown = own.clone()
+            shown.set_translucent_shadow(blit.translucent_shadows)
+            palette = .Some(move shown)
+        }
+        parts.push(.Picture(CellPart { picture: .Frame(frame), image, palette, place, flags, tint }))
+    }
+}
+
+// what an actor shows
+
+/// ShouldDrawCircle
+pub fn World.shows_circle(world: World, id: ActorId) -> bool {
+    let .Some(actor) = world.actor(id) else { return false }
+    if actor.stat(gemrb.ie.IE_NOCIRCLE) != 0 || actor.stat(gemrb.ie.IE_STATE_ID) & gemrb.ie.STATE_DEAD != 0 || actor.core.flags & IF_REALLYDIED != 0 { return false }
+    if world.is_unseen(actor) { return false }
+    let control = world.control
+    let is_dialog_target = control.dialog_target == id.id
+    if control.screen_flags & SCREEN_CUTSCENE != 0 && !is_dialog_target { return false }
+    if actor.is_underground() { return false }
+    if control.dialog_flags & DF_IN_DIALOG != 0 && is_dialog_target { return true }
+    // all have one in a pause
+    if world.is_frozen() { return true }
+
+    // the games with sections in the journal have one level more
+    let extra: u32 = if world.rules.has(gemrb.ie.GFFlags.JOURNAL_HAS_SECTIONS) { 1 } else { 0 }
+    let allegiance = actor.stat(gemrb.ie.IE_EA)
+    let is_hostile = allegiance >= gemrb.ie.EA_EVILCUTOFF
+    let needed: u32 = if actor.motion.hovered { 1 } else if actor.motion.selected != 0 { 2 } else if allegiance <= gemrb.ie.EA_CHARMED { 3 }
+        else if is_hostile && world.is_targeted(id.id) { 4 } else if is_hostile { 5 } else { 5 + extra }
+    (control.options.get_cloned("GUI Feedback Level") ?? FEEDBACK_LEVEL).to_u32() >= needed
+}
+
+/// ShouldDrawReticle: the mark at the place where the actor goes.
+pub fn World.shows_reticle(world: World, id: ActorId) -> bool {
+    let .Some(actor) = world.actor(id) else { return false }
+    world.shows_circle(id) && actor.core.flags & IF_NORETICLE == 0 && actor.stat(gemrb.ie.IE_EA) <= gemrb.ie.EA_CONTROLLABLE &&
+        actor.motion.destination != actor.core.position
+}
+
+/// HasBodyHeat
+pub fn World.has_body_heat(world: World, id: ActorId) -> bool {
+    let .Some(actor) = world.actor(id) else { return false }
+    if world.rules.opcode("AnimationOverrideData") is .Some(opcode) && actor.effects.find_parameter2(opcode, 1) is .Some(index) {
+        return actor.effects.effects[index].effect.parameter1 != 0
+    }
+    if actor.stat(gemrb.ie.IE_STATE_ID) & (gemrb.ie.STATE_DEAD | gemrb.ie.STATE_FROZEN | gemrb.ie.STATE_PETRIFIED) != 0 { return false }
+    if actor.drawing.animation is .Some(animation) { animation.avatar.flags & NO_BODY_HEAT == 0 } else { true }
+}
+
+/// SetCircleSize: the size, the pulse and the colors of the circle.
+pub fn World.update_circle(mut world: World, id: ActorId) {
+    let .Some(actor) = world.actor(id) else { return }
+    let .Some(animation) = actor.drawing.animation else { return }
+    let size = animation.avatar.circle_size.to_i32()
+    let state = actor.stat(gemrb.ie.IE_STATE_ID)
+    let talk = actor.timers.talk_sound_left
+    let is_talked_to = world.control.dialog_flags & DF_IN_DIALOG != 0 && world.control.dialog_target == id.id
+    let factor: f32 = 1.0
+    let color = if actor.core.unselectable_ticks != 0 {
+        MAGENTA
+    } else if state & gemrb.ie.STATE_PANIC != 0 || (state & gemrb.ie.STATE_BERSERK != 0 && actor.stat(gemrb.ie.IE_CHECKFORBERSERK) != 0) {
+        YELLOW
+    } else if is_talked_to || talk > 0 {
+        // twice in a second
+        if talk > 0 { factor = (PULSE_MIDDLE.to_f64() + std.f64.sin(talk.to_f64() * (4.0 * std.f64.PI) / 1000.0) * PULSE_HEIGHT.to_f64()).to_f32() }
+        WHITE
+    } else {
+        match actor.stat(gemrb.ie.IE_EA) {
+            gemrb.ie.EA_PC | gemrb.ie.EA_FAMILIAR | gemrb.ie.EA_ALLY | gemrb.ie.EA_CONTROLLED | gemrb.ie.EA_CHARMED | gemrb.ie.EA_EVILBUTGREEN
+                | gemrb.ie.EA_GOODCUTOFF => GREEN,
+            gemrb.ie.EA_EVILCUTOFF => YELLOW,
+            gemrb.ie.EA_ENEMY | gemrb.ie.EA_GOODBUTRED | gemrb.ie.EA_CHARMEDPC => RED,
+            _ => CYAN,
+        }
+    }
+    let _ = world.modify_actor(id) { mut a =>
+        a.motion.circle_size = size
+        a.motion.circle_factor = factor
+        a.motion.selected_color = color
+        // half of each color, with the same alpha
+        a.motion.hovered_color = ((color >> 1) & 0x7F7F7F00) | (color & 0xFF)
+    }
+}
+
+// sounds
+
+/// PlayWalkSound. `now` is in ms. Who plays the sound sets `next_walk_sound` to its end.
+pub fn World.play_walk_sound(mut world: World, id: ActorId, now: u64) needs { std.Log, gemrb.res.Resources } {
+    let .Some(actor) = world.actor(id) else { return }
+    if now < actor.timers.next_walk_sound.to_u64() { return }
+    let .Some(animation) = actor.drawing.animation else { return }
+    let .Some(area) = actor.core.area else { return }
+    let count = animation.avatar.walk_sound_count
+    let walk_sound = animation.avatar.walk_sound
+    let channel = if actor.party_slot != 0 { "WALKINGC" } else { "WALKINGM" }
+    let place = actor.core.position
+    if count == 0 { return }
+
+    let choice = world.draw(1, count.to_i32()) - 1
+    let sound = world.terrain_sound(area, walk_sound, place)
+    if sound.is_empty() { sound = walk_sound }
+    if sound.is_empty() || is_star(sound) { return }
+    let letters = sound.to_bytes()
+    if letters.len() < 8 {
+        // from a on, but the games with folders of sounds have numbers from 1 on
+        if world.rules.has(gemrb.ie.GFFlags.SOUNDFOLDERS) && has_prefix(name_of(sound), "FS_") {
+            letters.push((choice + 0x31).to_u8())
+        } else if choice != 0 { letters.push((choice + 0x60).to_u8()) }
+    }
+    world.report(.Sound(Sound { name: gemrb.strings.ResRef.from_bytes(letters), preset: .Spatial, channel, place: .Some(place), actor: .Some(id) }))
+}
+
+// the paper doll
+
+/// GetPaperdollImage: the first two different frames of the first cycle. `part`: that of `doll_palette`.
+pub fn paper_doll(
+    name: gemrb.strings.ResRef, colors: Option<[u32; 7]>, part: u32, translucent_shadows: bool, mut files: AnimationFiles,
+) -> Option<PaperDoll> needs { std.Log, gemrb.res.Resources } {
+    let .Some(bam) = files.bam(name) else {
+        gemrb.log.warning("World", "There is no paper doll ${name_of(name)}")
+        return .None
+    }
+    // only for the numbers of the frames
+    let rng = gemrb.rng.Rng.new(0)
+    let .Some(cycle) = bam.cycle(0, gemrb.image.DEFAULT_FPS, mut rng) else { return .None }
+    let numbers: Vec<u64> = []
+    for i in 0..cycle.frame_count() {
+        if cycle.frame(i) is .Some(frame) && !numbers.contains(frame.sprite.to_u64()) { numbers.push(frame.sprite.to_u64()) }
+    }
+    if numbers.len() < 2 { return .None }
+    let .Some(top) = bam.frame_at(numbers[0]) else { return .None }
+    let .Some(bottom) = bam.frame_at(numbers[1]) else { return .None }
+    let first = top.to_owned()
+    let second = bottom.to_owned()
+    second.bounds.y -= 80
+    if colors is .Some(own) {
+        if first.palette().is_none() { return .None }
+        let palette = doll_palette(files.gradients, own, part)
+        palette.set_translucent_shadow(translucent_shadows)
+        first.set_palette(palette.clone())
+        second.set_palette(move palette)
+    }
+    .Some(PaperDoll { first, second })
+}

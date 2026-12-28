@@ -1,0 +1,457 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace gemrb.world
+
+const KINDS: [ColorChange; 4] = [.None, .Add, .Tint, .Brighten]
+
+const FRAME_MS: u64 = 33
+
+/// PaletteHash of WorldVectors.h.
+priv fn palette_hash(palette: gemrb.image.Palette) -> str {
+    let bytes = std.bytes.Bytes.new()
+    for i in 0u64..256 { bytes.push_u32_le(palette.color(i.to_u8()).packed()) }
+    gemrb.testkit.hex64(gemrb.testkit.hash_bytes(bytes.view_of()))
+}
+
+/// DrawModifier of WorldVectors.h.
+priv fn drawn_change(mut inputs: gemrb.testkit.Inputs) -> ColorMod {
+    let kind = KINDS[inputs.pick(0, 3).to_u64()]
+    let speed = inputs.pick(0, 12)
+    let phase = inputs.pick(0, 20)
+    let locked = inputs.pick(0, 1) != 0
+    let r = inputs.pick(0, 255).to_u8()
+    let g = inputs.pick(0, 255).to_u8()
+    let b = inputs.pick(0, 255).to_u8()
+    ColorMod { kind, color: gemrb.image.Color { r, g, b, a: 0 }, speed, phase, locked }
+}
+
+/// PaletteSteps of WorldVectors.h.
+priv fn compare_palettes(game: str, seed: u64) needs { std.Log, std.sys.Env, std.sys.Fs, std.test.Asserts } fails { std.sys.IoError, std.Malformed, NotFound } {
+    let t = std.r#test.TempDir.with_prefix("gemrb")?
+    defer std.r#test.TempDir.close_quiet(move t)
+    write_vector_files(t.path())?
+    let manager = game_files(game, t.path())?
+    let bam = "${t.path()}/all.bam"
+    provide { EveryAnimation(manager, bam) } {
+        let world = new_world(seed)
+        let files = AnimationFiles.load(mut world.tables)
+        let inputs = gemrb.testkit.Inputs.new(seed)
+        let v = gemrb.testkit.Vectors.new()
+        let now: u64 = 3600000
+        for n in 0i32..60 {
+            let row = inputs.pick(0, world.rules.avatars.len().to_i32() - 1)
+            let a = CharacterAnimation.new(world.rules, world.rules.avatars[row.to_u64()].id, 0).get()?
+            let colors: [u32; 7] = [0; 7]
+            for i in 0u64..7 { colors[i] = inputs.pick(0, if i == 6 && game == "pst" { 7 } else { 255 }).to_u32() }
+            a.set_weapon("S1")
+            a.set_offhand("D1")
+            a.set_helmet("H1")
+            let all = drawn_change(mut inputs)
+            if inputs.pick(0, 3) == 0 { a.change_of_all = all }
+            for _ in 0..inputs.pick(0, 4) {
+                let place = inputs.pick(0, 63).to_u64()
+                a.changes[place] = drawn_change(mut inputs)
+            }
+            a.last_change = now
+            let _ = stance_text(mut a, AWAKE, .S, mut files, mut world.rng)
+            a.set_colors(colors, mut files)
+            for step in 0i32..25 {
+                now += FRAME_MS
+                if step == 12 { a.end_color_changes() }
+                a.pulse(now, mut files)
+                let text = "$n $step row $row type ${a.avatar.kind}"
+                for i in 0u64..8 {
+                    if a.palettes[i] is .Some(palette) { text.push(" $i:${palette_hash(palette)}") }
+                    if a.changed_palettes[i] is .Some(palette) { text.push("/${palette_hash(palette)}") }
+                }
+                let kind = KINDS.find_index({ k => k == a.change_of_all.kind }).get()?
+                v.line("$text all $kind:${a.change_of_all.phase}")
+            }
+        }
+        v.assert_equal("world.txt", "palettes of $game")?
+    }
+}
+
+test "T614 palettes of bg2" { provide { std.sys.Host, std.Log.Null } { compare_palettes("bg2", 614)? } }
+
+test "T614 palettes of pst" { provide { std.sys.Host, std.Log.Null } { compare_palettes("pst", 6141)? } }
+
+priv fn rgb(r: u8, g: u8, b: u8, a: u8 = 255) -> gemrb.image.Color { gemrb.image.Color { r, g, b, a } }
+
+test "T614 changes that stay" {
+    let old = gemrb.image.Palette.from_colors([rgb(200, 20, 7, 99); 256])
+    // applyMod with a speed of -1. Phases do not matter then.
+    for (kind, by, new) in [
+        (ColorChange.Add, rgb(100, 100, 0), rgb(255, 120, 7, 99)), (.Tint, rgb(128, 255, 0), rgb(100, 19, 0, 99)), (.Brighten, rgb(64, 16, 8), rgb(255, 40, 7, 99)),
+        (.Brighten, rgb(10, 0, 9), rgb(250, 0, 7, 99)), (.None, rgb(1, 2, 3), rgb(200, 20, 7, 99)),
+    ] {
+        let change = ColorMod { kind, color: by, speed: -1, phase: 3 }
+        let all = changed_palette(old, change)
+        for i in 0u8..=255 { assert all.color(i) == if i < 2 { old.color(i) } else { new } }
+
+        // one part changes the first four and the eight from 0xa8 on never
+        let parts = changed_parts(old, [change; 8])
+        for i in 0u8..=255 { assert parts.color(i) == if i < 4 || (i >= 0xa8 && i < 0xb0) { old.color(i) } else { new } }
+        // other speeds change nothing
+        for speed in [0i32, -2] { assert changed_palette(old, ColorMod { speed, ..change }) == old }
+    }
+}
+
+/// StaticChanges of WorldVectors.h.
+test "T614 changes of all colors that stand still as C++" {
+    let inputs = gemrb.testkit.Inputs.new(6142)
+    let lines = gemrb.testkit.Vectors.new()
+    for n in 0u64..100 {
+        let colors = [gemrb.image.CLEAR; 256]
+        for i in 0u64..256 {
+            let (r, g, b, a) = (inputs.pick(0, 255), inputs.pick(0, 255), inputs.pick(0, 255), inputs.pick(0, 255))
+            colors[i] = rgb(r.to_u8(), g.to_u8(), b.to_u8(), a.to_u8())
+        }
+        let (r, g, b) = (inputs.pick(0, 255), inputs.pick(0, 255), inputs.pick(0, 255))
+        let change = ColorMod { kind: KINDS[n % 4], color: rgb(r.to_u8(), g.to_u8(), b.to_u8()), speed: -1 }
+        lines.line("$n ${n % 4} ${palette_hash(changed_palette(gemrb.image.Palette.from_colors(colors), change))}")
+    }
+    provide { std.sys.SystemFs } { lines.assert_equal("world.txt", "changes of all colors that stand still")? }
+}
+
+test "T614 places of the changes in a palette" {
+    let old = gemrb.image.Palette.from_colors([rgb(10, 0, 0); 256])
+    let changes = [ColorMod { kind: .Add, color: rgb(i.to_u8() + 1, 0, 0), speed: -1 } for i in 0u64..8]
+    let new = changed_parts(old, changes)
+    for (from, to, place) in [
+        (4u64, 0x10u64, 0u8), (0x10, 0x1c, 1), (0x1c, 0x28, 2), (0x28, 0x34, 3), (0x34, 0x40, 4), (0x40, 0x4c, 5), (0x4c, 0x58, 6), (0x58, 0x60, 1), (0x60, 0x68, 2),
+        (0x68, 0x70, 1), (0x70, 0x78, 0), (0x78, 0x88, 4), (0x88, 0x90, 1), (0x90, 0xa8, 4), (0xb0, 0xb8, 3), (0xb8, 0x100, 4),
+    ] {
+        for i in from..to { assert new.color(i.to_u8()).r == 11 + place }
+    }
+}
+
+/// A gradient whose colors have their number as green.
+priv fn row_of(red: u8) -> Vec<gemrb.image.Color> { [rgb(red, i, 0) for i in 0u8..16] }
+
+priv fn red_of(palette: Option<gemrb.image.Palette>) -> u8 { if palette is .Some(found) { found.color(9).r } else { 0 } }
+
+test "T614 gradients" {
+    provide { std.sys.Host, std.Log.Null } {
+        let gradients = Gradients { short: [row_of(1), row_of(2), row_of(3)] }
+        assert gradient(gradients.short, 2)[0].r == 3
+        assert gradient(gradients.short, 3)[0].r == 1
+        // the highest part takes the highest bit
+        let colors: [u32; 7] = [0x80000200, 0, 0, 0, 0, 0, 1]
+        for (part, first, last) in [(0u32, 1u8, 2u8), (1, 3, 1), (3, 1, 1), (4, 2, 1), (0xffffff, 2, 1)] {
+            let palette = doll_palette(gradients, colors, part)
+            assert palette.color(4) == rgb(first, 0, 0)
+            assert palette.color(0x4c) == rgb(last, 0, 0)
+            assert palette.color(0) == gemrb.image.CLEAR && palette.color(1) == rgb(0, 0, 0)
+            assert palette.color(0x70) == rgb(first, 1, 0)
+        }
+        // without images there are no colors, where C++ does not start
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let manager = files_in(t.path(), [])?
+        provide { gemrb.res.Live(manager) } { assert Gradients.load().short.is_empty() }
+        assert doll_palette(Gradients {}, colors, 0).color(9) == gemrb.image.CLEAR
+    }
+}
+
+/// A BMP file of one pixel with this palette.
+priv fn bmp_bytes(palette: gemrb.image.Palette) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("BM")
+    for number in [0u32, 0, 54 + 1024, 40, 1, 1] { out.push_u32_le(number) }
+    out.push_u16_le(1)
+    out.push_u16_le(8)
+    for _ in 0..6 { out.push_u32_le(0) }
+    for i in 0u8..=255 {
+        let c = palette.color(i)
+        for byte in [c.b, c.g, c.r, 0] { out.push_byte(byte) }
+    }
+    out.push_u32_le(0)
+    out.into_vec()
+}
+
+test "T614 palettes from files" {
+    provide { std.sys.Host, std.Log.Null } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        std.sys.Fs.write("${t.path()}/all.bam", bam_bytes(plain_palette(1)))?
+        let manager = files_in(t.path(), [
+            ("mber_bl.bmp", bmp_bytes(plain_palette(10))), ("mfieblb.bmp", bmp_bytes(plain_palette(20))), ("mdr1_gr1.bmp", bmp_bytes(plain_palette(31))),
+            ("mdr1_gr2.bmp", bmp_bytes(plain_palette(32))), ("mdr1_gr4.bmp", bmp_bytes(plain_palette(34))),
+        ])?
+        let bam = "${t.path()}/all.bam"
+        provide { EveryAnimation(manager, bam) } {
+            // the palette of the file counts if there is no other. The names take four letters of the file and two of the palette.
+            for (kind, name, palette, stance, at, red) in [
+                (14u8, "MBER", "BL", AWAKE, 0u64, 10u8), (14, "MBERXYZ", "BLACK", AWAKE, 0, 10), (14, "MFIE", "BL", AWAKE, 0, 20), (14, "MFIR", "BL", AWAKE, 0, 1), (14, "MBER", "1", AWAKE, 0, 1),
+                (12, "MDR1", "GR", WALKING, 0, 31), (12, "MDR1", "GR", AWAKE, 1, 32), (12, "MDR1", "GR", DAMAGED, 3, 34), (12, "MDR1", "GR", ATTACKING, 2, 1),
+            ] {
+                let rules = rules_for(1, name, kind)
+                rules.avatars[0].palette = resource(palette)
+                rules.avatars[0].size = 'S'
+                let files = AnimationFiles { gradients: Gradients { short: [row_of(77)] } }
+                let rng = gemrb.rng.Rng.new(1)
+                let a = CharacterAnimation.new(rules, 1, 0).get()?
+                a.set_weapon("S1")
+                a.set_colors([0; 7], mut files)
+                assert a.palettes[at].is_none()
+                assert stance_text(mut a, stance, .S, mut files, mut rng) != "none"
+                assert red_of(a.palettes[at]) == red
+                assert a.part_palette(0).get()?.color(9).r == red
+                assert a.changed_palettes[at].is_none()
+                // the equipment has the colors of the creature
+                if kind == 14 { assert a.part_palette(1).get()?.color(9).r == 77 }
+
+                a.change_color(0, .Add, -1, rgb(100, 0, 0), 1)
+                a.set_colors([0; 7], mut files)
+                assert a.part_palette(0).get()?.color(9).r == red + 100
+                assert red_of(a.palettes[at]) == red
+            }
+        }
+    }
+}
+
+test "T614 palettes of the stances" {
+    provide { std.sys.Host, std.Log.Null } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let list: Vec<(str, Vec<u8>)> = [
+            ("xg1.bam", bam_bytes(plain_palette(1))), ("xg2.bam", bam_bytes(plain_palette(2))), ("xg3.bam", bam_bytes(plain_palette(3))),
+            ("xdg1.bam", bam_bytes(plain_palette(5))), ("xdg3.bam", bam_bytes(plain_palette(6))),
+            ("zg1.bam", bam_bytes(plain_palette(1))),
+        ]
+        for part in 1u8..=4 { list.push(("xg1${part}2.bam", bam_bytes(plain_palette(part)))) }
+        for part in 1u8..=9 { list.push(("mdr12${part}00.bam", bam_bytes(plain_palette(part)))) }
+        let manager = files_in(t.path(), list)?
+        provide { gemrb.res.Live(manager) } {
+            let files = AnimationFiles {}
+            let rng = gemrb.rng.Rng.new(1)
+            // some giants have other colors when they fight, also for pictures that are known
+            let rules = rules_for(1, "x", 8)
+            rules.avatars[0].palette = resource("1")
+            let a = CharacterAnimation.new(rules, 1, 0).get()?
+            a.set_colors([0; 7], mut files)
+            a.change_color(0, .Add, -1, rgb(100, 0, 0), 1)
+            for (stance, red) in [(WALKING, 1u8), (ATTACKING, 3), (WALKING, 1), (AWAKE, 2), (ATTACKING, 3)] {
+                assert stance_text(mut a, stance, .S, mut files, mut rng) != "none"
+                assert red_of(a.palettes[0]) == red
+                assert a.part_palette(0).get()?.color(9).r == red + 100
+            }
+            // the demogorgon has the colors of its pictures
+            let demogorgon = CharacterAnimation.new(rules_for(1, "x", KIND_FOUR_FRAMES_2), 1, 0).get()?
+            assert stance_text(mut demogorgon, AWAKE, .S, mut files, mut rng) == "xg112:9+xg122:9+xg132:9+xg142:9"
+            for part in 0u64..4 { assert demogorgon.part_palette(part).is_none() }
+
+            // dragons have those of the first of their nine pictures
+            let dragon = CharacterAnimation.new(rules_for(1, "mdr1", KIND_NINE_FRAMES), 1, 0).get()?
+            assert stance_text(mut dragon, AWAKE, .S, mut files, mut rng) != "none"
+            assert red_of(dragon.palettes[1]) == 1
+
+            // a stance without a file is not the one before
+            let single = CharacterAnimation.new(rules_for(1, "z", KIND_SIX_FILES), 1, 0).get()?
+            assert stance_text(mut single, WALKING, .S, mut files, mut rng) == "zg1:0"
+            single.palettes[0] = .Some(plain_palette(50))
+            assert stance_text(mut single, ATTACKING, .S, mut files, mut rng) == "none"
+            assert stance_text(mut single, WALKING, .S, mut files, mut rng) == "zg1:0"
+            assert red_of(single.palettes[0]) == 50
+
+            // only a new stance looks at the picture
+            a.palettes[0] = .Some(plain_palette(50))
+            let _ = stance_text(mut a, ATTACKING, .S, mut files, mut rng)
+            assert red_of(a.palettes[0]) == 50
+
+            // ankhegs keep their first palette, and their second part has its own
+            let ankheg = CharacterAnimation.new(rules_for(1, "x", 17), 1, 0).get()?
+            for stance in [AWAKE, ATTACKING, AWAKE] {
+                assert stance_text(mut ankheg, stance, .S, mut files, mut rng) != "none"
+                assert red_of(ankheg.palettes[0]) == 1
+                assert ankheg.part_palette(1).is_none()
+            }
+        }
+    }
+}
+
+test "T614 locked palettes" {
+    provide { std.sys.Host, std.Log.Null } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let manager = files_in(t.path(), [("xg17.bam", bam_bytes(plain_palette(1))), ("cstdx.bam", bam_bytes(plain_palette(1)))])?
+        provide { gemrb.res.Live(manager) } {
+            let files = AnimationFiles { gradients: Gradients { short: [row_of(10), row_of(20), row_of(30)] } }
+            let rng = gemrb.rng.Rng.new(1)
+            let a = CharacterAnimation.new(rules_for(1, "x", 0), 1, 0).get()?
+            a.stance = AWAKE
+            // it loads the picture that the lock needs
+            a.lock_palette([1; 7], mut files, mut rng)
+            assert a.locked && a.sets.len() == 1
+            assert parts_text(a.sets[0]) == "xg17:63+-+-+-"
+            assert a.part_palette(0).get()?.color(9).r == 20
+            // others cannot replace it
+            a.lock_palette([2; 7], mut files, mut rng)
+            assert a.part_palette(0).get()?.color(9).r == 20
+            // new colors come through, but changes do not
+            a.change_color(0xff, .Add, -1, rgb(100, 0, 0), 1)
+            a.set_colors([2; 7], mut files)
+            assert a.part_palette(0).get()?.color(9).r == 30
+            assert a.changed_palettes[0].is_none()
+            a.end_color_changes()
+            assert !a.locked
+            a.change_color(0xff, .Add, -1, rgb(100, 0, 0), 1)
+            a.set_colors([2; 7], mut files)
+            assert a.part_palette(0).get()?.color(9).r == 130
+
+            // with the colors of the pictures, changes come through a lock
+            let bear = rules_for(1, "x", KIND_CODE_MIRROR)
+            bear.avatars[0].palette = resource("1")
+            let own = CharacterAnimation.new(bear, 1, 0).get()?
+            own.stance = AWAKE
+            own.lock_palette([1; 7], mut files, mut rng)
+            assert own.locked && own.part_palette(0).get()?.color(9).r == 1
+            own.change_color(0xff, .Add, -1, rgb(100, 0, 0), 1)
+            own.set_colors([1; 7], mut files)
+            assert own.locked && own.part_palette(0).get()?.color(9).r == 101
+
+            // without a picture there is nothing to lock, and PST has no locks
+            let missing = CharacterAnimation.new(rules_for(1, "y", 0), 1, 0).get()?
+            missing.lock_palette([1; 7], mut files, mut rng)
+            assert !missing.locked
+            let pst = CharacterAnimation.new(rules_for(1, "cx", 56), 1, 0).get()?
+            pst.stance = AWAKE
+            pst.lock_palette([1; 7], mut files, mut rng)
+            assert !pst.locked && pst.sets.is_empty()
+        }
+    }
+}
+
+/// The kind, speed, phase and lock of a change.
+priv fn change_text(change: ColorMod) -> str { "${KINDS.find_index({ k => k == change.kind }) ?? 9} ${change.speed} ${change.phase} ${bit(change.locked)}" }
+
+test "T614 color changes of effects" {
+    provide { std.Log.Null } {
+        let a = CharacterAnimation.new(rules_for(1, "x", 0), 1, 0).get()?
+        let red = rgb(9, 8, 7)
+        for i in 0u64..64 { assert change_text(a.changes[i]) == "0 0 ${5 * i} 0" }
+        // bits 4 and 5 are the part, the lowest three the colors
+        for (place, at) in [(0u32, 0u64), (7, 7), (0x10, 8), (0x23, 19), (0x37, 31)] {
+            a.change_color(place, .Tint, 4, red, 2)
+            assert change_text(a.changes[at]) == "2 4 2 0" && a.changes[at].color == red
+        }
+        for place in [8u32, 0x40, 0x100, 0xfe] { a.change_color(place, .Add, 4, red, 2) }
+        assert [c.kind for c in a.changes if c.kind != .None].len() == 5
+        assert a.change_of_all.kind == .None
+
+        // a negative phase goes on with the old one, unless it is behind the end
+        a.change_color(7, .Add, 1, red, -1)
+        assert change_text(a.changes[7]) == "1 1 2 0"
+        a.change_color(7, .Add, 0, red, -1)
+        assert change_text(a.changes[7]) == "1 0 0 0"
+        // for one part the phase 0 sets no lock, but it passes one
+        a.change_color(7, .Add, 0, red, 0)
+        assert change_text(a.changes[7]) == "1 0 0 0"
+        a.changes[7].locked = true
+        a.change_color(7, .Tint, 3, red, 5)
+        assert change_text(a.changes[7]) == "1 0 0 1"
+        a.change_color(7, .Tint, 3, red, 0)
+        assert change_text(a.changes[7]) == "2 3 0 1"
+
+        // for all colors it does
+        a.change_color(0xff, .Add, 3, red, 5)
+        a.change_color(0xff, .Tint, 3, red, -1)
+        assert change_text(a.change_of_all) == "2 3 5 0"
+        a.change_color(0xff, .Tint, 2, red, -1)
+        assert change_text(a.change_of_all) == "2 2 0 0"
+        a.change_color(0xff, .Brighten, 3, red, 0)
+        a.change_color(0xff, .Add, 3, red, 5)
+        a.change_color(0xff, .Add, 3, red, -1)
+        assert change_text(a.change_of_all) == "3 3 0 1"
+
+        // a lock keeps the change of all, and a phase that of a part
+        a.end_color_changes()
+        assert change_text(a.change_of_all) == "3 3 0 1"
+        assert change_text(a.changes[0]) == "2 4 2 0"
+        assert change_text(a.changes[7]) == "0 0 0 1"
+        a.change_of_all.locked = false
+        a.changed = [false; 8]
+        a.end_color_changes()
+        assert change_text(a.change_of_all) == "0 0 0 0"
+        assert a.changed == [true; 8]
+    }
+}
+
+test "T614 steps of the pulses" {
+    provide { std.sys.Host, std.Log.Null } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let manager = files_in(t.path(), [])?
+        provide { gemrb.res.Live(manager) } {
+            let files = AnimationFiles {}
+            // the time of the last step, the time now, the steps, and the time of the last step after it. A clock that goes back counts as a long time.
+            for (last, now, steps, after) in [
+                (1000u64, 1040u64, 0i32, 1000u64), (1000, 1041, 1, 1040), (1000, 1119, 2, 1080), (1000, 1400, 10, 1400), (1000, 1401, 1, 1401), (5000, 1000, 1, 1000),
+            ] {
+                let a = CharacterAnimation.new(rules_for(1, "x", 0), 1, 0).get()?
+                a.last_change = last
+                a.change_color(0xff, .Tint, 50, rgb(1, 1, 1), 1)
+                a.change_color(0, .Tint, 50, rgb(1, 1, 1), 1)
+                a.change_color(1, .Tint, -1, rgb(1, 1, 1), 1)
+                a.pulse(now, mut files)
+                assert a.change_of_all.phase == 1 + steps && a.changes[0].phase == 1 + steps && a.changes[1].phase == 1
+                assert a.last_change == after
+                assert a.changed == [steps == 0; 8]
+            }
+            // the end takes the lock away
+            let a = CharacterAnimation.new(rules_for(1, "x", 0), 1, 0).get()?
+            a.last_change = 1000
+            a.change_color(0xff, .Tint, 1, rgb(1, 1, 1), 0)
+            a.pulse(1080, mut files)
+            assert change_text(a.change_of_all) == "2 1 2 1"
+            a.pulse(1121, mut files)
+            assert change_text(a.change_of_all) == "0 0 0 0"
+        }
+    }
+}
+
+test "T614 numbers of colors of PST" {
+    provide { std.sys.Host, std.Log.Null } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let manager = files_in(t.path(), [("cstdx.bam", bam_bytes(plain_palette(1)))])?
+        provide { gemrb.res.Live(manager) } {
+            let long: Vec<gemrb.image.Color> = [rgb(9, i, 0) for i in 0u8..32]
+            let files = AnimationFiles { gradients: Gradients { long: [move long] } }
+            let rng = gemrb.rng.Rng.new(1)
+            // the first place that a number changes. C++ takes the highest ones for negative numbers.
+            for (count, first) in [(0u32, 256u64), (1, 224), (6, 64), (7, 64), (0x7fffffff, 64), (0x80000000, 256), (0xffffffff, 256)] {
+                let a = CharacterAnimation.new(rules_for(1, "cx", KIND_PST_1), 1, 0).get()?
+                a.set_colors([0, 0, 0, 0, 0, 0, count], mut files)
+                assert stance_text(mut a, AWAKE, .S, mut files, mut rng) == "cstdx:0"
+                let palette = a.part_palette(0).get()?
+                for i in 0u64..256 { assert palette.color(i.to_u8()).r == if i < first { 1 } else { 9 } }
+            }
+        }
+    }
+}
+
+test "T614 changed colors of old equipment" {
+    provide { std.sys.Host, std.Log.Null } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let manager = write_wardrobe(t.path())?
+        provide { gemrb.res.Live(manager) } {
+            let files = AnimationFiles { gradients: Gradients { short: [row_of(77)] } }
+            let rng = gemrb.rng.Rng.new(1)
+            let a = CharacterAnimation.new(rules_of_wardrobe(), 1, 0).get()?
+            a.set_colors([0; 7], mut files)
+            a.change_color(0x10, .Add, -1, rgb(100, 0, 0), 1)
+            a.set_weapon("w1")
+            assert stance_text(mut a, AWAKE, .S, mut files, mut rng) == "xg1:16+wpsw1g1:16+-+-"
+            assert a.part_palette(1).get()?.color(9).r == 177
+            // the next one is in true color and has no palette
+            a.set_weapon("w3")
+            assert stance_text(mut a, AWAKE, .S, mut files, mut rng) == "xg1:16+wpsw3g1:16+-+-"
+            assert a.part_palette(1).is_none()
+        }
+    }
+}

@@ -164,7 +164,7 @@ change of them to the orchestrator, who applies it between two stages. Tests are
 | 4 | 6 stats (11e) | `actor_loader`, `stats`, `stat_changes`, `levels` | 4, 5 |
 | 4 | 9 items (11f) | `inventory`, `items`, `stores` | 4, 5 |
 | 4 | 10 spells (11f) | `spells`, `spellbook` | 4, 5 |
-| 4 | 11 animations (11h) | `avatars`, `character_animation`, `colors`, `scripted_animation` | 4, 5 |
+| 4 | 11 animations (11h) | `avatars`, `character_animation`, `colors`, `scripted_animation`, `actor_drawing` | 4, 5 |
 | 5 | 7 combat (11e) | `combat`, `attack`, `damage`, `death` | 6, 9 |
 | 5 | 8 state (11e) | `modal`, `skills`, `learning`, `speech`, `stance`, `personal_stats` | 6, 9, 10, 11 |
 | 6 | 12 projectiles (11i) | `projectile`, `projectile_server`, `explosion`, `casting`, `item_use`, `particles` | 7, 8 |
@@ -711,3 +711,207 @@ Everything is `pub` in `gemrb.world`, functions are methods of `World`, and `nee
 - For later stages: `LoadIniSpawn` in `load_area` with the creatures of areas, which needs `Creatures` (6), and which gives each area of a game with SPAWN_INI at least `SpawnFile.empty`, or the nameless one does not come back;
   experience for locks and traps, which needs `GuiRules` and `Resources` in the functions of `lock.blood` (8);
   the calls of `update_spawns`, `check_spawns` and `exit_spawns`, and `HasWeather` and `GetWeather` with the part of `DrawWeather` that draws no pixels (13). Other gaps have a comment `shortcut:` with their stage.
+
+### Stage 11, scripted animations
+
+The tests in `blood/world/scripted_animation_tests.blood` (T615) compile only with these names and those of the earlier stages.
+Everything is `pub` in `gemrb.world`, and `needs {files}` stands for `needs { std.Log, gemrb.res.Resources }`. `ColorMod` and `changed_palette` come from `colors.blood` of the character animations.
+
+**`scripted_animation.blood`**
+
+- `ScriptedAnimation` is a `ScriptedAnimation` of C++, with its pictures in 3 phases times 16 directions. The fields that the tests use:
+  `name: ResRef` (what was asked for), `image: ResRef` (the BAM file), `palette: Option<Palette>`, `sounds: [ResRef; 3]`, `tint: Color`, `fade: i32`, `transparency: u32`, `sequence_flags: u32`, `position: Point`,
+  `x_offset`, `y_offset`, `z_offset: i32`, `light: Option<CellLight>` (from the first shown step on), `frame_rate: u32`, `orientations: u32`, `orientation: Orientation`, `orientation_flags: u32`,
+  `duration: u32` (0xffffffff has no end), `delay: u32`, `phase: i32`, `sound_phase: i32`, `twin: Vec<ScriptedAnimation>` (none or one, since `Box` cannot be changed in place), `active: bool`, `effect_owned: bool`, `just_created: bool`.
+  A test clones one.
+- `CellLight { size: Size, intensity: u8 }`, `Copy`, `Eq` and `Show`.
+- `World.load_scripted_animation(mut, name: ResRef, pair: bool) -> Option<ScriptedAnimation> needs {files}` is `GetScriptedAnimation`: a VVC file, or else a BAM file. `.None` without a file, with an empty name and with a damaged BAM file.
+  `World.read_vvc(mut, reader: Reader) -> ScriptedAnimation needs {files}`, `World.animate_bam(mut, name: ResRef, bam: Bam, cycles: BamCycles) -> ScriptedAnimation needs {files}` with `BamCycles { All, Second, Pair }`, the 0, 1 and 2 of `gettwin`.
+- `update(mut, orientation: Orientation, clock: CellClock, mut sounds: PlayingSounds, mut events: Vec<WorldEvent>) -> bool needs { std.Log }` is `UpdateDrawingState`, true at the end.
+  `CellClock { now: u64, time: u32, frozen: bool = false, time_stopped: bool = false }`, `Copy`: the time in ms, the game time, `IsFreezed` and `IsTimestopActive`.
+- `set_phase(mut, phase: i32, mut events)`, `stop_sound(mut, mut events)`. `stop_sound` is also the destructor of C++: who drops an animation calls it, or its sound goes on.
+- `set_sound(mut, phase: i32, sound: ResRef)` (not for the twin, and other phases do nothing), `play_once(mut)`, `set_delay(mut, u32)`, `set_default_duration(mut, u32)`, `set_orientation(mut, Orientation)`, `set_blend(mut)`,
+  `set_position(mut, Point)`, `set_effect_owned(mut, bool)`, `set_fade(mut, initial: u8, speed: i32)`, `detach_twin(mut) -> Option<ScriptedAnimation>`.
+- `set_full_palette(mut, name: ResRef) needs {files}`, `set_numbered_palette(mut, number: i32) needs {files}`, `set_gradient(mut, colors: [Color], translucent_shadows: bool, start: u64 = 4)` (at least 12 colors, of `pal16`),
+  `alter_palette(mut, change: ColorMod, translucent_shadows: bool)`.
+- `current_frame() -> u64` and `sequence_duration(multiplier: u32) -> u32` are those of the hold phase in the direction 0, whatever it shows. `shown() -> Option<view Animation>` is the picture of the phase and direction now.
+- `place(height: i32) -> Point` in the area, `drawing_region() -> Region`, and
+  `draw(viewport: Region, tint: Color, height: i32, flags: u32) -> Vec<CellPart>`, those of the twin first. `flags` has the values of `BlitFlags` in `gemrb.host`, on which this package does not depend.
+  `CellPart { picture: CellPicture, image: ResRef, palette: Option<Palette>, place: Point, flags: u32, tint: Color }`, `CellPicture { Frame(gemrb.image.Frame), Light(CellLight) }`. A light has no palette.
+- Constants. `i32`: `P_NOTINITED` -1, `P_ONSET` 0, `P_HOLD` 1, `P_RELEASE` 2. `u32`, of `transparency`: `IE_VVC_TRANSPARENT` 2, `IE_VVC_BLENDED` 8, `IE_VVC_MIRRORX` 0x10, `IE_VVC_MIRRORY` 0x20, `IE_VVC_NOCOVER_2` 0x400,
+  `IE_VVC_NO_TIMESTOP` 0x800, `IE_VVC_NO_SEPIA` 0x1000, `IE_VVC_TINT` 0x30000, `IE_VVC_GREYSCALE` 0x80000, `IE_VVC_SEPIA` 0x2000000. Of `sequence_flags`: `IE_VVC_LOOP` 1, `IE_VVC_LIGHTSPOT` 2, `IE_VVC_HEIGHT` 4, `IE_VVC_BAM` 8,
+  `IE_VVC_NOCOVER` 0x40. The name `FOREVER` is taken by a test.
+
+Oddities of C++ that stay:
+
+- The bits 0x10000 and 0x20000 of `transparency` mean a tint, and they also mirror the frames of a VVC file when it is loaded. The bits that mean mirroring do so only when it is drawn, by the direction, so `drawing_region` does not know of it.
+- `set_fade` sets the bit 0x1000, which is the color modulation of `BlitFlags` but here means no sepia. So a fade changes the alpha of `tint` and ends the animation, but is never seen: a tint takes its alpha from the parameter.
+- With 5 or 9 directions, a VVC file takes the cycle by the direction alone and ignores the numbers of its phases. It is not mirrored for the other half, unlike a BAM file.
+- A cycle without frames is one that is missing. The first empty cycle of a BAM file ends the count. A missing frame ends the phase, also in a loop.
+- Each existing cycle draws a random number when it is loaded, 16 for each phase of a VVC file, and starts at frame 0 anyway. A cycle with one frame draws none.
+- The first `update` never shows anything, even without a delay. The delay goes on while the game is frozen, the frames do not. When a spell stops the time, the frames of that time are skipped afterwards.
+- `duration` is a length until the first shown step, which adds the game time, also to the one of `set_default_duration`.
+- The place of a sound ignores `z_offset`. The first step in which a sound plays always moves it.
+- "Translucent Shadows" counts from the first VVC file on whose picture exists. It is a static variable in C++, here `World.translucent_shadows`. The vectors have it on.
+- The second part of a pair starts only through its parent. A twin that has ended does not end the parent.
+
+Differences from C++:
+
+- D870: a palette from a file is shared by all who use it, so `AlterPalette` and `SetPalette` change it for the others too, and twice for a pair. Here each animation has its own. No code calls them after `SetFullPalette` today.
+- D871: `Draw` and `DrawingRegion` read outside of the table in the phase -1 or 3, which a twin reaches when it ends first. Here there is no picture then, only the light and the point.
+- D872: `SetPalette` and `AlterPalette` crash for a picture without a palette (BAM V2). Here nothing changes.
+- D873: a frame that is missing crashes `Draw`. Here it has no part.
+- D874: a VVC file that is cut off gives undefined values. Here it is refused like one with a wrong signature. Offsets and sizes of the light near the ends of `i32` are limited, where C++ overflows. C++ counts very negative numbers of phases up one by one, here the result is computed.
+
+**Changes in files of earlier stages**
+
+- `events.blood`: `Sound` gets `loops: bool = false` and `number: u32 = 0`, and `WorldEvent` gets `ChangeSound(SoundChange)`. `SoundChange { number: u32, order: SoundOrder }`, `SoundOrder { Move(Point), EndLoop, Stop }`, both `Copy`, `Eq` and `Show`.
+  `PlayingSounds { last: u32 = 0, playing: Vec<u32> = [] }` stands for the handles: a sound that may change later gets the next number, and the host (WS-13) keeps the numbers of those that play in `playing`.
+  Without a host nothing plays, as in the vectors, where each step goes on to the next sound.
+- `world.blood`: `World.sounds: PlayingSounds`, `World.translucent_shadows: bool = false`.
+
+**For stage 12 and later**
+
+- `DrawnObject.Scripted` needs `place(0)` and `drawing_region()` for the walls. An area keeps its animations sorted by `position.y`, a new one before those with the same or a higher one, and calls `update` with their own direction.
+- `VEFObject` (`.vef` files and their 2DA form) is in none of the tables of this design. `Map.vvcCells` and projectiles hold them, not `ScriptedAnimation`.
+- `PolymorphCache` gets no struct here. Only `fx_polymorph` uses it (WS-12), which can declare the small one it needs beside itself.
+
+### Stage 11, characters
+
+The tests in `blood/world/avatars_tests.blood`, `character_animation_tests.blood` and `colors_tests.blood` (T612 to T614) compile only with these names and those of the earlier stages.
+Everything is `pub` in `gemrb.world`, and `needs {files}` stands for `needs { std.Log, gemrb.res.Resources }`. The drawn actors (T650 to T652) use the same names and have a section of their own.
+
+**`avatars.blood`**
+
+- `Avatar`, `Copy`, is a row of avatars.2da (`AvatarStruct`): `id: u32`, `prefixes: [ResRef; 4]`, `kind: u8` (the `IE_ANI_*` of CharAnimations.h), `circle_size: u8`, `size: u8` (a letter, 0 for `*`), `palette: ResRef`, `blood_color: i8`, `flags: u32`,
+  `walk_scale: u32`, `run_scale: u32`, `bestiary: i32`, `walk_sound: ResRef`, `walk_sound_count: u8`, `stances: [u8; 19]`, `shadow: ResRef`. All but the first two have the defaults of C++: 0, empty names, -1 for `bestiary`, and each stance for itself.
+- `load_avatars(mut tables: Tables, resdata: Option<Ini>) -> Vec<Avatar> needs {files}` reads avatars.2da and, if they exist, bloodclr.2da, walksnd.2da, stances.2da, shadows.2da, wingbuff.2da and the sections of `resdata`. The result is sorted by `id`.
+- `Rules.avatar(rules, animation: u32) -> Option<Avatar>` is the lookup in the constructor of `CharAnimations`: the last row whose number is not above `animation`.
+
+**`colors.blood`**
+
+- `ColorChange { None, Add, Tint, Brighten }`, `Copy`, `Eq` and `Show`, and `ColorMod`, `Copy`, are `RGBModifier`: `kind: ColorChange = .None`, `color: Color` (no default), `speed: i32 = 0`, `phase: i32 = 0`, `locked: bool = false`.
+- `Gradients { short: Vec<Vec<Color>> = [], long: Vec<Vec<Color>> = [] }` holds the rows of 16 and of 32 colors. `Gradients.load() needs {files}` takes them from the images `Palette16` and `Palette32` of gemrb.ini.
+  `gradient(rows: [Vec<Color>], index: u8) -> view Vec<Color>` is `GetPalette16` and `GetPalette32`.
+- `doll_palette(gradients: Gradients, colors: [u32; 7], part: u32) -> Palette` is `SetupPaperdollColours`. Without gradients all colors are clear.
+- `changed_palette(palette: Palette, change: ColorMod) -> Palette` is `SetupGlobalRGBModification`. `changed_parts(palette: Palette, changes: [ColorMod]) -> Palette` is `SetupRGBModification`, with the 8 changes of one part.
+
+**`character_animation.blood`**
+
+- `AnimationFiles` has a default for each field, `gradients: Gradients` is `pub`, and it keeps the files that were read. `AnimationFiles.load(mut tables: Tables) -> AnimationFiles needs {files}` reads the gradients and animfps.2da.
+  `bam(mut, name: ResRef, silent: bool = true) -> Option<view Bam> needs {files}`.
+- `CharacterPart { file: ResRef, cycle: u8, animation: gemrb.image.Animation }`.
+- `MissingStance` is the failure of a stance that the kind does not have.
+- `CharacterAnimation` is `CharAnimations`. The fields that the tests use: `avatar: Avatar`, `stance: u8`, `next_stance: u8`, `auto_switch: bool`, `sets: Vec<Vec<Option<CharacterPart>>>`, `palettes: Vec<Option<Palette>>` and `changed_palettes: Vec<Option<Palette>>`
+  (`PartPalettes` and `ModPartPalettes`: 0 to 4 body, 5 weapon, 6 second hand, 7 helmet), `changed: [bool; 8]`, `change_of_all: ColorMod`, `changes: [ColorMod; 64]`, `last_change: u64`, `locked: bool`.
+  For drawing there is also `shadow_palette: Option<Palette>`.
+- `CharacterAnimation.new(rules: Rules, id: u32, armor: u8) -> Option<CharacterAnimation> needs { std.Log }`. `.None` and an error in the log if no row fits.
+- `set_armor(mut, armor: u8)`, `set_ranged_type(mut, kind: u8)`, `set_weapon_type(mut, kind: u8) needs { gemrb.res.Resources }`, `set_weapon(mut, name: str)`, `set_offhand(mut, name: str)`, `set_helmet(mut, name: str)`.
+- `animation(mut, stance: u8, orientation: Orientation, mut files: AnimationFiles, mut rng: Rng) -> Option<u64> needs {files} fails { MissingStance }` is `GetAnimation`. The answer is a position in `sets`, whose parts are `.None` without a file.
+  `shadow(mut, stance, orientation, mut files, mut rng) -> Option<u64> needs {files}` is `GetShadowAnimation`, with the picture in the first of its parts. A position holds until the first `animation` after one of the `set_*` functions above changed the files.
+- `part_count() -> u64` is `GetTotalPartCount`. `order(orientation: Orientation) -> Vec<u64>` is `GetZOrder`, empty if the parts are drawn as they come. `part_palette(part: u64) -> Option<view Palette>` is `GetPartPalette`.
+- `set_colors(mut, colors: [u32; 7], mut files) needs {files}`, `lock_palette(mut, colors: [u32; 7], mut files, mut rng) needs {files}`, `end_color_changes(mut)` (`CheckColorMod`), `pulse(mut, now: u64, mut files) needs {files}` (`PulseRGBModifiers`, in ms).
+- `change_color(mut, place: u32, kind: ColorChange, speed: i32, color: Color, phase: i32)` is `Actor::SetColorMod`.
+
+The tests take the numbers of the stances from the constants of `movement.blood` and need these new ones, all `u8`: `DAMAGED` 4, `SHOOTING` 8, `HIDING` 15 and `PST_STARTING` 18, and `WALKING`, which exists already. `CASTING`, `EMERGING` and `SITTING_UP` are new too.
+Constants of `character_animation.blood` that the drawn actors use: `KIND_ONE_FILE`, `KIND_TWO_PIECE`, `KIND_TWENTY_TWO`.
+
+Oddities of C++ that stay:
+
+- Rows of avatars.2da with the same number, which `how` has, keep the order of the file, and the last one is found. Tables that name a number (stances, shadows, wingbuff) change only the first one, and tables with ranges change all. The sort has to be stable.
+- The sections of resdata.ini count the rows of the file, not the sorted ones.
+- A file that is found draws a random number when its cycle has more than one frame, and starts at frame 0 anyway. So every new picture draws, one that is known does not.
+  The generator of the vectors loads the game first, which takes one number. The test of T613 takes it before the first avatar.
+- Turning the head draws a number for the choice between two cycles (kind 0) or two files (PST). PST draws it for every picture, also when there is no choice.
+- Two weapons of a kind 6 whose file for the slash is missing count as one hand. Only that file is asked for.
+- The first four colors and the eight from 0xa8 on do not change with the changes of a part. A change of all colors leaves only the first two.
+- Brightening in pulses adds the old red where it multiplies the old green and blue.
+- The phase 0 locks a change of all colors. For one part it sets no lock, but it passes one, and it makes `end_color_changes` end the change.
+- A new stance takes the palette of the picture that it shows (some giants), except for ankhegs. Equipment keeps the palette of its first picture until it changes.
+- `lock_palette` does nothing for PST. With a lock, colors still come through. Changes do not, except for avatars whose palette comes from a file.
+
+Differences from C++:
+
+- D860: a stance that the kind of animation lacks, a stance above 18 and an unknown kind end the program. Here `animation` fails with `MissingStance`, the shadow is missing, and the animation can go on with other stances.
+- D861: equipment in true color (BAM V2) has no palette, which crashes C++. Here it is drawn without one.
+- D862: without avatars.2da the program ends. Here there is an error in the log, and no avatars.
+- D863: a body or equipment whose first picture is missing crashes `GetAnimation`. Here the part has no picture.
+- D867: "ready" that `stances.2da` maps to turning the head never ends or crashes for PST without these files. Here it takes the file for "ready".
+- D868: an armor above 3 counts as 3, and a weapon type above 2 (except 100) changes nothing. C++ reads outside of its tables. The vectors show the armor only.
+- D869: a kind of four parts with a name of 8 letters has its digit written behind the end of the name. Here the digit is dropped.
+- D832 and D835 are settled here: a body in true color is mirrored like the others, and a number below the first row has no avatar.
+
+**Changes in files of earlier stages**
+
+- `rules.blood`: `Rules.avatars: Vec<Avatar> = []`. `Rules.load` fills it with `load_avatars`, and reads resdata.ini only with `GFFlags.RESDATA_INI`.
+- `gemrb.formats`, `table.blood`: `Table.row_uint(table, row: u64) -> u32`, the name of a row as a number, 0 for other text, beside `Table.uint`.
+
+**Time of the tests**
+
+The tests "T613 files of all animations of <game>" have `@tag("slow")`: all eight take 16 s, but one of them takes 50 s with `--guard`, more than half of it for the texts that the test builds. See `blood/AGENTS.md`.
+
+### Stage 11, drawn actors
+
+The tests in `blood/world/actor_drawing_tests.blood` (T650 to T652) compile only with these names, those of the characters and of the scripted animations, and those of the earlier stages.
+Everything is `pub` in `gemrb.world` unless it says "package", and `needs {files}` stands for `needs { std.Log, gemrb.res.Resources }`.
+
+**`actor_drawing.blood`**
+
+- `ActorDrawing`, the field `drawing` of `Actor`: `animation: Option<CharacterAnimation>`, `scripted: Vec<ScriptedAnimation>` (sorted by `y_offset`), `parts: Vec<StancePart>` and `shadow: Vec<StancePart>` (`currentStance`, from behind to the front),
+  `body: Region` (the box without mirror images, blur and scripted animations). `figure.bounds` is the whole box, `drawingRegion` of C++.
+- `StancePart { set: u64, part: u64, palette: Option<Palette> }` is a place in `CharacterAnimation.sets`. `parts[0]` leads the others: stages 7 and 8 ask it whether the stance has ended.
+- `Actor.add_scripted_animation(mut, move cell: ScriptedAnimation)` is `AddVVCell`: at the place of the actor, after those with the same `y_offset`.
+- `World.update_drawing(mut, id: ActorId, now: u64, mut files: AnimationFiles) -> bool needs {files}` is `UpdateDrawingState`: the scripted animations, `AdvanceAnimations`, and the boxes. False without pictures, and then the boxes stay.
+- `World.draw_actor(id: ActorId, viewport: Region, base_tint: Color, tint: Color, flags: u32) -> Vec<ActorPart>` is `Draw`. `base_tint` is the light at the place, `tint` has the global tint too, and `flags` has the values of `BlitFlags`.
+  `ActorPart { Picture(CellPart), Circle(Point), Reticle(Point) }`. All places are relative to the viewport. The circle takes its size and color from `motion`.
+- `World.shows_circle(id: ActorId) -> bool`, `World.shows_reticle(id: ActorId) -> bool`, `World.has_body_heat(id: ActorId) -> bool`: `ShouldDrawCircle`, `ShouldDrawReticle`, `HasBodyHeat`.
+- `World.update_circle(mut, id: ActorId)` is `SetCircleSize`. It sets `circle_size`, `circle_factor`, `selected_color` and `hovered_color` of `motion`, and needs only the avatar. The colors are RGBA. The number of the circle's picture follows from the color (WS-16).
+- `World.play_walk_sound(mut, id: ActorId, now: u64) needs {files}` is `PlayWalkSound`. It reports a `Sound` with `actor`.
+- `paper_doll(name: ResRef, colors: Option<[u32; 7]>, part: u32, translucent_shadows: bool, mut files: AnimationFiles) -> Option<PaperDoll> needs {files}` is `GetPaperdollImage`, with `PaperDoll { first: Sprite, second: Sprite }`. `part` is that of `doll_palette`.
+- Package: `Actor.is_underground() -> bool`, and `World.hide_or_emerge(mut, id: ActorId, emerge: bool)`, which is `HandleAnkhegStance`.
+- `SetColorMod` of an actor is `CharacterAnimation.change_color`. T650 tests it.
+
+Order of the parts: scripted animations with `y_offset` below 0, the circle or the reticle, mirror images behind, blur behind (directions 12 to 3), shadow, body, blur in front (directions 4 to 11), mirror images in front, the other scripted animations.
+
+Oddities of C++ that stay:
+
+- `draw_actor` without pictures of the stance still gives the circle and the scripted animations behind the actor, not those in front. In the game this does not happen, see "For later stages".
+- The spell trap and the bounce overlays (rows 2 and 24 of overlay.2da) stand still with `IE_DISABLEOVERLAY`, and are drawn and in the box all the same.
+- An overlay that belongs under the actor has a `z_offset` of -1, but the order is by `y_offset`. So it is drawn in front.
+- `IE_TRANSLUCENT` counts by its lowest byte: 256 is opaque. Blur replaces it with 160, and an invisible actor who is not on the side of the party with 255.
+- The ground lifts the body and its copies, not the circle and the scripted animations.
+- Infravision tints the body and the copies in front of it, not those behind it.
+- The reticle does not ask for the size of the circle, and the target of the dialog has one after the dialog too, until there is another target.
+- A target of the dialog has a circle in a cutscene, but not below the ground.
+- One draw for the sound of a step comes before it is known whether there is a sound. A name of 8 letters gets no suffix.
+- Those who hold still for a while skip frames afterwards, since `LastFrame` changes the start of the animation.
+- `ClearPath` lets an ankheg emerge only with `reset_destination`, and only from a path that is not empty. A longer path does not make it hide again.
+
+Differences from C++:
+
+- D864: more than 8 mirror images read outside of a table. Here there are at most 8.
+- D865: a paper doll without two different frames, or in true color (BAM V2), crashes C++. Here there is none without two frames, and none in true color with colors.
+- D866: an actor without an animation crashes `HandleAnkhegStance`, `ShouldDrawCircle`, `HasBodyHeat` and `IsInvisibleTo`. Here he does not go below the ground, and is warm.
+
+**Changes in files of earlier stages**
+
+- `actor.blood`: `Actor` gets `drawing: ActorDrawing = ActorDrawing {}`.
+- `world.blood`: `Control` gets `dialog_target: u32 = 0`, the `targetID` of the dialog. WS-16 sets it.
+- `events.blood`: `Sound` gets `actor: Option<ActorId> = .None`, for the sounds of steps.
+- `movement.blood`: `clear_path` with `reset_destination` calls `hide_or_emerge(id, true)` before the path goes. `accept_walk` for a new walk, and the answer to `RunAway`, call `hide_or_emerge(id, false)` after the path has come.
+- `area_queries.blood`: `is_hidden_from` hides an actor below the ground from everybody, after the exceptions of `RULES_3ED`.
+- `draw_list_tests.blood`: T581 now has the animations of its actors, and compares the walls around actors too. No line of its vectors is cut any more.
+
+**For later stages**
+
+- Stage 6 creates `drawing.animation` in `SetAnimationID`, where it also clears `parts` and `shadow`, and calls `update_circle`.
+- C++ also clears `currentStance` in `SetUsedShield`, `SetUsedHelmet`, `UnEquipItem` and for a change of armor in `EquipItem` (stage 9), but not in `pcf_armorlevel` (6), which keeps the old pictures until the next update.
+  Without `parts`, `UpdateActorState` (8) sets the stance awake or goes on to the next one. `SetUsedWeapon` calls `AdvanceAnimations` at once, so stage 9 makes `advance_stance` visible in the package.
+- An actor is drawn only if its last `update_drawing` was true, as `Map::DrawMap` does. Who draws keeps that answer.
+- `CharacterAnimation` has a copy of the colors where C++ has a pointer to the stats, so whoever changes a color stat calls `set_colors` (6).
+- Stage 8 calls `play_walk_sound` from the updates of actors: with the option "Footsteps", in the stance `WALKING`, and outside of dialogs and pauses.
+- WS-13 and WS-16: the caller of `draw_actor` gives the stencil for walls, the gray of a stopped time and the tints. Who plays a `Sound` with an `actor` sets `timers.next_walk_sound` of that actor to its end.
+- `AnimationFiles` is a parameter. It belongs next to the world in whoever owns the pictures.
+- `is_hidden_from` has only the flags that the drawing and the lookups use. Attacks and spells also ask for `STATE_INVIS2` (flags 3 and 7 of `IsInvisibleTo`): stages 7 and 12 add them. The lines of T651 show the order of the checks, not this state.
+- The missing stance of `AddPSTSuffix` has no debug message here.
+- `area_animation.blood` of stage 3 takes the rate of an animation from animfps.2da now, as C++. Before, it always had the default.

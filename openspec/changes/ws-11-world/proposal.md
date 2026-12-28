@@ -40,6 +40,21 @@ A result that differs and is not on this list is a defect of the port.
 | D845 | a member whose area name changes while its area is loaded is afterwards in the lists of both areas (to confirm) | it leaves the old area |
 | D846 | resting until all are healed never ends if a rest heals nobody, for example with a lasting penalty on hit points, and closing the gaps in the party never ends if two members share a slot (to confirm) | both end |
 | D847 | a recovery rate of 0 in `intoxcon.2da` divides by zero (to confirm) | it removes no intoxication |
+| D860 | a stance that the kind of animation lacks, or an unknown kind, ends the program | there is no picture, and the animation goes on with other stances |
+| D861 | equipment in true color crashes | it is drawn without a palette |
+| D862 | the program ends without `avatars.2da` | an error in the log, and no avatars |
+| D863 | a body or equipment whose first picture is missing crashes | the part has no picture |
+| D864 | more than 8 mirror images are read outside of a table | there are at most 8 |
+| D865 | a paper doll without two different pictures, or in true color, crashes | there is no doll without two pictures, and none in true color with colors |
+| D866 | an actor without an animation crashes the questions about its circle, warmth and visibility | it is above the ground and warm |
+| D867 | "ready" that `stances.2da` maps to turning the head never ends or crashes for a creature of PST without these files | it takes the file for "ready" |
+| D868 | an armor above 3 and a weapon type above 2 are read outside of their tables (the run shows the armor) | the armor counts as 3, and such a weapon type changes nothing |
+| D869 | the digit of a part is written behind the end of a name of 8 letters | the digit is dropped |
+| D870 | a palette from a file is shared, so a change of one animation changes the others, and a pair twice | each animation has its own |
+| D871 | the box and the drawing of a scripted animation that has ended or not begun are read outside of a table | there is no picture |
+| D872 | changing the palette of a scripted animation in true color crashes | nothing changes |
+| D873 | drawing a scripted animation whose picture is missing crashes | it has no part |
+| D874 | a VVC file that is cut off gives undefined values, and offsets or sizes of the light near the ends of `i32` overflow (the second half is to confirm) | it is refused, and these numbers are limited |
 
 ## Out of scope
 
@@ -76,3 +91,5 @@ following under that preapproval. They were not asked one by one, so each lists 
 
 - **Branch:** `blood/ws-11-world`, from `blood-migration`. It is pushed when the checks pass, as `migration/blood/README.md` says, and merged only after an explicit yes.
 - **Numbers:** requirements start at R228, scenarios at T560 and differences at D830. No `blood/*` branch uses them.
+- **Numbers of stage 11:** it runs at the same time as stage 6, on a branch of its own. New numbers of stage 11 start at R280, T650 and D860, and those before them (R265 to R279, T630 to T649, D848 to D859)
+  are left to stage 6. Gaps that remain stay open: numbers are not moved afterwards. T612 to T615, R256 and R257 keep their numbers.

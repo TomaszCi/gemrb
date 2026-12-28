@@ -1,0 +1,705 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace gemrb.world
+
+const ALL_DIRECTIONS: i32 = 16
+
+/// Every BAM with a name is the file `bam`, as with everyAnimation of WorldVectors.h, where only the pictures are asked for and no file is said to be there.
+layer EveryAnimation(manager: view gemrb.res.Manager, bam: str): gemrb.res.Resources needs { std.Log, std.sys.Fs } {
+    fn has(name: str, format: gemrb.res.Format, silent: bool) -> bool { manager.has(name, format, silent) }
+    fn find(name: str, format: gemrb.res.Format, silent: bool) -> Option<gemrb.res.Resource> {
+        if format.extension != "bam" || name == "" { return manager.find(name, format, silent) }
+        if (try gemrb.res.Resource.open(bam, "$name.bam")) is .Ok(file) { .Some(move file) } else { .None }
+    }
+}
+
+/// A BAM file with `cycles` cycles of three equal frames of one pixel, which have the colors.
+fn bam_bytes(palette: gemrb.image.Palette, cycles: u8 = 255) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("BAM V1  ")
+    out.push_u16_le(1)
+    out.push_byte(cycles)
+    out.push_byte(0)
+    let colors = 24 + 12 + 4 * cycles.to_u32()
+    out.push_u32_le(24)
+    out.push_u32_le(colors)
+    out.push_u32_le(colors + 1024)
+    for number in [1u16, 1, 0, 0] { out.push_u16_le(number) }
+    // the highest bit: not packed
+    out.push_u32_le(0x80000000 + colors + 1024 + 6)
+    for _ in 0..cycles {
+        out.push_u16_le(3)
+        out.push_u16_le(0)
+    }
+    for i in 0u32..256 {
+        let c = palette.color(i.to_u8())
+        for byte in [c.b, c.g, c.r, c.a] { out.push_byte(byte) }
+    }
+    for _ in 0..3 { out.push_u16_le(0) }
+    out.push_byte(1)
+    out.into_vec()
+}
+
+/// The same, but in true color and thus without a palette: BAM V2 with a frame that no block fills.
+priv fn true_color_bytes(cycles: u32) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("BAM V2  ")
+    for number in [1u32, cycles, 0, 32, 44, 44 + 4 * cycles] { out.push_u32_le(number) }
+    for number in [1u16, 1, 0, 0, 0, 0] { out.push_u16_le(number) }
+    for _ in 0..cycles {
+        out.push_u16_le(1)
+        out.push_u16_le(0)
+    }
+    out.into_vec()
+}
+
+fn files_in(dir: str, files: [(str, Vec<u8>)]) -> gemrb.res.Manager needs { std.sys.Fs } fails { std.sys.IoError } {
+    for (name, bytes) in files { std.sys.Fs.write("$dir/$name", bytes)? }
+    let manager = gemrb.res.Manager.new()
+    manager.add("files", gemrb.res.Source.directory(dir)?)
+    manager
+}
+
+/// Rules without tables, which know only this avatar.
+fn rules_for(id: u32, name: str, kind: u8) -> Rules {
+    let rules = Rules.new()
+    rules.avatars = [Avatar { id, prefixes: [resource(name); 4], kind }]
+    rules
+}
+
+/// All colors are this one.
+fn plain_palette(r: u8) -> gemrb.image.Palette { gemrb.image.Palette.from_colors([gemrb.image.Color { r, g: 0, b: 0, a: 255 }; 256]) }
+
+/// The folder has the pictures of colors that WorldVectors.h adds, and `all.bam` with the colors of carot.bam.
+fn write_vector_files(dir: str) needs { std.Log, std.sys.Fs } fails { std.sys.IoError, NotFound } {
+    for (name, from) in [("mpalette", "pal16"), ("pal32", "palette")] {
+        std.sys.Fs.write("$dir/$name.png", std.sys.Fs.read("demo/override/$from.png")?)?
+    }
+    let manager = gemrb.res.Manager.new()
+    manager.add("demo", gemrb.res.Source.directory("demo/override")?)
+    provide { gemrb.res.Live(manager) } {
+        let files = AnimationFiles {}
+        let bam = files.bam(resource("carot")).get()?
+        let .Some(palette) = bam.frame_at(0).get()?.palette() else { fail NotFound {} }
+        std.sys.Fs.write("$dir/all.bam", bam_bytes(palette))?
+    }
+}
+
+/// PartsLine of WorldVectors.h.
+fn parts_text(parts: [Option<CharacterPart>]) -> str {
+    let text = ""
+    for entry in parts {
+        if text != "" { text.push("+") }
+        let .Some(part) = entry else {
+            text.push("-")
+            continue
+        }
+        text.push("${name_of(part.file)}:${part.cycle}")
+        if part.animation.frame(0) is .Some(frame) { if frame.mirror_x { text.push("m") } }
+        if part.animation.reversed { text.push("r") }
+        if part.animation.once { text.push("o") }
+        let count = part.animation.frame_count()
+        let shown = if part.animation.reversed { count - 1 - part.animation.frame_index() } else { part.animation.frame_index() }
+        if shown != 0 { text.push("$shown") }
+    }
+    text
+}
+
+/// StanceLine of WorldVectors.h, for the picture itself.
+fn stance_text(mut a: CharacterAnimation, stance: u8, orientation: gemrb.geom.Orientation, mut files: AnimationFiles, mut rng: gemrb.rng.Rng) -> str needs { std.Log, gemrb.res.Resources } {
+    match try a.animation(stance, orientation, mut files, mut rng) {
+        .Ok(.Some(set)) => parts_text(a.sets[set]),
+        .Ok(.None) => "none",
+        .Err(_) => "stop",
+    }
+}
+
+fn shadow_text(mut a: CharacterAnimation, stance: u8, orientation: gemrb.geom.Orientation, mut files: AnimationFiles, mut rng: gemrb.rng.Rng) -> str needs { std.Log, gemrb.res.Resources } {
+    if a.shadow(stance, orientation, mut files, mut rng) is .Some(set) { parts_text(a.sets[set]) } else { "none" }
+}
+
+/// The hash of the numbers of all orders, or 0 without one.
+priv fn order_hash(a: CharacterAnimation) -> u64 {
+    let hash = std.hash.Fnv64.new()
+    let found = false
+    for direction in 0..ALL_DIRECTIONS {
+        for part in a.order(gemrb.geom.Orientation.from_index(direction)) {
+            found = true
+            hash.update([part.to_u8(), 0, 0, 0])
+        }
+    }
+    if found { hash.finish() } else { 0 }
+}
+
+/// Like `draws`, for the many numbers of a whole avatar.
+priv fn draws_between(mut before: gemrb.rng.Rng, now: gemrb.rng.Rng) -> u64 {
+    let after = now.clone()
+    let wanted = after.next()
+    let count: u64 = 0
+    while count < 100000 && before.next() != wanted { count += 1 }
+    count
+}
+
+/// Avatars of WorldVectors.h.
+priv fn compare_avatars(game: str) needs { std.Log, std.sys.Env, std.sys.Fs, std.test.Asserts } fails { std.sys.IoError, std.Malformed, NotFound } {
+    let t = std.r#test.TempDir.with_prefix("gemrb")?
+    defer std.r#test.TempDir.close_quiet(move t)
+    write_vector_files(t.path())?
+    let manager = game_files(game, t.path())?
+    let bam = "${t.path()}/all.bam"
+    provide { EveryAnimation(manager, bam) } {
+        let world = new_world(613)
+        let rng = gemrb.rng.Rng.new(613)
+        let v = gemrb.testkit.Vectors.new()
+        let before = rng.clone()
+        // C++ loads the game first, which takes a number
+        let _ = rng.next()
+        for avatar in world.rules.avatars {
+            // one row at a time, as all of them need much memory
+            let files = AnimationFiles {}
+            let line_files = ""
+            let hash = std.hash.Fnv64.new()
+            let shown = CharacterAnimation.new(world.rules, avatar.id, 0).get()?
+            let known: Map<gemrb.strings.ResRef, str> = Map.new()
+            for armor in 0u8..4 {
+                let prefix = avatar.prefixes[armor.to_u64()]
+                if known.get_view(prefix) is .Some(same) {
+                    hash.update(same)
+                    continue
+                }
+                let texts = std.bytes.Bytes.new()
+                for weapon in 0u8..3 {
+                    let a = CharacterAnimation.new(world.rules, avatar.id, armor).get()?
+                    a.set_ranged_type(weapon)
+                    a.set_weapon_type(weapon)
+                    a.set_weapon("S1")
+                    a.set_offhand("D1")
+                    a.set_helmet("H1")
+                    for stance in 0u8..19 {
+                        for direction in 0..ALL_DIRECTIONS {
+                            let to = gemrb.geom.Orientation.from_index(direction)
+                            let text = stance_text(mut a, stance, to, mut files, mut rng)
+                            let shadow = shadow_text(mut a, stance, to, mut files, mut rng)
+                            if armor == 0 && weapon == 0 && direction == 3 { line_files.push(" $text") }
+                            texts.push_str("$text/${a.next_stance}/${bit(a.auto_switch)}/$shadow;")
+                        }
+                    }
+                }
+                let text = texts.to_str()?
+                hash.update(text)
+                let _ = known.insert(prefix, text)
+            }
+            let size = if avatar.size == 0 { "-" } else { std.text.from_utf8_slice([avatar.size])? }
+            let prefixes = std.text.join([res_text(prefix) for prefix in avatar.prefixes], ",")
+            let sounds = "${res_text(avatar.walk_sound)}*${avatar.walk_sound_count}"
+            v.line("${hex_text(avatar.id)} $prefixes ${avatar.kind} ${avatar.circle_size} $size ${avatar.blood_color} ${hex_text(avatar.flags)} ${avatar.walk_scale} ${avatar.run_scale} ${avatar.bestiary} ${res_text(avatar.palette)} $sounds ${shown.part_count()} ${gemrb.testkit.hex64(order_hash(shown))} =$line_files; ${gemrb.testkit.hex64(hash.finish())} draws ${draws_between(mut before, rng)}")
+            before = rng.clone()
+        }
+        v.assert_equal("world.txt", "avatars of $game")?
+    }
+}
+
+// check.sh runs with --guard, where the many small texts make each of these take minutes
+@tag("slow") @timeout(ms: 600000)
+test "T613 files of all animations of bg1" { provide { std.sys.Host, std.Log.Null } { compare_avatars("bg1")? } }
+
+@tag("slow") @timeout(ms: 600000)
+test "T613 files of all animations of bg2" { provide { std.sys.Host, std.Log.Null } { compare_avatars("bg2")? } }
+
+@tag("slow") @timeout(ms: 600000)
+test "T613 files of all animations of bg2ee" { provide { std.sys.Host, std.Log.Null } { compare_avatars("bg2ee")? } }
+
+@tag("slow") @timeout(ms: 600000)
+test "T613 files of all animations of bgee" { provide { std.sys.Host, std.Log.Null } { compare_avatars("bgee")? } }
+
+@tag("slow") @timeout(ms: 600000)
+test "T613 files of all animations of how" { provide { std.sys.Host, std.Log.Null } { compare_avatars("how")? } }
+
+@tag("slow") @timeout(ms: 600000)
+test "T613 files of all animations of iwd" { provide { std.sys.Host, std.Log.Null } { compare_avatars("iwd")? } }
+
+@tag("slow") @timeout(ms: 600000)
+test "T613 files of all animations of iwd2" { provide { std.sys.Host, std.Log.Null } { compare_avatars("iwd2")? } }
+
+@tag("slow") @timeout(ms: 600000)
+test "T613 files of all animations of pst" { provide { std.sys.Host, std.Log.Null } { compare_avatars("pst")? } }
+
+/// An animation of the demo that has these palettes, all of them clear.
+priv fn demo_animation(world: World, palettes: [u64]) -> CharacterAnimation needs { std.Log } fails { NotFound } {
+    let a = CharacterAnimation.new(world.rules, 0xc800, 0).get()?
+    for i in palettes { a.palettes[i] = .Some(gemrb.image.Palette.new()) }
+    a
+}
+
+test "CharAnimationsTest.GearPartsUseTheirOwnColorBytes" {
+    provide { std.sys.Host } {
+        gemrb.testkit.world.with_demo_game() { mut world, manager =>
+            provide { gemrb.res.Live(manager), std.Log.Null } {
+                let files = AnimationFiles.load(mut world.tables)
+                let a = demo_animation(world, [0, 1, 5, 6, 7])?
+                let colors: [u32; 7] = [0x04030201; 7]
+                a.set_colors(colors, mut files)
+                for (at, part) in [(0u64, 0u32), (1, 0), (5, 1), (6, 2), (7, 3)] {
+                    assert a.palettes[at] == .Some(doll_palette(files.gradients, colors, part))
+                }
+                assert a.palettes[5] != a.palettes[0]
+                assert a.palettes[2].is_none()
+            }
+        }?
+    }
+}
+
+test "CharAnimationsTest.GearColorModsChangeTheirOwnPart" {
+    provide { std.sys.Host } {
+        gemrb.testkit.world.with_demo_game() { mut world, manager =>
+            provide { gemrb.res.Live(manager), std.Log.Null } {
+                let files = AnimationFiles.load(mut world.tables)
+                let a = demo_animation(world, [0, 1, 5, 6])?
+                a.changes[8] = ColorMod { kind: .Tint, color: gemrb.image.Color { r: 255, g: 0, b: 0, a: 255 }, phase: 1 }
+                a.set_colors([0; 7], mut files)
+                assert [palette.is_some() for palette in a.changed_palettes] == [false, false, false, false, false, true, false, false]
+
+                // once it expires, the palette of the weapon is the one to refresh
+                a.changed = [false; 8]
+                a.changes[8].phase = 0
+                a.end_color_changes()
+                assert a.changed == [false, false, false, false, false, true, false, false]
+            }
+        }?
+    }
+}
+
+test "CharAnimationsTest.GearColorModPulseUpdatesItsOwnPart" {
+    provide { std.sys.Host } {
+        gemrb.testkit.world.with_demo_game() { mut world, manager =>
+            provide { gemrb.res.Live(manager), std.Log.Null } {
+                let files = AnimationFiles.load(mut world.tables)
+                let a = demo_animation(world, [0, 1, 5])?
+                a.changes[8] = ColorMod { kind: .Add, color: gemrb.image.Color { r: 255, g: 0, b: 0, a: 0 }, speed: 1, phase: 2 }
+                a.set_colors([0; 7], mut files)
+                assert a.changed_palettes[5].is_some()
+                a.changed = [false; 8]
+                a.last_change = 0
+                a.pulse(3600000, mut files)
+                assert a.changes[8].kind == .None
+                assert a.changed_palettes[5].is_none()
+            }
+        }?
+    }
+}
+
+test "T613 stances that a kind of animation lacks" {
+    provide { std.sys.Host, std.Log.Null } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let manager = files_in(t.path(), [("xg3.bam", bam_bytes(plain_palette(1))), ("xg1.bam", bam_bytes(plain_palette(1)))])?
+        provide { gemrb.res.Live(manager) } {
+            let files = AnimationFiles {}
+            let rng = gemrb.rng.Rng.new(1)
+            // D860: C++ ends the program. The last ones are numbers that no stance or kind has.
+            for (kind, stance) in [(8u8, SHOOTING), (17, PST_STARTING), (18, PST_STARTING), (20, SHOOTING), (20, HIDING), (20, PST_STARTING), (8, 19), (23, AWAKE), (61, AWAKE)] {
+                let a = CharacterAnimation.new(rules_for(1, "x", kind), 1, 0).get()?
+                assert stance_text(mut a, stance, .S, mut files, mut rng) == "stop"
+                assert a.sets.is_empty()
+                assert shadow_text(mut a, stance, .S, mut files, mut rng) == "none"
+            }
+            // the animation still works for others
+            let a = CharacterAnimation.new(rules_for(1, "x", 8), 1, 0).get()?
+            assert stance_text(mut a, SHOOTING, .S, mut files, mut rng) == "stop"
+            assert stance_text(mut a, ATTACKING, .S, mut files, mut rng) == "xg3:0o"
+        }
+    }
+}
+
+test "T613 pictures in true color have no palette" {
+    provide { std.sys.Host, std.Log.Null } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let manager = files_in(t.path(), [
+            ("xg11.bam", true_color_bytes(9)), ("wqms1g1.bam", true_color_bytes(9)), ("wqmd1g1.bam", bam_bytes(plain_palette(7))), ("wqmh1g1.bam", true_color_bytes(9)),
+        ])?
+        provide { gemrb.res.Live(manager) } {
+            let files = AnimationFiles {}
+            let rng = gemrb.rng.Rng.new(1)
+            let rules = rules_for(1, "x", 0)
+            rules.avatars[0].size = 'M'
+            let a = CharacterAnimation.new(rules, 1, 0).get()?
+            a.set_weapon("S1")
+            a.set_offhand("D1")
+            a.set_helmet("H1")
+            // D832: C++ crashes when it mirrors the first one. D861: it crashes for the equipment.
+            assert stance_text(mut a, WALKING, .E, mut files, mut rng) == "xg11:4m+wqMS1g1:4m+wqMD1g1:4m+wqMH1g1:4m"
+            a.set_colors([0; 7], mut files)
+            a.change_color(0xff, .Tint, 10, gemrb.image.CLEAR, 1)
+            a.pulse(1000, mut files)
+            for (part, has) in [(0u64, false), (1, false), (2, true), (3, false)] { assert a.part_palette(part).is_some() == has }
+        }
+    }
+}
+
+test "T613 files that are missing" {
+    provide { std.sys.Host, std.Log.Null } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        // the weapon has too few cycles, the second hand is damaged, and there is no helmet
+        let manager = files_in(t.path(), [
+            ("xg11.bam", bam_bytes(plain_palette(1))), ("xg17.bam", bam_bytes(plain_palette(1), 3)), ("wqms1g1.bam", bam_bytes(plain_palette(1), 2)),
+            ("wqmd1g1.bam", [1, 2, 3]), ("xg1.bam", bam_bytes(plain_palette(1))), ("xs1g1.bam", bam_bytes(plain_palette(1))),
+        ])?
+        provide { gemrb.res.Live(manager) } {
+            let files = AnimationFiles {}
+            let rng = gemrb.rng.Rng.new(1)
+            let rules = rules_for(1, "x", 0)
+            rules.avatars[0].size = 'M'
+            let a = CharacterAnimation.new(rules, 1, 0).get()?
+            a.set_weapon("S1")
+            a.set_offhand("D1")
+            a.set_helmet("H1")
+            assert stance_text(mut a, WALKING, .SW, mut files, mut rng) == "xg11:2+-+-+-"
+            assert stance_text(mut a, WALKING, .SSW, mut files, mut rng) == "xg11:1+wqMS1g1:1+-+-"
+            // all others take the picture that they need from files without it
+            assert stance_text(mut a, AWAKE, .S, mut files, mut rng) == "none"
+            assert stance_text(mut a, SLASHING, .S, mut files, mut rng) == "none"
+            assert a.sets.len() == 2
+
+            // without a size there is no equipment, also for the kind whose names do not have it
+            for (size, text) in [(0u8, "xg1:0+-"), ('S', "xg1:0+xS1g1:0")] {
+                let old = rules_for(1, "x", 2)
+                old.avatars[0].size = size
+                let a = CharacterAnimation.new(old, 1, 0).get()?
+                a.set_weapon("S1")
+                assert stance_text(mut a, WALKING, .S, mut files, mut rng) == text
+            }
+        }
+    }
+}
+
+test "T613 rates of animfps.2da" {
+    provide { std.sys.Host, std.Log.Null } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let rates = std.bytes.of_str("2DA V1.0\n15\n RESREF FPS\nXG11 30\nXG11 40\nABCDEG11X 5\n")
+        let manager = files_in(t.path(), [("animfps.2da", rates), ("abcdeg11.bam", bam_bytes(plain_palette(1))), ("xg11.bam", bam_bytes(plain_palette(1))), ("xg17.bam", bam_bytes(plain_palette(1)))])?
+        provide { gemrb.res.Live(manager) } {
+            let tables = gemrb.formats.Tables.new()
+            let files = AnimationFiles.load(mut tables)
+            let rng = gemrb.rng.Rng.new(1)
+            // a name that is too long is not that of the file with its first 8 letters
+            for (name, stance, rate) in [("x", WALKING, 30.0f32), ("x", AWAKE, 15.0), ("abcde", WALKING, 15.0)] {
+                let a = CharacterAnimation.new(rules_for(1, name, 0), 1, 0).get()?
+                let set = a.animation(stance, .S, mut files, mut rng)?.get()?
+                let found = if a.sets[set][0] is .Some(part) { part.animation.fps } else { 0.0 }
+                assert found == rate
+            }
+        }
+    }
+}
+
+test "T613 weapon types of old animations" {
+    provide { std.sys.Host, std.Log.Null } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let bam = bam_bytes(plain_palette(1))
+        let manager = files_in(t.path(), [("xa1.bam", bam.clone()), ("xa2.bam", bam.clone()), ("xa3.bam", bam.clone()), ("xa4.bam", bam.clone())])?
+        provide { gemrb.res.Live(manager) } {
+            let files = AnimationFiles {}
+            let rng = gemrb.rng.Rng.new(1)
+            let a = CharacterAnimation.new(rules_for(1, "x", 6), 1, 0).get()?
+            // the file of the slash decides: there is none for two weapons. 100 stands for no weapon type at all.
+            for (kind, slash, back) in [(0u8, "xa1", "xa3"), (1, "xa2", "xa4"), (100, "xa2", "xa4"), (2, "xa1", "xa3")] {
+                a.set_weapon_type(kind)
+                assert stance_text(mut a, SLASHING, .S, mut files, mut rng) == "$slash:0o+-+-+-"
+                assert stance_text(mut a, BACKSLASHING, .S, mut files, mut rng) == "$back:0o+-+-+-"
+            }
+            // other kinds do not ask for files
+            let new = CharacterAnimation.new(rules_for(1, "x", 0), 1, 0).get()?
+            new.set_weapon_type(2)
+            assert stance_text(mut new, SLASHING, .S, mut files, mut rng) == "none"
+        }
+    }
+}
+
+test "T613 a stance that leads to itself, and levels and names that do not fit" {
+    provide { std.sys.Host, std.Log.Null } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let bam = bam_bytes(plain_palette(1))
+        let manager = files_in(t.path(), [("all.bam", bam.clone()), ("xa1.bam", bam.clone()), ("xa2.bam", bam.clone()), ("cstcxb.bam", bam.clone()), ("cwlkxb.bam", bam.clone()), ("xss.bam", bam.clone())])?
+        let rng = gemrb.rng.Rng.new(1)
+        provide { gemrb.res.Live(manager) } {
+            let files = AnimationFiles {}
+            // D867: C++ never ends if ready is changed to turning the head
+            for ready in [READY, TURNING_HEAD] {
+                let rules = rules_for(1, "body", KIND_PST_1)
+                rules.avatars[0].stances[READY.to_u64()] = ready
+                let a = CharacterAnimation.new(rules, 1, 0).get()?
+                assert stance_text(mut a, TURNING_HEAD, .S, mut files, mut rng) == "none"
+            }
+            // it takes the walk only for ready, and draws for the two choices and for one picture
+            let rules = rules_for(1, "cxb", KIND_PST_1)
+            rules.avatars[0].stances[READY.to_u64()] = TURNING_HEAD
+            let turning = CharacterAnimation.new(rules, 1, 0).get()?
+            let before = rng.clone()
+            assert stance_text(mut turning, TURNING_HEAD, .S, mut files, mut rng) == "cstcxb:0o"
+            assert draws_between(mut before, rng) == 3
+
+            // D868: C++ reads behind its table of weapons. Here other types change nothing.
+            let a = CharacterAnimation.new(rules_for(1, "x", KIND_TWENTY_TWO), 1, 0).get()?
+            a.set_weapon_type(TWO_HANDED)
+            for kind in [3u8, 100, 255] {
+                a.set_weapon_type(kind)
+                assert stance_text(mut a, SLASHING, .S, mut files, mut rng) == "xa2:0o+-+-+-"
+            }
+            // a higher number of a ranged weapon is something to throw, as in C++
+            for kind in [2u8, 3, 255] {
+                let thrower = CharacterAnimation.new(rules_for(1, "x", KIND_CODE_MIRROR), 1, 0).get()?
+                thrower.set_ranged_type(kind)
+                assert stance_text(mut thrower, SHOOTING, .S, mut files, mut rng) == "xss:0o+-+-+-"
+            }
+        }
+        provide { EveryAnimation(manager, "${t.path()}/all.bam") } {
+            let files = AnimationFiles {}
+            // D868: C++ takes the numbers behind the names for armor above 3. Here it is the highest level.
+            let rules = rules_for(1, "low", KIND_ONE_FILE)
+            rules.avatars[0].prefixes[3] = resource("high")
+            for (armor, name) in [(0u8, "low"), (3, "high"), (4, "high"), (255, "high")] {
+                let a = CharacterAnimation.new(rules, 1, armor).get()?
+                assert stance_text(mut a, AWAKE, .S, mut files, mut rng).starts_with("$name:")
+            }
+            // D869: C++ writes behind the name if it has more than 8 letters. Here the rest is cut off.
+            for (prefix, want) in [
+                ("FOUR", "FOURg21 FOURg22 FOURg23 FOURg24"), ("FIVES", "FIVESg21 FIVESg22 FIVESg23 FIVESg24"), ("SIXSIX", "SIXSIXg2 SIXSIXg2 SIXSIXg2 SIXSIXg2"),
+            ] {
+                let a = CharacterAnimation.new(rules_for(1, prefix, KIND_FOUR_FRAMES), 1, 0).get()?
+                let set = a.animation(AWAKE, .S, mut files, mut rng)?.get()?
+                assert std.text.join([if entry is .Some(part) { name_of(part.file) } else { "-" } for entry in a.sets[set]], " ") == want
+            }
+        }
+    }
+}
+
+test "T613 files of PST that exist" {
+    provide { std.sys.Host, std.Log.Null } {
+        let bam = bam_bytes(plain_palette(1))
+        for (first, second) in [(true, true), (true, false), (false, true), (false, false)] {
+            let t = std.r#test.TempDir.with_prefix("gemrb")?
+            defer std.r#test.TempDir.close_quiet(move t)
+            let list: Vec<(str, Vec<u8>)> = [("cstcxb.bam", bam.clone()), ("cstdxb.bam", bam.clone()), ("cwlkxb.bam", bam.clone()), ("crunxb.bam", bam.clone())]
+            if first { list.push(("csf1xb.bam", bam.clone())) }
+            if second { list.push(("csf2xb.bam", bam.clone())) }
+            let manager = files_in(t.path(), list)?
+            provide { gemrb.res.Live(manager) } {
+                let files = AnimationFiles {}
+                let rng = gemrb.rng.Rng.new(1)
+                let rules = rules_for(1, "cxb", 56)
+                for _ in 0..20 {
+                    let a = CharacterAnimation.new(rules, 1, 0).get()?
+                    // one number is drawn for the choice, also if there is none
+                    let twin = rng.clone()
+                    let chosen = if (twin.between_u64(0, 1) ?? 0) == 0 { 2u8 } else { 1 }
+                    let name = if first && second { "csf$chosen" } else if first { "csf1" } else if second { "csf2" } else { "cstc" }
+                    assert stance_text(mut a, TURNING_HEAD, .S, mut files, mut rng) == "${name}xb:0o"
+                }
+                // who has no speed for it does not run
+                let a = CharacterAnimation.new(rules, 1, 0).get()?
+                assert stance_text(mut a, HIDING, .S, mut files, mut rng) == "cwlkxb:0"
+                rules.avatars[0].run_scale = 1
+                let runner = CharacterAnimation.new(rules, 1, 0).get()?
+                assert stance_text(mut runner, HIDING, .S, mut files, mut rng) == "crunxb:0"
+            }
+        }
+    }
+}
+
+/// An old avatar with a shadow, whose files have a color for each: 1 to 3 the body, 10 and 11 weapons, 20 and 21 second hands, 30 and 31 helmets, 40 and 41 shadows.
+fn write_wardrobe(dir: str) -> gemrb.res.Manager needs { std.sys.Fs } fails { std.sys.IoError } {
+    let files: Vec<(str, Vec<u8>)> = [("wpsw3g1.bam", true_color_bytes(99))]
+    for (name, red) in [
+        ("xg1", 1u8), ("yg1", 2), ("xa1", 3), ("xa2", 3), ("xa7", 3), ("wpsw1g1", 10), ("wpsw2g1", 11), ("wpsd1g1", 20), ("wpsd2g1", 21), ("wqsd2og1", 22),
+        ("wpsh1g1", 30), ("wpsh2g1", 31), ("shg1", 40), ("sha1", 41), ("sha2", 41), ("sha7", 41),
+    ] { files.push(("$name.bam", bam_bytes(plain_palette(red)))) }
+    files_in(dir, files)?
+}
+
+fn rules_of_wardrobe() -> Rules {
+    let rules = rules_for(1, "x", KIND_TWENTY_TWO)
+    rules.avatars[0].size = 's'
+    rules.avatars[0].shadow = resource("sh")
+    rules.avatars[0].prefixes[1] = resource("y")
+    rules
+}
+
+/// The red of the palettes of all parts, 0 without one.
+priv fn reds(a: CharacterAnimation) -> Vec<u8> { [if a.part_palette(part) is .Some(palette) { palette.color(9).r } else { 0 } for part in 0..a.part_count()] }
+
+test "T613 equipment and armor that change" {
+    provide { std.sys.Host, std.Log.Null } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let manager = write_wardrobe(t.path())?
+        provide { gemrb.res.Live(manager) } {
+            let files = AnimationFiles {}
+            let rng = gemrb.rng.Rng.new(1)
+            let a = CharacterAnimation.new(rules_of_wardrobe(), 1, 0).get()?
+            assert stance_text(mut a, AWAKE, .S, mut files, mut rng) == "xg1:16+-+-+-"
+            assert shadow_text(mut a, AWAKE, .S, mut files, mut rng) == "shg1:16+-+-+-"
+            assert reds(a) == [1, 0, 0, 0]
+
+            // each change is seen in the next picture, with the palette of the new piece
+            a.set_weapon("w1")
+            assert stance_text(mut a, AWAKE, .S, mut files, mut rng) == "xg1:16+wpsw1g1:16+-+-"
+            a.set_weapon("w2")
+            assert stance_text(mut a, AWAKE, .S, mut files, mut rng) == "xg1:16+wpsw2g1:16+-+-"
+            assert reds(a) == [1, 11, 0, 0]
+            a.set_offhand("d1")
+            assert stance_text(mut a, AWAKE, .S, mut files, mut rng) == "xg1:16+wpsw2g1:16+wpsd1g1:16+-"
+            a.set_offhand("d2")
+            assert stance_text(mut a, AWAKE, .S, mut files, mut rng) == "xg1:16+wpsw2g1:16+wpsd2g1:16+-"
+            a.set_helmet("h1")
+            assert stance_text(mut a, AWAKE, .S, mut files, mut rng) == "xg1:16+wpsw2g1:16+wpsd2g1:16+wpsh1g1:16"
+            a.set_helmet("h2")
+            assert stance_text(mut a, AWAKE, .S, mut files, mut rng) == "xg1:16+wpsw2g1:16+wpsd2g1:16+wpsh2g1:16"
+            assert reds(a) == [1, 11, 21, 31]
+
+            // the type of the weapon takes the second hand away or gives it another file, and the palette stays
+            a.set_weapon_type(TWO_HANDED)
+            assert stance_text(mut a, AWAKE, .S, mut files, mut rng) == "xg1:16+wpsw2g1:16+-+wpsh2g1:16"
+            a.set_weapon_type(TWO_WEAPONS)
+            assert stance_text(mut a, AWAKE, .S, mut files, mut rng) == "xg1:16+wpsw2g1:16+wqsd2og1:16+wpsh2g1:16"
+            assert reds(a) == [1, 11, 21, 31]
+
+            a.set_armor(1)
+            assert stance_text(mut a, AWAKE, .S, mut files, mut rng) == "yg1:16+wpsw2g1:16+wqsd2og1:16+wpsh2g1:16"
+            a.set_armor(0)
+            a.set_weapon("")
+            assert stance_text(mut a, AWAKE, .S, mut files, mut rng) == "xg1:16+-+wqsd2og1:16+wpsh2g1:16"
+            assert reds(a) == [1, 0, 21, 31]
+        }
+    }
+}
+
+test "T613 shadows stay when the equipment changes" {
+    provide { std.sys.Host, std.Log.Null } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let manager = write_wardrobe(t.path())?
+        provide { gemrb.res.Live(manager) } {
+            let files = AnimationFiles {}
+            let rng = gemrb.rng.Rng.new(1)
+            let a = CharacterAnimation.new(rules_of_wardrobe(), 1, 0).get()?
+            let _ = stance_text(mut a, AWAKE, .S, mut files, mut rng)
+            assert shadow_text(mut a, AWAKE, .S, mut files, mut rng) == "shg1:16+-+-+-"
+            assert shadow_text(mut a, SLASHING, .S, mut files, mut rng) == "sha1:0o+-+-+-"
+            // the palette of the first shadow counts for all
+            assert a.shadow_palette.clone().get()?.color(9).r == 40
+
+            for change in 0u8..5 {
+                match change {
+                    0 => a.set_weapon("w1"),
+                    1 => a.set_offhand("d1"),
+                    2 => a.set_helmet("h1"),
+                    3 => a.set_weapon_type(TWO_HANDED),
+                    _ => a.set_armor(1),
+                }
+                let _ = stance_text(mut a, AWAKE, .S, mut files, mut rng)
+                // a new picture would draw a number, and have the file of the new weapon type
+                let before = rng.clone()
+                assert shadow_text(mut a, AWAKE, .SSW, mut files, mut rng) == "shg1:16+-+-+-"
+                assert shadow_text(mut a, SLASHING, .S, mut files, mut rng) == "sha1:0o+-+-+-"
+                assert draws_between(mut before, rng) == 0
+            }
+            assert a.shadow_palette.clone().get()?.color(9).r == 40
+        }
+    }
+}
+
+test "T613 old pictures stay until the next ones" {
+    provide { std.sys.Host, std.Log.Null } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let manager = write_wardrobe(t.path())?
+        provide { gemrb.res.Live(manager) } {
+            let files = AnimationFiles {}
+            let rng = gemrb.rng.Rng.new(1)
+            // a drawn actor holds the positions, and its equipment may change before it asks again
+            for change in 0u8..6 {
+                let a = CharacterAnimation.new(rules_of_wardrobe(), 1, 0).get()?
+                let body = a.animation(AWAKE, .S, mut files, mut rng)?.get()?
+                let shadow = a.shadow(AWAKE, .S, mut files, mut rng).get()?
+                match change {
+                    0 => a.set_weapon("w1"),
+                    1 => a.set_offhand("d1"),
+                    2 => a.set_helmet("h1"),
+                    3 => a.set_weapon_type(TWO_HANDED),
+                    4 => a.set_armor(1),
+                    _ => {
+                        a.set_weapon("w1")
+                        a.lock_palette([0; 7], mut files, mut rng)
+                    }
+                }
+                assert a.sets.len() > body && parts_text(a.sets[body]) == "xg1:16+-+-+-"
+                assert a.sets.len() > shadow && parts_text(a.sets[shadow]) == "shg1:16+-+-+-"
+                // then only the new picture and the shadow are left. A lock has a picture of its own before.
+                let _ = a.animation(AWAKE, .S, mut files, mut rng)?
+                if change < 5 { assert a.sets.len() == 2 }
+            }
+        }
+    }
+}
+
+/// Asks for the picture and the shadow of an avatar in a folder with these files.
+priv fn show_once(files: [(str, Vec<u8>)], shadow: str) needs { std.Log, std.sys.Env, std.sys.Fs } fails { std.sys.IoError, NotFound } {
+    let t = std.r#test.TempDir.with_prefix("gemrb")?
+    defer std.r#test.TempDir.close_quiet(move t)
+    let manager = files_in(t.path(), files)?
+    provide { gemrb.res.Live(manager) } {
+        let cache = AnimationFiles {}
+        let rng = gemrb.rng.Rng.new(1)
+        let rules = rules_for(0x5abc, "x", KIND_TWENTY_TWO)
+        rules.avatars[0].shadow = resource(shadow)
+        rules.avatars[0].size = 's'
+        let a = CharacterAnimation.new(rules, 0x5abc, 0).get()?
+        // equipment may lack files, as this one always does, and that is not logged
+        a.set_weapon("w1")
+        let _ = stance_text(mut a, AWAKE, .S, mut cache, mut rng)
+        let _ = shadow_text(mut a, AWAKE, .S, mut cache, mut rng)
+    }
+}
+
+test "T613 the log of files that exist, and of a damaged one" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture, gemrb.log.Stdout(.Error) } {
+            show_once([("xg1.bam", bam_bytes(plain_palette(1))), ("shg1.bam", bam_bytes(plain_palette(1)))], "sh")?
+            assert std.sys.Stdio.Capture.stdout_text()? == ""
+            show_once([("xg1.bam", [1, 2, 3])], "")?
+            let log = std.sys.Stdio.Capture.stdout_text()?
+            assert log.contains("/ERROR]: Cannot decode") && log.contains("xg1")
+        }
+    }
+}
+
+test "T613 the log names the animation without a picture" {
+    provide { std.sys.Host } {
+        // the file is missing, or it lacks the cycle
+        for name in ["other", "xg1"] {
+            provide { std.sys.Stdio.Capture, gemrb.log.Stdout(.Error) } {
+                show_once([("$name.bam", bam_bytes(plain_palette(1), 3))], "")?
+                let text = std.sys.Stdio.Capture.stdout_text()?
+                assert text.contains("[CharAnimations/ERROR]: ") && text.contains("xg1")
+                assert text.contains("0x5abc")
+            }
+        }
+    }
+}
+
+test "T613 the log names a shadow without a file" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture, gemrb.log.Stdout(.Error) } {
+            show_once([("xg1.bam", bam_bytes(plain_palette(1)))], "sh")?
+            let text = std.sys.Stdio.Capture.stdout_text()?
+            assert text.contains("ERROR]: ") && text.contains("shg1")
+        }
+    }
+}
