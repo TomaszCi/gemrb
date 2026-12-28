@@ -465,3 +465,79 @@ Everything is `pub` in `gemrb.world` unless noted. `needs {files}` stands for `n
 - `blood/testkit/testkit.blood`: `with_demo_game` and `DemoGameUnavailable` go (T8).
 - `blood/world/package.blood`: the dependencies `gemrb.collections`, `gemrb.image` and `gemrb.streams`, the last two with `caps: [.Env, .Fs]`, the test dependency `gemrb.testkit.world` with the same `caps`,
   and `test_caps: [.Process, .Stdio]`.
+
+### Stage 5
+
+The tests in `blood/world/{game,party,rest,timer,calendar,journal,world_map,spawns}_tests.blood` compile only with these names and those of stages 2 to 4.
+Everything is `pub` in `gemrb.world`, functions are methods of `World`, and `needs {files}` stands for `needs { std.Log, gemrb.res.Resources }`.
+
+**`game.blood`**
+
+- `load_game_tables(mut) needs {files}`: `mastarea`, and the movies of `restmov`, as the constructor of `Game`.
+- `update_game(mut) needs {files, Creatures, Effects, GuiRules, Scripts}` is the part of `Game::UpdateScripts` that counts the combat down and starts the songs. The song starts again every `Rules.time.round_size`
+  ticks while no music plays. Whether music plays is a flag that is false until WS-13 fills it.
+
+**`party.blood`**
+
+- `party_count(alive: bool) -> u64`, `party_member(index: u64, alive: bool) -> Option<ActorId>`, `living_members() -> Vec<ActorId>`, `member_in_slot(slot: i32) -> Option<ActorId>`, `total_party_level(alive: bool) -> u32`.
+- `join_party(mut, id: ActorId, flags: u32) -> Option<u64> needs {files}`, `leave_party(mut, id) -> Option<u64>`, `.None` where C++ gives a negative number. `swap_members(mut, first: i32, second: i32)`.
+- `select_actor(mut, id, select: bool, flags: u32) -> bool`, `select_all(mut, select: bool, flags: u32)`, `select_single(mut, slot: i32) -> bool`, `party_overflows() -> bool`.
+- `move_party(mut, area: ResRef, to: Point, orientation: Option<Orientation>) needs {files} fails { AreaError }` is `MovePCs`. It also marks the area on all world maps as seen and visited.
+- Constants, `u32`: `JP_JOIN` 1, `JP_INITPOS` 2, `JP_SELECT` 4, `JP_OVERRIDE` 8, `SELECT_NORMAL` 0, `SELECT_REPLACE` 1, `SELECT_QUIET` 2, `DF_FREEZE_SCRIPTS` 8, `DF_IN_CONTAINER` 32.
+- `leave_party` of an actor whose quick weapons are not set yet sets them and refreshes the action bar (8). `join_party` with `JP_JOIN` does so each time.
+- A loud selection of the only selected actor draws as `PlaySelectionSound`: 1 to 100, which must be at most 20 (`Selection Sounds Frequency` of the demo), and then, for a member only, 1 to 100 for the rare voice.
+- C++ can list an actor twice in `selected`. The vectors have such lines, so it stays.
+
+**`timer.blood`**
+
+- `update_timer(mut, now: u64) -> bool needs {files, Creatures, Effects, GuiRules, Scripts}`: the time in ms is a parameter, and true means that the scripts run. `fade_to_black(mut, ticks: u64, factor: u16 = 1)`,
+  `fade_from_black(mut, ticks: u64, factor: u16 = 1)`, `step_fade(mut, count: u64)`, `shake_screen(mut, by: Point, ticks: i32)`, `GlobalTimer.is_fading() -> bool`, `GlobalTimer.is_viewport_moving() -> bool`.
+
+**`calendar.blood`**
+
+- `Calendar.new(table: gemrb.formats.Table) -> Calendar`, `Calendar.load() -> Calendar needs {files}`, which is empty without `months.2da`, `Calendar.day_of(day: i32) -> i32`, `Calendar.date_of(day: i32) -> Option<CalendarDate>`.
+- `CalendarDate { day: i32, month: i32, name: u32 }`, `Eq` and `Show`. An empty calendar has the day 0 and no date.
+
+**`journal.blood`**
+
+- `add_journal_entry(mut, text: u32, section: u8, group: u8, feedback: Option<u32> = .None) -> bool needs {files}`, `delete_journal_entry(mut, text: Option<u32>)` (`.None` deletes all), `delete_journal_group(mut, group: u8)`.
+- `next_chapter(mut)`, `set_reputation(mut, value: u32, minimum: u32) needs {files}`, `add_gold(mut, amount: i32) needs {files}`, `share_experience(mut, amount: i32, flags: u32) needs {files, GuiRules}`.
+- `SX_DIVIDE` 1, `SX_CR` 2, `SX_COMBAT` 4. The messages are `MessageText.Constant` with the token `ENTRY` or `VALUE`. The real colors are checked by hand, since the vectors only have the red fallback.
+
+**`world_map.blood`**
+
+- `LiveWorldMap` has at least `data: gemrb.formats.WorldMap`, `reached_by: Vec<Option<u64>>` (the link into each area). `LiveWorldMap.new(move data)`, `distance_to(name: ResRef) -> Option<u32>`, `nearest_area(name) -> Option<u64>`.
+- With `map: u64`, the position in `World.maps`: `map_area_named(map, name) -> Option<u64>`, `map_area_status(map, area: u64) -> u32`, `change_map_area(mut, map, name, bits: u32, op: i32)` (`op` is `BitOp`),
+  `measure_map(mut, map, from: ResRef, side: Option<Edge>) -> bool needs {files}` (`CalculateDistances`, false where C++ gives -1), `map_link(map, from: ResRef, to: ResRef) -> Option<u64>`,
+  `travel_map(mut, map, to: ResRef) -> Option<MapTravel>` (`GetEncounterLink`), `add_encounter_area(mut, map, name: ResRef, link: u64)`, `remove_encounter_area(mut, map)`.
+- `MapTravel { link: u64, encounter: bool }`, `Eq` and `Show`. `WMP_ENTRY_VISIBLE` 1, `WMP_ENTRY_ADJACENT` 2, `WMP_ENTRY_ACCESSIBLE` 4, `WMP_ENTRY_VISITED` 8, `u32`.
+- D833: C++ takes the first area that has the link for the one the way came from, and areas can share links. Here `measure_map` keeps the area for each link. That alone is not enough: the length of a way wraps around at 2^32,
+  so an area can be reached from itself. The way back therefore also ends before an area that it has seen.
+
+**`rest.blood`**
+
+- `rest_refusal(checks: u32) -> Option<MessageText>` (`CanPartyRest`, `.None` allows it), `rest_party(mut, checks: u32, dream: Option<u32>, hit_points: i32) -> bool needs {files, Creatures, Effects, GuiRules}` (true for a cutscene).
+- `advance_time(mut, ticks: u32, tiring: bool = true) needs {files, Creatures, Effects, GuiRules}`, `is_day() -> bool`, `stop_time(mut, who: Option<ActorId>, end: u32)`, `is_time_stopped_for(id: ActorId) -> bool`,
+  `start_weather(mut, conditional: bool, weather: u16)`.
+- `REST_AREA` 1, `REST_SCATTERED` 2, `REST_IN_CONTROL` 4, `REST_ENEMIES` 8, `u32`.
+- The message after a rest has the token `HOUR`. C++ also fills `DURATION`, from a string, so the one who shows the message does that.
+- The creature that `rest_party` makes to see whether its file exists takes its id and its random numbers, but never enters an area.
+
+**`spawns.blood`**
+
+- `trigger_spawn(mut, area: AreaId, index: u64) needs {files, Creatures}`, `update_spawns(mut, area)`.
+- `spawn_creature(mut, area, place: Point, name: ResRef, mut limits: Option<SpawnLimits>, options: SpawnOptions) -> Option<ActorId> needs {files, Creatures}` gives the last creature of a group.
+  `SpawnLimits { difficulty: i32, count: u32 }` is `Copy`, `SpawnOptions { radius: Size = 0 by 0, walk_distance: u16 = 0 }`.
+- `enter_spawns(mut, area, move data: gemrb.formats.SpawnFile) needs {files, Creatures} fails { AreaError }`, `check_spawns(mut, area)`, `exit_spawns(mut, area)`, both `needs {files, Creatures}`,
+  `respawn_nameless(mut, area) needs {files, Creatures} fails { AreaError }`.
+- An entry without any `spec` counts no creatures, so its `spec_qty` never stops it, as in C++.
+
+**Changes of files of earlier stages, for the orchestrator**
+
+- `services.blood`: `pub service Creatures { fn create(mut world: World, name: ResRef) -> Option<ActorId> }` with the layer `Creatures.Off`. The actor is in no area. `.None` if there is no such file.
+  Stage 6 has the layer that reads files. Until then `Noted` in `game_tests.blood` makes the three creatures of the demo by hand, with the random numbers that C++ takes for them.
+- `world.blood`: `World.maps: Vec<LiveWorldMap>`. `remove_actor` and `move_actor` take the mark of the actor off the search map of the area that it leaves, as `Map::RemoveActor`.
+- `area.blood`: `Area.spawn_file: Option<LiveSpawnFile>`, a type of `spawns.blood` with the times of the last spawns.
+- `events.blood`: `WorldEvent.DefaultSound(u32)`, here with the line of `defsound.2da`, and `MessageText.Constant(u32)`, both from stage 4.
+- `game_state.blood`: two counters for the songs, private to the package.
+- `movement.blood` of stage 4: `set_position` needs a `radius: Size` for the creatures of a rest (20 by 20). C++ looks at a single tile there, not at the circle of the actor.

@@ -1,0 +1,1721 @@
+--- /dev/null
++++ b/blood/world/calendar_tests.blood
+@@ -0,0 +1,59 @@
++// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++namespace gemrb.world
++
++priv fn calendar_table(text: str) -> gemrb.formats.Table needs { std.Log } {
++    let reader = gemrb.streams.Reader.new(std.bytes.of_str(text))
++    gemrb.formats.Table.parse(mut reader, "months")
++}
++
++/// The table that WorldVectors.h makes from the lengths of the months.
++priv fn calendar_of(lengths: [i32]) -> Calendar needs { std.Log } {
++    let text = "2DA V1.0\n0\n DAYS NAME\n"
++    for i in 0..lengths.len() { text = "${text}M$i ${lengths[i]} ${700 + i}\n" }
++    Calendar.new(calendar_table(text))
++}
++
++priv fn assert_calendar(calendar: Calendar, section: str) needs { std.sys.Fs, std.test.Asserts } fails { std.sys.IoError, std.Malformed, NotFound } {
++    let v = gemrb.testkit.Vectors.new(40)
++    for day in 0i32..800 {
++        let date = if calendar.date_of(day) is .Some(d) { "${d.day} ${d.month} $$${d.name}" } else { "- - -" }
++        v.line("$day ${calendar.day_of(day)} $date")
++    }
++    v.assert_equal("world.txt", section)?
++}
++
++test "T594 calendars of C++" {
++    provide { std.sys.Host, std.Log.Null } {
++        let text = std.sys.Fs.read_text(gemrb.testkit.fixture_path("world/months.2da"))?
++        assert_calendar(Calendar.new(calendar_table(text)), "calendar of the tests")?
++        assert_calendar(calendar_of([30, 1, 30, 30, 30, 30, 30, 1, 30, 30, 1, 30, 30, 30, 1, 31]), "calendar of 365 days")?
++        assert_calendar(calendar_of([1, 1, 2, 1]), "calendar that begins with a day")?
++        assert_calendar(calendar_of([]), "calendar that is empty")?
++    }
++}
++
++/// A month of one day is not counted, but it has the number of the next one.
++test "T594 months of one day" {
++    provide { std.Log.Null } {
++        let calendar = calendar_of([30, 1, 30])
++        assert calendar.date_of(29) == .Some(CalendarDate { day: 30, month: 1, name: 700 })
++        assert calendar.date_of(30) == .Some(CalendarDate { day: 1, month: 2, name: 701 })
++        assert calendar.date_of(31) == .Some(CalendarDate { day: 1, month: 2, name: 702 })
++        // the date is not taken modulo the year, but the day is
++        assert calendar.date_of(61) == .None && calendar.day_of(61) == 1 && calendar.day_of(91) == 1
++    }
++}
++
++test "T594 without a table" {
++    provide { std.sys.Host, std.Log.Null } {
++        provide { gemrb.res.Live(gemrb.res.Manager.new()) } {
++            let calendar = Calendar.load()
++            for day in [0i32, 1, 400] { assert calendar.day_of(day) == 0 && calendar.date_of(day) == .None }
++        }
++        let files = game_files("bg2")?
++        provide { gemrb.res.Live(files) } { assert Calendar.load().date_of(0) == .Some(CalendarDate { day: 1, month: 1, name: 600 }) }
++    }
++}
+--- /dev/null
++++ b/blood/world/game_tests.blood
+@@ -0,0 +1,228 @@
++// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++namespace gemrb.world
++
++priv service Notes {
++    /// The calls since the last time, each with the number of events before it and the actor for whom it is made when he first
++    /// enters an area.
++    fn written() -> Vec<(u64, str, Option<ActorId>)>
++}
++
++/// Makes the creatures of the demo by hand until stage 6 reads their files, and writes down the calls of the GUI scripts.
++/// The random numbers are those that C++ takes for each file. Only the demo has a rabbit for the animation 0xd000: it is an eagle in
++/// the other games, and the search map does not hinder birds.
++layer Noted(rabbit_is_bird: bool): Creatures, GuiRules, Notes {
++    let notes: std.sync.Mutex<Vec<(u64, str, Option<ActorId>)>> = std.sync.Mutex.new([])
++    fn create(mut world: World, name: gemrb.strings.ResRef) -> Option<ActorId> {
++        let (kind, draws) = if name == resource("rabbit") { (Creature.Rabbit, 6u64) } else if name == resource("protagon") {
++            (Creature.Protagon, if rabbit_is_bird { 6u64 } else { 9u64 })
++        } else if name == resource("riddler") { (Creature.Riddler, if rabbit_is_bird { 6u64 } else { 9u64 }) } else { return .None }
++        for _i in 0..draws { let _ = world.rng.next() }
++        let id = new_creature(mut world, kind)
++        if kind == .Rabbit && rabbit_is_bird { let _ = world.modify_actor(id) { mut a => set_both(mut a, gemrb.ie.IE_DONOTJUMP, 3) } }
++        notes.with { mut n =>
++            n.push((world.events.len(), "gui LUCommon.ApplyFeats(${id_text(id.id)})", .Some(id)))
++            if kind != .Rabbit { n.push((world.events.len(), "effects off slot 35", .Some(id))) }
++        }
++        .Some(id)
++    }
++    fn can_level_up(world: World, actor: ActorId) -> bool {
++        let slot = if world.actor(actor) is .Some(a) { a.party_slot } else { 0 }
++        notes.with { mut n => n.push((world.events.len(), "gui LUCommon.CanLevelUp($slot)", .None)) }
++        false
++    }
++    fn apply_feats(mut world: World, actor: ActorId) {
++        notes.with { mut n => n.push((world.events.len(), "gui LUCommon.ApplyFeats(${id_text(actor.id)})", .None)) }
++    }
++    fn written() -> Vec<(u64, str, Option<ActorId>)> { notes.with { mut n => std.mem.take(mut n) } }
++}
++
++/// The base and the modified value.
++fn set_both(mut actor: Actor, stat: u32, value: u32) {
++    actor.base[stat.to_u64()] = value
++    actor.modified[stat.to_u64()] = value
++}
++
++/// The creature without an area, with what stages 3 and 5 ask it.
++priv fn new_creature(mut world: World, kind: Creature) -> ActorId {
++    let id = world.add_actor()
++    let _ = world.modify_actor(id) { mut a => dress(mut a, kind) }
++    id
++}
++
++priv fn dress(mut a: Actor, kind: Creature) {
++    let (animation, size, allegiance, name) = match kind {
++        .Protagon => (0xc800u32, 2i32, gemrb.ie.EA_PC, "PROTAGON"),
++        .Rabbit => (0xd000u32, 1i32, gemrb.ie.EA_NEUTRAL, ""),
++        .Riddler => (0xc800u32, 2i32, gemrb.ie.EA_NEUTRAL, "RIDDLER"),
++    }
++    a.core.name = variable(name)
++    a.motion.circle_size = size
++    a.schedule = 0xFFFFFFFF
++    set_both(mut a, gemrb.ie.IE_ANIMATION_ID, animation)
++    set_both(mut a, gemrb.ie.IE_EA, allegiance)
++    set_both(mut a, gemrb.ie.IE_CON, 10)
++    set_both(mut a, gemrb.ie.IE_LEVEL, 1)
++    set_both(mut a, gemrb.ie.IE_CLASSLEVELSUM, 1)
++    set_both(mut a, gemrb.ie.IE_HITPOINTS, 20)
++    set_both(mut a, gemrb.ie.IE_MAXHITPOINTS, 20)
++}
++
++/// AddMember of WorldVectors.h: a new protagon that joins the party.
++fn add_member(mut world: World, area: AreaId, place: gemrb.geom.Point) -> ActorId needs { std.Log, gemrb.res.Resources } fails { NotFound } {
++    let id = put_creature(mut world, area, .Protagon, place)?
++    let _ = world.modify_actor(id) { mut a => dress(mut a, .Protagon) }
++    let _ = world.join_party(id, JP_JOIN)
++    id
++}
++
++/// GameWorld of WorldVectors.h: ar0100 without scripts, explored and in view, all messages on, and what the saved game of the demo has.
++fn vector_world(seed: u64) -> World needs { std.Log, gemrb.res.Resources } fails { AreaError, NotFound } {
++    let world = new_world(seed)
++    world.load_game_tables()
++    world.control.feedback = 0xFFFFFFFF
++    world.game.gold = 100
++    world.game.weather_bits = 164
++    if !world.rules.has(gemrb.ie.GFFlags.NO_NEW_VARIABLES) { world.game.core.locals.insert(variable("CHAPTER"), 0xFFFFFFFF) }
++    let id = demo_area(mut world, "ar0100")?
++    let index = world.areas.len() - 1
++    world.areas[index].fill_explored(true)
++    world.areas[index].visible = Vec.filled(world.areas[index].visible.len(), 0xffu8)
++    // a number for each kind of song, to see which one is taken
++    for i in 0u64..10 { world.areas[index].songs[i] = i.to_u32() + 1 }
++    let _ = (world.take_events(), id)
++    world
++}
++
++/// Events() of WorldVectors.h. The parts to draw again come last and as one number.
++fn events_text(mut world: World) -> str needs { Notes } {
++    // a creature that was made but never came into an area has no calls
++    let notes = Notes.written().filter { note => if note.2 is .Some(id) { world.actor(id) is .Some(a) && a.core.area.is_some() } else { true } }
++    let events = world.take_events()
++    let parts: Vec<str> = []
++    let refreshed: u32 = 0
++    let next: u64 = 0
++    for i in 0..events.len() {
++        while next < notes.len() && notes[next].0 <= i {
++            parts.push(notes[next].1.clone())
++            next += 1
++        }
++        if events[i] is .Refresh(bits) { refreshed |= bits } else { parts.push(event_text(world, events[i])) }
++    }
++    while next < notes.len() {
++        parts.push(notes[next].1.clone())
++        next += 1
++    }
++    if refreshed != 0 { parts.push("flags ${hex_text(refreshed)}") }
++    let shown: Vec<str> = []
++    let first: u64 = 0
++    while first < parts.len() {
++        let end = first + 1
++        while end < parts.len() && parts[end] == parts[first] { end += 1 }
++        shown.push(if end - first > 1 { "${parts[first]} *${end - first}" } else { parts[first].clone() })
++        first = end
++    }
++    if shown.is_empty() { "" } else { " | ${std.text.join(shown, "; ")}" }
++}
++
++priv fn event_text(world: World, event: WorldEvent) -> str {
++    match event {
++        .Message(message) => message_text(message),
++        .DefaultSound(number) => "default $number 100",
++        .Song(song) => song_text(world, song),
++        .Movie(name) => "movie ${res_text(name)}",
++        .Window(window) => if window == .Clock { "gui Clock.UpdateClock()" } else { "window $window" },
++        _ => "another event",
++    }
++}
++
++/// The colors of C++ are those of an engine without colors.2da, so the tests look at the real ones elsewhere.
++priv fn message_text(message: Message) -> str {
++    let text = match message.text {
++        .Constant(number) => "$$H$number",
++        .Reference(number) => if number == NO_TEXT { "" } else { "$$$number" },
++        .Text(text) => text.clone(),
++    }
++    for token in message.tokens {
++        if token.name == "VALUE" { return "markup [p][color=FF0000FF]$text: ${token.value}[/color][/p]" }
++        if token.name == "ENTRY" { return "markup /[color=bcefbc]$text - [/color][p][color=ffd4a9]$$${token.value}[/color][/p]" }
++    }
++    "say ff0000ff $text"
++}
++
++/// The kind of song. The world has chosen the one of the day or of the night already, where C++ says 65535.
++priv fn song_text(world: World, song: Song) -> str {
++    let hour = world.game.time / world.rules.time.hour_size % 24
++    let kind = song.number.to_i64() - 1
++    let by_day = if hour >= 7 && hour < 21 { 0i64 } else { 1i64 }
++    "song ${if kind == by_day { 65535i64 } else { kind }} ${bit(song.restart)} ${bit(song.force)}"
++}
++
++/// Triggers() of WorldVectors.h.
++fn triggers_text(core: ScriptCore) -> str {
++    list_or_dash([
++        "${hex_text(t.id.to_u32())}(${if t.parameter1 > 10000 { id_text(t.parameter1) } else { "${t.parameter1}" }},${t.parameter2})" for t in core.triggers
++    ], ",")
++}
++
++/// Variables() of WorldVectors.h.
++fn variables_text(core: ScriptCore) -> str {
++    let parts: Vec<str> = []
++    for (name, value) in core.locals.entries() { parts.push("${name.to_str() ?? "?"}=$value") }
++    parts.sort()
++    list_or_dash(parts, ",")
++}
++
++/// Compares lines that are all in the vectors, without the events that begin like one of `left_out`.
++/// Lines of C++ that have nothing but such events are left out.
++fn assert_lines(got: [str], section: str, left_out: [str]) needs { std.sys.Fs, std.test.Asserts } fails { std.sys.IoError, std.Malformed, NotFound } {
++    let want: Vec<str> = []
++    for line in gemrb.testkit.section_lines("world.txt", section)? {
++        if line.starts_with("#") { continue }
++        want.push(without_events(line, left_out))
++    }
++    for i in 0..std.num.max(want.len(), got.len()) {
++        let expected = want.get_cloned(i) ?? "nothing"
++        let line = if i < got.len() { without_events(got[i], left_out) } else { "nothing" }
++        if line != expected { std.test.fail_msg("$section, line ${i + 1}: got $line, C++ has $expected") }
++    }
++}
++
++fn without_events(line: str, left_out: [str]) -> str {
++    let .Some(at) = (try { Option.Some(line.find(" | ")?) } catch { NotFound {} => .None }) else { return line.clone() }
++    let kept: Vec<str> = []
++    let events = line[at + 3..].clone()
++    for event in events.split("; ") { if !left_out.any({ start => event.starts_with(start) }) { kept.push(event.clone()) } }
++    if kept.is_empty() { line[..at].clone() } else { "${line[..at]} | ${std.text.join(kept, "; ")}" }
++}
++
++test "GameTest.GetPCOnlyAliveSkipsDeadPCs" {
++    provide { std.sys.Host } {
++        gemrb.testkit.world.with_demo_game() { mut world, files =>
++            provide { gemrb.res.Live(files), std.Log.Null, Noted(false) } {
++                let joined: Vec<ActorId> = []
++                for _i in 0i32..3 {
++                    let actor = Creatures.create(mut world, resource("protagon")).get()?
++                    let _ = world.join_party(actor, JP_JOIN)
++                    joined.push(actor)
++                }
++                // a dead member between living ones
++                let _ = world.modify_actor(joined[1]) { mut a => set_both(mut a, gemrb.ie.IE_STATE_ID, a.base[gemrb.ie.IE_STATE_ID.to_u64()] | gemrb.ie.STATE_DEAD) }
++
++                let alive: Vec<ActorId> = []
++                for i in 0..world.party_count(false) {
++                    let member = world.party_member(i, false).get()?
++                    let actor = world.actor(member).get()?
++                    if actor.modified[gemrb.ie.IE_STATE_ID.to_u64()] & gemrb.ie.STATE_DEAD == 0 { alive.push(member) }
++                }
++                assert world.party_count(true) == alive.len()
++                for i in 0..alive.len() { assert world.party_member(i, true) == .Some(alive[i]) }
++                assert world.party_member(alive.len(), true) == .None
++                // the C++ test would also hold for a party of none
++                assert alive == [joined[0], joined[2]]
++            }
++        }?
++    }
++}
+--- /dev/null
++++ b/blood/world/journal_tests.blood
+@@ -0,0 +1,129 @@
++// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++namespace gemrb.world
++
++/// Inputs as in Journals of WorldVectors.h.
++priv fn assert_journal(files: gemrb.res.Manager, game: str, seed: u64) needs { std.sys.Fs, std.test.Asserts } fails {
++    AreaError
++    NotFound
++    std.Malformed
++    std.sys.IoError
++} {
++    provide { gemrb.res.Live(files), std.Log.Null, Noted(false) } {
++        let world = vector_world(1)?
++        let area = world.game.current.get()?
++        for i in 0i32..3 { add_member(mut world, area, at(400 + 40 * i, 1000))? }
++        let _ = world.modify_actor(world.game.party[2]) { mut a => set_both(mut a, gemrb.ie.IE_STATE_ID, gemrb.ie.STATE_DEAD) }
++        let _ = events_text(mut world)
++        let inputs = gemrb.testkit.Inputs.new(seed)
++        world.rng = gemrb.rng.Rng.new(seed)
++        let v = gemrb.testkit.Vectors.new(60)
++        for n in 0i32..300 {
++            world.game.time += inputs.pick(0, 1000).to_u32()
++            let kind = inputs.pick(0, 8)
++            let answer = false
++            match kind {
++                0 | 1 | 2 => {
++                    let text = 100 + inputs.pick(0, 9).to_u32()
++                    let section = inputs.pick(0, 4).to_u8()
++                    answer = world.add_journal_entry(text, section, inputs.pick(0, 3).to_u8())
++                }
++                3 => world.delete_journal_entry(.Some(100 + inputs.pick(0, 9).to_u32()))
++                4 => world.delete_journal_group(inputs.pick(1, 3).to_u8())
++                5 => world.next_chapter()
++                6 => {
++                    let reputation = inputs.pick(0, 250).to_u32()
++                    world.set_reputation(reputation, inputs.pick(0, 2).to_u32() * 10)
++                }
++                7 => world.add_gold(inputs.pick(-500, 500))
++                _ => {
++                    let flags = inputs.pick(0, 7).to_u32()
++                    let amount = if flags & SX_CR != 0 { 1 + inputs.pick(0, 24) } else { inputs.pick(-100, 3000) }
++                    world.share_experience(amount, flags)
++                }
++            }
++            let entries = [std.text.join(["${e.text}", "${e.section}", "${e.group}", "${e.chapter}", "${e.time}"], "/") for e in world.game.journal]
++            let members: Vec<str> = []
++            for id in world.game.party {
++                let who = world.actor(id).get()?
++                members.push("${who.base[gemrb.ie.IE_XP.to_u64()]}/${who.base[gemrb.ie.IE_REPUTATION.to_u64()]}")
++            }
++            let chapter = world.game.core.locals.get_cloned(variable("CHAPTER")) ?? 0
++            let state = "reputation ${world.game.reputation} gold ${world.game.gold} chapter $chapter ${std.text.join(members, " ")}"
++            v.line("$n $kind ${bit(answer)} ${list_or_dash(entries, ",")} $state draws ${draws_since(world.rng, seed)}${events_text(mut world)}")
++        }
++        v.assert_equal("world.txt", "journal in $game")?
++    }
++}
++
++test "T595 the journal of the demo" {
++    provide { std.sys.Host } { gemrb.testkit.world.with_demo_game() { mut _world, files => assert_journal(files, "demo", 595)? }? }
++}
++
++test "T595 journals of the games" {
++    provide { std.sys.Host, std.Log.Null } {
++        for (game, seed) in [("bg1", 5950u64), ("bg2", 5951u64), ("iwd", 5952u64), ("pst", 5953u64), ("iwd2", 5954u64)] {
++            assert_journal(game_files(game)?, game, seed)?
++        }
++    }
++}
++
++priv fn entry_event(number: u32) -> WorldEvent {
++    .Message(Message { text: .Constant(gemrb.ie.HCStrings.JournalChange), color: 0xBCEFBCFF, tokens: [Token { name: "ENTRY", value: "$number" }] })
++}
++
++test "T595 messages of the journal" {
++    provide { std.sys.Host } {
++        gemrb.testkit.world.with_demo_game() { mut world, files =>
++            provide { gemrb.res.Live(files), std.Log.Null, Noted(false) } {
++                world.control.feedback = 0xFFFFFFFF
++                assert world.add_journal_entry(100, 0, 0) && world.add_journal_entry(101, 0, 0, .Some(200))
++                // the same section again changes nothing, another one moves the entry without a message
++                assert !world.add_journal_entry(100, 0, 3) && world.add_journal_entry(100, 1, 3)
++                assert world.take_events() == [entry_event(100), entry_event(200)]
++                assert [e.text for e in world.game.journal] == [100, 101] && world.game.journal[0].group == 3
++
++                // the group goes with its last entry
++                assert world.add_journal_entry(101, 2, 3) && [e.text for e in world.game.journal] == [101, 101]
++                world.delete_journal_entry(.None)
++                assert world.game.journal.is_empty()
++                let _ = world.take_events()
++
++                world.game.gold = 10
++                world.add_gold(-30)
++                assert world.game.gold == 0 && world.take_events() == [.Message(Message {
++                    text: .Constant(gemrb.ie.HCStrings.LostGold), color: 0xC0C000FF, tokens: [Token { name: "VALUE", value: "10" }],
++                })]
++
++                // without the option of the player the entry comes in silence
++                world.control.feedback = 0
++                assert world.add_journal_entry(300, 0, 0) && world.take_events().is_empty()
++            }
++        }?
++    }
++}
++
++/// Nobody gets a share if everyone is dead, and the dead ones count neither for the share nor for the level.
++test "T595 experience of the living" {
++    provide { std.sys.Host } {
++        gemrb.testkit.world.with_demo_game() { mut _world, files =>
++            provide { gemrb.res.Live(files), std.Log.Null, Noted(false) } {
++                let world = vector_world(1)?
++                let area = world.game.current.get()?
++                for i in 0i32..3 { add_member(mut world, area, at(400 + 40 * i, 1000))? }
++                let _ = world.modify_actor(world.game.party[0]) { mut a => set_both(mut a, gemrb.ie.IE_STATE_ID, gemrb.ie.STATE_DEAD) }
++                let _ = events_text(mut world)
++                world.share_experience(1000, SX_DIVIDE)
++                let gained: Vec<u32> = []
++                for id in world.game.party { gained.push(world.actor(id).get()?.base[gemrb.ie.IE_XP.to_u64()]) }
++                assert gained == [0, 500, 500]
++                assert events_text(mut world) == " | markup [p][color=FF0000FF]$$H18: 1000[/color][/p]; gui LUCommon.CanLevelUp(2); gui LUCommon.CanLevelUp(3)"
++                for id in world.game.party.clone() { let _ = world.modify_actor(id) { mut a => set_both(mut a, gemrb.ie.IE_STATE_ID, gemrb.ie.STATE_DEAD) } }
++                world.share_experience(1000, SX_DIVIDE)
++                assert events_text(mut world) == ""
++            }
++        }?
++    }
++}
+--- /dev/null
++++ b/blood/world/party_tests.blood
+@@ -0,0 +1,174 @@
++// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++namespace gemrb.world
++
++/// PartyLine of WorldVectors.h.
++priv fn party_text(world: World) -> str fails { NotFound } {
++    let members: Vec<str> = []
++    for id in world.game.party {
++        let who = world.actor(id).get()?
++        members.push("${id_text(id.id)}=${who.party_slot}@${res_text(who.motion.area_name)}:${point_text(who.core.position)}")
++    }
++    let npcs: Vec<str> = []
++    for id in world.game.npcs { npcs.push("${id_text(id.id)}@${res_text(world.actor(id).get()?.motion.area_name)}") }
++    "${std.text.join(members, ",")} npcs ${std.text.join(npcs, ",")}"
++}
++
++priv fn answer_text(answer: Option<u64>) -> str { if answer is .Some(n) { "$n" } else { "-1" } }
++
++/// Inputs as in Party of WorldVectors.h.
++test "T591 members come, go and move" {
++    provide { std.sys.Host } {
++        gemrb.testkit.world.with_demo_game() { mut _world, files =>
++            provide { gemrb.res.Live(files), std.Log.Null, Noted(false) } {
++                let world = new_world(1)
++                world.control.feedback = 0xFFFFFFFF
++                world.game.current_area = resource("ar0100")
++                demo_area(mut world, "ar0110")?
++                let area = demo_area(mut world, "ar0100")?
++                let actors: Vec<ActorId> = []
++                for i in 0i32..8 { actors.push(put_creature(mut world, area, .Protagon, at(400 + 40 * i, 1000))?) }
++                world.game.core.triggers.clear()
++                let inputs = gemrb.testkit.Inputs.new(591)
++                world.rng = gemrb.rng.Rng.new(591)
++                let before = world.rng.clone()
++                let _ = events_text(mut world)
++                let v = gemrb.testkit.Vectors.new(60)
++                for n in 0i32..400 {
++                    let kind = inputs.pick(0, 9)
++                    let who = actors[inputs.pick(0, 7).to_u64()]
++                    let answer = "0"
++                    match kind {
++                        0 | 1 => answer = answer_text(world.join_party(who, inputs.pick(0, 15).to_u32()))
++                        2 => { if world.party_count(false) > 1 { answer = answer_text(world.leave_party(who)) } }
++                        3 => {
++                            let first = inputs.pick(1, 8)
++                            let second = inputs.pick(1, 8)
++                            if world.member_in_slot(1).is_some() { world.swap_members(first, second) }
++                        }
++                        4 | 5 => {
++                            let select = inputs.pick(0, 1) != 0
++                            answer = "${bit(world.select_actor(who, select, inputs.pick(0, 3).to_u32()))}"
++                        }
++                        6 => {
++                            world.select_all(inputs.pick(0, 1) != 0, SELECT_NORMAL)
++                            answer = "1"
++                        }
++                        7 => {
++                            let name = if inputs.pick(0, 1) != 0 { "ar0100" } else { "ar0110" }
++                            let x = inputs.pick(0, 200)
++                            let y = inputs.pick(0, 200)
++                            let face = inputs.pick(-1, 15)
++                            world.move_party(resource(name), at(500 + x, 500 + y), if face < 0 { .None } else { .Some(gemrb.geom.Orientation.from_index(face)) })?
++                        }
++                        8 => world.game.party_size = inputs.pick(1, 8).to_u64()
++                        _ => answer = "${bit(world.select_single(inputs.pick(0, 8)))}"
++                    }
++                    let actor = world.actor(who).get()?
++                    let stats = "${actor.base[gemrb.ie.IE_EXPLORE.to_u64()]},${actor.base[gemrb.ie.IE_EA.to_u64()]}"
++                    let selected = list_or_dash([id_text(id.id) for id in world.game.selected], ",")
++                    let state = "selected $selected single ${world.game.selected_single} areas ${world.areas.len()} stats $stats ${triggers_text(world.game.core)}"
++                    let draws = draws_after(mut before, world.rng)
++                    v.line("$n $kind ${id_text(who.id)} $answer ${bit(world.party_overflows())} ${party_text(world)?} $state draws $draws${events_text(mut world)}")
++                    world.game.core.triggers.clear()
++                }
++                v.assert_equal("world.txt", "party")?
++            }
++        }?
++    }
++}
++
++test "T591 what a new member brings" {
++    provide { std.sys.Host } {
++        gemrb.testkit.world.with_demo_game() { mut world, files =>
++            provide { gemrb.res.Live(files), std.Log.Null, Noted(false) } {
++                let area = world.game.current.get()?
++                let first = put_creature(mut world, area, .Protagon, at(400, 1000))?
++                let second = put_creature(mut world, area, .Protagon, at(440, 1000))?
++                for (id, reputation) in [(first, 120u32), (second, 30u32)] {
++                    let _ = world.modify_actor(id) { mut a => set_both(mut a, gemrb.ie.IE_REPUTATION, reputation) }
++                }
++                assert world.join_party(first, JP_JOIN) == .Some(0) && world.join_party(second, JP_JOIN) == .Some(1)
++                // only the first one brings a reputation
++                assert world.game.reputation == 120
++                let personal = world.actor(second).get()?.personal.clone()
++                assert personal.get()?.join_date == world.game.time
++                assert world.join_party(ActorId { id: 99999 }, JP_JOIN) == .None && world.party_count(false) == 2
++
++                let _ = world.leave_party(first)
++                assert world.game.party == [second] && world.game.npcs == [first] && world.actor(second).get()?.party_slot == 1
++                assert world.actor(first).get()?.core.flags & IF_FROMGAME != 0 && world.actor(first).get()?.party_slot == 0
++                // whoever is asked for keeps the place in the area
++                assert world.actor(first).get()?.core.area == .Some(area)
++            }
++        }?
++    }
++}
++
++test "T591 a party beyond its size" {
++    provide { std.sys.Host } {
++        gemrb.testkit.world.with_demo_game() { mut world, files =>
++            provide { gemrb.res.Live(files), std.Log.Null, Noted(false) } {
++                let area = world.game.current.get()?
++                for i in 0i32..3 { add_member(mut world, area, at(400 + 40 * i, 1000))? }
++                world.game.party_size = 3
++                assert !world.party_overflows()
++                world.game.party_size = 2
++                assert world.party_overflows()
++                // 0 is no limit
++                world.game.party_size = 0
++                assert !world.party_overflows()
++                world.game.party_size = 2
++                // in a dialog, at a container or with frozen scripts it has to wait
++                for flags in [DF_IN_DIALOG, DF_IN_CONTAINER, DF_FREEZE_SCRIPTS] {
++                    world.control.dialog_flags = flags
++                    assert !world.party_overflows()
++                }
++            }
++        }?
++    }
++}
++
++/// The world map knows the areas that the party has been to.
++test "T591 the party in another area" {
++    provide { std.sys.Host } {
++        gemrb.testkit.world.with_demo_game() { mut world, files =>
++            provide { gemrb.res.Live(files), std.Log.Null, Noted(false) } {
++                let member = add_member(mut world, world.game.current.get()?, at(400, 1000))?
++                world.maps = [LiveWorldMap.new(gemrb.formats.WorldMap {
++                    areas: [gemrb.formats.MapArea { name: resource("AR0110"), area: resource("AR0110"), first_link: Vec.filled(4, 0), link_count: Vec.filled(4, 0) }],
++                })]
++                world.move_party(resource("ar0110"), at(600, 600), .Some(.E))?
++                assert world.map_area_status(0, 0) == WMP_ENTRY_VISIBLE | WMP_ENTRY_VISITED
++                let who = world.actor(member).get()?
++                assert world.area(who.core.area.get()?).get()?.name == resource("ar0110") && who.motion.orientation == .E
++                // the old area has no mark of the actor any more
++                assert world.areas[0].terrain.search.all { cell => cell & (PathMapFlags.PC | PathMapFlags.NPC) != PathMapFlags.PC }
++            }
++        }?
++    }
++}
++
++test "T591 selection sound frequency of the demo" {
++    provide { std.sys.Host } {
++        gemrb.testkit.world.with_demo_game() { mut _world, files =>
++            provide { gemrb.res.Live(files), std.Log.Null, Noted(false) } {
++                let world = vector_world(1)?
++                let area = world.game.current.get()?
++                let member = add_member(mut world, area, at(400, 1000))?
++                // Frequency 2 draws for a rare voice only when the first roll is at most 20.
++                for seed in 1u64..201 {
++                    world.select_all(false, SELECT_QUIET)
++                    world.rng = gemrb.rng.Rng.new(seed)
++                    let before = world.rng.clone()
++                    let probe = before.clone()
++                    let roll = probe.between(1, 100)?
++                    assert world.select_actor(member, true, SELECT_NORMAL)
++                    assert count_draws(mut before, world.rng) == (if roll <= 20 { 2u32 } else { 1u32 })
++                }
++            }
++        }?
++    }
++}
+--- /dev/null
++++ b/blood/world/rest_tests.blood
+@@ -0,0 +1,352 @@
++// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++namespace gemrb.world
++
++priv fn stat(world: World, id: ActorId, stat: u32) -> u32 { if world.actor(id) is .Some(a) { a.base[stat.to_u64()] } else { 0 } }
++
++/// "0" or "1" for each member and then for the enemy.
++priv fn stopped_text(world: World, who: [ActorId]) -> str { std.text.join(["${bit(world.is_time_stopped_for(id))}" for id in who], "") }
++
++/// Inputs as in Days of WorldVectors.h.
++priv fn assert_days(files: gemrb.res.Manager, game: str, seed: u64) needs { std.sys.Fs, std.test.Asserts } fails {
++    AreaError
++    NotFound
++    std.Malformed
++    std.sys.IoError
++} {
++    provide { gemrb.res.Live(files), std.Log.Null, Effects.Off, Scripts.Off, Noted(game != "demo") } {
++        let world = vector_world(1)?
++        let area = world.game.current.get()?
++        // the areas of the other games come without actors
++        if game != "demo" {
++            for id in world.areas[0].actors.clone() {
++                let _ = world.remove_actor(id)
++                world.next_id -= 1
++            }
++        }
++        // the value of defaults.ini, which gem-demo.ini replaces
++        if game != "demo" { world.control.options.insert("Bored Timeout", 0) }
++        for i in 0i32..3 {
++            add_member(mut world, area, at(400 + 40 * i, 1000))?
++            // the vectors have only every second number for the members in PST
++            if game == "pst" { world.next_id += 1 }
++        }
++        let party = world.game.party.clone()
++        for i in 0u64..3 {
++            let _ = world.modify_actor(party[i]) { mut a =>
++                set_both(mut a, gemrb.ie.IE_CON, 18 + i.to_u32())
++                set_both(mut a, gemrb.ie.IE_MAXHITPOINTS, 10)
++            }
++        }
++        let enemy = put_creature(mut world, area, .Rabbit, at(1500, 100))?
++        let _ = world.modify_actor(enemy) { mut a => set_both(mut a, gemrb.ie.IE_EA, gemrb.ie.EA_ENEMY) }
++        let everyone = [party[0], party[1], party[2], enemy]
++        let _ = events_text(mut world)
++        let inputs = gemrb.testkit.Inputs.new(seed)
++        world.rng = gemrb.rng.Rng.new(seed)
++        let before = world.rng.clone()
++        let v = gemrb.testkit.Vectors.new(60)
++        for n in 0i32..300 {
++            let kind = inputs.pick(0, 11)
++            let answer: u32 = 0
++            let refused = ""
++            match kind {
++                0 => {
++                    let ticks = inputs.pick(0, 20000).to_u32()
++                    world.advance_time(ticks, inputs.pick(0, 1) != 0)
++                }
++                1 => world.advance_time(300 * inputs.pick(0, 24).to_u32())
++                2 | 3 | 4 => {
++                    let checks = inputs.pick(0, 31).to_u32()
++                    let dream = inputs.pick(-1, 8)
++                    let hit_points = inputs.pick(0, 10)
++                    answer = bit(world.rest_party(checks, if dream < 0 { .None } else { .Some(dream.to_u32()) }, hit_points))
++                }
++                5 => {
++                    let refusal = world.rest_refusal(inputs.pick(0, 31).to_u32())
++                    answer = bit(refusal.is_none())
++                    if refusal is .Some(text) { refused = " | refused ${refusal_number(text)}" }
++                }
++                6 => {
++                    let who = party[inputs.pick(0, 2).to_u64()]
++                    let hit_points = inputs.pick(1, 8).to_u32()
++                    let fatigue = inputs.pick(0, 10).to_u32()
++                    let intoxication = inputs.pick(0, 100).to_u32()
++                    let _ = world.modify_actor(who) { mut a =>
++                        set_both(mut a, gemrb.ie.IE_HITPOINTS, hit_points)
++                        set_both(mut a, gemrb.ie.IE_FATIGUE, fatigue)
++                    }
++                    drink(mut world, who, intoxication)
++                }
++                7 => {
++                    let place = if inputs.pick(0, 1) != 0 { at(500, 1000) } else { at(1500, 100) }
++                    let _ = world.modify_actor(enemy) { mut a => a.core.position = place }
++                }
++                8 => {
++                    let who = inputs.pick(0, 3)
++                    world.stop_time(if who < 3 { .Some(party[who.to_u64()]) } else { .None }, world.game.time + 100)
++                }
++                9 => {
++                    let weather = inputs.pick(0, 0x3f).to_u16()
++                    world.start_weather(inputs.pick(0, 1) != 0, weather)
++                }
++                10 => world.game.combat_counter = inputs.pick(0, 3).to_u32() * 50
++                _ => {
++                    world.areas[0].flags = inputs.pick(0, 3).to_u32()
++                    world.areas[0].kind = inputs.pick(0, 0xff).to_u16()
++                    let rest = gemrb.formats.RestEncounters { creature_count: 1, creatures: [resource("RABBIT")], texts: world.areas[0].rest.texts.clone() }
++                    rest.enabled = inputs.pick(0, 1).to_u16()
++                    rest.day_chance = inputs.pick(0, 100).to_u16()
++                    rest.night_chance = inputs.pick(0, 100).to_u16()
++                    rest.maximum = inputs.pick(1, 3).to_u16()
++                    rest.difficulty = inputs.pick(0, 2).to_u16()
++                    world.areas[0].rest = rest
++                }
++            }
++            let members: Vec<str> = []
++            let triggers: Vec<str> = []
++            for id in party {
++                let who = world.actor(id).get()?
++                let stats = std.text.join(["${stat(world, id, number)}" for number in [gemrb.ie.IE_HITPOINTS, gemrb.ie.IE_FATIGUE, gemrb.ie.IE_INTOXICATION]], "/")
++                members.push("$stats/${who.timers.last_rested}/${who.timers.last_fatigue_check}")
++                triggers.push(triggers_text(who.core))
++                let _ = world.modify_actor(id) { mut a => a.core.triggers.clear() }
++            }
++            let stopper = if world.game.time_stopper == 0 { "-" } else { id_text(world.game.time_stopper) }
++            let time = "time ${world.game.time} ${bit(world.is_day())} weather ${world.game.weather_bits} ${world.game.weather.phase} combat ${world.game.combat_counter}"
++            let state = "stop $stopper ${stopped_text(world, everyone)} ${std.text.join(members, " ")} actors ${world.areas[0].actors.len()} ${std.text.join(triggers, " ")}"
++            let draws = draws_after(mut before, world.rng)
++            v.line("$n $kind $answer $time $state draws $draws$refused${events_text(mut world)}")
++        }
++        v.assert_equal("world.txt", "days in $game")?
++    }
++}
++
++/// The numbers that the strings of WorldVectors.h have: 1000000 and the constant.
++priv fn refusal_number(text: MessageText) -> i64 {
++    match text {
++        .Constant(number) => 1000000 + number.to_i64(),
++        .Reference(number) => if number == NO_TEXT { -1 } else { number.to_i64() },
++        .Text(_) => -2,
++    }
++}
++
++test "T593 days of the demo" {
++    provide { std.sys.Host } { gemrb.testkit.world.with_demo_game() { mut _world, files => assert_days(files, "demo", 593)? }? }
++}
++
++test "T593 days of the games" {
++    provide { std.sys.Host, std.Log.Null } {
++        for (game, seed) in [("bg1", 5930u64), ("bg2", 5931u64), ("how", 5932u64), ("pst", 5933u64)] { assert_days(game_files(game)?, game, seed)? }
++    }
++}
++
++/// Lines of C++ for 200 ticks after an attack at the fifth. C++ also casts the spell of a modal state at each tick (stage 8).
++test "T593 the counter of the combat" {
++    provide { std.sys.Host } {
++        gemrb.testkit.world.with_demo_game() { mut _world, files =>
++            provide { gemrb.res.Live(files), std.Log.Null, Effects.Off, Scripts.Off, Noted(false) } {
++                let world = vector_world(1)?
++                add_member(mut world, world.game.current.get()?, at(600, 900))?
++                let _ = events_text(mut world)
++                let lines: Map<str, str> = Map.new()
++                for tick in 0u32..200 {
++                    if tick == 5 { world.game.combat_counter = 150 }
++                    world.update_game()
++                    lines.insert("tick $tick", "tick $tick combat ${world.game.combat_counter}${events_text(mut world)}")
++                    assert (world.game.combat_counter != 0) == (tick >= 5 && tick < 154)
++                }
++                for length in 0u64..15 {
++                    for to_black in [true, false] {
++                        world.game.timer = GlobalTimer {}
++                        if to_black { world.fade_to_black(length) } else { world.fade_from_black(length) }
++                        let ticks: u64 = 0
++                        while world.game.timer.is_fading() && ticks < 100 {
++                            world.step_fade(1)
++                            ticks += 1
++                        }
++                        let name = "fade ${if to_black { "to" } else { "from" }} of $length"
++                        lines.insert(name.clone(), "$name ends after $ticks")
++                    }
++                }
++                let songs: u64 = 0
++                for want in gemrb.testkit.section_lines("world.txt", "counters of the game")? {
++                    let expected = without_events(want, ["spell "])
++                    let key = expected[..expected.find(" combat") ?? expected.find(" ends")?].clone()
++                    assert lines.get_cloned(key) == .Some(expected)
++                    if want.contains("song ") { songs += 1 }
++                }
++                assert songs == lines.entries().filter({ entry => entry.1.contains("song ") }).len()
++            }
++        }?
++    }
++}
++
++/// The length of the rest is in the message, and the colors are those of colors.2da.
++test "T593 what a rest tells" {
++    provide { std.sys.Host } {
++        gemrb.testkit.world.with_demo_game() { mut _world, files =>
++            provide { gemrb.res.Live(files), std.Log.Null, Effects.Off, Scripts.Off, Noted(false) } {
++                let world = vector_world(1)?
++                add_member(mut world, world.game.current.get()?, at(600, 900))?
++                let _ = world.take_events()
++                assert !world.rest_party(0, .None, 0)
++                let messages: Vec<Message> = []
++                for event in world.take_events() { if event is .Message(message) { messages.push(message.clone()) } }
++                assert messages == [
++                    Message { text: .Constant(gemrb.ie.HCStrings.HealingRest), color: 0xF0F0F0FF },
++                    Message { text: .Constant(gemrb.ie.HCStrings.Rested), color: 0xF0F0F0FF, tokens: [Token { name: "HOUR", value: "8" }] },
++                ]
++            }
++        }?
++    }
++}
++
++priv fn spell_flags(book: Spellbook) -> Vec<u32> { [spell.flags for spell in book.books[0][0].page.spells] }
++
++/// A full rest gives all spells back.
++test "T593 spells after a rest" {
++    provide { std.sys.Host } {
++        gemrb.testkit.world.with_demo_game() { mut _world, files =>
++            provide { gemrb.res.Live(files), std.Log.Null, Effects.Off, Scripts.Off, Noted(false) } {
++                let world = vector_world(1)?
++                let member = add_member(mut world, world.game.current.get()?, at(600, 900))?
++                let _ = world.modify_actor(member) { mut a =>
++                    let spells: Vec<gemrb.formats.MemorizedSpell> = [gemrb.formats.MemorizedSpell { name: resource("SPWI101"), flags: 0 }, .{ name: resource("SPWI102"), flags: 1 }]
++                    a.spellbook = Spellbook { books: [[SpellLevel { page: gemrb.formats.SpellPage { slots: 2, spells } }]] }
++                }
++                let _ = world.rest_party(0, .None, 1)
++                assert spell_flags(world.actor(member).get()?.spellbook) == [1, 1]
++            }
++        }?
++    }
++}
++
++/// SetBase of the intoxication: with intoxcon.2da it rises only by the rate of the constitution, up to a cap.
++priv fn drink(mut world: World, who: ActorId, wanted: u32) needs { std.Log, gemrb.res.Resources } {
++    let con = "${stat(world, who, gemrb.ie.IE_CON)}"
++    let (rate, cap) = if world.tables.load("intoxcon", true) is .Some(t) {
++        (t.int_named(con, "INTOXICATION_RATE").to_u32(), t.int_named(con, "INTOXICATION_CAP").to_u32())
++    } else { (100u32, 100u32) }
++    let _ = world.modify_actor(who) { mut a =>
++        let old = a.base[gemrb.ie.IE_INTOXICATION.to_u64()]
++        set_both(mut a, gemrb.ie.IE_INTOXICATION, std.num.min(if wanted > old { std.num.min(wanted, old + rate) } else { wanted }, cap))
++    }
++}
++
++/// An eighth of the hit points comes back, and neither the fatigue nor the time of the last rest changes.
++test "T593 a rest that ends after an hour" {
++    provide { std.sys.Host, std.Log.Null } {
++        let files = game_files("iwd")?
++        provide { gemrb.res.Live(files), Effects.Off, Scripts.Off, Noted(true) } {
++            let world = vector_world(1)?
++            let member = add_member(mut world, world.game.current.get()?, at(600, 900))?
++            let _ = world.modify_actor(member) { mut a =>
++                set_both(mut a, gemrb.ie.IE_HITPOINTS, 1)
++                set_both(mut a, gemrb.ie.IE_FATIGUE, 5)
++                a.core.triggers.clear()
++            }
++            // a forest
++            world.areas[0].kind = 0x10
++            world.areas[0].flags = 0
++            world.areas[0].rest = gemrb.formats.RestEncounters {
++                creature_count: 1, creatures: [resource("RABBIT")], texts: [77], enabled: 1, day_chance: 100, night_chance: 100, maximum: 5,
++            }
++            assert world.rules.has(gemrb.ie.GFFlags.IWD_REST_SPAWNS)
++            let time = world.game.time
++            let actors = world.areas[0].actors.len()
++            let _ = world.take_events()
++            assert !world.rest_party(REST_AREA, .Some(1), 8)
++            assert world.game.time == time + world.rules.time.hour_size
++            let come = world.areas[0].actors.len() - actors
++            assert come >= 3 && come <= 7
++            let who = world.actor(member).get()?
++            // 8 hit points for 8 hours
++            assert who.base[gemrb.ie.IE_HITPOINTS.to_u64()] == 2 && who.base[gemrb.ie.IE_FATIGUE.to_u64()] == 5 && who.timers.last_rested == 0
++            assert who.core.triggers.is_empty()
++            let texts: Vec<MessageText> = []
++            for event in world.take_events() { if event is .Message(message) { texts.push(message.text.clone()) } }
++            assert texts == [.Reference(77)]
++        }
++    }
++}
++
++test "T593 what forbids a rest" {
++    provide { std.sys.Host, std.Log.Null } {
++        let files = game_files("bg2")?
++        provide { gemrb.res.Live(files), Noted(true) } {
++            let world = vector_world(1)?
++            let area = world.game.current.get()?
++            // nobody can lead
++            assert world.rest_refusal(REST_IN_CONTROL) == .Some(.Reference(NO_TEXT))
++            let first = add_member(mut world, area, at(400, 1000))?
++            let second = add_member(mut world, area, at(440, 1000))?
++            world.areas[0].kind = 0x10
++            world.areas[0].flags = 0
++            let all = REST_IN_CONTROL | REST_SCATTERED | REST_AREA | REST_ENEMIES
++            assert world.rest_refusal(all) == .None
++
++            let _ = world.modify_actor(second) { mut a => set_both(mut a, gemrb.ie.IE_CHECKFORBERSERK, 1) }
++            assert world.rest_refusal(all) == .Some(.Constant(gemrb.ie.HCStrings.CantRestNoControl)) && world.rest_refusal(REST_AREA) == .None
++            let _ = world.modify_actor(second) { mut a =>
++                set_both(mut a, gemrb.ie.IE_CHECKFORBERSERK, 0)
++                a.core.position = at(1500, 100)
++            }
++            assert world.rest_refusal(all) == .Some(.Constant(gemrb.ie.HCStrings.Scattered))
++            // the dead ones do not have to come
++            let _ = world.modify_actor(second) { mut a => set_both(mut a, gemrb.ie.IE_STATE_ID, gemrb.ie.STATE_DEAD) }
++            assert world.rest_refusal(all) == .None
++
++            world.game.combat_counter = 1
++            assert world.rest_refusal(all) == .Some(.Constant(gemrb.ie.HCStrings.CantRestMonsters))
++            world.game.combat_counter = 0
++            let rabbit = put_creature(mut world, area, .Rabbit, at(600, 1000))?
++            let _ = world.modify_actor(rabbit) { mut a => set_both(mut a, gemrb.ie.IE_EA, gemrb.ie.EA_ENEMY) }
++            assert world.rest_refusal(all) == .Some(.Constant(gemrb.ie.HCStrings.CantRestMonsters))
++            let _ = world.remove_actor(rabbit)
++
++            world.areas[0].kind = 0
++            assert world.rest_refusal(all) == .Some(.Constant(gemrb.ie.HCStrings.MayNotRest))
++            // no check, no refusal
++            assert world.rest_refusal(0) == .None
++            assert world.game.party == [first, second]
++        }
++    }
++}
++
++test "T593 permission to rest in PST" {
++    provide { std.sys.Host, std.Log.Null } {
++        let files = game_files("pst")?
++        provide { gemrb.res.Live(files), Noted(true) } {
++            let world = vector_world(1)?
++            add_member(mut world, world.game.current.get()?, at(400, 1000))?
++            // 1 is AF_NOSAVE, 2 is AF_TUTORIAL and 4 is AF_DEADMAGIC
++            for (flags, refusal) in [
++                (0u32, Option<MessageText>.None), (2, .Some(MessageText.Reference(34601))), (4, .Some(MessageText.Constant(gemrb.ie.HCStrings.MayNotRest))),
++                (6, .Some(MessageText.Reference(38587))), (1, .Some(MessageText.Constant(gemrb.ie.HCStrings.MayNotRest))),
++            ] {
++                world.areas[0].flags = flags
++                assert world.rest_refusal(REST_AREA) == refusal
++            }
++        }
++    }
++}
++
++test "T593 constitution heals once per full minute" {
++    provide { std.sys.Host, std.Log.Null } {
++        provide { gemrb.res.Live(game_files("bg2")?), Effects.Off, Scripts.Off, Noted(true) } {
++            let world = vector_world(1)?
++            let area = world.game.current.get()?
++            let member = add_member(mut world, area, at(400, 1000))?
++            let _ = world.modify_actor(member) { mut a =>
++                set_both(mut a, gemrb.ie.IE_CON, 20)
++                set_both(mut a, gemrb.ie.IE_HITPOINTS, 1)
++            }
++            // hpconbon gives 60 seconds at CON 20. Six minutes less one tick heals five points.
++            world.advance_time(6 * 60 * 15 - 1)
++            assert stat(world, member, gemrb.ie.IE_HITPOINTS) == 6
++        }
++    }
++}
+--- /dev/null
++++ b/blood/world/spawns_tests.blood
+@@ -0,0 +1,235 @@
++// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++namespace gemrb.world
++
++priv fn set_level(mut world: World, member: ActorId, level: u32) { let _ = world.modify_actor(member) { mut a => set_both(mut a, gemrb.ie.IE_LEVEL, level) } }
++
++priv fn remove_new(mut world: World, before: u64) { for id in world.areas[0].actors[before..].to_vec() { let _ = world.remove_actor(id) } }
++
++/// Inputs as in SpawnPointsOfAreas of WorldVectors.h.
++test "T597 spawn points" {
++    provide { std.sys.Host } {
++        gemrb.testkit.world.with_demo_game() { mut _world, files =>
++            provide { gemrb.res.Live(files), std.Log.Null, Effects.Off, Noted(false) } {
++                let world = vector_world(1)?
++                let area = world.game.current.get()?
++                let member = add_member(mut world, area, at(600, 900))?
++                world.areas[0].visible = Vec.filled(world.areas[0].visible.len(), 0u8)
++                world.areas[0].spawns = []
++                let _ = events_text(mut world)
++                let inputs = gemrb.testkit.Inputs.new(597)
++                world.rng = gemrb.rng.Rng.new(597)
++                let rng = world.rng.clone()
++                let v = gemrb.testkit.Vectors.new(60)
++                for n in 0u64..300 {
++                    let x = inputs.pick(0, 1000)
++                    let y = inputs.pick(0, 700)
++                    let spawn = gemrb.formats.AreaSpawn { name: variable("spawn$n"), position: at(300 + x, 300 + y) }
++                    for _i in 0..inputs.pick(1, 3) { spawn.creatures.push(resource(["RABBIT", "PROTAGON", "RIDDLER", "NOBODY"][inputs.pick(0, 3).to_u64()])) }
++                    spawn.difficulty = inputs.pick(0, 4).to_u16()
++                    spawn.frequency = inputs.pick(0, 3).to_u16()
++                    spawn.method = inputs.pick(0, 7).to_u16()
++                    spawn.maximum = inputs.pick(0, 5).to_u16()
++                    spawn.enabled = bit(inputs.pick(0, 3) != 0).to_u16()
++                    spawn.schedule = [0xffffffu32, 0, 0x03ffc0][inputs.pick(0, 2).to_u64()]
++                    spawn.day_chance = inputs.pick(0, 100).to_u16()
++                    spawn.night_chance = inputs.pick(0, 100).to_u16()
++                    spawn.walk_distance = inputs.pick(0, 200).to_u16()
++                    world.areas[0].spawns.push(LiveSpawn { data: spawn })
++                    world.game.time = inputs.pick(0, 7200 * 15).to_u32()
++                    set_level(mut world, member, inputs.pick(1, 20).to_u32())
++                    let before = world.areas[0].actors.len()
++                    world.trigger_spawn(area, n)
++                    let first = world.areas[0].actors.len()
++                    world.game.time += inputs.pick(0, 4000).to_u32()
++                    world.update_spawns(area)
++                    world.trigger_spawn(area, n)
++                    let text = ""
++                    for id in world.areas[0].actors[before..] {
++                        let who = world.actor(id).get()?
++                        text = "$text ${var_text(who.core.name)}@${point_text(who.core.position)}/${point_text(who.motion.home)}/${who.motion.max_walk_distance}"
++                    }
++                    let point = world.areas[0].spawns[n]
++                    let state = "point ${point.data.enabled} ${point.data.method} ${point.next}"
++                    let second = world.areas[0].actors.len() - first
++                    let draws = draws_after(mut rng, world.rng)
++                    v.line("$n ${first - before} $second $state$text draws $draws${events_text(mut world)}")
++                    remove_new(mut world, before)
++                    // it must not change the answer for the next ones
++                    world.areas[0].spawns[n].data.method = 0
++                }
++                v.assert_equal("world.txt", "spawn points")?
++            }
++        }?
++    }
++}
++
++/// Inputs as in SpawnGroups of WorldVectors.h.
++test "T597 groups of creatures" {
++    provide { std.sys.Host, std.Log.Null } {
++        for game in ["bg2", "how"] {
++            let files = game_files(game)?
++            provide { gemrb.res.Live(files), Effects.Off, Noted(true) } {
++                let world = vector_world(1)?
++                let area = world.game.current.get()?
++                for id in world.areas[0].actors.clone() { let _ = world.remove_actor(id) }
++                let member = add_member(mut world, area, at(600, 900))?
++                let inputs = gemrb.testkit.Inputs.new(5970)
++                world.rng = gemrb.rng.Rng.new(5970)
++                let rng = world.rng.clone()
++                let v = gemrb.testkit.Vectors.new(60)
++                for n in 0i32..200 {
++                    set_level(mut world, member, inputs.pick(1, 20).to_u32())
++                    let name = ["RDWOLF", "RDMIX", "RABBIT", "NOBODY"][inputs.pick(0, 3).to_u64()]
++                    let walk_distance = inputs.pick(0, 50).to_u16()
++                    let difficulty = inputs.pick(0, 20)
++                    let limits = SpawnLimits { difficulty, count: inputs.pick(0, 3).to_u32() }
++                    let asked: Option<SpawnLimits> = if inputs.pick(0, 1) != 0 { .Some(limits) } else { .None }
++                    let before = world.areas[0].actors.len()
++                    let last = world.spawn_creature(area, at(600, 600), resource(name), mut asked, .{ walk_distance })
++                    let after = asked ?? limits
++                    let text = ""
++                    for id in world.areas[0].actors[before..] {
++                        let who = world.actor(id).get()?
++                        assert who.spawned && who.motion.max_walk_distance == walk_distance
++                        text = "$text ${var_text(who.core.name)}@${point_text(who.core.position)}"
++                    }
++                    let draws = draws_after(mut rng, world.rng)
++                    v.line("$n $name ${if last.is_some() { "spawned" } else { "-" }} ${after.difficulty} ${after.count}$text draws $draws")
++                    let _ = events_text(mut world)
++                    remove_new(mut world, before)
++                }
++                v.assert_equal("world.txt", "groups of creatures in $game")?
++            }
++        }
++    }
++}
++
++/// The line of a step in SpawnFiles of WorldVectors.h, with the actors that are new since `known`.
++priv fn spawned_line(name: str, mut world: World, mut known: u64, mut rng: gemrb.rng.Rng) -> str needs { Notes } fails { NotFound } {
++    let text = ""
++    for id in world.areas[0].actors[std.num.min(known, world.areas[0].actors.len())..] {
++        let who = world.actor(id).get()?
++        let allegiance = who.base[gemrb.ie.IE_EA.to_u64()]
++        let counters = std.text.join(["$number." for number in who.death_counters], "")
++        text = "$text ${id_text(id.id)} ${var_text(who.core.name)}@${point_text(who.core.position)}:${who.motion.orientation.index()}/$allegiance/${hex_text(who.appearance_flags)}/$counters"
++    }
++    known = world.areas[0].actors.len()
++    // open: C++ loses these two, as it takes "GLOBAL::" for the scope
++    let _ = world.game.core.locals.remove(variable("Facing"))
++    let _ = world.areas[0].core.locals.remove(variable("Place"))
++    let draws = draws_after(mut rng, world.rng)
++    "$name$text game ${variables_text(world.game.core)} area ${variables_text(world.areas[0].core)} draws $draws${events_text(mut world)}"
++}
++
++/// Inputs as in SpawnFiles of WorldVectors.h. The file is in the vectors.
++test "T597 spawns of a file" {
++    provide { std.sys.Host } {
++        gemrb.testkit.world.with_demo_game() { mut _world, files =>
++            provide { gemrb.res.Live(files), std.Log.Null, Effects.Off, Noted(false) } {
++                let text = ""
++                let lines: Vec<str> = []
++                for line in gemrb.testkit.section_lines("world.txt", "spawns of a file")? {
++                    if line.starts_with("ini ") {
++                        text = "$text${line[4..]}\n"
++                        lines.push(line.clone())
++                    }
++                }
++                let world = vector_world(1)?
++                let area = world.game.current.get()?
++                world.game.core.locals.insert(variable("Third"), 1)
++                let member = add_member(mut world, area, at(600, 1000))?
++                let reader = gemrb.streams.Reader.new(std.bytes.of_str(text))
++                let _ = events_text(mut world)
++                let inputs = gemrb.testkit.Inputs.new(5971)
++                world.rng = gemrb.rng.Rng.new(5971)
++                let rng = world.rng.clone()
++                let known = world.areas[0].actors.len()
++                world.enter_spawns(area, gemrb.formats.SpawnFile.parse(gemrb.formats.Ini.parse(mut reader, "ar0100"), "ar0100", 2))?
++                lines.push(spawned_line("enter", mut world, mut known, mut rng)?)
++                for n in 0i32..60 {
++                    world.game.time += inputs.pick(0, 50).to_u32() * 10
++                    world.areas[0].difficulty = 1 << inputs.pick(0, 2)
++                    world.areas[0].visible = Vec.filled(world.areas[0].visible.len(), if inputs.pick(0, 1) != 0 { 0xffu8 } else { 0u8 })
++                    world.check_spawns(area)
++                    lines.push(spawned_line("$n", mut world, mut known, mut rng)?)
++                }
++                world.exit_spawns(area)
++                lines.push(spawned_line("exit", mut world, mut known, mut rng)?)
++                // a number for each kind of song of the area where the nameless one wakes up
++                let other = demo_area(mut world, "AR0110")?
++                let index = world.find_area(other).get()?
++                for i in 0u64..10 { world.areas[index].songs[i] = i.to_u32() + 1 }
++                let _ = events_text(mut world)
++                world.respawn_nameless(area)?
++                let who = world.actor(member).get()?
++                let back = "back ${res_text(who.motion.area_name)} ${point_text(who.core.position)} ${who.base[gemrb.ie.IE_HITPOINTS.to_u64()]}/${who.motion.stance}"
++                lines.push(spawned_line(back, mut world, mut known, mut rng)?)
++                // what takes the effects of the equipment off comes with stage 6
++                assert_lines(lines, "spawns of a file", ["effects off "])?
++            }
++        }?
++    }
++}
++
++/// Everyone but the nameless one stays behind at the place of the party.
++test "T597 the party when an area is entered" {
++    provide { std.sys.Host } {
++        gemrb.testkit.world.with_demo_game() { mut _world, files =>
++            provide { gemrb.res.Live(files), std.Log.Null, Effects.Off, Noted(false) } {
++                let world = vector_world(1)?
++                let area = world.game.current.get()?
++                for i in 0i32..3 { add_member(mut world, area, at(400 + 40 * i, 1000))? }
++                let party = world.game.party.clone()
++                let data = gemrb.formats.SpawnFile.empty("ar0100")
++                data.party_area = resource("ar0110")
++                data.party_point = at(520, 620)
++                world.enter_spawns(area, data)?
++                assert world.game.party == [party[0]] && world.game.npcs == [party[1], party[2]]
++                for id in world.game.npcs { assert world.area(world.actor(id).get()?.core.area.get()?).get()?.name == resource("ar0110") }
++                assert world.actor(party[0]).get()?.core.area == .Some(area)
++            }
++        }?
++    }
++}
++
++test "T597 a spawn waits through its deadline" {
++    provide { std.sys.Host } {
++        gemrb.testkit.world.with_demo_game() { mut _world, files =>
++            provide { gemrb.res.Live(files), std.Log.Null } {
++                let world = vector_world(1)?
++                let area = world.game.current.get()?
++                world.areas[0].visible = Vec.filled(world.areas[0].visible.len(), 0u8)
++                world.areas[0].spawns = [LiveSpawn { next: 100, data: gemrb.formats.AreaSpawn { method: 5, position: at(400, 900) } }]
++                for tick in 99u32..102 {
++                    world.game.time = tick
++                    world.update_spawns(area)
++                    assert world.areas[0].spawns[0].data.method == (if tick <= 100 { 5u16 } else { 1u16 })
++                }
++            }
++        }?
++    }
++}
++
++test "T597 spawn file excludes only the specified difficulty" {
++    provide { std.sys.Host } {
++        gemrb.testkit.world.with_demo_game() { mut _world, files =>
++            provide { gemrb.res.Live(files), std.Log.Null, Effects.Off, Noted(false) } {
++                for excluded in 1i32..4 {
++                    let text = "[spawn_main]\nenter=in\n[in]\ncritters=first\n[first]\ncre_file=rabbit\nspec_qty=1\ncreate_qty=1\nspawn_point=[400.900:3]\nignore_can_see=1\narea_diff_$excluded=0\n"
++                    for level in 1i32..4 {
++                        let world = vector_world(1)?
++                        let area = world.game.current.get()?
++                        world.areas[0].difficulty = 1 << (level - 1)
++                        let before = world.areas[0].actors.len()
++                        let reader = gemrb.streams.Reader.new(std.bytes.of_str(text))
++                        world.enter_spawns(area, gemrb.formats.SpawnFile.parse(gemrb.formats.Ini.parse(mut reader, "ar0100"), "ar0100", 2))?
++                        assert world.areas[0].actors.len() == before + (if level == excluded { 0u64 } else { 1u64 })
++                    }
++                }
++            }
++        }?
++    }
++}
+--- /dev/null
++++ b/blood/world/timer_tests.blood
+@@ -0,0 +1,244 @@
++// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++namespace gemrb.world
++
++/// The length of a tick of the timer in ms.
++priv const INTERVAL: u64 = 66
++priv const TIME_LIMIT: u64 = 5000
++
++/// Sets the time to the start of an hour, so that the few ticks of a test never reach the next one. The first update only records the start time.
++priv fn started(mut world: World) -> u64 needs { std.Log, gemrb.res.Resources, Creatures, Effects, GuiRules, Scripts } {
++    world.game.time = world.rules.time.hour_size
++    world.control.viewport = gemrb.geom.Region.new(100, 100, 640, 480)
++    let _ = world.update_timer(1000)
++    1000
++}
++
++/// Updates several times per tick until the fade and the shake are over, and gives the time it took.
++priv fn run_until_idle(mut world: World, mut now: u64) -> u64 needs { std.Log, gemrb.res.Resources, Creatures, Effects, GuiRules, Scripts } {
++    let elapsed: u64 = 0
++    while (world.game.timer.is_fading() || world.game.timer.is_viewport_moving()) && elapsed < TIME_LIMIT {
++        now += INTERVAL / 4
++        elapsed += INTERVAL / 4
++        let _ = world.update_timer(now)
++    }
++    elapsed
++}
++
++test "GlobalTimerTest.FadeToColorLastsItsLength" {
++    provide { std.sys.Host } {
++        gemrb.testkit.world.with_demo_game() { mut world, files =>
++            provide { gemrb.res.Live(files), std.Log.Null, Effects.Off, Scripts.Off, Noted(false) } {
++                let now = started(mut world)
++                let length: u64 = 12
++                world.fade_to_black(length)
++                assert world.game.timer.is_fading()
++
++                let elapsed = run_until_idle(mut world, mut now)
++                assert !world.game.timer.is_fading()
++                assert elapsed >= (length - 1) * INTERVAL
++            }
++        }?
++    }
++}
++
++test "GlobalTimerTest.FadeFromColorLastsItsLength" {
++    provide { std.sys.Host } {
++        gemrb.testkit.world.with_demo_game() { mut world, files =>
++            provide { gemrb.res.Live(files), std.Log.Null, Effects.Off, Scripts.Off, Noted(false) } {
++                let now = started(mut world)
++                let length: u64 = 12
++                world.fade_from_black(length)
++                assert world.game.timer.is_fading()
++
++                let elapsed = run_until_idle(mut world, mut now)
++                assert !world.game.timer.is_fading()
++                assert elapsed >= (length - 1) * INTERVAL
++            }
++        }?
++    }
++}
++
++test "GlobalTimerTest.FadeToThenFromColor" {
++    provide { std.sys.Host } {
++        gemrb.testkit.world.with_demo_game() { mut world, files =>
++            provide { gemrb.res.Live(files), std.Log.Null, Effects.Off, Scripts.Off, Noted(false) } {
++                let now = started(mut world)
++                world.fade_to_black(6)
++                let _ = run_until_idle(mut world, mut now)
++                assert !world.game.timer.is_fading()
++
++                world.fade_from_black(6)
++                assert world.game.timer.is_fading()
++                let _ = run_until_idle(mut world, mut now)
++                assert !world.game.timer.is_fading()
++            }
++        }?
++    }
++}
++
++/// Pauses longer than the whole fade must end it, not leave it running for ever. The second one is longer than the first, as the one
++/// that used to wrap the counter around.
++test "GlobalTimerTest.FadeFromColorSurvivesHitches" {
++    provide { std.sys.Host } {
++        gemrb.testkit.world.with_demo_game() { mut world, files =>
++            provide { gemrb.res.Live(files), std.Log.Null, Effects.Off, Scripts.Off, Noted(false) } {
++                let now = started(mut world)
++                let length: u64 = 3
++                world.fade_from_black(length)
++
++                now += (length + 2) * INTERVAL
++                let _ = world.update_timer(now)
++                now += 2 * (length + 2) * INTERVAL
++                let _ = world.update_timer(now)
++
++                let _ = run_until_idle(mut world, mut now)
++                assert !world.game.timer.is_fading()
++            }
++        }?
++    }
++}
++
++test "GlobalTimerTest.FadeToColorSurvivesHitches" {
++    provide { std.sys.Host } {
++        gemrb.testkit.world.with_demo_game() { mut world, files =>
++            provide { gemrb.res.Live(files), std.Log.Null, Effects.Off, Scripts.Off, Noted(false) } {
++                let now = started(mut world)
++                let length: u64 = 3
++                world.fade_to_black(length)
++
++                now += (length + 2) * INTERVAL
++                let _ = world.update_timer(now)
++                assert !world.game.timer.is_fading()
++            }
++        }?
++    }
++}
++
++/// A fade to a color with no fade from a color after it is undone after `fade_reset` steps.
++test "GlobalTimerTest.FadeToColorFallback" {
++    provide { std.sys.Host } {
++        gemrb.testkit.world.with_demo_game() { mut world, files =>
++            provide { gemrb.res.Live(files), std.Log.Null, Effects.Off, Scripts.Off, Noted(false) } {
++                let _ = started(mut world)
++                let reset = world.rules.time.fade_reset.to_u64()
++                assert reset > 1
++
++                let length: u64 = 3
++                world.fade_to_black(length)
++                assert world.game.timer.to_black_fallback == reset
++
++                // the fallback does not run down while the fade to a color is going
++                for _i in 0..length {
++                    world.step_fade(1)
++                    assert world.game.timer.to_black_fallback == reset
++                }
++                assert !world.game.timer.is_fading()
++
++                // then it counts down once per step and fires at 0
++                for _i in 1..reset { world.step_fade(1) }
++                assert world.game.timer.to_black_fallback == 1
++                world.step_fade(1)
++                assert world.game.timer.to_black_fallback == 0
++
++                // a fade from a color cancels it
++                world.fade_to_black(length)
++                world.fade_from_black(length)
++                assert world.game.timer.to_black_fallback == 0
++            }
++        }?
++    }
++}
++
++test "GlobalTimerTest.ScreenShakeLastsItsLength" {
++    provide { std.sys.Host } {
++        gemrb.testkit.world.with_demo_game() { mut world, files =>
++            provide { gemrb.res.Live(files), std.Log.Null, Effects.Off, Scripts.Off, Noted(false) } {
++                let now = started(mut world)
++                let origin = world.control.viewport.origin()
++
++                let length: i32 = 12
++                world.shake_screen(at(8, 8), length)
++                assert world.game.timer.is_viewport_moving()
++
++                let elapsed = run_until_idle(mut world, mut now)
++                assert !world.game.timer.is_viewport_moving()
++                assert elapsed >= (length - 1).to_u64() * INTERVAL
++                // the shake is relative to where the viewport was, so it ends back there
++                assert world.control.viewport.origin() == origin
++            }
++        }?
++    }
++}
++
++/// Scripts and the time of the game stop while fading and go on once the fade is over.
++test "GlobalTimerTest.GameTimeStopsWhileFading" {
++    provide { std.sys.Host } {
++        gemrb.testkit.world.with_demo_game() { mut world, files =>
++            provide { gemrb.res.Live(files), std.Log.Null, Effects.Off, Scripts.Off, Noted(false) } {
++                let now = started(mut world)
++                world.fade_from_black(30)
++
++                now += 2 * INTERVAL
++                assert !world.update_timer(now)
++                assert world.game.timer.is_fading()
++                let time = world.game.time
++
++                let _ = run_until_idle(mut world, mut now)
++                assert world.game.time == time + 1
++
++                now += 2 * INTERVAL
++                assert world.update_timer(now)
++                assert world.game.time == time + 2
++            }
++        }?
++    }
++}
++
++test "T592 a fade ends with its last tick" {
++    provide { std.sys.Host } {
++        gemrb.testkit.world.with_demo_game() { mut world, files =>
++            provide { gemrb.res.Live(files), std.Log.Null, Effects.Off, Scripts.Off, Noted(false) } {
++                for to_black in [true, false] {
++                    world.game.timer = GlobalTimer {}
++                    let now = started(mut world)
++                    if to_black { world.fade_to_black(12) } else { world.fade_from_black(12) }
++                    for tick in 1i32..13 {
++                        // less than a tick changes nothing
++                        assert !world.update_timer(now + INTERVAL - 1)
++                        now += INTERVAL
++                        assert world.update_timer(now) == (tick == 12)
++                        assert world.game.timer.is_fading() == (tick != 12)
++                    }
++                }
++            }
++        }?
++    }
++}
++
++/// The view moves by at most the shake in each direction while it lasts.
++test "T592 a shake moves the view" {
++    provide { std.sys.Host } {
++        gemrb.testkit.world.with_demo_game() { mut world, files =>
++            provide { gemrb.res.Live(files), std.Log.Null, Effects.Off, Scripts.Off, Noted(false) } {
++                let now = started(mut world)
++                world.shake_screen(at(8, 3), 12)
++                let places: Set<gemrb.geom.Point> = Set.new()
++                let (wide, high) = (0i32, 0i32)
++                let ticks: u64 = 0
++                while world.game.timer.is_viewport_moving() && ticks < 50 {
++                    now += INTERVAL
++                    let _ = world.update_timer(now)
++                    let place = world.control.viewport.origin()
++                    wide = std.num.max(wide, std.num.max(place.x - 100, 100 - place.x))
++                    high = std.num.max(high, std.num.max(place.y - 100, 100 - place.y))
++                    places.insert(place)
++                    ticks += 1
++                }
++                assert ticks == 13 && wide <= 8 && high <= 3 && places.len() > 3
++            }
++        }?
++    }
++}
+--- /dev/null
++++ b/blood/world/world_map_tests.blood
+@@ -0,0 +1,276 @@
++// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++namespace gemrb.world
++
++/// The world map of a saved game of the tests.
++priv const SAVED_MAP: str = "gemrb/tests/resources/saves/0 - bg1/worldmap.wmp"
++
++priv fn statuses(world: World) -> str {
++    std.text.join([hex_text(world.map_area_status(0, i)) for i in 0..world.maps[0].data.areas.len()], ",")
++}
++
++priv fn number_or_none(number: Option<u64>) -> str { if number is .Some(n) { "$n" } else { "-1" } }
++
++/// The ways of C++ that never end: the first area with a link is not the one that the link was taken from.
++priv fn is_endless(world: World, area: u64) -> bool {
++    let steps: u64 = 0
++    let place = area
++    while world.maps[0].reached_by[place] is .Some(link) {
++        if steps > world.maps[0].data.areas.len() { return true }
++        let .Some(owner) = world.maps[0].data.first_owner(link) else { return true }
++        place = owner
++        steps += 1
++    }
++    false
++}
++
++priv fn gemrb.formats.MapArea.has_link(area: gemrb.formats.MapArea, link: u64) -> bool {
++    [0u64, 1, 2, 3].any { d => link >= area.first_link[d].to_u64() && link < (area.first_link[d] + area.link_count[d]).to_u64() }
++}
++
++/// WhoseLinkAmI
++priv fn gemrb.formats.WorldMap.first_owner(map: gemrb.formats.WorldMap, link: u64) -> Option<u64> {
++    map.areas.find_index { area =>
++        area.has_link(link)
++    }
++}
++
++/// WorldMapLines of WorldVectors.h, for the first map of the world.
++priv fn world_map_lines(mut v: gemrb.testkit.Vectors, mut world: World, mut inputs: gemrb.testkit.Inputs, mut rng_state: gemrb.rng.Rng) needs { std.Log, gemrb.res.Resources } {
++    let count = world.maps[0].data.areas.len()
++    v.line("areas $count links ${world.maps[0].data.links.len()}")
++    for from in 0..std.num.min(count, 12) {
++        for (number, side) in [(255i32, Option<Edge>.None), (0, .Some(Edge.North)), (1, .Some(Edge.West)), (2, .Some(Edge.South)), (3, .Some(Edge.East))] {
++            let name = world.maps[0].data.areas[from].name
++            let answer = if world.measure_map(0, name, side) { 0i32 } else { -1i32 }
++            let ways: Vec<str> = []
++            if side.is_some() {
++                for to in 0..count {
++                    let distance = world.maps[0].distance_to(world.maps[0].data.areas[to].name)
++                    let shown = if distance is .Some(d) { d.to_i64() } else { -1i64 }
++                    ways.push("$shown:${number_or_none(world.maps[0].reached_by[to])}")
++                }
++            }
++            v.line("from ${res_text(name)} $number answer $answer ${list_or_dash(ways, ",")} status ${statuses(world)}")
++            if side.is_none() { continue }
++            let to = inputs.pick(0, count.to_i32() - 1).to_u64()
++            if is_endless(world, to) {
++                v.line("to $to endless")
++                continue
++            }
++            let target = world.maps[0].data.areas[to].name
++            let travel = world.travel_map(0, target)
++            let found: Option<u64> = if travel is .Some(t) { .Some(t.link) } else { .None }
++            let encounter = if travel is .Some(t) { t.encounter } else { false }
++            let direct = world.map_link(0, name, target)
++            let draws = draws_after(mut rng_state, world.rng)
++            v.line("to $to link ${number_or_none(found)} direct ${number_or_none(direct)} encounter ${bit(encounter)} draws $draws")
++            if !encounter || inputs.pick(0, 1) == 0 { continue }
++            if found is .Some(link) {
++                world.add_encounter_area(0, resource("ENCOUNT"), link)
++                let areas = world.maps[0].data.areas.len()
++                let last = world.maps[0].data.areas[areas - 1]
++                v.line("encounter area ${res_text(last.name)} ${point_text(last.position)} areas $areas links ${world.maps[0].data.links.len()}")
++                world.remove_encounter_area(0)
++                v.line("cleared areas ${world.maps[0].data.areas.len()} links ${world.maps[0].data.links.len()}")
++            }
++        }
++    }
++    let answer = if world.measure_map(0, resource("NOWHERE"), .Some(.North)) { 0i32 } else { -1i32 }
++    let unknown = if world.maps[0].distance_to(resource("NOWHERE")) is .Some(d) { d.to_i64() } else { -1i64 }
++    v.line("unknown answer $answer distance $unknown")
++    for name in ["NOWHERE", "ar0100", "A3"] {
++        let near = if world.maps[0].nearest_area(resource(name)) is .Some(i) { res_text(world.maps[0].data.areas[i].name) } else { "-" }
++        v.line("area $name ${number_or_none(world.map_area_named(0, resource(name)))} nearest $near")
++    }
++    for bits in 0u32..16 {
++        let name = world.maps[0].data.areas[bits.to_u64() % count].name
++        world.change_map_area(0, name, bits, (bits % 5).to_i32())
++    }
++    v.line("changed ${statuses(world)}")
++}
++
++/// The random numbers that were taken since the last call, which `before` stands for.
++priv fn draws_after(mut before: gemrb.rng.Rng, now: gemrb.rng.Rng) -> u64 {
++    let wanted = now.clone()
++    let next = [wanted.next(), wanted.next()]
++    let count: u64 = 0
++    while count < 1000 {
++        let ahead = before.clone()
++        if ahead.next() == next[0] && ahead.next() == next[1] { return count }
++        let _ = before.next()
++        count += 1
++    }
++    count
++}
++
++test "T596 world maps of files" {
++    provide { std.sys.Host } {
++        gemrb.testkit.world.with_demo_game() { mut world, files =>
++            provide { gemrb.res.Live(files), std.Log.Null } {
++                for (section, path) in [
++                    ("two.wmp", gemrb.testkit.fixture_path("formats/wmp/two.wmp")), ("demo", "demo/override/worldmap.wmp"),
++                    ("saved game of bg1", SAVED_MAP),
++                ] {
++                    let v = gemrb.testkit.Vectors.new(60)
++                    let inputs = gemrb.testkit.Inputs.new(596)
++                    world.rng = gemrb.rng.Rng.new(596)
++                    let state = world.rng.clone()
++                    for map in gemrb.formats.read_world_maps(gemrb.streams.Reader.new(std.sys.Fs.read(path)?))? {
++                        world.maps = [LiveWorldMap.new(map.clone())]
++                        world_map_lines(mut v, mut world, mut inputs, mut state)
++                    }
++                    v.assert_equal("world.txt", "world map $section")?
++                }
++            }
++        }?
++    }
++}
++
++/// The first way of each map that C++ never ends is the one in the vectors: several areas share a link there, and C++ takes the first of
++/// them for the one that it came from. Here every way has an end: without encounters it is the link into the target, and where every
++/// link has one it is a link of the area where the way begins.
++test "T596 the way back to an encounter ends (D833)" {
++    provide { std.sys.Host } {
++        gemrb.testkit.world.with_demo_game() { mut world, files =>
++            provide { gemrb.res.Live(files), std.Log.Null } {
++                let endless: Vec<str> = []
++                let maps = gemrb.formats.read_world_maps(gemrb.streams.Reader.new(std.sys.Fs.read(gemrb.testkit.fixture_path("formats/wmp/two.wmp"))?))?
++                for m in 0..maps.len() {
++                    world.maps = [LiveWorldMap.new(maps[m].clone())]
++                    let shown = false
++                    for from in 0..maps[m].areas.len() {
++                        // all ways from the first area that has such a one
++                        if shown { break }
++                        for (number, side) in [(0i32, Edge.North), (1, Edge.West), (2, Edge.South), (3, Edge.East)] {
++                            assert world.measure_map(0, maps[m].areas[from].name, .Some(side))
++                            for to in 0..maps[m].areas.len() {
++                                if !is_endless(world, to) { continue }
++                                if !shown { endless.push("map $m from $from $number to $to endless") }
++                                shown = true
++                                let last = world.maps[0].reached_by[to].get()?
++                                for link in mut world.maps[0].data.links { link.encounter_chance = 0 }
++                                assert world.travel_map(0, maps[m].areas[to].name) == .Some(MapTravel { link: last, encounter: false })
++                                for link in mut world.maps[0].data.links { link.encounter_chance = 100 }
++                                let first = world.travel_map(0, maps[m].areas[to].name).get()?
++                                let start = maps[m].areas[from]
++                                assert first.encounter && start.has_link(first.link)
++                            }
++                        }
++                    }
++                }
++                assert endless == gemrb.testkit.section_lines("known_differences_world.txt", "the way back to an encounter (D833)")?
++            }
++        }?
++    }
++}
++
++test "T596 random world maps" {
++    provide { std.sys.Host } {
++        gemrb.testkit.world.with_demo_game() { mut world, files =>
++            provide { gemrb.res.Live(files), std.Log.Null } {
++                let v = gemrb.testkit.Vectors.new(100)
++                let inputs = gemrb.testkit.Inputs.new(5960)
++                world.rng = gemrb.rng.Rng.new(5960)
++                let state = world.rng.clone()
++                for n in 0i32..40 {
++                    world.maps = [LiveWorldMap.new(random_map(mut inputs))]
++                    v.line("map $n")
++                    world_map_lines(mut v, mut world, mut inputs, mut state)
++                }
++                v.assert_equal("world.txt", "world maps")?
++            }
++        }?
++    }
++}
++
++/// The inputs of RandomWorldMaps in WorldVectors.h.
++priv fn random_map(mut inputs: gemrb.testkit.Inputs) -> gemrb.formats.WorldMap {
++    let map = gemrb.formats.WorldMap {}
++    let areas = inputs.pick(2, 14)
++    for i in 0..areas {
++        let status = inputs.pick(0, 15).to_u32()
++        if inputs.pick(0, 3) != 0 { status |= WMP_ENTRY_VISIBLE | WMP_ENTRY_ACCESSIBLE }
++        let x = inputs.pick(0, 900)
++        let area = gemrb.formats.MapArea { name: resource("A$i"), area: resource("A$i"), status, position: at(x, inputs.pick(0, 900)) }
++        for _side in 0i32..4 {
++            area.first_link.push(map.links.len().to_u32())
++            let links = inputs.pick(0, 2)
++            area.link_count.push(links.to_u32())
++            for _link in 0..links {
++                let link = gemrb.formats.MapLink { area: inputs.pick(0, areas - 1).to_u32() }
++                link.distance = inputs.pick(0, 20).to_u32()
++                link.directions = inputs.pick(0, 15).to_u32()
++                link.encounter_chance = inputs.pick(0, 3).to_u32() * 40
++                map.links.push(link)
++            }
++        }
++        map.areas.push(area)
++    }
++    map
++}
++
++/// Areas in a row, each with links to its neighbours in the east.
++priv fn row_of_areas(names: [str], status: u32) -> LiveWorldMap {
++    let map = gemrb.formats.WorldMap {}
++    for i in 0..names.len() {
++        let links = map.links.len().to_u32()
++        let count: u32 = if i + 1 < names.len() { 1 } else { 0 }
++        map.areas.push(gemrb.formats.MapArea {
++            name: resource(names[i]), area: resource(names[i]), status, first_link: Vec.filled(4, links), link_count: [0, 0, 0, count],
++        })
++        if count != 0 { map.links.push(gemrb.formats.MapLink { area: i.to_u32() + 1, distance: 3 }) }
++    }
++    LiveWorldMap.new(map)
++}
++
++test "T596 areas that variables open" {
++    provide { std.sys.Host, std.Log.Null } {
++        let t = std.r#test.TempDir.with_prefix("gemrb")?
++        defer std.r#test.TempDir.close_quiet(move t)
++        std.sys.Fs.write(t.join("worlde.2da")?, std.bytes.of_str("2DA V1.0\n0\n VARIABLE AREA\n0 OPENED AR0300\n1 SHUT AR0400\n"))?
++        provide { gemrb.res.Live(game_files("bg2", t.path())?) } {
++            let world = new_world(596)
++            world.maps = [row_of_areas(["AR0100", "AR0300", "AR0400"], 0)]
++            world.game.core.locals.insert(variable("OPENED"), 1)
++            world.game.core.locals.insert(variable("SHUT"), 0)
++            assert world.measure_map(0, resource("AR0100"), .Some(.East))
++            assert [world.map_area_status(0, i) for i in 0u64..3] == [
++                WMP_ENTRY_VISIBLE | WMP_ENTRY_ACCESSIBLE | WMP_ENTRY_VISITED, WMP_ENTRY_VISIBLE | WMP_ENTRY_ADJACENT | WMP_ENTRY_ACCESSIBLE, 0,
++            ]
++            // a link has the length 4 for each unit
++            assert world.maps[0].distance_to(resource("AR0300")) == .Some(12) && world.maps[0].distance_to(resource("AR0400")) == .None
++        }
++    }
++}
++
++test "T596 an unknown area" {
++    provide { std.sys.Host, std.Log.Null } {
++        let files = game_files("bg2")?
++        provide { gemrb.res.Live(files) } {
++            let world = new_world(596)
++            world.maps = [row_of_areas(["AR0100", "AR0300"], 5)]
++            assert !world.measure_map(0, resource("AR9999"), .Some(.East)) && world.maps[0].distance_to(resource("AR9999")) == .None
++            assert world.travel_map(0, resource("AR9999")) == .None && world.map_link(0, resource("AR9999"), resource("AR0100")) == .None
++            assert world.maps[0].nearest_area(resource("AR0350")) == .Some(1)
++        }
++    }
++}
++
++test "T596 a shared link keeps the route that reached it (D833)" {
++    provide { std.sys.Host } {
++        gemrb.testkit.world.with_demo_game() { mut world, files =>
++            provide { gemrb.res.Live(files), std.Log.Null } {
++                let map = row_of_areas(["OTHER", "START", "MIDDLE", "END"], WMP_ENTRY_VISIBLE | WMP_ENTRY_ACCESSIBLE)
++                // OTHER also owns the last link, but only START to MIDDLE has an encounter.
++                map.data.areas[0].first_link[3] = 2
++                map.data.links[1].encounter_chance = 100
++                world.maps = [map]
++                assert world.measure_map(0, resource("START"), .Some(.East))
++                assert world.travel_map(0, resource("END")) == .Some(MapTravel { link: 1, encounter: true })
++            }
++        }?
++    }
++}

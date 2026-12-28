@@ -2348,8 +2348,12 @@ static void Calendars(VectorFile& file)
 			for (std::string days; lengths >> days; ++row) text += fmt::format("M{} {} {}\n", row, days, 700 + row);
 		}
 		WriteAll(dir + "/months.2da", text);
-		if (!gamedata->AddSource(dir, "months", PLUGIN_RESOURCE_DIRECTORY, RM_REPLACE_SAME_SOURCE)) Fail(__LINE__);
+		// GameData caches months by name even when its source changes.
+		auto source = std::make_unique<GameData>();
+		gamedata.swap(source);
+		if (!gamedata->AddSource(dir, "months", PLUGIN_RESOURCE_DIRECTORY)) Fail(__LINE__);
 		const Calendar calendar;
+		gamedata.swap(source);
 		Section s(file, "calendar " + table.first, 40);
 		for (int day = 0; day < 800; ++day) {
 			auto& tokens = core->GetTokenDictionary();

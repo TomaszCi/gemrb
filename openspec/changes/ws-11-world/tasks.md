@@ -13,7 +13,8 @@ The files of each stage are in `design.md`. Which stages may run at the same tim
 - [x] 2.2 Stage 2, 11c: search map, path finder, requests (T567 to T573)
 - [ ] 2.3 Stage 3, 11b: areas, fog, animations, `with_demo_game` (T574 to T581, T8, T621, T622)
 - [ ] 2.4 Stage 4, 11d: scriptables, movement, doors, containers, regions (T582 to T589), and the locked door of T563
-- [ ] 2.5 Stage 5, 11g: game, party, time, world map, spawns (T590 to T597)
+- [x] 2.5.1 Stage 5 tests (T590 to T597). All 44 passed against a temporary port, including the nine ported GoogleTests. Apply `.e2e-first/ws-11-world/stage5.patch` in the implementation copy.
+- [ ] 2.5.2 Stage 5, 11g: implement game, party, time, world map and spawns. Merge the tests with the implementation after the checks pass. Stage 6 covers loading creatures from files for T590, T591 and T597.
 - [ ] 2.6 Stage 6, 11e: stats of actors (T598 to T600)
 - [ ] 2.7 Stage 7, 11e: combat, damage and death (T601 to T603)
 - [ ] 2.8 Stage 8, 11e: state, skills, levels and sounds of actors (T604 to T606, T585 with live creatures)
