@@ -1,0 +1,678 @@
+diff --git a/blood/world/door.blood b/blood/world/door.blood
+new file mode 100644
+index 0000000..3954f8e
+--- /dev/null
++++ b/blood/world/door.blood
+@@ -0,0 +1,155 @@
++/// throwaway port of Door.cpp
++namespace gemrb.world
++
++pub const DOOR_LOCKED: u32 = 2
++pub const DOOR_BROKEN: u32 = 16
++pub const DOOR_FOUND: u32 = 256
++pub const DOOR_KEY: u32 = 1024
++pub const DOOR_SLIDE: u32 = 2048
++pub const DOOR_LOCKEDINFOTEXT: u32 = 0x8000
++
++/// By the numbers of C++.
++@derive(Copy, Eq, Show)
++pub enum TargetMode { None, Talk, Attack, Cast, Defend, Pick }
++
++fn World.modify_door(mut world: World, id: DoorId, f: |mut Door| -> ()) {
++    if world.find_area(id.area) is .Some(n) { for d in mut world.areas[n].doors { if d.core.id == id.id { (f)(mut d) } } }
++}
++pub fn Door.is_visible(door: Door) -> bool { (door.flags & DOOR_SECRET == 0 || door.flags & DOOR_FOUND != 0) && door.flags & DOOR_HIDDEN == 0 }
++
++/// JumpActors
++pub fn World.jump_actors(mut world: World, area: AreaId, jump: bool) {
++    let .Some(map) = world.area(area) else { return }
++    for id in map.actors.clone() {
++        let .Some(a) = world.actor(id) else { continue }
++        let marks = a.modified[gemrb.ie.IE_DONOTJUMP.to_u64()]
++        if marks & 4 == 0 { continue }
++        if jump && marks & 3 == 0 {
++            world.clear_mark_of(id)
++            let .Some(n) = world.find_area(area) else { return }
++            let .Some(b) = world.actor(id) else { continue }
++            let to = world.areas[n].terrain.adjust_position(b.core.position.to_tile(), mut world.rng).center()
++            let _ = world.modify_actor(id) { mut a =>
++                a.core.position = to
++                a.motion.old_position = to
++                a.motion.bumped = false
++            }
++        }
++        let _ = world.modify_actor(id) { mut a =>
++            a.base[gemrb.ie.IE_DONOTJUMP.to_u64()] = 0
++            a.modified[gemrb.ie.IE_DONOTJUMP.to_u64()] = 0
++        }
++    }
++}
++fn World.door_hits_actors(mut world: World, id: DoorId, open: bool) -> bool {
++    let .Some(door) = world.door(id) else { return false }
++    let slides = door.flags & DOOR_SLIDE != 0
++    let blocked = false
++    for cell in (if open { door.open_cells.clone() } else { door.closed_cells.clone() }) {
++        let .Some(map) = world.area(id.area) else { return false }
++        if map.terrain.flags(gemrb.geom.Tile { x: cell.x, y: cell.y }) & PathMapFlags.ACTOR == 0 { continue }
++        for who in world.actors_in(id.area, gemrb.geom.Region.new(cell.x * 16, cell.y * 12, 16, 12), GA_NO_DEAD | GA_NO_UNSCHEDULED) {
++            let .Some(a) = world.actor(who) else { continue }
++            if a.base[gemrb.ie.IE_DONOTJUMP.to_u64()] != 0 { continue }
++            let _ = world.modify_actor(who) { mut a =>
++                a.base[gemrb.ie.IE_DONOTJUMP.to_u64()] = 4
++                a.modified[gemrb.ie.IE_DONOTJUMP.to_u64()] = 4
++            }
++            blocked = true
++        }
++    }
++    blocked && !slides
++}
++fn World.door_sound(mut world: World, id: DoorId, name: gemrb.strings.ResRef) {
++    let .Some(door) = world.door(id) else { return }
++    if name.is_empty() { return }
++    world.report(.Sound(Sound { name, preset: .Spatial, channel: "ACTIONS", place: .Some(door.open_points[0]) }))
++}
++pub fn World.set_door_locked(mut world: World, id: DoorId, locked: bool, sound: bool) {
++    let .Some(door) = world.door(id) else { return }
++    if (door.flags & DOOR_LOCKED != 0) == locked { return }
++    let name = if locked { door.lock_sound } else { door.unlock_sound }
++    world.modify_door(id) { mut d => d.flags ^= DOOR_LOCKED }
++    if locked && world.rules.has(gemrb.ie.GFFlags.REVERSE_DOOR) { world.set_door_open(id, false, sound) }
++    if sound { world.door_sound(id, name) }
++}
++pub fn World.set_door_open(mut world: World, id: DoorId, open: bool, sound: bool, opener: u32 = 0, triggers: bool = true) {
++    if sound {
++        if world.door_hits_actors(id, open) && !open {
++            world.jump_actors(id.area, false)
++            return
++        }
++        world.jump_actors(id.area, true)
++    }
++    let .Some(door) = world.door(id) else { return }
++    let trapped = door.trap.trapped != 0
++    let ticks = door.core.ticks
++    let name = if open { door.open_sound } else { door.close_sound }
++    if triggers {
++        let trigger: u16 = if open { if trapped { 0x52 } else { 0x9d } } else if trapped { 0x53 } else { 0x9e }
++        world.add_trigger(.Door(id), TriggerEntry { id: trigger, parameter1: opener })
++    }
++    if open && !world.rules.has(gemrb.ie.GFFlags.REVERSE_DOOR) && !world.rules.has(gemrb.ie.GFFlags.RULES_3ED) && ticks > 0 { world.set_door_locked(id, false, sound) }
++    if sound { world.door_sound(id, name) }
++    world.place_door(id, open)
++}
++pub fn World.unlock_door(mut world: World, id: DoorId, actor: ActorId) -> bool {
++    let .Some(door) = world.door(id) else { return false }
++    if door.flags & DOOR_LOCKED == 0 { return true }
++    world.has_key(.Door(id), actor, !world.rules.has(gemrb.ie.GFFlags.REVERSE_DOOR) && door.flags & DOOR_KEY != 0)
++}
++pub fn World.detect_secret_door(mut world: World, id: DoorId, skill: i32, actor: ActorId) {
++    let .Some(door) = world.door(id) else { return }
++    if door.flags & DOOR_SECRET == 0 || door.is_visible() || skill <= door.discovery.to_i32() { return }
++    world.modify_door(id) { mut d => d.flags |= DOOR_FOUND }
++    world.default_sound(DS_FOUNDSECRET)
++    let ee = world.rules.has(gemrb.ie.GFFlags.HAS_EE_EFFECTS)
++    world.add_trigger(.Door(id), if ee { TriggerEntry { id: 0x100, parameter1: id.id } } else { TriggerEntry { id: 0x54, parameter1: actor.id } })
++}
++pub fn World.pick_door_lock(mut world: World, id: DoorId, actor: ActorId) {
++    let .Some(door) = world.door(id) else { return }
++    if world.pick_lock(.Door(id), actor, door.lock_difficulty, door.locked_text, 67) { world.set_door_locked(id, false, true) }
++}
++pub fn World.bash_door(mut world: World, id: DoorId, actor: ActorId) {
++    let .Some(door) = world.door(id) else { return }
++    if !world.bash_lock(.Door(id), actor, door.lock_difficulty, 89) { return }
++    world.tell(88, FT_ANY, .Actor(actor), .Actor(actor), "GOT_XP")
++    world.set_door_locked(id, false, true)
++    world.modify_door(id) { mut d => d.flags |= DOOR_BROKEN }
++}
++pub fn World.door_cursor(world: World, id: DoorId, mode: TargetMode, last: i32) -> i32 {
++    let .Some(door) = world.door(id) else { return last }
++    if !door.is_visible() {
++        if mode != .None { return last | 128 }
++        let .Some(map) = world.area(id.area) else { return last }
++        return map.cursor_at(door.core.position)
++    }
++    if mode == .Pick {
++        if world.sees_trap(.Door(id)) { return gemrb.ie.IE_CURSOR_TRAP.to_i32() }
++        if door.flags & DOOR_LOCKED != 0 { return gemrb.ie.IE_CURSOR_LOCK.to_i32() }
++        return (gemrb.ie.IE_CURSOR_STEALTH | 128).to_i32()
++    }
++    door.trap.cursor.to_i32()
++}
++pub fn Door.nearest_point(door: Door, p: gemrb.geom.Point) -> gemrb.geom.Point {
++    if gemrb.geom.distance(door.open_points[0], p) > gemrb.geom.distance(door.open_points[1], p) { door.open_points[1] } else { door.open_points[0] }
++}
++/// ToggleDoor without the walk
++pub fn World.use_door(mut world: World, id: DoorId, actor: ActorId) -> bool {
++    let .Some(door) = world.door(id) else { return false }
++    let .Some(a) = world.actor(actor) else { return false }
++    let p = door.nearest_point(a.core.position)
++    let open = door.open
++    world.face(actor, p)
++    if !world.unlock_door(id, actor) {
++        let .Some(d) = world.door(id) else { return false }
++        if d.flags & DOOR_LOCKEDINFOTEXT != 0 && d.locked_text != NO_TEXT {
++            world.report(.Message(Message { text: .Reference(d.locked_text), color: world.rules.colors.get("LIGHT_GREY") }))
++        } else { world.tell(2, FT_MISC, .Door(id), .Actor(actor)) }
++        world.add_trigger(.Door(id), TriggerEntry { id: 0xaf, parameter1: actor.id })
++        world.default_sound(if open { 8 } else { 7 }, "ACTIONS", .Some(p))
++        return false
++    }
++    world.set_door_open(id, !open, true, actor.id)
++    true
++}
+diff --git a/blood/world/door_tests.blood b/blood/world/door_tests.blood
+new file mode 100644
+index 0000000..4df7ea1
+--- /dev/null
++++ b/blood/world/door_tests.blood
+@@ -0,0 +1,138 @@
++// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++namespace gemrb.world
++
++const MODES: [TargetMode; 6] = [.None, .Talk, .Attack, .Cast, .Defend, .Pick]
++
++priv fn box_outline(x: i32, y: i32, w: i32, h: i32) -> gemrb.geom.Polygon fails { gemrb.geom.InvalidPolygon } {
++    gemrb.geom.Polygon.new([at(x, y), at(x + w, y), at(x + w, y + h), at(x, y + h)])?
++}
++
++/// A door as those of WorldVectors.h, which is 60 pixels wide if it is open and 60 pixels high if it is closed.
++priv fn new_door(mut world: World, area: AreaId, name: str, x: i32, flags: u32) -> DoorId fails { NotFound, gemrb.geom.InvalidPolygon } {
++    let id = world.add_door(area, variable(name))?
++    let door = world.areas[0].doors.len() - 1
++    let open_outline = box_outline(x, 900, 60, 20)?
++    let closed_outline = box_outline(x, 900, 20, 60)?
++    for y in [900, 912, 924, 936, 948] {
++        for tile in [x, x + 16, x + 32, x + 48] {
++            let cell = at(tile / 16, y / 12)
++            if y < 920 { world.areas[0].doors[door].open_cells.push(cell) }
++            if tile < x + 20 { world.areas[0].doors[door].closed_cells.push(cell) }
++        }
++    }
++    world.areas[0].doors[door].open_outline = .Some(open_outline)
++    world.areas[0].doors[door].closed_outline = .Some(closed_outline)
++    world.areas[0].doors[door].open_points = [at(x - 30, 910), at(x + 90, 910)]
++    world.areas[0].doors[door].open_sound = resource("OPEN")
++    world.areas[0].doors[door].close_sound = resource("CLOSE")
++    world.areas[0].doors[door].lock_sound = resource("LOCK")
++    world.areas[0].doors[door].unlock_sound = resource("UNLOCK")
++    world.areas[0].doors[door].core.ticks = 1
++    world.areas[0].doors[door].flags = flags
++    world.place_door(id, (flags & 1 != 0) != world.rules.has(gemrb.ie.GFFlags.REVERSE_DOOR))
++    let _ = world.take_events()
++    id
++}
++
++/// All steps of WorldVectors.h with four doors.
++priv fn door_steps(mut world: World, area: AreaId, game: str, seed: u64) needs { std.sys.Fs, std.test.Asserts } fails {
++    std.sys.IoError
++    std.Malformed
++    NotFound
++    gemrb.geom.InvalidPolygon
++} {
++    // C++ has not read the colors there
++    world.rules.colors = gemrb.formats.Colors.new()
++    world.control.feedback = 0xffff
++    // the first door has the number 15 in the demo and 12 in the other games, which load no actors
++    let base = world.next_id + 1 - (if game == "demo" { 15 } else { 12 })
++    let inputs = gemrb.testkit.Inputs.new(seed)
++    let doors: Vec<DoorId> = []
++    let first = world.areas[0].doors.len()
++    for i in 0..4 {
++        let flags = inputs.pick(0, 0x3fff).to_u32()
++        let id = new_door(mut world, area, "door$i", 400 + 200 * i.to_i32(), flags)?
++        let place = first + doors.len()
++        world.areas[0].doors[place].lock_difficulty = [0u32, 40, 80, 100][inputs.pick(0, 3).to_u64()]
++        world.areas[0].doors[place].discovery = inputs.pick(0, 60).to_u32()
++        draw_trap(mut inputs, mut world.areas[0].doors[place].trap, mut world.areas[0].doors[place].core)
++        doors.push(id)
++    }
++    let actors = three_actors(mut world, area, game)?
++    for id in actors { draw_skills(mut inputs, mut world, id) }
++    give_item(mut world, actors[1], "RUBY")
++    let _ = world.take_events()
++    world.rng = gemrb.rng.Rng.new(seed)
++    let before = world.rng.clone()
++    let v = gemrb.testkit.Vectors.new(60)
++    for n in 0..400 {
++        let number = inputs.pick(0, 3).to_u64()
++        let id = doors[number]
++        let who = actors[inputs.pick(0, 2).to_u64()]
++        let kind = inputs.pick(0, 11)
++        let answer = false
++        match kind {
++            0 | 1 | 2 => {
++                let open = inputs.pick(0, 1) != 0
++                let sound = inputs.pick(0, 1) != 0
++                world.set_door_open(id, open, sound, who.id, inputs.pick(0, 1) != 0)
++            }
++            3 => {
++                let locked = inputs.pick(0, 1) != 0
++                world.set_door_locked(id, locked, inputs.pick(0, 1) != 0)
++            }
++            4 => world.pick_door_lock(id, who),
++            5 => world.bash_door(id, who),
++            6 => answer = world.unlock_door(id, who),
++            7 => world.detect_secret_door(id, inputs.pick(0, 60), who),
++            8 => world.detect_trap(.Door(id), inputs.pick(0, 256), who),
++            9 => world.disarm_trap(.Door(id), who),
++            10 => {
++                let x = inputs.pick(-40, 40)
++                let y = inputs.pick(-40, 40)
++                let p = world.areas[0].doors[first + number].core.position
++                world.set_position(who, at(p.x + x, p.y + y), false)
++            }
++            _ => {
++                draw_skills(mut inputs, mut world, who)
++                draw_trap(mut inputs, mut world.areas[0].doors[first + number].trap, mut world.areas[0].doors[first + number].core)
++                if inputs.pick(0, 1) != 0 { world.areas[0].doors[first + number].flags ^= DOOR_LOCKED }
++            }
++        }
++        let places: Vec<str> = []
++        for actor in actors { if world.actor(actor) is .Some(a) { places.push(point_text(a.core.position)) } }
++        let cursors = ["${world.door_cursor(id, mode, 7)}" for mode in MODES]
++        let .Some(door) = world.door(id) else { fail NotFound {} }
++        let outline = if door.trap.outline is .Some(polygon) { region_text(polygon.bounds()) } else { "-" }
++        let state = "${hex_text(door.flags)} ${bit(door.open)} ${door.trap.trapped},${door.trap.detected} ${point_text(door.core.position)} [$outline]"
++        let shown = "${hash_text(world.areas[0].terrain.search)} ${std.text.join(places, ";")} ${std.text.join(cursors, ",")} ${bit(door.is_visible())}"
++        let triggers = triggers_text(world, .Door(id), base)
++        let drawn = draws(mut before, world.rng)
++        v.line("$n ${id_text(id.id, base)} ${id_text(who.id, base)} $kind ${bit(answer)} $state $shown $triggers draws $drawn${events_text(mut world, game)}")
++        world.clear_triggers(.Door(id))
++    }
++    v.assert_equal("world.txt", "doors in $game")?
++}
++
++test "T587 doors of the games" {
++    provide { std.sys.Host } {
++        gemrb.testkit.world.with_demo_game() { mut _world, files =>
++            provide { gemrb.res.Live(files), std.Log.Null } {
++                let (world, area) = game_world("demo")?
++                door_steps(mut world, area, "demo", 587)?
++            }
++        }?
++        for (game, seed) in [("bg2", 5870u64), ("pst", 5871), ("iwd2", 5872)] {
++            provide { std.Log.Null } {
++                let files = game_files(game)?
++                provide { gemrb.res.Live(files) } {
++                    let (world, area) = game_world(game)?
++                    door_steps(mut world, area, game, seed)?
++                }
++            }
++        }
++    }
++}
+diff --git a/blood/world/events.blood b/blood/world/events.blood
+index d7831c8..38770cf 100644
+--- a/blood/world/events.blood
++++ b/blood/world/events.blood
+@@ -9,6 +9,7 @@ namespace gemrb.world
+ pub enum WorldEvent {
+     Message(Message)
+     Sound(Sound)
++    DefaultSound(DefaultSound)
+     StopSound(str)
+     Song(Song)
+     /// Bits `EF_*` of the parts to draw again.
+@@ -23,7 +24,7 @@ pub enum WorldEvent {
+ }
+
+ @derive(Eq)
+-pub enum MessageText { Reference(u32), Text(str) }
++pub enum MessageText { Reference(u32), Text(str), Constant(u32) }
+
+ @derive(Eq)
+ pub struct Token { pub name: str, pub value: str }
+@@ -64,3 +65,6 @@ pub struct Fade { pub to_black: u32 = 0, pub from_black: u32 = 0 }
+ /// Speed 0 jumps.
+ @derive(Copy, Eq, Show)
+ pub struct ViewportMove { pub goal: gemrb.geom.Point, pub speed: i32 = 0, pub center: bool = false }
++
++@derive(Eq)
++pub struct DefaultSound { pub index: u32, pub channel: str, pub place: Option<gemrb.geom.Point> = .None }
+diff --git a/blood/world/lock.blood b/blood/world/lock.blood
+new file mode 100644
+index 0000000..50f66d7
+--- /dev/null
++++ b/blood/world/lock.blood
+@@ -0,0 +1,222 @@
++/// throwaway port of Highlightable.cpp
++namespace gemrb.world
++
++pub const DS_FOUNDSECRET: u32 = 10
++pub const TRIGGER_ENTERED: u16 = 0x4c
++const FT_MISC: u32 = 32
++const FT_ANY: u32 = 0xffff
++const RESET: u32 = 4
++const DETECTABLE: u32 = 8
++
++/// DisplayMsgAtLocation
++pub fn World.tell(mut world: World, text: u32, kind: u32, owner: ScriptableRef, reader: ScriptableRef, color: str = "LIGHT_GREY") {
++    if world.control.feedback & kind == 0 { return }
++    if world.rules.has(gemrb.ie.GFFlags.ONSCREEN_TEXT) { return }
++    let speaker: Option<ScriptableRef> = if owner == reader { .Some(owner) } else { .None }
++    world.report(.Message(Message { text: .Constant(text), color: world.rules.colors.get(color), speaker }))
++}
++/// DisplayRollStringName
++fn World.tell_roll(mut world: World, text: u32, actor: ActorId, numbers: [i32]) {
++    if (world.control.options.get_cloned("EnableRollFeedback") ?? 0) == 0 { return }
++    let tokens = [Token { name: "$i", value: "${numbers[i]}" } for i in 0..numbers.len()]
++    world.report(.Message(Message { text: .Reference(text), color: world.rules.colors.get("LIGHT_GREY"), speaker: .Some(.Actor(actor)), tokens }))
++}
++fn World.default_sound(mut world: World, index: u32, channel: str = "HITS", place: Option<gemrb.geom.Point> = .None) {
++    world.report(.DefaultSound(DefaultSound { index, channel: channel.clone(), place }))
++}
++pub fn World.trap_of(world: World, who: ScriptableRef) -> Option<view Trapped> {
++    match who {
++        .Door(id) => { if world.door(id) is .Some(d) { return .Some(d.trap) } }
++        .Container(id) => { if world.container(id) is .Some(d) { return .Some(d.trap) } }
++        .Region(id) => { if world.region(id) is .Some(d) { return .Some(d.trap) } }
++        _ => {}
++    }
++    .None
++}
++fn World.modify_trap(mut world: World, who: ScriptableRef, f: |mut Trapped| -> ()) {
++    match who {
++        .Door(id) => { if world.find_area(id.area) is .Some(n) { for d in mut world.areas[n].doors { if d.core.id == id.id { (f)(mut d.trap) } } } }
++        .Container(id) => { if world.find_area(id.area) is .Some(n) { for d in mut world.areas[n].containers { if d.core.id == id.id { (f)(mut d.trap) } } } }
++        .Region(id) => { if world.find_area(id.area) is .Some(n) { for d in mut world.areas[n].regions { if d.core.id == id.id { (f)(mut d.trap) } } } }
++        _ => {}
++    }
++}
++/// (resets, can be detected)
++fn World.trap_kind(world: World, who: ScriptableRef) -> (bool, bool) {
++    match who {
++        .Door(id) => { if world.door(id) is .Some(d) { return (d.flags & RESET != 0, d.flags & DETECTABLE != 0 && d.trap.trapped != 0) } }
++        _ => {}
++    }
++    (false, false)
++}
++fn has_script(c: ScriptCore) -> bool { !c.scripts[0].is_empty() }
++
++pub fn World.trigger_trap(mut world: World, who: ScriptableRef, by: u32) -> bool {
++    let .Some(c) = world.core(who) else { return false }
++    let .Some(t) = world.trap_of(who) else { return false }
++    let box = if who is .Container(_) { true } else { false }
++    if t.trapped == 0 && !box { return false }
++    if !has_script(c) && t.sound.is_empty() { return false }
++    let own = c.id
++    let muck = c.name == gemrb.strings.VarName.new("muck")
++    let (resets, _) = world.trap_kind(who)
++    if resets { world.add_trigger(who, TriggerEntry { id: 0x55, parameter1: own }) } else if !box && (world.rules.has(gemrb.ie.GFFlags.RULES_3ED) || !muck) {
++        world.modify_trap(who) { mut t => t.trapped = 0 }
++    }
++    world.add_trigger(who, TriggerEntry { id: TRIGGER_ENTERED, parameter1: by })
++    world.add_trigger(who, TriggerEntry { id: 0x87, parameter1: by })
++    true
++}
++pub fn World.sees_trap(world: World, who: ScriptableRef, all: bool = false) -> bool {
++    let .Some(c) = world.core(who) else { return false }
++    let .Some(t) = world.trap_of(who) else { return false }
++    let (_, can) = world.trap_kind(who)
++    t.trapped != 0 && can && has_script(c) && (all || t.detected != 0)
++}
++pub fn World.set_trap_detected(mut world: World, who: ScriptableRef, detected: u16) {
++    let .Some(t) = world.trap_of(who) else { return }
++    if t.detected == detected { return }
++    world.modify_trap(who) { mut t => t.detected = detected }
++    if detected != 0 { world.default_sound(DS_FOUNDSECRET) }
++}
++fn World.bonus_of(world: World, id: ActorId, stat: u32) -> i32 { if world.actor(id) is .Some(a) { a.stat(stat).to_i32() / 2 - 5 } else { 0 } }
++fn World.skill_of(world: World, id: ActorId, stat: u32) -> i32 {
++    let .Some(a) = world.actor(id) else { return 0 }
++    for row in world.rules.skill_stats {
++        if row[0] != stat.to_i32() { continue }
++        if a.base[stat.to_u64()] == 0 && row[2] == 0 { return 0 }
++        let value = a.stat(stat).to_i32()
++        if row[1] != gemrb.ie.IE_DEX.to_i32() { value += world.bonus_of(id, row[1].to_u32()) }
++        return std.num.max(value, 0)
++    }
++    -1
++}
++pub fn World.detect_trap(mut world: World, who: ScriptableRef, skill: i32, actor: ActorId) {
++    let .Some(c) = world.core(who) else { return }
++    let .Some(t) = world.trap_of(who) else { return }
++    let (_, can) = world.trap_kind(who)
++    if !can || t.detected != 0 || !has_script(c) { return }
++    let used = if skill >= 100 && skill != 256 { 100 } else { skill }
++    let difficulty = t.detection.to_i32()
++    let check = used * 7
++    if world.rules.has(gemrb.ie.GFFlags.RULES_3ED) {
++        let bonus = world.bonus_of(actor, gemrb.ie.IE_INT)
++        world.tell_roll(39303, actor, [used - bonus, difficulty / 5, bonus])
++    } else { check = used / 2 + (if used / 2 < 1 { 0 } else { die(mut world.rng, 1, (used / 2).to_i64()) }) }
++    if check > difficulty {
++        world.set_trap_detected(who, 1)
++        world.add_trigger(who, TriggerEntry { id: 0x54, parameter1: actor.id })
++        world.tell(189, FT_ANY, .Actor(actor), .Actor(actor), "WHITE")
++    }
++}
++pub fn World.disarm_trap(mut world: World, who: ScriptableRef, actor: ActorId) {
++    let .Some(t) = world.trap_of(who) else { return }
++    let .Some(a) = world.actor(actor) else { return }
++    if t.trapped == 0 || t.detected == 0 { return }
++    let skill = a.stat(gemrb.ie.IE_TRAPS).to_i32()
++    let difficulty = t.removal.to_i32()
++    let bonus = 0
++    let roll = 0
++    let third = world.rules.has(gemrb.ie.GFFlags.RULES_3ED)
++    if third {
++        skill = world.skill_of(actor, gemrb.ie.IE_TRAPS)
++        roll = die(mut world.rng, 1, 20)
++        bonus = world.bonus_of(actor, gemrb.ie.IE_INT)
++        difficulty = if skill == 0 { 100 } else { difficulty / 7 + 10 }
++    } else {
++        roll = if skill / 2 < 1 { 0 } else { die(mut world.rng, 1, (skill / 2).to_i64()) }
++        skill /= 2
++    }
++    if skill + roll + bonus > difficulty {
++        world.add_trigger(who, TriggerEntry { id: 0x56, parameter1: actor.id })
++        world.modify_trap(who) { mut t => t.trapped = 0 }
++        if third { world.tell_roll(39266, actor, [roll, skill - bonus, bonus, difficulty]) }
++        world.tell(86, FT_ANY, .Actor(actor), .Actor(actor))
++        world.default_sound(13)
++    } else {
++        world.add_trigger(who, TriggerEntry { id: 0x5f, parameter1: actor.id })
++        if third { world.tell_roll(39266, actor, [roll, skill - bonus, bonus, difficulty]) }
++        world.tell(87, FT_ANY, .Actor(actor), .Actor(actor))
++        let _ = world.trigger_trap(who, actor.id)
++    }
++    let _ = world.modify_core(who) { mut c => c.flags |= IF_FORCEUPDATE }
++}
++/// Without the lock flag, which is that of doors and of containers.
++pub fn World.has_key(mut world: World, who: ScriptableRef, actor: ActorId, remove: bool) -> bool {
++    let .Some(t) = world.trap_of(who) else { return false }
++    let key = t.key
++    if key.is_empty() { return false }
++    let .Some(a) = world.actor(actor) else { return false }
++    let owners: Vec<ActorId> = if a.party_slot != 0 { world.game.party.clone() } else { [actor] }
++    for owner in owners {
++        let .Some(b) = world.actor(owner) else { continue }
++        let found: Option<u64> = .None
++        for i in 0..b.inventory.slots.len() { if b.inventory.slots[i] is .Some(x) { if x.item.name == key { found = .Some(i) } } }
++        if found is .Some(i) {
++            if remove { let _ = world.modify_actor(owner) { mut o => o.inventory.slots[i] = .None } }
++            return true
++        }
++    }
++    false
++}
++fn World.face(mut world: World, actor: ActorId, p: gemrb.geom.Point) {
++    let _ = world.modify_actor(actor) { mut a =>
++        a.motion.orientation = gemrb.geom.Orientation.facing(a.core.position, p)
++        a.motion.new_orientation = a.motion.orientation
++    }
++}
++fn World.bash_lock(mut world: World, who: ScriptableRef, actor: ActorId, difficulty: u32, fail_text: u32) -> bool {
++    let .Some(a) = world.actor(actor) else { return false }
++    let .Some(c) = world.core(who) else { return false }
++    let place = c.position
++    let (strength, extra, luck) = (a.stat(gemrb.ie.IE_STR).to_i32(), a.stat(gemrb.ie.IE_STREXTRA).to_i32(), a.stat(gemrb.ie.IE_LUCK).to_i32())
++    let third = world.rules.has(gemrb.ie.GFFlags.RULES_3ED)
++    let needed = difficulty.to_i32()
++    let roll = 0
++    let bonus = 0
++    if third {
++        bonus = world.bonus_of(actor, gemrb.ie.IE_STR)
++        roll = die(mut world.rng, 1, 20) + bonus
++        needed = needed / 6 + 9
++    } else {
++        bonus = world.rules.strength_bonus(2, strength, extra)
++        roll = std.num.clamp(die(mut world.rng, 1, 10) + luck, 1, 10) + bonus
++    }
++    world.face(actor, place)
++    if third { world.tell_roll(20460, actor, [roll, bonus, needed]) }
++    // a negative roll is a large one, as it is unsigned in C++
++    if (roll >= 0 && roll < needed) || difficulty == 100 {
++        world.tell(fail_text, FT_ANY, .Actor(actor), .Actor(actor), "GOT_XP")
++        return false
++    }
++    world.add_trigger(who, TriggerEntry { id: 0x57, parameter1: actor.id })
++    true
++}
++fn World.pick_lock(mut world: World, who: ScriptableRef, actor: ActorId, difficulty: u32, own_text: u32, fail_text: u32) -> bool {
++    let .Some(a) = world.actor(actor) else { return false }
++    let me: ScriptableRef = .Actor(actor)
++    if difficulty == 100 {
++        if own_text != 0 && own_text != NO_TEXT {
++            world.report(.Message(Message { text: .Reference(own_text), color: world.rules.colors.get("GOT_XP"), speaker: .Some(me) }))
++        } else { world.tell(fail_text, FT_ANY, me, me, "GOT_XP") }
++        return false
++    }
++    let stat = a.stat(gemrb.ie.IE_LOCKPICKING).to_i32()
++    if world.rules.has(gemrb.ie.GFFlags.RULES_3ED) {
++        if world.skill_of(actor, gemrb.ie.IE_LOCKPICKING) == 0 { stat = 0 } else {
++            stat *= 7
++            let bonus = world.bonus_of(actor, gemrb.ie.IE_DEX)
++            world.tell_roll(39301, actor, [stat - bonus, difficulty.to_i32(), bonus])
++        }
++    }
++    if stat < difficulty.to_i32() {
++        world.tell(72, FT_ANY, me, me, "GOT_XP")
++        world.add_trigger(who, TriggerEntry { id: 0x60, parameter1: actor.id })
++        world.default_sound(12)
++        return false
++    }
++    world.tell(71, FT_ANY, me, me)
++    world.default_sound(11)
++    world.add_trigger(who, TriggerEntry { id: 0x57, parameter1: actor.id })
++    true
++}
+diff --git a/blood/world/lock_tests.blood b/blood/world/lock_tests.blood
+new file mode 100644
+index 0000000..f8c769e
+--- /dev/null
++++ b/blood/world/lock_tests.blood
+@@ -0,0 +1,111 @@
++// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++namespace gemrb.world
++
++// Shared by the tests of doors, containers and regions. The texts and inputs are those of blood/e2e/WorldVectors.h.
++
++/// The area ar0100 in the rules of a game, with all of it explored.
++fn game_world(game: str) -> (World, AreaId) needs { std.Log, gemrb.res.Resources } fails { AreaError, NotFound } {
++    if game == "demo" { return explored_demo(1)? }
++    let world = new_world(1)
++    let area = world.load_area(resource("ar0100"))?
++    world.game.current = .Some(area)
++    for entry in mut world.areas[0].regions { entry.core.scripts = [resource(""); 8] }
++    world.areas[0].fill_explored(true)
++    (world, area)
++}
++
++/// Two protagons of the party and a rabbit who is not in it.
++fn three_actors(mut world: World, area: AreaId, game: str) -> Vec<ActorId> fails { NotFound } {
++    let actors: Vec<ActorId> = []
++    for i in 0u8..3 {
++        let kind: Creature = if i == 2 { .Rabbit } else { .Protagon }
++        let id = put_walker(mut world, area, kind, at(450 + 50 * i.to_i32(), 1000))?
++        // the creatures of these games are files of their own, whose loading takes a number more, and they have no luck
++        let own = game == "pst" || game == "iwd2"
++        if own { world.next_id += 1 }
++        let _ = world.modify_actor(id) { mut a =>
++            for (stat, protagon, rabbit) in [(gemrb.ie.IE_LUCK, 1u32, 3u32), (gemrb.ie.IE_INT, 11, 5), (gemrb.ie.IE_DEX, 10, 16)] {
++                let value = if own && stat == gemrb.ie.IE_LUCK { 0 } else if i == 2 { rabbit } else { protagon }
++                a.base[stat.to_u64()] = value
++                a.modified[stat.to_u64()] = value
++            }
++            if i < 2 { a.party_slot = i + 1 }
++        }
++        if i < 2 { world.game.party.push(id) }
++        actors.push(id)
++    }
++    actors
++}
++
++/// SetSkills of WorldVectors.h
++fn draw_skills(mut inputs: gemrb.testkit.Inputs, mut world: World, id: ActorId) {
++    let locks = (inputs.pick(0, 3) * 50).to_u32()
++    let traps = (inputs.pick(0, 3) * 50).to_u32()
++    let strength = inputs.pick(3, 25).to_u32()
++    set_skills(mut world, id, locks, traps, strength)
++}
++
++fn set_skills(mut world: World, id: ActorId, locks: u32, traps: u32, strength: u32) {
++    let _ = world.modify_actor(id) { mut a =>
++        for (stat, value) in [(gemrb.ie.IE_LOCKPICKING, locks), (gemrb.ie.IE_TRAPS, traps), (gemrb.ie.IE_STR, strength)] {
++            a.base[stat.to_u64()] = value
++            a.modified[stat.to_u64()] = value
++        }
++    }
++}
++
++/// SetTrap of WorldVectors.h
++fn draw_trap(mut inputs: gemrb.testkit.Inputs, mut trap: Trapped, mut core: ScriptCore) {
++    trap.trapped = inputs.pick(0, 1).to_u16()
++    trap.detected = inputs.pick(0, 1).to_u16()
++    trap.detection = inputs.pick(0, 100).to_u16()
++    trap.removal = inputs.pick(0, 100).to_u16()
++    trap.key = resource(if inputs.pick(0, 1) != 0 { "RUBY" } else { "" })
++    core.scripts[0] = resource(if inputs.pick(0, 3) != 0 { "AR0100" } else { "" })
++}
++
++fn give_item(mut world: World, id: ActorId, name: str) {
++    let _ = world.modify_actor(id) { mut a => a.inventory.slots.push(.Some(InventoryItem { item: gemrb.formats.CarriedItem { name: resource(name) } })) }
++}
++
++/// The colors and names of those who speak, which stage 6 loads.
++priv fn speaker_text(world: World, game: str, id: ActorId) -> (str, str) {
++    if game == "iwd2" { return ("C5A59EFF", "gwtiRfVKZApRzUZCTB") }
++    let is_rabbit = if world.actor(id) is .Some(a) { a.party_slot == 0 } else { false }
++    if is_rabbit { ("FFB389FF", "$109") } else { ("5593ACFF", "$1") }
++}
++
++/// Events of WorldVectors.h, which are taken: a sound shows the volume of its channel, and the bits to draw again come last.
++fn events_text(mut world: World, game: str) -> str {
++    let parts: Vec<str> = []
++    let bits: u32 = 0
++    let volume = { channel: str => if game == "demo" && channel == "ACTIONS" { 65 } else { 100 } }
++    for event in world.take_events() {
++        match event {
++            .Refresh(more) => bits |= more,
++            .Sound(sound) => {
++                let place = if sound.place is .Some(p) { " at ${point_text(p)},100" } else { "" }
++                parts.push("sound ${sound.name.to_str() ?? "?"} ${volume(sound.channel)}$place")
++            }
++            .DefaultSound(sound) => parts.push("default ${sound.index} ${volume(sound.channel)}"),
++            .Message(message) => {
++                let text = match message.text {
++                    .Constant(number) => "$H$number",
++                    .Reference(number) => "$$number",
++                    .Text(text) => text.clone(),
++                }
++                let color = gemrb.testkit.hex64(message.color.to_u64())[8..].to_upper()
++                if message.speaker is .Some(.Actor(id)) {
++                    let (own, name) = speaker_text(world, game, id)
++                    parts.push("markup [color=$own]$name - [/color][p][color=$color]$text[/color][/p]")
++                } else { parts.push("say $color $text") }
++            }
++            _ => parts.push("another event"),
++        }
++    }
++    if bits != 0 { parts.push("flags ${hex_text(bits)}") }
++    if parts.is_empty() { "" } else { " | ${std.text.join(parts, "; ")}" }
++}
