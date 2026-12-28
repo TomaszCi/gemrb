@@ -170,3 +170,103 @@ test "T581 objects at the same height" {
         }?
     }
 }
+
+/// SetPriority, GetNextActor and the branch for actors of DrawMap.
+test "T581 who is drawn, and who lies below the others" {
+    let standing: u8 = 7
+    let dying: u8 = 5
+    let lying: u8 = 9
+    let never: u32 = 0
+    let always: u32 = 0xFFFFFFFF
+    let active = IF_VISIBLE | IF_ACTIVE
+    // flags, stance, schedule, IE_DONOTJUMP, whether the place is explored and visible, and the answer:
+    // 0 not drawn, 1 first like all bodies, 2 at its height
+    for (flags, stance, schedule, jump, explored, visible, answer) in [
+        (active | IF_IDLE, lying, never, 0u32, true, true, 1i32), (active, lying, always, 0, true, true, 2), (active, lying, never, 0, true, true, 0),
+        (active | IF_IDLE, dying, always, 0, true, true, 2), (active, standing, always, 0, true, true, 2), (active, standing, never, 0, true, true, 0),
+        (IF_ACTIVE, standing, always, 0, true, true, 2),
+        (IF_VISIBLE, lying, never, 0, true, true, 1), (IF_VISIBLE, dying, never, 0, true, true, 1),
+        (IF_VISIBLE, standing, always, 0, true, true, 2), (IF_VISIBLE, standing, never, 0, true, true, 0),
+        // in the fog only birds and the dead, and only where the party has been
+        (active, standing, always, 0, true, false, 0), (IF_VISIBLE, lying, never, 0, true, false, 0), (IF_VISIBLE | IF_REALLYDIED, lying, never, 0, true, false, 1),
+        (active, standing, always, 3, true, false, 2), (active, standing, always, 1, true, false, 2), (active, standing, always, 2, true, false, 2),
+        (active, standing, always, 4, true, false, 0), (active, standing, never, 3, true, false, 0),
+        (active, standing, always, 3, false, false, 0), (IF_VISIBLE | IF_REALLYDIED, lying, never, 0, false, false, 0),
+    ] {
+        let world = World.new(Rules.new(), 581)
+        let area = open_area(mut world)
+        if !explored { world.areas[0].fill_explored(false) }
+        if !visible { world.areas[0].visible = Vec.filled(159, 0) }
+        let who = put_creature(mut world, area, .Protagon, at(300, 500))?
+        assert world.modify_actor(who) { mut a =>
+            a.core.flags = flags
+            a.motion.stance = stance
+            a.schedule = schedule
+            a.modified[gemrb.ie.IE_DONOTJUMP.to_u64()] = jump
+        }
+        world.areas[0].projectiles = [Projectile { position: at(300, 400) }]
+        let got = [item.object for item in world.draw_list(area, gemrb.geom.Region.new(0, 0, 1280, 960))]
+        let want: Vec<DrawnObject> = [.Projectile(0)]
+        if answer == 1 { want = [.Actor(who), .Projectile(0)] }
+        if answer == 2 { want = [.Projectile(0), .Actor(who)] }
+        if got != want { std.test.fail_msg("flags ${hex_text(flags)}, stance $stance, schedule ${hex_text(schedule)}, jump $jump, explored $explored, visible $visible: got $got") }
+    }
+}
+
+/// The start of SetDrawingStencilForScriptable and SetDrawingStencilForAreaAnimation.
+test "T581 walls outside of the viewport, and birds" {
+    let world = World.new(Rules.new(), 581)
+    let area = open_area(mut world)
+    put_wall(mut world, 200, 200, 100, 100, [0])?
+    let who = put_creature(mut world, area, .Protagon, at(250, 260))?
+    assert world.modify_actor(who) { mut a => a.figure.bounds = gemrb.geom.Region.new(240, 220, 20, 50) }
+    world.areas[0].animations = [animation_named("fire", "", at(250, 230), 1)]
+    // the objects are drawn everywhere, but have walls only in the viewport
+    for (viewport, animation, actor) in [
+        (gemrb.geom.Region.new(0, 0, 1280, 960), true, true), (gemrb.geom.Region.new(700, 0, 300, 300), false, false),
+        (gemrb.geom.Region.new(0, 0, 250, 300), false, true), (gemrb.geom.Region.new(0, 0, 240, 300), false, false), (gemrb.geom.Region.new(0, 0, 241, 221), false, true),
+    ] {
+        let items = world.draw_list(area, viewport)
+        assert [item.object for item in items] == [.Animation(0), .Actor(who)]
+        assert (items[0].covering == [0]) == animation && (items[1].covering == [0]) == actor
+        assert items[0].covering.is_empty() != animation && items[1].covering.is_empty() != actor
+    }
+    // no wall covers a bird
+    assert world.modify_actor(who) { mut a => a.modified[gemrb.ie.IE_DONOTJUMP.to_u64()] = 2 }
+    let items = world.draw_list(area, gemrb.geom.Region.new(0, 0, 1280, 960))
+    assert items[1].object == .Actor(who) && items[1].covering.is_empty() && items[1].covered.is_empty()
+}
+
+/// BgDuration of DrawMap. With such a picture and a pile, C++ never leaves its loop, as only a pile that it draws makes way for the next one.
+test "T581 a picture over the whole area" {
+    let world = World.new(Rules.new(), 581)
+    let area = open_area(mut world)
+    let pile = put_pile(mut world, area, at(300, 300))?
+    let who = put_creature(mut world, area, .Protagon, at(300, 500))?
+    world.areas[0].animations = [animation_named("fire", "", at(250, 600), 1)]
+    let view_all = gemrb.geom.Region.new(0, 0, 1280, 960)
+    world.game.time = 5000
+    for (name, last, hides) in [("", 9000u32, false), ("cloud", 4999, false), ("cloud", 5000, true), ("cloud", 5001, true)] {
+        world.areas[0].background = resource(name)
+        world.areas[0].background_duration = last
+        let want: Vec<DrawnObject> = if hides { [.Actor(who), .Animation(0)] } else { [.Pile(pile), .Actor(who), .Animation(0)] }
+        assert [item.object for item in world.draw_list(area, view_all)] == want
+    }
+}
+
+/// Container::DrawingRegion: the pictures on the ground, not the box of the pile. Without a picture it is only the place.
+test "T581 walls at a pile without pictures" {
+    let world = World.new(Rules.new(), 581)
+    let area = open_area(mut world)
+    // at 200,198 with a box from 192,192 to 208,204
+    let pile = put_pile(mut world, area, at(200, 198))?
+    put_wall(mut world, 201, 100, 100, 200, [0])?
+    let items = world.draw_list(area, gemrb.geom.Region.new(0, 0, 1280, 960))
+    assert items.len() == 1 && items[0].object == .Pile(pile)
+    assert items[0].covering.is_empty() && items[0].covered.is_empty()
+
+    // A wall that contains the pile's position still counts.
+    put_wall(mut world, 199, 100, 100, 200, [0])?
+    let inside = world.draw_list(area, gemrb.geom.Region.new(0, 0, 1280, 960))
+    assert inside[0].covering.len() + inside[0].covered.len() == 1
+}

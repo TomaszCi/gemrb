@@ -546,3 +546,172 @@ test "T577 changed tiles of the search map" {
         }
     }
 }
+
+/// `size` bytes, the text and then zeros.
+priv fn padded(text: str, size: u64) -> Vec<u8> {
+    let bytes: Vec<u8> = [b for b in std.bytes.of_str(text)]
+    while bytes.len() < size { bytes.push(0) }
+    bytes
+}
+
+/// Interface::LoadInitialValues: 40 letters and a number, of which 6 letters are the owner and those from the ninth on the name.
+test "T577 variables of var.var" {
+    provide { std.sys.Host, std.Log.Null } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let bytes: Vec<u8> = []
+        for (text, value) in [("AR0100  First", 1u8), ("ar0100  Quest one", 7), ("GLOBAL  Other", 2), ("AR0110  Cave", 3), ("AR0100  Twice", 4), ("AR0100  TWICE", 5)] {
+            bytes.append_move(padded(text, 40))
+            bytes.append_move([value, 1, 0, 0].to_vec())
+        }
+        // an entry that is cut off
+        bytes.append_move(padded("AR0100  Broken", 42))
+        std.sys.Fs.write("${t.path()}/var.var", bytes)?
+        let files = game_files("bg2", t.path())?
+        provide { gemrb.res.Live(files) } {
+            // only the first 6 letters of the area count
+            for name in ["AR0100", "AR0100B"] {
+                let world = new_world(577)
+                world.build_area(resource(name), small_area(), true)?
+                let locals = world.areas[0].core.locals
+                // the first entry is no variable, and names lose their spaces
+                assert locals.len() == 2 && locals.get(variable("QUESTONE"))? == 263 && locals.get(variable("TWICE"))? == 261
+                for name in locals.keys() { assert var_text(name) == "QUESTONE" || var_text(name) == "TWICE" }
+            }
+            // not for an area that has variables
+            let world = new_world(577)
+            let data = small_area()
+            data.variables = [gemrb.formats.SavedVariable { name: variable("Own"), value: 9 }]
+            world.build_area(resource("AR0100"), data, true)?
+            assert world.areas[0].core.locals.len() == 1 && world.areas[0].core.locals.get(variable("own"))? == 9
+        }
+    }
+}
+
+test "T577 switches of AR6051" {
+    provide { std.sys.Host, std.Log.Null } {
+        let files = game_files("iwd2")?
+        provide { gemrb.res.Live(files) } {
+            let world = new_world(577)
+            let data = small_area()
+            data.version = .V91
+            data.doors = [sound_door("AR6051_Lava_Switch", 0, "", ""), sound_door("ar6051_acid_switch", 0, "", ""), sound_door("AR6051_Lava", 0, "", "")]
+            for door in mut data.doors {
+                door.trap_detection = 77
+                door.trap_detected = 1
+            }
+            world.build_area(resource("AR6051"), data, true)?
+            let doors = world.areas[0].doors
+            assert [door.trap.detection for door in doors] == [30, 30, 77] && [door.trap.detected for door in doors] == [0, 0, 1]
+            assert [door.flags & 8 for door in doors] == [8u32, 8, 0]
+        }
+    }
+}
+
+/// Game::AddMap
+test "T576 master areas come first" {
+    provide { std.sys.Host } {
+        gemrb.testkit.world.with_demo_game() { mut _world, files =>
+            provide { gemrb.res.Live(files), std.Log.Null } {
+                for (masters, names) in [
+                    (["none", "none"], ["ar0100", "ar0110"]), (["AR0100", "none"], ["ar0100", "ar0110"]),
+                    (["AR0110", "none"], ["ar0110", "ar0100"]), (["AR0100", "AR0110"], ["ar0110", "ar0100"]),
+                ] {
+                    let world = new_world(576)
+                    world.game.master_areas = [resource(name) for name in masters]
+                    let first = world.load_area(resource("ar0100"))?
+                    let second = world.load_area(resource("ar0110"))?
+                    assert [area.name for area in world.areas] == [resource(name) for name in names]
+                    assert first.id < second.id && world.load_area(resource("ar0100"))? == first && world.load_area(resource("ar0110"))? == second
+                    for area in world.areas { assert area.master == world.game.master_areas.contains(area.name) }
+                }
+            }
+        }?
+    }
+}
+
+/// Door::UpdateDoor takes the first region that TileMap::GetInfoPoint finds, for a door without a link one without a name.
+test "T577 the region of a door" {
+    provide { std.sys.Host, std.Log.Null } {
+        let files = game_files("bg2")?
+        provide { gemrb.res.Live(files) } {
+            for (link, changed) in [("exit", 1u64), ("", 3), ("Nothing", 9)] {
+                let world = new_world(577)
+                let data = small_area()
+                for name in ["Other", "Exit", "Exit", "", ""] {
+                    data.regions.push(gemrb.formats.AreaRegion { name: variable(name), kind: 1, flags: 1, bounds: gemrb.geom.Region.new(100, 200, 40, 20) })
+                }
+                data.doors = [sound_door("Door", 0, "", "")]
+                data.doors[0].linked = variable(link)
+                let area = world.build_area(resource("AR0100"), data, true)?
+                let door = DoorId { area, id: world.areas[0].doors[0].core.id }
+                assert [entry.flags for entry in world.areas[0].regions] == [if i == changed { 2049u32 } else { 1 } for i in 0u64..5]
+                world.place_door(door, true)
+                assert [entry.flags for entry in world.areas[0].regions] == [1u32, 1, 1, 1, 1]
+            }
+        }
+    }
+}
+
+/// WEDImporter keeps the polygons of the door that it has read last: at first the last one of the file, then the last one that was found.
+test "T577 walls of doors that the WED file does not have" {
+    provide { std.sys.Host, std.Log.Null } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        // the 6 walls of the demo area become an open and a shut one of 3 doors
+        let bytes = std.sys.Fs.read("demo/override/AR0100.WED")?
+        assert bytes[152..160] == [6u8, 0, 0, 0, 0x02, 0x16, 0, 0]
+        bytes[152] = 0
+        let end = bytes.len()
+        bytes[12] = 3
+        for (i, value) in [(24u64, end % 256), (25, end / 256)] { bytes[i] = value.to_u8() }
+        for (name, polygon) in [("ONE", 0u64), ("TWO", 2), ("LAST", 4)] {
+            bytes.append_move(padded(name, 8))
+            bytes.append_move([0u8, 0, 0, 0, 0, 0, 1, 0, 1, 0].to_vec())
+            for n in polygon..polygon + 2 {
+                let place = 0x1602 + n * 18
+                bytes.append_move([(place % 256).to_u8(), (place / 256).to_u8(), 0, 0].to_vec())
+            }
+        }
+        std.sys.Fs.write("${t.path()}/AR0100.WED", bytes)?
+        let files = game_files("bg2", t.path())?
+        provide { gemrb.res.Live(files) } {
+            let world = new_world(577)
+            let data = small_area()
+            for id in ["none", "ONE", "none", "TWO", "none"] {
+                data.doors.push(sound_door("Door", 0, "", ""))
+                data.doors[data.doors.len() - 1].id = resource(id)
+            }
+            world.build_area(resource("AR0100"), data, true)?
+            let map = world.areas[0]
+            assert map.walls.len() == 6
+            assert [door.open_walls.clone() for door in map.doors] == [[4], [0], [0], [2], [2]]
+            assert [door.closed_walls.clone() for door in map.doors] == [[5], [1], [1], [3], [3]]
+            // all are shut
+            assert [wall.flags & gemrb.geom.WALL_DISABLED != 0 for wall in map.walls] == [true, false, true, false, true, false]
+        }
+    }
+}
+
+/// GetTrackString: enabled only without O_ in front of the text, and if the game has a text for tracking.
+test "T577 tracking" {
+    provide { std.sys.Host, std.Log.Null } {
+        for (text, enabled) in [("-1", false), ("17", true), ("0", true)] {
+            let t = std.r#test.TempDir.with_prefix("gemrb")?
+            defer std.r#test.TempDir.close_quiet(move t)
+            std.sys.Fs.write("${t.path()}/tracking.2da", std.bytes.of_str("2DA V1.0\n*\n TEXT DIFFICULTY\nAR0100 811 30\nAR0110 O_812 -5\n"))?
+            let strings = "2DA V1.0\n-1\n STRREF\n"
+            for i in 0u64..70 { strings.push("R$i ${if i == 65 { text } else if text == "-1" { "17" } else { "-1" }}\n") }
+            std.sys.Fs.write("${t.path()}/strings.2da", std.bytes.of_str(strings))?
+            let files = game_files("bg2", t.path())?
+            provide { gemrb.res.Live(files) } {
+                for (name, number, difficulty, on) in [("ar0100", 811u32, 30i32, enabled), ("AR0110", 812, -5, false), ("AR0120", NO_TEXT, 0, false)] {
+                    let world = new_world(577)
+                    world.build_area(resource(name), small_area(), true)?
+                    let tracking = world.areas[0].tracking
+                    assert tracking.text == number && tracking.difficulty == difficulty && tracking.enabled == on
+                }
+            }
+        }
+    }
+}

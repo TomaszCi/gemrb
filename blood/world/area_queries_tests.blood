@@ -297,3 +297,259 @@ test "T579 places of the demo area" {
         }?
     }
 }
+
+/// Only this feature of games, or none.
+fn set_feature(mut world: World, feature: u32, on: bool) {
+    world.rules.features = Vec.filled(91, false)
+    world.rules.features[feature.to_u64()] = on
+}
+
+/// An area of 1280 by 960 pixels without files, where everything is free and in sight.
+fn open_area(mut world: World, name: str = "ar0100") -> AreaId {
+    let id = world.add_area(resource(name))
+    let index = world.areas.len() - 1
+    world.areas[index].map_size = gemrb.geom.Size { w: 1280, h: 960 }
+    world.areas[index].terrain = Terrain.new(gemrb.geom.Size { w: 80, h: 80 })
+    world.areas[index].terrain.search = Vec.filled(6400, PathMapFlags.PASSABLE)
+    world.areas[index].terrain.colors = [gemrb.image.Color { r: 255, g: 255, b: 255, a: 255 }]
+    world.areas[index].fog_size = gemrb.geom.Size { w: 41, h: 31 }
+    world.areas[index].explored = Vec.filled(159, 0xff)
+    world.areas[index].visible = Vec.filled(159, 0xff)
+    id
+}
+
+/// A wall without a base line, which covers all that it touches, in these groups of 640 by 480 pixels.
+fn put_wall(mut world: World, x: i32, y: i32, w: i32, h: i32, groups: [u64]) fails { NotFound } {
+    let .Some(outline) = box_outline(x, y, w, h) else { fail NotFound {} }
+    let index = world.areas[0].walls.len()
+    world.areas[0].walls.push(gemrb.geom.Wall.new(outline, 0))
+    if world.areas[0].wall_groups.is_empty() { world.areas[0].wall_groups = [[], [], [], []] }
+    for group in groups { world.areas[0].wall_groups[group].push(index) }
+}
+
+/// Actor::ValidTarget and Immobile, a condition at a time.
+test "T579 whom the player can select and who can be pushed" {
+    let world = World.new(Rules.new(), 579)
+    let area = open_area(mut world)
+    let p = at(104, 102)
+    let who = put_creature(mut world, area, .Protagon, p)?
+    let kinds = [GA_SELECT, GA_ONLY_BUMPABLE, GA_CAN_BUMP]
+    assert [world.actor_at(area, p, flag).is_some() for flag in kinds] == [true, true, true]
+    // a value of the actor, and the answers for the three flags
+    for (stat, value, select, bumpable, can_bump) in [
+        (gemrb.ie.IE_CASTERHOLD, 1u32, false, true, true), (gemrb.ie.IE_HELD, 1, false, true, true),
+        (gemrb.ie.IE_STATE_ID, gemrb.ie.STATE_STILL & ~gemrb.ie.STATE_MINDLESS, false, true, true),
+        (gemrb.ie.IE_STATE_ID, gemrb.ie.STATE_MINDLESS & ~gemrb.ie.STATE_CHARMED, false, true, true),
+        (gemrb.ie.IE_STATE_ID, gemrb.ie.STATE_CHARMED, true, true, true), (gemrb.ie.IE_STATE_ID, gemrb.ie.STATE_BERSERK, true, true, true),
+        (gemrb.ie.IE_CHECKFORBERSERK, 1, true, true, true),
+        (gemrb.ie.IE_ANIMATION_ID, 0x3fff, true, true, true), (gemrb.ie.IE_ANIMATION_ID, 0x4000, true, false, true),
+        (gemrb.ie.IE_ANIMATION_ID, 0x4112, true, false, true), (gemrb.ie.IE_ANIMATION_ID, 0x4113, true, true, true),
+        (gemrb.ie.IE_EA, gemrb.ie.EA_CONTROLLABLE, true, true, true), (gemrb.ie.IE_EA, gemrb.ie.EA_CONTROLLABLE + 1, true, true, false),
+        (gemrb.ie.IE_EA, gemrb.ie.EA_EVILCUTOFF - 1, true, true, false), (gemrb.ie.IE_EA, gemrb.ie.EA_EVILCUTOFF, true, false, false),
+    ] {
+        let old: u32 = 0
+        assert world.modify_actor(who) { mut a =>
+            old = a.modified[stat.to_u64()]
+            a.modified[stat.to_u64()] = value
+        }
+        let answers = [world.actor_at(area, p, flag).is_some() for flag in kinds]
+        if answers != [select, bumpable, can_bump] { std.test.fail_msg("stat $stat with $value: got $answers") }
+        assert world.modify_actor(who) { mut a => a.modified[stat.to_u64()] = old }
+    }
+
+    // whom enemies have charmed, and who has gone berserk and does not listen
+    for (state, stat, value) in [(gemrb.ie.STATE_CHARMED, gemrb.ie.IE_EA, gemrb.ie.EA_CHARMEDPC), (gemrb.ie.STATE_BERSERK, gemrb.ie.IE_CHECKFORBERSERK, 1u32)] {
+        let old: u32 = 0
+        assert world.modify_actor(who) { mut a =>
+            old = a.modified[stat.to_u64()]
+            a.modified[stat.to_u64()] = value
+            a.modified[gemrb.ie.IE_STATE_ID.to_u64()] = state
+        }
+        assert world.actor_at(area, p, GA_SELECT) == .None
+        assert world.modify_actor(who) { mut a =>
+            a.modified[stat.to_u64()] = old
+            a.modified[gemrb.ie.IE_STATE_ID.to_u64()] = 0
+        }
+    }
+    // an enemy that IE_NPCBUMP allows to push
+    assert world.modify_actor(who) { mut a =>
+        a.modified[gemrb.ie.IE_EA.to_u64()] = gemrb.ie.EA_ENEMY
+        a.modified[gemrb.ie.IE_NPCBUMP.to_u64()] = 1
+    }
+    assert world.actor_at(area, p, GA_CAN_BUMP) == .Some(who)
+    assert world.modify_actor(who) { mut a => a.modified[gemrb.ie.IE_EA.to_u64()] = gemrb.ie.EA_PC }
+
+    assert world.modify_actor(who) { mut a => a.core.unselectable_ticks = 1 }
+    assert world.actor_at(area, p, GA_SELECT) == .None
+    assert world.modify_actor(who) { mut a => a.core.unselectable_ticks = 0 }
+
+    // walking and running
+    for (stance, bumpable) in [(10u8, false), (15, false), (7, true)] {
+        assert world.modify_actor(who) { mut a => a.motion.stance = stance }
+        assert world.actor_at(area, p, GA_ONLY_BUMPABLE).is_some() == bumpable && world.actor_at(area, p, GA_CAN_BUMP).is_some()
+    }
+    world.game.combat_counter = 1
+    assert [world.actor_at(area, p, flag).is_some() for flag in kinds] == [true, false, false]
+
+    // stopped time holds all but the one who stopped it and those who are immune
+    for (stopper, immune, select) in [(who.id, 0u32, true), (who.id + 1, 0, false), (who.id + 1, 1, true)] {
+        world.game.time_stopper = stopper
+        assert world.modify_actor(who) { mut a => a.modified[gemrb.ie.IE_DISABLETIMESTOP.to_u64()] = immune }
+        assert world.actor_at(area, p, GA_SELECT).is_some() == select
+    }
+}
+
+/// Actor::IsInvisibleTo, whose flags are 5: not STATE_INVIS2, but the sanctuary.
+test "T579 hidden actors" {
+    let pst = gemrb.ie.GFFlags.PST_STATE_FLAGS
+    let third = gemrb.ie.GFFlags.RULES_3ED
+    let invisible = gemrb.ie.STATE_INVISIBLE
+    let none: u32 = 0
+    // feature, state, sanctuary, MC_SEENPARTY, in a dialog, who asks sees the invisible, and whether the actor is found
+    for (feature, state, sanctuary, seen, dialog, sees, found) in [
+        (none, 0u32, false, false, false, false, true), (none, invisible, false, false, false, false, false), (none, invisible, false, false, false, true, true),
+        (none, gemrb.ie.STATE_INVIS2, false, false, false, false, true), (none, 0, true, false, false, false, false), (none, 0, true, false, false, true, true),
+        (none, invisible, false, true, false, false, false), (none, invisible, false, false, true, false, false),
+        (third, invisible, false, false, false, false, false), (third, invisible, false, true, false, false, true), (third, invisible, false, false, true, false, true),
+        (third, 0, true, false, true, false, true),
+        (pst, invisible, false, false, false, false, true), (pst, gemrb.ie.STATE_PST_INVIS, false, false, false, false, false),
+    ] {
+        let world = World.new(Rules.new(), 579)
+        set_feature(mut world, feature, true)
+        let area = open_area(mut world)
+        let p = at(104, 102)
+        let who = put_creature(mut world, area, .Protagon, p)?
+        let asking = put_creature(mut world, area, .Protagon, at(600, 600))?
+        assert world.modify_actor(who) { mut a =>
+            a.modified[gemrb.ie.IE_STATE_ID.to_u64()] = state
+            a.modified[gemrb.ie.IE_MC_FLAGS.to_u64()] = if seen { gemrb.ie.MC_SEENPARTY } else { 0 }
+            a.spell_states = Vec.filled(8, 0u32)
+            if sanctuary { a.spell_states[0] = 1u32 << 20 }
+        }
+        assert world.modify_actor(asking) { mut a => a.modified[gemrb.ie.IE_SEEINVISIBLE.to_u64()] = bit(sees) }
+        world.control.dialog_flags = bit(dialog)
+        let answer = world.actor_at(area, p, GA_NO_HIDDEN, .Some(asking)).is_some()
+        if answer != found { std.test.fail_msg("feature $feature, state $state, sanctuary $sanctuary, seen $seen, dialog $dialog, sees $sees: got $answer") }
+        // the eyes of nobody do not help
+        if sees { assert world.actor_at(area, p, GA_NO_HIDDEN) == .None }
+    }
+}
+
+/// AnyEnemyNearPoint. ShouldStopAttack is about those who die, are cleaned up or are idle.
+test "T579 enemies that count as near" {
+    let world = World.new(Rules.new(), 579)
+    let area = open_area(mut world)
+    let p = at(500, 500)
+    let who = put_creature(mut world, area, .Protagon, at(900, 500))?
+    for (allegiance, near) in [(gemrb.ie.EA_EVILCUTOFF, false), (gemrb.ie.EA_EVILCUTOFF + 1, true)] {
+        assert world.modify_actor(who) { mut a => a.modified[gemrb.ie.IE_EA.to_u64()] = allegiance }
+        assert world.is_enemy_near(area, p) == near
+    }
+    assert !world.is_enemy_near(area, at(499, 500))
+    for flag in [IF_JUSTDIED, IF_REALLYDIED, IF_CLEANUP, IF_IDLE, IF_NOINT | IF_ACTIVE] {
+        assert world.modify_actor(who) { mut a => a.core.flags = IF_VISIBLE | flag }
+        assert world.is_enemy_near(area, p) == (flag == IF_NOINT | IF_ACTIVE)
+    }
+    assert world.modify_actor(who) { mut a => a.core.flags = IF_ACTIVE }
+    assert !world.is_enemy_near(area, p)
+    // neither those who are out of their time, even in the party, nor those without a figure
+    for (schedule, removal, near) in [(0u32, 0u32, false), (0xFFFFFFFF, 1, false), (0xFFFFFFFF, 0, true)] {
+        assert world.modify_actor(who) { mut a =>
+            a.core.flags = IF_VISIBLE
+            a.party_slot = 1
+            a.schedule = schedule
+            a.modified[gemrb.ie.IE_AVATARREMOVAL.to_u64()] = removal
+        }
+        assert world.is_enemy_near(area, p) == near
+    }
+}
+
+/// OpenBBox is another name for BBox in Door.h, so GetScriptablesInRect never looks at the box of the shut door.
+test "T579 objects near a shut door" {
+    let world = World.new(Rules.new(), 579)
+    let area = open_area(mut world)
+    let door = world.add_door(area, variable("Door"))?
+    world.areas[0].doors[0].core.box = gemrb.geom.Region.new(100, 100, 40, 40)
+    world.areas[0].doors[0].closed_box = gemrb.geom.Region.new(800, 800, 40, 40)
+    for flags in [0u32, 1] {
+        world.areas[0].doors[0].flags = flags
+        assert world.objects_near(area, at(120, 120), 5) == [.Door(door)] && world.objects_near(area, at(820, 820), 5).is_empty()
+    }
+}
+
+/// InfoPoint::IsPortal and PORTAL_CURSOR: a shut portal of PST does not hide what is behind it.
+test "T579 regions behind portals" {
+    let portal = gemrb.ie.IE_CURSOR_PORTAL
+    for (pst, kind, cursor, trapped, blocks) in [
+        (true, RegionKind.Travel, portal, 0u16, false), (true, .Travel, portal, 2, false), (true, .Travel, portal, 1, true),
+        (true, .Travel, portal + 2, 0, true), (true, .Info, portal, 0, true), (false, .Travel, portal, 0, true),
+    ] {
+        let world = World.new(Rules.new(), 579)
+        set_feature(mut world, gemrb.ie.GFFlags.REVERSE_DOOR, pst)
+        let area = open_area(mut world)
+        let front = world.add_region(area, variable("Portal"))?
+        let behind = world.add_region(area, variable("Info"))?
+        for entry in mut world.areas[0].regions {
+            entry.kind = .Info
+            entry.core.box = gemrb.geom.Region.new(100, 100, 40, 40)
+        }
+        world.areas[0].regions[0].kind = kind
+        world.areas[0].regions[0].trap.cursor = cursor
+        world.areas[0].regions[0].trap.trapped = trapped
+        assert world.region_at(area, at(110, 110), false) == .Some(if blocks { front } else { behind })
+    }
+}
+
+/// Game::GetGlobalTint, which Map::GetLightLevel takes away from white light.
+test "T579 the tint of dreams, dusk and PST" {
+    let day = (0i32, 0i32, 0i32)
+    let dream = (0xf0i32, 0xe0i32, 0xd0i32)
+    let night = (0x80i32, 0x80i32, 0xe0i32)
+    let dusk = (0xe0i32, 0x80i32, 0x80i32)
+    let pst_only: u16 = 0x400
+    for (pst, flags, kind, hour, tint) in [
+        (false, 0u32, 3u16, 0u32, night), (false, 0, 3, 1, night), (false, 0, 3, 2, dusk), (false, 0, 3, 3, dusk), (false, 0, 3, 4, day),
+        (false, 0, 3, 20, day), (false, 0, 3, 21, dusk), (false, 0, 3, 22, dusk), (false, 0, 3, 23, night),
+        // only outside, and not where the night has its own pictures
+        (false, 0, 1, 2, day), (false, 0, 2, 2, day), (false, 0, 0x43, 2, day),
+        (false, 8, 0, 12, dream), (false, 8, 3, 0, dream), (true, 8, pst_only, 0, dream),
+        (true, 0, pst_only, 2, dusk), (true, 0, pst_only, 23, night), (true, 0, pst_only, 12, day), (true, 0, pst_only | 0x40, 2, dusk), (false, 0, pst_only, 2, day),
+    ] {
+        let world = World.new(Rules.new(), 579)
+        set_feature(mut world, gemrb.ie.GFFlags.PST_STATE_FLAGS, pst)
+        world.game.time = hour * 4500
+        let asked = open_area(mut world)
+        let current = open_area(mut world, "ar0110")
+        // the area that the player sees decides, not the one of the place
+        world.areas[1].flags = flags
+        world.areas[1].kind = kind
+        assert world.light_level(asked, at(50, 50)) == 100
+        world.game.current = .Some(current)
+        let (r, g, b) = tint
+        let expected = ((255 - r) * 114 + (255 - g) * 587 + (255 - b) * 299) / 2550
+        let level = world.light_level(asked, at(50, 50)).to_i32()
+        if level != expected { std.test.fail_msg("pst $pst, flags $flags, type $kind, hour $hour: got $level, not $expected") }
+    }
+}
+
+/// By hand from WallsIntersectingRegion and Region::IntersectsRegion.
+test "T579 empty boxes and boxes over the edge at walls" {
+    let world = World.new(Rules.new(), 579)
+    open_area(mut world)
+    put_wall(mut world, 200, 200, 100, 100, [0])?
+    put_wall(mut world, 600, 200, 100, 100, [0, 1])?
+    for (x, y, w, h, covered) in [
+        // an empty box is a point, which has to be inside
+        (250i32, 250i32, 0i32, 0i32, true), (200, 250, 0, 0, false), (201, 250, 0, 0, true), (299, 250, 0, 0, true), (300, 250, 0, 0, false), (250, 200, 0, 0, false),
+        // at the left side of a group it belongs to no group
+        (639, 250, 0, 0, true), (640, 250, 0, 0, false), (641, 250, 0, 0, true), (640, 250, 1, 1, true),
+        // what is left of the area or above it is cut off
+        (-50, 250, 250, 10, false), (-50, 250, 251, 10, true), (250, -50, 10, 250, false), (250, -50, 10, 251, true), (-50, -50, 20, 20, false),
+        (2000, 250, 10, 10, false),
+    ] {
+        let answer = world.areas[0].is_behind_wall(at(0, 0), gemrb.geom.Region.new(x, y, w, h))
+        if answer != covered { std.test.fail_msg("box $x,$y ${w}x$h: got $answer") }
+    }
+    // a wall is found again in each group
+    assert world.areas[0].walls_around(gemrb.geom.Region.new(630, 250, 20, 10), at(0, 0)).0 == [1, 1]
+}
