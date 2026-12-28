@@ -23,7 +23,7 @@ A result that differs and is not on this list is a defect of the port.
 | Id | C++ behaviour | Blood behaviour |
 |---|---|---|
 | D830 | taking the mark of an actor off the search map paints its neighbours again within 9 feet (144 by 108 pixels) in immediate searches, but within a circle of 144 pixels, also those outside of their schedule, in queued ones | 9 feet, and only scheduled neighbours, in both modes |
-| D831 | `ClearActions(1)` stops at the first action of an override and keeps all actions behind it | removes every action that is not of an override |
+| D831 | `ClearActions` with 1 or 2 stops at the first action that it has to keep, and keeps all actions behind it too (the run shows 1, the loop is the same for 2) | removes every action that it does not have to keep |
 | D832 | mirroring an animation in true color crashes | mirrors it like the others |
 | D833 | `GetEncounterLink` never ends on some world maps | the way back ends at the area where it began, on every map |
 | D834 | the sneak attack of IWD2 works only on targets that are immune to it | works on targets that are not immune |
