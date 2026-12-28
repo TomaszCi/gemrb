@@ -3,9 +3,9 @@ The files of each stage are in `design.md`. Which stages may run at the same tim
 
 ## 1. Vectors of the C++ code
 
-- [ ] 1.1 `WorldVectors.h` with all sections of `design.md`, written completely before the first compile (T623 to T626)
-- [ ] 1.2 One build of `blood_vectors`, `world.txt`, `world_ticks.txt` and `known_differences_world.txt` committed
-- [ ] 1.3 `core_tests.py`, and a cache folder of its own for each engine that `vectors_e2e.py` starts
+- [x] 1.1 `WorldVectors.h` with all sections of `design.md`, written completely before the first compile (T623, T624, and the lines of C++ for T625 and T626, whose Blood tests come with stage 13)
+- [x] 1.2 One build of `blood_vectors`, `world.txt`, `world_ticks.txt` and `known_differences_world.txt` committed
+- [x] 1.3 `core_tests.py`, and a cache folder of its own for each engine that `vectors_e2e.py` starts
 
 ## 2. Stages
 
@@ -22,7 +22,7 @@ The files of each stage are in `design.md`. Which stages may run at the same tim
 - [ ] 2.10 Stage 10, 11f: spells and spell books (T610, T611)
 - [ ] 2.11 Stage 11, 11h: character and scripted animations (T612 to T615)
 - [ ] 2.12 Stage 12, 11i: projectiles, casting and particles (T616 to T620)
-- [ ] 2.13 Stage 13: tick of the game and comparison with C++ per tick (T627 to T629), and the ticks of T561 and T564
+- [ ] 2.13 Stage 13: tick of the game and comparison with C++ per tick (T627 to T629), the ticks of T561 and T564, and `vector_sections_tests` (T625, T626)
 - [ ] 2.14 Replacements, interfaces and differences documented in `blood/AGENTS.md`, plan files corrected
 - [ ] 2.15 `blood/check.sh full` green once
 

@@ -211,6 +211,7 @@ xvfb-run -a ctest --test-dir build/blood-check/cpp -E Test_gemrb_core --output-o
 ```
 
 - Check the exit status of each job (`wait <pid>`), not only that of the last one.
+- `vectors_e2e.py` runs twice, the second time under load, and takes 2 to 4 minutes. Beside all Blood tests it slows `gemrb.formats` T190 and T198 beyond their limit of 60 s, so run `blood/formats` before or after it.
 - **One cache folder per engine.** The engine deletes the contents of `CachePath` when it starts and ends. Engines that run at the same time and share it crash, which was seen in
   1 of 5 runs. The core tests and `blood_vectors` both read `../../tester.cfg`, so today they share one. `Test_trace` has its own already.
 - `core_tests.py <build>` makes a temporary folder for each part. In it, `tester.cfg` is that of the build plus `CachePath` and `SavePath` inside of the part. The part runs in

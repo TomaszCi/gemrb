@@ -50,7 +50,6 @@
 #include <ctime>
 #include <dlfcn.h>
 #include <malloc.h>
-#include <thread>
 #include <fcntl.h>
 #include <csetjmp>
 #include <set>
@@ -644,6 +643,8 @@ struct WorldRun {
 };
 static std::vector<WorldRun> worldRuns;
 static int worldNumber = 0;
+// with the other part of the program, which runs beside them, four engines
+static constexpr size_t WORLDS_AT_ONCE = 3;
 
 static void WaitForWorld()
 {
@@ -678,8 +679,7 @@ template<typename FN>
 static void World(VectorFile& file, const std::string& name, FN fn)
 {
 	if (!WORLD_RUNS(name.c_str())) return;
-	static const size_t most = std::max(2u, std::thread::hardware_concurrency());
-	while (WorldsRunning() >= most) WaitForWorld();
+	while (WorldsRunning() >= WORLDS_AT_ONCE) WaitForWorld();
 	const std::string dir = fmt::format("{}/run{}", worldDir, ++worldNumber);
 	if (!MakeDirectories(dir + "/cache")) Fail(__LINE__);
 	const std::string path = dir + "/vectors.txt";
@@ -5051,6 +5051,7 @@ static void OrderedTicks(VectorFile& file)
 OPEN(AvatarRow, &CharAnimations::AvatarsRowNum, size_t CharAnimations::*);
 OPEN(FindSmoke, &Projectile::GetSmokeAnim, void (Projectile::*)());
 OPEN(FixedSurge, &Scriptable::HandleHardcodedSurge, bool (Scriptable::*)(const ResRef&, const Spell*, Actor*));
+OPEN(RequestOf, &Movable::pathRequestId, FindPathRequestId Movable::*);
 
 // "crash" also for something that does not end within 5 seconds
 static const char* CrashOrEndless(const std::function<void()>& run)
@@ -5098,9 +5099,44 @@ static void KnownSearchMap(VectorFile& file)
 	}
 }
 
+// The map, the actor and the neighbour of "beside" above, both neutral. The actor walks to 88,66 and gets the waypoint 296,246, with the seed 570. Then its path in both modes of requests.
+// The neighbour is within the circle around the actor, but not in the one around 88,66.
+static void KnownWaypoint(VectorFile& file)
+{
+	StartWorld(830);
+	Section s(file, "a waypoint and a neighbour of the actor (D830)", Section::ALL);
+	for (const char* mode : { "immediate", "queued" }) {
+		PathFinderScheduler::Stop();
+		PathFinderScheduler::Start(0, mode);
+		TestGameMap map(std::vector<std::string>(40, std::string(40, '.')));
+		Actor* who = map.SpawnActor(7, PathMapFlags::NPC, Point(328, 246));
+		Actor* other = map.SpawnActor(7, PathMapFlags::NPC, Point(448, 246));
+		for (Actor* one : { who, other }) one->SetBase(IE_EA, EA_NEUTRAL);
+		Path walk;
+		walk.nodes.push_back({ Point(88, 66), E });
+		FindPathRequest order;
+		order.requestType = FindPathRequestType::WalkTo;
+		who->OnPathCalculated(std::move(walk), order);
+		Seed(570);
+		who->AddWayPoint(Point(296, 246));
+		if (who->GetMovementState() == MovementState::FindPathScheduled) {
+			// hands the request over, searches, and takes the answer as Movable::DoStep does, but without a step
+			PathFinderScheduler::Sync(TestGameLoop::Maps());
+			Get(SearchPaths())(0);
+			PathFinderScheduler::DrainCompletedPathsEarly();
+			const FindPathRequestId id = who->*Get(RequestOf());
+			if (!PathFinderScheduler::IsPathCalculated(id)) Fail(__LINE__);
+			Path found = PathFinderScheduler::TakeCalculatedPath(id);
+			who->OnPathCalculated(std::move(found), PathFinderScheduler::TakeCompletedRequest(id));
+		}
+		s.Line("{} {}", mode, PathLine(who->GetPath()));
+	}
+}
+
 static void KnownWorld(VectorFile& file)
 {
 	World(file, "known search map", [&] { KnownSearchMap(file); });
+	World(file, "known waypoint", [&] { KnownWaypoint(file); });
 
 	World(file, "known actions", [&] {
 		Map* map = GameWorld("demo", 831);
@@ -5283,6 +5319,72 @@ static void KnownWorld(VectorFile& file)
 			for (const auto& door : map->TMap->GetDoors()) text += fmt::format(" {:x}", door->Flags);
 			s.Line("{} flags{}", original, text);
 		}
+	});
+
+	// A door as in Doors opens on a rabbit at 440,918. The mark of a protagon at 440,930 lies on the same tile, so it has to go to another one. Then the protagon goes to 600,900, which paints the marks of its neighbours again.
+	World(file, "known pushed actor", [&] {
+		Map* map = GameWorld("demo", 842);
+		Section s(file, "an actor that a door pushes away (D842)", Section::ALL);
+		const auto door = map->TMap->AddDoor(ResRef("DOOR"), ieVariable("door"), 0, 0, {}, DoorTrigger(Box(400, 900, 60, 20), {}, Box(400, 900, 20, 60), {}));
+		door->SetMap(map);
+		for (int y = 900; y < 960; y += 12) {
+			if (y < 920) {
+				for (int x = 400; x < 460; x += 16) door->open_ib.emplace_back(Point(x, y));
+			}
+			for (int x = 400; x < 420; x += 16) door->closed_ib.emplace_back(Point(x, y));
+		}
+		door->toOpen[0] = Point(370, 910);
+		door->toOpen[1] = Point(490, 910);
+		door->UpdateDoor();
+		const Point old(440, 918);
+		Actor* who = AddCreature(map, "rabbit", old);
+		Actor* other = AddCreature(map, "protagon", Point(440, 930));
+		Seed(842);
+		door->SetDoorOpen(true, true, 0);
+		s.Line("pushed from {} to {}, the other one is at {}", Str(old), Str(who->Pos), Str(other->Pos));
+		other->MoveTo(Point(600, 900));
+		for (const Point& place : { old, Point(who->Pos) }) {
+			s.Line("{} marked {} found {}", Str(place), int(bool(map->tileProps.QuerySearchMap(SearchmapPoint(place)) & PathMapFlags::ACTOR)), int(map->GetActor(place, 0) == who));
+		}
+	});
+
+	World(file, "known pile", [&] {
+		Map* map = GameWorld("bg2", 843);
+		Section s(file, "an item without a file on a pile (D843)", Section::ALL);
+		const Point place(605, 945);
+		for (const char* name : { "RUBY", "RUBY", "NOSUCH" }) {
+			auto* item = new CREItem();
+			item->ItemResRef = ResRef(name);
+			map->AddItemToLocation(place, item);
+		}
+		Container* pile = map->GetPile(place);
+		for (int taken = 0; taken < 2; ++taken) {
+			if (taken) delete pile->RemoveItem(0, 0);
+			std::string items;
+			for (int i = 0; i < pile->inventory.GetSlotCount(); ++i) items += " " + Text(pile->inventory.GetSlotItem(i)->ItemResRef);
+			std::string icons;
+			for (const auto& icon : pile->groundicons) icons += icon ? " 1" : " 0";
+			s.Line("items{} pictures{}", items, icons);
+		}
+	});
+
+	// A text over a protagon at 600,900 begins at the tick 4294960 and lasts for 90 ticks. The line: tick, shown, start of the text, events.
+	World(file, "known long game", [&] {
+		Map* map = GameWorld("demo", 844);
+		Manager();
+		Section s(file, "a text over a head after 4294967 ticks (D844)", Section::ALL);
+		Actor* who = AddCreature(map, "protagon", Point(600, 900));
+		OverHeadText& head = who->overHead;
+		Events();
+		printing = true;
+		core->GetGame()->GameTime = 4294960;
+		head.SetText(u"Hello", true, true, Color(10, 20, 30, 255));
+		for (const ieDword tick : { 4294960U, 4294967U, 4294968U, 4295049U, 4295050U }) {
+			core->GetGame()->GameTime = tick;
+			head.Draw();
+			s.Line("{} {} {}{}", tick, int(head.IsDisplaying()), (head.*Get(MessagesOf()))[0].timeStartDisplaying, Events());
+		}
+		printing = false;
 	});
 }
 

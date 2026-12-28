@@ -22,7 +22,7 @@ A result that differs and is not on this list is a defect of the port.
 
 | Id | C++ behaviour | Blood behaviour |
 |---|---|---|
-| D830 | taking the mark of an actor off the search map paints its neighbours again within 9 feet (144 by 108 pixels) in immediate searches, but within a circle of 144 pixels, also those outside of their schedule, in queued ones. For a waypoint, the middle of that circle is the end of the path and not the actor (read in the code, to confirm) | 9 feet around the actor, and only scheduled neighbours, in both modes |
+| D830 | taking the mark of an actor off the search map paints its neighbours again within 9 feet (144 by 108 pixels) in immediate searches, but within a circle of 144 pixels, also those outside of their schedule, in queued ones. For a waypoint, the middle of that circle is the end of the path and not the actor | 9 feet around the actor, and only scheduled neighbours, in both modes |
 | D831 | `ClearActions` with 1 or 2 stops at the first action that it has to keep, and keeps all actions behind it too (the run shows 1, the loop is the same for 2) | removes every action that it does not have to keep |
 | D832 | mirroring an animation in true color crashes | mirrors it like the others |
 | D833 | `GetEncounterLink` never ends on some world maps | the way back ends at the area where it began, on every map |
@@ -34,9 +34,9 @@ A result that differs and is not on this list is a defect of the port.
 | D839 | smoke without an animation clears all travel flags except the one for smoke | clears only the flag for smoke |
 | D840 | a wild surge that rolls again fires nothing if the target is a place | fires the new spell at the place |
 | D841 | with `SaveAsOriginal` 0, the flags of the doors of IWD2 are not converted on loading | always converts them |
-| D842 | an actor that a door pushes away keeps its old tile until it moves again: its mark comes back there when a neighbour leaves (the vectors of the doors of IWD2 show it, its own line in known_differences_world.txt is to confirm) | its mark comes back where it stands |
-| D843 | an item on a pile whose file is missing shows the picture that its place had before (to confirm) | it has no picture |
-| D844 | the time of the game in milliseconds wraps around after 4294967 ticks, about 40 days of the game, and a text over a head that shows then vanishes (to confirm) | it goes on |
+| D842 | an actor that a door pushes away keeps its old tile until it moves again: its mark comes back there when a neighbour leaves | its mark comes back where it stands |
+| D843 | an item on a pile whose file is missing shows the picture that its place had before | it has no picture |
+| D844 | the time of the game in milliseconds wraps around after 4294967 ticks, about 40 days of the game, and a text over a head that shows then vanishes and stays pending | it goes on |
 
 ## Out of scope
 
