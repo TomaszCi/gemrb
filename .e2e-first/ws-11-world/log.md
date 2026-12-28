@@ -25,3 +25,5 @@
 2026-12-28 stage 4: movement tests done, 28 tests, 24 of 24 C++ names, 16 of 16 wrong versions caught. Its proposal to search queued requests a tick later was declined: this is only C++ without threads, with the default threads the path comes in the next tick as in T573; the generator changes instead. Implementation of movement started in stage4impl
 2026-12-28 stage 4: one more movement test (a queued search and the marks), 4 wrong versions caught that nothing noticed before; handed to the implementation
 2026-12-28 stage 4: scripting tests done (T582 to T584), 12 tests, all sections of world.txt match, 35 of 35 wrong versions caught; D831 widened to flag 2; next doors and locks
+2026-12-28 stage 4: movement implemented, 197 of 199, walks equal to C++ in both modes; before the merge the queued search has to follow D830; then the same coder ports scripting
+2026-12-28 stage 0: generator and world_ticks.txt committed, only 4 sections of iwd2 in world.txt changed; the second equal run, vectors_e2e.py and core_tests.py are still open
