@@ -261,12 +261,12 @@ fn World.add_bonus_spells(mut world: World, id: ActorId) needs { std.Log, gemrb.
 }
 
 /// CalculateSpeed: how long an actor needs for a part of a step, or 0 for one who cannot move.
-// shortcut: PST has the speed in the table of the animations and the actors stand still, until stage 11
 @overflow(wrap)
 pub fn World.calculate_speed(mut world: World, id: ActorId) -> i32 needs { std.Log, gemrb.res.Resources } {
-    if world.rules.has(gemrb.ie.GFFlags.RESDATA_INI) { return 0 }
     let .Some(actor) = world.actor(id) else { return 0 }
     let rate = signed_of(actor.stat(gemrb.ie.IE_MOVEMENTRATE))
+    let animation = base_of(actor, gemrb.ie.IE_ANIMATION_ID.to_u64())
+    let is_running = actor.core.flags & IF_RUNNING != 0
     // enemies may carry anything
     let is_free = base_of(actor, gemrb.ie.IE_EA.to_u64()) > gemrb.ie.EA_GOODCUTOFF && !world.rules.has(gemrb.ie.GFFlags.RULES_3ED)
     let weight = actor.inventory.weight
@@ -275,7 +275,16 @@ pub fn World.calculate_speed(mut world: World, id: ActorId) -> i32 needs { std.L
     let kit = world.kit_name(actor.stat(gemrb.ie.IE_KIT))
     if world.tables.load("encmod", true) is .Some(table) { highest = highest * (table.int_named(kit, "ENCUMBRANCE_MOD_PERCENT") + 100) / 100 }
     if has_strong_back { highest += highest / 2 }
-    if !is_free && weight > highest { rate = if weight <= highest * 2 { rate / 2 } else { 0 } }
+    let is_slow = !is_free && weight > highest
+    if is_slow && weight > highest * 2 { return 0 }
+    let factor: i32 = if is_slow { 2 } else { 1 }
+    if world.rules.has(gemrb.ie.GFFlags.RESDATA_INI) {
+        // C++ takes the number for a row here, not for the one of an avatar
+        let row = if world.rules.has(gemrb.ie.GFFlags.ONE_BYTE_ANIMID) { animation & 0xff } else { animation }
+        let .Some(avatar) = world.rules.avatars.get_cloned(row.to_u64()) else { return 0 }
+        return signed_of(if avatar.run_scale != 0 && is_running { avatar.run_scale } else { avatar.walk_scale }) * factor
+    }
+    rate /= factor
     if rate != 0 { 1500 / rate } else { 0 }
 }
 
@@ -321,7 +330,7 @@ priv fn World.attack_bonus(world: World, index: u64, level: u32) -> i32 {
 
 /// RefreshEffects: all stats begin with their base again, and the effects change them.
 // shortcut: puppets do not vanish with their master, until WS-12
-// shortcut: a changed sex does not change the animation, and there are no overlays and colors, until stage 11
+// shortcut: no overlays by the sanctuary, until stage 12
 pub fn World.refresh_effects(mut world: World, id: ActorId) needs { std.Log, gemrb.res.Resources, Effects, GuiRules } {
     let .Some(before) = world.actor(id) else { return }
     let first = before.core.flags & IF_INITIALIZED == 0
@@ -338,12 +347,16 @@ pub fn World.refresh_effects(mut world: World, id: ActorId) needs { std.Log, gem
             }
         }
     }
+    let state = if world.actor(id) is .Some(now) { now.stat(gemrb.ie.IE_STATE_ID) } else { 0 }
+    if state & (gemrb.ie.STATE_PETRIFIED | gemrb.ie.STATE_FROZEN) != 0 { world.color_figure(id, locked_colors(state), true) }
     Effects.apply_all(mut world, id)
     let _ = world.modify_actor(id) { mut a => a.previous = [] }
     world.settle_triggers(id)
     world.refresh_armor(id)
     let is_person = if world.actor(id) is .Some(now) { world.has_player_class(now) } else { false }
     if is_person { world.refresh_person(id) }
+    let is_disguised = world.rules.has(gemrb.ie.GFFlags.PST_STATE_FLAGS) && (world.game.core.locals.get_cloned(gemrb.strings.VarName.new("APPEARANCE")) ?? 0) != 0
+    if !is_disguised && world.actor(id) is .Some(now) && now.stat(gemrb.ie.IE_SEX) != base_of(now, gemrb.ie.IE_SEX.to_u64()) { world.update_animation(id) }
     world.check_hit_points(id, first)
     let _ = world.modify_actor(id) { mut a => a.hasten() }
     for i in 0..STATS {
@@ -373,6 +386,8 @@ pub fn World.refresh_effects(mut world: World, id: ActorId) needs { std.Log, gem
 priv fn Actor.reset_stats(mut actor: Actor) {
     let first = actor.core.flags & IF_INITIALIZED == 0
     actor.core.flags |= IF_INITIALIZED
+    actor.modify_animation() { mut a => a.end_color_changes() }
+    for cell in mut actor.drawing.scripted { if cell.effect_owned { cell.active = false } }
     // ClearBonus
     for book in mut actor.spellbook.books { for level in mut book { level.page.slots_with_bonus = level.page.slots } }
     actor.bard_song = gemrb.strings.ResRef.new("")

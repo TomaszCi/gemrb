@@ -36,7 +36,9 @@ build() { # build <name> <cmake options...>
 
 step blood check
 step blood lint
-step blood test --guard
+# with the guard, T190, T193 and T198 of gemrb.formats take 60 to 90 s, and the default limit is 60 s
+step blood test --guard --skip-tag slow --timeout 180
+step blood test --tag slow
 step python3 blood/ie/generate.py --check
 [ "$mode" != blood ] || exit 0
 
@@ -51,6 +53,7 @@ if [ "$mode" = bridge ]; then
 	exit 0
 fi
 
+step blood test --guard --tag slow
 step build cpp -DGEMRB_TRACE=ON
 step cmake --build "$builds/cpp" --target blood_vectors
 step build default

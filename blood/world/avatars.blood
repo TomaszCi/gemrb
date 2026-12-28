@@ -1,0 +1,158 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+/// The kinds of creatures that have pictures, from avatars.2da and the tables that belong to it.
+namespace gemrb.world
+
+const AVATAR_OWNER: str = "CharAnimations"
+
+/// AvatarStruct: a row of avatars.2da.
+@derive(Copy)
+pub struct Avatar {
+    pub id: u32
+    /// The start of the names of the files, for each level of armor.
+    pub prefixes: [gemrb.strings.ResRef; 4]
+    /// `KIND_*`: how the files are named, and what is in them.
+    pub kind: u8 = 0
+    pub circle_size: u8 = 0
+    /// The letter in the names of the equipment, or 0.
+    pub size: u8 = 0
+    /// The end of the names of its palettes. An empty name and `0` stand for the colors of the creature, `1` for those of the pictures.
+    pub palette: gemrb.strings.ResRef = gemrb.strings.ResRef.new("")
+    pub blood_color: i8 = 0
+    /// AV_*
+    pub flags: u32 = 0
+    /// 1000 divided by the number in resdata.ini, or 0.
+    pub walk_scale: u32 = 0
+    pub run_scale: u32 = 0
+    pub bestiary: i32 = -1
+    pub walk_sound: gemrb.strings.ResRef = gemrb.strings.ResRef.new("")
+    pub walk_sound_count: u8 = 0
+    /// The stance that is shown for each one.
+    pub stances: [u8; 19] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18]
+    pub shadow: gemrb.strings.ResRef = gemrb.strings.ResRef.new("")
+}
+
+/// AvatarTableLoader. The result is sorted by `id`, and rows with the same one keep their order.
+pub fn load_avatars(mut tables: gemrb.formats.Tables, resdata: Option<gemrb.formats.Ini>) -> Vec<Avatar> needs { std.Log, gemrb.res.Resources } {
+    let avatars: Vec<Avatar> = []
+    if tables.load("avatars") is .Some(table) {
+        for row in 0..table.row_count() {
+            let avatar = avatar_of(table, row)
+            if resdata is .Some(ini) { avatar.read_resdata(ini, row) }
+            avatars.push(avatar)
+        }
+    } else {
+        gemrb.log.error(AVATAR_OWNER, "A critical animation file is missing!")
+        return []
+    }
+    avatars.sort_by { a, b => a.id.cmp(b.id) }
+
+    if tables.load("bloodclr") is .Some(table) { read_blood_colors(mut avatars, table) }
+    if tables.load("walksnd") is .Some(table) { read_walk_sounds(mut avatars, table) }
+    if tables.load("stances", true) is .Some(table) {
+        for row in 0..table.row_count() {
+            let (from, to) = (table.uint(row, 0), table.uint(row, 1))
+            if from >= STANCES.to_u32() || to >= STANCES.to_u32() {
+                gemrb.log.error(AVATAR_OWNER, "Invalid stances entry: ${table.row_name(row)} $from $to")
+            } else if first_avatar(avatars, table.row_uint(row)) is .Some(i) {
+                avatars[i].stances[from.to_u64()] = to.to_u8()
+            }
+        }
+    }
+    if tables.load("shadows") is .Some(table) {
+        for row in 0..table.row_count() {
+            if first_avatar(avatars, table.row_uint(row)) is .Some(i) { avatars[i].shadow = gemrb.strings.ResRef.new(table.field(row, 0)) }
+        }
+    }
+    if tables.load("wingbuff") is .Some(table) {
+        for row in 0..table.row_count() {
+            if first_avatar(avatars, table.row_uint(row)) is .Some(i) { avatars[i].flags |= table.uint(row, 0) }
+        }
+    }
+    avatars
+}
+
+priv fn avatar_of(table: gemrb.formats.Table, row: u64) -> Avatar {
+    let size = table.field(row, 7)
+    Avatar {
+        id: table.row_uint(row)
+        prefixes: [resref_at(table, row, 0), resref_at(table, row, 1), resref_at(table, row, 2), resref_at(table, row, 3)]
+        kind: byte_at(table, row, 4)
+        circle_size: byte_at(table, row, 5)
+        palette: resref_at(table, row, 6)
+        size: if size.is_empty() || size.starts_with("*") { 0 } else { size.byte(0) }
+    }
+}
+
+priv fn resref_at(table: gemrb.formats.Table, row: u64, column: u64) -> gemrb.strings.ResRef { gemrb.strings.ResRef.new(table.field(row, column)) }
+
+/// Numbers that are too large are the largest one.
+priv fn byte_at(table: gemrb.formats.Table, row: u64, column: u64) -> u8 { std.num.min(table.uint(row, column), 255).to_u8() }
+
+/// The sections count the rows of the file.
+priv fn Avatar.read_resdata(mut avatar: Avatar, ini: gemrb.formats.Ini, row: u64) {
+    let .Some(section) = ini.section("$row") else { return }
+    avatar.walk_scale = scale_of(section, "walkscale")
+    avatar.run_scale = scale_of(section, "runscale")
+    avatar.bestiary = section.int("bestiary", -1)
+}
+
+priv fn scale_of(section: gemrb.formats.Section, key: str) -> u32 {
+    let scale = section.float(key, 0.0)
+    if scale == 0.0 { 0 } else { to_bits((1000.0f32 / scale).to_i32()) }
+}
+
+/// The lowest and the highest number for which this row counts.
+priv fn range_of(table: gemrb.formats.Table, name: str, row: u64) -> Option<(u32, u32)> needs { std.Log } {
+    let (low, high) = (table.uint(row, 1), table.uint(row, 2))
+    if low <= high && high <= 0xffff { return .Some((low, high)) }
+    gemrb.log.error(AVATAR_OWNER, "Invalid $name.2da entry ${table.row_name(row)}: 0x${std.text.fmt_hex_u64(low.to_u64(), 1)}-0x${std.text.fmt_hex_u64(high.to_u64(), 1)}")
+    .None
+}
+
+priv fn read_blood_colors(mut avatars: Vec<Avatar>, table: gemrb.formats.Table) needs { std.Log } {
+    for row in 0..table.row_count() {
+        let .Some((low, high)) = range_of(table, "bloodclr", row) else { continue }
+        let color = std.num.clamp(table.int(row, 0), -128, 127).to_i8()
+        for avatar in mut avatars {
+            if avatar.id < low || avatar.id > high { continue }
+            avatar.blood_color = color
+            avatar.flags = table.uint(row, 3)
+        }
+    }
+}
+
+priv fn read_walk_sounds(mut avatars: Vec<Avatar>, table: gemrb.formats.Table) needs { std.Log } {
+    for row in 0..table.row_count() {
+        let .Some((low, high)) = range_of(table, "walksnd", row) else { continue }
+        let sound = resref_at(table, row, 0)
+        let has_sound = !is_star(sound)
+        for avatar in mut avatars {
+            if avatar.id < low || avatar.id > high { continue }
+            avatar.walk_sound = if has_sound { sound } else { gemrb.strings.ResRef.new("") }
+            avatar.walk_sound_count = if has_sound { byte_at(table, row, 3) } else { 0 }
+        }
+    }
+}
+
+priv fn first_avatar(avatars: [Avatar], id: u32) -> Option<u64> {
+    for i in 0..avatars.len() { if avatars[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// IsStar: a field without a value.
+fn is_star(name: gemrb.strings.ResRef) -> bool { name_of(name).starts_with("*") }
+
+/// The last row whose number is not above this one.
+pub fn Rules.avatar(rules: Rules, animation: u32) -> Option<Avatar> {
+    let id = animation
+    let family = id & 0xf000
+    if rules.has(gemrb.ie.GFFlags.ONE_BYTE_ANIMID) && (family == 0x6000 || family == 0xe000) { id &= 0xff }
+    for i in 0..rules.avatars.len() {
+        let avatar = rules.avatars[rules.avatars.len() - 1 - i]
+        if avatar.id <= id { return .Some(avatar) }
+    }
+    .None
+}

@@ -41,17 +41,15 @@ const NEVER_DEPLETED: u16 = 0
 const DEPLETED_FOR_TODAY: u16 = 3
 const RECHARGES: u32 = 0x800
 
-const EMERGING: u8 = 14
 const ASLEEP: u8 = 16
 
 /// Ticks for a creature of two parts to come out of the ground.
 const EMERGE_TIME: u64 = 15
 
-/// IE_ANI_TWO_PIECE
-const TWO_PIECES: i32 = 17
-
-/// The avatar of the chunks of a body, which shows one of 9 cycles.
-const CHUNKS: u32 = 0x100
+/// ITEM_LOC_WEAPON, ITEM_AT_MELEE and IE_INV_ITEM_TWOHANDED
+const WEAPON_PLACE: u8 = 1
+const MELEE_ABILITY: u8 = 1
+const NEEDS_TWO_HANDS: u32 = 0x200
 
 /// The walking rate if nothing tells another one.
 const USUAL_RATE: u32 = 9
@@ -505,7 +503,7 @@ priv fn World.start_stats(mut world: World, id: ActorId) needs { std.Log, gemrb.
     let .Some(actor) = world.actor(id) else { return }
     let (animation, state) = (base_of(actor, gemrb.ie.IE_ANIMATION_ID.to_u64()), base_of(actor, gemrb.ie.IE_STATE_ID.to_u64()))
     world.set_animation(id, animation)
-    let emerges = if world.avatar_of(animation) is .Some(avatar) { avatar.kind == TWO_PIECES } else { false }
+    let emerges = if world.actor(id) is .Some(made) { made.has_two_pieces() } else { false }
     if state & gemrb.ie.STATE_DEAD != 0 {
         world.set_stance(id, LYING)
         let _ = world.modify_actor(id) { mut a => a.core.flags = (a.core.flags & ~(IF_ACTIVE | IF_IDLE)) | IF_REALLYDIED }
@@ -530,90 +528,111 @@ priv fn World.start_stats(mut world: World, id: ActorId) needs { std.Log, gemrb.
     world.add_bonus_spells(id)
 }
 
-/// A row of avatars.2da.
-struct Avatar {
-    number: u32
-    /// The start of the names of its pictures.
-    prefix: str
-    kind: i32
-    circle_size: i32
-}
-
-/// CharAnimations::CharAnimations: the last avatar whose number is not above the one of the animation.
-priv fn World.avatar_of(mut world: World, animation: u32) -> Option<Avatar> needs { std.Log, gemrb.res.Resources } {
-    let wanted = animation & 0xffff
-    if world.rules.has(gemrb.ie.GFFlags.ONE_BYTE_ANIMID) && (wanted & 0xf000 == 0x6000 || wanted & 0xf000 == 0xe000) { wanted &= 0xff }
-    let .Some(table) = world.tables.load("avatars") else { return .None }
-    let best: Option<(u32, u64)> = .None
-    for row in 0..table.row_count() {
-        let number = number_at(table.row_name(row), 16)
-        let is_better = if best is .Some(other) { number >= other.0 } else { true }
-        if number <= wanted && is_better { best = .Some((number, row)) }
+/// UpdateWeaponAnimation, for a weapon that is no ammunition.
+// shortcut: two weapons count as one, until stage 9 has IsDualWielding
+fn World.show_weapon(mut world: World, id: ActorId, item: gemrb.formats.Item, flags: u32) needs { std.Log, gemrb.res.Resources } {
+    let letters = std.text.from_utf8_slice(item.animation) ?? ""
+    let moves: [u16; 3] = [100, 0, 0]
+    if item.abilities.find_index({ ability => ability.location == WEAPON_PLACE && ability.kind == MELEE_ABILITY }) is .Some(i) {
+        for n in 0u64..3 { moves[n] = item.abilities[i].melee_animation.get(n) ?? 0 }
     }
-    let .Some((number, row)) = best else { return .None }
-    .Some(Avatar { number, prefix: table.field(row, 0).to_owned(), kind: table.int(row, 4), circle_size: table.int(row, 5) })
+    world.use_weapon(id, letters, moves, if flags & NEEDS_TWO_HANDS != 0 { TWO_HANDED } else { 0 })
 }
 
-/// The number of pictures in a cycle of a BAM file. None without the file.
-priv fn picture_count(name: str, cycle: u64) -> Option<i32> needs { std.Log, gemrb.res.Resources } {
-    let found = gemrb.res.Resources.find(name, gemrb.res.ResType.Bam.format(), false)
-    let .Some(file) = move found else { return .None }
-    defer gemrb.res.Resource.close(move file)
-    let bam = try { gemrb.image.decode_bam(file.reader())? } catch { gemrb.image.BadImage { .. } => return .None }
-    .Some(bam.cycle_size(cycle).to_i32())
-}
-
-/// SetUsedWeapon drops the pictures, and those of the stance are made again. A new picture starts at a random frame, but a single one draws nothing.
-// shortcut: only avatars with the file G17 that stand, until stage 11 knows the files of all kinds and stances
-fn World.renew_stance(mut world: World, id: ActorId) needs { std.Log, gemrb.res.Resources } {
-    let .Some(actor) = world.actor(id) else { return }
-    if world.rules.has(gemrb.ie.GFFlags.RESDATA_INI) || actor.motion.stance != AWAKE { return }
-    let face = actor.motion.new_orientation.index().to_u64()
-    let .Some(avatar) = world.avatar_of(base_of(actor, gemrb.ie.IE_ANIMATION_ID.to_u64())) else { return }
-    // the files have 9 of the 16 orientations, and the others are their mirror images
-    let cycle = 63 + (if face > 8 { 16 - face } else { face })
-    let count = picture_count("${avatar.prefix}G17", cycle) ?? 0
-    if count > 1 { let _ = world.draw(0, count - 1) }
+/// IE_COLORS and the six after it.
+fn colors_of(stats: [u32]) -> [u32; 7] {
+    let colors: [u32; 7] = [0; 7]
+    for i in 0u64..7 { colors[i] = stats[gemrb.ie.IE_COLORS.to_u64() + i] }
+    colors
 }
 
 /// SetAnimationID
-// shortcut: the speed of the games with resdata.ini, the colors of the circle and the colors of the figure come with stage 11
 fn World.set_animation(mut world: World, id: ActorId, animation: u32) needs { std.Log, gemrb.res.Resources } {
-    if world.rules.has(gemrb.ie.GFFlags.ONE_BYTE_ANIMID) && animation & 0xf000 == 0xe000 {
+    let is_plain = world.rules.has(gemrb.ie.GFFlags.ONE_BYTE_ANIMID) && animation & 0xf000 == 0xe000
+    let _ = world.modify_actor(id) { mut a =>
+        a.drawing.parts.clear()
+        a.drawing.shadow.clear()
         // PST does not color these
-        let _ = world.modify_actor(id) { mut a => a.base[gemrb.ie.IE_COLORCOUNT.to_u64()] = 0 }
+        if is_plain { a.base[gemrb.ie.IE_COLORCOUNT.to_u64()] = 0 }
     }
-    let .Some(avatar) = world.avatar_of(animation) else {
-        gemrb.log.error("World", "No avatar for the animation 0x${hex_of(animation)}")
-        let _ = world.modify_actor(id) { mut a => a.figure.no_avatar = true }
+    let old = world.take_animation(id)
+    let .Some(actor) = world.actor(id) else { return }
+    let colors = colors_of(actor.base)
+    let (shield, helmet, weapon) = (actor.figure.shield.clone(), actor.figure.helmet.clone(), actor.figure.weapon.clone())
+    let armor = std.num.min(base_of(actor, gemrb.ie.IE_ARMOR_TYPE.to_u64()), 255).to_u8()
+    let made = CharacterAnimation.new(world.rules, animation & 0xffff, armor)
+    let .Some(found) = move made else { return }
+    let new = move found
+    if !new.has_files() {
+        gemrb.log.error("World", "No files for the animation 0x${hex_of(animation)}")
         return
     }
-    let _ = world.modify_actor(id) { mut a =>
-        a.figure.no_avatar = false
-        a.base[gemrb.ie.IE_DONOTJUMP.to_u64()] = if avatar.circle_size == 0 { BIRD } else { 0 }
-        a.motion.circle_size = avatar.circle_size
+    new.set_offhand(shield)
+    new.set_helmet(helmet)
+    new.set_weapon(weapon)
+    // a locked palette goes on in the new animation
+    if move old is .Some(previous) {
+        if previous.locked && previous.palettes[0].is_some() {
+            new.palettes[0] = previous.palettes[0].clone()
+            new.locked = true
+        }
     }
+    let is_bird = new.avatar.circle_size == 0
+    world.put_animation(id, move new)
+    let _ = world.modify_actor(id) { mut a => a.base[gemrb.ie.IE_DONOTJUMP.to_u64()] = if is_bird { BIRD } else { 0 } }
+    world.update_circle(id)
+    world.color_figure(id, colors, false)
+
     let _ = world.change_base_only(id, gemrb.ie.IE_MOVEMENTRATE, USUAL_RATE)
-    if world.rules.has(gemrb.ie.GFFlags.RESDATA_INI) { return }
-    let rate: Option<i32> = .None
-    if world.tables.load("moverate", true) is .Some(table) {
-        if table.find_text(0, "0x${hex_of(animation)}", 0) is .Some(row) { rate = .Some(table.int(row, 1)) }
+    if !world.rules.has(gemrb.ie.GFFlags.RESDATA_INI) {
+        let rate: Option<i32> = .None
+        if world.tables.load("moverate", true) is .Some(table) {
+            if table.find_text(0, "0x${hex_of(animation)}", 0) is .Some(row) { rate = .Some(table.int(row, 1)) }
+        }
+        if rate.is_none() { rate = world.walk_pictures(id) }
+        if rate is .Some(number) {
+            let _ = world.change_base_only(id, gemrb.ie.IE_MOVEMENTRATE, to_bits(number))
+        } else {
+            gemrb.log.warning("World", "No movement rate for the animation 0x${hex_of(animation)}")
+        }
     }
-    if rate.is_none() { rate = world.walk_pictures(avatar) }
-    if rate is .Some(number) { let _ = world.change_base_only(id, gemrb.ie.IE_MOVEMENTRATE, to_bits(number)) }
     let speed = world.calculate_speed(id)
     let _ = world.modify_actor(id) { mut a => a.figure.walk_scale = speed }
 }
 
-/// Makes the pictures of the walk to the south, which start at a random frame, and gives their number.
-// shortcut: only avatars with the file G11, until stage 11 knows the files of all kinds
-priv fn World.walk_pictures(mut world: World, avatar: Avatar) -> Option<i32> needs { std.Log, gemrb.res.Resources } {
-    // the cycle is drawn before the file is looked for
-    if avatar.number == CHUNKS { let _ = world.draw(0, 8) }
-    let count = picture_count("${avatar.prefix}G11", 0) ?? 0
-    if count == 0 { return .None }
-    if count > 1 { let _ = world.draw(0, count - 1) }
-    .Some(count)
+/// Makes the pictures of the walk to the south, and gives their number.
+priv fn World.walk_pictures(mut world: World, id: ActorId) -> Option<i32> needs { std.Log, gemrb.res.Resources } {
+    let taken = world.take_animation(id)
+    let .Some(found) = move taken else { return .None }
+    let animation = move found
+    let files = world.take_files()
+    let set = animation.animation(WALKING, .S, mut files, mut world.rng) catch { MissingStance { .. } => .None }
+    let count: Option<i32> = .None
+    if set is .Some(place) && animation.sets[place][0] is .Some(part) { count = .Some(part.animation.frame_count().to_i32()) }
+    world.animation_files = .Some(move files)
+    world.put_animation(id, move animation)
+    count
+}
+
+/// UpdateAnimationID for stats that effects changed: the animation of a member follows from the tables that avprefix.2da names.
+fn World.update_animation(mut world: World, id: ActorId) needs { std.Log, gemrb.res.Resources, Effects, GuiRules } {
+    let .Some(actor) = world.actor(id) else { return }
+    if actor.party_slot == 0 { return }
+    let (stats, base) = (actor.modified.clone(), base_of(actor, gemrb.ie.IE_ANIMATION_ID.to_u64()))
+    let .Some(schemes) = world.tables.load("avprefix") else { return }
+    let first = to_bits(schemes.int(0, 0))
+    // C++ takes no longer table
+    let names = [schemes.field(row, 0).to_owned() for row in 1..schemes.row_count() if schemes.row_count() < 8]
+    let now = stats[gemrb.ie.IE_ANIMATION_ID.to_u64()]
+    if first == 0 || names.is_empty() || now < first || now > first.wrapping_add(0x1000) { return }
+    let .Some(symbols) = gemrb.formats.load_symbols("stats") else { return }
+    let new = first
+    for name in names {
+        let .Some(table) = world.tables.load(name) else { return }
+        let stat = gemrb.formats.translate_stat(symbols, table.field(0, 0))
+        new = new.wrapping_add(table.uint((stats.get_cloned(stat.to_u64()) ?? 0).to_u64(), 0))
+    }
+    if new != base { let _ = world.change_base(id, gemrb.ie.IE_ANIMATION_ID, new) }
 }
 
 /// At least two digits, as in moverate.2da.

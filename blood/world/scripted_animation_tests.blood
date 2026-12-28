@@ -1,0 +1,1201 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace gemrb.world
+
+// the values of BlitFlags, as in gemrb.host
+const DRAW_HALFTRANS: u32 = 2
+const DRAW_BLENDED: u32 = 8
+const DRAW_ONE_MINUS_DST: u32 = 0x80
+const DRAW_COLOR_MOD: u32 = 0x1000
+const DRAW_ALPHA_MOD: u32 = 0x2000
+const DRAW_MIRROR_X: u32 = 0x10000
+const DRAW_MIRROR_Y: u32 = 0x20000
+const DRAW_GREY: u32 = 0x80000
+const DRAW_SEPIA: u32 = 0x2000000
+/// STENCIL_ALPHA, RED, GREEN, DITHER and BLUE.
+const DRAW_STENCILS: [u32; 5] = [0x800000, 0x1000000, 0x8000000, 0x10000000, 0x20000000]
+
+/// The boxes of the frames in the BAM files of these tests, as in the files: x and y are the place of the origin inside of the frame.
+/// The frame without a width is one whose pixels cannot be read.
+const FRAMES: [gemrb.geom.Region; 4] = [
+    gemrb.geom.Region { x: 3, y: 9, w: 10, h: 12 }, gemrb.geom.Region { x: -2, y: 4, w: 6, h: 5 },
+    gemrb.geom.Region { x: 1, y: 1, w: 2, h: 2 }, gemrb.geom.Region { x: 0, y: 0, w: 0, h: 0 },
+]
+const HOLE: u16 = 3
+
+/// As in demo/gem-demo.ini.
+const TRANSLUCENT_SHADOWS: i32 = 1
+
+/// Longer than a frame of 15 per second, so that each step shows the next one.
+const STEP_MS: u64 = 67
+
+/// A BAM file with the palette of `carot`, which is carot.bam. Each cycle lists its frames.
+priv fn bam_file(carot: [u8], cycles: [Vec<u16>]) -> Vec<u8> {
+    let w = gemrb.streams.Writer.new()
+    let table = 24 + FRAMES.len() * 12 + cycles.len() * 4
+    let lookup = table + 1024
+    let pixels = lookup
+    for cycle in cycles { pixels += 2 * cycle.len() }
+    w.push_name(b"BAM V1  ", 8)
+    w.push_u16(FRAMES.len().to_u16())
+    w.push_u8(cycles.len().to_u8())
+    w.push_u8(0)
+    for place in [24u64, table, lookup] { w.push_u32(place.to_u32()) }
+    for frame in FRAMES {
+        w.push_u16(frame.w.to_u16())
+        w.push_u16(frame.h.to_u16())
+        w.push_point(frame.origin())
+        w.push_u32(pixels.to_u32() | (if frame.w > 0 { 0x80000000 } else { 0 }))
+    }
+    let first: u64 = 0
+    for cycle in cycles {
+        w.push_u16(cycle.len().to_u16())
+        w.push_u16(first.to_u16())
+        first += cycle.len()
+    }
+    for byte in carot[24 + 12 + 4..][..1024] { w.push_u8(byte) }
+    for cycle in cycles { for frame in cycle { w.push_u16(frame) } }
+    w.push_filling(120)
+    w.into_vec()
+}
+
+/// `count` cycles as Cells() of WorldVectors.h makes them: cycle i has i % 4 + 2 frames.
+priv fn counted_cycles(count: u64) -> Vec<Vec<u16>> { [Vec.filled<u16>(i % 4 + 2, 0) for i in 0..count] }
+
+priv fn vvc_file(numbers: [(u64, u32)], names: [(u64, str)]) -> Vec<u8> {
+    let bytes = std.Vec.zeroed_u8(492)
+    for i in 0u64..4 { bytes[DURATION + i] = 255 }
+    let put = [(0u64, "VVC V1.0")].to_vec()
+    for (place, name) in names { put.push((place, name.clone())) }
+    for (place, name) in put { for i in 0..name.len() { bytes[place + i] = name.byte(i) } }
+    for (place, number) in numbers { for i in 0u64..4 { bytes[place + i] = ((number >> (8 * i).to_u32()) & 255).to_u8() } }
+    bytes
+}
+
+// places in a VVC file
+const DRAWING: u64 = 0x18
+const SEQUENCE: u64 = 0x20
+const X_OFFSET: u64 = 0x28
+const Y_OFFSET: u64 = 0x2c
+const RATE: u64 = 0x34
+const FACES: u64 = 0x38
+const FACE: u64 = 0x3c
+const FACE_FLAGS: u64 = 0x40
+const Z_OFFSET: u64 = 0x4c
+const LIGHT_WIDTH: u64 = 0x50
+const LIGHT_HEIGHT: u64 = 0x54
+const LIGHT_POWER: u64 = 0x58
+const DURATION: u64 = 0x5c
+const ONSET_CYCLE: u64 = 0x68
+const HOLD_CYCLE: u64 = 0x6c
+const RELEASE_CYCLE: u64 = 0x90
+
+/// Files in memory: CYCLES01 to CYCLES17, whose third cycle is empty in the last one, those of the hand-made tests, and some of the demo.
+priv fn made_files() -> gemrb.res.Manager needs { std.sys.Fs } fails { std.sys.IoError } {
+    let carot = provide { std.sys.SystemFs } { std.sys.Fs.read("demo/override/carot.bam")? }
+    std.sys.Fs.make_dir_all("made")?
+    for i in 1u64..=17 {
+        let cycles = counted_cycles(if i == 17 { 4 } else { i })
+        if i == 17 { cycles[2].clear() }
+        std.sys.Fs.write("made/CYCLES${if i < 10 { "0" } else { "" }}$i.bam", bam_file(carot, cycles))?
+    }
+    let long = Vec.filled<u16>(10, 0)
+    for (name, cycles) in [
+        ("ONE", [[0u16, 1, 2].to_vec()].to_vec()), ("TWO", [[0u16, 1].to_vec(), [1u16, 2, 0].to_vec()].to_vec()),
+        ("THREE", [[0u16, 1].to_vec(), [1u16, 2, 0].to_vec(), [2u16, 1].to_vec()].to_vec()),
+        // the second part of the pair has shorter cycles
+        ("PAIR", [[0u16, 0, 0].to_vec(), [1u16].to_vec(), long.clone(), [2u16, 1].to_vec()].to_vec()),
+        ("LONG", [long.clone()].to_vec()), ("SLOW", [long.clone()].to_vec()), ("LONGNAME", [long.clone()].to_vec()),
+        ("BOTH", [long.clone()].to_vec()), ("HOLES", [[0u16, HOLE, 1].to_vec()].to_vec()), ("NOFIRST", [Vec.new<u16>(), [0u16, 1].to_vec()].to_vec()), ("NOCYCLE", Vec.new<Vec<u16>>()),
+    ] { std.sys.Fs.write("made/$name.bam", bam_file(carot, cycles))? }
+    std.sys.Fs.write("made/BOTH.vvc", vvc_file([(SEQUENCE, 9)], [(8, "TWO"), (0x80, "HOLD")]))?
+    std.sys.Fs.write("made/NOIMAGE.vvc", vvc_file([(SEQUENCE, 9)], [(8, "NOWHERE")]))?
+    // a frame of 4 by 4 without blocks, in one cycle
+    let new_kind = gemrb.streams.Writer.new()
+    new_kind.push_name(b"BAM V2  ", 8)
+    for number in [1u32, 1, 0, 32, 44, 48, 0x40004, 0, 0, 1] { new_kind.push_u32(number) }
+    std.sys.Fs.write("made/NEWKIND.bam", new_kind.into_vec())?
+    std.sys.Fs.write("made/BROKEN.bam", std.bytes.of_str("BAM V1  broken"))?
+    std.sys.Fs.write("made/animfps.2da", std.bytes.of_str("2DA V1.0\n15\n FPS\nSLOW 5\n"))?
+    for (from, to) in [("demo/override/pal16.png", "pal16.png"), ("gemrb/tests/resources/BMPImporter/sample_8bit.bmp", "ONE7.bmp"), ("gemrb/tests/resources/BMPImporter/sample_8bit.bmp", "LONGNAM1.bmp"), ("gemrb/unhardcoded/pst/s914rune.vvc", "s914rune.vvc")] {
+        let bytes = provide { std.sys.SystemFs } { std.sys.Fs.read(from)? }
+        std.sys.Fs.write("made/$to", bytes)?
+    }
+    let files = gemrb.res.Manager.new()
+    files.add("made", gemrb.res.Source.directory("made")?)
+    files
+}
+
+priv fn gradient_row(row: i32) -> Vec<gemrb.image.Color> needs { gemrb.res.Resources, std.Log } fails { NotFound } {
+    let picture = gemrb.image.load_image("pal16").get()?
+    [picture.pixel(at(x, row)) for x in 0i32..16]
+}
+
+priv fn palette_text(palette: Option<gemrb.image.Palette>) -> str {
+    let .Some(colors) = palette else { return gemrb.testkit.hex64(0) }
+    let bytes = std.bytes.Bytes.new()
+    for i in 0u64..256 { bytes.push_u32_le(colors.color(i.to_u8()).packed()) }
+    hash_text(bytes.view_of())
+}
+
+/// CellLine of WorldVectors.h
+priv fn cell_line(cell: ScriptedAnimation) -> str {
+    let (frame, mirrored) = if cell.shown() is .Some(now) {
+        let is_mirrored = if now.frame(0) is .Some(first) { first.mirror_x } else { false }
+        ("${now.frame_index()}", if is_mirrored { "m" } else { "" })
+    } else { ("-1", "") }
+    let state = "${cell.phase} ${cell.sound_phase} ${cell.orientation.index()} ${cell.delay} ${cell.current_frame()} $frame$mirrored"
+    "$state ${cell.tint.a} ${hex_text(cell.sequence_flags)} ${hex_text(cell.transparency)} ${palette_text(cell.palette)}"
+}
+
+/// The sounds, as Events() of WorldVectors.h writes them. Nothing plays there, so the changes of sounds do not show.
+priv fn sounds_text(mut world: World) -> str {
+    let parts: Vec<str> = []
+    for event in world.take_events() {
+        if event is .Sound(sound) {
+            let place = sound.place ?? at(-1, -1)
+            parts.push("sound ${res_text(sound.name)} 0 at ${point_text(place)},0${if sound.loops { " loop" } else { "" }}")
+        }
+    }
+    if parts.is_empty() { "" } else { " | ${std.text.join(parts, "; ")}" }
+}
+
+/// DrawModifier of WorldVectors.h
+priv fn draw_change(mut inputs: gemrb.testkit.Inputs) -> ColorMod {
+    let kind: ColorChange = match inputs.pick(0, 3) { 0 => .None, 1 => .Add, 2 => .Tint, _ => .Brighten }
+    let speed = inputs.pick(0, 12)
+    let phase = inputs.pick(0, 20)
+    let locked = inputs.pick(0, 1) == 1
+    let (r, g, b) = (inputs.pick(0, 255), inputs.pick(0, 255), inputs.pick(0, 255))
+    ColorMod { kind, color: gemrb.image.Color { r: r.to_u8(), g: g.to_u8(), b: b.to_u8(), a: 0 }, speed, phase, locked }
+}
+
+priv fn cycles_name(number: i32) -> str { "CYCLES${if number < 10 { "0" } else { "" }}$number" }
+
+priv const SOUND_NAMES: [str; 3] = ["ONSET", "HOLD", "RELEASE"]
+
+/// The VVC file that Cells() draws.
+priv fn draw_vvc(mut inputs: gemrb.testkit.Inputs, name: str) -> Vec<u8> {
+    let numbers: Vec<(u64, u32)> = []
+    let drawing: u32 = 0
+    for flag in [0x10u32, 0x20, 8] { if inputs.pick(0, 3) == 0 { drawing |= flag } }
+    numbers.push((DRAWING, drawing))
+    let sequence = 8 | inputs.pick(0, 1).to_u32()
+    if inputs.pick(0, 7) == 0 { sequence |= 0x80000000 }
+    if inputs.pick(0, 7) == 0 { sequence |= 2 }
+    numbers.push((SEQUENCE, sequence))
+    for place in [X_OFFSET, Y_OFFSET] { numbers.push((place, inputs.pick(-20, 20).cast_unsigned())) }
+    numbers.push((RATE, inputs.pick(0, 40).to_u32()))
+    numbers.push((FACES, [0u32, 1, 5, 9, 16][inputs.pick(0, 4).to_u64()]))
+    numbers.push((FACE, inputs.pick(0, 15).to_u32()))
+    numbers.push((FACE_FLAGS, if inputs.pick(0, 3) != 0 { 0 } else { 8 }))
+    numbers.push((Z_OFFSET, inputs.pick(-5, 30).cast_unsigned()))
+    let size = inputs.pick(10, 30).to_u32()
+    numbers.push((LIGHT_WIDTH, size))
+    numbers.push((LIGHT_HEIGHT, size))
+    numbers.push((LIGHT_POWER, inputs.pick(0, 255).to_u32()))
+    numbers.push((DURATION, inputs.pick(-1, 40).cast_unsigned()))
+    for place in [ONSET_CYCLE, HOLD_CYCLE, RELEASE_CYCLE] { numbers.push((place, inputs.pick(0, 4).to_u32())) }
+    let names = [(8u64, name.clone())].to_vec()
+    for (i, place) in [(0u64, 0x78u64), (1, 0x80), (2, 0x94)] { if inputs.pick(0, 1) == 1 { names.push((place, SOUND_NAMES[i].clone())) } }
+    vvc_file(numbers, names)
+}
+
+test "T615 phases of scripted animations" {
+    provide { std.sys.MemFs, std.Log.Null } {
+        let files = made_files()?
+        provide { gemrb.res.Live(files) } {
+            let world = World.new(Rules.new(), 615)
+            let inputs = gemrb.testkit.Inputs.new(615)
+            let lines = gemrb.testkit.Vectors.new()
+            world.game.time = 36000
+            world.control.options.insert("Translucent Shadows", TRANSLUCENT_SHADOWS)
+            let now: u64 = 3600000
+            for n in 0i32..240 {
+                let number = inputs.pick(1, 17)
+                let name = cycles_name(number)
+                let cell = if n % 2 == 1 {
+                    let bytes = draw_vvc(mut inputs, name)
+                    world.read_vvc(gemrb.streams.Reader.new(bytes))
+                } else {
+                    let twin = inputs.pick(0, 2)
+                    let cycles: BamCycles = if number > 6 || twin == 0 { .All } else if twin == 1 { .Second } else { .Pair }
+                    let bytes = std.sys.Fs.read("made/$name.bam")?
+                    let bam = gemrb.image.decode_bam(gemrb.streams.Reader.new(bytes))?
+                    let made = world.animate_bam(resource(name), bam, cycles)
+                    for i in 0i32..3 { if inputs.pick(0, 1) == 1 { made.set_sound(i, resource(SOUND_NAMES[i.to_u64()])) } }
+                    made
+                }
+                cell.set_position(at(600, 900))
+                cell.set_delay(inputs.pick(0, 6).to_u32())
+                cell.set_default_duration(world.game.time + inputs.pick(0, 30).to_u32())
+                if inputs.pick(0, 1) == 1 { cell.play_once() }
+                let gradient = inputs.pick(0, 9)
+                if gradient < 3 { cell.set_gradient(gradient_row(gradient)?, world.translucent_shadows) }
+                let fade = inputs.pick(-1, 60)
+                if fade > 0 { cell.set_fade(200, fade) }
+                cell.set_effect_owned(inputs.pick(0, 1) == 1)
+                if inputs.pick(0, 3) == 0 { cell.alter_palette(draw_change(mut inputs), world.translucent_shadows) }
+                let offsets = "${cell.x_offset},${cell.y_offset},${cell.z_offset}"
+                lines.line("$n made ${cell.orientations} ${cell.orientation_flags} ${cell.duration.cast_signed()} $offsets ${cell.sequence_duration(15)} ${cell.twin.len()}")
+                for step in 0i32..60 {
+                    now += 33
+                    world.game.time += 1
+                    if step == 20 { cell.active = false }
+                    let clock = CellClock { now, time: world.game.time }
+                    let ended = cell.update(gemrb.geom.Orientation.from_index(n), clock, mut world.sounds, mut world.events)
+                    let twin = std.text.join([" twin ${cell_line(twin)}" for twin in cell.twin], "")
+                    lines.line("$n $step ${bit(ended)} ${cell_line(cell)}$twin${sounds_text(mut world)}")
+                    if ended { break }
+                }
+            }
+            provide { std.sys.SystemFs } { lines.assert_equal("world.txt", "scripted animations")? }
+        }
+    }
+}
+
+/// One animation that is advanced by a frame at a time.
+priv struct Running {
+    cell: ScriptedAnimation
+    clock: CellClock
+}
+
+priv fn Running.step(mut r: Running, mut world: World, orientation: gemrb.geom.Orientation = .S) -> bool needs { std.Log } {
+    r.clock.now += STEP_MS
+    r.clock.time += 1
+    r.cell.update(orientation, r.clock, mut world.sounds, mut world.events)
+}
+
+/// The first two steps only start the clock and end the delay of 0, and the second one shows the first frame.
+priv fn started_cell(move cell: ScriptedAnimation, mut world: World, orientation: gemrb.geom.Orientation = .S) -> Running needs { std.Log, std.test.Asserts } {
+    let r = Running { cell, clock: CellClock { now: 1000000, time: 100 } }
+    assert !r.step(mut world, orientation) && r.cell.just_created
+    assert !r.step(mut world, orientation) && !r.cell.just_created
+    r
+}
+
+priv fn loaded(mut world: World, name: str, pair: bool = false) -> ScriptedAnimation needs { std.Log, gemrb.res.Resources } fails { NotFound } {
+    let cell = world.load_scripted_animation(resource(name), pair).get()?
+    cell.set_position(at(600, 900))
+    cell
+}
+
+/// Without an end, if `numbers` have none.
+priv fn vvc_cell(mut world: World, numbers: [(u64, u32)], image: str = "ONE") -> ScriptedAnimation needs { std.Log, gemrb.res.Resources } {
+    let bytes = vvc_file(numbers, [(8, image.clone())])
+    let cell = world.read_vvc(gemrb.streams.Reader.new(bytes))
+    cell.set_position(at(600, 900))
+    cell
+}
+
+priv fn frame_index(cell: ScriptedAnimation) -> i64 { if cell.shown() is .Some(anim) { anim.frame_index().to_i64() } else { -1 } }
+
+priv fn rgba(r: u8, g: u8, b: u8, a: u8) -> gemrb.image.Color { gemrb.image.Color { r, g, b, a } }
+
+const VIEW: gemrb.geom.Region = gemrb.geom.Region { x: 100, y: 50, w: 640, h: 480 }
+const DAYLIGHT: gemrb.image.Color = gemrb.image.Color { r: 128, g: 64, b: 255, a: 77 }
+
+/// By hand: the frames of ONE cover -3,-9 7x10, 2,-4 6x5 and -1,-1 2x2 from the place, and the point itself, together -3,-9 11x12.
+test "T615 the box of a scripted animation" {
+    provide { std.sys.MemFs, std.Log.Null } {
+        let files = made_files()?
+        provide { gemrb.res.Live(files) } {
+            let world = World.new(Rules.new(), 1)
+            // before it starts, the phase is the onset, which has no picture
+            let cell = loaded(mut world, "ONE")?
+            assert region_text(cell.drawing_region()) == "600,900 0x0"
+            let r = started_cell(move cell, mut world)
+            assert region_text(r.cell.drawing_region()) == "597,891 11x12"
+            // the flag for the height does not count here
+            r.cell.sequence_flags |= IE_VVC_HEIGHT
+            assert region_text(r.cell.drawing_region()) == "597,891 11x12"
+            r.cell.x_offset = 40
+            r.cell.y_offset = 25
+            r.cell.z_offset = 5
+            // the place itself stays inside
+            assert region_text(r.cell.drawing_region()) == "600,900 48x23"
+            r.cell.x_offset = -40
+            r.cell.y_offset = -25
+            assert region_text(r.cell.drawing_region()) == "557,861 43x39"
+            // -3,-9 11x12 becomes -8,-9 and -3,-3 in the mirror
+            for (tint, box) in [(0u32, "597,891 11x12"), (0x10000, "592,891 11x12"), (0x20000, "597,897 11x12"), (0x30000, "592,897 11x12"), (0x10, "597,891 11x12"), (0x20, "597,891 11x12")] {
+                let mirrored = started_cell(vvc_cell(mut world, [(SEQUENCE, 9), (DRAWING, tint)]), mut world, .N)
+                assert region_text(mirrored.cell.drawing_region()) == box
+            }
+
+            // the light has its place in the middle, 20 / 2 and 11 / 2
+            let numbers = [(SEQUENCE, 0xBu32), (LIGHT_WIDTH, 20), (LIGHT_HEIGHT, 11), (LIGHT_POWER, 300), (X_OFFSET, 7), (Y_OFFSET, 3), (Z_OFFSET, 20)]
+            let lit = started_cell(vvc_cell(mut world, numbers), mut world)
+            assert lit.cell.light == .Some(CellLight { size: gemrb.geom.Size { w: 20, h: 11 }, intensity: 44 })
+            // light 597,878 20x11 and picture 604,874 11x12, with 600,900
+            assert region_text(lit.cell.drawing_region()) == "597,874 20x26"
+            assert vvc_cell(mut world, numbers).light.is_none()
+            // light 597,935 20x11 below picture 604,931 11x12
+            lit.cell.y_offset = 60
+            assert region_text(lit.cell.drawing_region()) == "597,900 20x46"
+        }
+    }
+}
+
+test "T615 the box and the place of a pair" {
+    provide { std.sys.MemFs, std.Log.Null } {
+        let files = made_files()?
+        provide { gemrb.res.Live(files) } {
+            let world = World.new(Rules.new(), 1)
+            let r = started_cell(loaded(mut world, "PAIR")?, mut world)
+            assert r.cell.twin.len() == 1
+            // the onset of the first part has frame 0, that of the second one frame 1
+            assert region_text(r.cell.drawing_region()) == "597,891 11x12"
+            r.cell.twin[0].x_offset = 20
+            r.cell.twin[0].y_offset = -30
+            assert region_text(r.cell.drawing_region()) == "597,866 31x37"
+            assert region_text(r.cell.twin[0].drawing_region()) == "600,866 28x34"
+            r.cell.set_position(at(100, 100))
+            assert region_text(r.cell.drawing_region()) == "97,66 31x37"
+        }
+    }
+}
+
+/// D871: C++ reads outside of its table of pictures.
+test "T615 animations that have ended or never started" {
+    provide { std.sys.MemFs, std.Log.Null } {
+        let files = made_files()?
+        provide { gemrb.res.Live(files) } {
+            let world = World.new(Rules.new(), 1)
+            let cell = loaded(mut world, "ONE")?
+            cell.play_once()
+            let r = started_cell(move cell, mut world)
+            assert !r.step(mut world) && !r.step(mut world) && r.step(mut world)
+            assert r.cell.phase == 3 && r.cell.shown().is_none() && region_text(r.cell.drawing_region()) == "600,900 0x0"
+            assert r.cell.draw(VIEW, DAYLIGHT, 0, 0).is_empty()
+            // and it stays so
+            assert r.step(mut world) && r.cell.phase == 3
+
+            // the second part ends long before the first one, which goes on alone
+            let pair = loaded(mut world, "PAIR")?
+            pair.play_once()
+            let p = started_cell(move pair, mut world)
+            for _ in 0..5 { assert !p.step(mut world) }
+            assert p.cell.phase == P_HOLD && p.cell.twin[0].phase == 3
+            assert region_text(p.cell.drawing_region()) == "597,891 10x12"
+            assert p.cell.draw(VIEW, DAYLIGHT, 0, 0).len() == 1
+
+            // not a VVC file
+            let empty = world.read_vvc(gemrb.streams.Reader.new(std.bytes.of_str("VVC V2.0")))
+            assert empty.phase == P_NOTINITED && empty.shown().is_none() && region_text(empty.drawing_region()) == "0,0 0x0"
+            assert empty.draw(VIEW, DAYLIGHT, 0, 0).is_empty() && empty.current_frame() == 0 && empty.sequence_duration(15) == 0
+        }
+    }
+}
+
+test "T615 flags for drawing a scripted animation" {
+    provide { std.sys.MemFs, std.Log.Null } {
+        let files = made_files()?
+        provide { gemrb.res.Live(files) } {
+            let world = World.new(Rules.new(), 1)
+            let r = started_cell(loaded(mut world, "ONE")?, mut world)
+            let stencils: u32 = 0
+            for flag in DRAW_STENCILS { stencils |= flag }
+            for (own, given, want) in [
+                (0u32, 0u32, 0u32), (IE_VVC_TRANSPARENT, 0, DRAW_HALFTRANS), (IE_VVC_BLENDED, 0, DRAW_ONE_MINUS_DST),
+                (IE_VVC_SEPIA, 0, DRAW_SEPIA), (0, DRAW_SEPIA, DRAW_SEPIA), (IE_VVC_NO_SEPIA, DRAW_SEPIA, 0), (IE_VVC_SEPIA | IE_VVC_NO_SEPIA, 0, 0),
+                (IE_VVC_GREYSCALE, 0, DRAW_GREY), (0, DRAW_GREY, DRAW_GREY), (IE_VVC_NO_TIMESTOP, DRAW_GREY, 0), (IE_VVC_GREYSCALE | IE_VVC_NO_TIMESTOP, DRAW_GREY, 0),
+                (0x10000, 0, DRAW_COLOR_MOD | DRAW_ALPHA_MOD), (0x20000, 0, DRAW_COLOR_MOD | DRAW_ALPHA_MOD), (IE_VVC_TINT, 0, DRAW_COLOR_MOD | DRAW_ALPHA_MOD),
+                (0, DRAW_ALPHA_MOD, DRAW_ALPHA_MOD), (0, stencils, stencils), (IE_VVC_NOCOVER_2, stencils | DRAW_GREY, DRAW_GREY),
+                // unused by C++: shadow, clipped, copied from behind, 3D and 2D blending, internal gamma
+                (0x40 | 4 | 0x80 | 0x100 | 0x200 | 0x2000 | 0x200000, 0, 0),
+            ] {
+                r.cell.transparency = own
+                let parts = r.cell.draw(VIEW, DAYLIGHT, 0, given)
+                assert parts.len() == 1 && hex_text(parts[0].flags) == hex_text(want | DRAW_BLENDED)
+            }
+            r.cell.transparency = 0
+            for (own, want) in [(IE_VVC_NOCOVER, 0u32), (0x180, stencils)] {
+                r.cell.sequence_flags = own
+                assert r.cell.draw(VIEW, DAYLIGHT, 0, stencils)[0].flags == want | DRAW_BLENDED
+            }
+        }
+    }
+}
+
+/// Mirrored in x while it faces from north over east to the last direction before south, in y from west-north-west to east-north-east.
+test "T615 mirrored by the direction" {
+    provide { std.sys.MemFs, std.Log.Null } {
+        let files = made_files()?
+        provide { gemrb.res.Live(files) } {
+            let world = World.new(Rules.new(), 1)
+            for (own, first, last, want) in [(IE_VVC_MIRRORX, 8i32, 15i32, DRAW_MIRROR_X), (IE_VVC_MIRRORY, 5, 11, DRAW_MIRROR_Y)] {
+                let many = vvc_cell(mut world, [(SEQUENCE, 9), (FACES, 2), (DRAWING, own)])
+                for i in 0i32..16 {
+                    let r = started_cell(many.clone(), mut world, gemrb.geom.Orientation.from_index(i))
+                    assert r.cell.orientation.index().to_i32() == i
+                    let part = r.cell.draw(VIEW, DAYLIGHT, 0, 0)[0]
+                    assert part.flags == DRAW_BLENDED | (if i >= first && i <= last { want } else { 0 })
+                    // the frame itself is not mirrored
+                    if part.picture is .Frame(frame) { assert !frame.mirror_x && !frame.mirror_y } else { assert false }
+                }
+            }
+            // the bits for a tint have the values with which C++ mirrors the frames
+            for (own, x, y) in [(0x10000u32, true, false), (0x20000, false, true), (0x30000, true, true)] {
+                let r = started_cell(vvc_cell(mut world, [(SEQUENCE, 9), (DRAWING, own)]), mut world)
+                let part = r.cell.draw(VIEW, DAYLIGHT, 0, 0)[0]
+                assert part.flags == DRAW_BLENDED | DRAW_COLOR_MOD | DRAW_ALPHA_MOD
+                if part.picture is .Frame(frame) { assert frame.mirror_x == x && frame.mirror_y == y } else { assert false }
+            }
+        }
+    }
+}
+
+/// The tint is (own * given) >> 8 for each color, with the given alpha, so a fading animation keeps its alpha.
+test "T615 tint of a scripted animation" {
+    provide { std.sys.MemFs, std.Log.Null } {
+        let files = made_files()?
+        provide { gemrb.res.Live(files) } {
+            let world = World.new(Rules.new(), 1)
+            let r = started_cell(loaded(mut world, "ONE")?, mut world)
+            r.cell.tint = rgba(100, 200, 50, 9)
+            assert r.cell.draw(VIEW, DAYLIGHT, 0, 0)[0].tint == DAYLIGHT
+            assert r.cell.draw(VIEW, DAYLIGHT, 0, DRAW_ALPHA_MOD)[0].tint == DAYLIGHT
+            assert r.cell.draw(VIEW, DAYLIGHT, 0, DRAW_COLOR_MOD)[0].tint == rgba(50, 50, 49, 77)
+            r.cell.transparency = IE_VVC_TINT
+            assert r.cell.draw(VIEW, DAYLIGHT, 0, 0)[0].tint == rgba(50, 50, 49, 77)
+            // 0x1000 is COLOR_MOD for drawing, but here it means no sepia
+            r.cell.transparency = 0
+            r.cell.set_fade(120, 7)
+            assert r.cell.tint == rgba(255, 255, 255, 120) && r.cell.fade == 7 && r.cell.transparency == IE_VVC_NO_SEPIA
+            let part = r.cell.draw(VIEW, DAYLIGHT, 0, DRAW_SEPIA)[0]
+            assert part.tint == DAYLIGHT && part.flags == DRAW_BLENDED
+        }
+    }
+}
+
+test "T615 parts and places of a scripted animation" {
+    provide { std.sys.MemFs, std.Log.Null } {
+        let files = made_files()?
+        provide { gemrb.res.Live(files) } {
+            let world = World.new(Rules.new(), 1)
+            let numbers = [(SEQUENCE, 0xFu32), (LIGHT_WIDTH, 20), (LIGHT_HEIGHT, 11), (LIGHT_POWER, 90), (X_OFFSET, 7), (Y_OFFSET, 3), (Z_OFFSET, 20)]
+            let r = started_cell(vvc_cell(mut world, numbers), mut world)
+            // 600 + 7, 900 - 20 + 3, and with the flag for the height 30 less
+            assert r.cell.place(30) == at(607, 853)
+            assert !r.step(mut world)
+            let parts = r.cell.draw(VIEW, DAYLIGHT, 30, 0)
+            assert parts.len() == 2 && parts[0].place == at(507, 803) && parts[1].place == at(507, 803)
+            assert parts[0].image == resource("ONE") && parts[0].palette.is_none()
+            // the second frame of the cycle
+            if parts[0].picture is .Frame(frame) { assert frame.sprite == 1 && frame.bounds == FRAMES[1] } else { assert false }
+            if parts[1].picture is .Light(light) { assert light.size.w == 20 && light.size.h == 11 && light.intensity == 90 } else { assert false }
+            assert parts[1].palette.is_none() && parts[1].flags == parts[0].flags && parts[1].tint == DAYLIGHT
+            r.cell.sequence_flags = IE_VVC_BAM | IE_VVC_LOOP
+            assert r.cell.place(30) == at(607, 883) && r.cell.draw(VIEW, DAYLIGHT, 30, 0)[0].place == at(507, 833)
+
+            // a palette goes with the picture, but not with the light
+            r.cell.set_gradient(gradient_row(2)?, false)
+            let colored = r.cell.draw(VIEW, DAYLIGHT, 0, 0)
+            assert palette_text(colored[0].palette) == palette_text(r.cell.palette) && r.cell.palette.is_some() && colored[1].palette.is_none()
+
+            // the second part of a pair comes first, with its own flags, and its delay does not count for the other one
+            let pair = started_cell(loaded(mut world, "PAIR")?, mut world)
+            pair.cell.twin[0].transparency = IE_VVC_TRANSPARENT
+            pair.cell.twin[0].z_offset = 4
+            let both = pair.cell.draw(VIEW, DAYLIGHT, 0, 0)
+            assert both.len() == 2 && both[0].flags == DRAW_BLENDED | DRAW_HALFTRANS && both[1].flags == DRAW_BLENDED
+            assert both[0].place == at(500, 846) && both[1].place == at(500, 850)
+            if both[0].picture is .Frame(frame) { assert frame.sprite == 1 } else { assert false }
+            pair.cell.just_created = true
+            assert pair.cell.draw(VIEW, DAYLIGHT, 0, 0).len() == 1
+            pair.cell.twin[0].just_created = true
+            assert pair.cell.draw(VIEW, DAYLIGHT, 0, 0).is_empty()
+        }
+    }
+}
+
+/// The numbers of the frames which it shows now and after each of the next steps, up to its end.
+priv fn shown_frames(mut r: Running, mut world: World, steps: u64) -> str needs { std.Log } {
+    let parts: Vec<str> = []
+    for i in 0..=steps {
+        if i > 0 && r.step(mut world) {
+            parts.push("end")
+            break
+        }
+        let .Some(anim) = r.cell.shown() else {
+            parts.push("none")
+            continue
+        }
+        parts.push(if anim.current_frame() is .Some(frame) { "${frame.sprite}" } else { "hole" })
+    }
+    std.text.join(parts, " ")
+}
+
+/// By hand from the lists of write_files. The onset and the release play once, each phase starts in the step in which the last one ends.
+test "T615 frames of the phases" {
+    provide { std.sys.MemFs, std.Log.Null } {
+        let files = made_files()?
+        provide { gemrb.res.Live(files) } {
+            let world = World.new(Rules.new(), 1)
+            for (name, want) in [("ONE", "0 1 2 0 1 2 0 1 2"), ("TWO", "0 1 1 2 0 1 2 0 1"), ("THREE", "0 1 1 2 0 1 2 0 1")] {
+                let r = started_cell(loaded(mut world, name)?, mut world)
+                assert shown_frames(mut r, mut world, 8) == want
+            }
+            for (name, want) in [("ONE", "0 1 2 end"), ("TWO", "0 1 1 2 0 end"), ("THREE", "0 1 1 2 0 2 1 end")] {
+                let cell = loaded(mut world, name)?
+                cell.play_once()
+                assert cell.sequence_flags == IE_VVC_BAM
+                let r = started_cell(move cell, mut world)
+                assert shown_frames(mut r, mut world, 12) == want
+            }
+            // the numbers of the cycles in the file, from 1, or from 0 if there is a release
+            for (onset, hold, release, want) in [
+                (1u32, 2u32, 3u32, "0 1 1 2 0 2 1 end"), (0, 1, 2, "0 1 1 2 0 2 1 end"), (0, 0, 0, "0 1 end"), (3, 0, 0, "2 1 end"), (0, 2, 0, "1 2 0 end"),
+                (1, 2, 0, "0 1 1 2 0 end"), (0, 1, 3, "0 1 1 2 0 end"), (1, 0, 1, "1 2 0 0 1 1 2 0 end"), (0xfffffffe, 0, 0, "0 1 end"),
+            ] {
+                let r = started_cell(vvc_cell(mut world, [(SEQUENCE, 8), (ONSET_CYCLE, onset), (HOLD_CYCLE, hold), (RELEASE_CYCLE, release)], "THREE"), mut world)
+                assert shown_frames(mut r, mut world, 12) == want
+            }
+            // only the hold repeats
+            let looping = started_cell(vvc_cell(mut world, [(SEQUENCE, 9), (ONSET_CYCLE, 1), (HOLD_CYCLE, 2), (RELEASE_CYCLE, 3)], "THREE"), mut world)
+            assert shown_frames(mut looping, mut world, 8) == "0 1 1 2 0 1 2 0 1"
+            looping.cell.set_phase(P_RELEASE, mut world.events)
+            assert shown_frames(mut looping, mut world, 5) == "2 2 1 end"
+            // the last picture stays
+            let frozen = started_cell(vvc_cell(mut world, [(SEQUENCE, 0x80000008)]), mut world)
+            assert shown_frames(mut frozen, mut world, 6) == "0 1 2 2 2 2 2"
+        }
+    }
+}
+
+test "T615 cycles that are missing or empty and frames that are missing" {
+    provide { std.sys.MemFs, std.Log.Null } {
+        let files = made_files()?
+        provide { gemrb.res.Live(files) } {
+            let world = World.new(Rules.new(), 1)
+            // the first cycle counts, also if it is empty
+            for name in ["NOFIRST", "NOCYCLE"] {
+                let r = Running { cell: loaded(mut world, name)?, clock: CellClock { now: 1000000, time: 100 } }
+                assert r.cell.phase == P_ONSET && !r.step(mut world) && r.step(mut world) && r.cell.phase == 3
+                assert r.cell.current_frame() == 0 && r.cell.sequence_duration(15) == 0
+                r.cell.set_gradient(gradient_row(1)?, false)
+                assert r.cell.palette.is_none()
+            }
+            for hold in [1u32, 9] {
+                let r = Running { cell: vvc_cell(mut world, [(SEQUENCE, 9), (HOLD_CYCLE, hold)], "NOFIRST"), clock: CellClock { now: 1000000, time: 100 } }
+                assert !r.step(mut world) && r.step(mut world)
+            }
+            let r = started_cell(vvc_cell(mut world, [(SEQUENCE, 9), (ONSET_CYCLE, 1), (HOLD_CYCLE, 2)], "NOFIRST"), mut world)
+            assert r.cell.phase == P_HOLD && shown_frames(mut r, mut world, 3) == "0 1 0 1"
+            // without the flag for a picture it has none
+            let bare = Running { cell: vvc_cell(mut world, [(SEQUENCE, 1)]), clock: CellClock { now: 1000000, time: 100 } }
+            assert !bare.step(mut world) && bare.step(mut world)
+
+            // D873: C++ crashes when it draws a missing frame. It ends the phase in the step after it was reached, also in a loop
+            let holes = started_cell(loaded(mut world, "HOLES")?, mut world)
+            assert !holes.step(mut world) && holes.cell.draw(VIEW, DAYLIGHT, 0, 0).is_empty()
+            assert region_text(holes.cell.drawing_region()) == "597,891 11x12"
+            assert holes.step(mut world)
+        }
+    }
+}
+
+test "T615 loading by name" {
+    provide { std.sys.MemFs, std.Log.Null } {
+        let files = made_files()?
+        provide { gemrb.res.Live(files) } {
+            let world = World.new(Rules.new(), 1)
+            for name in ["", "NOWHERE", "BROKEN"] { assert world.load_scripted_animation(resource(name), true).is_none() }
+            // a VVC file goes before a BAM file
+            let both = loaded(mut world, "BOTH")?
+            assert both.name == resource("BOTH") && both.image == resource("TWO") && both.sounds[1] == resource("HOLD") && both.twin.is_empty()
+            assert both.sequence_duration(15) == 2
+            let two = loaded(mut world, "TWO")?
+            assert two.name == resource("TWO") && two.image == resource("TWO") && two.sequence_flags == IE_VVC_BAM | IE_VVC_LOOP && two.phase == P_ONSET
+            assert two.twin.is_empty() && two.sequence_duration(15) == 3
+
+            // two cycles become a pair if that is wanted, others do not change
+            let pair = loaded(mut world, "TWO", true)?
+            assert pair.twin.len() == 1 && pair.sequence_duration(15) == 2 && pair.twin[0].sequence_duration(15) == 3 && pair.twin[0].phase == P_ONSET
+            assert loaded(mut world, "THREE", true)?.twin.is_empty() && loaded(mut world, "PAIR", true)?.twin.len() == 1
+
+            // without its picture it ends at once
+            let bare = Running { cell: loaded(mut world, "NOIMAGE")?, clock: CellClock { now: 1000000, time: 100 } }
+            assert bare.cell.image == resource("NOWHERE") && bare.cell.phase == P_NOTINITED && bare.step(mut world)
+
+            let rune = loaded(mut world, "s914rune")?
+            assert rune.name == resource("S914RUNE") && rune.phase == P_NOTINITED
+        }
+    }
+}
+
+/// D874: C++ goes on with undefined values.
+test "T615 damaged VVC files" {
+    provide { std.sys.MemFs, std.Log.Null } {
+        let files = made_files()?
+        provide { gemrb.res.Live(files) } {
+            let world = World.new(Rules.new(), 1)
+            let whole = vvc_file([(SEQUENCE, 9), (X_OFFSET, 5)], [(8, "ONE")])
+            for size in [0u64, 7, 8, 40, 0x9b] {
+                let cell = world.read_vvc(gemrb.streams.Reader.new(whole[0..size].to_vec()))
+                assert cell.phase == P_NOTINITED && cell.x_offset == 0 && cell.sequence_flags == 0
+            }
+            assert world.read_vvc(gemrb.streams.Reader.new(whole[0..0x9c].to_vec())).phase == P_ONSET
+            // C++ counts up from there one by one
+            let r = started_cell(vvc_cell(mut world, [(SEQUENCE, 9), (HOLD_CYCLE, 0x80000001), (RELEASE_CYCLE, 1)], "THREE"), mut world)
+            assert r.cell.phase == P_HOLD && frame_index(r.cell) == 0
+        }
+    }
+}
+
+/// D874: C++ overflows with offsets near the ends of i32.
+test "T615 offsets of a VVC file near the ends of i32" {
+    provide { std.sys.MemFs, std.Log.Null } {
+        let files = made_files()?
+        provide { gemrb.res.Live(files) } {
+            let world = World.new(Rules.new(), 1)
+            let ends = [0u32, 0x7fffffff, 0x80000000, 0x7fffff00, 0x80000100]
+            for x in ends {
+                for y in ends {
+                    for z in ends {
+                        // with a light and a sound, which have places too
+                        let numbers = [(SEQUENCE, 0xBu32), (LIGHT_WIDTH, x), (LIGHT_HEIGHT, y), (X_OFFSET, x), (Y_OFFSET, y), (Z_OFFSET, z)]
+                        let cell = vvc_cell(mut world, numbers)
+                        cell.set_sound(P_HOLD, resource("HOLD"))
+                        let r = started_cell(move cell, mut world)
+                        let box = r.cell.drawing_region()
+                        assert box.x <= 600 && box.y <= 900 && box.w >= 0 && box.h >= 0
+                        let (right, bottom) = (box.x.to_i64() + box.w.to_i64(), box.y.to_i64() + box.h.to_i64())
+                        assert right >= 600 && right <= 0x7fffffff && bottom >= 900 && bottom <= 0x7fffffff
+                        assert r.cell.draw(VIEW, DAYLIGHT, 50, 0).len() == 2
+                    }
+                }
+            }
+            // those that a game can have stay
+            for offset in [-10000i32, 10000] {
+                let far = vvc_cell(mut world, [(SEQUENCE, 9), (X_OFFSET, to_bits(offset)), (Y_OFFSET, to_bits(offset)), (Z_OFFSET, to_bits(offset))])
+                assert far.x_offset == offset && far.y_offset == offset && far.z_offset == offset
+            }
+        }
+    }
+}
+
+/// Each cycle that exists draws a frame to start from, which nobody uses. PAIR has one with a single frame, which needs no number.
+test "T615 random numbers of scripted animations" {
+    provide { std.sys.MemFs, std.Log.Null } {
+        let files = made_files()?
+        provide { gemrb.res.Live(files) } {
+            let world = World.new(Rules.new(), 1)
+            for (name, want) in [("ONE", 1u64), ("TWO", 2), ("THREE", 3), ("PAIR", 3), ("CYCLES05", 16), ("CYCLES08", 8), ("CYCLES09", 16), ("CYCLES10", 32), ("CYCLES15", 48), ("CYCLES16", 1), ("CYCLES17", 2), ("NOFIRST", 0), ("BOTH", 16), ("NOIMAGE", 0), ("NOWHERE", 0)] {
+                let before = world.rng.clone()
+                let _ = world.load_scripted_animation(resource(name), false)
+                assert draws(mut before, world.rng) == want
+            }
+            for (onset, hold, release, want) in [(1u32, 2u32, 3u32, 48u64), (1, 2, 0, 32), (0, 9, 0, 0), (1, 9, 3, 32)] {
+                let before = world.rng.clone()
+                let r = vvc_cell(mut world, [(SEQUENCE, 9), (ONSET_CYCLE, onset), (HOLD_CYCLE, hold), (RELEASE_CYCLE, release)], "THREE")
+                // showing it needs none
+                let now = CellClock { now: 5, time: 5 }
+                for _ in 0..3 { let _ = r.update(.S, now, mut world.sounds, mut world.events) }
+                assert draws(mut before, world.rng) == want
+            }
+        }
+    }
+}
+
+/// How the changes of sounds look to the host.
+priv fn sound_orders(mut world: World) -> str needs { std.test.Asserts } {
+    let parts: Vec<str> = []
+    for event in world.take_events() {
+        match event {
+            .Sound(sound) => {
+                assert sound.preset == .Spatial && sound.channel == "HITS"
+                parts.push("${sound.number} ${res_text(sound.name)} ${point_text(sound.place ?? at(-1, -1))}${if sound.loops { " loop" } else { "" }}")
+            }
+            .ChangeSound(change) => parts.push(match change.order {
+                .Move(place) => "${change.number} to ${point_text(place)}"
+                .EndLoop => "${change.number} ends its loop"
+                .Stop => "${change.number} stops"
+            })
+            _ => parts.push("?")
+        }
+    }
+    std.text.join(parts, "; ")
+}
+
+/// Without a sound that plays, each step starts the next one. That is in the vectors.
+test "T615 sounds of a scripted animation" {
+    provide { std.sys.MemFs, std.Log.Null } {
+        let files = made_files()?
+        provide { gemrb.res.Live(files) } {
+            let world = World.new(Rules.new(), 1)
+            let numbers = [(SEQUENCE, 9u32), (HOLD_CYCLE, 1), (X_OFFSET, 7), (Y_OFFSET, 3), (Z_OFFSET, 20)]
+            let cell = vvc_cell(mut world, numbers)
+            for i in 0i32..3 { cell.set_sound(i, resource(SOUND_NAMES[i.to_u64()])) }
+            // no such phases
+            for i in [-1i32, 3] { cell.set_sound(i, resource("OTHER")) }
+            cell.set_delay(1)
+            let r = Running { cell, clock: CellClock { now: 1000000, time: 100 } }
+            // nothing in the delay
+            assert !r.step(mut world) && !r.step(mut world) && sound_orders(mut world) == ""
+            // the height does not count
+            assert !r.step(mut world) && sound_orders(mut world) == "1 ONSET 607,903"
+            world.sounds.playing = [1]
+            // the first step after the start moves it in any case
+            assert !r.step(mut world) && sound_orders(mut world) == "1 to 607,903"
+            assert !r.step(mut world) && sound_orders(mut world) == ""
+            r.cell.set_position(at(610, 900))
+            assert !r.step(mut world) && sound_orders(mut world) == "1 to 617,903"
+            world.sounds.playing = []
+            assert !r.step(mut world) && sound_orders(mut world) == "2 HOLD 617,903 loop"
+            world.sounds.playing = [2]
+            // the place of the last sound counts
+            assert !r.step(mut world) && sound_orders(mut world) == ""
+            // the loop ends with the phase
+            r.cell.duration = 0
+            assert r.step(mut world) && sound_orders(mut world) == "2 ends its loop"
+            r.cell.stop_sound(mut world.events)
+            assert sound_orders(mut world) == "2 stops"
+            r.cell.stop_sound(mut world.events)
+            assert sound_orders(mut world) == ""
+
+            // a new phase stops the sound and starts its own. There is no such phase as 5, but the sound stops
+            let again = started_cell(vvc_cell(mut world, [(SEQUENCE, 9), (ONSET_CYCLE, 1), (HOLD_CYCLE, 2), (RELEASE_CYCLE, 3)], "THREE"), mut world)
+            for i in 0i32..3 { again.cell.set_sound(i, resource(SOUND_NAMES[i.to_u64()])) }
+            again.cell.set_phase(P_HOLD, mut world.events)
+            assert !again.step(mut world) && sound_orders(mut world) == "3 HOLD 600,900 loop"
+            again.cell.set_phase(5, mut world.events)
+            assert again.cell.phase == P_HOLD && again.cell.sound_phase == 2 && sound_orders(mut world) == "3 stops"
+            again.cell.set_phase(P_RELEASE, mut world.events)
+            assert !again.step(mut world) && sound_orders(mut world) == "4 RELEASE 600,900"
+
+            // without the loop there is nothing to end
+            let once = loaded(mut world, "ONE")?
+            once.set_sound(P_HOLD, resource("HOLD"))
+            once.play_once()
+            let o = started_cell(move once, mut world)
+            assert sound_orders(mut world) == "5 HOLD 600,900"
+            world.sounds.playing = [5]
+            o.cell.duration = 0
+            assert o.step(mut world) && sound_orders(mut world) == ""
+
+            // set_sound is for the first part of a pair only, but both parts stop
+            let pair = loaded(mut world, "PAIR")?
+            pair.set_sound(P_ONSET, resource("ONSET"))
+            assert pair.twin[0].sounds[0].is_empty()
+            pair.twin[0].set_sound(P_ONSET, resource("RELEASE"))
+            let p = started_cell(move pair, mut world)
+            assert sound_orders(mut world) == "6 RELEASE 600,900; 7 ONSET 600,900"
+            p.cell.set_phase(P_HOLD, mut world.events)
+            assert p.cell.twin[0].phase == P_HOLD && p.cell.twin[0].sound_phase == P_HOLD
+            assert sound_orders(mut world) == "7 stops; 6 stops"
+
+            // a delay that comes after the start holds back the next sound, but not the pictures
+            let late = loaded(mut world, "LONG")?
+            for i in 0i32..2 { late.set_sound(i, resource(SOUND_NAMES[i.to_u64()])) }
+            let l = started_cell(move late, mut world)
+            assert sound_orders(mut world) == "8 ONSET 600,900"
+            l.cell.set_delay(2)
+            assert !l.step(mut world) && !l.step(mut world) && sound_orders(mut world) == "" && frame_index(l.cell) == 2
+            l.cell.set_delay(0)
+            assert !l.step(mut world) && sound_orders(mut world) == "9 HOLD 600,900 loop"
+        }
+    }
+}
+
+/// BOXES01 to BOXES17 of WorldVectors.h.
+priv fn boxes_cycles(number: u64) -> Vec<Vec<u16>> {
+    let cycles = [[((c + f) % 3).to_u16() for f in 0..c % 4 + 2] for c in 0..(if number == 17 { 4 } else { number })]
+    if number == 17 { cycles[2].clear() }
+    cycles
+}
+
+/// The VVC file that BoxesAndSounds() draws.
+priv fn draw_boxes_vvc(mut inputs: gemrb.testkit.Inputs, name: str) -> Vec<u8> {
+    let numbers: Vec<(u64, u32)> = []
+    let drawing: u32 = 0
+    for flag in [0x10u32, 0x20, 0x10000, 0x20000] { if inputs.pick(0, 3) == 0 { drawing |= flag } }
+    numbers.push((DRAWING, drawing))
+    let sequence = 8 | inputs.pick(0, 1).to_u32()
+    if inputs.pick(0, 3) == 0 { sequence |= 2 }
+    numbers.push((SEQUENCE, sequence))
+    for place in [X_OFFSET, Y_OFFSET] { numbers.push((place, inputs.pick(-20, 20).cast_unsigned())) }
+    numbers.push((RATE, inputs.pick(0, 40).to_u32()))
+    numbers.push((FACES, [0u32, 1, 5, 9, 16][inputs.pick(0, 4).to_u64()]))
+    numbers.push((FACE, inputs.pick(0, 15).to_u32()))
+    numbers.push((FACE_FLAGS, if inputs.pick(0, 3) != 0 { 0 } else { 8 }))
+    numbers.push((Z_OFFSET, inputs.pick(-5, 30).cast_unsigned()))
+    let size = inputs.pick(10, 30).to_u32()
+    numbers.push((LIGHT_WIDTH, size))
+    numbers.push((LIGHT_HEIGHT, size))
+    numbers.push((LIGHT_POWER, inputs.pick(0, 255).to_u32()))
+    numbers.push((DURATION, inputs.pick(-1, 40).cast_unsigned()))
+    for place in [ONSET_CYCLE, HOLD_CYCLE, RELEASE_CYCLE] { numbers.push((place, inputs.pick(0, 4).to_u32())) }
+    vvc_file(numbers, [(8, name.clone())])
+}
+
+/// Events() of WorldVectors.h with the orders for the sound that plays.
+priv fn sound_events_text(events: [WorldEvent]) -> str {
+    let parts: Vec<str> = []
+    for event in events {
+        match event {
+            .Sound(sound) => parts.push("sound ${res_text(sound.name)} 0 at ${point_text(sound.place ?? at(-1, -1))},0${if sound.loops { " loop" } else { "" }}")
+            .ChangeSound(change) => parts.push(match change.order {
+                .Move(place) => "move ${change.number} ${point_text(place)},0"
+                .EndLoop => "end loop ${change.number}"
+                .Stop => "stop ${change.number}"
+            })
+            _ => parts.push("?")
+        }
+    }
+    if parts.is_empty() { "" } else { " | ${std.text.join(parts, "; ")}" }
+}
+
+/// The box, or - in a phase without a table (D871).
+priv fn cell_box_text(cell: ScriptedAnimation) -> str {
+    let is_known = cell.phase >= P_ONSET && cell.phase <= P_RELEASE
+    for twin in cell.twin { is_known = is_known && twin.phase >= P_ONSET && twin.phase <= P_RELEASE }
+    if is_known { region_text(cell.drawing_region()) } else { "-" }
+}
+
+test "T615 boxes and sounds of scripted animations as C++" {
+    provide { std.sys.MemFs, std.Log.Null } {
+        let files = made_files()?
+        let carot = provide { std.sys.SystemFs } { std.sys.Fs.read("demo/override/carot.bam")? }
+        for i in 1u64..=17 { std.sys.Fs.write("made/BOXES${if i < 10 { "0" } else { "" }}$i.bam", bam_file(carot, boxes_cycles(i)))? }
+        provide { gemrb.res.Live(files) } {
+            let world = World.new(Rules.new(), 6150)
+            let inputs = gemrb.testkit.Inputs.new(6150)
+            let lines = gemrb.testkit.Vectors.new()
+            world.game.time = 36000
+            let now: u64 = 3600000
+            let before = world.rng.clone()
+            for n in 0i32..80 {
+                let number = inputs.pick(1, 17)
+                let name = "BOXES${if number < 10 { "0" } else { "" }}$number"
+                let cell = if n % 2 == 1 {
+                    let bytes = draw_boxes_vvc(mut inputs, name)
+                    world.read_vvc(gemrb.streams.Reader.new(bytes))
+                } else {
+                    let twin = inputs.pick(0, 2)
+                    let cycles: BamCycles = if number > 6 || twin == 0 { .All } else if twin == 1 { .Second } else { .Pair }
+                    let bytes = std.sys.Fs.read("made/$name.bam")?
+                    let bam = gemrb.image.decode_bam(gemrb.streams.Reader.new(bytes))?
+                    let made = world.animate_bam(resource(name), bam, cycles)
+                    made.x_offset = inputs.pick(-20, 20)
+                    made.y_offset = inputs.pick(-20, 20)
+                    made.z_offset = inputs.pick(-5, 30)
+                    made
+                }
+                for i in 0i32..3 { if inputs.pick(0, 1) == 1 { cell.set_sound(i, resource(SOUND_NAMES[i.to_u64()])) } }
+                cell.set_position(at(600, 900))
+                cell.set_delay(inputs.pick(0, 3).to_u32())
+                cell.set_default_duration(world.game.time + inputs.pick(0, 30).to_u32())
+                if inputs.pick(0, 1) == 1 { cell.play_once() }
+                lines.line("$n made draws ${draws(mut before, world.rng)}")
+                let left: i32 = 0
+                let loops = false
+                for step in 0i32..40 {
+                    now += 33
+                    world.game.time += 1
+                    if !loops { left -= 1 }
+                    if left <= 0 { world.sounds.playing.clear() }
+                    if inputs.pick(0, 3) == 0 {
+                        let x = inputs.pick(500, 700)
+                        cell.set_position(at(x, inputs.pick(500, 700)))
+                    }
+                    let clock = CellClock { now, time: world.game.time }
+                    let ended = cell.update(gemrb.geom.Orientation.from_index(n), clock, mut world.sounds, mut world.events)
+                    let events = world.take_events()
+                    for event in events { if event is .ChangeSound(change) && change.order == .EndLoop { loops = false } }
+                    if events.len() > 0 && events[events.len() - 1] is .Sound(sound) {
+                        left = inputs.pick(1, 12)
+                        loops = sound.loops
+                        world.sounds.playing = [sound.number]
+                    }
+                    lines.line("$n $step ${bit(ended)} ${cell_box_text(cell)}${sound_events_text(events)}")
+                    if ended { break }
+                }
+                cell.stop_sound(mut world.events)
+                world.sounds.playing.clear()
+                lines.line("$n gone${sound_events_text(world.take_events())}")
+            }
+            provide { std.sys.SystemFs } { lines.assert_equal("world.txt", "boxes and sounds of scripted animations")? }
+        }
+    }
+}
+
+test "T615 stopped time" {
+    provide { std.sys.MemFs, std.Log.Null } {
+        let files = made_files()?
+        provide { gemrb.res.Live(files) } {
+            let world = World.new(Rules.new(), 1)
+            // the delay goes on while the game is frozen, one unit for each frame, and the picture stands
+            let cell = loaded(mut world, "LONG")?
+            cell.set_delay(3)
+            let r = Running { cell, clock: CellClock { now: 1000000, time: 100, frozen: true } }
+            for left in [3u32, 2, 1, 0] { assert !r.step(mut world) && r.cell.delay == left && r.cell.just_created }
+            for _ in 0..4 { assert !r.step(mut world) && !r.cell.just_created && frame_index(r.cell) == 0 }
+
+            for cell in [loaded(mut world, "LONG")?, vvc_cell(mut world, [(SEQUENCE, 9)], "LONG")] {
+                let f = started_cell(cell.clone(), mut world)
+                assert shown_frames(mut f, mut world, 2) == "0 0 0" && frame_index(f.cell) == 2
+                f.clock.frozen = true
+                for _ in 0..4 { assert !f.step(mut world) && frame_index(f.cell) == 2 }
+                // it goes on where it was
+                f.clock.frozen = false
+                let _ = f.step(mut world)
+                assert frame_index(f.cell) == 2
+                let _ = f.step(mut world)
+                assert frame_index(f.cell) == 3
+            }
+
+            // a spell that stops the time leaves the picture, and the frames of that time are skipped afterwards
+            let t = started_cell(loaded(mut world, "LONG")?, mut world)
+            t.clock.time_stopped = true
+            for _ in 0..4 { assert !t.step(mut world) && frame_index(t.cell) == 0 }
+            t.clock.time_stopped = false
+            let _ = t.step(mut world)
+            assert frame_index(t.cell) == 5
+            // the end of the duration waits, too
+            t.cell.duration = 0
+            t.clock.time_stopped = true
+            assert !t.step(mut world)
+            t.clock.time_stopped = false
+            assert t.step(mut world)
+        }
+    }
+}
+
+test "T615 speed of the frames" {
+    provide { std.sys.MemFs, std.Log.Null } {
+        let files = made_files()?
+        provide { gemrb.res.Live(files) } {
+            let world = World.new(Rules.new(), 1)
+            // animfps.2da has 5 for SLOW, so 200 ms. A VVC file has its own number, and the duration never knows the table
+            for (cell, want) in [
+                (loaded(mut world, "LONG")?, 3i64), (loaded(mut world, "SLOW")?, 1), (vvc_cell(mut world, [(SEQUENCE, 9)], "SLOW"), 3), (vvc_cell(mut world, [(SEQUENCE, 9), (RATE, 5)], "LONG"), 1),
+            ] {
+                let slow = cell.frame_rate == 5
+                assert cell.sequence_duration(15) == (if slow { 30 } else { 10 }) && cell.sequence_duration(1000) == (if slow { 2000 } else { 666 })
+                let r = Running { cell: cell.clone(), clock: CellClock { now: 1000000, time: 100 } }
+                while r.cell.just_created { assert !r.step(mut world) }
+                for _ in 0..3 { let _ = r.step(mut world) }
+                assert frame_index(r.cell) == want && r.cell.current_frame().to_i64() == want
+            }
+            // a unit of the delay is over after exactly 100 ms
+            let exact = vvc_cell(mut world, [(SEQUENCE, 9), (RATE, 10)], "LONG")
+            let clock = CellClock { now: 1000000, time: 100 }
+            assert !exact.update(.S, clock, mut world.sounds, mut world.events) && exact.just_created
+            clock.now += 100
+            assert !exact.update(.S, clock, mut world.sounds, mut world.events) && !exact.just_created
+        }
+    }
+}
+
+/// The bright color at the start fades by 7 after the last frame, and the animation ends when no more than 7 is left.
+test "T615 fading" {
+    provide { std.sys.MemFs, std.Log.Null } {
+        let files = made_files()?
+        provide { gemrb.res.Live(files) } {
+            let world = World.new(Rules.new(), 1)
+            for (first, alphas) in [(21u8, [21u8, 21, 14, 7].to_vec()), (20, [20u8, 20, 13, 6].to_vec())] {
+                let cell = loaded(mut world, "ONE")?
+                cell.play_once()
+                cell.set_fade(first, 7)
+                let r = started_cell(move cell, mut world)
+                for alpha in alphas { assert !r.step(mut world) && r.cell.tint.a == alpha }
+                assert r.step(mut world) && r.cell.phase == P_HOLD
+            }
+            // nothing left to fade
+            let gone = loaded(mut world, "ONE")?
+            gone.play_once()
+            gone.set_fade(0, 7)
+            let g = started_cell(move gone, mut world)
+            assert shown_frames(mut g, mut world, 5) == "0 1 2 end"
+            // the onset does not fade
+            let two = loaded(mut world, "TWO")?
+            two.set_fade(100, 7)
+            let t = started_cell(move two, mut world)
+            assert shown_frames(mut t, mut world, 2) == "0 1 1" && t.cell.phase == P_HOLD && t.cell.tint.a == 100
+        }
+    }
+}
+
+test "T615 the end of a scripted animation" {
+    provide { std.sys.MemFs, std.Log.Null } {
+        let files = made_files()?
+        provide { gemrb.res.Live(files) } {
+            let world = World.new(Rules.new(), 1)
+            // the game time at the start is added, here 102, and it ends after that time
+            let cell = vvc_cell(mut world, [(SEQUENCE, 9), (DURATION, 2)])
+            let r = started_cell(move cell, mut world)
+            assert r.cell.duration == 104 && shown_frames(mut r, mut world, 5) == "0 1 2 end"
+
+            // only an effect that has ended stops a loop without an end
+            for (owned, active, duration, ends) in [(true, false, 0xffffffffu32, true), (true, true, 0xffffffff, false), (false, false, 0xffffffff, false), (true, false, 5000, false)] {
+                let e = started_cell(vvc_cell(mut world, [(SEQUENCE, 9), (DURATION, duration)]), mut world)
+                e.cell.set_effect_owned(owned)
+                e.cell.active = active
+                assert std.text.contains(shown_frames(mut e, mut world, 8), "end") == ends
+            }
+
+            // the effect owns both parts of a pair
+            let both = started_cell(loaded(mut world, "PAIR")?, mut world)
+            both.cell.set_effect_owned(true)
+            both.cell.twin[0].active = false
+            for _ in 0..8 { assert !both.step(mut world) }
+            assert both.cell.phase == P_HOLD && both.cell.twin[0].phase == 3
+
+            // only for those that would go on, and only if they have none
+            for (sequence, own, want) in [(9u32, 0xffffffffu32, 50u32), (0x80000008, 0xffffffff, 50), (8, 0xffffffff, 0xffffffff), (9, 7, 7)] {
+                let d = vvc_cell(mut world, [(SEQUENCE, sequence), (DURATION, own)])
+                d.set_default_duration(50)
+                assert d.duration == want
+            }
+            let pair = loaded(mut world, "PAIR")?
+            pair.duration = 8
+            pair.set_default_duration(50)
+            assert pair.duration == 8 && pair.twin[0].duration == 8
+        }
+    }
+}
+
+test "T615 directions of scripted animations" {
+    provide { std.sys.MemFs, std.Log.Null } {
+        let files = made_files()?
+        provide { gemrb.res.Live(files) } {
+            let world = World.new(Rules.new(), 1)
+            for (faces, turns) in [(0u32, false), (1, false), (2, true), (5, true), (16, true)] {
+                let cell = vvc_cell(mut world, [(SEQUENCE, 9), (FACES, faces), (FACE, 4)])
+                assert cell.orientation.index() == 4
+                cell.set_orientation(.E)
+                assert cell.orientation == (if turns { gemrb.geom.Orientation.E } else { gemrb.geom.Orientation.S })
+            }
+            // it keeps the direction of the file
+            let fixed = started_cell(vvc_cell(mut world, [(SEQUENCE, 9), (FACES, 16), (FACE, 0x14), (FACE_FLAGS, 8)], "CYCLES16"), mut world, .N)
+            assert fixed.cell.orientation.index() == 4 && fixed.cell.sequence_duration(15) == 2
+
+            // a BAM file has the directions from S to N or a part of them, and the others are mirrored
+            for (name, phases, faces) in [("CYCLES05", [1i32].to_vec(), 5i32), ("CYCLES09", [1i32].to_vec(), 9), ("CYCLES10", [0i32, 1].to_vec(), 5), ("CYCLES15", [0i32, 1, 2].to_vec(), 5)] {
+                let cell = loaded(mut world, name)?
+                for phase in phases {
+                    cell.phase = phase
+                    for i in 0i32..16 {
+                        cell.orientation = gemrb.geom.Orientation.from_index(i)
+                        assert cell.shown().get()?.frame(0).get()?.mirror_x == (i >= faces)
+                    }
+                }
+            }
+
+            // the seven eyes are eight pictures, one for each of the first directions, which only the owner chooses
+            let eyes = started_cell(loaded(mut world, "CYCLES08")?, mut world, .N)
+            assert eyes.cell.orientation == .S
+            for i in 0i32..16 {
+                eyes.cell.orientation = gemrb.geom.Orientation.from_index(i)
+                let count: u64 = if eyes.cell.shown() is .Some(anim) { anim.frame_count() } else { 0 }
+                assert count == (if i < 8 { i.to_u64() % 4 + 2 } else { 0 })
+            }
+        }
+    }
+}
+
+test "T615 palettes of scripted animations" {
+    provide { std.sys.MemFs, std.Log.Null } {
+        let files = made_files()?
+        provide { gemrb.res.Live(files) } {
+            let world = World.new(Rules.new(), 1)
+            let wanted = palette_text(gemrb.image.load_palette("ONE7"))
+            assert wanted != palette_text(.None)
+            let pair = loaded(mut world, "PAIR")?
+            pair.set_full_palette(resource("ONE7"))
+            assert palette_text(pair.palette) == wanted && palette_text(pair.twin[0].palette) == wanted
+            // a missing one takes the palette away
+            pair.set_full_palette(resource("NOWHERE"))
+            assert pair.palette.is_none() && pair.twin[0].palette.is_none()
+
+            // the first 7 letters of the name and the number
+            for (name, number) in [("ONE", 7i32), ("LONGNAME", 1)] {
+                let cell = loaded(mut world, name)?
+                cell.set_numbered_palette(number)
+                assert palette_text(cell.palette) == wanted
+                cell.set_numbered_palette(2)
+                assert cell.palette.is_none()
+            }
+
+            // 12 colors from the fourth one or another place, the others stay as in the picture. The second color is the shadow
+            for (shadows, alpha) in [(false, 255u8), (true, 128)] {
+                for start in [4u64, 100] {
+                    let cell = loaded(mut world, "PAIR")?
+                    let colors = gradient_row(1)?
+                    if start == 4 { cell.set_gradient(colors, shadows) } else { cell.set_gradient(colors, shadows, start) }
+                    assert palette_text(cell.palette) == palette_text(cell.twin[0].palette)
+                    let palette = cell.palette.get()?
+                    assert palette.color(1).a == alpha && palette.color(1).g == 255
+                    for i in 0u64..256 {
+                        if i >= start && i < start + 12 { assert palette.color(i.to_u8()) == colors[i - start] } else if i != 1 { assert palette.color(i.to_u8()) == rgba(0, 0, 0, 255) || i == 0 }
+                    }
+                }
+            }
+
+            // a palette that is there stays the base, with its own shadow
+            let named = loaded(mut world, "ONE")?
+            named.set_full_palette(resource("ONE7"))
+            let shadow = named.palette.clone().get()?.color(1)
+            named.set_gradient(gradient_row(1)?, true)
+            assert named.palette.clone().get()?.color(1) == shadow && named.palette.clone().get()?.color(4) == gradient_row(1)?[0]
+
+            // D870: in C++ this would change the palette of the next one, and of a pair twice
+            let change = ColorMod { kind: .Add, color: rgba(10, 20, 30, 0), speed: -1 }
+            let both = loaded(mut world, "PAIR")?
+            both.set_full_palette(resource("ONE7"))
+            both.alter_palette(change, false)
+            let changed = palette_text(.Some(changed_palette(gemrb.image.load_palette("ONE7").get()?, change)))
+            assert changed != wanted && palette_text(both.palette) == changed && palette_text(both.twin[0].palette) == changed
+            let next = loaded(mut world, "ONE")?
+            next.set_full_palette(resource("ONE7"))
+            assert palette_text(next.palette) == wanted
+
+            // D872: C++ crashes, as the picture has no palette
+            let new_kind = loaded(mut world, "NEWKIND")?
+            assert new_kind.sequence_duration(15) == 1
+            new_kind.set_gradient(gradient_row(1)?, false)
+            new_kind.alter_palette(change, false)
+            assert new_kind.palette.is_none()
+
+            // the option counts from the first VVC file on
+            assert !world.translucent_shadows
+            world.control.options.insert("Translucent Shadows", 1)
+            let _ = loaded(mut world, "ONE")?
+            let _ = loaded(mut world, "NOIMAGE")?
+            assert !world.translucent_shadows
+            let _ = loaded(mut world, "BOTH")?
+            assert world.translucent_shadows
+        }
+    }
+}
+
+test "T615 blending and the parts of a pair" {
+    provide { std.sys.MemFs, std.Log.Null } {
+        let files = made_files()?
+        provide { gemrb.res.Live(files) } {
+            let world = World.new(Rules.new(), 1)
+            for (own, want) in [(0i32, -1i32), (7, -1), (-1, -1), (-5, -5)] {
+                let pair = loaded(mut world, "PAIR")?
+                pair.twin[0].z_offset = own
+                pair.set_blend()
+                pair.set_delay(4)
+                assert pair.transparency == IE_VVC_BLENDED && pair.twin[0].transparency == IE_VVC_BLENDED && pair.twin[0].delay == 4
+                let twin = pair.detach_twin().get()?
+                assert twin.z_offset == want && twin.position == at(600, 900) && twin.phase == P_ONSET
+                assert pair.twin.is_empty() && pair.z_offset == 0 && pair.detach_twin().is_none()
+            }
+
+            // the second part alone never starts, but it has its pictures
+            let bytes = std.sys.Fs.read("made/TWO.bam")?
+            let bam = gemrb.image.decode_bam(gemrb.streams.Reader.new(bytes))?
+            let r = Running { cell: world.animate_bam(resource("TWO"), bam, .Second), clock: CellClock { now: 1000000, time: 100 } }
+            assert r.cell.phase == P_NOTINITED && r.cell.sequence_duration(15) == 3 && r.step(mut world)
+            r.cell.set_phase(P_HOLD, mut world.events)
+            assert !r.step(mut world)
+        }
+    }
+}
