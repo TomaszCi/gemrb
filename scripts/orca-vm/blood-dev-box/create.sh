@@ -24,6 +24,10 @@ if dk container inspect "$name" >/dev/null 2>&1; then
 else
   log "starting $name from $image"
   mapfile -t mounts < <(cred_mounts)
+  if [ "${ORCA_RECIPE_ID:-}" = blood-dev-box-game ]; then
+    [ -d "$GAME_DIR" ] || die "game directory '$GAME_DIR' not found; set gameDir in $BDB_STATE"
+    mounts+=(-v "$GAME_DIR:/game:ro")
+  fi
   [ -s "$CLAUDE_CREDS" ] || log "WARNING: $CLAUDE_CREDS not found; claude will not be logged in"
   [ -s "$CODEX_AUTH" ]   || log "WARNING: $CODEX_AUTH not found; codex will not be logged in (run 'codex login' on the host)"
   dk run -d --name "$name" --hostname "$name" \
