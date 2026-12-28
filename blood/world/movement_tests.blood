@@ -824,6 +824,44 @@ test "T586 a search paints the marks of living and scheduled neighbours within 9
     }
 }
 
+// A queued search of C++ looks for the neighbours around the end of the path, and does not find this one (D830).
+test "T586 a search for a waypoint paints the marks of the neighbours of the actor again (D830)" {
+    provide { std.sys.Host } {
+        let at = gemrb.geom.Point.new(328, 246)
+        let end = nav(5, 5)
+        let goal = nav(18, 20)
+        let (painted, _) = known_marks("beside equal")?
+        // without the tiles that both marks share
+        let (unpainted, _) = known_marks("beside, not scheduled different")?
+        for mode in [PathMode.Immediate, .Queued] {
+            let live = live_map(FIELD, mode)?
+            let who = live.spawn(7, false, at)?
+            let other = live.spawn(7, false, KNOWN_NEIGHBOURS[1])?
+            for id in [who, other] {
+                live.set_stat(id, gemrb.ie.IE_EA, gemrb.ie.EA_NEUTRAL)
+                live.world.mark_actor(id)
+            }
+            let crowd = live.world.traversability(live.area)
+            let search = Search {}
+            let expected = path_line(search.path(painted, crowd, end, goal, circle_size: 7, flags: PF_SIGHT))
+            let other_search = Search {}
+            assert expected != path_line(other_search.path(unpainted, crowd, end, goal, circle_size: 7, flags: PF_SIGHT))
+
+            live.send(who, end)
+            live.world.rng = gemrb.rng.Rng.new(570)
+            live.world.add_waypoint(who, goal)
+            live.world.search_paths(0)
+            if mode == .Queued {
+                let .Some(found) = live.world.take_path(who) else { fail NotFound {} }
+                live.world.accept_path(who, found)
+            }
+            let nodes = live.actor(who)?.motion.path.nodes
+            assert nodes[0].point == end && nodes[0].waypoint
+            std.test.assert_eq(if mode == .Queued { "queued" } else { "immediate" }, path_line(nodes.slice(1, nodes.len())), expected)
+        }
+    }
+}
+
 /// GetFindPathRequestPriority
 test "T586 the party and its familiars search first, then those who fight" {
     for (allegiance, in_party, enemy, spell_target, aims, panics, priority) in [
@@ -912,6 +950,232 @@ test "T585 who cannot step aside goes to the middle of its tile" {
         assert live.actor(other)?.motion.bumped
         assert live.actor(other)?.motion.old_position == corner
         assert live.place(other)? == nav(3, 1)
+    }
+}
+
+test "T585 who is held, stopped or cannot move stays" {
+    provide { Scripts.Off } {
+        for (stat, value, stops_time) in [
+            (gemrb.ie.IE_HELD, 1u32, false), (gemrb.ie.IE_CASTERHOLD, 1, false), (gemrb.ie.IE_STATE_ID, 8, false),
+            // STATE_SLEEP is not in STATE_STILL
+            (gemrb.ie.IE_STATE_ID, 1, false), (gemrb.ie.IE_HELD, 0, true),
+        ] {
+            let live = live_map(["############", "#2........E#", "############"])?
+            let id = live.actors[0]
+            live.world.walk_to(id, live.drawing.end_point()?)
+            live.run_frame()?
+            let from = live.place(id)?
+            assert live.is_in_move(id)?
+            live.set_stat(id, stat, value)
+            if stops_time { live.world.game.time_stopper = 7 }
+            for _ in 0..5 { live.run_frame()? }
+            assert live.place(id)? == from && live.is_in_move(id)?
+
+            live.set_stat(id, stat, 0)
+            // the one who stopped the time walks
+            if stops_time { live.world.game.time_stopper = id.id }
+            live.run_frame()?
+            assert live.place(id)? != from
+        }
+    }
+}
+
+/// Gives the actor a path of one node.
+priv fn LiveMap.send(mut live: LiveMap, id: ActorId, goal: gemrb.geom.Point, wanted_distance: u32 = 0) {
+    let _ = live.world.modify_actor(id) { mut a =>
+        a.motion.destination = goal
+        a.motion.path = WalkPath { nodes: [PathNode { point: goal, orientation: .E }] }
+        a.motion.wanted_distance = wanted_distance
+        a.motion.state = .Moving
+        a.core.current.action = .Some(Action { id: 23 })
+    }
+}
+
+test "T585 near its goal an actor gives up only within the distance that was asked for" {
+    for (distance, gives_up) in [(0u32, true), (10, false), (40, true)] {
+        let live = live_map(["..........", "..........", "..2.b.....", "..........", ".........."])?
+        let id = live.actors[0]
+        live.set_stat(live.actors[1], gemrb.ie.IE_EA, gemrb.ie.EA_ENEMY)
+        let goal = gemrb.geom.Point.new(nav(4, 2).x - 4, nav(4, 2).y)
+        live.send(id, goal, distance)
+        let tick: u32 = 0
+        while tick < 40 && live.actor(id)?.motion.backoff == 0 && live.is_in_move(id)? {
+            tick += 1
+            live.world.advance_actor(id, tick)
+        }
+        let left = gemrb.geom.distance(goal, live.place(id)?)
+        assert left > 10 && left <= 32
+        let m = live.actor(id)?.motion
+        assert m.path_abandoned == gives_up && (m.backoff == 0) == gives_up && live.is_in_move(id)? != gives_up
+        // IE_ANI_READY while it waits
+        assert (m.stance == 7) != gives_up
+    }
+}
+
+test "T585 walls stop nobody in a cutscene or a dialog" {
+    for (screen, dialog, stops) in [(0u32, 0u32, true), (SCREEN_CUTSCENE, 0, false), (0, DF_IN_DIALOG, false)] {
+        let live = live_map(["######", "#1.#.#", "######"])?
+        let id = live.actors[0]
+        live.world.control.screen_flags = screen
+        live.world.control.dialog_flags = dialog
+        live.send(id, nav(4, 1))
+        for tick in 1u32..100 { live.world.advance_actor(id, tick) }
+        assert !live.is_in_move(id)? && (live.place(id)? == nav(4, 1)) != stops
+        assert live.place(id)?.x > nav(2, 1).x
+        // an action that tries again would never end
+        assert live.actor(id)?.core.current.action.is_none() == stops
+    }
+}
+
+test "T585 the end of a path shows the reticle again" {
+    for resets in [true, false] {
+        let live = live_map(["######", "#1..E#", "######"])?
+        let id = live.actors[0]
+        live.world.walk_to(id, nav(4, 1), IF_NORETICLE | IF_RUNNING)
+        assert live.actor(id)?.core.flags & IF_NORETICLE != 0
+        live.world.clear_path(id, resets)
+        assert (live.actor(id)?.core.flags & IF_NORETICLE == 0) == resets && live.actor(id)?.core.flags & IF_RUNNING != 0
+        assert (live.actor(id)?.motion.destination == live.place(id)?) == resets
+    }
+}
+
+test "T585 the kinds of an attack" {
+    let live = live_map(["1"])?
+    let id = live.actors[0]
+    // IE_ANI_ATTACK_BACKSLASH, _SLASH and _JAB
+    for (chances, first, second) in [([100u16, 0, 0], 100i64, 100i64), ([0, 100, 0], 0, 100), ([0, 0, 100], 0, 0), ([30, 50, 20], 30, 80)] {
+        assert live.world.modify_actor(id) { mut a => a.motion.attack_moves = chances }
+        for seed in 0u64..40 {
+            live.world.rng = gemrb.rng.Rng.new(seed)
+            let rng = gemrb.rng.Rng.new(seed)
+            let roll = rng.between(0, 99)?
+            live.world.set_stance(id, 0)
+            assert live.actor(id)?.motion.stance == (if roll < first { 12 } else if roll < second { 11 } else { 13 })
+            assert draws(mut rng, live.world.rng) == 0
+        }
+    }
+    // others draw nothing, and a number that is too high is IE_ANI_AWAKE
+    let before = live.world.rng.clone()
+    for (stance, wanted) in [(7u8, 7u8), (18, 18), (19, 1), (255, 1)] {
+        live.world.set_stance(id, stance)
+        assert live.actor(id)?.motion.stance == wanted
+    }
+    assert draws(mut before, live.world.rng) == 0
+}
+
+test "T585 the dead do not stand up" {
+    let live = live_map(["1"])?
+    let id = live.actors[0]
+    // IE_ANI_DIE is 5, and IE_ANI_TWITCH 9
+    for (old, new, flags, wanted) in [
+        (5u8, 1u8, IF_REALLYDIED, 5u8), (9, 1, IF_REALLYDIED, 9), (9, 0, IF_REALLYDIED, 9), (9, 5, IF_REALLYDIED, 9), (5, 9, IF_REALLYDIED, 9),
+        (1, 5, IF_REALLYDIED, 5), (5, 1, 0, 1), (9, 1, 0, 1),
+    ] {
+        assert live.world.modify_actor(id) { mut a =>
+            a.motion.stance = old
+            a.core.flags = flags
+        }
+        live.world.set_stance(id, new)
+        assert live.actor(id)?.motion.stance == wanted
+    }
+}
+
+/// Knows only the action that a random walk asks for.
+priv layer Turning: Scripts {
+    fn run(mut _world: World, _who: ScriptableRef, _slot: u64, _continuing: bool) -> ScriptResult { .Unmatched }
+    fn execute(mut _world: World, _who: ScriptableRef, _action: Action) {}
+    fn compile(text: str) -> Option<Action> { if text == "RandomTurn()" { .Some(Action { id: 300 }) } else { .None } }
+    fn check(mut _world: World, _who: ScriptableRef, _trigger: Trigger) -> bool { false }
+}
+
+/// A protagon in the middle of a field, whose action has these numbers.
+priv fn rambler(seed: u64, int0: i32 = 0) -> LiveMap fails { BadDrawing, NotFound } {
+    let row = ""
+    for _ in 0..40 { row.push(".") }
+    let live = live_map([row.clone() for _ in 0..40], .Immediate, seed)?
+    let id = live.spawn(2, true, nav(20, 20))?
+    let _ = live.world.modify_actor(id) { mut a =>
+        a.core.current.action = .Some(Action { id: 85, int0 })
+        a.core.actions = [Action { id: 63 }]
+        a.motion.home = nav(3, 3)
+    }
+    live
+}
+
+test "T586 a random walk waits where nobody sees it" {
+    provide { Turning } {
+        for seed in 0u64..20 {
+            let live = rambler(seed)?
+            let id = live.actors[0]
+            live.world.control.viewport = gemrb.geom.Region.new(0, 0, 100, 100)
+            let rng = live.world.rng.clone()
+            let wait = rng.between(1, 40)? * 15
+            live.world.random_walk(id, true, false)
+            assert live.actor(id)?.core.wait.to_i64() == wait && !live.is_in_move(id)? && live.actor(id)?.motion.random_walks == 0
+            assert live.actor(id)?.core.current.action.is_some() && live.actor(id)?.core.actions.len() == 1
+            assert draws(mut rng, live.world.rng) == 0
+            // who may not stop walks there too
+            live.world.random_walk(id, false, false)
+            assert live.is_in_move(id)?
+        }
+    }
+}
+
+test "T586 a random walk in view turns around or goes on" {
+    provide { Turning } {
+        let turns: u64 = 0
+        for seed in 0u64..20 {
+            let live = rambler(seed)?
+            let id = live.actors[0]
+            live.world.control.viewport = gemrb.geom.Region.new(0, 0, 640, 480)
+            let rng = live.world.rng.clone()
+            let is_turn = rng.between(0, 1)? != 0
+            live.world.random_walk(id, true, false)
+            let who = live.actor(id)?
+            assert who.is_in_move() != is_turn && who.core.current.action.is_none() == is_turn && who.core.wait == 0
+            if !is_turn { continue }
+            turns += 1
+            // the turn, then the walk again, then what was there before
+            assert [(action.id, action.int0) for action in who.core.actions] == [(300u16, 3i32), (85, 0), (63, 0)]
+            assert who.motion.random_walks == 0
+        }
+        assert turns > 0 && turns < 20
+    }
+}
+
+test "T586 random walks that are counted" {
+    provide { Turning } {
+        for (count, walks) in [(1i32, 1u64), (3, 3), (0, 8)] {
+            let live = rambler(586, count)?
+            let id = live.actors[0]
+            let done: u64 = 0
+            while done < 8 {
+                live.world.random_walk(id, false, false)
+                if !live.is_in_move(id)? { break }
+                done += 1
+                live.world.clear_path(id)
+            }
+            assert done == walks && live.actor(id)?.motion.random_walks.to_u64() == walks
+            assert live.actor(id)?.core.current.action.is_none() == (count != 0)
+        }
+    }
+}
+
+test "T586 the way home after ten random walks" {
+    provide { Turning } {
+        let live = rambler(586)?
+        let id = live.actors[0]
+        for walk in 1i32..=11 {
+            assert live.world.modify_actor(id) { mut a => a.core.flags &= ~IF_RUNNING }
+            live.world.random_walk(id, false, true)
+            let who = live.actor(id)?
+            let goes_home = walk == 11
+            assert who.is_in_move() && (who.motion.destination == nav(3, 3)) == goes_home
+            assert who.motion.random_walks == (if goes_home { 0 } else { walk })
+            // C++ goes home before it looks at the flag
+            assert (who.core.flags & IF_RUNNING == 0) == goes_home
+            live.world.clear_path(id)
+        }
     }
 }
 

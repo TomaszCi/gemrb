@@ -16,6 +16,7 @@ const INSTANT: u16 = 204
 const DIALOG_INSTANT: u16 = 205
 const TELLS_LEVEL: u16 = 206
 const OF_DIALOG: u16 = 207
+const SETS_OFF: u16 = 208
 
 /// By the numbers of C++.
 const ALL_KEPT: [KeptActions; 5] = [.None, .Overrides, .DialogOverrides, .Uninterruptible, .Projectile]
@@ -53,6 +54,7 @@ priv layer Orders: Scripts, Told {
                 if ends { world.clear_path(id) }
             }
             FOREVER | OF_DIALOG => ends = false,
+            SETS_OFF => if who is .Actor(id) { world.walk_to(id, action.point) }
             FADE => start_fade(mut world, action.int0.to_u64()),
             REST => { let _ = world.modify_core(who) { mut c => c.wait = 3 } }
             _ => {}
@@ -345,6 +347,21 @@ test "T582 actions of one tick" {
         for _ in 0..2 { world.add_action(who, order(AT_ONCE)) }
         world.process_actions(who)
         assert queue_text(world, who) == "200"
+    }
+}
+
+test "T582 the queue waits for a walk whose action has ended" {
+    provide { std.sys.Host, std.Log.Null, Orders } {
+        let world = World.new(rules_where()?, 582)
+        let area = open_area(mut world)
+        let id = put_walker(mut world, area, .Protagon, at(400, 400))?
+        let who: ScriptableRef = .Actor(id)
+        let start = order(SETS_OFF)
+        start.point = at(500, 400)
+        for action in [start, order(AT_ONCE)] { world.add_action(who, action.clone()) }
+        world.process_actions(who)
+        assert world.actor(id) is .Some(a) && a.is_in_move()
+        assert Told.taken() == ["208 0"] && queue_text(world, who) == "200"
     }
 }
 
@@ -657,6 +674,45 @@ test "T583 counters of a tick" {
             assert world.game.selected == (if slot == 0 { [] } else { [id] })
             assert world.take_events() == (if slot == 0 { [] } else { [.Refresh(EF_PORTRAIT)] })
         }
+    }
+}
+
+test "T583 who cannot be selected is not selected again" {
+    provide { std.sys.Host, std.Log.Null, Orders } {
+        for (stat, value, flags, is_selected) in [
+            (gemrb.ie.IE_HELD, 0u32, 0u32, true), (gemrb.ie.IE_HELD, 1, 0, false), (gemrb.ie.IE_STATE_ID, gemrb.ie.STATE_DEAD, 0, false),
+            (gemrb.ie.IE_HELD, 0, IF_REALLYDIED, false),
+        ] {
+            let (world, id) = world_with_actor(rules_where()?)?
+            assert world.modify_actor(id) { mut a =>
+                a.party_slot = 1
+                a.core.unselectable_ticks = 1
+                a.core.flags |= flags
+                a.modified[stat.to_u64()] = value
+            }
+            world.update_scriptable(.Actor(id))
+            assert world.game.selected == (if is_selected { [id] } else { [] })
+            assert world.actor(id) is .Some(a) && (a.motion.selected == 1) == is_selected
+            assert world.take_events() == [.Refresh(EF_PORTRAIT)]
+        }
+    }
+}
+
+test "T584 a trigger only for some of those who are near" {
+    let world = World.new(Rules.new(), 584)
+    let area = open_area(mut world)
+    let id = put_walker(mut world, area, .Protagon, at(400, 400))?
+    let enemy = put_walker(mut world, area, .Protagon, at(440, 400))?
+    let rabbit = put_walker(mut world, area, .Rabbit, at(400, 440))?
+    assert world.modify_actor(enemy) { mut a => a.modified[gemrb.ie.IE_EA.to_u64()] = gemrb.ie.EA_ENEMY }
+    let all = [ScriptableRef.Actor(id), .Actor(enemy), .Actor(rabbit), .Area(area)]
+    for (flags, wanted) in [
+        (0u32, [true, true, true, true]), (GA_NO_ENEMY, [true, false, true, true]), (GA_NO_ALLY, [false, true, true, true]),
+        (GA_NO_NEUTRAL | GA_NO_ENEMY, [true, false, false, true]),
+    ] {
+        for who in all { world.clear_triggers(who) }
+        world.send_trigger_to_all(.Actor(id), TriggerEntry { id: 0x2f, parameter1: id.id }, flags)
+        assert [world.matches_trigger(who, 0x2f, id.id) for who in all] == wanted
     }
 }
 

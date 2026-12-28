@@ -38,7 +38,12 @@ priv fn new_door(mut world: World, area: AreaId, name: str, x: i32, flags: u32) 
 }
 
 /// D842: C++ keeps the old tile of an actor that a door pushes, and marks and finds it there until it moves again.
-priv struct OldTiles { tiles: Map<u32, gemrb.geom.Tile>, actors: Vec<ActorId> }
+priv struct OldTiles {
+    tiles: Map<u32, gemrb.geom.Tile>
+    actors: Vec<ActorId>
+    /// How many steps Blood did not do alone.
+    door_steps: u32 = 0
+}
 
 priv fn OldTiles.marked(old: OldTiles, actor: Actor) -> MarkedActor {
     let own = actor.marked()
@@ -103,14 +108,18 @@ priv fn OldTiles.push_aside(mut old: OldTiles, mut world: World, pushed: [ActorI
 priv fn OldTiles.set_door_open(mut old: OldTiles, mut world: World, id: DoorId, open: bool, sound: bool, opener: u32, triggers: bool) {
     let .Some(door) = world.door(id) else { return }
     let pushed: Vec<ActorId> = if sound { old.in_the_way(world, door, open) } else { [] }
+    let now = OldTiles { tiles: Map.new(), actors: old.actors.clone() }
+    let is_found = !sound || now.in_the_way(world, door, open) == pushed
     let stays = !pushed.is_empty() && !open && door.flags & DOOR_SLIDE == 0
     if stays { pushed = [] }
-    if !sound || old.tiles.is_empty() && pushed.len() < 2 {
+    // of two, the second one leaves when the first one has an old tile already
+    if is_found && pushed.len() < 2 {
         let from = [place_of(world, who).to_tile() for who in pushed]
         world.set_door_open(id, open, sound, opener, triggers)
-        for i in 0..pushed.len() { old.tiles.insert(pushed[i].id, from[i]) }
+        for i in 0..pushed.len() { if !old.tiles.contains(pushed[i].id) { old.tiles.insert(pushed[i].id, from[i]) } }
         return
     }
+    old.door_steps += 1
     if stays { return }
     old.push_aside(mut world, pushed)
     let hidden: Vec<(ActorId, u32)> = []
@@ -124,18 +133,10 @@ priv fn OldTiles.set_door_open(mut old: OldTiles, mut world: World, id: DoorId, 
     for (who, bits) in hidden { let _ = world.modify_actor(who) { mut a => a.base[gemrb.ie.IE_DONOTJUMP.to_u64()] = bits } }
 }
 
-/// set_position with D842: the marks as C++ paints them, and from then on the actor has its own tile again.
+/// From now on the actor has its own tile again.
 priv fn OldTiles.set_position(mut old: OldTiles, mut world: World, id: ActorId, p: gemrb.geom.Point) {
-    if old.tiles.is_empty() {
-        world.set_position(id, p, false)
-        return
-    }
-    old.clear_mark(mut world, id)
-    let marks = world.areas[0].terrain.search.clone()
     world.set_position(id, p, false)
-    world.areas[0].terrain.search = marks
     let _ = old.tiles.remove(id.id)
-    if world.actor(id) is .Some(a) { if a.blocks_search_map() { world.mark_actor(id) } }
 }
 
 /// All steps of WorldVectors.h with four doors.
@@ -180,7 +181,8 @@ priv fn door_steps(mut world: World, area: AreaId, game: str, seed: u64) needs {
             0 | 1 | 2 => {
                 let open = inputs.pick(0, 1) != 0
                 let sound = inputs.pick(0, 1) != 0
-                old.set_door_open(mut world, id, open, sound, who.id, inputs.pick(0, 1) != 0)
+                let triggers = inputs.pick(0, 1) != 0
+                if game == "iwd2" { old.set_door_open(mut world, id, open, sound, who.id, triggers) } else { world.set_door_open(id, open, sound, who.id, triggers) }
             }
             3 => {
                 let locked = inputs.pick(0, 1) != 0
@@ -196,7 +198,8 @@ priv fn door_steps(mut world: World, area: AreaId, game: str, seed: u64) needs {
                 let x = inputs.pick(-40, 40)
                 let y = inputs.pick(-40, 40)
                 let p = if world.door(id) is .Some(d) { d.core.position } else { at(0, 0) }
-                old.set_position(mut world, who, at(p.x + x, p.y + y))
+                let place = at(p.x + x, p.y + y)
+                if game == "iwd2" { old.set_position(mut world, who, place) } else { world.set_position(who, place, false) }
             }
             _ => {
                 draw_skills(mut inputs, mut world, who)
@@ -217,6 +220,8 @@ priv fn door_steps(mut world: World, area: AreaId, game: str, seed: u64) needs {
         world.clear_triggers(.Door(id))
     }
     v.assert_equal("world.txt", "doors in $game")?
+    // everything else is Blood alone
+    assert old.door_steps == (if game == "iwd2" { 2 } else { 0 })
 }
 
 priv fn doors_of(game: str, seed: u64) needs { std.sys.Fs, std.Log, std.test.Asserts } fails {
@@ -359,6 +364,31 @@ test "T587 a door opens on an actor" {
     assert hero.base[gemrb.ie.IE_DONOTJUMP.to_u64()] == 0
 }
 
+test "T587 a door moves everybody who stands in it" {
+    for (slides, open, places, wanted) in [
+        (false, true, [at(435, 901), at(450, 914)], [at(440, 906), at(456, 918)]), (true, false, [at(403, 926), at(403, 950)], [at(408, 930), at(408, 954)]),
+        // and stays if it does not slide
+        (false, false, [at(403, 926), at(403, 950)], [at(403, 926), at(403, 950)]),
+    ] {
+        let scene = door_scene((if open { 0 } else { 1 }) | (if slides { DOOR_SLIDE } else { 0 }))?
+        let friend = put_member(mut scene.world, scene.area, at(700, 700))?
+        let actors = [scene.hero, friend]
+        for i in 0u64..2 {
+            // with marks of one tile, nobody is in the way of the other one
+            scene.world.clear_mark_of(actors[i])
+            let _ = scene.world.modify_actor(actors[i]) { mut a => a.motion.circle_size = 1 }
+            scene.world.move_to(actors[i], places[i])
+        }
+        scene.world.set_door_open(scene.door, open, true)
+        assert scene.is_open() == (open || !slides)
+        assert place_of(scene.world, scene.hero) == wanted[0] && place_of(scene.world, friend) == wanted[1]
+        for id in actors {
+            let .Some(a) = scene.world.actor(id) else { fail NotFound {} }
+            assert a.base[gemrb.ie.IE_DONOTJUMP.to_u64()] == 0 && a.modified[gemrb.ie.IE_DONOTJUMP.to_u64()] == 0
+        }
+    }
+}
+
 test "T587 a pushed actor is marked on its new tile (D842)" {
     let scene = door_scene(0)?
     let other = put_member(mut scene.world, scene.area, at(440, 930))?
@@ -390,6 +420,16 @@ test "T587 the dead and birds do not hold a door" {
         }
         scene.world.set_door_open(scene.door, false, true)
         assert !scene.is_open() && place_of(scene.world, scene.hero) == at(403, 926)
+    }
+}
+
+test "T587 who is not there at this hour does not hold a door" {
+    for (schedule, is_open) in [(0u32, false), (0xFFFFFFFF, true)] {
+        let scene = door_scene(1)?
+        let stranger = put_walker(mut scene.world, scene.area, .Rabbit, at(403, 926))?
+        let _ = scene.world.modify_actor(stranger) { mut a => a.schedule = schedule }
+        scene.world.set_door_open(scene.door, false, true)
+        assert scene.is_open() == is_open && place_of(scene.world, stranger) == at(403, 926)
     }
 }
 
@@ -550,6 +590,94 @@ test "T587 the text of a lock that cannot be picked" {
         scene.world.pick_door_lock(scene.door, scene.hero)
         assert scene.world.take_events() == [.Message(Message { text: text.clone(), color: 0xBCEFBCFF, speaker: .Some(.Actor(scene.hero)) })]
         assert scene.flags() == DOOR_LOCKED && scene.triggers().is_empty()
+    }
+}
+
+test "T587 the colors of the messages about locks and traps" {
+    let scene = door_scene(DOOR_LOCKED | DOOR_DETECTABLE)?
+    scene.world.rules.colors.set("WHITE", 0xFFFFFFFF)
+    scene.change() { mut d =>
+        d.lock_difficulty = 60
+        d.trap.trapped = 1
+        d.core.scripts[0] = resource("TRAP")
+    }
+    set_skills(mut scene.world, scene.hero, 50, 0, 10)
+    scene.world.pick_door_lock(scene.door, scene.hero)
+    assert scene.world.take_events().contains(says(.Constant(72), 0xBCEFBCFF, scene.hero))
+    scene.world.bash_door(scene.door, scene.hero)
+    assert scene.world.take_events().contains(says(.Constant(89), 0xBCEFBCFF, scene.hero))
+    scene.world.detect_trap(.Door(scene.door), 256, scene.hero)
+    assert scene.world.take_events().contains(says(.Constant(189), 0xFFFFFFFF, scene.hero))
+    set_skills(mut scene.world, scene.hero, 100, 0, 10)
+    scene.world.pick_door_lock(scene.door, scene.hero)
+    assert scene.world.take_events().contains(says(.Constant(71), 0xD7D7BEFF, scene.hero))
+    scene.change() { mut d =>
+        d.flags |= DOOR_LOCKED
+        d.lock_difficulty = 0
+    }
+    scene.world.bash_door(scene.door, scene.hero)
+    assert scene.world.take_events().contains(says(.Constant(88), 0xBCEFBCFF, scene.hero))
+    for (removal, text) in [(100u16, 87u32), (0, 86)] {
+        scene.change() { mut d =>
+            d.trap.trapped = 1
+            d.trap.detected = 1
+            d.trap.removal = removal
+        }
+        // 50 and a roll of 50 are not more than 100
+        set_skills(mut scene.world, scene.hero, 0, 100, 10)
+        scene.world.disarm_trap(.Door(scene.door), scene.hero)
+        assert scene.world.take_events().contains(says(.Constant(text), 0xD7D7BEFF, scene.hero))
+    }
+}
+
+test "T587 who breaks a lock turns to it" {
+    // it breaks, or not
+    for difficulty in [0u32, 100] {
+        let scene = door_scene(DOOR_LOCKED)?
+        scene.change() { mut d => d.lock_difficulty = difficulty }
+        let door = scene.world.areas[0].doors[0].core.position
+        for place in [at(700, 700), at(200, 950)] {
+            scene.world.move_to(scene.hero, place)
+            scene.change() { mut d => d.flags = DOOR_LOCKED }
+            scene.world.bash_door(scene.door, scene.hero)
+            let .Some(hero) = scene.world.actor(scene.hero) else { fail NotFound {} }
+            let wanted = gemrb.geom.Orientation.facing(place, door)
+            assert hero.motion.orientation == wanted && hero.motion.new_orientation == wanted
+        }
+    }
+}
+
+test "T587 only a strength of 18 has the extra strength" {
+    for (strength, extra, breaks) in [(18u32, 0u32, false), (18, 100, true), (17, 100, false), (19, 100, false)] {
+        let scene = door_scene(DOOR_LOCKED)?
+        // a roll alone gives at most 10
+        scene.change() { mut d => d.lock_difficulty = 40 }
+        scene.world.rules.strength = [[0, 0, 0, 0] for _ in 0..26]
+        scene.world.rules.extra_strength = [[0, 0, if row == 100 { 40 } else { 0 }, 0] for row in 0..101]
+        set_skills(mut scene.world, scene.hero, 0, 0, strength)
+        let _ = scene.world.modify_actor(scene.hero) { mut a => a.modified[gemrb.ie.IE_STREXTRA.to_u64()] = extra }
+        scene.world.bash_door(scene.door, scene.hero)
+        assert (scene.flags() & DOOR_LOCKED == 0) == breaks
+        // IWD2 has none
+        set_feature(mut scene.world, gemrb.ie.GFFlags.RULES_3ED, true)
+        assert scene.world.rules.strength_bonus(2, strength.to_i32(), extra.to_i32()) == 0
+    }
+}
+
+// C++ passes the 32 bits of the door as an ieWord
+test "T587 the difficulty of a lock has 16 bits" {
+    for (difficulty, opens, breaks) in [(0x1000Au32, true, false), (0x10033, false, false), (0x10000, true, true), (0x10064, false, false)] {
+        let scene = door_scene(DOOR_LOCKED)?
+        scene.change() { mut d => d.lock_difficulty = difficulty }
+        set_skills(mut scene.world, scene.hero, 50, 0, 10)
+        scene.world.pick_door_lock(scene.door, scene.hero)
+        assert (scene.flags() & DOOR_LOCKED == 0) == opens
+        // 100 is the lock that nobody can pick
+        assert scene.world.take_events().any { event => if event is .Message(m) { m.text == .Constant(67) } else { false } } == (difficulty == 0x10064)
+        if difficulty == 0x1000A { continue }
+        scene.change() { mut d => d.flags = DOOR_LOCKED }
+        scene.world.bash_door(scene.door, scene.hero)
+        assert (scene.flags() & DOOR_LOCKED == 0) == breaks
     }
 }
 

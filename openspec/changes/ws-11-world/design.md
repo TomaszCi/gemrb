@@ -589,6 +589,10 @@ The tests in `blood/world/scripting_tests.blood` compile only with these names, 
 - D842: `Map::JumpActors` (`Map.cpp:1984`) moves an actor and leaves `SMPos` behind, so until the actor moves again C++ paints its mark on the old tile when a neighbour leaves,
   and finds it there. Blood uses the new tile. As in C++, the push itself only takes the mark off. "T587 doors of the games" keeps the old tiles itself (`OldTiles` in `door_tests.blood`) for the comparison.
 - For later stages: experience for locks and traps (5, `share_experience`), the contents that an area file gives to containers, keys in bags and filling up stacks when piles come together (9).
+  Removing the key from an actor does not update its weight and IE_ENCUMBRANCE yet (9). Turning an actor does not play the sound of its armor yet (8, `SetOrientation`).
+- Left out of `Movable.cpp` and `Scriptable.cpp`, for the stage in brackets: `HandleAnkhegStance` with its wait of 15 ticks (11, which knows the type of the animation), `ModalStateCheck` in a step (8),
+  the sound of casting that ends with the stance CONJURE (12, in `set_stance`), `GetNextFace` (8, `Actor.cpp:8440`; 12, `Projectile.cpp:1950`), `GetMostLikelyPosition` (WS-13, `GSUtils.cpp`),
+  and the target of the dialog that `ClearActions` clears with the action 70 (WS-13).
 
 **Changes of files of earlier stages, for these objects**
 
