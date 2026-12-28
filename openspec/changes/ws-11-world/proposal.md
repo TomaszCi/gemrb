@@ -22,7 +22,18 @@ A result that differs and is not on this list is a defect of the port.
 
 | Id | C++ behaviour | Blood behaviour |
 |---|---|---|
-| D830, to confirm | taking the mark of an actor off the search map paints its neighbours again within 9 feet (144 by 108 pixels) in immediate searches, but within a circle of 144 pixels, also those outside of their schedule, in queued ones | 9 feet, and only scheduled neighbours, in both modes |
+| D830 | taking the mark of an actor off the search map paints its neighbours again within 9 feet (144 by 108 pixels) in immediate searches, but within a circle of 144 pixels, also those outside of their schedule, in queued ones | 9 feet, and only scheduled neighbours, in both modes |
+| D831 | `ClearActions(1)` stops at the first action of an override and keeps all actions behind it | removes every action that is not of an override |
+| D832 | mirroring an animation in true color crashes | mirrors it like the others |
+| D833 | `GetEncounterLink` never ends on some world maps | the way back ends at the area where it began, on every map |
+| D834 | the sneak attack of IWD2 works only on targets that are immune to it | works on targets that are not immune |
+| D835 | an animation id below the first row of the avatars counts as a found row | there is no avatar for it |
+| D836 | a worn item that cannot be used is lost if the backpack is full | the item is kept, stage 9 settles where |
+| D837 | an opcode outside of the table crashes `OverrideTarget` | it has no target of its own |
+| D838 | a cone of cold that fills its area crashes | it fills the area |
+| D839 | smoke without an animation clears all travel flags except the one for smoke | clears only the flag for smoke |
+| D840 | a wild surge that rolls again fires nothing if the target is a place | fires the new spell at the place |
+| D841 | with `SaveAsOriginal` 0, the flags of the doors of IWD2 are not converted on loading | always converts them |
 
 ## Out of scope
 

@@ -9,8 +9,8 @@ The files of each stage are in `design.md`. Which stages may run at the same tim
 
 ## 2. Stages
 
-- [ ] 2.1 Stage 1, 11a: model, ids, events, services, list of effects (T560 to T566)
-- [ ] 2.2 Stage 2, 11c: search map, path finder, requests (T567 to T573)
+- [x] 2.1 Stage 1, 11a: model, ids, events, services, list of effects (T560 to T566)
+- [x] 2.2 Stage 2, 11c: search map, path finder, requests (T567 to T573)
 - [ ] 2.3 Stage 3, 11b: areas, fog, animations, `with_demo_game` (T574 to T581, T8, T621, T622)
 - [ ] 2.4 Stage 4, 11d: scriptables, movement, doors, containers, regions (T582 to T589), and the locked door of T563
 - [ ] 2.5 Stage 5, 11g: game, party, time, world map, spawns (T590 to T597)
