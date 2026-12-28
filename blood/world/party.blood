@@ -1,0 +1,623 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+/// The party: who is in it, who is selected, and how it moves to another area.
+namespace gemrb.world
+
+pub const JP_JOIN: u32 = 1
+/// Puts the actor where the game starts.
+pub const JP_INITPOS: u32 = 2
+pub const JP_SELECT: u32 = 4
+/// Takes the place of another one with the same name.
+pub const JP_OVERRIDE: u32 = 8
+
+pub const SELECT_NORMAL: u32 = 0
+pub const SELECT_REPLACE: u32 = 1
+/// Without a sound and without news for the windows.
+pub const SELECT_QUIET: u32 = 2
+
+pub const DF_FREEZE_SCRIPTS: u32 = 8
+pub const DF_IN_CONTAINER: u32 = 32
+
+const EF_ACTION: u32 = 8
+const EF_SELECTION: u32 = 128
+
+/// The bit of ScreenFlags::CenterOnActor.
+const CENTER_ON_ACTOR: u32 = 1
+
+/// A quick slot without a weapon.
+const NO_QUICK_SLOT: u16 = 0xffff
+const QUICK_WEAPONS: u64 = 4
+
+// triggers (trigger_*)
+const JOINS: u16 = 4
+const LEAVES: u16 = 5
+const HOT_KEY: u16 = 0x21
+
+// places in `scripts` (SCR_*)
+const OVERRIDE_SCRIPT: u64 = 0
+const AREA_SCRIPT: u64 = 1
+const SPECIFIC_SCRIPT: u64 = 2
+const CLASS_SCRIPT: u64 = 4
+const RACE_SCRIPT: u64 = 5
+const GENERAL_SCRIPT: u64 = 6
+const DEFAULT_SCRIPT: u64 = 7
+
+// the first line of a group of sounds (Verbal)
+const LEADER_SOUND: u64 = 6
+const BORED_SOUND: u64 = 8
+const SELECT_SOUND: u64 = 26
+const RARE_SELECT_SOUND: u64 = 63
+
+/// The rows of start.2da for the option "PlayMode".
+const PLAY_MODES: [str; 3] = ["NORMAL", "TUTORIAL", "EXPANSION"]
+
+// questions
+
+/// IsAlive
+priv fn World.is_alive(world: World, id: ActorId) -> bool {
+    if world.actor(id) is .Some(actor) { actor.stat(gemrb.ie.IE_STATE_ID) & gemrb.ie.STATE_DEAD == 0 } else { false }
+}
+
+/// GetPartySize
+pub fn World.party_count(world: World, alive: bool) -> u64 { if alive { world.living_members().len() } else { world.game.party.len() } }
+
+/// GetPC
+pub fn World.party_member(world: World, index: u64, alive: bool) -> Option<ActorId> {
+    let members = if alive { world.living_members() } else { world.game.party.clone() }
+    if index < members.len() { .Some(members[index]) } else { .None }
+}
+
+pub fn World.living_members(world: World) -> Vec<ActorId> { world.game.party.filter { id => world.is_alive(id) } }
+
+/// FindPC
+pub fn World.member_in_slot(world: World, slot: i32) -> Option<ActorId> {
+    for id in world.game.party { if world.actor(id) is .Some(actor) { if actor.party_slot.to_i32() == slot { return .Some(id) } } }
+    .None
+}
+
+/// GetTotalPartyLevel
+pub fn World.total_party_level(world: World, alive: bool) -> u32 {
+    let total: u32 = 0
+    for id in world.game.party {
+        if alive && !world.is_alive(id) { continue }
+        if world.actor(id) is .Some(actor) { total = total.wrapping_add(world.level_of(actor)) }
+    }
+    total
+}
+
+/// GetXPLevel of the base values: the average of the levels of all classes.
+fn World.level_of(world: World, actor: Actor) -> u32 {
+    if actor.version == .Iwd2 { return actor.base[gemrb.ie.IE_CLASSLEVELSUM.to_u64()] }
+    let levels = [actor.base[stat.to_u64()].to_u64() for stat in [gemrb.ie.IE_LEVEL, gemrb.ie.IE_LEVEL2, gemrb.ie.IE_LEVEL3]]
+    let count: u64 = 1
+    if world.is_dual_classed(actor) {
+        if levels[1] > 0 { count = 2 }
+    } else if actor.multiclass != 0 {
+        count = std.num.min(count_bits(actor.multiclass), 3)
+    }
+    let sum: u64 = 0
+    for i in 0..count { sum += levels[i] }
+    // rounded to the nearest, and a half up
+    ((2 * sum + count) / (2 * count)).to_u32()
+}
+
+/// IsDualClassed: other creatures have anything in the bits.
+fn World.is_dual_classed(world: World, actor: Actor) -> bool {
+    let class = actor.base[gemrb.ie.IE_CLASS.to_u64()].to_u64()
+    class > 0 && class < world.rules.classes.len() && count_bits(actor.stat(gemrb.ie.IE_MC_FLAGS) & gemrb.ie.MC_WAS_ANY) == 1
+}
+
+priv fn count_bits(bits: u32) -> u64 {
+    let count: u64 = 0
+    for i in 0u32..32 { if (bits >> i) & 1 != 0 { count += 1 } }
+    count
+}
+
+/// PartyOverflow: true if someone has to go. The question can wait until the GUI is free.
+pub fn World.party_overflows(world: World) -> bool {
+    if world.control.dialog_flags & (DF_IN_DIALOG | DF_IN_CONTAINER | DF_FREEZE_SCRIPTS) != 0 { return false }
+    world.game.party_size != 0 && world.game.party.len() > world.game.party_size
+}
+
+/// OnlyNPCsSelected: those without a sex, such as summoned monsters.
+pub fn World.only_npcs_selected(world: World) -> bool {
+    !world.game.selected.any { id => if world.actor(id) is .Some(actor) { actor.stat(gemrb.ie.IE_SEX) < gemrb.ie.SEX_BOTH } else { false } }
+}
+
+/// IsTargeted: whether the party, a familiar or a summoned creature attacks this object or casts at it.
+pub fn World.is_targeted(world: World, id: u32) -> bool {
+    for member in world.game.party { if world.actor(member) is .Some(actor) { if actor.aims_at(id) { return true } } }
+    for npc in world.game.npcs {
+        if world.actor(npc) is .Some(actor) { if actor.stat(gemrb.ie.IE_EA) <= gemrb.ie.EA_CONTROLLABLE && actor.aims_at(id) { return true } }
+    }
+    false
+}
+
+priv fn Actor.aims_at(actor: Actor, id: u32) -> bool { actor.core.last.target == id || actor.core.last.spell_target == id }
+
+// members
+
+/// SetBase: the difference that effects make to the value stays.
+// shortcut: without limits and without what a stat changes elsewhere, until stage 6 has them
+@overflow(wrap)
+fn World.change_base(mut world: World, id: ActorId, stat: u32, value: u32) {
+    let i = stat.to_u64()
+    let _ = world.modify_actor(id) { mut a =>
+        a.modified[i] = value + (a.modified[i] - a.base[i])
+        a.base[i] = value
+    }
+}
+
+/// CreateStats
+priv fn Actor.make_personal(mut actor: Actor) { if actor.personal.is_none() { actor.personal = .Some(PersonalStats {}) } }
+
+fn Actor.modify_personal(mut actor: Actor, f: |mut PersonalStats| -> ()) {
+    let taken = std.mem.replace(mut actor.personal, .None)
+    if move taken is .Some(personal) {
+        f(mut personal)
+        actor.personal = .Some(move personal)
+    }
+}
+
+/// JoinParty: the place among the members.
+// shortcut: no abilities of the kit until stage 6, and no row of buttons until stage 8
+pub fn World.join_party(mut world: World, id: ActorId, flags: u32) -> Option<u64> needs { std.Log, gemrb.res.Resources } {
+    if world.actor(id).is_none() { return .None }
+    world.report(.Refresh(EF_PORTRAIT))
+    let _ = world.modify_actor(id) { mut a => a.make_personal() }
+    world.change_base(id, gemrb.ie.IE_EXPLORE, 1)
+    if flags & JP_INITPOS != 0 { world.go_to_start(id) }
+    if world.game.party.find_index({ member => member == id }) is .Some(place) { return .Some(place) }
+    let size = world.game.party.len()
+
+    if flags & JP_JOIN != 0 {
+        world.check_quick_weapons(id)
+        let date = world.game.time
+        let _ = world.modify_actor(id) { mut a => a.modify_personal() { mut p => p.join_date = date } }
+        world.change_portrait(id)
+        if size == 0 { if world.actor(id) is .Some(actor) { world.game.reputation = actor.stat(gemrb.ie.IE_REPUTATION) } }
+        world.add_trigger(.Game, TriggerEntry { id: JOINS, parameter1: id.id })
+    }
+    if flags & JP_OVERRIDE != 0 { world.replace_namesake(id) }
+    world.game.npcs.retain { npc => npc != id }
+    world.game.party.push(id)
+    let _ = world.modify_actor(id) { mut a => if a.party_slot == 0 { a.party_slot = ((size + 1) & 0xff).to_u8() } }
+    if flags & (JP_INITPOS | JP_SELECT) != 0 {
+        // C++ forgets that the actor is selected already, who is then there twice
+        let _ = world.modify_actor(id) { mut a => a.motion.selected = 0 }
+        let _ = world.select_actor(id, true, SELECT_QUIET)
+    }
+    .Some(size)
+}
+
+/// The last NPC with the same name goes back to its area.
+priv fn World.replace_namesake(mut world: World, id: ActorId) {
+    let .Some(actor) = world.actor(id) else { return }
+    let name = actor.core.name
+    let found: Option<ActorId> = .None
+    for npc in world.game.npcs { if world.actor(npc) is .Some(other) { if npc != id && other.core.name == name { found = .Some(npc) } } }
+    let .Some(other) = found else { return }
+    world.game.npcs.retain { npc => npc != other }
+    let _ = world.modify_actor(other) { mut a =>
+        a.party_slot = 0
+        a.core.flags &= ~IF_FROMGAME
+    }
+}
+
+/// Nobody has the portrait of the protagonist.
+priv fn World.change_portrait(mut world: World, id: ActorId) needs { std.Log, gemrb.res.Resources } {
+    let .Some(first) = world.party_member(0, false) else { return }
+    let .Some(actor) = world.actor(id) else { return }
+    let .Some(protagonist) = world.actor(first) else { return }
+    let (small, large) = (actor.small_portrait, actor.large_portrait)
+    if small != protagonist.small_portrait && large != protagonist.large_portrait { return }
+    let .Some(table) = world.tables.load("portrait") else { return }
+    let new_small = gemrb.strings.ResRef.new(table.field_named(name_of(small), "REPLACEMENT"))
+    let new_large = gemrb.strings.ResRef.new(table.field_named(name_of(large), "REPLACEMENT"))
+    let _ = world.modify_actor(id) { mut a =>
+        a.small_portrait = new_small
+        a.large_portrait = new_large
+    }
+}
+
+/// InitActorPos: the place at the start of the game, a column of startpos.2da for each slot of the party.
+fn World.go_to_start(mut world: World, id: ActorId) needs { std.Log, gemrb.res.Resources } {
+    let .Some(actor) = world.actor(id) else { return }
+    let column = actor.party_slot.to_u64().wrapping_sub(1)
+    let number = world.control.options.get_cloned("PlayMode") ?? 0
+    let mode = if number > 0 && number < 3 { PLAY_MODES[number.to_u64()] } else { PLAY_MODES[0] }
+    let names: Vec<str> = []
+    if world.tables.load("start") is .Some(table) { for name in ["XPOS", "YPOS", "ROT", "AREA"] { names.push(table.field_named(mode, name).to_owned()) } }
+    if names.is_empty() { return }
+    let values: Vec<i32> = []
+    if world.tables.load("startpos") is .Some(table) {
+        for name in names[..3] { values.push(if table.row_index(name) is .Some(row) { table.int(row, column) } else { 0 }) }
+    }
+    if values.is_empty() { return }
+    let area = world.game.current_area
+    if world.tables.load("startare") is .Some(table) {
+        area = gemrb.strings.ResRef.new(if table.row_index(names[3]) is .Some(row) { table.field(row, 0) } else { table.default_field() })
+    }
+    let _ = world.modify_actor(id) { mut a =>
+        a.motion.destination = gemrb.geom.Point.new(values[0], values[1])
+        a.core.position = a.motion.destination
+        a.motion.home = a.motion.destination
+        a.motion.orientation = gemrb.geom.Orientation.from_index(values[2])
+        a.motion.new_orientation = a.motion.orientation
+        a.motion.area_name = area
+    }
+}
+
+/// InitQuickSlot of a weapon: each one has a second slot, for the other hand.
+priv fn World.set_quick_weapon(mut world: World, id: ActorId, number: u64, slot: u16) {
+    let _ = world.modify_actor(id) { mut a =>
+        a.modify_personal() { mut p =>
+            make_weapons(mut p.quick)
+            let ability = if slot == NO_QUICK_SLOT { NO_QUICK_SLOT } else { 0 }
+            p.quick.weapons[number] = slot
+            p.quick.weapon_abilities[number] = ability
+            p.quick.weapons[number + QUICK_WEAPONS] = if slot == NO_QUICK_SLOT { slot } else { slot.wrapping_add(1) }
+            p.quick.weapon_abilities[number + QUICK_WEAPONS] = ability
+        }
+    }
+    world.report(.Refresh(EF_ACTION))
+}
+
+priv fn make_weapons(mut quick: gemrb.formats.QuickSlots) {
+    while quick.weapons.len() < 2 * QUICK_WEAPONS { quick.weapons.push(NO_QUICK_SLOT) }
+    while quick.weapon_abilities.len() < 2 * QUICK_WEAPONS { quick.weapon_abilities.push(NO_QUICK_SLOT) }
+}
+
+/// The first slot of a kind (SLOT_EFFECT_*).
+priv fn Rules.first_slot(rules: Rules, effects: u32) -> u16 {
+    if rules.slots.find_index({ slot => slot.effects == effects }) is .Some(slot) { slot.to_u16() } else { NO_QUICK_SLOT }
+}
+
+const FIST_SLOT: u32 = 2
+const MELEE_SLOT: u32 = 4
+
+/// ReinitQuickSlots for weapons: the fist takes the place of what is gone.
+// shortcut: the quick items come with stage 8, and arrows without a bow with stage 9
+priv fn World.check_quick_weapons(mut world: World, id: ActorId) {
+    let fist = world.rules.first_slot(FIST_SLOT)
+    for number in 0..QUICK_WEAPONS {
+        let .Some(actor) = world.actor(id) else { return }
+        // those who have only two weapons cannot use the others
+        if number >= std.num.max(actor.weapon_slots, 2).to_u64() {
+            world.set_quick_weapon(id, number, NO_QUICK_SLOT)
+            continue
+        }
+        let .Some(personal) = actor.personal else { return }
+        let slot = (personal.quick.weapons.get(number) ?? NO_QUICK_SLOT).to_u64()
+        let is_filled = slot < actor.inventory.slots.len() && actor.inventory.slots[slot].is_some()
+        let ability = personal.quick.weapon_abilities.get(number) ?? NO_QUICK_SLOT
+        if !is_filled || ability == NO_QUICK_SLOT { world.set_quick_weapon(id, number, fist) }
+    }
+}
+
+/// SetPersistent
+fn World.keep_in_game(mut world: World, id: ActorId, slot: u8) {
+    let is_set = true
+    let _ = world.modify_actor(id) { mut a =>
+        a.party_slot = slot
+        a.core.flags |= IF_FROMGAME
+        a.make_personal()
+        if a.personal is .Some(personal) { is_set = (personal.quick.weapons.get(0) ?? NO_QUICK_SLOT) != NO_QUICK_SLOT }
+    }
+    if is_set { return }
+    let step: u64 = if world.rules.has(gemrb.ie.GFFlags.HAS_WEAPON_SETS) { 2 } else { 1 }
+    let first = world.rules.first_slot(MELEE_SLOT)
+    for number in 0..QUICK_WEAPONS { world.set_quick_weapon(id, number, first.wrapping_add((number * step).to_u16())) }
+}
+
+/// LeaveParty: the place among the NPCs. None for those who were not in the party.
+// shortcut: critical items stay with the actor, until stage 9 can move them
+pub fn World.leave_party(mut world: World, id: ActorId) -> Option<u64> needs { std.Log, gemrb.res.Resources } {
+    let .Some(actor) = world.actor(id) else { return .None }
+    let own_slot = actor.party_slot
+    let is_exportable = actor.base[gemrb.ie.IE_MC_FLAGS.to_u64()] & gemrb.ie.MC_EXPORTABLE != 0
+    world.report(.Refresh(EF_PORTRAIT))
+    let _ = world.modify_actor(id) { mut a => a.make_personal() }
+    world.change_base(id, gemrb.ie.IE_EXPLORE, 0)
+    let _ = world.select_actor(id, false, SELECT_NORMAL)
+    let .Some(place) = world.game.party.find_index { member => member == id } else { return .None }
+    let _ = world.game.party.try_remove(place)
+    if world.game.selected.is_empty() { if world.party_member(0, false) is .Some(first) { let _ = world.select_actor(first, true, SELECT_NORMAL) } }
+    // the same for the windows
+    if world.member_in_slot(world.game.selected_single).is_none() { let _ = world.select_single(1) }
+    for member in world.game.party.clone() {
+        let _ = world.modify_actor(member) { mut a => if a.party_slot > own_slot { a.party_slot -= 1 } }
+    }
+    world.keep_in_game(id, 0)
+    world.game.npcs.push(id)
+    if world.rules.has(gemrb.ie.GFFlags.HAS_DPLAYER) {
+        let _ = world.modify_actor(id) { mut a =>
+            for slot in [CLASS_SCRIPT, RACE_SCRIPT, DEFAULT_SCRIPT] { a.core.scripts[slot] = gemrb.strings.ResRef.new("") }
+            a.core.scripts[GENERAL_SCRIPT] = gemrb.strings.ResRef.new("WTASIGHT")
+            if is_exportable { a.core.dialog = gemrb.strings.ResRef.new("MULTIJ") }
+        }
+    }
+    world.change_base(id, gemrb.ie.IE_EA, gemrb.ie.EA_NEUTRAL)
+    world.add_trigger(.Game, TriggerEntry { id: LEAVES, parameter1: id.id })
+    .Some(world.game.npcs.len() - 1)
+}
+
+/// AddNPC: the place among the NPCs. None for a member of the party, and for all new ones in IWD2.
+pub fn World.add_npc(mut world: World, id: ActorId) -> Option<u64> needs { std.Log, gemrb.res.Resources } {
+    if world.actor(id).is_none() { return .None }
+    if world.game.npcs.find_index({ npc => npc == id }) is .Some(place) { return .Some(place) }
+    if world.game.party.contains(id) || world.rules.has(gemrb.ie.GFFlags.RULES_3ED) { return .None }
+    world.keep_in_game(id, 0)
+    world.game.npcs.push(id)
+    let is_selected = false
+    let _ = world.modify_actor(id) { mut a =>
+        is_selected = a.motion.selected != 0
+        a.motion.selected = 0
+    }
+    if is_selected { let _ = world.select_actor(id, true, SELECT_NORMAL) }
+    .Some(world.game.npcs.len() - 1)
+}
+
+/// SwapPCs, by the slots of the party.
+pub fn World.swap_members(mut world: World, first: i32, second: i32) needs { std.Log, gemrb.res.Resources } {
+    let .Some(a) = world.member_in_slot(first) else { return }
+    let .Some(b) = world.member_in_slot(second) else { return }
+    let _ = world.modify_actor(a) { mut actor => actor.party_slot = second.to_u8() }
+    let _ = world.modify_actor(b) { mut actor => actor.party_slot = first.to_u8() }
+    world.report(.Refresh(EF_PORTRAIT | EF_SELECTION))
+    let head = world.party_member(0, false)
+    if head != .Some(a) && head != .Some(b) { return }
+    if world.member_in_slot(1) is .Some(leader) {
+        let count = world.tables.vb_data("SPECIAL_COUNT")
+        let _ = world.speak(leader, LEADER_SOUND, count)
+    }
+}
+
+/// ReversePCs
+pub fn World.reverse_party(mut world: World) {
+    let size = world.game.party.len()
+    for id in world.game.party.clone() {
+        let _ = world.modify_actor(id) { mut a => a.party_slot = ((size + 1).wrapping_sub(a.party_slot.to_u64()) & 0xff).to_u8() }
+    }
+    world.report(.Refresh(EF_PORTRAIT | EF_SELECTION))
+}
+
+/// ConsolidateParty: closes the gaps between the slots.
+// shortcut: effects are not refreshed until stage 6, and modal spells not set until stage 8
+pub fn World.consolidate_party(mut world: World) {
+    let members = world.game.party.clone()
+    for slot in 1..=members.len().to_i32() {
+        while world.member_in_slot(slot).is_none() {
+            let has_moved = false
+            for id in members {
+                let _ = world.modify_actor(id) { mut a =>
+                    if a.party_slot.to_i32() > slot {
+                        a.party_slot -= 1
+                        has_moved = true
+                    }
+                }
+            }
+            // C++ never ends if nobody is left for the slot
+            if !has_moved { return }
+        }
+    }
+}
+
+// selection
+
+/// SelectActor: false for an actor who cannot be selected.
+pub fn World.select_actor(mut world: World, id: ActorId, select: bool, flags: u32) -> bool needs { std.Log, gemrb.res.Resources } {
+    let .Some(actor) = world.actor(id) else { return false }
+    let is_selected = actor.motion.selected == 1
+    let party_slot = actor.party_slot.to_u16()
+    if select {
+        if !world.is_valid_target(id, GA_SELECT | GA_NO_DEAD) { return false }
+        if flags & SELECT_REPLACE != 0 {
+            if world.game.selected.len() == 1 && is_selected { return true }
+            world.select_all(false, SELECT_QUIET)
+        } else if is_selected {
+            return true
+        }
+        let _ = world.modify_actor(id) { mut a => a.motion.selected = 1 }
+        world.game.selected.push(id)
+        // the window with the area shows the new one, if its actor is not selected
+        if world.member_in_slot(world.game.viewed_npc.to_i32() - 1) is .Some(viewer) {
+            if world.actor(viewer) is .Some(other) { if other.motion.selected == 0 { world.game.viewed_npc = party_slot.wrapping_sub(1) } }
+        }
+        if flags & SELECT_QUIET == 0 && world.game.selected.len() == 1 { world.play_selection_sound(id) }
+    } else {
+        if !is_selected { return true }
+        if world.game.selected.find_index({ other => other == id }) is .Some(place) { let _ = world.game.selected.try_remove(place) }
+        let _ = world.modify_actor(id) { mut a => a.motion.selected = 0 }
+    }
+    if flags & SELECT_QUIET == 0 { world.report(.Refresh(EF_SELECTION)) }
+    world.update_infravision()
+    true
+}
+
+/// SelectActor without an actor: all who can be controlled in the current area.
+pub fn World.select_all(mut world: World, select: bool, flags: u32) needs { std.Log, gemrb.res.Resources } {
+    for id in std.mem.take(mut world.game.selected) {
+        let _ = world.modify_actor(id) { mut a =>
+            a.motion.selected = 0
+            a.motion.hovered = false
+        }
+    }
+    if select {
+        let actors: Vec<ActorId> = if world.game.current is .Some(current) { if world.area(current) is .Some(area) { area.actors.clone() } else { [] } } else { [] }
+        for id in actors {
+            let .Some(actor) = world.actor(id) else { continue }
+            if actor.stat(gemrb.ie.IE_EA) < gemrb.ie.EA_CONTROLLABLE { let _ = world.select_actor(id, true, SELECT_QUIET) }
+        }
+    }
+    if flags & SELECT_QUIET == 0 { world.report(.Refresh(EF_SELECTION)) }
+    world.update_infravision()
+}
+
+/// SelectPCSingle: whom the windows show. False if nobody is in this slot.
+pub fn World.select_single(mut world: World, slot: i32) -> bool {
+    if world.member_in_slot(slot).is_none() { return false }
+    world.game.selected_single = slot
+    world.report(.Refresh(EF_SELECTION))
+    true
+}
+
+/// Infravision: with the option one member who has it is enough, else all who are selected need it.
+fn World.update_infravision(mut world: World) needs { std.Log, gemrb.res.Resources } {
+    world.game.has_infravision = false
+    let .Some(area) = world.game.current else { return }
+    let shares = (world.control.options.get_cloned("infravision") ?? 0) != 0
+    let (someone_has, all_have, someone_selected) = (false, true, false)
+    for id in world.living_members() {
+        let .Some(actor) = world.actor(id) else { continue }
+        if actor.core.area != .Some(area) { continue }
+        let has = actor.stat(gemrb.ie.IE_STATE_ID) & gemrb.ie.STATE_INFRA != 0
+        let is_selected = actor.motion.selected != 0
+        let race = world.race_name(actor)
+        if !has { has = world.tables.has_infravision(race) }
+        someone_has = someone_has || has
+        someone_selected = someone_selected || is_selected
+        all_have = all_have && (has || !is_selected)
+    }
+    world.game.has_infravision = (shares && someone_has) || (all_have && someone_selected)
+}
+
+/// GetRaceName
+priv fn World.race_name(world: World, actor: Actor) -> str {
+    let race = actor.base[gemrb.ie.IE_RACE.to_u64()]
+    for entry in world.rules.races { if to_bits(entry.id) == race { return entry.name.clone() } }
+    ""
+}
+
+/// PlaySelectionSound
+// shortcut: without the sounds of 2DA and INI files for those who have no lines, until stage 8
+priv fn World.play_selection_sound(mut world: World, id: ActorId) needs { std.Log, gemrb.res.Resources } {
+    let .Some(actor) = world.actor(id) else { return }
+    if actor.stat(gemrb.ie.IE_STATE_ID) & gemrb.ie.STATE_SILENCED != 0 { return }
+    let is_member = actor.party_slot != 0
+    let has_sounds = if actor.personal is .Some(personal) { !personal.sound_set.is_empty() } else { false }
+    let frequency = world.control.options.get_cloned("Selection Sounds Frequency") ?? 0
+    // PST has a slider, which begins at 0 and has more steps
+    if world.rules.has(gemrb.ie.GFFlags.PST_STATE_FLAGS) { frequency = frequency.wrapping_add(1) } else if frequency > 2 { frequency = 5 }
+    let chance: i32 = match frequency { 1 => 0, 2 => 20, 3 => 50, 4 => 80, _ => 100 }
+    if chance == 0 || (chance < 100 && world.draw(1, 100) > chance) { return }
+    let rare = world.tables.misc_rule("RARE_SELECT_CHANCE")
+    let (sound, row) = if is_member && world.draw(1, 100) <= rare { (RARE_SELECT_SOUND, "RARE_SELECT_SOUNDS") } else {
+        (SELECT_SOUND, if has_sounds { "MC_SELECT_SOUNDS" } else { "SELECT_SOUNDS" })
+    }
+    let count = world.tables.vb_data(row)
+    let _ = world.speak(id, sound, count)
+}
+
+/// VerbalConstant: says one of the `count` lines from `first` on. False if there is none.
+// shortcut: without vcremap.2da and the files of sound sets, until stage 8
+fn World.speak(mut world: World, id: ActorId, first: u64, count: i32) -> bool {
+    let .Some(actor) = world.actor(id) else { return false }
+    if actor.stat(gemrb.ie.IE_STATE_ID) & (gemrb.ie.STATE_CANTLISTEN | gemrb.ie.STATE_SILENCED) != 0 { return false }
+    if actor.personal is .Some(personal) { if !personal.sound_set.is_empty() { return false } }
+    let lines: Vec<u32> = []
+    for i in 0..std.num.max(count, 0).to_u64() {
+        let text = if first + i < actor.texts.len() { actor.texts[first + i] } else { NO_TEXT }
+        if text == NO_TEXT { break }
+        lines.push(text)
+    }
+    if lines.is_empty() { return false }
+    let text = lines[world.draw(0, lines.len().to_i32() - 1).to_u64()]
+    world.report(.Message(Message { text: .Reference(text), color: world.rules.colors.get("WHITE"), speaker: .Some(.Actor(id)) }))
+    true
+}
+
+// other areas
+
+/// AddActor for an actor who comes from another area or from nowhere.
+// shortcut: feats and equipment have no effects yet, until stage 6
+fn World.enter_area(mut world: World, id: ActorId, area: AreaId) {
+    try { world.move_actor(id, .Some(area))? } catch { NotFound {} => return }
+    let (is_new, in_party) = (false, false)
+    let _ = world.modify_actor(id) { mut a =>
+        is_new = a.core.flags & IF_GOTAREA == 0
+        in_party = a.party_slot != 0
+        a.core.flags = (a.core.flags & ~IF_PST_WMAPPING) | IF_GOTAREA
+    }
+    // C++ leaves out the mark for all others, who get it with their position
+    let marks = if world.actor(id) is .Some(actor) { is_new && actor.blocks_search_map() } else { false }
+    if marks { world.mark_actor(id) }
+    if in_party && world.rules.has(gemrb.ie.GFFlags.AREA_VISITED_VAR) {
+        let .Some(entered) = world.area(area) else { return }
+        let name = gemrb.strings.VarName.new("${name_of(entered.name)}_visited")
+        world.game.core.locals.insert(name, 1)
+    }
+}
+
+/// PlacePersistents: the NPCs who belong to an area that was not there.
+// shortcut: none of them becomes stronger with the party (CheckForReplacementActor) until WS-14
+pub fn World.place_persistents(mut world: World, area: AreaId) {
+    world.bring_back(area, world.game.npcs.clone())
+}
+
+/// Those of them who belong to this area enter it. As in C++ only the name counts, so they may come from another area.
+fn World.bring_back(mut world: World, area: AreaId, ids: Vec<ActorId>) {
+    let .Some(map) = world.area(area) else { return }
+    let name = map.name
+    for id in ids {
+        let .Some(actor) = world.actor(id) else { continue }
+        if actor.core.area != .Some(area) && actor.motion.area_name == name { world.enter_area(id, area) }
+    }
+}
+
+/// MoveBetweenAreasCore: without a name the actor stays in its area. The new area is not the current one yet.
+fn World.move_between_areas(
+    mut world: World, id: ActorId, name: gemrb.strings.ResRef, to: gemrb.geom.Point, orientation: Option<gemrb.geom.Orientation>,
+) needs { std.Log, gemrb.res.Resources } fails { AreaError } {
+    let .Some(actor) = world.actor(id) else { return }
+    let in_party = actor.party_slot != 0
+    let old = actor.core.area
+    let is_there = if old is .Some(area) { if world.area(area) is .Some(a) { a.name == name } else { false } } else { false }
+    if !name.is_empty() && !is_there {
+        let area = world.load_area(name)?
+        // the area may have been loaded just now, with this actor in its place
+        let is_in = if world.actor(id) is .Some(a) { a.core.area == .Some(area) } else { false }
+        if !is_in { world.enter_area(id, area) }
+        if in_party { world.show_on_map(name) }
+    }
+    world.set_position(id, to)
+    world.set_stance(id, READY)
+    if orientation is .Some(face) {
+        let _ = world.modify_actor(id) { mut a =>
+            a.motion.orientation = face
+            a.motion.new_orientation = face
+        }
+    }
+    if in_party { world.control.screen_flags |= CENTER_ON_ACTOR }
+}
+
+/// The party has seen the area, so the world map shows it.
+priv fn World.show_on_map(mut world: World, name: gemrb.strings.ResRef) {
+    let map = world.use_map_of(name)
+    let .Some(area) = world.map_area_named(map, name) else { return }
+    if world.map_area_status(map, area) & WMP_ENTRY_VISITED == 0 {
+        world.change_map_area(map, name, WMP_ENTRY_VISIBLE | WMP_ENTRY_VISITED, gemrb.ie.BitOp.OR)
+    }
+}
+
+/// MovePCs
+pub fn World.move_party(
+    mut world: World, area: gemrb.strings.ResRef, to: gemrb.geom.Point, orientation: Option<gemrb.geom.Orientation>,
+) needs { std.Log, gemrb.res.Resources } fails { AreaError } {
+    for id in world.game.party.clone() { world.move_between_areas(id, area, to, orientation)? }
+}
+
+/// MoveFamiliars: not those in a bag, who are in no area.
+fn World.move_familiars(mut world: World, area: gemrb.strings.ResRef, to: gemrb.geom.Point) needs { std.Log, gemrb.res.Resources } fails { AreaError } {
+    for id in world.game.npcs.clone() {
+        let .Some(actor) = world.actor(id) else { continue }
+        if actor.base[gemrb.ie.IE_EA.to_u64()] == gemrb.ie.EA_FAMILIAR && actor.core.area.is_some() { world.move_between_areas(id, area, to, .None)? }
+    }
+}
+
+/// SendHotKey: all who are selected hear of the key.
+pub fn World.send_hot_key(mut world: World, key: u32) {
+    for id in world.game.selected.clone() { world.add_trigger(.Actor(id), TriggerEntry { id: HOT_KEY, parameter1: key }) }
+}

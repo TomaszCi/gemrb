@@ -1,0 +1,539 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+/// Creatures that appear in an area: at its spawn points, and by the spawn file of the area (IniSpawn of C++).
+namespace gemrb.world
+
+// SPF_*: the bits of the method of a spawn point
+const SPAWN_AGAIN: u16 = 1
+const SPAWN_ONCE: u16 = 2
+const SPAWN_WAITS: u16 = 4
+
+// APP_*: what the death of an actor counts for
+const APP_DEATHVAR: u32 = 16
+const APP_FACTION: u32 = 128
+const APP_TEAM: u32 = 0x100
+/// The first of four, in the order of `Actor.death_counters`.
+const APP_GOOD: u32 = 0x400
+const APP_BUDDY: u32 = 0x8000
+
+/// IE_ANI_PST_START
+const GETTING_UP: u8 = 18
+
+/// The state in which the nameless one gets up, by animstat.ids.
+const STATE_GETTING_UP: i32 = 36
+
+/// CF_NO_DIFF_*, by the value of `Area.difficulty`.
+const NOT_IN_DIFFICULTY: [(i32, u32); 3] = [(1, gemrb.formats.CF_NO_DIFF_1), (2, gemrb.formats.CF_NO_DIFF_2), (4, gemrb.formats.CF_NO_DIFF_3)]
+
+/// The stats of `Critter.set_spec`.
+const SPEC_STATS: [u32; 9] = [
+    gemrb.ie.IE_EA, gemrb.ie.IE_FACTION, gemrb.ie.IE_TEAM, gemrb.ie.IE_GENERAL, gemrb.ie.IE_RACE, gemrb.ie.IE_CLASS, gemrb.ie.IE_SPECIFIC, gemrb.ie.IE_SEX,
+    gemrb.ie.IE_ALIGNMENT,
+]
+
+/// How much power is left for the creatures of a spawn, and how many there are already.
+@derive(Copy, Eq, Show)
+pub struct SpawnLimits { pub difficulty: i32, pub count: u32 }
+
+/// `radius`: how far away the search for a free tile begins, in tiles.
+@derive(Copy)
+pub struct SpawnOptions {
+    pub radius: gemrb.geom.Size = gemrb.geom.Size { w: 0, h: 0 }
+    pub walk_distance: u16 = 0
+}
+
+/// A column of spawngrp.2da.
+priv struct SpawnGroup { level: i32, creatures: Vec<gemrb.strings.ResRef> }
+
+/// Where a critter appears, and which way it looks.
+@derive(Copy)
+priv struct Spot { point: gemrb.geom.Point = gemrb.geom.Point.new(0, 0), face: i32 = 0 }
+
+/// The spawn file of an area. The entries are numbered: 0 is `enter`, 1 is `exit`, and then come the events.
+pub struct LiveSpawnFile {
+    pub data: gemrb.formats.SpawnFile
+    /// When each entry was used last.
+    priv used: Vec<u32>
+    /// For each critter of each entry the place from variables, which counts only in the mode `e`.
+    priv presets: Vec<Vec<Spot>>
+}
+
+// spawn points
+
+/// UpdateFog: the creatures that appear when somebody who explores comes near.
+// C++ goes through the points by their addresses in memory, and here they are in the order of the area
+fn World.trigger_near_spawns(mut world: World, area: AreaId) needs { std.Log, gemrb.res.Resources, Creatures } {
+    let .Some(map) = world.area(area) else { return }
+    let near: Vec<u64> = []
+    for id in map.actors {
+        let .Some(actor) = world.actor(id) else { continue }
+        if actor.stat(gemrb.ie.IE_EXPLORE) == 0 || actor.stat(gemrb.ie.IE_STATE_ID) & gemrb.ie.STATE_CANTSEE != 0 { continue }
+        let p = actor.core.position
+        if (map.spawns.find_index { spawn => gemrb.geom.distance(p, spawn.data.position) < ENEMY_DISTANCE }) is .Some(i) {
+            if !near.contains(i) { near.push(i) }
+        }
+    }
+    near.sort()
+    for i in near { world.trigger_spawn(area, i) }
+}
+
+/// TriggerSpawn
+@overflow(wrap)
+pub fn World.trigger_spawn(mut world: World, area: AreaId, index: u64) needs { std.Log, gemrb.res.Resources, Creatures } {
+    let .Some(place) = world.find_area(area) else { return }
+    if index >= world.areas[place].spawns.len() { return }
+    let spawn = world.areas[place].spawns[index].data.clone()
+    let time = world.game.time
+    if spawn.enabled == 0 || is_waiting(spawn.method) || !is_hour_of(spawn.schedule, time) { return }
+
+    let next = time + spawn.frequency.to_u32() * TICKS_PER_SECOND * 60
+    let chance = if world.is_day() { spawn.day_chance } else { spawn.night_chance }
+    if world.draw(0, 99) > chance.to_i32() {
+        world.areas[place].spawns[index].next = next
+        world.areas[place].spawns[index].data.method |= SPAWN_WAITS
+        return
+    }
+    let limits: Option<SpawnLimits> = .Some(SpawnLimits { difficulty: (spawn.difficulty.to_u32() * world.total_party_level(true)).to_i32(), count: 0 })
+    let count = spawn.creatures.len()
+    // without creatures C++ draws from all numbers
+    let i = world.rng.between_u64(0, count - 1) ?? 0
+    while count != 0 && limits is .Some(left) && left.difficulty >= 0 && left.count < spawn.maximum.to_u32() {
+        if world.spawn_creature(area, spawn.position, spawn.creatures[i], mut limits, .{ walk_distance: spawn.walk_distance }).is_none() { break }
+        i = (i + 1) % count
+    }
+    // a creature could have changed the areas
+    let .Some(now) = world.find_area(area) else { return }
+    if spawn.method & SPAWN_ONCE != 0 || spawn.method & SPAWN_AGAIN == 0 { world.areas[now].spawns[index].data.enabled = 0 } else {
+        world.areas[now].spawns[index].next = next
+        world.areas[now].spawns[index].data.method |= SPAWN_WAITS
+    }
+}
+
+priv fn is_waiting(method: u16) -> bool { method & (SPAWN_AGAIN | SPAWN_WAITS) == SPAWN_AGAIN | SPAWN_WAITS }
+
+/// UpdateSpawns: points work again after their time, once all spawned creatures are dead and the party is away.
+pub fn World.update_spawns(mut world: World, area: AreaId) {
+    let .Some(index) = world.find_area(area) else { return }
+    for id in world.areas[index].actors {
+        if world.actor(id) is .Some(actor) { if actor.spawned && world.is_target(actor, GA_NO_DEAD | GA_NO_UNSCHEDULED, .None) { return } }
+    }
+    for i in 0..world.areas[index].spawns.len() {
+        let (method, next, p) = (world.areas[index].spawns[i].data.method, world.areas[index].spawns[i].next, world.areas[index].spawns[i].data.position)
+        if !is_waiting(method) || next >= world.game.time || world.areas[index].is_visible(p) { continue }
+        let friends = GA_NO_DEAD | GA_NO_ENEMY | GA_NO_NEUTRAL | GA_NO_UNSCHEDULED
+        if world.actor_near(area, p, friends, ENEMY_DISTANCE * 2).is_none() { world.areas[index].spawns[i].data.method = method & ~SPAWN_WAITS }
+    }
+}
+
+/// The group with this name. Of several columns with the name, the last one counts.
+priv fn World.spawn_group(mut world: World, name: gemrb.strings.ResRef) -> Option<SpawnGroup> needs { std.Log, gemrb.res.Resources } {
+    let .Some(table) = world.tables.load("spawngrp", true) else { return .None }
+    let column = table.column_count()
+    while column > 0 {
+        column -= 1
+        if gemrb.strings.ResRef.new(table.column_name(column)) != name { continue }
+        // the first row is the level
+        let creatures: Vec<gemrb.strings.ResRef> = []
+        for row in 1..std.num.max(table.row_count(), 1) { creatures.push(gemrb.strings.ResRef.new(table.field(row, column))) }
+        while !creatures.is_empty() && table.field(creatures.len(), column) == table.default_field() { let _ = creatures.pop() ?? name }
+        if !creatures.is_empty() { return .Some(SpawnGroup { level: table.int(0, column), creatures }) }
+    }
+    .None
+}
+
+/// SpawnCreature: a creature or a group of them, and the last one that came. A group comes as a whole, and the first creature always.
+// shortcut: C++ applies the effects of the creature at once, which needs `Effects` and comes with stage 6
+@overflow(wrap)
+pub fn World.spawn_creature(
+    mut world: World, area: AreaId, place: gemrb.geom.Point, name: gemrb.strings.ResRef, mut limits: Option<SpawnLimits>, options: SpawnOptions,
+) -> Option<ActorId> needs { std.Log, gemrb.res.Resources, Creatures } {
+    let is_first = true
+    let level = world.total_party_level(true).to_i32()
+    if limits is .Some(given) {
+        is_first = given.count == 0
+        level = given.difficulty
+    }
+    let names: Vec<gemrb.strings.ResRef> = [name]
+    let group_level: Option<i32> = .None
+    let group = world.spawn_group(name)
+    if move group is .Some(found) {
+        if !is_first && level < found.level { return .None }
+        group_level = .Some(found.level)
+        names = found.creatures
+        // from the last one, as in C++
+        names.reverse()
+    }
+    let last: Option<ActorId> = .None
+    for creature in names {
+        let .Some(id) = Creatures.create(mut world, creature) else { continue }
+        // many creatures have no experience
+        let power = if world.actor(id) is .Some(actor) { actor.stat(gemrb.ie.IE_XP).to_i32() } else { 0 }
+        if power == 0 { power = 1 }
+        if level < power && group_level.is_none() && !is_first {
+            let _ = world.remove_actor(id)
+            continue
+        }
+        world.enter_area(id, area)
+        world.set_position(id, place, true, options.radius)
+        let _ = world.modify_actor(id) { mut a =>
+            a.motion.home = place
+            a.motion.max_walk_distance = options.walk_distance
+            a.spawned = true
+        }
+        if limits is .Some(left) {
+            limits = .Some(SpawnLimits { difficulty: if group_level.is_none() { left.difficulty - power } else { left.difficulty }, count: left.count + 1 })
+        }
+        last = .Some(id)
+    }
+    if last.is_some() && group_level is .Some(whole) {
+        if limits is .Some(left) { limits = .Some(SpawnLimits { difficulty: left.difficulty - whole, count: left.count }) }
+    }
+    last
+}
+
+// variables
+
+/// Whose locals a variable is in, as an area sees it: `GLOBAL`, `LOCALS`, `MYAREA` or the name of an area.
+priv fn World.scope_of(world: World, area: AreaId, context: str) -> Option<ScriptableRef> {
+    match std.text.ascii_upper_str(context) {
+        "GLOBAL" => return .Some(.Game),
+        "LOCALS" | "MYAREA" => return .Some(.Area(area)),
+        _ => {}
+    }
+    let name = gemrb.strings.ResRef.new(context)
+    for other in world.areas { if other.name == name { return .Some(.Area(AreaId { id: other.core.id })) } }
+    .None
+}
+
+priv fn World.is_kill_scope(world: World, context: str) -> bool {
+    world.rules.has(gemrb.ie.GFFlags.HAS_KAPUTZ) && std.text.ascii_upper_str(context) == "KAPUTZ"
+}
+
+/// CheckVariable, asked by an area. 0 without the variable.
+fn World.area_variable(world: World, area: AreaId, variable: gemrb.formats.Variable) -> u32 {
+    let name = gemrb.strings.VarName.new(variable.name)
+    if world.is_kill_scope(variable.context) { return world.game.kill_vars.get_cloned(name) ?? 0 }
+    let .Some(scope) = world.scope_of(area, variable.context) else { return 0 }
+    let .Some(core) = world.core(scope) else { return 0 }
+    core.locals.get_cloned(name) ?? 0
+}
+
+/// SetVariable, by an area. PST has no new variables.
+fn World.set_area_variable(mut world: World, area: AreaId, variable: gemrb.formats.Variable, value: u32) {
+    if variable.name.is_empty() { return }
+    let name = gemrb.strings.VarName.new(variable.name)
+    let only_known = world.rules.has(gemrb.ie.GFFlags.NO_NEW_VARIABLES)
+    if world.is_kill_scope(variable.context) {
+        if !only_known || world.game.kill_vars.contains(name) { world.game.kill_vars.insert(name, value) }
+        return
+    }
+    let .Some(scope) = world.scope_of(area, variable.context) else { return }
+    let _ = world.modify_core(scope) { mut core => if !only_known || core.locals.contains(name) { core.locals.insert(name, value) } }
+}
+
+// the spawn file
+
+priv fn LiveSpawnFile.entry(file: LiveSpawnFile, number: u64) -> view gemrb.formats.SpawnEntry {
+    if number == 0 { return file.data.enter }
+    if number == 1 { return file.data.exit }
+    file.data.events[number - 2]
+}
+
+/// Nothing happens in an area without a spawn file.
+priv fn World.modify_spawn_file(mut world: World, area: AreaId, f: |mut LiveSpawnFile| -> ()) {
+    let .Some(index) = world.find_area(area) else { return }
+    let file = std.mem.replace(mut world.areas[index].spawn_file, .None)
+    if move file is .Some(found) {
+        let live = found
+        f(mut live)
+        world.areas[index].spawn_file = .Some(move live)
+    }
+}
+
+/// The constructor of IniSpawn after reading, with InitialSpawn: the area has this file from now on, and is entered.
+pub fn World.enter_spawns(
+    mut world: World, area: AreaId, move data: gemrb.formats.SpawnFile,
+) needs { std.Log, gemrb.res.Resources, Creatures } fails { AreaError } {
+    let .Some(index) = world.find_area(area) else { return }
+    let locals = data.locals.clone()
+    let (party_area, party_point) = (data.party_area, data.party_point)
+    let live = LiveSpawnFile { data, used: [], presets: [] }
+    live.used = Vec.filled(2 + live.data.events.len(), 0)
+    for number in 0..live.used.len() { live.presets.push([world.preset_of(area, critter) for critter in live.entry(number).critters]) }
+    world.areas[index].spawn_file = .Some(move live)
+
+    world.use_spawn_entry(area, 0)
+    for local in locals { world.set_area_variable(area, gemrb.formats.Variable { context: "LOCALS", name: local.name.clone() }, local.value) }
+    if party_point == gemrb.geom.Point.new(0, 0) { return }
+    while world.game.party.len() > 1 {
+        // all but the nameless one
+        let id = world.game.party[1]
+        world.stop(.Actor(id))
+        world.move_between_areas(id, party_area, party_point, .None)?
+        if world.leave_party(id).is_none() { return }
+    }
+}
+
+/// The place that variables have when the file is read.
+priv fn World.preset_of(world: World, area: AreaId, critter: gemrb.formats.Critter) -> Spot {
+    let place = world.area_variable(area, critter.spawn_point_global)
+    let point = gemrb.geom.Point.new((place & 0xFFFF).to_i32(), (place >> 16).to_i32())
+    Spot { point, face: world.area_variable(area, critter.spawn_facing_global).to_i32() }
+}
+
+/// CheckSpawn: the events whose time has come.
+pub fn World.check_spawns(mut world: World, area: AreaId) needs { std.Log, gemrb.res.Resources, Creatures } {
+    let .Some(map) = world.area(area) else { return }
+    let count = if map.spawn_file is .Some(file) { file.used.len() } else { return }
+    for number in 2..count { world.use_spawn_entry(area, number) }
+}
+
+/// ExitSpawn
+pub fn World.exit_spawns(mut world: World, area: AreaId) needs { std.Log, gemrb.res.Resources, Creatures } { world.use_spawn_entry(area, 1) }
+
+/// SpawnGroup
+priv fn World.use_spawn_entry(mut world: World, area: AreaId, number: u64) needs { std.Log, gemrb.res.Resources, Creatures } {
+    let time = world.game.time
+    let .Some(map) = world.area(area) else { return }
+    let .Some(file) = map.spawn_file else { return }
+    let used = file.used[number]
+    let interval = file.entry(number).interval
+    // the time is 0 in the first area of a new game
+    if interval != 0 && time != 0 && used.wrapping_add(interval) >= time { return }
+    let critters = file.entry(number).critters.clone()
+    let presets = file.presets[number].clone()
+    for i in 0..critters.len() {
+        // C++ asks for the hour of the last use, which is now after the first critter
+        if !is_hour_of(critters[i].time_of_day, used) { continue }
+        let spot = Option<Spot>.None
+        for n in 0..critters[i].spawn_count {
+            if n == 0 || critters[i].flags & gemrb.formats.CF_HOLD_POINT == 0 { spot = world.choose_spot(area, critters[i], presets[i]) }
+            if spot is .Some(chosen) { world.spawn_critter(area, critters[i], chosen) }
+        }
+        used = time
+    }
+    world.modify_spawn_file(area) { mut live => live.used[number] = used }
+}
+
+/// SelectSpawnPoint. None for a critter without points, where C++ reads behind the end of the list.
+priv fn World.choose_spot(mut world: World, area: AreaId, critter: gemrb.formats.Critter, preset: Spot) -> Option<Spot> {
+    if critter.spawn_mode == 'e' { return .Some(preset) }
+    let count = critter.points.len()
+    if count == 0 { return .None }
+    let nowhere = gemrb.geom.Point.new(0, 0)
+    let point = nowhere
+    let face = -1i32
+    if critter.flags & gemrb.formats.CF_SAFEST_POINT != 0 {
+        let .Some(map) = world.area(area) else { return .None }
+        for place in critter.points {
+            if place.malformed { continue }
+            // as in C++, a point that is not taken also leaves its orientation
+            face = place.orientation ?? face
+            if !map.is_visible(place.point) { point = place.point }
+        }
+    }
+    if point == nowhere {
+        let index = match critter.spawn_mode {
+            'r' => world.draw(1, count.to_i32()).to_u64() - 1,
+            'i' => world.area_variable(area, critter.point_select_var).to_u64() % count,
+            _ => 0,
+        }
+        point = critter.points[index].point
+        face = critter.points[index].orientation ?? face
+    }
+    if face == -1 { face = critter.facing }
+    if face == -1 { face = world.draw(1, 16) - 1 }
+    world.set_area_variable(area, critter.save_selected_point, ((point.y & 0xFFFF) << 16 | (point.x & 0xFFFF)).to_u32())
+    world.set_area_variable(area, critter.save_selected_facing, face.to_u32())
+    .Some(Spot { point, face })
+}
+
+/// DiffCore, for the operations that spawn files have.
+priv fn compares(a: u32, b: u32, mode: i32) -> bool {
+    match mode {
+        gemrb.ie.DiffMode.EQUALS => a == b,
+        gemrb.ie.DiffMode.NOT_EQUALS => a != b,
+        gemrb.ie.DiffMode.LESS_THAN => a < b,
+        gemrb.ie.DiffMode.GREATER_THAN => a > b,
+        gemrb.ie.DiffMode.GREATER_OR_EQUALS => a >= b,
+        _ => a <= b,
+    }
+}
+
+/// Whether the critter comes now: its variable, the view of the party, the difficulty, and how many there are already.
+priv fn World.may_spawn(mut world: World, area: AreaId, critter: gemrb.formats.Critter, spot: Spot) -> bool needs { std.Log, gemrb.res.Resources } {
+    if !critter.spec_var.name.is_empty() {
+        let value = world.area_variable(area, critter.spec_var)
+        let mode = critter.spec_var_operator
+        let fits = if mode == gemrb.ie.DiffMode.NO_OPERATION { value != 0 } else { compares(value, critter.spec_var_value.to_u32(), mode) }
+        if !fits { return false }
+    }
+    let .Some(map) = world.area(area) else { return false }
+    if critter.flags & gemrb.formats.CF_IGNORECANSEE == 0 && map.is_visible(spot.point) { return false }
+    for (difficulty, flag) in NOT_IN_DIFFICULTY { if map.difficulty == difficulty && critter.flags & flag != 0 { return false } }
+    if critter.flags & gemrb.formats.CF_CHECK_NAME != 0 && !critter.script_name.is_empty() {
+        return world.actor_named(area, gemrb.strings.VarName.new(critter.script_name)).is_none()
+    }
+    world.count_of_kind(area, critter.spec) < critter.total_quantity
+}
+
+/// GetObjectCount for the fields of an object: how many living actors match all that are not 0. Without any field it is nobody.
+priv fn World.count_of_kind(mut world: World, area: AreaId, spec: [u8; 9]) -> i32 needs { std.Log, gemrb.res.Resources } {
+    let wanted: Vec<(str, u32)> = []
+    if world.tables.load("script", true) is .Some(table) {
+        if table.row_index("OBJECT_IDS_COUNT") is .Some(row) {
+            let fields = std.num.clamp(table.int(row, 0), 0, 9).to_u64()
+            for i in 0..fields {
+                if spec[i] == 0 { continue }
+                let name: str = table.field(row, i + 1).to_owned()
+                wanted.push((std.text.ascii_lower_str(name), spec[i].to_u32()))
+            }
+        }
+    }
+    if wanted.is_empty() { return 0 }
+    let .Some(map) = world.area(area) else { return 0 }
+    let count = 0i32
+    for id in map.actors {
+        let .Some(actor) = world.actor(id) else { continue }
+        if !actor.is_dead() && (wanted.all { field => actor.is_of_kind(field.0, field.1) }) { count += 1 }
+    }
+    count
+}
+
+/// The functions ID_* of GameScript, by the names of the IDS files.
+// shortcut: the classes 202 to 209, which stand for several, match nobody until WS-13 has the objects of scripts
+priv fn Actor.is_of_kind(actor: Actor, file: str, value: u32) -> bool {
+    match file {
+        "ea" => {
+            let own = actor.stat(gemrb.ie.IE_EA)
+            match value {
+                gemrb.ie.EA_GOODCUTOFF | gemrb.ie.EA_NOTEVIL => own <= value,
+                gemrb.ie.EA_NOTGOOD | gemrb.ie.EA_EVILCUTOFF => own >= value,
+                gemrb.ie.EA_NOTNEUTRAL => own >= gemrb.ie.EA_EVILCUTOFF || own <= gemrb.ie.EA_GOODCUTOFF,
+                gemrb.ie.EA_ANYTHING => true,
+                _ => own == value,
+            }
+        }
+        "align" | "alignmen" | "alignmnt" => {
+            let own = actor.stat(gemrb.ie.IE_ALIGNMENT)
+            (value & 15 == 0 || value & 15 == own & 15) && (value & 240 == 0 || value & 240 == own & 240)
+        }
+        "faction" => actor.stat(gemrb.ie.IE_FACTION) == value,
+        "team" => actor.stat(gemrb.ie.IE_TEAM) == value,
+        "general" => actor.stat(gemrb.ie.IE_GENERAL) == value,
+        "race" => actor.stat(gemrb.ie.IE_RACE) == value,
+        "subrace" => actor.stat(gemrb.ie.IE_SUBRACE) == value,
+        "class" => actor.stat(gemrb.ie.IE_CLASS) == value,
+        "specific" => actor.stat(gemrb.ie.IE_SPECIFIC) == value,
+        "gender" => actor.stat(gemrb.ie.IE_SEX) == value,
+        _ => true,
+    }
+}
+
+/// SpawnCreature of IniSpawn
+priv fn World.spawn_critter(mut world: World, area: AreaId, critter: gemrb.formats.Critter, spot: Spot) needs { std.Log, gemrb.res.Resources, Creatures } {
+    if critter.cre_file.is_empty() || !world.may_spawn(area, critter, spot) { return }
+    let file = critter.cre_file[world.draw(1, critter.cre_file.len().to_i32()).to_u64() - 1]
+    let .Some(id) = Creatures.create(mut world, file) else { return }
+    let value = world.area_variable(area, critter.spec_var).wrapping_add(critter.spec_var_inc.to_u32())
+    if critter.flags & gemrb.formats.CF_DISABLE_RENDERER != 0 { world.change_base(id, gemrb.ie.IE_AVATARREMOVAL, 1) }
+    if critter.flags & gemrb.formats.CF_INC_INDEX != 0 {
+        let next = world.area_variable(area, critter.point_select_var).wrapping_add(1)
+        world.set_area_variable(area, critter.point_select_var, next)
+    }
+    world.set_area_variable(area, critter.spec_var, value)
+    world.enter_area(id, area)
+    for i in 0u64..9 { if critter.set_spec[i] != 0 { world.change_base(id, SPEC_STATS[i], critter.set_spec[i].to_u32()) } }
+    world.set_position(id, spot.point)
+    let _ = world.modify_actor(id) { mut a => a.dress_as(critter, gemrb.geom.Orientation.from_index(spot.face)) }
+}
+
+/// What the entry says about the creature. Without a name or a dialog, it keeps its own.
+priv fn Actor.dress_as(mut actor: Actor, critter: gemrb.formats.Critter, face: gemrb.geom.Orientation) {
+    actor.motion.orientation = face
+    actor.motion.new_orientation = face
+    if !critter.script_name.is_empty() { actor.core.name = gemrb.strings.VarName.new(critter.script_name) }
+    if !critter.dialog.is_empty() { actor.core.dialog = critter.dialog }
+    for (flag, bit) in [
+        (gemrb.formats.CF_DEATHVAR, APP_DEATHVAR), (gemrb.formats.CF_FACTION, APP_FACTION), (gemrb.formats.CF_TEAM, APP_TEAM),
+        (gemrb.formats.CF_BUDDY, APP_BUDDY),
+    ] { if critter.flags & flag != 0 { actor.appearance_flags |= bit } }
+    for i in 0u32..4 {
+        if critter.flags & (gemrb.formats.CF_GOOD << i) == 0 { continue }
+        actor.death_counters[i.to_u64()] = critter.death_counters[i.to_u64()].to_i8()
+        actor.appearance_flags |= APP_GOOD << i
+    }
+    for (slot, script) in [
+        (OVERRIDE_SCRIPT, critter.override_script), (CLASS_SCRIPT, critter.class_script), (RACE_SCRIPT, critter.race_script),
+        (GENERAL_SCRIPT, critter.general_script), (DEFAULT_SCRIPT, critter.default_script), (AREA_SCRIPT, critter.area_script),
+        (SPECIFIC_SCRIPT, critter.specific_script),
+    ] {
+        if script.is_empty() { continue }
+        // NONE empties the slot
+        actor.core.scripts[slot] = if script == gemrb.strings.ResRef.new("NONE") { gemrb.strings.ResRef.new("") } else { script }
+    }
+}
+
+// the nameless one
+
+/// RespawnNameless: he wakes up where the file says, and the party is there with him.
+pub fn World.respawn_nameless(mut world: World, area: AreaId) needs { std.Log, gemrb.res.Resources, Creatures } fails { AreaError } {
+    if world.game.party.is_empty() { return }
+    let id = world.game.party[0]
+    // the final fight is fatal
+    if (world.game.core.locals.get_cloned(gemrb.strings.VarName.new("Transcendent_Final_Speech")) ?? 0) != 0 {
+        // shortcut: he does not die until stage 7 has Die
+        world.report(.Window(.Death))
+        return
+    }
+    let .Some(map) = world.area(area) else { return }
+    // shortcut: in C++ each area of a game with SPAWN_INI has a file, so he always comes back. Stage 6 has to give at least `SpawnFile.empty` to the others
+    let .Some(file) = map.spawn_file else { return }
+    let (to, point, state) = (file.data.nameless_area, file.data.nameless_point, file.data.nameless_state)
+    let vars = file.data.nameless_vars.clone()
+    if point == gemrb.geom.Point.new(0, 0) {
+        let _ = world.join_party(id, JP_INITPOS)
+        let .Some(actor) = world.actor(id) else { return }
+        point = actor.core.position
+        to = actor.motion.area_name
+        world.modify_spawn_file(area) { mut live =>
+            live.data.nameless_point = point
+            live.data.nameless_area = to
+        }
+    }
+    // shortcut: the dead stay dead until stage 7 has Resurrect
+    let _ = world.select_actor(id, true, SELECT_NORMAL)
+    if state == STATE_GETTING_UP { world.set_stance(id, GETTING_UP) }
+    // in a new area the equipment gives its effects again
+    let _ = world.modify_actor(id) { mut a => if a.motion.area_name != to { let _ = a.effects.remove_equipping(.None) } }
+    world.move_party(to, point, .None)?
+    if world.actor(id) is .Some(actor) {
+        let most = actor.stat(gemrb.ie.IE_MAXHITPOINTS)
+        world.change_base(id, gemrb.ie.IE_HITPOINTS, most)
+    }
+    for entry in vars { world.set_area_variable(area, gemrb.formats.Variable { context: "GLOBAL", name: entry.name.clone() }, entry.value) }
+    world.show_area_of(id)
+}
+
+/// GameControl::ChangeMap to the area of the actor, with the part of Game::GetMap that makes an area the current one.
+priv fn World.show_area_of(mut world: World, id: ActorId) needs { std.Log, gemrb.res.Resources } {
+    let .Some(actor) = world.actor(id) else { return }
+    let .Some(area) = actor.core.area else { return }
+    let place = actor.core.position
+    let .Some(map) = world.area(area) else { return }
+    let (name, is_master) = (map.name, map.master)
+    world.game.current = .Some(area)
+    world.game.current_area = name
+    if is_master { world.game.last_master_area = name }
+    let _ = world.change_area_map(area, world.is_day())
+    world.report(.Ambients(area))
+    world.change_song(false, true)
+    world.update_infravision()
+    if world.rules.has(gemrb.ie.GFFlags.AREA_OVERRIDE) { world.report(.Window(.Maze)) }
+    // the party has moved, so the view is centered in any case
+    let view = world.control.viewport
+    let _ = world.place_viewport(gemrb.geom.Point.new(place.x - view.w / 2, place.y - view.h / 2))
+    world.control.screen_flags &= ~CENTER_ON_ACTOR
+}

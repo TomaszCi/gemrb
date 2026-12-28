@@ -1,0 +1,575 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace gemrb.world
+
+priv fn stat(world: World, id: ActorId, stat: u32) -> u32 { if world.actor(id) is .Some(a) { a.base[stat.to_u64()] } else { 0 } }
+
+/// "0" or "1" for each member and then for the enemy.
+priv fn stopped_text(world: World, who: [ActorId]) -> str { std.text.join(["${bit(world.is_time_stopped_for(id))}" for id in who], "") }
+
+/// Inputs as in Days of WorldVectors.h.
+priv fn assert_days(files: gemrb.res.Manager, game: str, seed: u64) needs { std.sys.Fs, std.test.Asserts } fails {
+    AreaError
+    NotFound
+    std.Malformed
+    std.sys.IoError
+} {
+    provide { gemrb.res.Live(files), std.Log.Null, Effects.Off, Scripts.Off, Noted(game != "demo") } {
+        let world = vector_world(1)?
+        let area = world.game.current.get()?
+        // the areas of the other games come without actors
+        if game != "demo" {
+            for id in world.areas[0].actors.clone() {
+                let _ = world.remove_actor(id)
+                world.next_id -= 1
+            }
+        }
+        // the value of defaults.ini, which gem-demo.ini replaces
+        if game != "demo" { world.control.options.insert("Bored Timeout", 0) }
+        for i in 0i32..3 {
+            add_member(mut world, area, at(400 + 40 * i, 1000))?
+            // the vectors have only every second number for the members in PST
+            if game == "pst" { world.next_id += 1 }
+        }
+        let party = world.game.party.clone()
+        for i in 0u64..3 {
+            let _ = world.modify_actor(party[i]) { mut a =>
+                set_both(mut a, gemrb.ie.IE_CON, 18 + i.to_u32())
+                set_both(mut a, gemrb.ie.IE_MAXHITPOINTS, 10)
+            }
+        }
+        let enemy = put_creature(mut world, area, .Rabbit, at(1500, 100))?
+        let _ = world.modify_actor(enemy) { mut a => set_both(mut a, gemrb.ie.IE_EA, gemrb.ie.EA_ENEMY) }
+        let everyone = [party[0], party[1], party[2], enemy]
+        let _ = game_events_text(mut world)
+        let inputs = gemrb.testkit.Inputs.new(seed)
+        world.rng = gemrb.rng.Rng.new(seed)
+        let before = world.rng.clone()
+        let v = gemrb.testkit.Vectors.new(60)
+        for n in 0i32..300 {
+            let kind = inputs.pick(0, 11)
+            let answer: u32 = 0
+            let refused = ""
+            match kind {
+                0 => {
+                    let ticks = inputs.pick(0, 20000).to_u32()
+                    world.advance_time(ticks, inputs.pick(0, 1) != 0)
+                }
+                1 => world.advance_time(300 * inputs.pick(0, 24).to_u32())
+                2 | 3 | 4 => {
+                    let checks = inputs.pick(0, 31).to_u32()
+                    let dream = inputs.pick(-1, 8)
+                    let hit_points = inputs.pick(0, 10)
+                    answer = bit(world.rest_party(checks, if dream < 0 { .None } else { .Some(dream.to_u32()) }, hit_points))
+                }
+                5 => {
+                    let refusal = world.rest_refusal(inputs.pick(0, 31).to_u32())
+                    answer = bit(refusal.is_none())
+                    if refusal is .Some(text) { refused = " | refused ${refusal_number(text)}" }
+                }
+                6 => {
+                    let who = party[inputs.pick(0, 2).to_u64()]
+                    let hit_points = inputs.pick(1, 8).to_u32()
+                    let fatigue = inputs.pick(0, 10).to_u32()
+                    let intoxication = inputs.pick(0, 100).to_u32()
+                    let _ = world.modify_actor(who) { mut a =>
+                        set_both(mut a, gemrb.ie.IE_HITPOINTS, hit_points)
+                        set_both(mut a, gemrb.ie.IE_FATIGUE, fatigue)
+                    }
+                    drink(mut world, who, intoxication)
+                }
+                7 => {
+                    let place = if inputs.pick(0, 1) != 0 { at(500, 1000) } else { at(1500, 100) }
+                    let _ = world.modify_actor(enemy) { mut a => a.core.position = place }
+                }
+                8 => {
+                    let who = inputs.pick(0, 3)
+                    world.stop_time(if who < 3 { .Some(party[who.to_u64()]) } else { .None }, world.game.time + 100)
+                }
+                9 => {
+                    let weather = inputs.pick(0, 0x3f).to_u16()
+                    world.start_weather(inputs.pick(0, 1) != 0, weather)
+                }
+                10 => world.game.combat_counter = inputs.pick(0, 3).to_u32() * 50
+                _ => {
+                    world.areas[0].flags = inputs.pick(0, 3).to_u32()
+                    world.areas[0].kind = inputs.pick(0, 0xff).to_u16()
+                    let rest = gemrb.formats.RestEncounters { creature_count: 1, creatures: [resource("RABBIT")], texts: world.areas[0].rest.texts.clone() }
+                    rest.enabled = inputs.pick(0, 1).to_u16()
+                    rest.day_chance = inputs.pick(0, 100).to_u16()
+                    rest.night_chance = inputs.pick(0, 100).to_u16()
+                    rest.maximum = inputs.pick(1, 3).to_u16()
+                    rest.difficulty = inputs.pick(0, 2).to_u16()
+                    world.areas[0].rest = rest
+                }
+            }
+            let members: Vec<str> = []
+            let triggers: Vec<str> = []
+            for id in party {
+                let who = world.actor(id).get()?
+                let stats = std.text.join(["${stat(world, id, number)}" for number in [gemrb.ie.IE_HITPOINTS, gemrb.ie.IE_FATIGUE, gemrb.ie.IE_INTOXICATION]], "/")
+                members.push("$stats/${who.timers.last_rested}/${who.timers.last_fatigue_check}")
+                triggers.push(core_triggers_text(who.core))
+                let _ = world.modify_actor(id) { mut a => a.core.triggers.clear() }
+            }
+            let stopper = if world.game.time_stopper == 0 { "-" } else { id_text(world.game.time_stopper) }
+            let time = "time ${world.game.time} ${bit(world.is_day())} weather ${world.game.weather_bits} ${world.game.weather.phase} combat ${world.game.combat_counter}"
+            let state = "stop $stopper ${stopped_text(world, everyone)} ${std.text.join(members, " ")} actors ${world.areas[0].actors.len()} ${std.text.join(triggers, " ")}"
+            let draws = draws_after(mut before, world.rng)
+            v.line("$n $kind $answer $time $state draws $draws$refused${game_events_text(mut world)}")
+        }
+        v.assert_equal("world.txt", "days in $game")?
+    }
+}
+
+/// The numbers that the strings of WorldVectors.h have: 1000000 and the constant.
+priv fn refusal_number(text: MessageText) -> i64 {
+    match text {
+        .Constant(number) => 1000000 + number.to_i64(),
+        .Reference(number) => if number == NO_TEXT { -1 } else { number.to_i64() },
+        .Text(_) => -2,
+    }
+}
+
+test "T593 days of the demo" {
+    provide { std.sys.Host } { gemrb.testkit.world.with_demo_game() { mut _world, files => assert_days(files, "demo", 593)? }? }
+}
+
+test "T593 days of the games" {
+    provide { std.sys.Host, std.Log.Null } {
+        for (game, seed) in [("bg1", 5930u64), ("bg2", 5931u64), ("how", 5932u64), ("pst", 5933u64)] { assert_days(game_files(game)?, game, seed)? }
+    }
+}
+
+/// Lines of C++ for 200 ticks after an attack at the fifth. C++ also casts the spell of a modal state at each tick (stage 8).
+test "T593 the counter of the combat" {
+    provide { std.sys.Host } {
+        gemrb.testkit.world.with_demo_game() { mut _world, files =>
+            provide { gemrb.res.Live(files), std.Log.Null, Effects.Off, Scripts.Off, Noted(false) } {
+                let world = vector_world(1)?
+                add_member(mut world, world.game.current.get()?, at(600, 900))?
+                let _ = game_events_text(mut world)
+                let lines: Map<str, str> = Map.new()
+                for tick in 0u32..200 {
+                    if tick == 5 { world.game.combat_counter = 150 }
+                    world.update_game()
+                    lines.insert("tick $tick", "tick $tick combat ${world.game.combat_counter}${game_events_text(mut world)}")
+                    assert (world.game.combat_counter != 0) == (tick >= 5 && tick < 154)
+                }
+                for length in 0u64..15 {
+                    for to_black in [true, false] {
+                        world.game.timer = GlobalTimer {}
+                        if to_black { world.fade_to_black(length) } else { world.fade_from_black(length) }
+                        let ticks: u64 = 0
+                        while world.game.timer.is_fading() && ticks < 100 {
+                            world.step_fade(1)
+                            ticks += 1
+                        }
+                        let name = "fade ${if to_black { "to" } else { "from" }} of $length"
+                        lines.insert(name.clone(), "$name ends after $ticks")
+                    }
+                }
+                let songs: u64 = 0
+                for want in gemrb.testkit.section_lines("world.txt", "counters of the game")? {
+                    let expected = without_events(want, ["spell "])
+                    let key = expected[..expected.find(" combat") ?? expected.find(" ends")?].clone()
+                    assert lines.get_cloned(key) == .Some(expected)
+                    if want.contains("song ") { songs += 1 }
+                }
+                assert songs == lines.entries().filter({ entry => entry.1.contains("song ") }).len()
+            }
+        }?
+    }
+}
+
+/// The length of the rest is in the message, and the colors are those of colors.2da.
+test "T593 what a rest tells" {
+    provide { std.sys.Host } {
+        gemrb.testkit.world.with_demo_game() { mut _world, files =>
+            provide { gemrb.res.Live(files), std.Log.Null, Effects.Off, Scripts.Off, Noted(false) } {
+                let world = vector_world(1)?
+                add_member(mut world, world.game.current.get()?, at(600, 900))?
+                let _ = world.take_events()
+                assert !world.rest_party(0, .None, 0)
+                let messages: Vec<Message> = []
+                for event in world.take_events() { if event is .Message(message) { messages.push(message.clone()) } }
+                assert messages == [
+                    Message { text: .Constant(gemrb.ie.HCStrings.HealingRest), color: 0xF0F0F0FF },
+                    Message { text: .Constant(gemrb.ie.HCStrings.Rested), color: 0xF0F0F0FF, tokens: [Token { name: "HOUR", value: "8" }] },
+                ]
+            }
+        }?
+    }
+}
+
+priv fn spell_flags(book: Spellbook) -> Vec<u32> { [spell.flags for spell in book.books[0][0].page.spells] }
+
+/// A full rest gives all spells back.
+test "T593 spells after a rest" {
+    provide { std.sys.Host } {
+        gemrb.testkit.world.with_demo_game() { mut _world, files =>
+            provide { gemrb.res.Live(files), std.Log.Null, Effects.Off, Scripts.Off, Noted(false) } {
+                let world = vector_world(1)?
+                let member = add_member(mut world, world.game.current.get()?, at(600, 900))?
+                let _ = world.modify_actor(member) { mut a =>
+                    let spells: Vec<gemrb.formats.MemorizedSpell> = [gemrb.formats.MemorizedSpell { name: resource("SPWI101"), flags: 0 }, .{ name: resource("SPWI102"), flags: 1 }]
+                    a.spellbook = Spellbook { books: [[SpellLevel { page: gemrb.formats.SpellPage { slots: 2, spells } }]] }
+                }
+                let _ = world.rest_party(0, .None, 1)
+                assert spell_flags(world.actor(member).get()?.spellbook) == [1, 1]
+            }
+        }?
+    }
+}
+
+/// SetBase of the intoxication: with intoxcon.2da it rises only by the rate of the constitution, up to a cap.
+priv fn drink(mut world: World, who: ActorId, wanted: u32) needs { std.Log, gemrb.res.Resources } {
+    let con = "${stat(world, who, gemrb.ie.IE_CON)}"
+    let (rate, cap) = if world.tables.load("intoxcon", true) is .Some(t) {
+        (t.int_named(con, "INTOXICATION_RATE").to_u32(), t.int_named(con, "INTOXICATION_CAP").to_u32())
+    } else { (100u32, 100u32) }
+    let _ = world.modify_actor(who) { mut a =>
+        let old = a.base[gemrb.ie.IE_INTOXICATION.to_u64()]
+        set_both(mut a, gemrb.ie.IE_INTOXICATION, std.num.min(if wanted > old { std.num.min(wanted, old + rate) } else { wanted }, cap))
+    }
+}
+
+/// An eighth of the hit points comes back, and neither the fatigue nor the time of the last rest changes.
+test "T593 a rest that ends after an hour" {
+    provide { std.sys.Host, std.Log.Null } {
+        let files = game_files("iwd")?
+        provide { gemrb.res.Live(files), Effects.Off, Scripts.Off, Noted(true) } {
+            let world = vector_world(1)?
+            let member = add_member(mut world, world.game.current.get()?, at(600, 900))?
+            let _ = world.modify_actor(member) { mut a =>
+                set_both(mut a, gemrb.ie.IE_HITPOINTS, 1)
+                set_both(mut a, gemrb.ie.IE_FATIGUE, 5)
+                a.core.triggers.clear()
+            }
+            // a forest
+            world.areas[0].kind = 0x10
+            world.areas[0].flags = 0
+            world.areas[0].rest = gemrb.formats.RestEncounters {
+                creature_count: 1, creatures: [resource("RABBIT")], texts: [77], enabled: 1, day_chance: 100, night_chance: 100, maximum: 5,
+            }
+            assert world.rules.has(gemrb.ie.GFFlags.IWD_REST_SPAWNS)
+            let time = world.game.time
+            let actors = world.areas[0].actors.len()
+            let _ = world.take_events()
+            assert !world.rest_party(REST_AREA, .Some(1), 8)
+            assert world.game.time == time + world.rules.time.hour_size
+            let come = world.areas[0].actors.len() - actors
+            assert come >= 3 && come <= 7
+            let who = world.actor(member).get()?
+            // 8 hit points for 8 hours
+            assert who.base[gemrb.ie.IE_HITPOINTS.to_u64()] == 2 && who.base[gemrb.ie.IE_FATIGUE.to_u64()] == 5 && who.timers.last_rested == 0
+            assert who.core.triggers.is_empty()
+            let texts: Vec<MessageText> = []
+            for event in world.take_events() { if event is .Message(message) { texts.push(message.text.clone()) } }
+            assert texts == [.Reference(77)]
+        }
+    }
+}
+
+test "T593 what forbids a rest" {
+    provide { std.sys.Host, std.Log.Null } {
+        let files = game_files("bg2")?
+        provide { gemrb.res.Live(files), Noted(true) } {
+            let world = vector_world(1)?
+            let area = world.game.current.get()?
+            // nobody can lead
+            assert world.rest_refusal(REST_IN_CONTROL) == .Some(.Reference(NO_TEXT))
+            let first = add_member(mut world, area, at(400, 1000))?
+            let second = add_member(mut world, area, at(440, 1000))?
+            world.areas[0].kind = 0x10
+            world.areas[0].flags = 0
+            let all = REST_IN_CONTROL | REST_SCATTERED | REST_AREA | REST_ENEMIES
+            assert world.rest_refusal(all) == .None
+
+            let _ = world.modify_actor(second) { mut a => set_both(mut a, gemrb.ie.IE_CHECKFORBERSERK, 1) }
+            assert world.rest_refusal(all) == .Some(.Constant(gemrb.ie.HCStrings.CantRestNoControl)) && world.rest_refusal(REST_AREA) == .None
+            let _ = world.modify_actor(second) { mut a =>
+                set_both(mut a, gemrb.ie.IE_CHECKFORBERSERK, 0)
+                a.core.position = at(1500, 100)
+            }
+            assert world.rest_refusal(all) == .Some(.Constant(gemrb.ie.HCStrings.Scattered))
+            // the dead ones do not have to come
+            let _ = world.modify_actor(second) { mut a => set_both(mut a, gemrb.ie.IE_STATE_ID, gemrb.ie.STATE_DEAD) }
+            assert world.rest_refusal(all) == .None
+
+            world.game.combat_counter = 1
+            assert world.rest_refusal(all) == .Some(.Constant(gemrb.ie.HCStrings.CantRestMonsters))
+            world.game.combat_counter = 0
+            let rabbit = put_creature(mut world, area, .Rabbit, at(600, 1000))?
+            let _ = world.modify_actor(rabbit) { mut a => set_both(mut a, gemrb.ie.IE_EA, gemrb.ie.EA_ENEMY) }
+            assert world.rest_refusal(all) == .Some(.Constant(gemrb.ie.HCStrings.CantRestMonsters))
+            let _ = world.remove_actor(rabbit)
+
+            // a familiar has to be where one can rest too: 1 is outdoors, 0x20 a dungeon, and 0x10 a forest, which is not enough for it
+            let other = world.load_area(resource("ar0110"))?
+            let familiar = put_creature(mut world, other, .Rabbit, at(600, 600))?
+            let place = world.find_area(other).get()?
+            let _ = world.add_npc(familiar)
+            for (allegiance, kind, may_rest) in [
+                (gemrb.ie.EA_FAMILIAR, 0u16, false), (gemrb.ie.EA_FAMILIAR, 0x10, false), (gemrb.ie.EA_FAMILIAR, 1, true), (gemrb.ie.EA_FAMILIAR, 0x20, true),
+                (gemrb.ie.EA_NEUTRAL, 0, true),
+            ] {
+                let _ = world.modify_actor(familiar) { mut a => set_both(mut a, gemrb.ie.IE_EA, allegiance) }
+                world.areas[place].kind = kind
+                assert world.rest_refusal(all) == (if may_rest { .None } else { .Some(.Constant(gemrb.ie.HCStrings.MayNotRest)) })
+            }
+
+            world.areas[world.find_area(area).get()?].kind = 0
+            assert world.rest_refusal(all) == .Some(.Constant(gemrb.ie.HCStrings.MayNotRest))
+            // no check, no refusal
+            assert world.rest_refusal(0) == .None
+            assert world.game.party == [first, second]
+        }
+    }
+}
+
+test "T593 permission to rest in PST" {
+    provide { std.sys.Host, std.Log.Null } {
+        let files = game_files("pst")?
+        provide { gemrb.res.Live(files), Noted(true) } {
+            let world = vector_world(1)?
+            add_member(mut world, world.game.current.get()?, at(400, 1000))?
+            // 1 is AF_NOSAVE, 2 is AF_TUTORIAL and 4 is AF_DEADMAGIC
+            for (flags, refusal) in [
+                (0u32, Option<MessageText>.None), (2, .Some(MessageText.Reference(34601))), (4, .Some(MessageText.Constant(gemrb.ie.HCStrings.MayNotRest))),
+                (6, .Some(MessageText.Reference(38587))), (1, .Some(MessageText.Constant(gemrb.ie.HCStrings.MayNotRest))),
+            ] {
+                world.areas[0].flags = flags
+                assert world.rest_refusal(REST_AREA) == refusal
+            }
+        }
+    }
+}
+
+test "T593 constitution heals once per full minute" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { gemrb.res.Live(game_files("bg2")?), Effects.Off, Scripts.Off, Noted(true) } {
+            let world = vector_world(1)?
+            let area = world.game.current.get()?
+            let member = add_member(mut world, area, at(400, 1000))?
+            let _ = world.modify_actor(member) { mut a =>
+                set_both(mut a, gemrb.ie.IE_CON, 20)
+                set_both(mut a, gemrb.ie.IE_HITPOINTS, 1)
+            }
+            // hpconbon gives 60 seconds at CON 20. Six minutes less one tick heals five points.
+            world.advance_time(6 * 60 * 15 - 1)
+            assert stat(world, member, gemrb.ie.IE_HITPOINTS) == 6
+        }
+    }
+}
+
+test "T593 sounds of the weather" {
+    let world = World.new(Rules.new(), 593)
+    world.rules.time.hour_size = 4500
+    // 1 is rain, 2 snow, 0x40 lightning and 0x100 a storm that grows
+    for (weather, time, sounds) in [
+        (0u16, 0u32, Vec.new<u32>()), (1, 0, [20u32]), (2, 0, [21u32]), (0x40, 0, [24u32]), (0x41, 0, [24u32, 20]), (0x42, 1, [24u32, 21]),
+        (0x141, 0, [23u32, 20]), (0x141, 1, [22u32, 20]),
+    ] {
+        world.game.time = time
+        world.game.weather_bits = 0
+        world.start_weather(false, weather)
+        let expected: Vec<WorldEvent> = []
+        for index in sounds { expected.push(.DefaultSound(DefaultSound { index, channel: "AREA_AMB" })) }
+        assert world.take_events() == expected
+    }
+}
+
+/// The hours in the last message about a rest.
+priv fn hours_told(mut world: World) -> str {
+    let told = "-"
+    for event in world.take_events() { if event is .Message(message) { for token in message.tokens { if token.name == "HOUR" { told = token.value.clone() } } } }
+    told
+}
+
+/// With "Heal Party on Rest" the party rests until the modified hit points are complete. The last of the rests is not told.
+test "T593 rests until all are healed" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { gemrb.res.Live(game_files("bg2")?), Effects.Off, Scripts.Off, Noted(true) } {
+            // C++ asks who needs healing right after the last member was healed, so the others are still as before that rest.
+            // base and modified hit points of two members, those of the hurt one after the rest, the hours that pass, and those that are told
+            for (first, second, healed, pass, told) in [
+                // 16, 17, 18, 19 and 20
+                ((20u32, 20u32), (15u32, 15u32), 20u32, 40u32, "32"),
+                // 15, 16, 17, 18, 19 and 20
+                ((15, 15), (20, 20), 20, 48, "40"),
+                ((20, 20), (19, 19), 20, 8, "8"),
+                ((19, 19), (20, 20), 20, 16, "8"),
+                // a bonus of 8 to the 20 and to their maximum: nothing is missing, and one more comes back
+                ((20, 28), (20, 20), 21, 8, "8"),
+            ] {
+                let world = vector_world(1)?
+                let area = world.game.current.get()?
+                for (base, modified) in [first, second] {
+                    let id = add_member(mut world, area, at(600, 900))?
+                    let _ = world.modify_actor(id) { mut a =>
+                        a.base[gemrb.ie.IE_HITPOINTS.to_u64()] = base
+                        a.modified[gemrb.ie.IE_HITPOINTS.to_u64()] = modified
+                        a.modified[gemrb.ie.IE_MAXHITPOINTS.to_u64()] = 20 + modified - base
+                    }
+                }
+                world.control.options.insert("Heal Party on Rest", 1)
+                let _ = world.take_events()
+                let time = world.game.time
+                assert !world.rest_party(0, .None, 1)
+                let hours = hours_told(mut world)
+                if hours != told { std.test.fail_msg("${first.0} (${first.1}) and ${second.0}: got $hours hours, C++ has $told") }
+                assert world.game.time == time + pass * 4500
+                let changed = if second.0 < 20 { world.game.party[1] } else { world.game.party[0] }
+                assert stat(world, changed, gemrb.ie.IE_HITPOINTS) == healed
+                assert world.control.options.get_cloned("Heal Party on Rest") == .Some(1)
+            }
+        }
+    }
+}
+
+/// A penalty that no rest takes away. C++ rests for ever.
+test "T593 rests end if they heal nobody" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { gemrb.res.Live(game_files("bg2")?), Effects.Off, Scripts.Off, Noted(true) } {
+            let world = vector_world(1)?
+            let member = add_member(mut world, world.game.current.get()?, at(600, 900))?
+            let _ = world.modify_actor(member) { mut a =>
+                a.base[gemrb.ie.IE_HITPOINTS.to_u64()] = 17
+                a.modified[gemrb.ie.IE_HITPOINTS.to_u64()] = 12
+            }
+            world.control.options.insert("Heal Party on Rest", 1)
+            assert !world.rest_party(0, .None, 1)
+            assert stat(world, member, gemrb.ie.IE_HITPOINTS) == 20 && world.actor(member).get()?.stat(gemrb.ie.IE_HITPOINTS) == 15
+            assert world.control.options.get_cloned("Heal Party on Rest") == .Some(1)
+        }
+    }
+}
+
+/// intoxcon.2da has the rate 24 for CON 19. C++ multiplies before it divides: 2 * 300 / 24 is 25, and not 2 * 12.
+test "T593 sober after a part of a rest" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { gemrb.res.Live(game_files("bg2")?), Effects.Off, Scripts.Off, Noted(true) } {
+            let seen: Set<u32> = Set.new()
+            for seed in 1u64..40 {
+                let world = vector_world(1)?
+                let member = add_member(mut world, world.game.current.get()?, at(600, 900))?
+                let _ = world.modify_actor(member) { mut a =>
+                    set_both(mut a, gemrb.ie.IE_CON, 19)
+                    set_both(mut a, gemrb.ie.IE_INTOXICATION, 70)
+                }
+                world.areas[0].kind = 0x10
+                world.areas[0].flags = 0
+                // each hour one of the two is drawn, and only the rabbit ends the rest
+                world.areas[0].rest = gemrb.formats.RestEncounters {
+                    creature_count: 2, creatures: [resource("NOBODY"), resource("RABBIT")], texts: [1, 2], enabled: 1, day_chance: 100, night_chance: 100, maximum: 1,
+                }
+                world.rng = gemrb.rng.Rng.new(seed)
+                let time = world.game.time
+                let _ = world.rest_party(REST_AREA, .None, 1)
+                let hours = (world.game.time - time) / 4500
+                let left = if hours == 8 { 0u32 } else { 70u32.saturating_sub(hours * 300 / 24) }
+                let got = stat(world, member, gemrb.ie.IE_INTOXICATION)
+                if got != left { std.test.fail_msg("after $hours hours: got $got, C++ has $left") }
+                seen.insert(hours)
+            }
+            assert seen.contains(0) && seen.contains(1) && seen.contains(2)
+        }
+    }
+}
+
+test "T593 familiars rest too" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { gemrb.res.Live(game_files("bg2")?), Effects.Off, Scripts.Off, Noted(true) } {
+            let world = vector_world(1)?
+            let area = world.game.current.get()?
+            add_member(mut world, area, at(600, 900))?
+            let familiar = put_creature(mut world, area, .Rabbit, at(640, 900))?
+            let other = put_creature(mut world, area, .Rabbit, at(680, 900))?
+            for id in [familiar, other] {
+                let _ = world.modify_actor(id) { mut a =>
+                    dress(mut a, .Rabbit)
+                    set_both(mut a, gemrb.ie.IE_HITPOINTS, 5)
+                    set_both(mut a, gemrb.ie.IE_FATIGUE, 3)
+                    if id == familiar { set_both(mut a, gemrb.ie.IE_EA, gemrb.ie.EA_FAMILIAR) }
+                    a.core.triggers.clear()
+                }
+                let _ = world.add_npc(id)
+            }
+            assert !world.rest_party(0, .None, 2)
+            for (id, hit_points, fatigue, triggers) in [(familiar, 7u32, 0u32, "93(0,0)"), (other, 5, 3, "-")] {
+                assert stat(world, id, gemrb.ie.IE_HITPOINTS) == hit_points && stat(world, id, gemrb.ie.IE_FATIGUE) == fatigue
+                assert core_triggers_text(world.actor(id).get()?.core) == triggers
+            }
+        }
+    }
+}
+
+/// TextDream: 33 percent, for a chapter that is later than the last dream.
+test "T593 a dream with a text" {
+    provide { std.sys.Host, std.Log.Null } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        std.sys.Fs.write(t.join("drmtxt2.2da")?, std.bytes.of_str("2DA V1.0\n*\n SPELL\nGOOD_POWER SPIN101\n"))?
+        provide { gemrb.res.Live(game_files("bg2", t.path())?), Effects.Off, Scripts.Off, Noted(true) } {
+            let world = vector_world(1)?
+            add_member(mut world, world.game.current.get()?, at(600, 900))?
+            let dreams: u64 = 0
+            for seed in 1u64..25 {
+                // the last dream, the chapter, and whether there is a text for the next one
+                for (last, chapter, can_dream) in [(1u32, 2u32, true), (1, 1, false), (2, 3, false)] {
+                    world.game.core.locals.insert(variable("CHAPTER"), chapter)
+                    let _ = world.game.core.locals.remove(variable("DREAM"))
+                    if last != 1 { world.game.core.locals.insert(variable("DREAM"), last) }
+                    // the rest itself draws too, so the roll is the next number after one without a dream
+                    world.rng = gemrb.rng.Rng.new(seed)
+                    assert !world.rest_party(0, .None, 0)
+                    let roll = world.rng.clone()
+                    let is_low = roll.between(1, 100)? <= 33
+                    if is_low && can_dream { dreams += 1 }
+                    let _ = world.take_events()
+                    world.rng = gemrb.rng.Rng.new(seed)
+                    assert world.rest_party(0, .Some(1), 0)
+                    let comes = is_low && can_dream
+                    assert world.game.text_screen == resource("drmtxt${last + 1}")
+                    assert (world.game.core.locals.get_cloned(variable("DREAM")) ?? 1) == (if comes { last + 1 } else { last })
+                    assert world.take_events().contains(.Refresh(0x2000)) == comes
+                }
+            }
+            assert dreams > 2 && dreams < 22
+        }
+    }
+}
+
+/// GetConHealAmount: CON 25 has 10 seconds for a hit point, and 5 ticks in the column of the nameless one.
+test "T593 constitution of the nameless one" {
+    provide { std.sys.Host, std.Log.Null } {
+        for (game, first_hit_points) in [("pst", 1u32 + 4500 / 5), ("bg2", 1u32 + 4500 / (10 * 15))] {
+            provide { gemrb.res.Live(game_files(game)?), Effects.Off, Scripts.Off, Noted(true) } {
+                let world = vector_world(1)?
+                let area = world.game.current.get()?
+                for i in 0i32..2 {
+                    let id = add_member(mut world, area, at(400 + 40 * i, 1000))?
+                    let _ = world.modify_actor(id) { mut a => for (what, value) in [
+                        (gemrb.ie.IE_CON, 25u32), (gemrb.ie.IE_HITPOINTS, 1), (gemrb.ie.IE_MAXHITPOINTS, 5000),
+                    ] { set_both(mut a, what, value) } }
+                }
+                world.advance_time(4500)
+                assert stat(world, world.game.party[0], gemrb.ie.IE_HITPOINTS) == first_hit_points
+                assert stat(world, world.game.party[1], gemrb.ie.IE_HITPOINTS) == 31
+            }
+        }
+    }
+}
+
+test "T593 how long the time stands still" {
+    let world = World.new(Rules.new(), 593)
+    assert world.remaining_time_stop() == 0 && !world.is_time_stopped()
+    world.stop_time(.None, 100)
+    for (time, left) in [(90u32, 10u32), (99, 1), (100, 0), (110, 0)] {
+        world.game.time = time
+        assert world.remaining_time_stop() == left && world.is_time_stopped() == (left != 0)
+    }
+}

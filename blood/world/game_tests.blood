@@ -1,0 +1,363 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace gemrb.world
+
+priv service Notes {
+    /// The calls since the last time, each with the number of events before it and the actor for whom it is made when he first
+    /// enters an area.
+    fn written() -> Vec<(u64, str, Option<ActorId>)>
+}
+
+/// Makes the creatures of the demo by hand until stage 6 reads their files, and writes down the calls of the GUI scripts.
+/// The random numbers are those that C++ takes for each file. Only the demo has a rabbit for the animation 0xd000: it is an eagle in
+/// the other games, and the search map does not hinder birds.
+layer Noted(rabbit_is_bird: bool): Creatures, GuiRules, Notes {
+    let notes: std.sync.Mutex<Vec<(u64, str, Option<ActorId>)>> = std.sync.Mutex.new([])
+    fn create(mut world: World, name: gemrb.strings.ResRef) -> Option<ActorId> {
+        let (kind, draws) = if name == resource("rabbit") { (Creature.Rabbit, 6u64) } else if name == resource("protagon") {
+            (Creature.Protagon, if rabbit_is_bird { 6u64 } else { 9u64 })
+        } else if name == resource("riddler") { (Creature.Riddler, if rabbit_is_bird { 6u64 } else { 9u64 }) } else { return .None }
+        for _i in 0..draws { let _ = world.rng.next() }
+        let id = new_creature(mut world, kind)
+        if kind == .Rabbit && rabbit_is_bird { let _ = world.modify_actor(id) { mut a => set_both(mut a, gemrb.ie.IE_DONOTJUMP, 3) } }
+        notes.with { mut n =>
+            n.push((world.events.len(), "gui LUCommon.ApplyFeats(${id_text(id.id)})", .Some(id)))
+            if kind != .Rabbit { n.push((world.events.len(), "effects off slot 35", .Some(id))) }
+        }
+        .Some(id)
+    }
+    fn can_level_up(world: World, actor: ActorId) -> bool {
+        let slot = if world.actor(actor) is .Some(a) { a.party_slot } else { 0 }
+        notes.with { mut n => n.push((world.events.len(), "gui LUCommon.CanLevelUp($slot)", .None)) }
+        false
+    }
+    fn apply_feats(mut world: World, actor: ActorId) {
+        notes.with { mut n => n.push((world.events.len(), "gui LUCommon.ApplyFeats(${id_text(actor.id)})", .None)) }
+    }
+    fn written() -> Vec<(u64, str, Option<ActorId>)> { notes.with { mut n => std.mem.take(mut n) } }
+}
+
+/// The base and the modified value.
+fn set_both(mut actor: Actor, stat: u32, value: u32) {
+    actor.base[stat.to_u64()] = value
+    actor.modified[stat.to_u64()] = value
+}
+
+/// The creature without an area, with what stages 3 and 5 ask it.
+priv fn new_creature(mut world: World, kind: Creature) -> ActorId {
+    let id = world.add_actor()
+    let _ = world.modify_actor(id) { mut a => dress(mut a, kind) }
+    id
+}
+
+priv fn dress(mut a: Actor, kind: Creature) {
+    let (animation, size, allegiance, name) = match kind {
+        .Protagon => (0xc800u32, 2i32, gemrb.ie.EA_PC, "PROTAGON"),
+        .Rabbit => (0xd000u32, 1i32, gemrb.ie.EA_NEUTRAL, ""),
+        .Riddler => (0xc800u32, 2i32, gemrb.ie.EA_NEUTRAL, "RIDDLER"),
+    }
+    a.core.name = variable(name)
+    a.motion.circle_size = size
+    a.schedule = 0xFFFFFFFF
+    set_both(mut a, gemrb.ie.IE_ANIMATION_ID, animation)
+    set_both(mut a, gemrb.ie.IE_EA, allegiance)
+    set_both(mut a, gemrb.ie.IE_CON, 10)
+    set_both(mut a, gemrb.ie.IE_LEVEL, 1)
+    set_both(mut a, gemrb.ie.IE_CLASSLEVELSUM, 1)
+    set_both(mut a, gemrb.ie.IE_HITPOINTS, 20)
+    set_both(mut a, gemrb.ie.IE_MAXHITPOINTS, 20)
+}
+
+/// AddMember of WorldVectors.h: a new protagon that joins the party.
+fn add_member(mut world: World, area: AreaId, place: gemrb.geom.Point) -> ActorId needs { std.Log, gemrb.res.Resources } fails { NotFound } {
+    let id = put_creature(mut world, area, .Protagon, place)?
+    let _ = world.modify_actor(id) { mut a => dress(mut a, .Protagon) }
+    let _ = world.join_party(id, JP_JOIN)
+    id
+}
+
+/// GameWorld of WorldVectors.h: ar0100 without scripts, explored and in view, all messages on, and what the saved game of the demo has.
+fn vector_world(seed: u64) -> World needs { std.Log, gemrb.res.Resources } fails { AreaError, NotFound } {
+    let world = new_world(seed)
+    world.load_game_tables()
+    world.control.feedback = 0xFFFFFFFF
+    world.game.gold = 100
+    world.game.weather_bits = 164
+    if !world.rules.has(gemrb.ie.GFFlags.NO_NEW_VARIABLES) { world.game.core.locals.insert(variable("CHAPTER"), 0xFFFFFFFF) }
+    let id = demo_area(mut world, "ar0100")?
+    let index = world.areas.len() - 1
+    world.areas[index].fill_explored(true)
+    world.areas[index].visible = Vec.filled(world.areas[index].visible.len(), 0xffu8)
+    // a number for each kind of song, to see which one is taken
+    for i in 0u64..10 { world.areas[index].songs[i] = i.to_u32() + 1 }
+    let _ = (world.take_events(), id)
+    world
+}
+
+/// Events() of WorldVectors.h. The parts to draw again come last and as one number.
+fn game_events_text(mut world: World) -> str needs { Notes } {
+    // a creature that was made but never came into an area has no calls
+    let notes = Notes.written().filter { note => if note.2 is .Some(id) { world.actor(id) is .Some(a) && a.core.area.is_some() } else { true } }
+    let events = world.take_events()
+    let parts: Vec<str> = []
+    let refreshed: u32 = 0
+    let next: u64 = 0
+    for i in 0..events.len() {
+        while next < notes.len() && notes[next].0 <= i {
+            parts.push(notes[next].1.clone())
+            next += 1
+        }
+        if events[i] is .Refresh(bits) { refreshed |= bits } else { parts.push(event_text(world, events[i])) }
+    }
+    while next < notes.len() {
+        parts.push(notes[next].1.clone())
+        next += 1
+    }
+    if refreshed != 0 { parts.push("flags ${hex_text(refreshed)}") }
+    let shown: Vec<str> = []
+    let first: u64 = 0
+    while first < parts.len() {
+        let end = first + 1
+        while end < parts.len() && parts[end] == parts[first] { end += 1 }
+        shown.push(if end - first > 1 { "${parts[first]} *${end - first}" } else { parts[first].clone() })
+        first = end
+    }
+    if shown.is_empty() { "" } else { " | ${std.text.join(shown, "; ")}" }
+}
+
+priv fn event_text(world: World, event: WorldEvent) -> str {
+    match event {
+        .Message(message) => message_text(message),
+        .DefaultSound(sound) => "default ${sound.index} 100",
+        .Song(song) => song_text(world, song),
+        .Movie(name) => "movie ${res_text(name)}",
+        .Window(window) => if window == .Clock { "gui Clock.UpdateClock()" } else { "window $window" },
+        .Ambients(_) => "ambients",
+        _ => "another event",
+    }
+}
+
+/// The colors of C++ are those of an engine without colors.2da, so the tests look at the real ones elsewhere.
+priv fn message_text(message: Message) -> str {
+    let text = match message.text {
+        .Constant(number) => "$$H$number",
+        .Reference(number) => if number == NO_TEXT { "" } else { "$$$number" },
+        .Text(text) => text.clone(),
+    }
+    for token in message.tokens {
+        if token.name == "VALUE" { return "markup [p][color=FF0000FF]$text: ${token.value}[/color][/p]" }
+        if token.name == "ENTRY" { return "markup /[color=bcefbc]$text - [/color][p][color=ffd4a9]$$${token.value}[/color][/p]" }
+    }
+    "say ff0000ff $text"
+}
+
+/// The kind of song. The world has chosen the one of the day or of the night already, where C++ says 65535.
+priv fn song_text(world: World, song: Song) -> str {
+    let hour = world.game.time / world.rules.time.hour_size % 24
+    let kind = song.number.to_i64() - 1
+    let by_day = if hour >= 7 && hour < 21 { 0i64 } else { 1i64 }
+    "song ${if kind == by_day { 65535i64 } else { kind }} ${bit(song.restart)} ${bit(song.force)}"
+}
+
+/// Triggers() of WorldVectors.h.
+fn core_triggers_text(core: ScriptCore) -> str {
+    list_or_dash([
+        "${hex_text(t.id.to_u32())}(${if t.parameter1 > 10000 { id_text(t.parameter1) } else { "${t.parameter1}" }},${t.parameter2})" for t in core.triggers
+    ], ",")
+}
+
+/// Variables() of WorldVectors.h.
+fn variables_text(core: ScriptCore) -> str {
+    let parts: Vec<str> = []
+    for (name, value) in core.locals.entries() { parts.push("${name.to_str() ?? "?"}=$value") }
+    parts.sort()
+    list_or_dash(parts, ",")
+}
+
+/// Compares lines that are all in the vectors, without the events that begin like one of `left_out`.
+/// Lines of C++ that have nothing but such events are left out.
+fn assert_lines(got: [str], section: str, left_out: [str]) needs { std.sys.Fs, std.test.Asserts } fails { std.sys.IoError, std.Malformed, NotFound } {
+    let want: Vec<str> = []
+    for line in gemrb.testkit.section_lines("world.txt", section)? {
+        if line.starts_with("#") { continue }
+        want.push(without_events(line, left_out))
+    }
+    for i in 0..std.num.max(want.len(), got.len()) {
+        let expected = want.get_cloned(i) ?? "nothing"
+        let line = if i < got.len() { without_events(got[i], left_out) } else { "nothing" }
+        if line != expected { std.test.fail_msg("$section, line ${i + 1}: got $line, C++ has $expected") }
+    }
+}
+
+fn without_events(line: str, left_out: [str]) -> str {
+    let .Some(at) = (try { Option.Some(line.find(" | ")?) } catch { NotFound {} => .None }) else { return line.clone() }
+    let kept: Vec<str> = []
+    let events = line[at + 3..].clone()
+    for event in events.split("; ") { if !left_out.any({ start => event.starts_with(start) }) { kept.push(event.clone()) } }
+    if kept.is_empty() { line[..at].clone() } else { "${line[..at]} | ${std.text.join(kept, "; ")}" }
+}
+
+test "GameTest.GetPCOnlyAliveSkipsDeadPCs" {
+    provide { std.sys.Host } {
+        gemrb.testkit.world.with_demo_game() { mut world, files =>
+            provide { gemrb.res.Live(files), std.Log.Null, Noted(false) } {
+                let joined: Vec<ActorId> = []
+                for _i in 0i32..3 {
+                    let actor = Creatures.create(mut world, resource("protagon")).get()?
+                    let _ = world.join_party(actor, JP_JOIN)
+                    joined.push(actor)
+                }
+                // a dead member between living ones
+                let _ = world.modify_actor(joined[1]) { mut a => set_both(mut a, gemrb.ie.IE_STATE_ID, a.base[gemrb.ie.IE_STATE_ID.to_u64()] | gemrb.ie.STATE_DEAD) }
+
+                let alive: Vec<ActorId> = []
+                for i in 0..world.party_count(false) {
+                    let member = world.party_member(i, false).get()?
+                    let actor = world.actor(member).get()?
+                    if actor.modified[gemrb.ie.IE_STATE_ID.to_u64()] & gemrb.ie.STATE_DEAD == 0 { alive.push(member) }
+                }
+                assert world.party_count(true) == alive.len()
+                for i in 0..alive.len() { assert world.party_member(i, true) == .Some(alive[i]) }
+                assert world.party_member(alive.len(), true) == .None
+                // the C++ test would also hold for a party of none
+                assert alive == [joined[0], joined[2]]
+            }
+        }?
+    }
+}
+
+/// EveryoneDead: without a protagonist nobody's death ends the game, else that of the first member or that of all.
+test "T590 the end of the game" {
+    provide { std.sys.Host } {
+        gemrb.testkit.world.with_demo_game() { mut _world, files =>
+            provide { gemrb.res.Live(files), std.Log.Null, Effects.Off, Scripts.Off, Noted(false) } {
+                for (mode, first, second, ends) in [
+                    (ProtagonistMode.No, true, false, false), (.No, true, true, false), (.Yes, true, false, true), (.Yes, false, true, false),
+                    (.Yes, true, true, true), (.Team, true, false, false), (.Team, false, true, false), (.Team, true, true, true), (.Team, false, false, false),
+                ] {
+                    let world = vector_world(1)?
+                    for i in 0i32..2 { add_member(mut world, world.game.current.get()?, at(400 + 40 * i, 1000))? }
+                    for (i, is_dead) in [(0u64, first), (1, second)] {
+                        if is_dead { let _ = world.modify_actor(world.game.party[i]) { mut a => set_both(mut a, gemrb.ie.IE_STATE_ID, gemrb.ie.STATE_DEAD) } }
+                    }
+                    world.game.protagonist = mode
+                    let _ = world.take_events()
+                    world.update_game()
+                    assert world.take_events().contains(.Window(.Death)) == ends
+                    assert world.game.protagonist == (if ends { .No } else { mode })
+                    // once only
+                    world.update_game()
+                    assert !world.take_events().contains(.Window(.Death))
+                }
+
+                // the first one has just died and has no state for it yet
+                for (index, ends) in [(0u64, true), (1, false)] {
+                    let world = vector_world(1)?
+                    for i in 0i32..2 { add_member(mut world, world.game.current.get()?, at(400 + 40 * i, 1000))? }
+                    let _ = world.modify_actor(world.game.party[index]) { mut a => a.core.flags |= IF_JUSTDIED }
+                    let _ = world.take_events()
+                    world.update_game()
+                    assert world.take_events().contains(.Window(.Death)) == ends
+                }
+            }
+        }?
+    }
+}
+
+/// The numbers of the songs that were started.
+priv fn songs_of(mut world: World) -> Vec<u32> {
+    let songs: Vec<u32> = []
+    for event in world.take_events() { if event is .Song(song) { songs.push(song.number) } }
+    songs
+}
+
+/// -2 stands for the song of the day or of the night.
+test "T593 a battle with the song of the hour" {
+    provide { std.sys.Host } {
+        gemrb.testkit.world.with_demo_game() { mut _world, files =>
+            provide { gemrb.res.Live(files), std.Log.Null, Noted(false) } {
+                for (hour, song, wanted) in [(8u32, 0xFFFFFFFEu32, 1u32), (22, 0xFFFFFFFE, 2), (8, 4, 4), (22, 4, 4)] {
+                    let world = vector_world(1)?
+                    world.game.time = hour * 4500
+                    world.game.combat_counter = 100
+                    world.areas[0].songs[3] = song
+                    let _ = world.take_events()
+                    world.change_song(false, true)
+                    assert songs_of(mut world) == [wanted]
+                }
+            }
+        }?
+    }
+}
+
+/// PlayAreaSong in games with HAS_CONTINUATION. ar0100 is a master area with the day song 1 and without one for battles, and its file is loaded for them.
+test "T593 songs of the last master area" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { gemrb.res.Live(game_files("bg1")?), Noted(true) } {
+            let none: u32 = 0xFFFFFFFF
+            // is it loaded with other songs, the last master area, and the song
+            for (is_loaded, last, wanted) in [(true, "ar0100", 7u32), (false, "ar0100", 1), (false, "nowhere", 19)] {
+                let world = new_world(593)
+                world.game.time = 36000
+                let area = demo_area(mut world, "ar0110")?
+                if is_loaded {
+                    let master = world.load_area(resource("ar0100"))?
+                    world.areas[world.find_area(master).get()?].songs[0] = 7
+                }
+                world.areas[world.find_area(area).get()?].songs[0] = none
+                world.game.last_master_area = resource(last)
+                let _ = world.take_events()
+                world.play_area_song(area, .None, false, false)
+                let got = songs_of(mut world)
+                if got != [wanted] { std.test.fail_msg("last master area $last, loaded ${bit(is_loaded)}: got ${got.get(0) ?? 0}, C++ has $wanted") }
+                assert world.areas.len() == (if last == "nowhere" { 1u64 } else { 2u64 })
+                // only an area whose master area has no song becomes silent
+                if last != "nowhere" {
+                    world.play_area_song(area, .None, false, false)
+                    assert songs_of(mut world) == [wanted]
+                }
+            }
+
+            // a master area keeps its own number, and so does the area with a song or with silence
+            let world = new_world(593)
+            world.game.time = 36000
+            let area = demo_area(mut world, "ar0110")?
+            world.game.last_master_area = resource("ar0100")
+            for (is_master, song) in [(true, none), (false, 5u32), (false, 0)] {
+                world.areas[0].master = is_master
+                world.areas[0].songs[0] = song
+                let _ = world.take_events()
+                world.play_area_song(area, .None, false, false)
+                assert songs_of(mut world) == [song] && world.areas.len() == 1
+            }
+
+            // the master area has no song for battles, so C++ gives up on this area for good
+            world.areas[0].master = false
+            world.areas[0].songs = [5, 5, 5, none, 5, 5, 5, 5, 5, 5]
+            world.play_area_song(area, .Some(3), false, false)
+            let master = AreaId { id: world.areas[world.areas.find_index({ a => a.name == resource("ar0100") }).get()?].core.id }
+            assert world.remove_area(master)
+            let _ = world.take_events()
+            for kind in [Option<u64>.Some(3), .None] {
+                world.play_area_song(area, kind, false, false)
+                // a number that no list has: the music ends
+                assert songs_of(mut world) == [none] && world.areas.len() == 1
+            }
+        }
+    }
+}
+
+/// SetControlStatus with the operations of BitOp.
+test "T590 bits of the control" {
+    let world = World.new(Rules.new(), 590)
+    for (op, bits) in [
+        (gemrb.ie.BitOp.SET, 0b1010u32), (gemrb.ie.BitOp.AND, 0b1000), (gemrb.ie.BitOp.OR, 0b1110), (gemrb.ie.BitOp.XOR, 0b0110), (gemrb.ie.BitOp.NAND, 0b0100),
+    ] {
+        world.game.control_status = 0b1100
+        assert world.set_control_status(0b1010, op) && world.game.control_status == bits && world.take_events() == [.Refresh(1)]
+    }
+    world.game.control_status = 0b1100
+    assert !world.set_control_status(0b1010, 9) && world.game.control_status == 0b1100 && world.take_events().is_empty()
+}

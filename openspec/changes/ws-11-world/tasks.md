@@ -14,7 +14,7 @@ The files of each stage are in `design.md`. Which stages may run at the same tim
 - [x] 2.3 Stage 3, 11b: areas, fog, animations, `with_demo_game` (T574 to T581, T8, T621 without live actors, T622)
 - [x] 2.4 Stage 4, 11d: scriptables, movement, doors, containers, regions (T582 to T589), and the locked door of T563. Contents of containers from area files wait for stage 9.
 - [x] 2.5.1 Stage 5 tests (T590 to T597). All 44 passed against a temporary port, including the nine ported GoogleTests. Apply `.e2e-first/ws-11-world/stage5.patch` in the implementation copy.
-- [ ] 2.5.2 Stage 5, 11g: implement game, party, time, world map and spawns, with `UseExit`, `MoveToNewArea`, `ClearTrap`, `SeeSpellCast` and `Shout`. The tests of `stage5.patch` have to use `DefaultSound { index, channel, place }`. Merge the tests with the implementation after the checks pass. Stage 6 covers loading creatures from files for T590, T591 and T597.
+- [x] 2.5.2 Stage 5, 11g: game, party, time, world map and spawns, with `UseExit`, `MoveToNewArea`, `ClearTrap`, `SeeSpellCast` and `Shout`. Loading creatures from files for T590, T591 and T597, and spawn files with their area, wait for stage 6. The vectors that are wanted from C++ are in `.e2e-first/ws-11-world/review-stage5-1.md` and `review-stage5-2.md`, for one build in bulk.
 - [ ] 2.6 Stage 6, 11e: stats of actors (T598 to T600), load the three actors of `ar0100` for T621
 - [ ] 2.7 Stage 7, 11e: combat, damage and death (T601 to T603)
 - [ ] 2.8 Stage 8, 11e: state, skills, levels and sounds of actors (T604 to T606, T585 with live creatures)

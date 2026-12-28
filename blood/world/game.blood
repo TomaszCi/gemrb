@@ -1,0 +1,182 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+/// What the game does in each tick apart from its areas: the end of a fight, the songs and the end of the game.
+namespace gemrb.world
+
+/// Ticks from the last attack to the end of a fight.
+const COMBAT_TICKS: u32 = 150
+
+// places in `Area.songs` (AreaSong)
+const DAY_SONG: u64 = 0
+const NIGHT_SONG: u64 = 1
+const BATTLE_SONG: u64 = 3
+
+/// In `Area.songs`: the song of the last master area, and the one for the time of the day.
+const SONG_OF_MASTER: u32 = 0xFFFFFFFF
+const SONG_OF_HOUR: u32 = 0xFFFFFFFE
+
+/// The first song for battles of BG1, if there was no master area.
+const FALLBACK_SONG: u32 = 19
+
+const EF_CONTROL: u32 = 1
+const EF_EXPANSION: u32 = 512
+
+/// The value of the option "PlayMode" for the start of the expansion.
+const EXPANSION_MODE: i32 = 2
+
+/// The rows of restmov.2da.
+const MOVIES: u64 = 8
+
+/// The tables that the constructor of Game reads.
+// shortcut: without npclevel.2da, by which NPCs get stronger creature files when their area loads, until WS-14
+pub fn World.load_game_tables(mut world: World) needs { std.Log, gemrb.res.Resources } {
+    if world.tables.load("mastarea") is .Some(table) {
+        world.game.master_areas = [gemrb.strings.ResRef.new(table.row_name(row)) for row in 0..table.row_count()]
+    }
+    if world.tables.load("restmov") is .Some(table) {
+        world.game.rest_movies = [gemrb.strings.ResRef.new(table.field(row, 0)) for row in 0..MOVIES]
+        world.game.day_movies = [gemrb.strings.ResRef.new(table.field(row, 1)) for row in 0..MOVIES]
+        world.game.night_movies = [gemrb.strings.ResRef.new(table.field(row, 2)) for row in 0..MOVIES]
+    }
+}
+
+/// UpdateScripts after the areas, which set `party_attack`.
+// shortcut: without the event that the GUI has timed, until WS-15 can take its name
+pub fn World.update_game(mut world: World) needs { std.Log, gemrb.res.Resources, Creatures, Effects, GuiRules, Scripts } {
+    let attacks = world.game.party_attack
+    let has_ended = false
+    if attacks { world.game.combat_counter = COMBAT_TICKS } else if world.game.combat_counter != 0 {
+        world.game.combat_counter -= 1
+        has_ended = world.game.combat_counter == 0
+    }
+    if attacks || has_ended || world.is_song_due() { world.change_song(false, attacks) }
+
+    world.game.state_override_time = world.game.state_override_time.saturating_sub(1)
+    world.game.banter_block_time = world.game.banter_block_time.saturating_sub(1)
+
+    if world.is_game_over() {
+        // nobody asks again
+        world.game.protagonist = .No
+        world.report(.Window(.Death))
+    } else if world.party_overflows() {
+        world.game.party_size = 0
+        world.report(.Window(.Reform))
+    }
+}
+
+/// EveryoneDead, which also brings the nameless one back.
+priv fn World.is_game_over(mut world: World) -> bool needs { std.Log, gemrb.res.Resources, Creatures } {
+    if world.game.party.is_empty() { return true }
+    let .Some(first) = world.actor(world.game.party[0]) else { return true }
+    let is_dead = first.stat(gemrb.ie.IE_STATE_ID) & gemrb.ie.STATE_NOSAVE != 0
+    match world.game.protagonist {
+        .No => {
+            if is_dead && world.rules.has(gemrb.ie.GFFlags.PST_STATE_FLAGS) {
+                if world.game.current is .Some(area) {
+                    world.respawn_nameless(area) catch { AreaError { file } => gemrb.log.error("World", "Nobody comes back without $file") }
+                }
+            }
+            false
+        }
+        .Yes => is_dead || first.core.flags & IF_JUSTDIED != 0,
+        .Team => !world.game.party.any { id =>
+            if world.actor(id) is .Some(actor) { actor.stat(gemrb.ie.IE_STATE_ID) & gemrb.ie.STATE_NOSAVE == 0 } else { false }
+        },
+    }
+}
+
+/// SetControlStatus. `op`: BitOp. False for an operation that does not exist.
+pub fn World.set_control_status(mut world: World, bits: u32, op: i32) -> bool {
+    let .Some(status) = change_bits(world.game.control_status, bits, op) else { return false }
+    world.game.control_status = status
+    world.report(.Refresh(EF_CONTROL))
+    true
+}
+
+/// SetExpansion: 0 brings the party to the start of the expansion.
+pub fn World.set_expansion(mut world: World, value: u32) needs { std.Log, gemrb.res.Resources } {
+    if value != 0 {
+        if world.game.expansion >= value { return }
+        world.game.expansion = value
+    }
+    world.report(.Refresh(EF_EXPANSION))
+    if value != 0 { return }
+    world.control.options.insert("PlayMode", EXPANSION_MODE)
+    for id in world.game.party.clone() { world.go_to_start(id) }
+}
+
+/// RandomEncounter: the area where the party is attacked near `base`, by its reputation. None if nobody comes.
+pub fn World.random_encounter(mut world: World, base: gemrb.strings.ResRef) -> Option<gemrb.strings.ResRef> needs { std.Log, gemrb.res.Resources } {
+    let .Some(table) = world.tables.load("bntychnc") else { return .None }
+    let row = (world.game.reputation / 10).to_u64()
+    if row >= table.row_count() { return .None }
+    let chance = table.int(row, 0)
+    if world.draw(1, 100) > chance { return .None }
+    let bytes = base.to_bytes()
+    let area = "${name_of(gemrb.strings.ResRef.from_bytes(bytes[..std.num.min(bytes.len(), 4)]))}10"
+    if gemrb.res.Resources.has(area, gemrb.res.ResType.Are.format(), false) { .Some(gemrb.strings.ResRef.new(area)) } else { .None }
+}
+
+// songs
+
+/// ShouldChangeSong while nobody fights: once in a round, if nothing plays.
+priv fn World.is_song_due(mut world: World) -> bool {
+    if world.game.is_music_playing { return false }
+    world.game.song_ticks += 1
+    if world.game.song_ticks < world.rules.time.round_size { return false }
+    world.game.song_ticks = 0
+    true
+}
+
+/// ChangeSong. `force`: at once, without the end of the last song.
+pub fn World.change_song(mut world: World, restart: bool, force: bool) needs { std.Log, gemrb.res.Resources } {
+    let .Some(area) = world.game.current else { return }
+    if world.game.combat_counter == 0 {
+        world.game.battle_songs = 0
+        world.play_area_song(area, .None, restart, force)
+        return
+    }
+    // only one song for a fight
+    world.game.battle_songs = world.game.battle_songs.saturating_add(1)
+    if world.game.battle_songs < 2 { world.play_area_song(area, .Some(BATTLE_SONG), restart, force) }
+}
+
+/// PlayAreaSong. `kind`: a place in `Area.songs`, or none for the time of the day. The one who plays the song knows if the list
+/// of songs has it. If not, the music ends, and if so, the song of a battle sets `Game.combat_counter` to 150.
+pub fn World.play_area_song(mut world: World, id: AreaId, kind: Option<u64>, restart: bool, force: bool) needs { std.Log, gemrb.res.Resources } {
+    let .Some(area) = world.area(id) else { return }
+    let name = area.name
+    if world.game.silent_areas.contains(name) {
+        // no list has this line, so the music ends
+        world.report(.Song(Song { number: SONG_OF_MASTER, force, restart }))
+        return
+    }
+    let by_hour = if world.is_daytime() { DAY_SONG } else { NIGHT_SONG }
+    let place = kind ?? by_hour
+    if place >= area.songs.len() || area.songs[place] == SONG_OF_HOUR { place = by_hour }
+    let number = area.songs[place]
+    let is_subarea = !area.master
+    if number != 0 && is_subarea && world.rules.has(gemrb.ie.GFFlags.HAS_CONTINUATION) && world.is_silent(number) {
+        number = world.song_of_master(place)
+        if world.is_silent(number) { world.game.silent_areas.push(name) }
+    }
+    world.report(.Song(Song { number, force, restart }))
+}
+
+/// The song in the last master area, which is loaded for it.
+priv fn World.song_of_master(mut world: World, place: u64) -> u32 needs { std.Log, gemrb.res.Resources } {
+    let last = world.game.last_master_area
+    let found: Option<AreaId> = try { .Some(world.load_area(last)?) } catch { AreaError { .. } => .None }
+    if found is .Some(id) { if world.area(id) is .Some(master) { return master.songs[place] } }
+    FALLBACK_SONG
+}
+
+/// Whether the list has a star for this song. Without a list, only the song of the master area has none.
+priv fn World.is_silent(mut world: World, number: u32) -> bool needs { std.Log, gemrb.res.Resources } {
+    if number == SONG_OF_MASTER { return true }
+    let (name, column) = if world.rules.has(gemrb.ie.GFFlags.HAS_SONGLIST) { ("songlist", 1u64) } else { ("music", 0u64) }
+    let .Some(table) = world.tables.load(name, true) else { return false }
+    number.to_u64() >= table.row_count() || table.field(number.to_u64(), column).starts_with("*")
+}

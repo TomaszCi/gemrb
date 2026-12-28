@@ -37,6 +37,9 @@ A result that differs and is not on this list is a defect of the port.
 | D842 | an actor that a door pushes away keeps its old tile until it moves again: its mark comes back there when a neighbour leaves | its mark comes back where it stands |
 | D843 | an item on a pile whose file is missing shows the picture that its place had before | it has no picture |
 | D844 | the time of the game in milliseconds wraps around after 4294967 ticks, about 40 days of the game, and a text over a head that shows then vanishes and stays pending | it goes on |
+| D845 | a member whose area name changes while its area is loaded is afterwards in the lists of both areas (to confirm) | it leaves the old area |
+| D846 | resting until all are healed never ends if a rest heals nobody, for example with a lasting penalty on hit points, and closing the gaps in the party never ends if two members share a slot (to confirm) | both end |
+| D847 | a recovery rate of 0 in `intoxcon.2da` divides by zero (to confirm) | it removes no intoxication |
 
 ## Out of scope
 

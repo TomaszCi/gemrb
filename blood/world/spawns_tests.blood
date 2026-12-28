@@ -1,0 +1,405 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace gemrb.world
+
+priv fn set_level(mut world: World, member: ActorId, level: u32) { let _ = world.modify_actor(member) { mut a => set_both(mut a, gemrb.ie.IE_LEVEL, level) } }
+
+priv fn remove_new(mut world: World, before: u64) { for id in world.areas[0].actors[before..].to_vec() { let _ = world.remove_actor(id) } }
+
+/// Inputs as in SpawnPointsOfAreas of WorldVectors.h.
+test "T597 spawn points" {
+    provide { std.sys.Host } {
+        gemrb.testkit.world.with_demo_game() { mut _world, files =>
+            provide { gemrb.res.Live(files), std.Log.Null, Effects.Off, Noted(false) } {
+                let world = vector_world(1)?
+                let area = world.game.current.get()?
+                let member = add_member(mut world, area, at(600, 900))?
+                world.areas[0].visible = Vec.filled(world.areas[0].visible.len(), 0u8)
+                world.areas[0].spawns = []
+                let _ = game_events_text(mut world)
+                let inputs = gemrb.testkit.Inputs.new(597)
+                world.rng = gemrb.rng.Rng.new(597)
+                let rng = world.rng.clone()
+                let v = gemrb.testkit.Vectors.new(60)
+                for n in 0u64..300 {
+                    let x = inputs.pick(0, 1000)
+                    let y = inputs.pick(0, 700)
+                    let spawn = gemrb.formats.AreaSpawn { name: variable("spawn$n"), position: at(300 + x, 300 + y) }
+                    for _i in 0..inputs.pick(1, 3) { spawn.creatures.push(resource(["RABBIT", "PROTAGON", "RIDDLER", "NOBODY"][inputs.pick(0, 3).to_u64()])) }
+                    spawn.difficulty = inputs.pick(0, 4).to_u16()
+                    spawn.frequency = inputs.pick(0, 3).to_u16()
+                    spawn.method = inputs.pick(0, 7).to_u16()
+                    spawn.maximum = inputs.pick(0, 5).to_u16()
+                    spawn.enabled = bit(inputs.pick(0, 3) != 0).to_u16()
+                    spawn.schedule = [0xffffffu32, 0, 0x03ffc0][inputs.pick(0, 2).to_u64()]
+                    spawn.day_chance = inputs.pick(0, 100).to_u16()
+                    spawn.night_chance = inputs.pick(0, 100).to_u16()
+                    spawn.walk_distance = inputs.pick(0, 200).to_u16()
+                    world.areas[0].spawns.push(LiveSpawn { data: spawn })
+                    world.game.time = inputs.pick(0, 7200 * 15).to_u32()
+                    set_level(mut world, member, inputs.pick(1, 20).to_u32())
+                    let before = world.areas[0].actors.len()
+                    world.trigger_spawn(area, n)
+                    let first = world.areas[0].actors.len()
+                    world.game.time += inputs.pick(0, 4000).to_u32()
+                    world.update_spawns(area)
+                    world.trigger_spawn(area, n)
+                    let text = ""
+                    for id in world.areas[0].actors[before..] {
+                        let who = world.actor(id).get()?
+                        text = "$text ${var_text(who.core.name)}@${point_text(who.core.position)}/${point_text(who.motion.home)}/${who.motion.max_walk_distance}"
+                    }
+                    let point = world.areas[0].spawns[n]
+                    let state = "point ${point.data.enabled} ${point.data.method} ${point.next}"
+                    let second = world.areas[0].actors.len() - first
+                    let draws = draws_after(mut rng, world.rng)
+                    v.line("$n ${first - before} $second $state$text draws $draws${game_events_text(mut world)}")
+                    remove_new(mut world, before)
+                    // it must not change the answer for the next ones
+                    world.areas[0].spawns[n].data.method = 0
+                }
+                v.assert_equal("world.txt", "spawn points")?
+            }
+        }?
+    }
+}
+
+/// Inputs as in SpawnGroups of WorldVectors.h.
+test "T597 groups of creatures" {
+    provide { std.sys.Host, std.Log.Null } {
+        for game in ["bg2", "how"] {
+            let files = game_files(game)?
+            provide { gemrb.res.Live(files), Effects.Off, Noted(true) } {
+                let world = vector_world(1)?
+                let area = world.game.current.get()?
+                for id in world.areas[0].actors.clone() { let _ = world.remove_actor(id) }
+                let member = add_member(mut world, area, at(600, 900))?
+                let inputs = gemrb.testkit.Inputs.new(5970)
+                world.rng = gemrb.rng.Rng.new(5970)
+                let rng = world.rng.clone()
+                let v = gemrb.testkit.Vectors.new(60)
+                for n in 0i32..200 {
+                    set_level(mut world, member, inputs.pick(1, 20).to_u32())
+                    let name = ["RDWOLF", "RDMIX", "RABBIT", "NOBODY"][inputs.pick(0, 3).to_u64()]
+                    let walk_distance = inputs.pick(0, 50).to_u16()
+                    let difficulty = inputs.pick(0, 20)
+                    let limits = SpawnLimits { difficulty, count: inputs.pick(0, 3).to_u32() }
+                    let asked: Option<SpawnLimits> = if inputs.pick(0, 1) != 0 { .Some(limits) } else { .None }
+                    let before = world.areas[0].actors.len()
+                    let last = world.spawn_creature(area, at(600, 600), resource(name), mut asked, .{ walk_distance })
+                    let after = asked ?? limits
+                    let text = ""
+                    for id in world.areas[0].actors[before..] {
+                        let who = world.actor(id).get()?
+                        assert who.spawned && who.motion.max_walk_distance == walk_distance
+                        text = "$text ${var_text(who.core.name)}@${point_text(who.core.position)}"
+                    }
+                    let draws = draws_after(mut rng, world.rng)
+                    v.line("$n $name ${if last.is_some() { "spawned" } else { "-" }} ${after.difficulty} ${after.count}$text draws $draws")
+                    let _ = game_events_text(mut world)
+                    remove_new(mut world, before)
+                }
+                v.assert_equal("world.txt", "groups of creatures in $game")?
+            }
+        }
+    }
+}
+
+/// The line of a step in SpawnFiles of WorldVectors.h, with the actors that are new since `known`.
+priv fn spawned_line(name: str, mut world: World, mut known: u64, mut rng: gemrb.rng.Rng) -> str needs { Notes } fails { NotFound } {
+    let text = ""
+    for id in world.areas[0].actors[std.num.min(known, world.areas[0].actors.len())..] {
+        let who = world.actor(id).get()?
+        let allegiance = who.base[gemrb.ie.IE_EA.to_u64()]
+        let counters = std.text.join(["$number." for number in who.death_counters], "")
+        text = "$text ${id_text(id.id)} ${var_text(who.core.name)}@${point_text(who.core.position)}:${who.motion.orientation.index()}/$allegiance/${hex_text(who.appearance_flags)}/$counters"
+    }
+    known = world.areas[0].actors.len()
+    // open: C++ loses these two, as it takes "GLOBAL::" for the scope
+    let _ = world.game.core.locals.remove(variable("Facing"))
+    let _ = world.areas[0].core.locals.remove(variable("Place"))
+    let draws = draws_after(mut rng, world.rng)
+    "$name$text game ${variables_text(world.game.core)} area ${variables_text(world.areas[0].core)} draws $draws${game_events_text(mut world)}"
+}
+
+/// Inputs as in SpawnFiles of WorldVectors.h. The file is in the vectors.
+test "T597 spawns of a file" {
+    provide { std.sys.Host } {
+        gemrb.testkit.world.with_demo_game() { mut _world, files =>
+            provide { gemrb.res.Live(files), std.Log.Null, Effects.Off, Noted(false) } {
+                let text = ""
+                let lines: Vec<str> = []
+                for line in gemrb.testkit.section_lines("world.txt", "spawns of a file")? {
+                    if line.starts_with("ini ") {
+                        text = "$text${line[4..]}\n"
+                        lines.push(line.clone())
+                    }
+                }
+                let world = vector_world(1)?
+                let area = world.game.current.get()?
+                world.game.core.locals.insert(variable("Third"), 1)
+                let member = add_member(mut world, area, at(600, 1000))?
+                let reader = gemrb.streams.Reader.new(std.bytes.of_str(text))
+                let _ = game_events_text(mut world)
+                let inputs = gemrb.testkit.Inputs.new(5971)
+                world.rng = gemrb.rng.Rng.new(5971)
+                let rng = world.rng.clone()
+                let known = world.areas[0].actors.len()
+                world.enter_spawns(area, gemrb.formats.SpawnFile.parse(gemrb.formats.Ini.parse(mut reader, "ar0100"), "ar0100", 2))?
+                lines.push(spawned_line("enter", mut world, mut known, mut rng)?)
+                for n in 0i32..60 {
+                    world.game.time += inputs.pick(0, 50).to_u32() * 10
+                    world.areas[0].difficulty = 1 << inputs.pick(0, 2)
+                    world.areas[0].visible = Vec.filled(world.areas[0].visible.len(), if inputs.pick(0, 1) != 0 { 0xffu8 } else { 0u8 })
+                    world.check_spawns(area)
+                    lines.push(spawned_line("$n", mut world, mut known, mut rng)?)
+                }
+                world.exit_spawns(area)
+                lines.push(spawned_line("exit", mut world, mut known, mut rng)?)
+                // a number for each kind of song of the area where the nameless one wakes up
+                let other = demo_area(mut world, "AR0110")?
+                let index = world.find_area(other).get()?
+                for i in 0u64..10 { world.areas[index].songs[i] = i.to_u32() + 1 }
+                // he gets all of them back
+                let _ = world.modify_actor(member) { mut a => set_both(mut a, gemrb.ie.IE_HITPOINTS, 1) }
+                let _ = game_events_text(mut world)
+                world.respawn_nameless(area)?
+                assert world.events.any({ event => event == WorldEvent.Ambients(other) })
+                let who = world.actor(member).get()?
+                let back = "back ${res_text(who.motion.area_name)} ${point_text(who.core.position)} ${who.base[gemrb.ie.IE_HITPOINTS.to_u64()]}/${who.motion.stance}"
+                lines.push(spawned_line(back, mut world, mut known, mut rng)?)
+                // what takes the effects of the equipment off comes with stage 6
+                assert_lines(lines, "spawns of a file", ["effects off ", "ambients"])?
+            }
+        }?
+    }
+}
+
+/// Everyone but the nameless one stays behind at the place of the party.
+test "T597 the party when an area is entered" {
+    provide { std.sys.Host } {
+        gemrb.testkit.world.with_demo_game() { mut _world, files =>
+            provide { gemrb.res.Live(files), std.Log.Null, Effects.Off, Noted(false) } {
+                let world = vector_world(1)?
+                let area = world.game.current.get()?
+                for i in 0i32..3 { add_member(mut world, area, at(400 + 40 * i, 1000))? }
+                let party = world.game.party.clone()
+                let data = gemrb.formats.SpawnFile.empty("ar0100")
+                data.party_area = resource("ar0110")
+                data.party_point = at(520, 620)
+                world.enter_spawns(area, data)?
+                assert world.game.party == [party[0]] && world.game.npcs == [party[1], party[2]]
+                for id in world.game.npcs { assert world.area(world.actor(id).get()?.core.area.get()?).get()?.name == resource("ar0110") }
+                assert world.actor(party[0]).get()?.core.area == .Some(area)
+            }
+        }?
+    }
+}
+
+test "T597 a spawn waits through its deadline" {
+    provide { std.sys.Host } {
+        gemrb.testkit.world.with_demo_game() { mut _world, files =>
+            provide { gemrb.res.Live(files), std.Log.Null } {
+                let world = vector_world(1)?
+                let area = world.game.current.get()?
+                world.areas[0].visible = Vec.filled(world.areas[0].visible.len(), 0u8)
+                world.areas[0].spawns = [LiveSpawn { next: 100, data: gemrb.formats.AreaSpawn { method: 5, position: at(400, 900) } }]
+                for tick in 99u32..102 {
+                    world.game.time = tick
+                    world.update_spawns(area)
+                    assert world.areas[0].spawns[0].data.method == (if tick <= 100 { 5u16 } else { 1u16 })
+                }
+            }
+        }?
+    }
+}
+
+test "T597 spawn file excludes only the specified difficulty" {
+    provide { std.sys.Host } {
+        gemrb.testkit.world.with_demo_game() { mut _world, files =>
+            provide { gemrb.res.Live(files), std.Log.Null, Effects.Off, Noted(false) } {
+                for excluded in 1i32..4 {
+                    let text = "[spawn_main]\nenter=in\n[in]\ncritters=first\n[first]\ncre_file=rabbit\nspec_qty=1\ncreate_qty=1\nspawn_point=[400.900:3]\nignore_can_see=1\narea_diff_$excluded=0\n"
+                    for level in 1i32..4 {
+                        let world = vector_world(1)?
+                        let area = world.game.current.get()?
+                        world.areas[0].difficulty = 1 << (level - 1)
+                        let before = world.areas[0].actors.len()
+                        let reader = gemrb.streams.Reader.new(std.bytes.of_str(text))
+                        world.enter_spawns(area, gemrb.formats.SpawnFile.parse(gemrb.formats.Ini.parse(mut reader, "ar0100"), "ar0100", 2))?
+                        assert world.areas[0].actors.len() == before + (if level == excluded { 0u64 } else { 1u64 })
+                    }
+                }
+            }
+        }?
+    }
+}
+
+/// SPAWN_CHANCE: `rand(0, 99) > chance` is too much, so a roll like the chance is enough.
+test "T597 the chance of a spawn point" {
+    provide { std.sys.Host } {
+        gemrb.testkit.world.with_demo_game() { mut _world, files =>
+            provide { gemrb.res.Live(files), std.Log.Null, Effects.Off, Noted(false) } {
+                let world = vector_world(1)?
+                let area = world.game.current.get()?
+                add_member(mut world, area, at(600, 900))?
+                for seed in 1u64..9 {
+                    let probe = gemrb.rng.Rng.new(seed)
+                    let roll = probe.between(0, 99)?.to_u16()
+                    for chance in [roll, if roll > 0 { roll - 1 } else { 0 }] {
+                        world.areas[0].spawns = [LiveSpawn { data: gemrb.formats.AreaSpawn {
+                            position: at(400, 900), creatures: [resource("RABBIT")], method: 1, maximum: 1, difficulty: 1, frequency: 2, enabled: 1,
+                            schedule: 0xFFFFFFFF, day_chance: chance, night_chance: 0,
+                        } }]
+                        world.rng = gemrb.rng.Rng.new(seed)
+                        let before = world.areas[0].actors.len()
+                        world.trigger_spawn(area, 0)
+                        assert world.areas[0].actors.len() == before + (if roll <= chance { 1u64 } else { 0u64 })
+                        // both wait: 2 minutes of 60 seconds with 15 ticks
+                        assert world.areas[0].spawns[0].data.method == 5 && world.areas[0].spawns[0].next == world.game.time + 1800
+                    }
+                }
+            }
+        }?
+    }
+}
+
+/// Enters ar0100 by a spawn file with one critter. Gives the places and faces of those who came, from the first one, and the variables of the game.
+priv fn spots_text(keys: str, variables: [(str, u32)], seen: [gemrb.geom.Point]) -> str needs {
+    std.Log, gemrb.res.Resources, Creatures
+} fails { AreaError, NotFound } {
+    let world = vector_world(1)?
+    let area = world.game.current.get()?
+    world.game.core.locals.clear()
+    for (name, value) in variables { world.game.core.locals.insert(variable(name), value) }
+    world.areas[0].visible = Vec.filled(world.areas[0].visible.len(), 0u8)
+    for p in seen {
+        let cell = world.areas[0].fog_cell(p).get()?
+        world.areas[0].visible[cell / 8] |= 1u8 << (cell % 8).to_u8()
+    }
+    let before = world.areas[0].actors.len()
+    let text = "[spawn_main]\nenter=in\n[in]\ncritters=first\n[first]\ncre_file=rabbit\n$keys\n"
+    let reader = gemrb.streams.Reader.new(std.bytes.of_str(text))
+    world.enter_spawns(area, gemrb.formats.SpawnFile.parse(gemrb.formats.Ini.parse(mut reader, "ar0100"), "ar0100", 2))?
+    let all: Vec<str> = []
+    for id in world.areas[0].actors[before..] {
+        let who = world.actor(id).get()?
+        all.push("${point_text(who.core.position)}:${who.motion.orientation.index()}")
+    }
+    "${list_or_dash(all)} game ${variables_text(world.game.core)}"
+}
+
+/// By SelectSpawnPoint of IniSpawn.cpp.
+test "T597 places from a list" {
+    provide { std.sys.Host } {
+        gemrb.testkit.world.with_demo_game() { mut _world, files =>
+            provide { gemrb.res.Live(files), std.Log.Null, Effects.Off, Noted(false) } {
+                let two = "spec_qty=9\ncreate_qty=2\nignore_can_see=1\n"
+                let three = "spawn_point=[400.900:3],[600.900:5],[800.900:7]"
+                // indexed: 4 % 3 is the second, and each creature moves the index on
+                let indexed = "${two}point_select=i\npoint_select_var=GLOBAL::Next\ninc_spawn_point_index=1\n$three"
+                assert spots_text(indexed, [("Next", 4)], [])? == "600,900:5 800,900:7 game Next=6"
+                // preset: x in the low half and y in the high half
+                let preset = "spec_qty=9\ncreate_qty=1\nignore_can_see=1\npoint_select=e\nspawn_point_global=GLOBAL::P\nspawn_facing_global=GLOBAL::F\n$three"
+                assert spots_text(preset, [("P", 900 * 65536 + 700), ("F", 9)], [])? == "700,900:9 game F=9,P=58983100"
+
+                let one = "spec_qty=1\ncreate_qty=1\nfind_safest_point=1\n"
+                // the last one that nobody sees counts, with the orientation of the last one in the list
+                assert spots_text("$one$three", [], [at(800, 900)])? == "600,900:7 game -"
+                assert spots_text("$one$three", [], [at(600, 900)])? == "800,900:7 game -"
+            }
+        }?
+    }
+}
+
+/// `[0.0]` is a point like the others for the search, but means that none was found.
+test "T597 the safest place and the origin" {
+    provide { std.sys.Host } {
+        gemrb.testkit.world.with_demo_game() { mut _world, files =>
+            provide { gemrb.res.Live(files), std.Log.Null, Effects.Off, Noted(false) } {
+                let one = "spec_qty=1\ncreate_qty=1\nfind_safest_point=1\nspawn_point="
+                let cases: Vec<(str, Vec<gemrb.geom.Point>, str)> = [
+                    // back to the first of the list, with its own orientation, or that of the origin if it has none
+                    ("[400.900:1],[600.900:3],[0.0:2]", [], "400,900:1"),
+                    ("[400.900],[600.900:1],[0.0:2]", [], "400,900:2"),
+                    // the origin is seen, but its orientation stays
+                    ("[400.900:1],[0.0:5]", [at(0, 0)], "400,900:5"),
+                    // what is no point changes nothing
+                    ("[400.900:1],[600.900:3],oops", [], "600,900:3"),
+                ]
+                for (points, seen, wanted) in cases {
+                    let got = spots_text("$one$points", [], seen)?
+                    if got != "$wanted game -" { std.test.fail_msg("$points: got $got, C++ has $wanted") }
+                }
+            }
+        }?
+    }
+}
+
+/// `create_qty` tries are made, until `spec_qty` creatures of the kind are there.
+test "T597 no more creatures of a kind than wanted" {
+    provide { std.sys.Host } {
+        gemrb.testkit.world.with_demo_game() { mut _world, files =>
+            provide { gemrb.res.Live(files), std.Log.Null, Effects.Off, Noted(false) } {
+                for (wanted, come) in [(2i32, 2u64), (1, 1), (0, 0), (9, 5)] {
+                    let text = "ai_ea=255\nspec=[255]\nspec_qty=$wanted\ncreate_qty=5\nspawn_point=[400.900:3]"
+                    // the later ones stand next to the first one
+                    assert spots_text(text, [], [])?.split(":3").len() == come + 1
+                }
+            }
+        }?
+    }
+}
+
+/// The shortest interval is 15 ticks, and the entry can be used again after it, not at its end.
+test "T597 the interval of an event" {
+    provide { std.sys.Host } {
+        gemrb.testkit.world.with_demo_game() { mut _world, files =>
+            provide { gemrb.res.Live(files), std.Log.Null, Effects.Off, Noted(false) } {
+                for interval in [15u32, 40] {
+                    let world = vector_world(1)?
+                    let area = world.game.current.get()?
+                    let text = "[spawn_main]\nevents=e\n[e]\ncritters=first\ninterval=$interval\n[first]\ncre_file=rabbit\nspec_qty=9\ncreate_qty=1\nignore_can_see=1\nspawn_point=[400.900:3]\n"
+                    let reader = gemrb.streams.Reader.new(std.bytes.of_str(text))
+                    world.enter_spawns(area, gemrb.formats.SpawnFile.parse(gemrb.formats.Ini.parse(mut reader, "ar0100"), "ar0100", 2))?
+                    let count = world.areas[0].actors.len()
+                    let start = world.game.time
+                    for (tick, comes) in [(0u32, 1u64), (1, 1), (interval - 1, 1), (interval, 1), (interval + 1, 2), (2 * interval + 1, 2), (2 * interval + 2, 3)] {
+                        world.game.time = start + tick
+                        world.check_spawns(area)
+                        assert world.areas[0].actors.len() == count + comes
+                    }
+                }
+            }
+        }?
+    }
+}
+
+/// CheckVariable and SetVariable: only PST counts the dead in KAPUTZ, and it has no new variables.
+test "T597 where the variables of spawns are" {
+    provide { std.sys.Host, std.Log.Null } {
+        for game in ["pst", "bg2"] {
+            provide { gemrb.res.Live(game_files(game)?), Noted(true) } {
+                let world = vector_world(1)?
+                let is_pst = game == "pst"
+                let area = world.game.current.get()?
+                world.game.kill_vars.insert(variable("Known"), 3)
+                world.game.core.locals.insert(variable("Known"), 1)
+                world.areas[0].core.locals.insert(variable("Known"), 2)
+                for (context, value) in [("GLOBAL", 1u32), ("LOCALS", 2), ("MYAREA", 2), ("AR0100", 2), ("KAPUTZ", if is_pst { 3 } else { 0 }), ("AR9999", 0)] {
+                    assert world.area_variable(area, .{ context: context.clone(), name: "Known" }) == value
+                }
+                for context in ["GLOBAL", "LOCALS", "KAPUTZ", "AR9999"] {
+                    world.set_area_variable(area, .{ context: context.clone(), name: "Known" }, 7)
+                    world.set_area_variable(area, .{ context: context.clone(), name: "New" }, 8)
+                }
+                let is_new: Option<u32> = if is_pst { .None } else { .Some(8u32) }
+                assert world.game.core.locals.get_cloned(variable("Known")) == .Some(7) && world.game.core.locals.get_cloned(variable("New")) == is_new
+                assert world.areas[0].core.locals.get_cloned(variable("Known")) == .Some(7) && world.areas[0].core.locals.get_cloned(variable("New")) == is_new
+                assert world.game.kill_vars.get_cloned(variable("Known")) == .Some(if is_pst { 7 } else { 3 }) && !world.game.kill_vars.contains(variable("New"))
+            }
+        }
+    }
+}

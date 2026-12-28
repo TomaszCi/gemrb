@@ -51,7 +51,7 @@ const PASSABLE: [u8; 16] = [4, 1, 1, 1, 1, 1, 1, 1, 0, 1, 8, 0, 0, 0, 3, 1]
 /// Two doors of IWD2 that are switches, whose traps can be detected without having the flag.
 const SWITCHES: [str; 2] = ["AR6051_Lava_Switch", "AR6051_Acid_Switch"]
 
-/// Game::LoadMap without the actors who come with the party. Gives the area that is loaded already.
+/// Game::LoadMap. Gives the area that is loaded already.
 pub fn World.load_area(mut world: World, name: gemrb.strings.ResRef) -> AreaId needs { std.Log, gemrb.res.Resources } fails { AreaError } {
     for area in world.areas { if area.name == name { return AreaId { id: area.core.id } } }
     let data = world.read_file(name)?
@@ -63,6 +63,8 @@ pub fn World.load_area(mut world: World, name: gemrb.strings.ResRef) -> AreaId n
         let area = world.areas.try_remove(index)
         if move area is .Some(first) { world.areas.insert(0, move first) ?? () }
     }
+    world.bring_back(id, world.game.party.clone())
+    world.place_persistents(id)
     id
 }
 
@@ -121,6 +123,46 @@ pub fn World.build_area(mut world: World, name: gemrb.strings.ResRef, move data:
     let doors = [(door.core.id, door.flags & DOOR_OPEN != 0) for door in world.areas[index].doors]
     for (door, flag) in doors { world.place_door(DoorId { area: id, id: door }, flag != reverse) }
     id
+}
+
+/// The WED file and the small map for the night.
+priv fn night_name(wed: gemrb.strings.ResRef) -> str {
+    let bytes = wed.to_bytes()
+    "${name_of(gemrb.strings.ResRef.from_bytes(bytes[..std.num.min(bytes.len(), 7)]))}N"
+}
+
+/// ChangeMap: takes the map of the day or of the night. False if the area has only one or if it is there already.
+fn World.change_area_map(mut world: World, id: AreaId, day: bool) -> bool needs { std.Log, gemrb.res.Resources } {
+    let .Some(index) = world.find_area(id) else { return false }
+    if world.areas[index].kind & AT_EXTENDED_NIGHT == 0 || world.areas[index].night != day { return false }
+    if world.swap_map(id, index, day) { return true }
+    if !day {
+        gemrb.log.warning("World", "The area ${name_of(world.areas[index].name)} keeps its map of the day at night")
+        let _ = world.swap_map(id, index, true)
+        world.areas[index].night = true
+    }
+    true
+}
+
+/// ChangeMap of AREImporter: false if a file is missing. As in C++, the actors have no marks on the new search map until they move.
+priv fn World.swap_map(mut world: World, id: AreaId, index: u64, day: bool) -> bool needs { std.Log, gemrb.res.Resources } {
+    let (name, size) = (world.areas[index].wed_name, world.areas[index].map_size)
+    let wed = load_wed(if day { name } else { gemrb.strings.ResRef.new(night_name(name)) }) catch { AreaError { file } => {
+        gemrb.log.error("World", "The map cannot change without $file")
+        return false
+    } }
+    let terrain = world.load_terrain(name, size, !day) catch { AreaError { file } => {
+        gemrb.log.error("World", "The map cannot change without $file")
+        return false
+    } }
+    world.areas[index].terrain = move terrain
+    world.areas[index].night = !day
+    for door in mut world.areas[index].doors { door.tiles = if wed.door(door.wed_name) is .Some(found) { found.tiles.clone() } else { [] } }
+    world.areas[index].wed = move wed
+    // marks the doors on the new search map
+    let doors = [(door.core.id, door.open) for door in world.areas[index].doors]
+    for (door, open) in doors { world.set_door_open(DoorId { area: id, id: door }, open, false) }
+    true
 }
 
 /// The name as text. A name that is not UTF-8 finds no file.
@@ -607,8 +649,7 @@ priv fn World.load_notes(mut world: World, index: u64, data: gemrb.formats.Area,
 
 /// The picture that the map window shows, whose pixels are the places of the notes of PST.
 priv fn small_map_size(wed: gemrb.strings.ResRef, night: bool) -> Option<gemrb.geom.Size> needs { std.Log, gemrb.res.Resources } {
-    let bytes = wed.to_bytes()
-    let names = if night { ["${name_of(gemrb.strings.ResRef.from_bytes(bytes[..std.num.min(bytes.len(), 7)]))}N", name_of(wed)].to_vec() } else { [name_of(wed)].to_vec() }
+    let names = if night { [night_name(wed), name_of(wed)].to_vec() } else { [name_of(wed)].to_vec() }
     for name in names {
         if gemrb.image.load_image(name, true) is .Some(image) {
             if image.bounds.w > 0 && image.bounds.h > 0 { return .Some(gemrb.geom.Size { w: image.bounds.w, h: image.bounds.h }) }

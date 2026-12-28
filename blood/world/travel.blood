@@ -1,0 +1,205 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+/// Journeys to other areas, and what actors tell those around them: the rest of Map of C++.
+namespace gemrb.world
+
+// ADIRF_*: the side of the new area where the party arrives
+const FROM_NORTH: u32 = 1
+const FROM_EAST: u32 = 2
+const FROM_SOUTH: u32 = 4
+const FROM_WEST: u32 = 8
+const IN_CENTER: u32 = 16
+
+/// How far from the edge the party arrives, and how far beside an entrance.
+const EDGE_DISTANCE: i32 = 64
+const ENTRANCE_DISTANCE: i32 = 32
+
+/// AF_NOSAVE
+const NO_SAVE: u32 = 1
+
+// triggers
+const HELP: u16 = 3
+const HEARD: u16 = 0x2f
+const SPELL_CAST: u16 = 0x91
+const PRIEST_SPELL_CAST: u16 = 0xa6
+const INNATE_CAST: u16 = 0xa7
+
+/// In feet: how far a shout goes in games without other rules.
+const SHOUT_RADIUS: i32 = 28
+
+/// UseExit, for an actor for whom `enter_region` was true.
+pub fn World.use_exit(mut world: World, id: RegionId, actor: ActorId) needs { std.Log, gemrb.res.Resources, Scripts } {
+    let travel = world.check_travel(id, actor)
+    if travel == .CannotMove || travel == .Selected { return }
+    if travel == .GoCloser {
+        world.call_party(id)
+        return
+    }
+    let .Some(exit) = world.region(id) else { return }
+    let (to, entrance, has_script) = (exit.destination, exit.entrance, !exit.core.scripts[0].is_empty())
+    if !to.is_empty() {
+        world.move_to_new_area(id.area, to, entrance, 0, travel, .Some(actor))
+    } else if has_script {
+        world.add_trigger(.Region(id), TriggerEntry { id: ENTERED, parameter1: actor.id })
+        world.run_scripts(.Region(id))
+        world.process_actions(.Region(id))
+    }
+}
+
+/// The whole party has to come to the exit. The message comes at most once in a round.
+priv fn World.call_party(mut world: World, id: RegionId) {
+    let .Some(index) = world.find_area(id.area) else { return }
+    let ticks = world.game.core.ticks
+    if world.areas[index].last_go_closer < ticks {
+        if world.control.feedback & FT_ANY != 0 {
+            world.report(.Message(Message { text: .Constant(gemrb.ie.HCStrings.WholeParty), color: world.rules.colors.get("WHITE") }))
+        }
+        world.areas[index].last_go_closer = ticks.wrapping_add(world.rules.time.round_size)
+    }
+    if world.is_everyone_stopped() { world.modify_region(id) { mut exit => exit.flags &= ~TRAP_RESET } }
+}
+
+/// MoveToNewArea: orders those who travel to leave. `direction`: bits ADIRF_*, for a target without the entrance.
+pub fn World.move_to_new_area(
+    mut world: World, from: AreaId, to: gemrb.strings.ResRef, entrance: gemrb.strings.VarName, direction: u32, travel: Travel, actor: Option<ActorId>,
+) needs { std.Log, gemrb.res.Resources, Scripts } {
+    let is_whole = travel == .GoCloser || travel == .Whole
+    let is_selected = travel == .Selected || travel == .MoveSelected
+    let found: Option<AreaId> = try { .Some(world.load_area(to)?) } catch { AreaError { .. } => .None }
+    if is_whole {
+        let map = world.use_map_of(world.game.current_area)
+        if map < world.maps.len() {
+            if world.maps[map].nearest_area(to) is .Some(i) { world.game.world_map_area = world.maps[map].data.areas[i].name }
+        }
+    }
+    let .Some(id) = found else {
+        gemrb.log.error("Map", "Invalid map: ${name_of(to)}")
+        return
+    }
+    let .Some(area) = world.area(id) else { return }
+    let (place, face) = area.arrival(entrance, direction)
+    // not in an ambush and other special areas
+    if is_whole && area.flags & NO_SAVE == 0 { world.report(.Autosave) }
+
+    let command = "LeaveArea(\"${name_of(to)}\",[${place.x}.${place.y}],$face)"
+    if !is_whole && !is_selected {
+        if actor is .Some(one) { world.order_to_leave(one, command) }
+        return
+    }
+    let travellers = world.game.party.clone()
+    travellers.reverse()
+    let npcs = world.game.npcs.clone()
+    npcs.reverse()
+    let members = travellers.len()
+    travellers.append_copy(npcs)
+    for i in 0..travellers.len() {
+        let .Some(who) = world.actor(travellers[i]) else { continue }
+        if who.core.area != .Some(from) || (is_selected && who.motion.selected != 1) { continue }
+        if i >= members && is_whole && who.stat(gemrb.ie.IE_EA) >= gemrb.ie.EA_GOODCUTOFF { continue }
+        world.order_to_leave(travellers[i], command)
+    }
+}
+
+/// Where a journey to this area ends, and which way the travellers look: -1 without the entrance.
+priv fn Area.arrival(area: Area, entrance: gemrb.strings.VarName, direction: u32) -> (gemrb.geom.Point, i32) needs { std.Log } {
+    if !entrance.is_empty() {
+        for e in area.entrances {
+            if e.name != entrance { continue }
+            let face = e.face.to_i32()
+            // not on the entrance itself but beside it. W is 4 and E is 12
+            let x = if face > 4 && face < 12 { -ENTRANCE_DISTANCE } else if face < 4 || face > 12 { ENTRANCE_DISTANCE } else { 0 }
+            return (gemrb.geom.Point.new(e.position.x + x, e.position.y), face)
+        }
+        gemrb.log.error("Map", "Invalid entrance '${entrance.to_str() ?? "?"}' for area ${name_of(area.name)}")
+    }
+    let size = area.map_size
+    // the first side counts
+    let (x, y) = (size.w, size.h)
+    if direction & FROM_NORTH != 0 {
+        x = size.w / 2
+        y = EDGE_DISTANCE
+    } else if direction & FROM_EAST != 0 {
+        y = size.h / 2
+    } else if direction & FROM_SOUTH != 0 {
+        x = size.w / 2
+        y = size.h - EDGE_DISTANCE
+    } else if direction & FROM_WEST != 0 {
+        x = 0
+        y = size.h / 2
+    } else if direction & IN_CENTER != 0 {
+        x = size.w / 2
+        y = size.h / 2
+    } else {
+        gemrb.log.warning("Map", "No entrance and no direction for area ${name_of(area.name)}: $direction")
+    }
+    (gemrb.geom.Point.new(x, y), -1)
+}
+
+/// MovementCommand. An order that does not compile still stops the actor.
+priv fn World.order_to_leave(mut world: World, id: ActorId, command: str) needs { Scripts } {
+    let .Some(actor) = world.actor(id) else { return }
+    let used = gemrb.strings.VarName.new("")
+    if actor.core.area is .Some(area) { if world.region(RegionId { area, id: actor.last_exit }) is .Some(exit) { used = exit.core.name } }
+    // UseExit(0)
+    let _ = world.modify_actor(id) { mut a =>
+        a.core.flags &= ~IF_USEEXIT
+        a.last_area = a.motion.area_name
+        a.used_exit = used
+        a.last_exit = 0
+    }
+    world.stop(.Actor(id))
+    let order = Scripts.compile(command)
+    if move order is .Some(action) { world.add_action(.Actor(id), move action) }
+    world.process_actions(.Actor(id))
+}
+
+/// ClearTrap: the actor is free if it has left the region. `in_trap`: the position of the region, from 0.
+pub fn World.clear_trap(mut world: World, id: ActorId, in_trap: u32) {
+    let .Some(actor) = world.actor(id) else { return }
+    if actor.core.area is .Some(area_id) {
+        if world.area(area_id) is .Some(area) {
+            if area.regions.get_view(in_trap.to_u64()) is .Some(entry) {
+                if entry.trap.outline is .Some(outline) { if outline.contains(actor.core.position) { return } }
+            }
+        }
+    }
+    let _ = world.modify_actor(id) { mut a =>
+        a.in_trap = 0
+        a.core.flags &= ~IF_INTRAP
+    }
+}
+
+/// Only the one who casts the spell notices, as in C++. The kinds go by the numbers of the spells.
+pub fn World.see_spell_cast(mut world: World, who: ScriptableRef, spell: u32) {
+    let .Actor(id) = who else { return }
+    let kind = if spell >= 3000 { INNATE_CAST } else if spell < 2000 { PRIEST_SPELL_CAST } else { SPELL_CAST }
+    world.add_trigger(who, TriggerEntry { id: kind, parameter1: id.id, parameter2: spell })
+}
+
+/// Number 0 is a call for help. `everywhere`: in the whole area.
+pub fn World.shout(mut world: World, id: ActorId, number: i32, everywhere: bool) {
+    let .Some(actor) = world.actor(id) else { return }
+    let .Some(area_id) = actor.core.area else { return }
+    let .Some(area) = world.area(area_id) else { return }
+    let listeners = area.actors.clone()
+    let place = actor.core.position
+    let radius = world.hearing_distance(actor)
+    for listener in listeners {
+        // the shouter does not hear itself, so that scripts can ask for two different actors
+        if listener == id { continue }
+        let .Some(other) = world.actor(listener) else { continue }
+        if !everywhere && !is_within_feet(place, other.core.position, radius) { continue }
+        world.add_trigger(.Actor(listener), TriggerEntry { id: if number != 0 { HEARD } else { HELP }, parameter1: id.id, parameter2: number.to_u32() })
+        let _ = world.modify_actor(listener) { mut a => if number != 0 { a.core.last.heard = id.id } else { a.core.last.help = id.id } }
+    }
+}
+
+/// The distance of WithinAudibleRange, in feet.
+priv fn World.hearing_distance(world: World, actor: Actor) -> i32 {
+    let is_pst = world.rules.has(gemrb.ie.GFFlags.PST_STATE_FLAGS)
+    let sight = if is_pst { PST_SIGHT } else { actor.stat(gemrb.ie.IE_VISUALRANGE) }.to_i32()
+    if world.rules.has(gemrb.ie.GFFlags.BETTER_OF_HEARING) { return (sight.to_i64() * 3 / 2).to_i32() }
+    if is_pst { sight } else { SHOUT_RADIUS }
+}

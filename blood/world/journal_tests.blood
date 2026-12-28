@@ -1,0 +1,151 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace gemrb.world
+
+/// Inputs as in Journals of WorldVectors.h.
+priv fn assert_journal(files: gemrb.res.Manager, game: str, seed: u64) needs { std.sys.Fs, std.test.Asserts } fails {
+    AreaError
+    NotFound
+    std.Malformed
+    std.sys.IoError
+} {
+    provide { gemrb.res.Live(files), std.Log.Null, Noted(false) } {
+        let world = vector_world(1)?
+        let area = world.game.current.get()?
+        for i in 0i32..3 { add_member(mut world, area, at(400 + 40 * i, 1000))? }
+        let _ = world.modify_actor(world.game.party[2]) { mut a => set_both(mut a, gemrb.ie.IE_STATE_ID, gemrb.ie.STATE_DEAD) }
+        let _ = game_events_text(mut world)
+        let inputs = gemrb.testkit.Inputs.new(seed)
+        world.rng = gemrb.rng.Rng.new(seed)
+        let v = gemrb.testkit.Vectors.new(60)
+        for n in 0i32..300 {
+            world.game.time += inputs.pick(0, 1000).to_u32()
+            let kind = inputs.pick(0, 8)
+            let answer = false
+            match kind {
+                0 | 1 | 2 => {
+                    let text = 100 + inputs.pick(0, 9).to_u32()
+                    let section = inputs.pick(0, 4).to_u8()
+                    answer = world.add_journal_entry(text, section, inputs.pick(0, 3).to_u8())
+                }
+                3 => world.delete_journal_entry(.Some(100 + inputs.pick(0, 9).to_u32()))
+                4 => world.delete_journal_group(inputs.pick(1, 3).to_u8())
+                5 => world.next_chapter()
+                6 => {
+                    let reputation = inputs.pick(0, 250).to_u32()
+                    world.set_reputation(reputation, inputs.pick(0, 2).to_u32() * 10)
+                }
+                7 => world.add_gold(inputs.pick(-500, 500))
+                _ => {
+                    let flags = inputs.pick(0, 7).to_u32()
+                    let amount = if flags & SX_CR != 0 { 1 + inputs.pick(0, 24) } else { inputs.pick(-100, 3000) }
+                    world.share_experience(amount, flags)
+                }
+            }
+            let entries = [std.text.join(["${e.text}", "${e.section}", "${e.group}", "${e.chapter}", "${e.time}"], "/") for e in world.game.journal]
+            let members: Vec<str> = []
+            for id in world.game.party {
+                let who = world.actor(id).get()?
+                members.push("${who.base[gemrb.ie.IE_XP.to_u64()]}/${who.base[gemrb.ie.IE_REPUTATION.to_u64()]}")
+            }
+            let chapter = world.game.core.locals.get_cloned(variable("CHAPTER")) ?? 0
+            let state = "reputation ${world.game.reputation} gold ${world.game.gold} chapter $chapter ${std.text.join(members, " ")}"
+            v.line("$n $kind ${bit(answer)} ${list_or_dash(entries, ",")} $state draws ${draws_since(world.rng, seed)}${game_events_text(mut world)}")
+        }
+        v.assert_equal("world.txt", "journal in $game")?
+    }
+}
+
+test "T595 the journal of the demo" {
+    provide { std.sys.Host } { gemrb.testkit.world.with_demo_game() { mut _world, files => assert_journal(files, "demo", 595)? }? }
+}
+
+test "T595 journals of the games" {
+    provide { std.sys.Host, std.Log.Null } {
+        for (game, seed) in [("bg1", 5950u64), ("bg2", 5951u64), ("iwd", 5952u64), ("pst", 5953u64), ("iwd2", 5954u64)] {
+            assert_journal(game_files(game)?, game, seed)?
+        }
+    }
+}
+
+priv fn entry_event(number: u32) -> WorldEvent {
+    .Message(Message { text: .Constant(gemrb.ie.HCStrings.JournalChange), color: 0xBCEFBCFF, tokens: [Token { name: "ENTRY", value: "$number" }] })
+}
+
+test "T595 messages of the journal" {
+    provide { std.sys.Host } {
+        gemrb.testkit.world.with_demo_game() { mut world, files =>
+            provide { gemrb.res.Live(files), std.Log.Null, Noted(false) } {
+                world.control.feedback = 0xFFFFFFFF
+                assert world.add_journal_entry(100, 0, 0) && world.add_journal_entry(101, 0, 0, .Some(200))
+                // the same section again changes nothing, another one moves the entry without a message
+                assert !world.add_journal_entry(100, 0, 3) && world.add_journal_entry(100, 1, 3)
+                assert world.take_events() == [entry_event(100), entry_event(200)]
+                assert [e.text for e in world.game.journal] == [100, 101] && world.game.journal[0].group == 3
+
+                // the group goes with its last entry
+                assert world.add_journal_entry(101, 2, 3) && [e.text for e in world.game.journal] == [101, 101]
+                world.delete_journal_entry(.None)
+                assert world.game.journal.is_empty()
+                let _ = world.take_events()
+
+                world.game.gold = 10
+                world.add_gold(-30)
+                assert world.game.gold == 0 && world.take_events() == [.Message(Message {
+                    text: .Constant(gemrb.ie.HCStrings.LostGold), color: 0xC0C000FF, tokens: [Token { name: "VALUE", value: "10" }],
+                })]
+
+                // without the option of the player the entry comes in silence
+                world.control.feedback = 0
+                assert world.add_journal_entry(300, 0, 0) && world.take_events().is_empty()
+            }
+        }?
+    }
+}
+
+/// Nobody gets a share if everyone is dead, and the dead ones count neither for the share nor for the level.
+test "T595 experience of the living" {
+    provide { std.sys.Host } {
+        gemrb.testkit.world.with_demo_game() { mut _world, files =>
+            provide { gemrb.res.Live(files), std.Log.Null, Noted(false) } {
+                let world = vector_world(1)?
+                let area = world.game.current.get()?
+                for i in 0i32..3 { add_member(mut world, area, at(400 + 40 * i, 1000))? }
+                let _ = world.modify_actor(world.game.party[0]) { mut a => set_both(mut a, gemrb.ie.IE_STATE_ID, gemrb.ie.STATE_DEAD) }
+                let _ = game_events_text(mut world)
+                world.share_experience(1000, SX_DIVIDE)
+                let gained: Vec<u32> = []
+                for id in world.game.party { gained.push(world.actor(id).get()?.base[gemrb.ie.IE_XP.to_u64()]) }
+                assert gained == [0, 500, 500]
+                assert game_events_text(mut world) == " | markup [p][color=FF0000FF]$$H18: 1000[/color][/p]; gui LUCommon.CanLevelUp(2); gui LUCommon.CanLevelUp(3)"
+                for id in world.game.party.clone() { let _ = world.modify_actor(id) { mut a => set_both(mut a, gemrb.ie.IE_STATE_ID, gemrb.ie.STATE_DEAD) } }
+                world.share_experience(1000, SX_DIVIDE)
+                assert game_events_text(mut world) == ""
+            }
+        }?
+    }
+}
+
+/// AddExperience: the sum stops at the limit of the class in xpcap.2da, and those without a limit go on.
+test "T595 experience up to the limit of the class" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { gemrb.res.Live(game_files("bg2")?), Noted(true) } {
+            let world = vector_world(1)?
+            let area = world.game.current.get()?
+            for i in 0i32..4 { add_member(mut world, area, at(400 + 40 * i, 1000))? }
+            let classes = [world.rules.classes.find_index({ class => class.name == name }).get()?.to_u32() for name in ["FIGHTER", "RANGER"]]
+            for (i, class, old) in [(0u64, classes[0], 1999900u32), (1, classes[1], 1999900), (2, classes[0], 1999000), (3, 0u32, 2999900)] {
+                let _ = world.modify_actor(world.game.party[i]) { mut a =>
+                    set_both(mut a, gemrb.ie.IE_CLASS, class)
+                    set_both(mut a, gemrb.ie.IE_WIS, 10)
+                    set_both(mut a, gemrb.ie.IE_XP, old)
+                }
+            }
+            world.share_experience(500, 0)
+            // 2000000 for the fighter and 2001000 for the ranger
+            assert [stat(world, id, gemrb.ie.IE_XP) for id in world.game.party] == [2000000, 2000400, 1999500, 3000400]
+        }
+    }
+}

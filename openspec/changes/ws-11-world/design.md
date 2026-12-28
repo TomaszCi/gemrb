@@ -85,8 +85,13 @@ Everything of the files named in `migration/blood/ws-11-world.md` is ported in t
 | `Inventory.*`, `Item.*`, `ItemMgr.*`, `Store.*` | stage 9; readers exist in `gemrb.formats` | `BuildGlowEffect` gives an effect: WS-12 applies it |
 | `Spell.*`, `Spellbook.*` | stage 10 | blocks of effects are lists: WS-12 applies them |
 | `Game.*`: party, selection, areas, time, rest, weather, journal, experience, variables, banter | stage 5 | `DrawWeather`, `ApplyGlobalTint` as pixels: WS-16. `SendHotKey` adds a trigger here; the key comes from WS-16 |
-| `Game`: saved areas (`saveGameAREExtractor`), state for a save, `CheckForReplacementActor` with a character file | the `World` loads from `SavedGame` and `Area` values | writing and the archive: WS-14 |
-| `GlobalTimer.*` | stage 5, with the time as a parameter and the limits of the viewport from the size of the area | color of the fade on the screen: WS-16 |
+| `Game::ConsolidateParty` | the slots, stage 5 | refreshing the effects: stage 6. Modal spells: stage 8 |
+| `Game::DelMap`, unloading areas with `MAX_MAPS_LOADED` | `World.remove_area`, stage 1, and `exit_spawns`, stage 5 | when an area goes, and the familiar who comes to the protagonist: WS-14, as an area that is dropped without the archive loses its changes |
+| `Game::PartyMemberDied`, `ReactToDeath` | stage 7 | |
+| `Game::ResetPartyCommentTimes` | stage 8 | |
+| `Game::SetMasterArea`, `SetFamiliar`, saved and plane locations | public fields: `Game.master_areas`, `familiars`, `places`, `plane_places` | |
+| `Game`: saved areas (`saveGameAREExtractor`), state for a save, `CheckForReplacementActor` (`npclevel.2da`), which `PlacePersistents` calls | the `World` loads from `SavedGame` and `Area` values | writing and the archive: WS-14 |
+| `GlobalTimer.*` | stage 5, with the time as a parameter and the limits of the viewport from the size of the area | `UpdateProjectiles`: stage 12. Color of the fade on the screen, and the length of a tick by "Maximum Frame Rate": WS-16 |
 | `Calendar.*`, `WorldMap.*`, `IniSpawn.*` | stage 5; the parser of spawns exists as `SpawnFile` | icons and background of the map: WS-10 |
 | `CharAnimations.*`, `PolymorphCache.h`, `ScriptedAnimation.*` | stage 11 | `GetPaperdollImage` gives its two sprites here; showing them: WS-15 |
 | `Projectile.*`, `ProjectileServer.*`, `Particles.*` | stage 12 | `Draw*`: WS-16. Applying the effects: WS-12 |
@@ -589,7 +594,7 @@ The tests in `blood/world/scripting_tests.blood` compile only with these names, 
 - The number of a roll to bash a lock has no sign in C++, so a sum below 0 breaks each lock but those of 100. This stays, with a test.
 - D842: `Map::JumpActors` (`Map.cpp:1984`) moves an actor and leaves `SMPos` behind, so until the actor moves again C++ paints its mark on the old tile when a neighbour leaves,
   and finds it there. Blood uses the new tile. As in C++, the push itself only takes the mark off. "T587 doors of the games" keeps the old tiles itself (`OldTiles` in `door_tests.blood`) for the comparison.
-- For later stages: experience for locks and traps (5, `share_experience`), the contents that an area file gives to containers, keys in bags and filling up stacks when piles come together (9).
+- For later stages: experience for locks and traps (8, `share_experience`), the contents that an area file gives to containers, keys in bags and filling up stacks when piles come together (9).
   Removing the key from an actor does not update its weight and IE_ENCUMBRANCE yet (9). Turning an actor does not play the sound of its armor yet (8, `SetOrientation`).
 - Left out of `Movable.cpp` and `Scriptable.cpp`, for the stage in brackets: `HandleAnkhegStance` with its wait of 15 ticks (11, which knows the type of the animation), `ModalStateCheck` in a step (8),
   the sound of casting that ends with the stance CONJURE (12, in `set_stance`), `GetNextFace` (8, `Actor.cpp:8440`; 12, `Projectile.cpp:1950`), `GetMostLikelyPosition` (WS-13, `GSUtils.cpp`),
@@ -602,7 +607,7 @@ The tests in `blood/world/scripting_tests.blood` compile only with these names, 
 
 ### Stage 5
 
-The tests in `blood/world/{game,party,rest,timer,calendar,journal,world_map,spawns}_tests.blood` compile only with these names and those of stages 2 to 4.
+The tests in `blood/world/{game,party,rest,timer,calendar,journal,world_map,spawns,travel}_tests.blood` compile only with these names and those of stages 2 to 4.
 Everything is `pub` in `gemrb.world`, functions are methods of `World`, and `needs {files}` stands for `needs { std.Log, gemrb.res.Resources }`.
 
 **`game.blood`**
@@ -610,12 +615,18 @@ Everything is `pub` in `gemrb.world`, functions are methods of `World`, and `nee
 - `load_game_tables(mut) needs {files}`: `mastarea`, and the movies of `restmov`, as the constructor of `Game`.
 - `update_game(mut) needs {files, Creatures, Effects, GuiRules, Scripts}` is the part of `Game::UpdateScripts` that counts the combat down and starts the songs. The song starts again every `Rules.time.round_size`
   ticks while no music plays. Whether music plays is a flag that is false until WS-13 fills it.
+- `set_control_status(mut, bits: u32, op: i32) -> bool` (`op` is `BitOp`, false for an unknown one), `set_expansion(mut, value: u32) needs {files}` (0 brings the party to the start of the expansion),
+  `random_encounter(mut, base: ResRef) -> Option<ResRef> needs {files}`, `.None` where C++ gives false.
+- The song -1 of a subarea loads the last master area. If that has no song either, the area stays silent: each further song of it is `SONG_OF_MASTER`, a line that no list has, so the music ends.
 
 **`party.blood`**
 
 - `party_count(alive: bool) -> u64`, `party_member(index: u64, alive: bool) -> Option<ActorId>`, `living_members() -> Vec<ActorId>`, `member_in_slot(slot: i32) -> Option<ActorId>`, `total_party_level(alive: bool) -> u32`.
 - `join_party(mut, id: ActorId, flags: u32) -> Option<u64> needs {files}`, `leave_party(mut, id) -> Option<u64>`, `.None` where C++ gives a negative number. `swap_members(mut, first: i32, second: i32)`.
 - `select_actor(mut, id, select: bool, flags: u32) -> bool`, `select_all(mut, select: bool, flags: u32)`, `select_single(mut, slot: i32) -> bool`, `party_overflows() -> bool`.
+- `add_npc(mut, id) -> Option<u64> needs {files}` gives `.None` for a member, and with RULES_3ED for everybody who is not an NPC yet, as C++ with `SaveAsOriginal`, its default.
+- `consolidate_party(mut)` closes the gaps between the slots. Where C++ never ends, as two members have the same slot, it stops.
+- `place_persistents(mut, area: AreaId)`: `load_area` calls it at its end, after the members of the party have entered in the same way. It takes the NPCs who are in no area and whose `area_name` is this one.
 - `move_party(mut, area: ResRef, to: Point, orientation: Option<Orientation>) needs {files} fails { AreaError }` is `MovePCs`. It also marks the area on all world maps as seen and visited.
 - Constants, `u32`: `JP_JOIN` 1, `JP_INITPOS` 2, `JP_SELECT` 4, `JP_OVERRIDE` 8, `SELECT_NORMAL` 0, `SELECT_REPLACE` 1, `SELECT_QUIET` 2, `DF_FREEZE_SCRIPTS` 8, `DF_IN_CONTAINER` 32.
 - `leave_party` of an actor whose quick weapons are not set yet sets them and refreshes the action bar (8). `join_party` with `JP_JOIN` does so each time.
@@ -652,7 +663,9 @@ Everything is `pub` in `gemrb.world`, functions are methods of `World`, and `nee
 
 - `rest_refusal(checks: u32) -> Option<MessageText>` (`CanPartyRest`, `.None` allows it), `rest_party(mut, checks: u32, dream: Option<u32>, hit_points: i32) -> bool needs {files, Creatures, Effects, GuiRules}` (true for a cutscene).
 - `advance_time(mut, ticks: u32, tiring: bool = true) needs {files, Creatures, Effects, GuiRules}`, `is_day() -> bool`, `stop_time(mut, who: Option<ActorId>, end: u32)`, `is_time_stopped_for(id: ActorId) -> bool`,
-  `start_weather(mut, conditional: bool, weather: u16)`.
+  `start_weather(mut, conditional: bool, weather: u16)`, `remaining_time_stop() -> u32`, `is_time_stopped() -> bool`.
+- "Heal Party on Rest" counts the modified hit points, as C++. If an effect keeps them below the maximum, C++ rests forever. Here the first repeated rest that heals nobody is the last one.
+- A recovery rate of 0 in `intoxcon.2da` removes no intoxication. C++ divides by zero.
 - `REST_AREA` 1, `REST_SCATTERED` 2, `REST_IN_CONTROL` 4, `REST_ENEMIES` 8, `u32`.
 - The message after a rest has the token `HOUR`. C++ also fills `DURATION`, from a string, so the one who shows the message does that.
 - The creature that `rest_party` makes to see whether its file exists takes its id and its random numbers, but never enters an area.
@@ -666,13 +679,35 @@ Everything is `pub` in `gemrb.world`, functions are methods of `World`, and `nee
   `respawn_nameless(mut, area) needs {files, Creatures} fails { AreaError }`.
 - An entry without any `spec` counts no creatures, so its `spec_qty` never stops it, as in C++.
 
+**`travel.blood`**, from `Map.cpp`, without vectors
+
+- `use_exit(mut, id: RegionId, actor: ActorId) needs {files, Scripts}` (`UseExit`) for an actor for whom `enter_region` was true. It needs `run_scripts` of `scripting.blood` without `priv`.
+- `move_to_new_area(mut, from: AreaId, to: ResRef, entrance: VarName, direction: u32, travel: Travel, actor: Option<ActorId>) needs {files, Scripts}` (`MoveToNewArea`). `direction` has the bits `ADIRF_*`.
+  `GoCloser` and `Whole` take the party and the NPCs below EA_GOODCUTOFF, `Selected` and `MoveSelected` all who are selected, and the others only `actor`. Each gets the text `LeaveArea("..",[x.y],face)` through `Scripts.compile`,
+  after `UseExit(0)` and `stop` (`MovementCommand`), the last member first. A text that does not compile still stops the actor.
+- For the whole party, `Game.world_map_area` becomes the nearest area on the map that has the current area, also if the target does not exist. Then `WorldEvent.Autosave` comes, except for a target with AF_NOSAVE (1).
+  C++ saves inside of the call, before anybody leaves. The event also comes before the orders, but whoever reads it later finds a world in which they have run.
+- `clear_trap(mut, id: ActorId, in_trap: u32)`: the position of the region from 0, so `update_actor_state` passes `Actor.in_trap - 1`. `see_spell_cast(mut, who: ScriptableRef, spell: u32)`, `shout(mut, id: ActorId, number: i32, everywhere: bool)`.
+- The message for the whole party has no `over_head`: games with ONSCREEN_TEXT show it in the middle of the screen (`SetDisplayText`).
+
 **Changes of files of earlier stages, for the orchestrator**
 
 - `services.blood`: `pub service Creatures { fn create(mut world: World, name: ResRef) -> Option<ActorId> }` with the layer `Creatures.Off`. The actor is in no area. `.None` if there is no such file.
   Stage 6 has the layer that reads files. Until then `Noted` in `game_tests.blood` makes the three creatures of the demo by hand, with the random numbers that C++ takes for them.
 - `world.blood`: `World.maps: Vec<LiveWorldMap>`. `remove_actor` and `move_actor` take the mark of the actor off the search map of the area that it leaves, as `Map::RemoveActor`.
 - `area.blood`: `Area.spawn_file: Option<LiveSpawnFile>`, a type of `spawns.blood` with the times of the last spawns.
-- `events.blood`: `WorldEvent.DefaultSound(DefaultSound { index, channel, place })` and `MessageText.Constant(u32)`, both from stage 4. The tests of this stage were written with a bare number
-  and have to use the struct.
+- `events.blood`: `WorldEvent.DefaultSound(DefaultSound { index, channel, place })` and `MessageText.Constant(u32)`, both from stage 4, and the tests of this stage use them. The vectors have no channel:
+  "T593 sounds of the weather" checks it, `AREA_AMB` (`SFXChannel::MainAmbient`) without a place. New: `WorldEvent.Autosave`, see `travel.blood`.
 - `game_state.blood`: two counters for the songs, private to the package.
 - `movement.blood` of stage 4: `set_position` needs a `radius: Size` for the creatures of a rest (20 by 20). C++ looks at a single tile there, not at the circle of the actor.
+
+**Settled by the implementation of stage 5**
+
+- `World.map_in_use` is the world map used last, which stays if no map has the area. `World.change_area_map(mut, area, day) -> bool` in `area_loader.blood` is `Map::ChangeMap`.
+- `select_actor`, `select_all`, `leave_party` and `swap_members` need `{files}` too, as they read tables. "Selection Sounds Frequency" is 0 without an option, and `with_demo_game` reads it from `gem-demo.ini`.
+- `move_actor` and `remove_actor` also end the walk and its waiting request, as `Map::RemoveActor`.
+- `WorldEvent.Autosave` comes before the orders to travel. C++ saves inside of the call, so WS-14 has to know that the orders may have run when it reads the event.
+- `GLOBAL::x` in a spawn file works here and not in C++, which is D39 of `blood/AGENTS.md`.
+- For later stages: `LoadIniSpawn` in `load_area` with the creatures of areas, which needs `Creatures` (6), and which gives each area of a game with SPAWN_INI at least `SpawnFile.empty`, or the nameless one does not come back;
+  experience for locks and traps, which needs `GuiRules` and `Resources` in the functions of `lock.blood` (8);
+  the calls of `update_spawns`, `check_spawns` and `exit_spawns`, and `HasWeather` and `GetWeather` with the part of `DrawWeather` that draws no pixels (13). Other gaps have a comment `shortcut:` with their stage.

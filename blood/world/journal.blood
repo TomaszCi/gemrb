@@ -1,0 +1,211 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+/// What the party has reached: the journal, the chapter, the reputation, the gold and the experience.
+namespace gemrb.world
+
+// what `share_experience` does with the amount
+/// Everyone gets a part.
+pub const SX_DIVIDE: u32 = 1
+/// The amount is a challenge rating.
+pub const SX_CR: u32 = 2
+/// It is for a fight, where the difficulty counts.
+pub const SX_COMBAT: u32 = 4
+
+/// JournalSection::Solved
+const SOLVED: u8 = 2
+
+const HIGHEST_REPUTATION: u32 = 200
+
+/// MAX_CRLEVEL
+const HIGHEST_RATING: i32 = 32
+
+/// SetBase does not go beyond it.
+const HIGHEST_XP: i32 = 999999999
+
+// Difficulty
+const EASY: i32 = 1
+const INSANE: i32 = 5
+
+// classes of the nameless one
+const PST_MAGE: u32 = 1
+const PST_THIEF: u32 = 4
+
+// the journal
+
+/// AddJournalEntry: false if the entry is in this section already. `feedback`: the text of the message, if it is another one.
+// shortcut: no message in games with ONSCREEN_TEXT, and no sound of the text, until WS-16 can show and play them
+pub fn World.add_journal_entry(mut world: World, text: u32, section: u8, group: u8, feedback: Option<u32> = .None) -> bool needs {
+    std.Log
+    gemrb.res.Resources
+} {
+    let time = world.game.time
+    let chapter = if world.rules.has(gemrb.ie.GFFlags.NO_NEW_VARIABLES) { 0 } else { world.game.core.locals.get_cloned(gemrb.strings.VarName.new("CHAPTER")) ?? 0 }
+    let entry = gemrb.formats.JournalEntry { text, time, chapter: (chapter & 0xff).to_u8(), section, group }
+    if (world.game.journal.find_index { old => old.text == text }) is .Some(i) {
+        if world.game.journal[i].section == section { return false }
+        if section != SOLVED || group == 0 {
+            entry.unknown = world.game.journal[i].unknown
+            world.game.journal[i] = entry
+            return true
+        }
+        world.delete_journal_group(group)
+    }
+    world.game.journal.push(entry)
+    if world.control.feedback & FT_MISC != 0 && !world.rules.has(gemrb.ie.GFFlags.ONSCREEN_TEXT) {
+        world.report(.Message(Message {
+            text: .Constant(gemrb.ie.HCStrings.JournalChange), color: JOURNAL_COLOR, tokens: [Token { name: "ENTRY", value: "${feedback ?? text}" }],
+        }))
+    }
+    true
+}
+
+/// C++ writes it into the text.
+const JOURNAL_COLOR: u32 = 0xBCEFBCFF
+
+/// DeleteJournalEntry: none for all of them.
+pub fn World.delete_journal_entry(mut world: World, text: Option<u32>) {
+    world.game.journal.retain { entry => text is .Some(number) && entry.text != number }
+}
+
+/// DeleteJournalGroup
+pub fn World.delete_journal_group(mut world: World, group: u8) { world.game.journal.retain { entry => entry.group != group } }
+
+/// IncrementChapter
+pub fn World.next_chapter(mut world: World) {
+    let name = gemrb.strings.VarName.new("CHAPTER")
+    if world.game.core.locals.get_cloned(name) is .Some(chapter) {
+        world.game.core.locals.insert(name, chapter.wrapping_add(1))
+    } else if !world.rules.has(gemrb.ie.GFFlags.NO_NEW_VARIABLES) {
+        world.game.core.locals.insert(name, 1)
+    }
+    for id in world.game.party.clone() {
+        let _ = world.modify_actor(id) { mut a =>
+            a.modify_personal() { mut p =>
+                p.chapter_kill_xp = 0
+                p.chapter_kills = 0
+            }
+        }
+    }
+}
+
+// what the party has
+
+/// DisplayConstantStringValue
+priv fn World.tell_value(mut world: World, text: u32, color: str, value: u32) {
+    world.report(.Message(Message { text: .Constant(text), color: world.rules.colors.get(color), tokens: [Token { name: "VALUE", value: "$value" }] }))
+}
+
+/// SetReputation, in tenths.
+// shortcut: paladins do not fall and nobody is happy about it, until stage 8
+pub fn World.set_reputation(mut world: World, value: u32, minimum: u32) needs { std.Log, gemrb.res.Resources } {
+    let old = world.game.reputation
+    let new = std.num.max(minimum, std.num.min(value, HIGHEST_REPUTATION))
+    if old != new && world.control.feedback & FT_MISC != 0 {
+        if old > new { world.tell_value(gemrb.ie.HCStrings.LostRep, "GOT_GOLD", (old - new) / 10) } else {
+            world.tell_value(gemrb.ie.HCStrings.GotRep, "GOT_GOLD", (new - old) / 10)
+        }
+    }
+    world.game.reputation = new
+    for id in world.game.party.clone() { world.change_base(id, gemrb.ie.IE_REPUTATION, new) }
+}
+
+/// AddGold. The party cannot have less than nothing.
+pub fn World.add_gold(mut world: World, amount: i32) needs { std.Log, gemrb.res.Resources } {
+    if amount == 0 { return }
+    let old = world.game.gold
+    // C++ takes the gold for a signed number
+    let new = std.num.max(0, old.to_i32().wrapping_add(amount)).to_u32()
+    world.game.gold = new
+    if old < new { world.tell_value(gemrb.ie.HCStrings.GotGold, "GOT_GOLD", new - old) } else {
+        world.tell_value(gemrb.ie.HCStrings.LostGold, "GOT_GOLD", old - new)
+    }
+}
+
+// experience
+
+/// ShareXP: `flags` are `SX_*`.
+pub fn World.share_experience(mut world: World, amount: i32, flags: u32) needs { std.Log, gemrb.res.Resources, GuiRules } {
+    let total = if flags & SX_CR != 0 { world.experience_for_rating(amount) } else { amount }
+    let share = total
+    if flags & SX_DIVIDE != 0 {
+        let size = world.party_count(true).to_i32()
+        if size < 1 { return }
+        share = total / size
+    }
+    if share == 0 { return }
+
+    // shortcut: no message in games with ONSCREEN_TEXT, until WS-16 can show it
+    if world.control.feedback & FT_MISC != 0 && !world.rules.has(gemrb.ie.GFFlags.ONSCREEN_TEXT) {
+        if total < 0 { world.tell_value(gemrb.ie.HCStrings.LostXP, "GOT_XP", 0u32.wrapping_sub(to_bits(total))) } else {
+            world.tell_value(gemrb.ie.HCStrings.GotXP, "GOT_XP", to_bits(total))
+        }
+    }
+    for id in world.living_members() { world.add_experience(id, share, flags & SX_COMBAT != 0) }
+}
+
+/// GetXPFromCR: half of what moncrate.2da has for the rating and the average level of the party.
+priv fn World.experience_for_rating(mut world: World, rating: i32) -> i32 needs { std.Log, gemrb.res.Resources } {
+    let size = world.party_count(true)
+    if size == 0 { return 0 }
+    let level = world.total_party_level(true).to_u64() / size
+    let .Some(table) = world.tables.load("moncrate", true) else {
+        gemrb.log.error("World", "There is no moncrate.2da")
+        return 0
+    }
+    let row = std.num.min(level.saturating_sub(1), table.row_count().saturating_sub(1))
+    let column = std.num.min(std.num.clamp(rating, 1, HIGHEST_RATING).to_u64() - 1, table.field_count(row).saturating_sub(1))
+    table.int(row, column) / 2
+}
+
+/// AddExperience
+// shortcut: no penalty for a class of IWD2 that is not the favoured one, and dual classes have the limit of the new one, until stage 6
+@overflow(wrap)
+priv fn World.add_experience(mut world: World, id: ActorId, amount: i32, combat: bool) needs { std.Log, gemrb.res.Resources, GuiRules } {
+    let .Some(actor) = world.actor(id) else { return }
+    let (wisdom, own_class, base_class) = (actor.stat(gemrb.ie.IE_WIS), actor.stat(gemrb.ie.IE_CLASS), actor.base[gemrb.ie.IE_CLASS.to_u64()])
+    let bonus = world.ability_field("wisxpbon", 0, wisdom)
+    if combat { bonus += world.combat_bonus() }
+    // only the nameless one has a number for each class
+    let is_nameless = world.rules.has(gemrb.ie.GFFlags.PST_STATE_FLAGS) && world.party_member(0, false) == .Some(id)
+    let stat = if is_nameless && base_class == PST_THIEF { gemrb.ie.IE_XP_THIEF } else if is_nameless && base_class == PST_MAGE { gemrb.ie.IE_XP_MAGE } else {
+        gemrb.ie.IE_XP
+    }
+    let .Some(owner) = world.actor(id) else { return }
+    let old = owner.base[stat.to_u64()]
+    let new = std.num.min(amount * (100 + bonus) / 100 + old.to_i32(), HIGHEST_XP)
+    let limit = world.experience_limit(if own_class == 0 { base_class } else { own_class })
+    if limit > 0 { new = std.num.min(new, limit) }
+    if to_bits(new) == old { return }
+    world.change_base(id, stat, to_bits(new))
+    if stat == gemrb.ie.IE_XP { world.tell_level_up(id) }
+}
+
+/// The part of the difficulty in percent, which the player can switch off if it is not a loss.
+priv fn World.combat_bonus(mut world: World) -> i32 needs { std.Log, gemrb.res.Resources } {
+    let difficulty = if world.game.hard_mode { INSANE } else { std.num.clamp(world.control.difficulty.saturating_add(1), EASY, INSANE) }
+    let bonus = world.tables.difficulty_mod(1, difficulty.to_u64())
+    if bonus >= 0 && (world.control.options.get_cloned("Suppress Extra Difficulty Damage") ?? 0) != 0 { 0 } else { bonus }
+}
+
+/// By xpcap.2da. 0 is no limit.
+priv fn World.experience_limit(mut world: World, class: u32) -> i32 needs { std.Log, gemrb.res.Resources } {
+    if class == 0 || class.to_u64() >= world.rules.classes.len() { return 0 }
+    let name = world.rules.classes[class.to_u64()].name.clone()
+    if world.tables.load("xpcap") is .Some(table) { table.int_named(name, "VALUE") } else { 0 }
+}
+
+/// pcf_xp: tells once that a member can reach a new level.
+priv fn World.tell_level_up(mut world: World, id: ActorId) needs { GuiRules } {
+    let .Some(actor) = world.actor(id) else { return }
+    if actor.party_slot == 0 || actor.level_up_told || !GuiRules.can_level_up(world, id) { return }
+    let _ = world.modify_actor(id) { mut a => a.level_up_told = true }
+    let who: ScriptableRef = .Actor(id)
+    let is_over_head = world.rules.has(gemrb.ie.GFFlags.ONSCREEN_TEXT)
+    world.report(.Message(Message {
+        text: .Constant(gemrb.ie.HCStrings.LevelUp), color: world.rules.colors.get("WHITE"), speaker: .Some(who),
+        over_head: if is_over_head { .Some(who) } else { .None },
+    }))
+    if !is_over_head { world.report(.Refresh(EF_PORTRAIT)) }
+}
