@@ -325,3 +325,141 @@ Everything comes from `Inputs` and `Vectors` with 20 lines at first. A `ResRef` 
   - `[<game> kits]`: `class`, `row`, `id`, `abilities`, `name`. `[<game> races]`: `id`, `favored_class`, `name`. `[<game> skills]`: the rows of `skill_stats`.
 
 **Dependencies** of `blood/world/package.blood` for these tests: `gemrb.formats`, `gemrb.geom`, `gemrb.ie`, `gemrb.res`, `gemrb.strings`, for tests `gemrb.testkit`, and `test_caps: [.Process, .Stdio]`.
+
+### Stage 2
+
+The tests in `blood/world/{drawn_maps,search_map,lines,path_finder,paths}_tests.blood` compile only with these names. Everything is `pub` in `gemrb.world`. `Point`, `Tile`, `Size`
+and `Orientation` are those of `gemrb.geom`, `Rng` is that of `gemrb.rng`. A `Point` is in pixels, a `Tile` in tiles of 16 by 12 pixels. Flags are `u8`.
+
+**`search_map.blood`**
+
+- `PathMapFlags.*: u8` as in C++: `IMPASSABLE` 0, `PASSABLE` 1, `TRAVEL` 2, `NO_SEE` 4, `SIDEWALL` 8, `DOOR_OPAQUE` 16, `DOOR_IMPASSABLE` 32, `PC` 64, `NPC` 128, and the masks
+  `ACTOR` (`PC | NPC`), `DOOR` (both of doors) and `AREAMASK` (the lower 4 bits). `UNMARKED` is `IMPASSABLE`.
+- `BUMPABLE_ACTOR: u8` 1 and `SOLID_ACTOR: u8` 15: what an actor adds to each cell of `Traversability`.
+
+| Function | C++ |
+|---|---|
+| `Terrain.new(size: Size) -> Terrain` | `MakeEmpty`: all four lists are filled with 0, so all tiles are impassable |
+| `flags(tile) -> u8`, `set_flags(mut, tile, flags: u8)` | `QuerySearchMap`, `SetTileProp`: the bits as they are stored. Outside of the map 0, and nothing is set |
+| `material_at(tile) -> u8`, `height_at(tile) -> u8`, `light_at(tile) -> u8` | `QueryTileProp`. Outside of the map 0, 128 and 0 |
+| `elevation_at(tile) -> i32` | `QueryElevation`: -7 to 7 |
+| `paint(mut, center: Tile, circle_size: i32, mark: u8)` | `PaintSearchMap` with a size: the radius is the size - 1, only on `PASSABLE` or `TRAVEL`, and replaces the bits of actors. The mark is `PC`, `NPC` or 0 |
+| `blocked(tile) -> u8`, `blocked_around(tile, circle_size: i32) -> u8` | `GetBlockedTile`, `GetBlockedInRadiusTile` with `stopOnImpassable` |
+| `clear_mark(mut, leaving: MarkedActor, others: [MarkedActor])` | `ClearSearchMapFor`: clears one actor and paints its neighbours again. `others` may have the leaving actor in it. The caller leaves out those that do not block |
+
+- `MarkedActor { actor: ActorId, position: Point, tile: Tile, circle_size: i32, is_pc: bool }` (`Copy`).
+- `Traversability { size: Size, cells: Vec<u8> }`: `new(size: Size)`, `add(mut, position: Point, circle_size: i32, bumpable: bool)` (`ComputeActorFootprint`, with the far edge from
+  size 2 on), `at(tile) -> u8`. Sums wrap as in C++. It is filled anew for a search and is no cache.
+
+**`lines.blood`**
+
+| Function | C++ |
+|---|---|
+| `TileWalk.between(from: Point, to: Point)`, `TileWalk.between_tiles(from: Tile, to: Tile)`, `next(mut) -> Option<Tile>` | `GridRayCast`, without the first tile |
+| `Terrain.can_see(from: Point, to: Point) -> bool`, `can_see_tile(from: Tile, to: Tile) -> bool` | `IsVisibleLOS` |
+| `Terrain.can_walk(from: Point, to: Point, actors_block: bool, circle_size: i32) -> bool` | `IsWalkableTo` |
+| `Terrain.blocked_on_line(from: Point, to: Point, stop: bool, circle_size: i32) -> u8`, `blocked_on_tile_line(from: Tile, to: Tile, stop: bool, circle_size: i32) -> u8` | `GetBlockedInLine`, `GetBlockedInLineTile`. Size 0 looks at single tiles |
+| `is_line_walkable(flags: u8, actors_block: bool) -> bool` | `IsLineWalkable` |
+
+**`path_finder.blood`**
+
+- `PF_SIGHT` 1, `PF_BACKAWAY` 2 and `PF_ACTORS_ARE_BLOCKING` 4, all `u32`. `AtWall { Stop, Pass, Rebound }` is `GL_NORMAL`, `GL_PASS` and `GL_REBOUND`.
+- `PathFinder.new()` has only the buffers of the search, which one search leaves to the next. It knows neither the world nor an area.
+- `find_path(mut finder, terrain: Terrain, actors: Traversability, from: Point, to: Point, mut rng: Rng, options: PathOptions) -> Vec<PathNode>`, empty without a path, with
+  `PathOptions { circle_size: i32 = 1, bumpable: bool = true, min_distance: u32 = 0, flags: u32 = PF_SIGHT }`. `bumpable` is that of the mover, whose own cells do not block it.
+- It draws random numbers only if the goal is blocked and no place in the direction of the start is free. The limit of 15 seconds of C++ is not ported.
+
+| Function on `Terrain` | C++ |
+|---|---|
+| `adjust_position(goal: Tile, mut rng: Rng, radius: Size = 0 by 0, circle_size: Option<i32> = .None) -> Tile` | `AdjustPosition`, `.None` is its size -1. The last two are labels of a trailing `AdjustOptions` |
+| `adjust_position_x(goal: Tile, radius: Size, circle_size: Option<i32>) -> Option<Tile>`, `adjust_position_y` | `AdjustPositionX`, `AdjustPositionY`, whose false is `.None` |
+| `adjust_position_directed(goal: Point, direction: Orientation, radius: i32, min_distance: u32, mut rng: Rng) -> Point` | `AdjustPositionDirected` |
+| `run_away_point(from: Point, threat: Point, length: i32, speed: i32, circle_size: i32, step_time: i32, mut rng: Rng) -> Option<Point>` | `CalculateRunAwayPoint` |
+| `random_walk_point(from: Point, circle_size: i32, radius: i32, speed: i32, step_time: i32, mut rng: Rng) -> Option<PathNode>` | `CalculateRandomWalkPoint` |
+| `line_path(from: Point, to: Point, speed: i32, orientation: Orientation, at_wall: AtWall) -> Vec<PathNode>` | `CalculateLinePath` |
+| `line_end(from: Point, steps: i32, orientation: Orientation) -> PathNode` | `CalculateLineEnd` |
+
+`step_time` is `gamedata->GetStepTime()`, 566 without the key `StepTime`.
+
+**`paths.blood`**
+
+| Function on `World` | Behaviour |
+|---|---|
+| `request_path(mut, request: PathRequest) -> u16` | gives the number of the request, which it sets itself, or 0 if the actor or the area is gone. The caller sets `tick`. Replaces a request or a result of the same actor. Sets `motion.request` and `motion.state = .FindPathScheduled`. `Immediate` also searches |
+| `cancel_path(mut, actor: ActorId)` | drops the request or the result |
+| `search_paths(mut, tick: u32)` | the end of a tick: drops requests of gone actors and areas, answers those of 60 ticks and more with no nodes, and searches for all others, highest priority first, then the oldest |
+| `take_path(mut, actor: ActorId) -> Option<FoundPath>` | the result, once, and sets `motion.request` to 0. What it does to the actor is stage 4 |
+
+- `FoundPath { request: PathRequest, nodes: Vec<PathNode> }`. Results wait in `world.paths.found` in the order of their search.
+- Where a request goes without a result, `motion.request` becomes 0, and the state `.Moving` if the actor still has a path, else `.NoMovement`, as in `Movable::DoStep`.
+- The search takes the mark of the actor off the search map and paints it again, if the actor marks the map at all. With `may_ignore_actors`, a search without a result runs again without
+  `PF_ACTORS_ARE_BLOCKING`. Actors that are dead, removed or not scheduled do not count, and those that `GA_ONLY_BUMPABLE` refuses are solid.
+  Who kills or removes an actor also takes its mark off the search map, the search does not.
+
+**Changes of the files of stage 1**, for the orchestrator: `Paths` in `world.blood` gets `pub found: Vec<FoundPath> = []` and `pub finder: PathFinder = PathFinder.new()`.
+`package.blood` gets the dependency `gemrb.collections`, and for tests `gemrb.image` and `gemrb.streams`, both with `caps: [.Env, .Fs]`.
+
+**For later stages**, in `drawn_maps_tests.blood`: `draw_map(rows: [str], painted: bool = true) -> DrawnMap fails { BadDrawing }`, `drawn_actors(map, bumpable: bool = true) -> Traversability`,
+`tile_at(x, y)`, `nav(x, y)` for the middle of a tile, `Search.path(..)`, and `difference`, `path_difference`, `crossed_wall` and `path_flaw`, which give `.None` if all is well.
+`TestGameMap.h` needs live actors, so stage 4 ports it to the same file.
+
+### Stage 3
+
+The tests in `blood/world/{area_loader,area_queries,fog,area_animation,draw_list}_tests.blood` and `blood/testkit-world/` compile only with these names and those of stage 2.
+Everything is `pub` in `gemrb.world` unless noted. `needs {files}` stands for `needs { std.Log, gemrb.res.Resources }`. `Point`, `Region`, `Size`, `Tile` are those of `gemrb.geom`.
+
+**`area_loader.blood`**
+
+| Function | Behaviour |
+|---|---|
+| `World.load_area(mut, name: ResRef) -> AreaId needs {files} fails { AreaError }` | reads the ARE file, or gives the area that is loaded already. Night only for areas with flag 0x40, as in C++, which looks at the flags and not at the type |
+| `World.build_area(mut, name: ResRef, move data: gemrb.formats.Area, day: bool) -> AreaId needs {files} fails { AreaError }` | the same from data |
+| `World.place_door(mut, door: DoorId, open: bool)` | `SetDoorOpen` without sound and triggers |
+
+- `AreaError { file: str }` names what is missing: `ar0100.are`, `ar0100.wed`, or `ar0100sr`, `ar0100lm`, `ar0100ln`, `ar0100ht` without an extension, in any case. No area is added and no id is used.
+- `door.open` is `IsOpen`. In PST it is the opposite of bit 0 of `door.flags`, which chooses outline, walls and blocked cells.
+- `area.master` comes from `game.master_areas` (`mastarea.2da`), which the caller has filled.
+- `closed_index` of a door without an entry in the WED file is 0. C++ leaves it uninitialised.
+- `*` in `defsound.2da` is no sound. The sound of a region is kept only if the WAV file exists. Its place is the use point only with flag 0x400 (`USEPOINT_400`), else 0x200 (`USEPOINT_200`).
+- IWD2 difficulty: 2 if the average level of the party reaches the low byte, else 1. The second byte never counts, as in C++. C++ divides by zero without a party, here the level is 0.
+
+**`fog.blood` and `area_queries.blood`**
+
+- `World.explore(mut, area: AreaId, tile: Tile, range: i32, by_sight: bool) -> bool` (`ExploreMapChunk`), `World.explore_tile(mut, area, p: Point, only_explored: bool) -> bool`, `World.update_fog(mut, area)`.
+- `Area.size() -> Size` in pixels, `fill_explored(mut, explored: bool)`, `is_explored(p)`, `is_visible(p) -> bool`, `search_at(p) -> u8` (`GetBlocked`), `height_at(p) -> i32`,
+  `light_at(p) -> gemrb.image.Color`, `cursor_at(p) -> i32`, `edge_at(p) -> Option<Edge>` with `Edge { North, West, South, East }`, `is_behind_wall(p, box: Region) -> bool`,
+  `note_at(p, radius: u32) -> Option<view AreaNote>`, `add_note(mut, move note: gemrb.formats.AreaNote)`.
+- With `asking: Option<ActorId> = .None` last: `World.actor_at(area, p, flags: u32, asking) -> Option<ActorId>`, `actor_near(area, p, flags, radius: u32, asking) -> Option<ActorId>`,
+  `actors_near(area, p, flags, radius, asking) -> Vec<ActorId>`, `object_at(area, p, flags, asking) -> Option<ScriptableRef>`.
+- `World.actors_in(area, box: Region, flags) -> Vec<ActorId>`, `unkept_actors(area) -> Vec<ActorId>`, and with `Option<ActorId>`: `last_actor_named(area, name: VarName, flags)`,
+  `actor_named(area, name: VarName)`, `actor_of_resource(area, name: ResRef)`. `is_enemy_near(area, p)`, `is_enemy_seen(area) -> bool`.
+- `World.objects_near(area, p, radius: u32) -> Vec<ScriptableRef>` (`GetScriptablesInRect`), `object_with_dialog(area, dialog: ResRef) -> Option<ScriptableRef>`.
+- `World.door_at(area, p)`, `door_named(area, name: VarName)`, `door_opened_from(area, p) -> Option<DoorId>`.
+- `World.container_at(area, p, kind: Option<u16> = .None)`, `container_placed_at(area, p, kind: Option<u16> = .None) -> Option<ContainerId>`, `region_at(area, p, skip_silent: bool) -> Option<RegionId>`.
+- `World.light_level(area, p) -> u32`, `World.terrain_sound(mut, area, group: ResRef, p) -> ResRef needs {files}`.
+- A gone area gives `.None` or an empty list. An hour of a schedule is that of the time minus half an hour as `u32`, so the first half hour of a game wraps around as in C++.
+- Constants: `GA_DEFAULT`, `GA_TALK`, `GA_ATTACK`, `GA_SPELL`, `GA_DEFEND`, `GA_PICK`, `GA_ACTION`, `GA_NO_DEAD`, `GA_NO_ALLY`, `GA_NO_NEUTRAL`, `GA_NO_SELF`, `GA_NO_LOS`, all `u32`,
+  `IE_CONTAINER_PILE: u16`, `TRAP_SILENT: u32`.
+
+**`area_animation.blood` and `draw_list.blood`**
+
+- `LiveAnimation.height() -> i32`, `drawing_region() -> Region`.
+- `World.add_animation(mut, area, move animation: LiveAnimation) needs {files}` makes the parts and keeps the order of heights.
+- `World.shown_animations(area) -> Vec<u64>` gives positions in `area.animations`. `World.advance_animations(mut, area, now: u64, frozen: bool) needs { std.Log }` takes the time in ms.
+- `World.draw_list(area, viewport: Region) -> Vec<DrawItem>`. `DrawItem` has `object`, `covering: Vec<u64>` (walls in front) and `covered: Vec<u64>` (walls behind), positions in `area.walls`.
+  `object` is an `Eq` and `Show` enum: `Actor(ActorId)`, `Pile(ContainerId)`, `Animation(u64)`, `Projectile(u64)`, `Particles(u64)`, `Scripted(u64)`. The list only reads the world.
+
+**`gemrb.testkit.world`**, in `blood/testkit-world/demo_game.blood`
+
+- `with_demo_game(body: |mut World, gemrb.res.Manager| -> () fails E)` and `with_game(path: str, body)`, both `needs { std.sys.Env, std.sys.Fs } fails { MissingFile, std.sys.IoError, E }`.
+- `MissingFile { file: str }` is `chitin.key`, then `gem-demo.gam`. A type of a closure cannot name `needs`, so the body gets the files and provides `gemrb.res.Live(files)` itself.
+- The world has the ids of C++ (the game is 10001, `ar0100` is 10002) and the time 36000: the file has 2400 seconds.
+
+**Changes of the files of stage 1 and of other packages**, for the orchestrator:
+
+- `area.blood`: `Area.wall_groups: Vec<Vec<u64>>`, `LiveAnimation.parts: Vec<gemrb.image.Animation>`, `Trap.launch: Point`, the palette of the light map in `Terrain` or `Area`.
+  `Door.open_walls` and `closed_walls` have to be positions in `area.walls`, since a door switches the walls of the area.
+- `blood/geom/polygon.blood`: `Wall.baseline() -> (Point, Point)`, the right end first.
+- `blood/testkit/testkit.blood`: `with_demo_game` and `DemoGameUnavailable` go (T8).
+- `blood/world/package.blood`: the dependencies `gemrb.collections`, `gemrb.image` and `gemrb.streams`, the last two with `caps: [.Env, .Fs]`, the test dependency `gemrb.testkit.world` with the same `caps`,
+  and `test_caps: [.Process, .Stdio]`.

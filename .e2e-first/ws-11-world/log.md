@@ -10,3 +10,7 @@
 2026-12-28 orchestrator: locked Blood packages fetched; an unfinished Blood file blocks the tests of the whole workspace, so parallel stages work in copies (design.md corrected)
 2026-12-28 stage 1: implemented, 510 of 513 Blood tests with guard, check and lint clean; the 3 red ones (T565, T566) wait for world.txt, so task 2.1 stays open. One test corrected by the orchestrator against AREImporter.cpp:1482 (an area has its name as script name), with its fix. Draws of the constructor of Actor assigned to stage 6
 2026-12-28 orchestrator: test coders of stages 2 and 3 started, each in a copy
+2026-12-28 quota: the 5 hour limit stopped the test coders of stages 0, 2 and 3 in their work; resumed after the reset
+2026-12-28 tests stage 2: 111 tests, 95 of 95 C++ names, 44 of 44 wrong versions caught on a throwaway port; its recommendations taken under the preapproval (T573: 60 ticks give a path without nodes); implementation coder of stage 2 started in the copy
+2026-12-28 tests stage 3: 26 tests, all pass on throwaway stubs, 31 of 31 wrong versions caught; two changes of WorldVectors.h passed to the test coder of stage 0; choices for open points taken as recommended; implementation coder of stage 3 started in the copy
+2026-12-28 stage 2: implemented and merged from its copy; world 130 of 136, other packages 488 of 488 with guard, check clean; the 6 red ones (T565, T566, T572) wait for world.txt, so task 2.2 stays open. The implementation coder found 10 errors of the throwaway port that T572 does not notice; tests for them go to the test coder of stage 2

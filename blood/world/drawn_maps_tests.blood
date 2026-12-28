@@ -1,0 +1,393 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+/// Search maps out of text, and checks of paths on them: the port of gemrb/tests/core/SearchMapBuilder.h.
+/// One character is one tile.
+namespace gemrb.world
+
+const GLYPH_FLOOR: u8 = '.'
+/// Impassable, and hides what is behind it.
+const GLYPH_WALL: u8 = '#'
+/// Impassable, but does not hide anything.
+const GLYPH_BLOCKED: u8 = 'X'
+const GLYPH_TRAVEL: u8 = 'T'
+/// A closed door on floor.
+const GLYPH_DOOR: u8 = 'D'
+const GLYPH_OPAQUE_DOOR: u8 = 'O'
+/// Actors, which stand on floor. The glyph says the size: 1 to 8 for the party, a to h for others.
+const GLYPH_FIRST_PC: u8 = '1'
+const GLYPH_LAST_PC: u8 = '8'
+const GLYPH_FIRST_NPC: u8 = 'a'
+const GLYPH_LAST_NPC: u8 = 'h'
+/// Names of places on floor, at most one of each in a map.
+const GLYPH_START: u8 = 'S'
+const GLYPH_END: u8 = 'E'
+
+// only in the output
+const GLYPH_PC_MARK: u8 = 'P'
+const GLYPH_NPC_MARK: u8 = 'N'
+const GLYPH_PC_ON_TRAVEL: u8 = 'p'
+const GLYPH_NPC_ON_TRAVEL: u8 = 'n'
+/// An actor on terrain that cannot be walked on.
+const GLYPH_BUG: u8 = '!'
+/// A combination of flags without a glyph.
+const GLYPH_UNKNOWN: u8 = '?'
+/// A node that the path finder returned, and a tile between two of them.
+const GLYPH_PATH_WAYPOINT: u8 = '@'
+const GLYPH_PATH_STEP: u8 = '*'
+
+/// A mistake in the test, where C++ reports a failure.
+@derive(Eq, Show)
+struct BadDrawing { why: str }
+
+@derive(Copy)
+struct DrawnActor {
+    tile: gemrb.geom.Tile
+    circle_size: i32
+    /// PathMapFlags.PC or PathMapFlags.NPC
+    mark: u8
+}
+
+struct DrawnMap {
+    terrain: Terrain
+    /// In reading order.
+    actors: Vec<DrawnActor> = []
+    start: Option<gemrb.geom.Tile> = .None
+    end: Option<gemrb.geom.Tile> = .None
+}
+
+fn is_pc_glyph(glyph: u8) -> bool { glyph >= GLYPH_FIRST_PC && glyph <= GLYPH_LAST_PC }
+
+fn is_actor_glyph(glyph: u8) -> bool { is_pc_glyph(glyph) || (glyph >= GLYPH_FIRST_NPC && glyph <= GLYPH_LAST_NPC) }
+
+fn actor_glyph_mark(glyph: u8) -> u8 { if is_pc_glyph(glyph) { PathMapFlags.PC } else { PathMapFlags.NPC } }
+
+fn actor_glyph_size(glyph: u8) -> i32 {
+    (glyph - (if is_pc_glyph(glyph) { GLYPH_FIRST_PC } else { GLYPH_FIRST_NPC })).to_i32() + 1
+}
+
+fn glyph_text(glyph: u8) -> str { std.text.from_utf8_lossy([glyph]) }
+
+fn parse_glyph(glyph: u8) -> u8 fails { BadDrawing } {
+    if glyph == GLYPH_FLOOR || glyph == GLYPH_START || glyph == GLYPH_END || is_actor_glyph(glyph) { return PathMapFlags.PASSABLE }
+    if glyph == GLYPH_WALL { return PathMapFlags.SIDEWALL }
+    if glyph == GLYPH_BLOCKED { return PathMapFlags.IMPASSABLE }
+    if glyph == GLYPH_TRAVEL { return PathMapFlags.PASSABLE | PathMapFlags.TRAVEL }
+    if glyph == GLYPH_DOOR { return PathMapFlags.PASSABLE | PathMapFlags.DOOR_IMPASSABLE }
+    if glyph == GLYPH_OPAQUE_DOOR { return PathMapFlags.PASSABLE | PathMapFlags.DOOR_IMPASSABLE | PathMapFlags.DOOR_OPAQUE }
+    fail BadDrawing { why: "unknown searchmap glyph '${glyph_text(glyph)}'" }
+}
+
+/// The inverse of parse_glyph.
+fn render_glyph(flags: u8) -> u8 {
+    let terrain = flags & PathMapFlags.AREAMASK
+    let actor = flags & PathMapFlags.ACTOR
+    let door = flags & PathMapFlags.DOOR
+    if actor != 0 {
+        if door != 0 || terrain & PathMapFlags.PASSABLE == 0 { return GLYPH_BUG }
+        let travel = terrain & PathMapFlags.TRAVEL != 0
+        if actor == PathMapFlags.PC { return if travel { GLYPH_PC_ON_TRAVEL } else { GLYPH_PC_MARK } }
+        if actor == PathMapFlags.NPC { return if travel { GLYPH_NPC_ON_TRAVEL } else { GLYPH_NPC_MARK } }
+        return GLYPH_BUG
+    }
+    if door & PathMapFlags.DOOR_IMPASSABLE != 0 {
+        return if door & PathMapFlags.DOOR_OPAQUE != 0 { GLYPH_OPAQUE_DOOR } else { GLYPH_DOOR }
+    }
+    if terrain == PathMapFlags.IMPASSABLE { return GLYPH_BLOCKED }
+    if terrain == PathMapFlags.PASSABLE { return GLYPH_FLOOR }
+    if terrain == PathMapFlags.SIDEWALL { return GLYPH_WALL }
+    if terrain == PathMapFlags.PASSABLE | PathMapFlags.TRAVEL { return GLYPH_TRAVEL }
+    GLYPH_UNKNOWN
+}
+
+fn tile_at(x: i32, y: i32) -> gemrb.geom.Tile { gemrb.geom.Tile { x, y } }
+
+/// The middle of a tile.
+fn nav(x: i32, y: i32) -> gemrb.geom.Point { tile_at(x, y).center() }
+
+/// `painted` is false for a live area, which marks its actors itself.
+fn draw_map(rows: [str], painted: bool = true) -> DrawnMap fails { BadDrawing } {
+    let width = if rows.is_empty() { 0 } else { rows[0].len() }
+    let map = DrawnMap { terrain: Terrain.new(gemrb.geom.Size { w: width.to_i32(), h: rows.len().to_i32() }) }
+    for row in rows {
+        if row.len() != width { fail BadDrawing { why: "every map row must be $width characters wide, got $row" } }
+    }
+    for y in 0..rows.len() {
+        for x in 0..width {
+            let glyph = rows[y].byte(x)
+            let tile = tile_at(x.to_i32(), y.to_i32())
+            map.terrain.set_flags(tile, parse_glyph(glyph)?)
+            if is_actor_glyph(glyph) {
+                map.actors.push(DrawnActor { tile, circle_size: actor_glyph_size(glyph), mark: actor_glyph_mark(glyph) })
+            } else if glyph == GLYPH_START {
+                if map.start.is_some() { fail BadDrawing { why: "a map can only carry one start point" } }
+                map.start = .Some(tile)
+            } else if glyph == GLYPH_END {
+                if map.end.is_some() { fail BadDrawing { why: "a map can only carry one end point" } }
+                map.end = .Some(tile)
+            }
+        }
+    }
+    if painted {
+        for actor in map.actors { map.terrain.paint(actor.tile, actor.circle_size, actor.mark) }
+    }
+    map
+}
+
+/// Changes the terrain of one tile, for example to open a door. An actor needs more than its tile.
+fn DrawnMap.set_tile(mut map: DrawnMap, x: i32, y: i32, glyph: u8) fails { BadDrawing } {
+    if is_actor_glyph(glyph) { fail BadDrawing { why: "set_tile cannot place actor '${glyph_text(glyph)}': draw it on the map instead" } }
+    if x < 0 || y < 0 || x >= map.terrain.size.w || y >= map.terrain.size.h { fail BadDrawing { why: "set_tile called outside the map, at ($x,$y)" } }
+    map.terrain.set_flags(tile_at(x, y), parse_glyph(glyph)?)
+}
+
+fn DrawnMap.at(map: DrawnMap, x: i32, y: i32) -> u8 { map.terrain.flags(tile_at(x, y)) }
+
+fn DrawnMap.actor(map: DrawnMap, index: u64) -> DrawnActor fails { BadDrawing } {
+    if index >= map.actors.len() { fail BadDrawing { why: "this map has no actor number $index" } }
+    map.actors[index]
+}
+
+fn DrawnMap.actor_position(map: DrawnMap, index: u64) -> gemrb.geom.Point fails { BadDrawing } { map.actor(index)?.tile.center() }
+
+fn DrawnMap.actor_size(map: DrawnMap, index: u64) -> i32 fails { BadDrawing } { map.actor(index)?.circle_size }
+
+/// Not 0, and the same one every time.
+fn DrawnMap.actor_identity(map: DrawnMap, index: u64) -> ActorId fails { BadDrawing } {
+    let _ = map.actor(index)?
+    ActorId { id: index.to_u32() + 1 }
+}
+
+fn DrawnMap.start_point(map: DrawnMap) -> gemrb.geom.Point fails { BadDrawing } {
+    let .Some(tile) = map.start else { fail BadDrawing { why: "this map has no start point defined" } }
+    tile.center()
+}
+
+fn DrawnMap.end_point(map: DrawnMap) -> gemrb.geom.Point fails { BadDrawing } {
+    let .Some(tile) = map.end else { fail BadDrawing { why: "this map has no end point defined" } }
+    tile.center()
+}
+
+/// The places show only on floor, so that they never hide a state.
+fn DrawnMap.render(map: DrawnMap) -> Vec<Vec<u8>> {
+    let rows: Vec<Vec<u8>> = []
+    for y in 0..map.terrain.size.h {
+        let row: Vec<u8> = []
+        for x in 0..map.terrain.size.w {
+            let glyph = render_glyph(map.at(x, y))
+            if glyph == GLYPH_FLOOR {
+                if map.start == .Some(tile_at(x, y)) { glyph = GLYPH_START }
+                if map.end == .Some(tile_at(x, y)) { glyph = GLYPH_END }
+            }
+            row.push(glyph)
+        }
+        rows.push(row)
+    }
+    rows
+}
+
+/// Both drawings side by side, or .None if they are equal.
+fn compare_rows(got: Vec<Vec<u8>>, want: [str]) -> Option<str> {
+    if got.len() != want.len() { return .Some("expected ${want.len()} rows, the map has ${got.len()}") }
+    let text = "\n"
+    let bad: u64 = 0
+    for y in 0..want.len() {
+        let row = std.text.from_utf8_lossy(got[y])
+        text.push("  ${want[y]}   $row")
+        if row != want[y] {
+            bad += 1
+            text.push("   <-- differs")
+        }
+        text.push("\n")
+    }
+    if bad == 0 { return .None }
+    .Some("searchmap mismatch on $bad rows, expected and actual:$text")
+}
+
+fn DrawnMap.difference(map: DrawnMap, want: [str]) -> Option<str> { compare_rows(map.render(), want) }
+
+/// Like difference, with the path drawn over the terrain.
+fn DrawnMap.path_difference(map: DrawnMap, from: gemrb.geom.Point, path: [PathNode], want: [str]) -> Option<str> {
+    let rows = map.render()
+    let bounds = gemrb.geom.Region.new(0, 0, map.terrain.size.w, map.terrain.size.h)
+    for tile in path_tiles(from, path) {
+        if bounds.contains(gemrb.geom.Point.new(tile.x, tile.y)) { rows[tile.y.to_u64()][tile.x.to_u64()] = GLYPH_PATH_STEP }
+    }
+    for node in path {
+        let tile = node.point.to_tile()
+        if bounds.contains(gemrb.geom.Point.new(tile.x, tile.y)) { rows[tile.y.to_u64()][tile.x.to_u64()] = GLYPH_PATH_WAYPOINT }
+    }
+    compare_rows(rows, want)
+}
+
+/// Like difference, for the tiles that an actor of this size needs to stand at `center`. It is a question and not
+/// a state, so each tile in turn becomes a wall.
+fn DrawnMap.standing_difference(map: DrawnMap, center: gemrb.geom.Tile, circle_size: i32, want: [str]) -> Option<str> {
+    let size = map.terrain.size
+    let floor = Terrain.new(size)
+    for y in 0..size.h {
+        for x in 0..size.w { floor.set_flags(tile_at(x, y), PathMapFlags.PASSABLE) }
+    }
+    let rows: Vec<Vec<u8>> = []
+    for y in 0..size.h {
+        let row: Vec<u8> = []
+        for x in 0..size.w {
+            floor.set_flags(tile_at(x, y), PathMapFlags.SIDEWALL)
+            let seen = floor.blocked_around(center, circle_size) & PathMapFlags.SIDEWALL != 0
+            row.push(if seen { GLYPH_PC_MARK } else { GLYPH_FLOOR })
+            floor.set_flags(tile_at(x, y), PathMapFlags.PASSABLE)
+        }
+        rows.push(row)
+    }
+    compare_rows(rows, want)
+}
+
+/// TestTraversability: the drawn actors in the numbers of actors on each tile. A drawing does not say who can be pushed.
+fn drawn_actors(map: DrawnMap, bumpable: bool = true) -> Traversability {
+    let actors = Traversability.new(map.terrain.size)
+    for actor in map.actors { add_drawn_actor(mut actors, actor.tile.center(), actor.circle_size, bumpable) }
+    actors
+}
+
+/// TestTraversability::AddActor, which leaves out the right and the lower edge. Traversability.add does not.
+fn add_drawn_actor(mut actors: Traversability, position: gemrb.geom.Point, circle_size: i32, bumpable: bool) {
+    let unit = if circle_size < 2 { 3 } else { (circle_size - 1) * 4 }
+    let around = gemrb.geom.Region.new(position.x - unit * 4, position.y - unit * 3, unit * 8, unit * 6)
+    for y in 0..actors.size.h {
+        for x in 0..actors.size.w {
+            let center = nav(x, y)
+            if !around.contains(center) { continue }
+            let d = center.sub(position)
+            let covered = if circle_size < 2 { d.x >= -8 && d.x < 8 && d.y >= -6 && d.y < 6 } else { center.is_within_ellipse(circle_size - 1, position) }
+            if covered { actors.cells[(y * actors.size.w + x).to_u64()] += if bumpable { BUMPABLE_ACTOR } else { SOLID_ACTOR } }
+        }
+    }
+}
+
+fn actors_at(actors: Traversability, p: gemrb.geom.Point) -> u8 { actors.at(p.to_tile()) }
+
+/// A path finder that keeps its buffers from one search to the next, as C++ does.
+struct Search {
+    finder: PathFinder = PathFinder.new()
+    rng: gemrb.rng.Rng = gemrb.rng.Rng.new(570)
+}
+
+/// CallFindPath
+fn Search.path(
+    mut search: Search, map: DrawnMap, actors: Traversability, from: gemrb.geom.Point, to: gemrb.geom.Point, options: PathOptions = .{},
+) -> Vec<PathNode> {
+    search.finder.find_path(map.terrain, actors, from, to, mut search.rng, options)
+}
+
+/// PathDrawnActor
+fn Search.path_of_actor(
+    mut search: Search, map: DrawnMap, actors: Traversability, index: u64, to: gemrb.geom.Point, flags: u32 = PF_SIGHT,
+) -> Vec<PathNode> fails { BadDrawing } {
+    search.path(map, actors, map.actor_position(index)?, to, circle_size: map.actor_size(index)?, flags: flags)
+}
+
+/// Tiles as a minimum distance of find_path.
+fn tiles(count: u32) -> u32 { count * 20 }
+
+fn last_point(path: [PathNode]) -> gemrb.geom.Point { path[path.len() - 1].point }
+
+fn last_tile(path: [PathNode]) -> gemrb.geom.Tile { last_point(path).to_tile() }
+
+/// All tiles that a path crosses, with the first one.
+fn path_tiles(from: gemrb.geom.Point, path: [PathNode]) -> Vec<gemrb.geom.Tile> {
+    let found: Vec<gemrb.geom.Tile> = [from.to_tile()]
+    let at = from
+    for node in path {
+        let walk = TileWalk.between(at, node.point)
+        while walk.next() is .Some(tile) {
+            if found[found.len() - 1] != tile { found.push(tile) }
+        }
+        at = node.point
+    }
+    found
+}
+
+/// PathAvoidsWalls: what is wrong with the path, or .None.
+fn crossed_wall(map: DrawnMap, from: gemrb.geom.Point, path: [PathNode]) -> Option<str> {
+    if path.is_empty() { return .Some("path is empty") }
+    let at = from
+    for node in path {
+        let seen = map.terrain.blocked_on_line(at, node.point, false, 0)
+        if seen & (PathMapFlags.SIDEWALL | PathMapFlags.DOOR_IMPASSABLE) != 0 { return .Some("the leg $at -> ${node.point} crosses a wall") }
+        at = node.point
+    }
+    .None
+}
+
+fn path_length(from: gemrb.geom.Point, path: [PathNode]) -> u32 {
+    let total: u32 = 0
+    let at = from
+    for node in path {
+        total += gemrb.geom.distance(at, node.point)
+        at = node.point
+    }
+    total
+}
+
+/// PathIsSane: what is wrong with the nodes, or .None.
+fn path_flaw(map: DrawnMap, from: gemrb.geom.Point, path: [PathNode], circle_size: i32 = 1) -> Option<str> {
+    if path.is_empty() { return .Some("path is empty") }
+    let at = from
+    for node in path {
+        let step = node.point
+        let tile = step.to_tile()
+        if tile.x < 0 || tile.y < 0 || tile.x >= map.terrain.size.w || tile.y >= map.terrain.size.h { return .Some("the node $step is outside the map") }
+        if step == at { return .Some("the node $step repeats the previous point") }
+        // an actor who can be pushed is no reason against a node
+        if map.terrain.blocked_around(tile, circle_size) & (PathMapFlags.PASSABLE | PathMapFlags.ACTOR) == 0 {
+            return .Some("an actor of size $circle_size does not fit on $tile")
+        }
+        at = step
+    }
+    .None
+}
+
+fn orientations(path: [PathNode]) -> Vec<gemrb.geom.Orientation> { [node.orientation for node in path] }
+
+/// Each node faces in the direction of the leg that ends there.
+fn forward_orientations(from: gemrb.geom.Point, path: [PathNode]) -> Vec<gemrb.geom.Orientation> {
+    let faces: Vec<gemrb.geom.Orientation> = []
+    let at = from
+    for node in path {
+        faces.push(gemrb.geom.Orientation.facing(at, node.point))
+        at = node.point
+    }
+    faces
+}
+
+/// The rule of PF_BACKAWAY: a node nearly on the line between its neighbours faces backwards. The last one never does.
+fn back_away_orientations(from: gemrb.geom.Point, path: [PathNode]) -> Vec<gemrb.geom.Orientation> {
+    let faces = forward_orientations(from, path)
+    for i in 1..path.len() {
+        let step = path[i - 1].point
+        let before = if i > 1 { path[i - 2].point } else { from }
+        let bend = gemrb.geom.area2(step, path[i].point, before)
+        if bend > -300 && bend < 300 { faces[i - 1] = gemrb.geom.Orientation.facing(step, before) }
+    }
+    faces
+}
+
+fn count_back_away_orientations(from: gemrb.geom.Point, path: [PathNode]) -> u64 {
+    let forward = forward_orientations(from, path)
+    let back = back_away_orientations(from, path)
+    let count: u64 = 0
+    for i in 0..forward.len() { if forward[i] != back[i] { count += 1 } }
+    count
+}
+
+/// PathLine of blood/e2e/WorldVectors.h
+fn path_line(path: [PathNode]) -> str {
+    let text = ""
+    for node in path {
+        if !text.is_empty() { text.push(" ") }
+        text.push("${node.point.x},${node.point.y}:${node.orientation.index()}")
+        if node.waypoint { text.push("w") }
+    }
+    if text.is_empty() { "-" } else { text }
+}

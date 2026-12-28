@@ -1,0 +1,104 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+/// What is between two points of an area.
+namespace gemrb.world
+
+/// GridRayCast: the tiles that a straight line crosses, in order and without the first one. Through a corner of four
+/// tiles it goes diagonally.
+@derive(Copy)
+pub struct TileWalk {
+    priv at: gemrb.geom.Tile
+    priv target: gemrb.geom.Tile
+    priv step_x: i32
+    priv step_y: i32
+    /// Negative if the line crosses the next vertical border of tiles before the next horizontal one, in a unit that needs no fractions.
+    priv lead: i64
+    priv lead_x: i64
+    priv lead_y: i64
+}
+
+pub fn TileWalk.between(from: gemrb.geom.Point, to: gemrb.geom.Point) -> TileWalk { new_walk(from, to, 16, 12) }
+
+/// From the middle of a tile to that of another one.
+pub fn TileWalk.between_tiles(from: gemrb.geom.Tile, to: gemrb.geom.Tile) -> TileWalk {
+    new_walk(gemrb.geom.Point.new(2 * from.x + 1, 2 * from.y + 1), gemrb.geom.Point.new(2 * to.x + 1, 2 * to.y + 1), 2, 2)
+}
+
+priv fn new_walk(from: gemrb.geom.Point, to: gemrb.geom.Point, width: i32, height: i32) -> TileWalk {
+    let at = gemrb.geom.Tile { x: from.x / width, y: from.y / height }
+    let across = std.i64.abs(to.x.to_i64() - from.x.to_i64())
+    let down = std.i64.abs(to.y.to_i64() - from.y.to_i64())
+    // to the first border in each direction
+    let inside_x = (from.x - at.x * width).to_i64()
+    let inside_y = (from.y - at.y * height).to_i64()
+    let first_x = if to.x >= from.x { width.to_i64() - inside_x } else { inside_x }
+    let first_y = if to.y >= from.y { height.to_i64() - inside_y } else { inside_y }
+    TileWalk {
+        at, target: gemrb.geom.Tile { x: to.x / width, y: to.y / height },
+        step_x: if to.x >= from.x { 1 } else { -1 }, step_y: if to.y >= from.y { 1 } else { -1 },
+        lead: first_x * down - first_y * across, lead_x: width.to_i64() * down, lead_y: height.to_i64() * across,
+    }
+}
+
+pub fn TileWalk.next(mut walk: TileWalk) -> Option<gemrb.geom.Tile> {
+    let left_x = walk.at.x != walk.target.x
+    let left_y = walk.at.y != walk.target.y
+    if !left_x && !left_y { return .None }
+    let lead = walk.lead
+    if left_x && (!left_y || lead <= 0) {
+        walk.at.x += walk.step_x
+        walk.lead += walk.lead_x
+    }
+    if left_y && (!left_x || lead >= 0) {
+        walk.at.y += walk.step_y
+        walk.lead -= walk.lead_y
+    }
+    .Some(walk.at)
+}
+
+/// IsVisibleLOS. Closed doors hide only if they are opaque.
+pub fn Terrain.can_see(terrain: Terrain, from: gemrb.geom.Point, to: gemrb.geom.Point) -> bool { terrain.sees_along(TileWalk.between(from, to)) }
+
+pub fn Terrain.can_see_tile(terrain: Terrain, from: gemrb.geom.Tile, to: gemrb.geom.Tile) -> bool {
+    terrain.sees_along(TileWalk.between_tiles(from, to))
+}
+
+priv fn Terrain.sees_along(terrain: Terrain, move walk: TileWalk) -> bool {
+    while walk.next() is .Some(tile) {
+        if terrain.blocked(tile) & PathMapFlags.SIDEWALL != 0 { return false }
+    }
+    true
+}
+
+/// IsWalkableTo
+pub fn Terrain.can_walk(terrain: Terrain, from: gemrb.geom.Point, to: gemrb.geom.Point, actors_block: bool, circle_size: i32) -> bool {
+    is_line_walkable(terrain.blocked_on_line(from, to, true, circle_size), actors_block)
+}
+
+/// GetBlockedInLine: the bits of all tiles on the line. With `stop`, an impassable tile makes the line impassable, and
+/// the size counts, unless it is 0.
+pub fn Terrain.blocked_on_line(terrain: Terrain, from: gemrb.geom.Point, to: gemrb.geom.Point, stop: bool, circle_size: i32) -> u8 {
+    terrain.blocked_along(TileWalk.between(from, to), stop, circle_size)
+}
+
+pub fn Terrain.blocked_on_tile_line(terrain: Terrain, from: gemrb.geom.Tile, to: gemrb.geom.Tile, stop: bool, circle_size: i32) -> u8 {
+    terrain.blocked_along(TileWalk.between_tiles(from, to), stop, circle_size)
+}
+
+priv fn Terrain.blocked_along(terrain: Terrain, move walk: TileWalk, stop: bool, circle_size: i32) -> u8 {
+    let seen: u8 = 0
+    while walk.next() is .Some(tile) {
+        let flags = if stop && circle_size != 0 { terrain.blocked_around(tile, circle_size) } else { terrain.blocked(tile) }
+        if stop && flags == PathMapFlags.IMPASSABLE { return PathMapFlags.IMPASSABLE }
+        seen |= flags
+    }
+    blocked_by_all(seen)
+}
+
+/// The bits are those of a whole line, so an actor on it must not hide a wall.
+pub fn is_line_walkable(flags: u8, actors_block: bool) -> bool {
+    if flags & (PathMapFlags.SIDEWALL | PathMapFlags.DOOR_IMPASSABLE) != 0 { return false }
+    flags & (if actors_block { PathMapFlags.PASSABLE } else { PathMapFlags.PASSABLE | PathMapFlags.ACTOR }) != 0
+}

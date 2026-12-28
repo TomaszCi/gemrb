@@ -1,0 +1,835 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace gemrb.world
+
+// The tests with a dot in their names are those of gemrb/tests/core/Test_PathFinder.cpp.
+
+/// The reason of a drawing that is refused.
+fn refusal(rows: [str]) -> str {
+    try { draw_map(rows)?; "" } catch { BadDrawing { why } => why }
+}
+
+test "SearchMapBuilderTest.ParsesTerrainCharacters" {
+    let map = draw_map([
+        "#.XT",
+        "#.DO",
+    ])?
+    assert map.at(0, 0) == PathMapFlags.SIDEWALL
+    assert map.at(1, 0) == PathMapFlags.PASSABLE
+    assert map.at(2, 0) == PathMapFlags.IMPASSABLE
+    assert map.at(3, 0) == PathMapFlags.PASSABLE | PathMapFlags.TRAVEL
+
+    assert map.at(0, 1) == PathMapFlags.SIDEWALL
+    assert map.at(1, 1) == PathMapFlags.PASSABLE
+    assert map.at(2, 1) == PathMapFlags.PASSABLE | PathMapFlags.DOOR_IMPASSABLE
+    assert map.at(3, 1) == PathMapFlags.PASSABLE | PathMapFlags.DOOR_IMPASSABLE | PathMapFlags.DOOR_OPAQUE
+
+    assert map.at(99, 99) == PathMapFlags.IMPASSABLE
+}
+
+test "SearchMapBuilderTest.RejectsMalformedMaps" {
+    assert refusal(["{"]).contains("unknown searchmap glyph '{'")
+    assert refusal([
+        "###",
+        "#.#",
+        "##",
+    ]).contains("every map row must be 3 characters wide")
+}
+
+test "SearchMapBuilderTest.ParsesActorCharacters" {
+    let party = std.bytes.of_str("12345678")
+    let others = std.bytes.of_str("abcdefgh")
+    assert party[0] == GLYPH_FIRST_PC && party[7] == GLYPH_LAST_PC
+    assert others[0] == GLYPH_FIRST_NPC && others[7] == GLYPH_LAST_NPC
+    for i in 0u64..8 {
+        assert is_actor_glyph(party[i]) && is_actor_glyph(others[i])
+        assert actor_glyph_mark(party[i]) == PathMapFlags.PC
+        assert actor_glyph_mark(others[i]) == PathMapFlags.NPC
+        assert actor_glyph_size(party[i]) == i.to_i32() + 1
+        assert actor_glyph_size(others[i]) == i.to_i32() + 1
+        // actors stand on floor
+        assert parse_glyph(party[i])? == PathMapFlags.PASSABLE
+        assert parse_glyph(others[i])? == PathMapFlags.PASSABLE
+    }
+    for glyph in [GLYPH_FLOOR, GLYPH_WALL, GLYPH_DOOR, GLYPH_FIRST_PC - 1, GLYPH_LAST_PC + 1, GLYPH_FIRST_NPC - 1, GLYPH_LAST_NPC + 1] {
+        assert !is_actor_glyph(glyph)
+    }
+}
+
+test "SearchMapBuilderTest.ParsesWaypointGlyphs" {
+    let map = draw_map([
+        "#####",
+        "#S.E#",
+        "#####",
+    ])?
+    assert map.start_point()? == nav(1, 1)
+    assert map.end_point()? == nav(3, 1)
+    assert map.at(1, 1) == PathMapFlags.PASSABLE
+    assert map.at(3, 1) == PathMapFlags.PASSABLE
+    assert parse_glyph(GLYPH_START)? == PathMapFlags.PASSABLE
+    assert parse_glyph(GLYPH_END)? == PathMapFlags.PASSABLE
+    assert map.difference([
+        "#####",
+        "#S.E#",
+        "#####",
+    ]) == .None
+}
+
+test "SearchMapBuilderTest.RealStateWinsOverWaypoints" {
+    // size 2 marks 3 by 3 tiles, and so both places
+    let map = draw_map([
+        "#####",
+        "#S2E#",
+        "#####",
+    ])?
+    assert map.difference([
+        "#####",
+        "#PPP#",
+        "#####",
+    ]) == .None
+    assert map.start_point()? == nav(1, 1)
+    assert map.end_point()? == nav(3, 1)
+}
+
+test "SearchMapBuilderTest.RejectsDuplicateOrMissingWaypoints" {
+    assert refusal([
+        "#####",
+        "#S.S#",
+        "#####",
+    ]).contains("only carry one start point")
+    assert refusal([
+        "#####",
+        "#E.E#",
+        "#####",
+    ]).contains("only carry one end point")
+
+    let empty = draw_map([
+        "###",
+        "#.#",
+        "###",
+    ])?
+    let start = try { empty.start_point()?; "" } catch { BadDrawing { why } => why }
+    let end = try { empty.end_point()?; "" } catch { BadDrawing { why } => why }
+    assert start.contains("no start point defined")
+    assert end.contains("no end point defined")
+}
+
+test "SearchMapBuilderTest.ReadsBackTheDrawnActors" {
+    let map = draw_map([
+        ".................",
+        "..1......c.......",
+        ".................",
+        ".................",
+        ".......4.........",
+        ".................",
+        ".................",
+    ])?
+    assert map.actors.len() == 3
+    assert map.actors[0].tile == tile_at(2, 1)
+    assert map.actors[1].tile == tile_at(9, 1)
+    assert map.actors[2].tile == tile_at(7, 4)
+
+    assert map.actor_position(0)? == nav(2, 1)
+    assert map.actor_position(1)? == nav(9, 1)
+    assert map.actor_position(2)? == nav(7, 4)
+
+    assert map.actor_size(0)? == 1
+    assert map.actor_size(1)? == 3
+    assert map.actor_size(2)? == 4
+
+    assert map.actors[0].mark == PathMapFlags.PC
+    assert map.actors[1].mark == PathMapFlags.NPC
+    assert map.actors[2].mark == PathMapFlags.PC
+
+    let nobody = ActorId { id: 0 }
+    assert map.actor_identity(0)? != nobody
+    assert map.actor_identity(1)? != nobody
+    assert map.actor_identity(2)? != nobody
+    assert map.actor_identity(0)? != map.actor_identity(1)?
+    assert map.actor_identity(1)? != map.actor_identity(2)?
+    assert map.actor_identity(0)? != map.actor_identity(2)?
+    assert map.actor_identity(0)? == map.actor_identity(0)?
+}
+
+test "SearchMapBuilderTest.RejectsOutOfRangeActorIndex" {
+    let map = draw_map([
+        "...",
+        ".1.",
+        "...",
+    ])?
+    assert map.actors.len() == 1
+    let position = try { map.actor_position(1)?; "" } catch { BadDrawing { why } => why }
+    let size = try { map.actor_size(1)?; "" } catch { BadDrawing { why } => why }
+    let identity = try { map.actor_identity(1)?; "" } catch { BadDrawing { why } => why }
+    assert position.contains("no actor number 1")
+    assert size.contains("no actor number 1")
+    assert identity.contains("no actor number 1")
+
+    let empty = draw_map([
+        "...",
+        "...",
+        "...",
+    ])?
+    assert empty.actors.is_empty()
+    let nobody = try { empty.actor_position(0)?; "" } catch { BadDrawing { why } => why }
+    assert nobody.contains("no actor number 0")
+}
+
+test "SearchMapBuilderTest.PaintsActorFootprintsFromGlyphs" {
+    let map = draw_map([
+        "........",
+        "..1..a..",
+        "........",
+    ])?
+    assert map.at(2, 1) == PathMapFlags.PASSABLE | PathMapFlags.PC
+    assert map.at(5, 1) == PathMapFlags.PASSABLE | PathMapFlags.NPC
+    assert map.at(1, 1) == PathMapFlags.PASSABLE
+    assert map.at(3, 1) == PathMapFlags.PASSABLE
+    assert map.at(2, 0) == PathMapFlags.PASSABLE
+    assert map.at(2, 2) == PathMapFlags.PASSABLE
+    assert map.at(4, 1) == PathMapFlags.PASSABLE
+    assert map.at(6, 1) == PathMapFlags.PASSABLE
+
+    let bigger = draw_map([
+        ".......",
+        ".......",
+        "...b...",
+        ".......",
+        ".......",
+    ])?
+    for y in 1i32..=3 {
+        for x in 2i32..=4 { std.test.assert_eq("at ($x,$y)", bigger.at(x, y), PathMapFlags.PASSABLE | PathMapFlags.NPC) }
+    }
+    assert bigger.at(1, 2) == PathMapFlags.PASSABLE
+    assert bigger.at(5, 2) == PathMapFlags.PASSABLE
+    assert bigger.at(3, 0) == PathMapFlags.PASSABLE
+    assert bigger.at(3, 4) == PathMapFlags.PASSABLE
+}
+
+test "SearchMapBuilderTest.DrawsWaypointsApartFromTheStepsBetweenThem" {
+    let map = draw_map([
+        ".......",
+        ".......",
+        ".......",
+        ".......",
+        ".......",
+    ])?
+    let path = [PathNode { point: nav(5, 1), orientation: .E }, PathNode { point: nav(5, 3), orientation: .S }]
+    assert map.path_difference(nav(1, 1), path, [
+        ".......",
+        ".****@.",
+        ".....*.",
+        ".....@.",
+        ".......",
+    ]) == .None
+}
+
+test "SearchMapBuilderTest.RendersFlagsBackToGlyphs" {
+    assert render_glyph(PathMapFlags.PASSABLE) == GLYPH_FLOOR
+    assert render_glyph(PathMapFlags.SIDEWALL) == GLYPH_WALL
+    assert render_glyph(PathMapFlags.IMPASSABLE) == GLYPH_BLOCKED
+    assert render_glyph(PathMapFlags.PASSABLE | PathMapFlags.TRAVEL) == GLYPH_TRAVEL
+    assert render_glyph(PathMapFlags.PASSABLE | PathMapFlags.PC) == GLYPH_PC_MARK
+    assert render_glyph(PathMapFlags.PASSABLE | PathMapFlags.NPC) == GLYPH_NPC_MARK
+    assert render_glyph(PathMapFlags.PASSABLE | PathMapFlags.TRAVEL | PathMapFlags.PC) == GLYPH_PC_ON_TRAVEL
+
+    // an actor where none can be
+    assert render_glyph(PathMapFlags.SIDEWALL | PathMapFlags.PC) == GLYPH_BUG
+    assert render_glyph(PathMapFlags.PC) == GLYPH_BUG
+    assert render_glyph(PathMapFlags.PASSABLE | PathMapFlags.DOOR_IMPASSABLE | PathMapFlags.NPC) == GLYPH_BUG
+}
+
+test "SearchMapBuilderTest.TerrainRoundTrips" {
+    let map = draw_map([
+        "#######",
+        "#..X..#",
+        "#.TTT.#",
+        "#..D..#",
+        "#######",
+    ])?
+    assert map.difference([
+        "#######",
+        "#..X..#",
+        "#.TTT.#",
+        "#..D..#",
+        "#######",
+    ]) == .None
+}
+
+test "TraversabilityTest.DrawnActorsPopulateTheCache" {
+    let map = draw_map([
+        "#######",
+        "#.1.a.#",
+        "#######",
+    ])?
+    assert map.actors.len() == 2
+    assert map.actors[0].mark == PathMapFlags.PC
+    assert map.actors[1].mark == PathMapFlags.NPC
+
+    let bumpable = drawn_actors(map)
+    assert actors_at(bumpable, map.actor_position(0)?) == BUMPABLE_ACTOR
+    assert actors_at(bumpable, map.actor_position(1)?) == BUMPABLE_ACTOR
+    assert actors_at(bumpable, nav(3, 1)) == 0
+
+    let solid = drawn_actors(map, false)
+    assert actors_at(solid, map.actor_position(0)?) == SOLID_ACTOR
+    assert actors_at(solid, map.actor_position(1)?) == SOLID_ACTOR
+}
+
+test "TraversabilityTest.ActorTokensLandOnTheActorsCircle" {
+    let map = draw_map([
+        "#####",
+        "#...#",
+        "#.1.#",
+        "#####",
+    ])?
+    let actors = drawn_actors(map)
+    let place = map.actor_position(0)?
+    assert actors_at(actors, place) == BUMPABLE_ACTOR
+    assert actors_at(actors, nav(1, 1)) == 0
+
+    // a second one who cannot be pushed
+    add_drawn_actor(mut actors, place, 1, false)
+    assert actors_at(actors, place) >= SOLID_ACTOR
+}
+
+test "TraversabilityTest.BumpableActorsBlockOnlyWhenActorsAreBlocking" {
+    // corridors of one tile, so that nobody can walk around the others
+    let corridors: Vec<Vec<str>> = [[
+        "#########",
+        "#S..a..E#",
+        "#########",
+    ], [
+        "#########",
+        "#S.a1a.E#",
+        "#########",
+    ]]
+    let search = Search {}
+    for rows in corridors {
+        let map = draw_map(rows)?
+        let actors = drawn_actors(map)
+        assert actors_at(actors, map.actor_position(0)?) == BUMPABLE_ACTOR
+        let from = map.start_point()?
+        let to = map.end_point()?
+        assert !search.path(map, actors, from, to).is_empty()
+        assert search.path(map, actors, from, to, flags: PF_SIGHT | PF_ACTORS_ARE_BLOCKING).is_empty()
+    }
+}
+
+test "TraversabilityTest.UnbumpableActorAlwaysBlocks" {
+    let map = draw_map([
+        "#########",
+        "#S..a..E#",
+        "#########",
+    ])?
+    let actors = drawn_actors(map, false)
+    let from = map.start_point()?
+    let to = map.end_point()?
+    let search = Search {}
+    assert search.path(map, actors, from, to).is_empty()
+    assert search.path(map, actors, from, to, flags: PF_SIGHT | PF_ACTORS_ARE_BLOCKING).is_empty()
+}
+
+test "TraversabilityTest.ActorIgnoresItsOwnCell" {
+    let map = draw_map([
+        "#########",
+        "#S..a..E#",
+        "#########",
+    ])?
+    let actors = drawn_actors(map, false)
+    let from = map.actor_position(0)?
+    let to = map.end_point()?
+    let search = Search {}
+    let path = search.path_of_actor(map, actors, 0, to, PF_SIGHT | PF_ACTORS_ARE_BLOCKING)?
+    assert !path.is_empty()
+    assert crossed_wall(map, from, path) == .None
+    assert path_flaw(map, from, path) == .None
+
+    // the same tile stops everybody else
+    assert search.path(map, actors, map.start_point()?, to, flags: PF_SIGHT | PF_ACTORS_ARE_BLOCKING).is_empty()
+}
+
+test "TilePropsTest.PaintSearchMapKeepsActorsOffWalls" {
+    let map = draw_map([
+        "#######",
+        "#..X..#",
+        "#..3..#",
+        "#..T..#",
+        "#######",
+    ])?
+    assert map.difference([
+        "#######",
+        "#PPXPP#",
+        "#PPPPP#",
+        "#PPpPP#",
+        "#######",
+    ]) == .None
+}
+
+test "TilePropsTest.PaintSearchMapClearsPreviousActorMark" {
+    let map = draw_map([
+        "#####",
+        "#...#",
+        "#...#",
+        "#####",
+    ])?
+    map.terrain.paint(tile_at(2, 1), 2, PathMapFlags.NPC)
+    assert map.difference([
+        "#####",
+        "#NNN#",
+        "#NNN#",
+        "#####",
+    ]) == .None
+    map.terrain.paint(tile_at(2, 1), 2, PathMapFlags.PC)
+    assert map.difference([
+        "#####",
+        "#PPP#",
+        "#PPP#",
+        "#####",
+    ]) == .None
+    map.terrain.paint(tile_at(2, 1), 2, PathMapFlags.UNMARKED)
+    assert map.difference([
+        "#####",
+        "#...#",
+        "#...#",
+        "#####",
+    ]) == .None
+}
+
+test "TilePropsTest.ActorMarkOnTravelRendersApartFromOneOnPlainFloor" {
+    let npc = draw_map([
+        "#####",
+        "#TbT#",
+        "#####",
+    ])?
+    assert npc.difference([
+        "#####",
+        "#nNn#",
+        "#####",
+    ]) == .None
+    let pc = draw_map([
+        "#####",
+        "#T2T#",
+        "#####",
+    ])?
+    assert pc.difference([
+        "#####",
+        "#pPp#",
+        "#####",
+    ]) == .None
+}
+
+test "TilePropsTest.ClearingAnActorKeepsAnOverlappingNeighbourMarked" {
+    let map = draw_map([
+        "#########",
+        "#.......#",
+        "#..b.b..#",
+        "#.......#",
+        "#########",
+    ])?
+    assert map.difference([
+        "#########",
+        "#.NNNNN.#",
+        "#.NNNNN.#",
+        "#.NNNNN.#",
+        "#########",
+    ]) == .None
+    let marked: Vec<MarkedActor> = []
+    for i in 0..map.actors.len() {
+        let position = map.actor_position(i)?
+        marked.push(MarkedActor { actor: map.actor_identity(i)?, position, tile: position.to_tile(), circle_size: map.actor_size(i)?, is_pc: false })
+    }
+    map.terrain.clear_mark(marked[0], marked)
+    assert map.difference([
+        "#########",
+        "#...NNN.#",
+        "#...NNN.#",
+        "#...NNN.#",
+        "#########",
+    ]) == .None
+}
+
+test "TilePropsTest.FootprintsOfCircleSizeOne" {
+    let map = draw_map([
+        "...",
+        ".1.",
+        "...",
+    ])?
+    let pc = map.actors[0]
+    assert map.difference([
+        "...",
+        ".P.",
+        "...",
+    ]) == .None
+    assert map.standing_difference(pc.tile, pc.circle_size, [
+        "...",
+        ".P.",
+        "...",
+    ]) == .None
+}
+
+test "TilePropsTest.FootprintsOfCircleSizeTwo" {
+    let map = draw_map([
+        ".....",
+        ".....",
+        "..2..",
+        ".....",
+        ".....",
+    ])?
+    let pc = map.actors[0]
+    assert map.difference([
+        ".....",
+        ".PPP.",
+        ".PPP.",
+        ".PPP.",
+        ".....",
+    ]) == .None
+    assert map.standing_difference(pc.tile, pc.circle_size, [
+        ".....",
+        ".....",
+        "..P..",
+        ".....",
+        ".....",
+    ]) == .None
+}
+
+test "TilePropsTest.FootprintsOfCircleSizeThree" {
+    let map = draw_map([
+        ".......",
+        ".......",
+        ".......",
+        "...3...",
+        ".......",
+        ".......",
+        ".......",
+    ])?
+    let pc = map.actors[0]
+    assert map.difference([
+        ".......",
+        "..PPP..",
+        ".PPPPP.",
+        ".PPPPP.",
+        ".PPPPP.",
+        "..PPP..",
+        ".......",
+    ]) == .None
+    assert map.standing_difference(pc.tile, pc.circle_size, [
+        ".......",
+        ".......",
+        "..PPP..",
+        "..PPP..",
+        "..PPP..",
+        ".......",
+        ".......",
+    ]) == .None
+}
+
+test "TilePropsTest.FootprintsOfCircleSizeFour" {
+    let map = draw_map([
+        ".........",
+        ".........",
+        ".........",
+        ".........",
+        "....4....",
+        ".........",
+        ".........",
+        ".........",
+        ".........",
+    ])?
+    let pc = map.actors[0]
+    assert map.difference([
+        ".........",
+        "...PPP...",
+        "..PPPPP..",
+        ".PPPPPPP.",
+        ".PPPPPPP.",
+        ".PPPPPPP.",
+        "..PPPPP..",
+        "...PPP...",
+        ".........",
+    ]) == .None
+    assert map.standing_difference(pc.tile, pc.circle_size, [
+        ".........",
+        ".........",
+        "...PPP...",
+        "..PPPPP..",
+        "..PPPPP..",
+        "..PPPPP..",
+        "...PPP...",
+        ".........",
+        ".........",
+    ]) == .None
+}
+
+test "TilePropsTest.FootprintsOfCircleSizeFive" {
+    let map = draw_map([
+        "...........",
+        "...........",
+        "...........",
+        "...........",
+        "...........",
+        ".....5.....",
+        "...........",
+        "...........",
+        "...........",
+        "...........",
+        "...........",
+    ])?
+    let pc = map.actors[0]
+    assert map.difference([
+        "...........",
+        "...PPPPP...",
+        "..PPPPPPP..",
+        ".PPPPPPPPP.",
+        ".PPPPPPPPP.",
+        ".PPPPPPPPP.",
+        ".PPPPPPPPP.",
+        ".PPPPPPPPP.",
+        "..PPPPPPP..",
+        "...PPPPP...",
+        "...........",
+    ]) == .None
+    assert map.standing_difference(pc.tile, pc.circle_size, [
+        "...........",
+        "...........",
+        "....PPP....",
+        "...PPPPP...",
+        "..PPPPPPP..",
+        "..PPPPPPP..",
+        "..PPPPPPP..",
+        "...PPPPP...",
+        "....PPP....",
+        "...........",
+        "...........",
+    ]) == .None
+}
+
+test "TilePropsTest.FootprintsOfCircleSizeSix" {
+    let map = draw_map([
+        ".............",
+        ".............",
+        ".............",
+        ".............",
+        ".............",
+        ".............",
+        "......6......",
+        ".............",
+        ".............",
+        ".............",
+        ".............",
+        ".............",
+        ".............",
+    ])?
+    let pc = map.actors[0]
+    assert map.difference([
+        ".............",
+        "....PPPPP....",
+        "...PPPPPPP...",
+        "..PPPPPPPPP..",
+        ".PPPPPPPPPPP.",
+        ".PPPPPPPPPPP.",
+        ".PPPPPPPPPPP.",
+        ".PPPPPPPPPPP.",
+        ".PPPPPPPPPPP.",
+        "..PPPPPPPPP..",
+        "...PPPPPPP...",
+        "....PPPPP....",
+        ".............",
+    ]) == .None
+    assert map.standing_difference(pc.tile, pc.circle_size, [
+        ".............",
+        ".............",
+        "....PPPPP....",
+        "...PPPPPPP...",
+        "..PPPPPPPPP..",
+        "..PPPPPPPPP..",
+        "..PPPPPPPPP..",
+        "..PPPPPPPPP..",
+        "..PPPPPPPPP..",
+        "...PPPPPPP...",
+        "....PPPPP....",
+        ".............",
+        ".............",
+    ]) == .None
+}
+
+test "TilePropsTest.FootprintsOfCircleSizeSeven" {
+    let map = draw_map([
+        "...............",
+        "...............",
+        "...............",
+        "...............",
+        "...............",
+        "...............",
+        "...............",
+        ".......7.......",
+        "...............",
+        "...............",
+        "...............",
+        "...............",
+        "...............",
+        "...............",
+        "...............",
+    ])?
+    let pc = map.actors[0]
+    assert map.difference([
+        "...............",
+        ".....PPPPP.....",
+        "...PPPPPPPPP...",
+        "..PPPPPPPPPPP..",
+        "..PPPPPPPPPPP..",
+        ".PPPPPPPPPPPPP.",
+        ".PPPPPPPPPPPPP.",
+        ".PPPPPPPPPPPPP.",
+        ".PPPPPPPPPPPPP.",
+        ".PPPPPPPPPPPPP.",
+        "..PPPPPPPPPPP..",
+        "..PPPPPPPPPPP..",
+        "...PPPPPPPPP...",
+        ".....PPPPP.....",
+        "...............",
+    ]) == .None
+    assert map.standing_difference(pc.tile, pc.circle_size, [
+        "...............",
+        "...............",
+        ".....PPPPP.....",
+        "....PPPPPPP....",
+        "...PPPPPPPPP...",
+        "..PPPPPPPPPPP..",
+        "..PPPPPPPPPPP..",
+        "..PPPPPPPPPPP..",
+        "..PPPPPPPPPPP..",
+        "..PPPPPPPPPPP..",
+        "...PPPPPPPPP...",
+        "....PPPPPPP....",
+        ".....PPPPP.....",
+        "...............",
+        "...............",
+    ]) == .None
+}
+
+test "TilePropsTest.FootprintsOfCircleSizeEight" {
+    let map = draw_map([
+        ".................",
+        ".................",
+        ".................",
+        ".................",
+        ".................",
+        ".................",
+        ".................",
+        ".................",
+        "........8........",
+        ".................",
+        ".................",
+        ".................",
+        ".................",
+        ".................",
+        ".................",
+        ".................",
+        ".................",
+    ])?
+    let pc = map.actors[0]
+    assert map.difference([
+        ".................",
+        "......PPPPP......",
+        "....PPPPPPPPP....",
+        "...PPPPPPPPPPP...",
+        "..PPPPPPPPPPPPP..",
+        "..PPPPPPPPPPPPP..",
+        ".PPPPPPPPPPPPPPP.",
+        ".PPPPPPPPPPPPPPP.",
+        ".PPPPPPPPPPPPPPP.",
+        ".PPPPPPPPPPPPPPP.",
+        ".PPPPPPPPPPPPPPP.",
+        "..PPPPPPPPPPPPP..",
+        "..PPPPPPPPPPPPP..",
+        "...PPPPPPPPPPP...",
+        "....PPPPPPPPP....",
+        "......PPPPP......",
+        ".................",
+    ]) == .None
+    assert map.standing_difference(pc.tile, pc.circle_size, [
+        ".................",
+        ".................",
+        "......PPPPP......",
+        "....PPPPPPPPP....",
+        "...PPPPPPPPPPP...",
+        "...PPPPPPPPPPP...",
+        "..PPPPPPPPPPPPP..",
+        "..PPPPPPPPPPPPP..",
+        "..PPPPPPPPPPPPP..",
+        "..PPPPPPPPPPPPP..",
+        "..PPPPPPPPPPPPP..",
+        "...PPPPPPPPPPP...",
+        "...PPPPPPPPPPP...",
+        "....PPPPPPPPP....",
+        "......PPPPP......",
+        ".................",
+        ".................",
+    ]) == .None
+}
+
+test "T568 outside of the map" {
+    let terrain = Terrain.new(gemrb.geom.Size { w: 2, h: 3 })
+    for i in 0u64..6 {
+        terrain.search[i] = PathMapFlags.PASSABLE
+        terrain.material[i] = 10 + i.to_u8()
+        terrain.height[i] = 51 * i.to_u8()
+        terrain.light[i] = 30 + i.to_u8()
+    }
+    assert terrain.material_at(tile_at(1, 2)) == 15
+    assert terrain.light_at(tile_at(1, 0)) == 31
+    assert terrain.height_at(tile_at(0, 1)) == 102
+    let heights: Vec<i32> = [-7, -5, -2, 1, 4, 7]
+    for i in 0u64..6 { assert terrain.elevation_at(tile_at(i.to_i32() % 2, i.to_i32() / 2)) == heights[i] }
+
+    for tile in [tile_at(-1, 0), tile_at(0, -1), tile_at(2, 0), tile_at(0, 3), tile_at(99, 99)] {
+        assert terrain.flags(tile) == PathMapFlags.IMPASSABLE
+        assert terrain.blocked(tile) == PathMapFlags.IMPASSABLE
+        assert terrain.material_at(tile) == 0
+        assert terrain.height_at(tile) == 128
+        assert terrain.elevation_at(tile) == 0
+        assert terrain.light_at(tile) == 0
+        // changes nothing, also not the tile of another row
+        terrain.set_flags(tile, PathMapFlags.SIDEWALL)
+    }
+    for flags in terrain.search { assert flags == PathMapFlags.PASSABLE }
+}
+
+// the drawn actors leave out the far edge, so this is the only test of Traversability.add without an area
+test "T568 cells of an actor" {
+    let actors = Traversability.new(gemrb.geom.Size { w: 9, h: 9 })
+    let drawn = Traversability.new(actors.size)
+    let sizes: Vec<u64> = []
+    for size in 1i32..=5 {
+        for i in 0..actors.cells.len() {
+            actors.cells[i] = 0
+            drawn.cells[i] = 0
+        }
+        // from the middle of a tile, the ends of the ellipse are the middles of the tiles at the distance size - 1
+        actors.add(nav(4, 4), size, true)
+        add_drawn_actor(mut drawn, nav(4, 4), size, true)
+        let count: u64 = 0
+        for y in 0i32..9 {
+            for x in 0i32..9 {
+                let tile = tile_at(x, y)
+                let far = size > 1 && ((x == 3 + size && y == 4) || (x == 4 && y == 3 + size))
+                std.test.assert_eq("size $size at ($x,$y)", actors.at(tile), if far { BUMPABLE_ACTOR } else { drawn.at(tile) })
+                if actors.at(tile) != 0 { count += 1 }
+            }
+        }
+        sizes.push(count)
+    }
+    // tiles within the distance 1, 2, 3 and 4
+    assert sizes == [1, 5, 13, 29, 49]
+
+    // at the border, and two actors on one tile
+    actors.add(nav(0, 0), 3, false)
+    assert actors.at(tile_at(0, 0)) == SOLID_ACTOR
+    assert actors.at(tile_at(8, 0)) == 0 && actors.at(tile_at(-1, 0)) == 0
+    assert actors.at(tile_at(2, 2)) == BUMPABLE_ACTOR
+    actors.add(nav(4, 4), 2, false)
+    assert actors.at(tile_at(4, 5)) == BUMPABLE_ACTOR + SOLID_ACTOR
+}
