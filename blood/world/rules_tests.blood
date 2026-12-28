@@ -1,0 +1,199 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace gemrb.world
+
+/// All folders of gemrb/unhardcoded with a game. The last two have no gemrb.ini.
+const GAMES: [str; 10] = ["bg1", "bg2", "bg2ee", "bgee", "how", "iwd", "iwd2", "pst", "iwdee", "pstee"]
+
+/// The sources of UseGame in blood/e2e/Vectors.cpp.
+priv fn rules_of(game: str) -> Rules needs { std.Log, std.sys.Fs } fails { std.sys.IoError } {
+    rules_in(["gemrb/unhardcoded/$game", "gemrb/unhardcoded/shared", "gemrb/override/shared", "gemrb/tests/resources/tables"])?
+}
+
+priv fn rules_in(dirs: [str]) -> Rules needs { std.Log, std.sys.Fs } fails { std.sys.IoError } {
+    let manager = gemrb.res.Manager.new()
+    for dir in dirs { manager.add(dir, gemrb.res.Source.cached(dir)?) }
+    provide { gemrb.res.Live(manager) } {
+        let tables = gemrb.formats.Tables.new()
+        Rules.load(mut tables)
+    }
+}
+
+/// The rules of a game that has only these tables.
+priv fn rules_with(files: [(str, str)]) -> Rules needs { std.Log, std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let t = std.r#test.TempDir.with_prefix("gemrb")?
+    defer std.r#test.TempDir.close_quiet(move t)
+    for (name, text) in files { std.sys.Fs.write("${t.path()}/$name", std.bytes.of_str(text))? }
+    rules_in([t.path()])?
+}
+
+priv fn text_of(name: gemrb.strings.ResRef) -> str { if name.is_empty() { "-" } else { name.to_str() ?? "?" } }
+
+priv fn row_text(row: [i32]) -> str { std.text.join(["$number" for number in row], " ") }
+
+test "T566 features of the games" {
+    provide { std.sys.Host, std.Log.Null } {
+        for game in GAMES {
+            let rules = rules_of(game)?
+            assert rules.has(gemrb.ie.GFFlags.RULES_3ED) == (game == "iwd2")
+            assert rules.has(gemrb.ie.GFFlags.REVERSE_DOOR) == (game == "pst")
+            assert rules.has(gemrb.ie.GFFlags.HAS_KAPUTZ) == (game == "pst")
+            assert rules.has(gemrb.ie.GFFlags.PST_STATE_FLAGS) == (game == "pst")
+            assert rules.has(gemrb.ie.GFFlags.HAS_EE_EFFECTS) == (game == "bgee" || game == "bg2ee")
+            assert rules.has(gemrb.ie.GFFlags.START_ACTIVE) == (game == "bg2" || game == "bgee" || game == "bg2ee")
+            // the last two would stop C++, and have no features here
+            assert rules.has(gemrb.ie.GFFlags.REVERSE_TOHIT) == (game != "iwd2" && game != "iwdee" && game != "pstee")
+        }
+    }
+}
+
+test "T566 times of the games" {
+    provide { std.sys.Host, std.Log.Null } {
+        for (game, round, attack, fade, start) in [
+            ("bg1", 6u32, 100u32, 75u32, 2100u32), ("bg2", 6, 100, 150, 0), ("bg2ee", 6, 100, 150, 2100), ("bgee", 6, 100, 150, 2100),
+            ("how", 7, 100, 75, 2100), ("iwd", 7, 100, 75, 2100), ("iwd2", 7, 100, 75, 2100), ("iwdee", 7, 100, 75, 0),
+            ("pst", 5, 50, 75, 0), ("pstee", 5, 50, 75, 0),
+        ] {
+            assert rules_of(game)?.time == TimeRules {
+                round_seconds: round, turn_seconds: round * 10, round_size: round * 15, rounds_per_turn: 10, attack_round_size: attack,
+                hour_seconds: 300, hour_size: 4500, day_seconds: 7200, day_size: 108000, fade_reset: fade, fade_default: 20, start,
+            }
+        }
+    }
+}
+
+test "T566 slots" {
+    provide { std.sys.Host, std.Log.Null } {
+        // the number of a row is in the order of the file, and the rest is under the number that the row names
+        let bg2 = rules_of("bg2")?
+        assert bg2.slots.len() == 39
+        assert bg2.slots[0] == SlotRules { slot: 10, kind: 32, id: 14, tooltip: 12000, effects: 1, flags: 1, background: gemrb.strings.ResRef.new("STONAMUL") }
+        assert bg2.slots[6] == SlotRules { slot: 8, kind: 1, id: 13, tooltip: 11999, effects: 7, flags: 0, background: gemrb.strings.ResRef.new("STONHELM") }
+        assert bg2.slots[18].kind == 0xFFFFFFFF && bg2.slots[10].effects == 2 && bg2.slots[34].effects == 3
+
+        // PST has other pictures for some slots, whose rows keep the marker for an alias
+        let pst = rules_of("pst")?
+        assert pst.slots.len() == 55
+        assert pst.slots[7].id == 5 && pst.slots[7].effects == 1 && pst.slots[7].background == gemrb.strings.ResRef.new("IVPIEARL")
+        assert pst.slots[48] == SlotRules { slot: 1, kind: 1, id: 0, tooltip: 32787, effects: 100, flags: 0, background: gemrb.strings.ResRef.new("IVPIEYER") }
+    }
+}
+
+test "T566 classes, kits, races and skills" {
+    provide { std.sys.Host, std.Log.Null } {
+        let bg2 = rules_of("bg2")?
+        assert bg2.classes.len() == 21
+        let paladin = bg2.classes[6]
+        assert paladin.name == "PALADIN" && text_of(paladin.abilities) == "CLABPA01"
+        assert paladin.turn_level_offset == 5 && paladin.book_type == 1 && paladin.casting_stat == 0 && paladin.spell_type == 0
+        assert bg2.classes[1].no_proficiency_penalty == -4 && bg2.classes[2].no_proficiency_penalty == -2
+        // a bit for each row that is of the class: only the monk, and the sorcerer by its book
+        assert bg2.class_masks.len() == 13 && bg2.class_masks[7] == 1 << 20 && bg2.class_masks[10] == 1 << 19
+        assert bg2.class_masks[8] == 1 << 6 && bg2.class_masks[9] == (1 << 12) | (1 << 18) && bg2.class_masks[0] == 0
+        assert bg2.races.len() == 9 && bg2.races[3] == RaceRules { id: 6, name: "GNOME", favored_class: -1 }
+
+        // the shaman has druid spells, but a bit of its own
+        let bgee = rules_of("bgee")?
+        assert bgee.class_masks[11] == 1 << 21 && bgee.class_masks[6] & (1 << 21) == 0
+
+        // the tables are together in IWD2
+        let iwd2 = rules_of("iwd2")?
+        assert iwd2.classes[3].casting_stat == 39 && iwd2.classes[3].spell_type == 1
+        // the druid has the table of the priests, but not its bit
+        assert iwd2.class_masks[6] == 1 << 4 && iwd2.class_masks[5] == (1 << 3) | (1 << 7) | (1 << 8)
+        assert iwd2.kits.len() == 24
+        let kit = iwd2.kits[4]
+        assert kit.class == 6 && kit.row == 15 && kit.id == 0x10 && kit.name == "MONK_BROKEN_ONES" && text_of(kit.abilities) == "CLABMO01"
+        assert iwd2.skill_stats.len() > 10 && iwd2.skill_stats[1][2] == 0 && iwd2.skill_stats[2][2] == 1
+        assert iwd2.skill_stats[1][1] == gemrb.ie.IE_CHR.to_i32()
+
+        let bg1 = rules_of("bg1")?
+        assert bg1.kits[1].class == 1 && bg1.kits[1].row == 1 && bg1.kits[1].id == 0x40 && bg1.kits[1].name == "ABJURER"
+        assert bg1.skill_stats.is_empty()
+        // PST does not read its races
+        assert rules_of("pst")?.races.is_empty()
+    }
+}
+
+test "T566 opcodes by name" {
+    provide { std.sys.Host, std.Log.Null } {
+        let rules = rules_of("bg2")?
+        assert rules.opcode("ACVsDamageTypeModifier") == .Some(0) && rules.opcode("State:Charmed") == .Some(5)
+        assert rules.opcode("NoSuchEffect") == .None && Rules.new().opcode("State:Charmed") == .None
+    }
+}
+
+test "T566 small tables" {
+    provide { std.sys.Host, std.Log.Null } {
+        let rules = rules_with([
+            ("skilldex.2da", "2DA V1.0\n0\n A B\n9 -15 -10\n18 10 5\n"),
+            ("gametime.2da", "2DA V1.0\n0\n DURATION\nROUND_SECONDS 4\nTURN_SECONDS 30\nSTARTING_TIME 7\n"),
+            ("slottype.2da", "2DA V1.0\n0\n TYPE ID RES TIP EFF FLAGS\n0 1 2 A 3 4 5\n0 6 7 B 8 9 10\n7 1 1 C 1 1 1\n"),
+        ])?
+        // a second row for a slot is an alias, which does not take its effects, and a number that is too high is skipped
+        assert rules.slots[0] == SlotRules { slot: 0, kind: 1, id: 2, tooltip: 3, effects: 4, flags: 5, background: gemrb.strings.ResRef.new("A") }
+        assert rules.slots[1] == SlotRules { slot: 0, kind: 6, id: 7, tooltip: 8, effects: 100, flags: 10, background: gemrb.strings.ResRef.new("B") }
+        assert rules.slots.len() == 3 && rules.slots[2].kind == 0 && rules.slots[2].effects == 100
+        // the first number is the name of the row
+        assert rules.skill_dexterity == [[9, -15, -10], [18, 10, 5]]
+        assert rules.time.round_size == 60 && rules.time.rounds_per_turn == 7 && rules.time.start == 7 && rules.time.fade_default == 0
+    }
+}
+
+test "T566 missing tables" {
+    provide { std.sys.Host, std.Log.Null } {
+        for rules in [Rules.new(), rules_with([])?] {
+            assert rules.time == TimeRules {
+                round_seconds: 0, turn_seconds: 0, round_size: 0, rounds_per_turn: 0, attack_round_size: 0, hour_seconds: 0, hour_size: 0,
+                day_seconds: 0, day_size: 0, fade_reset: 0, fade_default: 20, start: 0,
+            }
+            for flag in 0..gemrb.ie.GFFlags.count { assert !rules.has(flag) }
+            assert !rules.has(gemrb.ie.GFFlags.count)
+            assert rules.slots.is_empty() && rules.classes.is_empty() && rules.kits.is_empty() && rules.races.is_empty()
+            assert rules.skill_stats.is_empty() && rules.skill_dexterity.is_empty()
+        }
+    }
+}
+
+/// Compares the lines of one part of the rules and clears them. A part without lines has no section.
+priv fn compare(mut lines: Vec<str>, section: str) needs { std.sys.Fs, std.test.Asserts } fails { std.sys.IoError, std.Malformed, NotFound } {
+    let v = gemrb.testkit.Vectors.new()
+    for line in lines { v.line(line) }
+    if !lines.is_empty() { v.assert_equal("world.txt", section)? }
+    lines.clear()
+}
+
+test "T566 the rules of C++" {
+    provide { std.sys.Host, std.Log.Null } {
+        for game in GAMES {
+            let rules = rules_of(game)?
+            let lines: Vec<str> = []
+            for flag in 0..gemrb.ie.GFFlags.count { lines.push("$flag ${digit(rules.has(flag))}") }
+            compare(mut lines, "$game features")?
+            let t = rules.time
+            let line = "${t.round_seconds} ${t.turn_seconds} ${t.round_size} ${t.rounds_per_turn} ${t.attack_round_size}"
+            line.push(" ${t.hour_seconds} ${t.hour_size} ${t.day_seconds} ${t.day_size} ${t.fade_reset} ${t.fade_default} ${t.start}")
+            lines.push(line)
+            compare(mut lines, "$game time")?
+            for i in 0..rules.slots.len() {
+                let s = rules.slots[i]
+                lines.push("$i ${s.slot} ${s.kind} ${s.id} ${s.tooltip} ${s.effects} ${s.flags} ${text_of(s.background)}")
+            }
+            compare(mut lines, "$game slots")?
+            for c in rules.classes {
+                lines.push("${c.name} ${text_of(c.abilities)} ${c.turn_level_offset} ${c.book_type} ${c.casting_stat} ${c.spell_type} ${c.no_proficiency_penalty}")
+            }
+            compare(mut lines, "$game classes")?
+            if !rules.classes.is_empty() { for i in 0..rules.class_masks.len() { lines.push("$i ${rules.class_masks[i]}") } }
+            compare(mut lines, "$game class masks")?
+            for k in rules.kits { lines.push("${k.class} ${k.row} ${k.id} ${text_of(k.abilities)} ${k.name}") }
+            compare(mut lines, "$game kits")?
+            for r in rules.races { lines.push("${r.id} ${r.favored_class} ${r.name}") }
+            compare(mut lines, "$game races")?
+            for row in rules.skill_stats { lines.push(row_text(row)) }
+            compare(mut lines, "$game skills")?
+        }
+    }
+}

@@ -47,7 +47,7 @@ World
 
 | Interface | Operations | Used for | Taken by |
 |---|---|---|---|
-| service `Effects`, layer `Effects.Off` | `apply_all(mut world, actor)`, `apply(mut world, effects, target, caster, at)`, `clean_up(mut world, actor)`, `rest_or_dispel` for removal by level | `ApplyAllEffects`, `core->ApplyEffect`, `ApplyEffectQueue`, `Cleanup`, dispelling | WS-12 |
+| service `Effects`, layer `Effects.Off` | `apply_all(mut world, actor)`, `apply(mut world, effects, target, caster, at)`, `clean_up(mut world, actor)` | `ApplyAllEffects`, `core->ApplyEffect`, `ApplyEffectQueue`, `Cleanup`, dispelling | WS-12 |
 | service `Scripts`, layer `Scripts.Off` | `run(mut world, who, slot) -> bool`, `execute(mut world, who, action)`, `compile(text) -> Option<Action>`, `check(mut world, who, trigger) -> bool` | `GameScript::Update`, `ExecuteAction`, `GenerateAction`, triggers of stores | WS-13 |
 | service `GuiRules`, layer `GuiRules.Off` | `can_level_up(world, actor) -> bool`, `apply_feats(mut world, actor)` | `LUCommon.CanLevelUp` and `ApplyFeats`, whose result the world needs at once | WS-15 |
 | list `World.events` of `WorldEvent` | `Message` (text or reference, color, speaker, tokens), `Sound` (name, preset, channel, place), `StopSound`, `Song`, `Refresh` (flags `EF_*`), `Window` (death, reform, load screen, clock, maze), `Pause`, `Fade`, `Viewport`, `Ambients`, `Movie` | `displaymsg`, audio, `SetEventFlag`, `RunFunction` without a result, `GameControl` | WS-10, WS-15, WS-16 |
@@ -166,10 +166,12 @@ change of them to the orchestrator, who applies it between two stages. Tests are
 | 7 | 13 tick | `tick`, `tick_tests`, `vector_sections_tests` | 12 |
 
 Some scenarios need a later stage. The test coder writes them in the stage given here: contents of containers in T588 with 9, creatures of T585, T590, T591 and T597 with 6,
-attacks in T628 with 13. Until then the tasks of the earlier stage list them as open, not as passed. T621 without the actors of `ar0100` is ready with 3, and with them after 6.
+attacks in T628 with 13, the locked door of T563 with 4,
+the demo ticks of T564 and the tick of T561 with 13. Until then the tasks of the earlier stage list them as open, not as passed. T621 without the actors of `ar0100` is ready with 3, and with them after 6.
 
-Each stage ends with a commit. If two stages run at the same time, they share the working copy: `blood test <file>` checks only what it reaches, and the full Blood checks
-run when both are ready.
+Each stage ends with a commit. A file with a name that is missing makes Blood refuse the tests of the whole workspace, also those of other packages (seen in stage 1). So stages
+that run at the same time each work in a copy of the tracked files outside of the repository, and only the orchestrator brings their files back, one stage after the other, each
+with green checks in the repository before the next one. Stage 0 has no Blood code and needs no copy.
 
 ## Risks
 
@@ -218,3 +220,108 @@ xvfb-run -a ctest --test-dir build/blood-check/cpp -E Test_gemrb_core --output-o
 - The script is work of the test coder in stage 0, and is run once with a part that is made to fail and once with a wrong total, to show that it notices both.
 - `blood/check.sh full` runs once, before the branch is reported.
 - A script that measures or checks something takes about a minute, unless a reliable result needs longer. So T629 is a test of its own and not part of each run while working.
+
+## Settled by the tests
+
+### Stage 1
+
+The tests in `blood/world/{world,events,services,effects,rules}_tests.blood` compile only with these names. Everything is `pub` in `gemrb.world`.
+
+**Ids** (`Copy`, `Eq`, `Show`): `ActorId { id: u32 }`, `AreaId { id: u32 }`, `DoorId`, `ContainerId` and `RegionId { area: AreaId, id: u32 }`, and `ScriptableRef` as above.
+
+**`World`**, with the fields `game: Game` and those of the data model. `Self` is left out here:
+
+| Function | Result |
+|---|---|
+| `World.new(move rules: Rules, seed: u64) -> World` | has a game with the id 10001 |
+| `add_area(mut, name: ResRef) -> AreaId`, `add_actor(mut) -> ActorId` | an empty object. The actor is in no area |
+| `add_door`, `add_container`, `add_region` `(mut, area: AreaId, name: VarName) -> DoorId, ContainerId, RegionId fails { NotFound }` | a failure takes no id |
+| `move_actor(mut, actor: ActorId, area: Option<AreaId>) fails { NotFound }` | leaves the old area, and is the last one in the new area |
+| `remove_actor(mut, id: ActorId) -> bool` | also leaves its area, `game.party` and `game.npcs`. False if it is gone already |
+| `remove_area(mut, id: AreaId) -> bool` | actors with a `party_slot` or `IF_FROMGAME` stay, with `core.area` as `.None`. All others go |
+| `actor`, `area`, `door`, `container`, `region` `(id) -> Option<view T>` | |
+| `core(who: ScriptableRef) -> Option<view ScriptCore>`, `find(id: u32) -> Option<ScriptableRef>` | 0 is nobody |
+| `modify_actor(mut, id: ActorId, f: \|mut Actor\| -> ()) -> bool` | false, without a call of `f`, if the actor is gone |
+| `report(mut, move event: WorldEvent)`, `take_events(mut) -> Vec<WorldEvent>` | |
+
+**Objects**
+
+- `ScriptCore`: `id: u32`, `name: VarName`, `area: Option<AreaId>`, `flags: u32`, `position: Point`, `triggers: Vec<TriggerEntry>`, `last: LastObjects`.
+- `TriggerEntry { id: u16, parameter1: u32, parameter2: u32, flags: u32 }` (`Eq`, `Show`). `LastObjects`: `attacker`, `followed`, `target`, `spell_on_me`, all `u32`.
+- A new object has the trigger 0x36 (`trigger_oncreation`), and 0xffffffff as `spell_on_me`. Its flags are `IF_ACTIVE | IF_VISIBLE | IF_NOINT`, those of an actor
+  `IF_VISIBLE | IF_USEDSAVE`, and `IF_ACTIVE` with the feature `START_ACTIVE`. The constants `IF_*` are `u32` with the names of C++.
+- `Actor`: `core`, `base` and `modified: Vec<u32>`, `party_slot: u8` (`InParty`), `effects: EffectList`. `Door`, `Container`, `Region`: `core`.
+- `Area`: `core`, `name: ResRef`, `actors: Vec<ActorId>`, `doors`, `containers`, `regions`, each with `len()`. `Game`: `core`, `party` and `npcs: Vec<ActorId>`.
+
+- The name of an area is also its `core.name`, as `AREImporter` sets it.
+- `add_actor` draws no random numbers and leaves `IF_USEDSAVE` set, as after the constructor of `Scriptable`. The constructor of `Actor` then draws the time of the next comment
+  (0 to 350) and five saving throws, which clears the flag, and fills the hated races 2 to 8 with 0xff. Stage 6 does this in `actor_loader`, directly after `add_actor` and before
+  anything else draws. No other code of the engine calls `add_actor`.
+
+**Events** (`Eq`), in `WorldEvent`:
+
+- `Message(Message { text: MessageText, color: u32 = .., speaker: Option<ScriptableRef> = .None, tokens: Vec<Token> = [] })`. `MessageText` is `Reference(u32)` or `Text(str)`,
+  and `Token` is `{ name: str, value: str }`.
+- `Sound(Sound { name: ResRef, preset: SoundPreset, channel: str, place: Option<Point> = .None })`. `SoundPreset` has `Spatial` and the other presets of C++. The channel is its name in
+  `sndchann.2da`, which `gemrb.audio.Channel.named` takes, so the world does not depend on the package for audio.
+- `Refresh(u32)` with the bits `EF_*`. The tests do not use the other events of the table above yet.
+
+**Services**, each with a layer `Off`:
+
+- `Effects`: `apply_all(mut world: World, actor: ActorId)`, `clean_up` with the same parameters, and
+  `apply(mut world: World, effects: EffectList, target: ActorId, caster: Option<ScriptableRef>, at: Point)`.
+- `Scripts`: `run(mut world: World, who: ScriptableRef, slot: u64) -> bool`, `execute(mut world: World, who: ScriptableRef, action: Action)`, `compile(text: str) -> Option<Action>`,
+  `check(mut world: World, who: ScriptableRef, trigger: Trigger) -> bool`.
+- `GuiRules`: `can_level_up(world: World, actor: ActorId) -> bool`, `apply_feats(mut world: World, actor: ActorId)`.
+- `Action` and `Trigger` have `id: u16` and defaults for all fields.
+
+**`EffectList { effects: Vec<LiveEffect> }`**, `EffectList {}` is empty. `LiveEffect {}` has `effect: gemrb.formats.Effect` and, with defaults, what C++ has only in memory
+(caster, random value, level of the spell, second delay). Parameters are the `u32` of the file. A position in `effects` is `Option<u64>`.
+
+| Function | C++ |
+|---|---|
+| `add(mut, move LiveEffect)`, `add_first(mut, move LiveEffect)` | `AddEffect` |
+| `find_opcode(opcode)`, `find_parameter2(opcode, parameter2)`, `find_parameters(opcode, parameter1, parameter2)`, `find_resource(opcode, ResRef)`, `find_power(opcode, power)`, `find_source(ResRef)`, `find_opcode_from(opcode, ResRef)`, all `-> Option<u64>` | `HasEffect..`: `HasOpcode`, `WithParam`, `WithParamPair` (0 is any first parameter), `WithResource`, `WithPower` (or a higher one), `HasSource`, `WithSource` |
+| `bonus_for_parameter2(opcode, parameter2) -> i32`, `max_parameter1(opcode, positive: bool) -> i32` | `BonusForParam2`, `MaxParam1` |
+| `sum_damage_reduction(opcode, enchantment: u32) -> Option<DamageReduction { remaining: i32, total: i32 }>` | `SumDamageReduction`, whose -1 is `.None` |
+| `is_immune_to_weapon(opcode, enchantment: i32, kind: u32) -> bool`, `has_dispellable() -> bool` | `WeaponImmunity`, `HasAnyDispellableEffect` |
+| `lower_parameter1(mut, opcode, amount: u32) -> bool` | `DecreaseParam1OfEffect` |
+| `lower_parameter3(mut, opcode, amount: u32, parameter2) -> u32` | `DecreaseParam3OfEffect`, gives what is left of the amount |
+| `remove_opcode(opcode)`, `remove_resource(opcode, ResRef)`, `remove_parameter1(opcode, u32)`, `remove_parameter2(opcode, u32)`, `remove_source(ResRef)`, `remove_source_with_timing(ResRef, timing: u8)`, `remove_projectile(u32)` | `RemoveAllEffects..` |
+| `remove_equipping(mut, slot: Option<i32>) -> bool` | `RemoveEquippingEffects`, `.None` is every slot |
+
+Removing sets the timing to 11 and leaves the effect in the list, as in C++.
+
+**`Rules`**
+
+- `Rules.new() -> Rules` has no tables, `Rules.load(mut tables: gemrb.formats.Tables) -> Rules needs { std.Log, gemrb.res.Resources }` reads those of the game.
+- `has(flag: u32) -> bool` takes a `GFFlags.*`, and is false for an unknown one. `opcode(name: str) -> Option<u32>` is from `effects.ids`.
+- `time: TimeRules` (`Eq`, `Show`): `round_seconds`, `turn_seconds`, `round_size`, `rounds_per_turn`, `attack_round_size`, `hour_seconds`, `hour_size`, `day_seconds`, `day_size`,
+  `fade_reset`, `fade_default`, `start`, all `u32`.
+- `slots: Vec<SlotRules>` (`Eq`): `slot`, `kind`, `id`, `tooltip`, `effects`, `flags` as `u32`, `background: ResRef`. 100 as `effects` marks an alias.
+- `classes: Vec<ClassRules>`, one for each row of `clskills.2da`: `name: str`, `abilities: ResRef`, and as `i32` `turn_level_offset`, `book_type`, `casting_stat`, `spell_type`,
+  `no_proficiency_penalty`. `class_masks: Vec<u32>` has 13 entries with a bit for each class.
+- `kits: Vec<KitRules>`: `class`, `row`, `id` as `u32`, `abilities: ResRef`, `name: str`. `races: Vec<RaceRules>` (`Eq`): `id: i32`, `name: str`, `favored_class: i32`.
+- `skill_stats` (`skillsta.2da`) and `skill_dexterity` (`skilldex.2da`), both `Vec<Vec<i32>>`. A row of the second one begins with the number that is its name.
+- Without a table, its list is empty, all times are 0 and `fade_default` is 20. C++ stops there for most tables, so these are the values that its fields have before loading.
+
+**Lines of `world.txt`**
+
+Everything comes from `Inputs` and `Vectors` with 20 lines at first. A `ResRef` that is empty is `-`. Numbers are decimal, and those of effects unsigned unless noted.
+
+- **List of effects.** `pick` in this order: the length 0 to 8, then for each effect opcode 1 to 3, power 0 to 3, parameter 1 -2 to 3, parameters 2, 3 and 4 0 to 2, timing 0 to 13,
+  resistance 0 to 3, resource 0 to 2, source 0 to 2, projectile 0 to 2, slot -1 to 2. The timing is an entry of 0 to 12 and 0x1000, a name one of nothing, `SPWI101` and `SPWI102`.
+- **`[effect questions]`:** `Inputs` 565, 2000 times a list, then opcode 1 to 3, parameter 1 -2 to 3, parameter 2 0 to 2, name 0 to 2, power 0 to 3, enchantment 0 to 3, kind of weapon 0 to 3.
+  The line has the number from 0, the positions from `find_opcode`, `find_parameter2`, `find_parameters`, `find_resource`, `find_power`, `find_source` and `find_opcode_from` (-1 is none),
+  `bonus_for_parameter2`, the positive and the negative `max_parameter1`, the remaining and the total reduction (`-1 0` without one), the immunity and `has_dispellable` as 0 or 1.
+- **`[effect changes]`:** `Inputs` 5650, 500 times a list, then opcode, parameter 1, parameter 2 and name as before, slot -1 to 2, projectile 0 to 2, timing 0 to 15, amount 0 to 3.
+  11 lines for each list, each from a fresh copy: number, change, answer, and `timing:parameter1:parameter3` of each effect. The changes 0 to 10 are `remove_opcode`, `remove_resource`,
+  `remove_parameter1`, `remove_parameter2`, `remove_source`, `remove_source_with_timing`, `remove_equipping` with the slot and with every slot, `remove_projectile`, `lower_parameter1` and
+  `lower_parameter3`. The answer is 0 or 1 for a `bool`, the number for the last one, and `-` for no result.
+- **Rules**, one section per game and part, for the games bg1, bg2, bg2ee, bgee, how, iwd, iwd2, pst, iwdee and pstee with the folders of `UseGame`. A part without lines has no section:
+  - `[<game> features]`: number of the flag, 0 or 1. `[<game> time]`: one line with the fields in the order above.
+  - `[<game> slots]`: row, `slot`, `kind`, `id`, `tooltip`, `effects`, `flags`, `background`.
+  - `[<game> classes]`: `name`, `abilities`, `turn_level_offset`, `book_type`, `casting_stat`, `spell_type`, `no_proficiency_penalty`. `[<game> class masks]`: number, mask.
+  - `[<game> kits]`: `class`, `row`, `id`, `abilities`, `name`. `[<game> races]`: `id`, `favored_class`, `name`. `[<game> skills]`: the rows of `skill_stats`.
+
+**Dependencies** of `blood/world/package.blood` for these tests: `gemrb.formats`, `gemrb.geom`, `gemrb.ie`, `gemrb.res`, `gemrb.strings`, for tests `gemrb.testkit`, and `test_caps: [.Process, .Stdio]`.

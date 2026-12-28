@@ -6,3 +6,7 @@
 2026-12-27 plan: planner wrote ws-11-world (R228 to R264, T560 to T629, D830 on, 14 stages), validated; recommended options and the ACK were approved by the user in advance
 2026-12-27 plan: change ws-11-world written by the planner, validates strictly; R228 to R264, T560 to T629, 13 stages and one batch of vectors; checked by the orchestrator, ACK given in advance by the user
 2026-12-27 orchestrator: test coders of stage 0 (vectors) and stage 1 (model) started
+2026-12-28 tests stage 1: 25 tests for T560 to T566, green on throwaway stubs, 23 of 23 wrong implementations caught; settled under the preapproval: `rest_or_dispel` dropped from `Effects`, door of T563 moves to stage 4, ticks of T561 and T564 to stage 13; implementation coder of stage 1 started
+2026-12-28 orchestrator: locked Blood packages fetched; an unfinished Blood file blocks the tests of the whole workspace, so parallel stages work in copies (design.md corrected)
+2026-12-28 stage 1: implemented, 510 of 513 Blood tests with guard, check and lint clean; the 3 red ones (T565, T566) wait for world.txt, so task 2.1 stays open. One test corrected by the orchestrator against AREImporter.cpp:1482 (an area has its name as script name), with its fix. Draws of the constructor of Actor assigned to stage 6
+2026-12-28 orchestrator: test coders of stages 2 and 3 started, each in a copy

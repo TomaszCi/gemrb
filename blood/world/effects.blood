@@ -1,0 +1,211 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+/// The effects on an object. Effects that end are marked, and leave the list later.
+namespace gemrb.world
+
+const JUST_EXPIRED: u16 = 11
+
+/// Timings from here on are modes of `remove_source_with_timing`.
+const TIMING_MODES: u16 = 12
+
+const WHILE_EQUIPPED: u16 = 2
+const PERMANENT_AFTER_BONUSES: u16 = 9
+
+const CAN_DISPEL: u32 = 1
+
+/// An effect and what is not in its file.
+pub struct LiveEffect {
+    pub effect: gemrb.formats.Effect = gemrb.formats.Effect {}
+    pub caster: u32 = 0
+    pub random_value: u32 = 0
+    pub spell_level: u32 = 0
+    pub second_delay: u32 = 0
+}
+
+pub struct EffectList { pub effects: Vec<LiveEffect> = [] }
+
+/// `remaining` counts only the effects that the weapon does not overcome.
+@derive(Copy, Eq, Show)
+pub struct DamageReduction { pub remaining: i32, pub total: i32 }
+
+/// Only the low byte counts, so effects with FX_DURATION_ABSOLUTE are live too.
+priv fn is_live(e: gemrb.formats.Effect) -> bool {
+    let timing = e.timing & 0xff
+    timing <= 2 || (timing >= 8 && timing <= 10)
+}
+
+priv fn matches(e: gemrb.formats.Effect, opcode: u32) -> bool { e.opcode == opcode && is_live(e) }
+
+priv fn is_equipped(e: gemrb.formats.Effect) -> bool { e.timing == WHILE_EQUIPPED || e.timing == 5 || e.timing == 8 }
+
+pub fn EffectList.add(mut list: EffectList, move effect: LiveEffect) { list.effects.push(effect) }
+
+pub fn EffectList.add_first(mut list: EffectList, move effect: LiveEffect) {
+    let rest = std.mem.replace(mut list.effects, [effect])
+    for other in move rest { list.effects.push(other) }
+}
+
+priv fn EffectList.find(list: EffectList, pred: |gemrb.formats.Effect| -> bool) -> Option<u64> {
+    for i in 0..list.effects.len() { if pred(list.effects[i].effect) { return .Some(i) } }
+    .None
+}
+
+pub fn EffectList.find_opcode(list: EffectList, opcode: u32) -> Option<u64> { list.find { e => matches(e, opcode) } }
+
+pub fn EffectList.find_parameter2(list: EffectList, opcode: u32, parameter2: u32) -> Option<u64> {
+    list.find { e => matches(e, opcode) && e.parameter2 == parameter2 }
+}
+
+/// 0 is any first parameter.
+pub fn EffectList.find_parameters(list: EffectList, opcode: u32, parameter1: u32, parameter2: u32) -> Option<u64> {
+    list.find { e => matches(e, opcode) && e.parameter2 == parameter2 && (parameter1 == 0 || e.parameter1 == parameter1) }
+}
+
+pub fn EffectList.find_resource(list: EffectList, opcode: u32, resource: gemrb.strings.ResRef) -> Option<u64> {
+    list.find { e => matches(e, opcode) && e.resource == resource }
+}
+
+/// An effect of this power or a higher one.
+pub fn EffectList.find_power(list: EffectList, opcode: u32, power: u32) -> Option<u64> {
+    list.find { e => matches(e, opcode) && e.power >= power }
+}
+
+pub fn EffectList.find_source(list: EffectList, source: gemrb.strings.ResRef) -> Option<u64> {
+    list.find { e => is_live(e) && e.source_name == source }
+}
+
+pub fn EffectList.find_opcode_from(list: EffectList, opcode: u32, source: gemrb.strings.ResRef) -> Option<u64> {
+    list.find { e => matches(e, opcode) && e.source_name == source }
+}
+
+@overflow(wrap)
+pub fn EffectList.bonus_for_parameter2(list: EffectList, opcode: u32, parameter2: u32) -> i32 {
+    let sum = 0i32
+    for e in list.effects {
+        if matches(e.effect, opcode) && e.effect.parameter2 == parameter2 { sum += e.effect.parameter1.to_i32() }
+    }
+    sum
+}
+
+/// The highest first parameter above 0, or the lowest one below 0. 0 without one.
+pub fn EffectList.max_parameter1(list: EffectList, opcode: u32, positive: bool) -> i32 {
+    let max = 0i32
+    for e in list.effects {
+        if !matches(e.effect, opcode) { continue }
+        let value = e.effect.parameter1.to_i32()
+        if (positive && value > max) || (!positive && value < max) { max = value }
+    }
+    max
+}
+
+@overflow(wrap)
+pub fn EffectList.sum_damage_reduction(list: EffectList, opcode: u32, enchantment: u32) -> Option<DamageReduction> {
+    let sum = DamageReduction { remaining: 0, total: 0 }
+    let found = false
+    for e in list.effects {
+        if !matches(e.effect, opcode) { continue }
+        found = true
+        let value = e.effect.parameter1.to_i32()
+        if e.effect.parameter2 == 0 || e.effect.parameter2 > enchantment { sum.remaining += value }
+        sum.total += value
+    }
+    if found { .Some(sum) } else { .None }
+}
+
+/// `kind`: the bits of the weapon, which the third and fourth parameter of the effect select.
+pub fn EffectList.is_immune_to_weapon(list: EffectList, opcode: u32, enchantment: i32, kind: u32) -> bool {
+    for e in list.effects {
+        if !matches(e.effect, opcode) { continue }
+        let magic = e.effect.parameter1.to_i32()
+        if (magic == 0 && enchantment != 0) || (magic > 0 && enchantment > magic) { continue }
+        if kind & e.effect.parameter3 == e.effect.parameter4 { return true }
+    }
+    false
+}
+
+/// Also counts effects that are not live, as in C++.
+pub fn EffectList.has_dispellable(list: EffectList) -> bool { list.find { e => e.resistance & CAN_DISPEL != 0 }.is_some() }
+
+/// Lowers all effects at once. False if all were at 0 already.
+pub fn EffectList.lower_parameter1(mut list: EffectList, opcode: u32, amount: u32) -> bool {
+    let found = false
+    for e in mut list.effects {
+        let value = e.effect.parameter1
+        if !matches(e.effect, opcode) || value == 0 { continue }
+        e.effect.parameter1 = if value > amount { value - amount } else { 0 }
+        found = true
+    }
+    found
+}
+
+/// Lowers one effect after the other and gives what is left of the amount.
+pub fn EffectList.lower_parameter3(mut list: EffectList, opcode: u32, amount: u32, parameter2: u32) -> u32 {
+    let left = amount
+    for e in mut list.effects {
+        if !matches(e.effect, opcode) || e.effect.parameter2 != parameter2 { continue }
+        if e.effect.parameter3 > left {
+            e.effect.parameter3 -= left
+            return 0
+        }
+        left -= e.effect.parameter3
+        e.effect.parameter3 = 0
+    }
+    left
+}
+
+priv fn EffectList.expire(mut list: EffectList, pred: |gemrb.formats.Effect| -> bool) -> bool {
+    let removed = false
+    for e in mut list.effects {
+        if pred(e.effect) {
+            e.effect.timing = JUST_EXPIRED
+            removed = true
+        }
+    }
+    removed
+}
+
+pub fn EffectList.remove_opcode(mut list: EffectList, opcode: u32) { let _ = list.expire { e => matches(e, opcode) } }
+
+pub fn EffectList.remove_resource(mut list: EffectList, opcode: u32, resource: gemrb.strings.ResRef) {
+    let _ = list.expire { e => matches(e, opcode) && e.resource == resource }
+}
+
+pub fn EffectList.remove_parameter1(mut list: EffectList, opcode: u32, parameter1: u32) {
+    let _ = list.expire { e => matches(e, opcode) && e.parameter1 == parameter1 }
+}
+
+pub fn EffectList.remove_parameter2(mut list: EffectList, opcode: u32, parameter2: u32) {
+    let _ = list.expire { e => matches(e, opcode) && e.parameter2 == parameter2 }
+}
+
+/// The permanent changes of the spell stay: undoing them applies effects, which WS-12 does.
+pub fn EffectList.remove_source(mut list: EffectList, source: gemrb.strings.ResRef) {
+    let _ = list.expire { e => is_live(e) && e.source_name == source }
+}
+
+/// Removes the effects with this timing, live or not. From 12 on it is a mode instead:
+/// 13 is equipped items only, 14 all but equipped and permanent ones, any other one everything.
+pub fn EffectList.remove_source_with_timing(mut list: EffectList, source: gemrb.strings.ResRef, timing: u8) {
+    let wanted = timing.to_u16()
+    let _ = list.expire { e => e.source_name == source && if wanted < TIMING_MODES {
+        e.timing == wanted
+    } else if wanted == TIMING_MODES + 1 {
+        e.timing == WHILE_EQUIPPED
+    } else if wanted == TIMING_MODES + 2 {
+        e.timing != WHILE_EQUIPPED && e.timing != PERMANENT_AFTER_BONUSES
+    } else {
+        true
+    } }
+}
+
+/// Also removes effects that wait.
+pub fn EffectList.remove_projectile(mut list: EffectList, projectile: u32) {
+    let _ = list.expire { e => e.projectile == projectile }
+}
+
+/// Removes the effects of the item in this slot, or of all items. The bonus spells that they gave stay until stage 10.
+pub fn EffectList.remove_equipping(mut list: EffectList, slot: Option<i32>) -> bool {
+    list.expire { e => is_equipped(e) && (slot.is_none() || slot == .Some(e.slot)) }
+}

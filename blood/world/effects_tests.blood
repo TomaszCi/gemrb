@@ -1,0 +1,224 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace gemrb.world
+
+// The random lists must stay in step with blood/e2e/WorldVectors.h.
+
+const NAMES: [str; 3] = ["", "SPWI101", "spwi102"]
+
+/// FX_DURATION_ABSOLUTE is a flag, whose low byte counts for the questions but not for what is removed with an item.
+const TIMINGS: [u16; 14] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 0x1000]
+
+/// A negative number as its bits.
+priv fn bits(number: i32) -> u32 { (number.to_i64() & 0xFFFFFFFF).to_u32() }
+
+priv fn effect(opcode: u32, timing: u16, parameter1: i32 = 0, parameter2: u32 = 0) -> LiveEffect {
+    LiveEffect { effect: gemrb.formats.Effect { opcode, timing, parameter1: bits(parameter1), parameter2 } }
+}
+
+priv fn timings(list: EffectList) -> Vec<u16> { [e.effect.timing for e in list.effects] }
+
+test "T565 the order of a list" {
+    let list = EffectList {}
+    list.add(effect(1, 1))
+    list.add(effect(2, 1))
+    list.add_first(effect(3, 1))
+    assert [e.effect.opcode for e in list.effects] == [3, 1, 2]
+}
+
+test "T565 effects that are not live do not answer" {
+    for timing in TIMINGS {
+        let list = EffectList {}
+        list.add(effect(5, timing, 3))
+        let live = timing <= 2 || (timing >= 8 && timing <= 10) || timing == 0x1000
+        assert list.find_opcode(5) == (if live { .Some(0) } else { .None })
+        assert list.bonus_for_parameter2(5, 0) == (if live { 3 } else { 0 })
+        list.remove_opcode(5)
+        assert timings(list) == [if live { 11 } else { timing }]
+    }
+}
+
+test "T565 questions to a small list" {
+    let list = EffectList {}
+    list.add(effect(5, 3, 1, 1))
+    list.add(effect(5, 1, 4, 1))
+    list.add(effect(5, 2, -6, 2))
+    list.add(effect(5, 9, 2, 1))
+    list.add(effect(6, 1, 9, 1))
+    list.effects[2].effect.power = 3
+    list.effects[3].effect.resource = gemrb.strings.ResRef.new("SPWI101")
+    list.effects[3].effect.source_name = gemrb.strings.ResRef.new("SPWI102")
+    list.effects[4].effect.source_name = gemrb.strings.ResRef.new("SPWI101")
+
+    assert list.find_opcode(5) == .Some(1) && list.find_opcode(7) == .None
+    assert list.find_parameter2(5, 2) == .Some(2) && list.find_parameter2(5, 3) == .None
+    // 0 is any first parameter
+    assert list.find_parameters(5, 2, 1) == .Some(3) && list.find_parameters(5, 0, 1) == .Some(1) && list.find_parameters(5, 9, 1) == .None
+    assert list.find_resource(5, gemrb.strings.ResRef.new("spwi101")) == .Some(3)
+    // this power or a higher one
+    assert list.find_power(5, 2) == .Some(2) && list.find_power(5, 4) == .None
+    assert list.find_source(gemrb.strings.ResRef.new("SPWI101")) == .Some(4)
+    assert list.find_opcode_from(5, gemrb.strings.ResRef.new("SPWI102")) == .Some(3)
+    assert list.find_opcode_from(5, gemrb.strings.ResRef.new("SPWI101")) == .None
+    assert list.bonus_for_parameter2(5, 1) == 6 && list.bonus_for_parameter2(5, 2) == -6
+    assert list.max_parameter1(5, true) == 4 && list.max_parameter1(5, false) == -6 && list.max_parameter1(6, false) == 0
+    assert !list.has_dispellable()
+    list.effects[0].effect.resistance = 3
+    assert list.has_dispellable()
+}
+
+test "T565 damage reduction and weapons" {
+    let list = EffectList {}
+    assert list.sum_damage_reduction(5, 0) == .None
+    for (amount, enchantment) in [(5i32, 0u32), (10, 1), (15, 3)] { list.add(effect(5, 1, amount, enchantment)) }
+    assert list.sum_damage_reduction(5, 0) == .Some(DamageReduction { remaining: 30, total: 30 })
+    assert list.sum_damage_reduction(5, 1) == .Some(DamageReduction { remaining: 20, total: 30 })
+    assert list.sum_damage_reduction(5, 3) == .Some(DamageReduction { remaining: 5, total: 30 })
+
+    // 0 protects only from weapons without a bonus, a number up to this bonus, and a negative one from all
+    for (magic, first_unsafe) in [(0i32, 1i32), (2, 3), (-1, 9)] {
+        let weapons = EffectList {}
+        weapons.add(effect(6, 1, magic))
+        for enchantment in 0i32..9 { assert weapons.is_immune_to_weapon(6, enchantment, 0) == (enchantment < first_unsafe) }
+    }
+    let kinds = EffectList {}
+    kinds.add(effect(6, 1, -1))
+    kinds.effects[0].effect.parameter3 = 6
+    kinds.effects[0].effect.parameter4 = 2
+    assert kinds.is_immune_to_weapon(6, 1, 2) && kinds.is_immune_to_weapon(6, 1, 3) && !kinds.is_immune_to_weapon(6, 1, 6)
+    assert !kinds.is_immune_to_weapon(7, 1, 2)
+}
+
+priv fn amounts(list: EffectList) -> Vec<u32> { [e.effect.parameter1 for e in list.effects] }
+
+priv fn soaked(list: EffectList) -> Vec<u32> { [e.effect.parameter3 for e in list.effects] }
+
+test "T565 lowering parameters" {
+    let list = EffectList {}
+    for amount in [5i32, 2, 0] { list.add(effect(5, 1, amount)) }
+    // all of them at once
+    assert list.lower_parameter1(5, 3) && amounts(list) == [2, 0, 0]
+    assert list.lower_parameter1(5, 3) && amounts(list) == [0, 0, 0]
+    assert !list.lower_parameter1(5, 3)
+
+    // one after the other, and what is left of the damage comes back
+    let cloak = EffectList {}
+    for amount in [4u32, 3, 6] {
+        cloak.add(effect(5, 1, 0, 1))
+        cloak.effects[cloak.effects.len() - 1].effect.parameter3 = amount
+    }
+    assert cloak.lower_parameter3(5, 5, 1) == 0 && soaked(cloak) == [0, 2, 6]
+    assert cloak.lower_parameter3(5, 10, 2) == 10
+    assert cloak.lower_parameter3(5, 10, 1) == 2 && soaked(cloak) == [0, 0, 0]
+}
+
+test "T565 removed effects are marked and stay in the list" {
+    let list = EffectList {}
+    for (timing, slot, projectile) in [(2u16, 4i32, 0u32), (5, 4, 7), (8, 5, 0), (1, 4, 7), (0x1002, 4, 0)] {
+        list.add(effect(5, timing))
+        list.effects[list.effects.len() - 1].effect.slot = slot
+        list.effects[list.effects.len() - 1].effect.projectile = projectile
+    }
+    let one = list.clone()
+    assert one.remove_equipping(.Some(4)) && timings(one) == [11, 11, 8, 1, 0x1002]
+    assert !one.remove_equipping(.Some(4))
+    let all = list.clone()
+    assert all.remove_equipping(.None) && timings(all) == [11, 11, 11, 1, 0x1002]
+    // also the ones that wait
+    let projectiles = list.clone()
+    projectiles.remove_projectile(7)
+    assert timings(projectiles) == [2, 11, 8, 11, 0x1002]
+}
+
+priv fn name(mut inputs: gemrb.testkit.Inputs) -> gemrb.strings.ResRef { gemrb.strings.ResRef.new(NAMES[inputs.pick(0, 2).to_u64()]) }
+
+priv fn random_list(mut inputs: gemrb.testkit.Inputs) -> EffectList {
+    let list = EffectList {}
+    for _ in 0..inputs.pick(0, 8) {
+        let e = gemrb.formats.Effect {}
+        e.opcode = inputs.pick(1, 3).to_u32()
+        e.power = inputs.pick(0, 3).to_u32()
+        e.parameter1 = bits(inputs.pick(-2, 3))
+        e.parameter2 = inputs.pick(0, 2).to_u32()
+        e.parameter3 = inputs.pick(0, 2).to_u32()
+        e.parameter4 = inputs.pick(0, 2).to_u32()
+        e.timing = TIMINGS[inputs.pick(0, 13).to_u64()]
+        e.resistance = inputs.pick(0, 3).to_u32()
+        e.resource = name(mut inputs)
+        e.source_name = name(mut inputs)
+        e.projectile = inputs.pick(0, 2).to_u32()
+        e.slot = inputs.pick(-1, 2)
+        list.add(LiveEffect { effect: e })
+    }
+    list
+}
+
+priv fn place(index: Option<u64>) -> str { if index is .Some(i) { "$i" } else { "-1" } }
+
+priv fn digit(yes: bool) -> str { if yes { "1" } else { "0" } }
+
+test "T565 questions to random lists" {
+    let v = gemrb.testkit.Vectors.new()
+    let inputs = gemrb.testkit.Inputs.new(565)
+    for i in 0..2000 {
+        let list = random_list(mut inputs)
+        let opcode = inputs.pick(1, 3).to_u32()
+        let parameter1 = bits(inputs.pick(-2, 3))
+        let parameter2 = inputs.pick(0, 2).to_u32()
+        let resource = name(mut inputs)
+        let power = inputs.pick(0, 3).to_u32()
+        let enchantment = inputs.pick(0, 3)
+        let kind = inputs.pick(0, 3).to_u32()
+        let found = [
+            list.find_opcode(opcode), list.find_parameter2(opcode, parameter2), list.find_parameters(opcode, parameter1, parameter2),
+            list.find_resource(opcode, resource), list.find_power(opcode, power), list.find_source(resource), list.find_opcode_from(opcode, resource),
+        ]
+        let line = "$i"
+        for index in found { line.push(" ${place(index)}") }
+        line.push(" ${list.bonus_for_parameter2(opcode, parameter2)} ${list.max_parameter1(opcode, true)} ${list.max_parameter1(opcode, false)}")
+        // C++ gives -1 for no reduction
+        let reduction = list.sum_damage_reduction(opcode, enchantment.to_u32()) ?? DamageReduction { remaining: -1, total: 0 }
+        line.push(" ${reduction.remaining} ${reduction.total}")
+        line.push(" ${digit(list.is_immune_to_weapon(opcode, enchantment, kind))} ${digit(list.has_dispellable())}")
+        v.line(line)
+    }
+    provide { std.sys.SystemFs } { v.assert_equal("world.txt", "effect questions")? }
+}
+
+test "T565 changes of random lists" {
+    let v = gemrb.testkit.Vectors.new()
+    let inputs = gemrb.testkit.Inputs.new(5650)
+    for i in 0..500 {
+        let start = random_list(mut inputs)
+        let opcode = inputs.pick(1, 3).to_u32()
+        let parameter1 = bits(inputs.pick(-2, 3))
+        let parameter2 = inputs.pick(0, 2).to_u32()
+        let resource = name(mut inputs)
+        let slot = inputs.pick(-1, 2)
+        let projectile = inputs.pick(0, 2).to_u32()
+        let timing = inputs.pick(0, 15).to_u8()
+        let amount = inputs.pick(0, 3).to_u32()
+        for change in 0..11 {
+            let list = start.clone()
+            let answer = match change {
+                0 => { list.remove_opcode(opcode); "-" }
+                1 => { list.remove_resource(opcode, resource); "-" }
+                2 => { list.remove_parameter1(opcode, parameter1); "-" }
+                3 => { list.remove_parameter2(opcode, parameter2); "-" }
+                4 => { list.remove_source(resource); "-" }
+                5 => { list.remove_source_with_timing(resource, timing); "-" }
+                6 => digit(list.remove_equipping(.Some(slot))),
+                7 => digit(list.remove_equipping(.None)),
+                8 => { list.remove_projectile(projectile); "-" }
+                9 => digit(list.lower_parameter1(opcode, amount)),
+                _ => "${list.lower_parameter3(opcode, amount, parameter2)}",
+            }
+            let line = "$i $change $answer"
+            for e in list.effects { line.push(" ${e.effect.timing}:${e.effect.parameter1}:${e.effect.parameter3}") }
+            v.line(line)
+        }
+    }
+    provide { std.sys.SystemFs } { v.assert_equal("world.txt", "effect changes")? }
+}
