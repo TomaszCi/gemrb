@@ -1,0 +1,694 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+/// Stats that follow from others, and the refresh of an actor.
+namespace gemrb.world
+
+fn signed_of(v: u32) -> i32 { if v >= 0x80000000 { (v.to_i64() - 0x100000000).to_i32() } else { v.to_i32() } }
+
+/// GetAbilityBonus of IWD2
+fn half_bonus(value: u32) -> i32 { signed_of(value) / 2 - 5 }
+
+/// GEM_PI_*
+const DRUNK_ICON: i8 = 5
+const FATIGUE_ICON: i8 = 39
+
+/// Verbal::Tired
+const TIRED_SOUND: u64 = 7
+
+/// Feat
+const BLIND_FIGHT: u32 = 6
+const STRONG_BACK: u32 = 66
+
+/// IE_RACE of a tiefling in BG2, whose bonus is in no table.
+const TIEFLING: u32 = 153
+
+/// RPD_*
+const DISEASE_SLOW: u32 = 10
+const DISEASE_CONTAGION: u32 = 13
+
+/// trigger_attackedby
+const ATTACKED_BY: u16 = 0x2
+
+const PROCESSED_EFFECTS: u32 = 1
+
+/// BaseAttackBonusDecrement, and that of a monk with the fists.
+const ATTACK_STEP: i32 = 5
+const MONK_ATTACK_STEP: i32 = 3
+
+const HIGHEST_FIST_LEVEL: u32 = 128
+
+/// HasFeat: only the base counts.
+priv fn Actor.has_feat(actor: Actor, feat: u32) -> bool { (base_of(actor, (gemrb.ie.IE_FEATS1 + (feat >> 5)).to_u64()) >> (feat & 31)) & 1 != 0 }
+
+/// Columns of hpconbon.2da.
+const NORMAL_HIT_POINTS: u64 = 0
+const WARRIOR_HIT_POINTS: u64 = 1
+const FATIGUE_BONUS: u64 = 4
+
+/// GetConstitutionBonus, but not for regeneration.
+priv fn World.constitution_bonus(mut world: World, id: ActorId, column: u64) -> i32 needs { std.Log, gemrb.res.Resources } {
+    let .Some(actor) = world.actor(id) else { return 0 }
+    let value = actor.stat(gemrb.ie.IE_CON)
+    if world.rules.has(gemrb.ie.GFFlags.RULES_3ED) { half_bonus(value) } else { world.ability_field("hpconbon", column, value) }
+}
+
+/// GetHpAdjustment
+@overflow(wrap)
+fn World.hit_point_bonus(mut world: World, id: ActorId, levels: i32) -> i32 needs { std.Log, gemrb.res.Resources } {
+    let .Some(actor) = world.actor(id) else { return 0 }
+    let hit_points = signed_of(base_of(actor, HIT_POINTS))
+    let is_dead = base_of(actor, gemrb.ie.IE_STATE_ID.to_u64()) & gemrb.ie._DEAD_STATES != 0
+    // the dead get theirs when their hit points are known
+    if !world.has_player_class(actor) || (is_dead && actor.timers.check_hit_points == 2) { return 0 }
+    if world.is_nameless(actor) {
+        let top = std.num.max(world.class_level(actor, IS_FIGHTER), std.num.max(world.class_level(actor, IS_MAGE), world.class_level(actor, IS_THIEF)))
+        return world.constitution_bonus(id, WARRIOR_HIT_POINTS) * signed_of(top)
+    }
+    let column = if world.is_warrior(actor) { WARRIOR_HIT_POINTS } else { NORMAL_HIT_POINTS }
+    let bonus = world.constitution_bonus(id, column) * levels
+    // C++ means to keep the actor alive, but compares numbers without a sign, so only 0 counts
+    if hit_points + bonus == 0 { levels - hit_points } else { bonus }
+}
+
+/// The sum of all levels and the fist, which come first in pcf_level.
+fn World.refresh_levels(mut world: World, id: ActorId) needs { std.Log, gemrb.res.Resources } {
+    let .Some(actor) = world.actor(id) else { return }
+    let sum: u32 = 0
+    // C++ leaves out the last class
+    for i in 0..CLASS_MASKS - 1 { sum = sum.wrapping_add(world.class_level(actor, i)) }
+    let _ = world.change_base_only(id, gemrb.ie.IE_CLASSLEVELSUM, sum)
+    world.set_up_fist(id)
+}
+
+/// SetupFist
+fn World.set_up_fist(mut world: World, id: ActorId) needs { std.Log, gemrb.res.Resources } {
+    let .Some(actor) = world.actor(id) else { return }
+    if world.rules.slots.is_empty() { return }
+    let slot = world.rules.slots[0].slot.to_u64()
+    if slot >= actor.inventory.slots.len() { return }
+    let monk = world.class_level(actor, IS_MONK)
+    let level = std.num.clamp(if monk != 0 { monk } else { world.xp_level(actor, false) }, 1, HIGHEST_FIST_LEVEL)
+    let kind = signed_of(base_of(actor, world.rules.levels.fist_stat.to_u64()))
+    let old: Option<gemrb.strings.ResRef> = .None
+    if actor.inventory.slots[slot] is .Some(item) { old = .Some(item.item.name) }
+    let is_selected = actor.motion.selected == 1
+    let name = world.tables.fist(kind, signed_of(level), world.rules.has(gemrb.ie.GFFlags.HAS_EE_EFFECTS))
+    if old == .Some(name) { return }
+    let new: Option<InventoryItem> = .None
+    if name.is_empty() {
+        // KillSlot
+        if old.is_none() { return }
+    } else {
+        // ResolveRandomItem looks for the file only in a game with random treasure
+        if find_item(name).is_none() && world.tables.load("randitem", true) is .Some(table) { if !table.field(0, 0).starts_with("*") { return } }
+        new = .Some(world.make_item(gemrb.formats.CarriedItem { name }, 0))
+    }
+    if is_selected { world.report(.Refresh(EF_ACTION)) }
+    let _ = world.modify_actor(id) { mut a => a.inventory.slots[slot] = new.clone() }
+    world.weigh(id)
+}
+
+/// CreateDerivedStats
+pub fn World.create_derived_stats(mut world: World, id: ActorId) needs { std.Log, gemrb.res.Resources } {
+    world.reset_multiclass(id)
+    let .Some(actor) = world.actor(id) else { return }
+    // monsters have higher numbers
+    if base_of(actor, gemrb.ie.IE_CLASS.to_u64()).to_u64() < world.rules.classes.len() {
+        world.refresh_levels(id)
+        let _ = world.modify_actor(id) { mut a => a.level_up_told = false }
+        if world.rules.has(gemrb.ie.GFFlags.RULES_3ED) { world.derive_iwd2(id) } else { world.derive_plain(id) }
+    }
+    world.strengthen(id)
+}
+
+/// The upgrade of the Heart of Fury mode, once for everybody who is not in the party.
+@overflow(wrap)
+priv fn World.strengthen(mut world: World, id: ActorId) {
+    let .Some(actor) = world.actor(id) else { return }
+    let flags = base_of(actor, gemrb.ie.IE_MC_FLAGS.to_u64())
+    if actor.party_slot != 0 || !world.game.hard_mode || flags & (gemrb.ie.MC_HOF_UPGRADED | gemrb.ie.MC_NO_NIGHTMARE_MODS) != 0 { return }
+    let levels = [world.class_level(actor, i) for i in 0..CLASS_MASKS]
+    let is_iwd2 = world.rules.has(gemrb.ie.GFFlags.RULES_3ED)
+    let is_reversed = world.rules.has(gemrb.ie.GFFlags.REVERSE_TOHIT)
+    let _ = world.modify_actor(id) { mut a =>
+        a.base[gemrb.ie.IE_MC_FLAGS.to_u64()] = flags | gemrb.ie.MC_HOF_UPGRADED
+        // our summons get less
+        let (factor, more) = if base_of(a, gemrb.ie.IE_EA.to_u64()) <= gemrb.ie.EA_CONTROLLABLE { (2u32, 20u32) } else { (3u32, 80u32) }
+        for stat in [gemrb.ie.IE_MAXHITPOINTS, gemrb.ie.IE_HITPOINTS] { a.base[stat.to_u64()] = a.base[stat.to_u64()] * factor + more }
+        if is_iwd2 {
+            for stat in [gemrb.ie.IE_CR, gemrb.ie.IE_STR, gemrb.ie.IE_DEX, gemrb.ie.IE_CON, gemrb.ie.IE_INT, gemrb.ie.IE_WIS, gemrb.ie.IE_CHR] {
+                a.base[stat.to_u64()] += 10
+            }
+            for i in 0..CLASS_MASKS { if levels[i] != 0 { a.base[LEVEL_SLOTS[i].to_u64()] += 12 } }
+            a.base[gemrb.ie.IE_SPECFLAGS.to_u64()] |= gemrb.ie.SPECF_DRIVEN
+        } else {
+            a.base[gemrb.ie.IE_NUMBEROFATTACKS.to_u64()] += 2
+            a.to_hit.base = if is_reversed { a.to_hit.base - 5 } else { a.to_hit.base + 5 }
+            a.base[gemrb.ie.IE_TOHIT.to_u64()] = to_bits(a.to_hit.base)
+            a.sum_to_hit()
+            let experience = gemrb.ie.IE_XPVALUE.to_u64()
+            if a.base[experience] != 0 { a.base[experience] = 2 * a.base[experience] + 1000 }
+            for (stat, amount) in [(gemrb.ie.IE_GOLD, 75u32), (gemrb.ie.IE_LEVEL, 12), (gemrb.ie.IE_LEVEL2, 12), (gemrb.ie.IE_LEVEL3, 12)] {
+                if a.base[stat.to_u64()] != 0 { a.base[stat.to_u64()] += amount }
+            }
+            // the saving throws, where less is better
+            for stat in gemrb.ie.IE_SAVEVSDEATH..gemrb.ie.IE_SAVEVSSPELL + 1 { a.base[stat.to_u64()] -= 1 }
+        }
+    }
+}
+
+priv fn World.undead_level(world: World, actor: Actor) -> u32 {
+    let total: u32 = 0
+    for i in 0..CLASS_MASKS {
+        let class = world.rules.levels.ids[i].to_u64()
+        let offset = if world.rules.classes.get_view(class) is .Some(rules) { rules.turn_level_offset } else { 0 }
+        // the first levels of some classes do not count
+        if offset != 0 { total = total.wrapping_add(to_bits(std.num.max(signed_of(world.class_level(actor, i)).wrapping_add(1).wrapping_sub(offset), 0))) }
+    }
+    total
+}
+
+/// CreateDerivedStatsIWD2. A thief has a die more on each odd level.
+priv fn World.derive_iwd2(mut world: World, id: ActorId) {
+    let .Some(actor) = world.actor(id) else { return }
+    let (undead, backstab) = (world.undead_level(actor), world.class_level(actor, IS_THIEF).wrapping_add(1) / 2)
+    let _ = world.modify_actor(id) { mut a =>
+        a.base[gemrb.ie.IE_TURNUNDEADLEVEL.to_u64()] = undead
+        a.base[gemrb.ie.IE_BACKSTABDAMAGEMULTIPLIER.to_u64()] = backstab
+    }
+}
+
+/// CreateDerivedStatsBG
+@overflow(wrap)
+priv fn World.derive_plain(mut world: World, id: ActorId) needs { std.Log, gemrb.res.Resources } {
+    let .Some(actor) = world.actor(id) else { return }
+    let is_barbarian = world.class_level(actor, IS_BARBARIAN) != 0
+    let (undead, paladin, monk) = (world.undead_level(actor), world.class_level(actor, IS_PALADIN), signed_of(world.class_level(actor, IS_MONK)))
+    let is_monk = (world.rules.class_masks[IS_MONK] >> (base_of(actor, gemrb.ie.IE_CLASS.to_u64()) & 31)) & 1 != 0
+    let weapon_slots = world.rules.levels.weapon_slots.get_cloned(world.active_class(actor)) ?? 0
+    let is_swashbuckler = base_of(actor, gemrb.ie.IE_KIT.to_u64()) == KIT_SWASHBUCKLER
+    let backstab = world.class_level(actor, IS_THIEF)
+    if backstab != 0 {
+        if is_swashbuckler {
+            backstab = 1
+        } else {
+            backstab = if world.tables.load("backstab") is .Some(table) { table.uint(0, std.num.min(backstab.to_u64(), table.column_count())) } else { (backstab + 7) / 4 }
+            backstab = std.num.min(backstab, 5)
+        }
+    }
+    let armor = world.tables.misc_rule("DEFAULT_AC") - world.tables.monk_bonus(1, monk, "", "")
+    let missiles = -world.tables.monk_bonus(2, monk, "", "")
+    let _ = world.modify_actor(id) { mut a =>
+        if is_barbarian { a.base[gemrb.ie.IE_DISABLEBACKSTAB.to_u64()] = 1 }
+        a.weapon_slots = weapon_slots
+        if is_monk {
+            a.armor_class.natural = armor
+            a.base[gemrb.ie.IE_ARMORCLASS.to_u64()] = to_bits(armor)
+            a.base[gemrb.ie.IE_ACMISSILEMOD.to_u64()] = to_bits(missiles)
+            a.sum_armor()
+        }
+        a.base[gemrb.ie.IE_TURNUNDEADLEVEL.to_u64()] = undead
+        a.base[gemrb.ie.IE_BACKSTABDAMAGEMULTIPLIER.to_u64()] = backstab
+        a.base[gemrb.ie.IE_LAYONHANDSAMOUNT.to_u64()] = paladin * 2
+    }
+    world.check_quick_weapons(id)
+}
+
+/// ArmorClass::RefreshTotal
+@overflow(wrap)
+priv fn Actor.sum_armor(mut actor: Actor) {
+    let c = actor.armor_class
+    actor.armor_class.total = c.natural + c.deflection + c.armor + c.shield + c.dexterity + c.wisdom + c.generic
+    actor.modified[gemrb.ie.IE_ARMORCLASS.to_u64()] = to_bits(actor.armor_class.total)
+}
+
+/// ToHitStats::RefreshTotal
+@overflow(wrap)
+priv fn Actor.sum_to_hit(mut actor: Actor) {
+    let c = actor.to_hit
+    actor.to_hit.total = c.base + c.proficiency + c.armor + c.shield + c.ability + c.weapon + c.generic + c.effects
+    actor.modified[gemrb.ie.IE_TOHIT.to_u64()] = to_bits(actor.to_hit.total)
+}
+
+/// AddBonusSpells
+fn World.add_bonus_spells(mut world: World, id: ActorId) needs { std.Log, gemrb.res.Resources } {
+    let .Some(actor) = world.actor(id) else { return }
+    let casts: Vec<(u64, u32)> = []
+    if world.rules.has(gemrb.ie.GFFlags.HAS_SPELLLIST) {
+        for i in 0..CLASS_MASKS {
+            if CLASS_BOOKS[i] == NO_BOOK || world.class_level(actor, i) == 0 { continue }
+            let .Some(rules) = world.rules.classes.get_view(world.rules.levels.ids[i].to_u64()) else { continue }
+            if to_bits(rules.casting_stat).to_u64() >= STATS { continue }
+            casts.push((CLASS_BOOKS[i], actor.stat(to_bits(rules.casting_stat))))
+        }
+    } else if world.class_level(actor, IS_CLERIC) != 0 || world.class_level(actor, IS_DRUID) != 0 {
+        casts.push((PRIEST_SPELLS.to_u64(), actor.stat(gemrb.ie.IE_WIS)))
+    }
+    for (book, ability) in casts {
+        let bonus = world.tables.bonus_spells(signed_of(ability), world.rules.levels.highest, world.rules.has(gemrb.ie.GFFlags.RULES_3ED))
+        if bonus.is_empty() || bonus[0] == 0 { continue }
+        let _ = world.modify_actor(id) { mut a =>
+            if book >= a.spellbook.books.len() { return }
+            for i in 0..std.num.min(a.spellbook.books[book].len(), bonus.len()) {
+                let slots = a.spellbook.books[book][i].page.slots_with_bonus
+                // no spells of a level that the actor cannot cast yet
+                if slots != 0 { a.spellbook.books[book][i].page.slots_with_bonus = (slots.to_u32().wrapping_add(to_bits(bonus[i])) & 0xffff).to_u16() }
+            }
+        }
+    }
+}
+
+/// CalculateSpeed: how long an actor needs for a part of a step, or 0 for one who cannot move.
+// shortcut: PST has the speed in the table of the animations and the actors stand still, until stage 11
+@overflow(wrap)
+pub fn World.calculate_speed(mut world: World, id: ActorId) -> i32 needs { std.Log, gemrb.res.Resources } {
+    if world.rules.has(gemrb.ie.GFFlags.RESDATA_INI) { return 0 }
+    let .Some(actor) = world.actor(id) else { return 0 }
+    let rate = signed_of(actor.stat(gemrb.ie.IE_MOVEMENTRATE))
+    // enemies may carry anything
+    let is_free = base_of(actor, gemrb.ie.IE_EA.to_u64()) > gemrb.ie.EA_GOODCUTOFF && !world.rules.has(gemrb.ie.GFFlags.RULES_3ED)
+    let weight = actor.inventory.weight
+    let highest = world.rules.strength_bonus(3, signed_of(actor.stat(gemrb.ie.IE_STR)), signed_of(actor.stat(gemrb.ie.IE_STREXTRA)))
+    let has_strong_back = actor.has_feat(STRONG_BACK)
+    let kit = world.kit_name(actor.stat(gemrb.ie.IE_KIT))
+    if world.tables.load("encmod", true) is .Some(table) { highest = highest * (table.int_named(kit, "ENCUMBRANCE_MOD_PERCENT") + 100) / 100 }
+    if has_strong_back { highest += highest / 2 }
+    if !is_free && weight > highest { rate = if weight <= highest * 2 { rate / 2 } else { 0 } }
+    if rate != 0 { 1500 / rate } else { 0 }
+}
+
+/// GetNumberOfAttacks: twice the attacks of a round. In IWD2 it also sets the chance to hit.
+// shortcut: no second weapon, no rapid shot, and a monk always fights without armor, until stage 9
+@overflow(wrap)
+pub fn World.number_of_attacks(mut world: World, id: ActorId) -> i32 needs { std.Log, gemrb.res.Resources } {
+    let .Some(actor) = world.actor(id) else { return 0 }
+    let monk = world.class_level(actor, IS_MONK)
+    let own = signed_of(actor.stat(gemrb.ie.IE_NUMBEROFATTACKS))
+    let has_fists = actor.inventory.equipped == NO_EQUIPPED
+    if !world.rules.has(gemrb.ie.GFFlags.RULES_3ED) {
+        if !has_fists { return own }
+        let (class, kit) = (world.class_name(world.active_class(actor)), world.kit_name(base_of(actor, gemrb.ie.IE_KIT.to_u64())))
+        return own + world.tables.monk_bonus(0, signed_of(monk), class, kit)
+    }
+    let (bonus, step) = (0i32, ATTACK_STEP)
+    if monk != 0 && has_fists {
+        // only the levels of the monk count
+        bonus = world.attack_bonus(IS_MONK, monk)
+        step = MONK_ATTACK_STEP
+    } else {
+        // with a weapon a monk is as good as a thief
+        for i in 0..CLASS_MASKS { bonus += world.attack_bonus(if i == IS_MONK { IS_THIEF } else { i }, world.class_level(actor, i)) }
+    }
+    let more: i32 = if actor.stat(gemrb.ie.IE_STATE_ID) & gemrb.ie.STATE_HASTED != 0 { 2 } else { 0 }
+    if world.rules.opcode("State:Diseased") is .Some(opcode) {
+        for kind in [DISEASE_SLOW, DISEASE_CONTAGION] { if actor.effects.find_parameter2(opcode, kind).is_some() { more -= 2 } }
+    }
+    let _ = world.modify_actor(id) { mut a =>
+        a.to_hit.base = bonus
+        a.to_hit.decrement = step
+        a.base[gemrb.ie.IE_TOHIT.to_u64()] = to_bits(bonus)
+        a.sum_to_hit()
+    }
+    std.num.max(std.num.min((bonus - 1) / step + 1, 4) * 2, own) + more
+}
+
+/// SetLevelBAB
+priv fn World.attack_bonus(world: World, index: u64, level: u32) -> i32 {
+    if level == 0 { 0 } else { world.rules.levels.attack[index].get_cloned(level.to_u64() - 1) ?? 0 }
+}
+
+/// RefreshEffects: all stats begin with their base again, and the effects change them.
+// shortcut: puppets do not vanish with their master, until WS-12
+// shortcut: a changed sex does not change the animation, and there are no overlays and colors, until stage 11
+pub fn World.refresh_effects(mut world: World, id: ActorId) needs { std.Log, gemrb.res.Resources, Effects, GuiRules } {
+    let .Some(before) = world.actor(id) else { return }
+    let first = before.core.flags & IF_INITIALIZED == 0
+    let is_iwd2 = world.rules.has(gemrb.ie.GFFlags.RULES_3ED)
+    let is_paladin = world.class_level(before, IS_PALADIN) != 0
+    let previous: Vec<u32> = []
+    let _ = world.modify_actor(id) { mut a =>
+        a.reset_stats()
+        previous = a.previous.clone()
+        if is_iwd2 {
+            let more = if is_paladin { half_bonus(a.stat(gemrb.ie.IE_CHR)) } else { 0 }
+            for (stat, ability) in [(gemrb.ie.IE_SAVEWILL, gemrb.ie.IE_WIS), (gemrb.ie.IE_SAVEREFLEX, gemrb.ie.IE_DEX), (gemrb.ie.IE_SAVEFORTITUDE, gemrb.ie.IE_CON)] {
+                a.add_to_stat(stat, half_bonus(a.stat(ability)).wrapping_add(more))
+            }
+        }
+    }
+    Effects.apply_all(mut world, id)
+    let _ = world.modify_actor(id) { mut a => a.previous = [] }
+    world.settle_triggers(id)
+    world.refresh_armor(id)
+    let is_person = if world.actor(id) is .Some(now) { world.has_player_class(now) } else { false }
+    if is_person { world.refresh_person(id) }
+    world.check_hit_points(id, first)
+    let _ = world.modify_actor(id) { mut a => a.hasten() }
+    for i in 0..STATS {
+        let .Some(a) = world.actor(id) else { return }
+        let value = a.modified[i]
+        if first || value != previous[i] { world.react(id, i.to_u32(), previous[i], value) }
+    }
+    world.add_bonus_spells(id)
+    let .Some(after) = world.actor(id) else { return }
+    let is_barbarian = is_iwd2 && world.class_level(after, IS_BARBARIAN) != 0
+    let is_immobile = world.is_immobile(after)
+    let ticks = world.game.core.ticks
+    let has_new_icons = false
+    let _ = world.modify_actor(id) { mut a =>
+        if is_barbarian { a.add_to_stat(gemrb.ie.IE_MOVEMENTRATE, 1) }
+        if a.personal is .Some(personal) {
+            let icons = personal.icons
+            has_new_icons = icons != a.previous_icons
+            a.previous_icons = icons
+        }
+        if is_immobile { a.motion.step_start = ticks }
+    }
+    if has_new_icons { world.report(.Refresh(EF_PORTRAIT)) }
+}
+
+/// ResetStats
+priv fn Actor.reset_stats(mut actor: Actor) {
+    let first = actor.core.flags & IF_INITIALIZED == 0
+    actor.core.flags |= IF_INITIALIZED
+    // ClearBonus
+    for book in mut actor.spellbook.books { for level in mut book { level.page.slots_with_bonus = level.page.slots } }
+    actor.bard_song = gemrb.strings.ResRef.new("")
+    actor.immune_projectiles = []
+    actor.modify_personal() { mut p => p.icons = [PortraitIcon {}; 12] }
+    actor.spell_states = Vec.filled(actor.spell_states.len(), 0)
+    actor.armor_class = ArmorClass { natural: actor.armor_class.natural }
+    actor.sum_armor()
+    actor.to_hit = ToHit { base: actor.to_hit.base, decrement: actor.to_hit.decrement }
+    actor.sum_to_hit()
+    actor.previous = if first { actor.base.clone() } else { actor.modified.clone() }
+    actor.modified = actor.base.clone()
+}
+
+/// Somebody who is charmed remembers who he is when the friends of the charmer hurt him.
+priv fn World.settle_triggers(mut world: World, id: ActorId) needs { std.Log, gemrb.res.Resources, Effects, GuiRules } {
+    let .Some(actor) = world.actor(id) else { return }
+    let attacks = [trigger.id for trigger in actor.core.triggers if trigger.id == ATTACKED_BY].len()
+    let attacker = ActorId { id: actor.core.last.attacker }
+    let _ = world.modify_actor(id) { mut a => for trigger in mut a.core.triggers { trigger.flags |= PROCESSED_EFFECTS } }
+    let .Some(opcode) = world.rules.opcode("State:Charmed") else { return }
+    for _ in 0..attacks {
+        let .Some(other) = world.actor(attacker) else { return }
+        let side = other.stat(gemrb.ie.IE_EA)
+        let .Some(charmed) = world.actor(id) else { return }
+        let own = charmed.stat(gemrb.ie.IE_EA)
+        let new = if own == gemrb.ie.EA_CHARMED && side <= gemrb.ie.EA_GOODCUTOFF {
+            gemrb.ie.EA_ENEMY
+        } else if own == gemrb.ie.EA_CHARMEDPC && side >= gemrb.ie.EA_EVILCUTOFF {
+            gemrb.ie.EA_PC
+        } else {
+            continue
+        }
+        // only the plain charm
+        let place = charmed.effects.find_parameter2(opcode, 1)
+        if place.is_none() { place = charmed.effects.find_parameter2(opcode, 1001) }
+        let .Some(index) = place else { continue }
+        let _ = world.change_stat(id, gemrb.ie.IE_EA, new, true)
+        let _ = world.modify_actor(id) { mut a => let _ = a.effects.effects.try_remove(index) }
+    }
+}
+
+/// GetWisdomAC and GetDexterityAC
+// shortcut: no armor that limits these bonuses, until stage 9
+priv fn World.refresh_armor(mut world: World, id: ActorId) needs { std.Log, gemrb.res.Resources } {
+    let .Some(actor) = world.actor(id) else { return }
+    let is_iwd2 = world.rules.has(gemrb.ie.GFFlags.RULES_3ED)
+    let dexterity = actor.stat(gemrb.ie.IE_DEX)
+    let wisdom = if is_iwd2 && actor.stat(gemrb.ie.IE_LEVELMONK) != 0 { half_bonus(actor.stat(gemrb.ie.IE_WIS)) } else { 0 }
+    let is_blind = actor.stat(gemrb.ie.IE_STATE_ID) & gemrb.ie.STATE_BLIND != 0 && !actor.has_feat(BLIND_FIGHT)
+    let bonus = if !is_iwd2 { world.ability_field("dexmod", 2, dexterity) } else if is_blind { 0 } else { half_bonus(dexterity) }
+    let _ = world.modify_actor(id) { mut a =>
+        a.armor_class.wisdom = wisdom
+        a.armor_class.dexterity = bonus
+        a.sum_armor()
+    }
+}
+
+/// Haste comes after all else that changes the number of attacks.
+@overflow(wrap)
+priv fn Actor.hasten(mut actor: Actor) {
+    if actor.stat(gemrb.ie.IE_STATE_ID) & gemrb.ie.STATE_HASTED == 0 { return }
+    let attacks = signed_of(actor.stat(gemrb.ie.IE_NUMBEROFATTACKS))
+    let more = match signed_of(actor.stat(gemrb.ie.IE_IMPROVEDHASTE)) {
+        1 => attacks,
+        // an attack more, but no half one
+        0 => 2 - attacks % 2,
+        -1 => if attacks % 2 != 0 { 1 } else { 0 },
+        _ => 0,
+    }
+    actor.add_to_stat(gemrb.ie.IE_NUMBEROFATTACKS, more)
+}
+
+/// EnableState
+priv fn Actor.show_icon(mut actor: Actor, state: i8) {
+    actor.modify_personal() { mut p =>
+        if (p.icons.find_index { icon => icon.state == -1 || icon.state == state }) is .Some(i) { p.icons[i] = PortraitIcon { enabled: true, state } }
+    }
+}
+
+/// DisableState: an effect may have shown it.
+priv fn Actor.hide_icon(mut actor: Actor, state: i8) {
+    actor.modify_personal() { mut p => if (p.icons.find_index { icon => icon.state == state }) is .Some(i) { p.icons[i].enabled = false } }
+}
+
+/// The hit points wait for the bonus of the constitution, which is known only now.
+priv fn World.check_hit_points(mut world: World, id: ActorId, first: bool) needs { std.Log, gemrb.res.Resources, Effects, GuiRules } {
+    let .Some(actor) = world.actor(id) else { return }
+    let now = world.game.time
+    let timers = actor.timers
+    if first && timers.check_hit_points == 2 {
+        let _ = world.modify_actor(id) { mut a => a.timers.check_hit_points_time = now }
+    } else if timers.check_hit_points != 0 && timers.check_hit_points_time != now {
+        let is_dead = base_of(actor, gemrb.ie.IE_STATE_ID.to_u64()) & gemrb.ie.STATE_DEAD != 0
+        let hit_points = base_of(actor, HIT_POINTS)
+        // only new characters do not have the bonus in their hit points yet
+        if now <= world.rules.time.start.wrapping_mul(TICKS_PER_SECOND).wrapping_add(1) { hit_points = hit_points.wrapping_add(to_bits(timers.last_constitution_bonus)) }
+        let _ = world.modify_actor(id) { mut a => a.timers.check_hit_points = 0 }
+        if !is_dead { world.react(id, gemrb.ie.IE_HITPOINTS, 0, hit_points) }
+    }
+}
+
+/// RefreshPCStats, for all with a class of players.
+// shortcut: the proficiency with a weapon gives no attacks, until stage 9
+// shortcut: no text over the head of somebody who heals, until WS-16
+priv fn World.refresh_person(mut world: World, id: ActorId) needs { std.Log, gemrb.res.Resources, Effects, GuiRules } {
+    world.refresh_hit_points(id)
+    let (luck, morale) = world.refresh_intoxication(id)
+    world.recover_morale(id, morale)
+    let lore = world.lore_bonus(id)
+    let _ = world.modify_actor(id) { mut a => a.add_to_stat(gemrb.ie.IE_LORE, lore) }
+    world.refresh_fatigue(id)
+    let level = world.difficulty()
+    luck = luck.wrapping_add(world.tables.difficulty_mod(LUCK_MOD, level))
+    let _ = world.modify_actor(id) { mut a => a.add_to_stat(gemrb.ie.IE_LUCK, luck) }
+    let rate = to_bits(world.regeneration_time(id))
+    if rate != 0 && world.game.time % rate == 0 { let _ = world.adjust_base(id, gemrb.ie.IE_HITPOINTS, 1, .Add) }
+    world.refresh_skills(id)
+}
+
+/// Gives what the drinks do to the luck and to the morale.
+priv fn World.refresh_intoxication(mut world: World, id: ActorId) -> (i32, i32) needs { std.Log, gemrb.res.Resources } {
+    let .Some(actor) = world.actor(id) else { return (0, 0) }
+    let constitution = "${actor.stat(gemrb.ie.IE_CON)}"
+    let value = base_of(actor, gemrb.ie.IE_INTOXICATION.to_u64())
+    if value != 0 && world.tables.load("intoxcon", true) is .Some(table) {
+        let rate = std.num.min(table.int_named(constitution, "RECOVERY_RATE"), 100)
+        if rate > 0 && world.game.time % (TICKS_PER_SECOND * rate.to_u32()) == 0 { value -= 1 }
+    }
+    let (luck, morale) = (0i32, 0i32)
+    if value != 0 && world.tables.load("intoxmod", true) is .Some(table) {
+        luck = table.int_named("$value", "LUCK")
+        morale = table.int_named("$value", "MORALE")
+    }
+    let _ = world.modify_actor(id) { mut a =>
+        a.base[gemrb.ie.IE_INTOXICATION.to_u64()] = value
+        if value >= 50 { a.show_icon(DRUNK_ICON) } else { a.hide_icon(DRUNK_ICON) }
+    }
+    (luck, morale)
+}
+
+/// The morale goes back to 10. `bonus`: from the drinks.
+priv fn World.recover_morale(mut world: World, id: ActorId, bonus: i32) needs { std.Log, gemrb.res.Resources, Effects, GuiRules } {
+    let .Some(actor) = world.actor(id) else { return }
+    let time = actor.stat(gemrb.ie.IE_MORALERECOVERYTIME)
+    let morale = signed_of(base_of(actor, gemrb.ie.IE_MORALE.to_u64()))
+    if time == 0 {
+        let _ = world.change_base(id, gemrb.ie.IE_MORALE, 10)
+    } else if world.shows_morale(actor) && world.game.time % time == 0 {
+        if morale < 10 {
+            let _ = world.adjust_base(id, gemrb.ie.IE_MORALE, to_bits(bonus.wrapping_add(1)), .Add)
+        } else if morale > bonus.wrapping_add(10) {
+            let _ = world.change_base(id, gemrb.ie.IE_MORALE, to_bits(morale - 1))
+        }
+    }
+}
+
+/// ShouldModifyMorale
+fn World.shows_morale(world: World, actor: Actor) -> bool {
+    let is_ours = actor.stat(gemrb.ie.IE_EA) == gemrb.ie.EA_PC
+    // PST uses it like the reputation
+    if world.rules.has(gemrb.ie.GFFlags.PST_STATE_FLAGS) { return !is_ours }
+    !world.game.hard_mode || (is_ours && actor.stat(gemrb.ie.IE_SPECFLAGS) & gemrb.ie.SPECF_DRIVEN == 0)
+}
+
+/// The skills of a thief change with the race and the dexterity, by the columns of skillrac.2da and skilldex.2da.
+priv fn World.refresh_skills(mut world: World, id: ActorId) {
+    let .Some(actor) = world.actor(id) else { return }
+    let is_iwd2 = world.rules.has(gemrb.ie.GFFlags.RULES_3ED)
+    let skills = [(gemrb.ie.IE_PICKPOCKET, 1u64), (gemrb.ie.IE_LOCKPICKING, 2), (gemrb.ie.IE_STEALTH, 4), (gemrb.ie.IE_HIDEINSHADOWS, 5)].to_vec()
+    // IWD2 has others for these
+    if !is_iwd2 { for skill in [(gemrb.ie.IE_TRAPS, 3u64), (gemrb.ie.IE_DETECTILLUSIONS, 6), (gemrb.ie.IE_SETTRAPS, 7)] { skills.push(skill) } }
+    let changes = [(stat, world.skill_bonus(actor, column)) for (stat, column) in skills]
+    if !is_iwd2 && actor.stat(gemrb.ie.IE_RACE) == TIEFLING { changes.push((gemrb.ie.IE_PICKPOCKET, 20)) }
+    let healing = world.class_level(actor, IS_PALADIN)
+    let charisma = half_bonus(actor.stat(gemrb.ie.IE_CHR))
+    if charisma > 1 { healing = healing.wrapping_mul(to_bits(charisma)) }
+    let _ = world.modify_actor(id) { mut a =>
+        for (stat, bonus) in changes { a.add_to_stat(stat, bonus) }
+        if is_iwd2 {
+            a.base[gemrb.ie.IE_LAYONHANDSAMOUNT.to_u64()] = healing
+            a.modified[gemrb.ie.IE_LAYONHANDSAMOUNT.to_u64()] = healing
+        }
+    }
+}
+
+/// GetSkillBonus
+priv fn World.skill_bonus(world: World, actor: Actor, column: u64) -> i32 {
+    if world.rules.skill_dexterity.is_empty() { return 0 }
+    field_of(world.rules.levels.skill_races, world.race_of(actor), column)
+        .wrapping_add(field_of(world.rules.skill_dexterity, actor.stat(gemrb.ie.IE_DEX), column))
+}
+
+/// The first field of a row is what it is for.
+priv fn field_of(rows: Vec<Vec<i32>>, key: u32, column: u64) -> i32 {
+    for row in rows { if to_bits(row[0]) == key { return row.get_cloned(column) ?? 0 } }
+    0
+}
+
+/// UpdateFatigue: more of it every 4 hours without rest.
+@overflow(wrap)
+priv fn World.refresh_fatigue(mut world: World, id: ActorId) needs { std.Log, gemrb.res.Resources, Effects, GuiRules } {
+    let .Some(actor) = world.actor(id) else { return }
+    let now = world.game.time
+    let hours = 4 * world.rules.time.hour_size
+    if actor.party_slot == 0 || now == 0 || hours == 0 || world.is_in_cutscene() { return }
+    let (rested, checked) = (actor.timers.last_rested, actor.timers.last_fatigue_check)
+    let is_updated = false
+    if rested == 0 {
+        // the game was loaded just now
+        // 32 bits, which wrap for somebody who is very tired
+        let guess = now - 2 * world.rules.time.hour_size * (2 * base_of(actor, gemrb.ie.IE_FATIGUE.to_u64()) + 1)
+        let _ = world.modify_actor(id) { mut a => a.timers.last_rested = guess.to_u64() }
+        is_updated = true
+    } else if checked != 0 {
+        let more = ((now.to_u64() - rested) / hours.to_u64() - (checked - rested) / hours.to_u64()) & 0xffffffff
+        if more != 0 {
+            let _ = world.adjust_base(id, gemrb.ie.IE_FATIGUE, more.to_u32(), .Add)
+            is_updated = true
+        }
+    }
+    // PST has something else in this column
+    let has_bonus = !world.rules.has(gemrb.ie.GFFlags.AREA_OVERRIDE)
+    let bonus = if has_bonus { world.constitution_bonus(id, FATIGUE_BONUS) } else { 0 }
+    let _ = world.modify_actor(id) { mut a =>
+        a.timers.last_fatigue_check = now.to_u64()
+        let fatigue = signed_of(a.stat(gemrb.ie.IE_FATIGUE))
+        if has_bonus { a.modified[gemrb.ie.IE_FATIGUE.to_u64()] = if fatigue >= bonus { to_bits(fatigue - bonus) } else { 0 } }
+    }
+    let luck = world.luck_bonus(id)
+    let is_tired = luck < 0
+    // so that not all complain at once
+    let delay: Option<u32> = if !is_tired { .Some(0) } else if is_updated { .Some(world.complaint_delay()) } else { .None }
+    let icon = world.rules.opcode("Icon:Display")
+    let complains = false
+    let _ = world.modify_actor(id) { mut a =>
+        a.add_to_stat(gemrb.ie.IE_LUCK, luck)
+        // an effect may show it for another reason
+        let is_shown = if icon is .Some(opcode) { a.effects.find_parameter2(opcode, FATIGUE_ICON.to_u32()).is_some() } else { false }
+        if is_tired { a.show_icon(FATIGUE_ICON) } else if !is_shown { a.hide_icon(FATIGUE_ICON) }
+        if delay is .Some(ticks) { a.timers.fatigue_complaint_delay = ticks }
+        if a.timers.fatigue_complaint_delay != 0 {
+            a.timers.fatigue_complaint_delay -= 1
+            complains = a.timers.fatigue_complaint_delay == 0
+        }
+    }
+    if complains {
+        let count = world.tables.vb_data("SPECIAL_COUNT")
+        let _ = world.speak(id, TIRED_SOUND, count)
+    }
+}
+
+/// 5 times 3 rolls of a round
+priv fn World.complaint_delay(mut world: World) -> u32 {
+    let sides = signed_of(world.rules.time.round_size)
+    if sides < 1 { return 0 }
+    let sum: i32 = 0
+    for _ in 0u64..3 { sum = sum.wrapping_add(world.draw(1, sides)) }
+    to_bits(sum.wrapping_mul(5))
+}
+
+/// ResolveStatBonus for luck.2da
+priv fn World.luck_bonus(mut world: World, id: ActorId) -> i32 needs { std.Log, gemrb.res.Resources } {
+    let total: i32 = 0
+    for bonus in world.rules.levels.luck.clone() {
+        let .Some(actor) = world.actor(id) else { return total }
+        // C++ has 0 for a stat that does not exist
+        let value = if bonus.stat.to_u64() < STATS { actor.stat(bonus.stat) } else { 0 }
+        let .Some(table) = world.tables.load(name_of(bonus.table)) else { continue }
+        let row = if bonus.column == -1 { table.row_index("${signed_of(value)}") } else { table.find_int(to_bits(bonus.column).to_u64(), signed_of(value).to_i64(), 0) }
+        if row is .Some(index) { total = total.wrapping_add(table.int(index, bonus.field.to_u64())) }
+    }
+    total
+}
+
+/// RefreshHP: the bonus of the constitution for all levels up to a limit.
+@overflow(wrap)
+priv fn World.refresh_hit_points(mut world: World, id: ActorId) needs { std.Log, gemrb.res.Resources } {
+    let .Some(actor) = world.actor(id) else { return }
+    let is_iwd2 = world.rules.has(gemrb.ie.GFFlags.RULES_3ED)
+    let limit = world.rules.levels.roll_levels.get_cloned(base_of(actor, gemrb.ie.IE_CLASS.to_u64()).to_u64() - 1) ?? 0
+    let was_warrior = actor.stat(gemrb.ie.IE_MC_FLAGS) & (gemrb.ie.MC_WAS_FIGHTER | gemrb.ie.MC_WAS_RANGER) != 0
+    let highest = signed_of(actor.stat(gemrb.ie.IE_MAXHITPOINTS))
+    let bonus = 0i32
+    if world.is_dual_classed(actor) {
+        let is_inactive = world.is_dual_inactive(actor)
+        let (old, new) = world.dual_levels(actor)
+        let old_levels = std.num.min(signed_of(old), limit)
+        // only the levels that the old class did not have
+        let new_levels = std.num.max(std.num.min(signed_of(new), limit) - old_levels, 0)
+        bonus = world.constitution_bonus(id, if was_warrior { WARRIOR_HIT_POINTS } else { NORMAL_HIT_POINTS }) * old_levels
+        if !is_inactive {
+            // nobody goes from one warrior to another one
+            bonus += if was_warrior { new_levels * world.constitution_bonus(id, NORMAL_HIT_POINTS) } else { world.hit_point_bonus(id, new_levels) }
+        }
+    } else {
+        let levels = signed_of(world.xp_level(actor, true))
+        bonus = world.hit_point_bonus(id, if is_iwd2 { levels } else { std.num.min(levels, limit) })
+    }
+    // without a sign in C++, so only 0 counts
+    if bonus < 0 && highest + bonus == 0 { bonus = 1 - highest }
+    let _ = world.modify_actor(id) { mut a =>
+        a.add_to_stat(gemrb.ie.IE_MAXHITPOINTS, bonus)
+        // the bonus can go again, which can kill. Not while the game is loaded
+        if base_of(a, gemrb.ie.IE_STATE_ID.to_u64()) & gemrb.ie.STATE_DEAD == 0 && a.timers.check_hit_points != 2 {
+            a.base[HIT_POINTS] = a.base[HIT_POINTS].wrapping_add(to_bits(bonus.wrapping_sub(a.timers.last_constitution_bonus)))
+        }
+        a.timers.last_constitution_bonus = bonus
+    }
+}
+
+/// GetLoreBonus of the intelligence and the wisdom.
+priv fn World.lore_bonus(mut world: World, id: ActorId) -> i32 needs { std.Log, gemrb.res.Resources } {
+    // it is a skill in IWD2
+    if world.rules.has(gemrb.ie.GFFlags.RULES_3ED) { return 0 }
+    let .Some(actor) = world.actor(id) else { return 0 }
+    let (intelligence, wisdom) = (actor.stat(gemrb.ie.IE_INT), actor.stat(gemrb.ie.IE_WIS))
+    world.ability_field("lorebon", 0, intelligence).wrapping_add(world.ability_field("lorebon", 0, wisdom))
+}

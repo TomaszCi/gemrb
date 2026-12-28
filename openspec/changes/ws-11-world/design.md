@@ -711,3 +711,101 @@ Everything is `pub` in `gemrb.world`, functions are methods of `World`, and `nee
 - For later stages: `LoadIniSpawn` in `load_area` with the creatures of areas, which needs `Creatures` (6), and which gives each area of a game with SPAWN_INI at least `SpawnFile.empty`, or the nameless one does not come back;
   experience for locks and traps, which needs `GuiRules` and `Resources` in the functions of `lock.blood` (8);
   the calls of `update_spawns`, `check_spawns` and `exit_spawns`, and `HasWeather` and `GetWeather` with the part of `DrawWeather` that draws no pixels (13). Other gaps have a comment `shortcut:` with their stage.
+
+### Stage 6
+
+The tests in `blood/world/{stat_changes,stats,levels}_tests.blood` compile only with these names and those of the loader.
+Everything is `pub` in `gemrb.world`, functions are methods of `World`, `{files}` stands for `std.Log, gemrb.res.Resources` and `{all}` for `{files}, Effects, GuiRules`.
+
+**`services.blood`**
+
+- `Effects` has a new function `undo_spell(mut world: World, spell: ResRef, target: ActorId)`, which does nothing in `Effects.Off`. `EffectQueue::RemoveAllEffects(ResRef)` does two things: it removes the effects of the spell
+  from the list, which stage 6 does itself, and it applies the permanent changes of the first ability (timing 1, opcodes with `EFFECT_SPECIAL_UNDO`) backwards, with 0xffffffff - parameter 1. The second is `undo_spell`, for WS-12.
+- The vectors have that second part: the harness only wrote down `ApplySpell`, but the undoing ran. In `[refreshing in how]` a druid who loses levels from 15 on takes back `FATIIMM.SPL`, whose opcode 93 sets the base fatigue to -1.
+  The layer `Undoing` in `stats_tests.blood` does this for opcode 93 only, the only one in the files of class tables that can be undone. It goes when WS-12 has the opcodes.
+
+**`stat_changes.blood`**
+
+- `enum StatChange { Add, Set, Percent, Multiply, Divide, Modulo, And, Or, BitAnd, BitOr, Not }`.
+- `change_base(mut, id: ActorId, stat: u32, value: u32) -> bool needs {all}` (`SetBase`), `change_base_only(mut, id, stat, value) -> bool` (`SetBaseNoPCF`), `change_stat(mut, id, stat, value, react: bool) -> bool needs {all}` (`SetStat`).
+  False for a stat from 256 on and for an actor who is not there.
+- `adjust_base(mut, id, stat, value, kind: StatChange) -> i32 needs {all}` (`NewBase`), `adjust_stat` with the same parameters (`NewStat`). Both give the change, and 0 for a stat or an actor that is not there.
+  All sums and products wrap at 32 bits. `Divide` and `Modulo` by 0 change nothing.
+- The highest armor class is 20 with REVERSE_TOHIT and 199 without, whatever RULES_3ED says.
+- An ability of 0 or less kills with DEATH_ON_ZERO_STAT, unless the actor has the effect `MinimumBaseStats` with parameter 2 = 1. Otherwise the modified ability becomes 1.
+- `luckbon.2da` is read by the number of the row, not by its name.
+- A creature cries out if 3 * old > maximum and 3 * new < maximum, products of 32 bits that are compared with a sign.
+- Low morale draws one number from 1 to 3 for the kind of panic, unless the current action has ACF_OVERRIDE, the game is in a cutscene or a dialog, both `state_override_flag` and `state_override_time` are set, or the old value was 0.
+  A panic ends, with all actions, if the morale rises over `IE_MORALEBREAK` in this very change, or if that stat is 0. The panic itself and its state are stage 8, and the tests only look at whether a number is drawn.
+
+**`levels.blood`**
+
+- `active_class(actor: Actor) -> u32`, `class_mask(actor) -> u32`, `is_dual_classed(actor) -> bool`, `is_dual_inactive(actor) -> bool`, `class_level(actor, index: u64) -> u32` (the index is `ISFIGHTER` and so on, 0 from 13 on),
+  `xp_level(actor, modified: bool) -> u32`, all without `mut`.
+- `apply_kit(mut, id, remove: bool, class: u32, levels: i32) -> bool needs {files}, Effects`.
+- The class mask of a class without a number in `classes.2da` has the highest bit, since C++ shifts by -1.
+- An innate ability or a song that is learned brings its own slot. The slot stays when the ability is taken away. Only IWD2 looks whether the ability is known already.
+- `GetFavoredPenalties` puts another class with the level of the favoured one at the end of the sorted list. The test keeps this.
+- A psionic spell is learned as a wizard spell. A song has a book only in IWD2 and with IWD_MAP_DIMENSIONS, elsewhere it is not learned.
+- `FA_` and `FS_` learn a spell and forget it at once, which leaves a slot for innate abilities or for songs, and then apply it.
+- Each class of IWD2 has its own limit of experience (D848).
+- The nameless one (`IE_SPECIFIC` 2 with PST_STATE_FLAGS) takes the places of his levels from another row of the classes than his class says.
+
+**`stats.blood`**
+
+- `create_derived_stats(mut, id) needs {files}`, `refresh_effects(mut, id) needs {all}`, `number_of_attacks(mut, id) -> i32 needs {files}`, `calculate_speed(mut, id) -> i32 needs {files}`. `consolidate_party(mut) needs {all}` now refreshes all members.
+- `number_of_attacks` of IWD2 also sets the attack bonus and its step. In the lines of the vectors the attack comes after that call.
+- `GetHpAdjustment` and `RefreshHP` compare the hit points that are left without a sign, so only a sum of exactly 0 is lifted to 1. Negative ones stay.
+- `SetupFist`: a new item goes into the slot, and a table without a name for the class empties it (`KillSlot`). Both weigh again and send `Refresh(EF_ACTION)` for a selected actor.
+  In a game with random treasure an item that does not exist changes nothing. The row is `IE_SPECIFIC` in pst and the class elsewhere (`FistStat`).
+- Each refresh replaces the bonuses of the armor class for dexterity and wisdom, in all games: `SetDexterityBonus` and `SetWisdomBonus` have `mod` 1 if it is not given (`CombatInfo.h:38`). What an effect gave before does not count.
+- `number_of_attacks` of IWD2: a monk with a weapon has the attack bonus of a thief and steps of 5. `State:Diseased` with parameter 2 of 10 and 13 takes 2 each, also below 0.
+- Other rules without vectors that the tests have: the feats Blind Fight and Strong Back, `luck.2da` with a column of values, the luck by difficulty, icons that go off unless an effect shows them, the end of a charm by an attack,
+  the mark of processed triggers, `step_start` of an actor who cannot move, and the delay of the complaint about fatigue by the length of a round.
+- Hard mode changes the base stats once, and not for members of the party. The new levels count in `IE_CLASSLEVELSUM` only after the next `create_derived_stats`.
+
+**`actor_loader.blood` and the loading of areas**
+
+- `load_actor(mut, data: gemrb.formats.Creature) -> ActorId needs {files}`, `load_character(mut, data: gemrb.formats.Character) -> ActorId needs {files}`, and the layer `Creatures.Files`.
+- A file that is missing, cut off or wrongly signed gives `.None`. It takes no id, draws nothing and is logged by name. An area leaves that creature out and goes on with the next one.
+- `load_area` and the functions of `spawns.blood` need `Creatures`, `Effects` and `GuiRules` too. `enter_area`, `join_party` and `leave_party` need `{all}`.
+- The avatar is the last row, by number, that is not above the lower 16 bits of the id. Below the first row there is none (D835): circle size, `IE_DONOTJUMP` and speed are 0, and the actor explores nothing.
+- The movement rate comes from `moverate.2da` by the full id, else from the number of walk pictures, else it is 9.
+- The first entry into an area has up to two draws: the walk pictures, made in the first refresh unless `moverate.2da` has the animation, and the stance pictures, made again by `SetUsedWeapon`.
+  Pictures of one frame draw nothing. The equipped slot does not matter. Later entries draw nothing.
+- `load_area` adds the members without settling them, then the NPCs, then all settle in from the last to the first (`InitActors`). With SPAWN_INI it then looks around and enters the spawn file, which is
+  `SpawnFile.empty` if the area has none.
+- A stack size of 1 counts as 0. A memorized spell that two pages name belongs to the first one.
+- `World.control.difficulty` starts at 3, as `Difficulty Level` in `defaults.ini`.
+- Left out of T598: the three random items of pst (`ResolveRandomItem`, stage 9) and the fist of iwd2, whose table the generator had not loaded. Left out of T597: the event `effects off` of the nameless one (stage 9).
+
+**What belongs to later stages**
+
+- No section and no field of `[changes of stats in ...]` and `[refreshing in ...]` is left out. Slots with a bonus, circle size, speed and stance come from rules of `Actor` that stage 6 has.
+- `calculate_speed` with RESDATA_INI (`CalculateSpeedFromINI`) needs the walk and run scale of the avatar, which is stage 11. Until then it gives 0. All lines of `[refreshing in pst]` have the speed 0,
+  the hashed ones too, so the test does not show this gap.
+- Stage 6 has only the part of `KillSlot` that empties the slot. Taking off an item with its effects, armor and weapons in `refresh_effects` are stage 9.
+- Learning and forgetting is only what the class tables need. The other rules of the books are stage 10.
+
+**Expected values from reading C++, for the next build of the vectors**
+
+- `hard mode`: bg2 and iwd2, an enemy, a controllable one, a member, and both flags. Fields: base stats, attack.
+- `kits`: `ApplyKit` with more, equal and fewer levels, for one class, several and two in turn. Fields: known spells, memorized spells, slots, the spells that were applied and taken back.
+- `nameless one`: `IE_SPECIFIC` 2 and three levels in pst. Fields: all class levels, active class, average level.
+- `experience`: `AddExperience` in iwd2 by race, subrace, sex and mix of classes, and in bg2 at the limit of a class while the old class sleeps. Field: experience.
+- `fists`: `SetupFist` with a new item, with an empty name and with an item that does not exist, selected or not, and by `IE_SPECIFIC` in pst. Fields: slot, weight, events.
+- `morale`: changes of `IE_MORALE` around `IE_MORALEBREAK` with and without a panic, an order, a cutscene and the override of the game. Fields: state, actions, number of draws.
+- `zero stats`: each ability at 0 in bg2ee with and without `MinimumBaseStats`, and in iwd. Fields: ability, flags.
+- `armor bonuses`: `RefreshEffects` in iwd2 and bg2 after an effect gave another bonus, which has to be replaced. Fields: bonus, total.
+- `first area`: `SetMap` in iwd2 for each equipped number and an item in one slot of the weapon sets, also numbers above 3. Field: the equipped number after it.
+- `area actors`: `AREImporter::GetActor` in iwd2 and pst with each flag, the margin of the difficulty, the troll of ar6104 and a dead one whose body goes. Fields: flags, allegiance, `IF_CLEANUP`.
+- `skill table`: `GetSkill` in iwd2 with a short row in `skillsta.2da`. Field: skill. Also with a name that is no stat, which counts as a stat of 0.
+- `attacks`: `GetNumberOfAttacks` in iwd2 for a monk with and without a weapon, alone and with another class, and with both diseases. Fields: number, attack bonus, step.
+- `charm`: `RefreshEffects` after an attack, by allegiance of both and kind of the effect. Fields: allegiance, effects, flags of the triggers.
+- `books`: `GA_`, `FA_` and `FS_` for spells of all kinds in bg2, how and iwd2. Fields: known spells, memorized spells, slots.
+- `icons`: drink, fatigue and an effect `Icon:Display`. Field: portrait icons.
+- `bonus luck`: `luck.2da` with a column of values, at each difficulty. Field: luck.
+- `experience limit`: each class of iwd2, to confirm D848. Field: experience.
+- `hurt`: hit points from above to below a third, also with values from 2^30 on. Field: messages.
+- `speed`: `CalculateSpeed` in pst with an avatar that has a walk scale, walking and running, at each factor of encumbrance. Field: speed. For stage 11.
+- `luck`: a change of the wisdom in pst with a `luckbon.2da` whose rows have other names. Field: luck.

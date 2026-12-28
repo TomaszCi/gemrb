@@ -1,0 +1,625 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+/// Makes actors from the files of creatures and exported characters.
+namespace gemrb.world
+
+/// The slots that a file has, all but the one of the fist.
+const SLOTS: u64 = 38
+const PST_SLOTS: u64 = 46
+const IWD2_SLOTS: u64 = 50
+
+/// Books of IWD2, which has the most: 7 classes, domains, innate abilities, songs and shapes.
+const BOOKS: u64 = 11
+const DOMAIN_BOOK: u64 = 7
+const INNATE_BOOK: u64 = 8
+const SONG_BOOK: u64 = 9
+const SHAPE_BOOK: u64 = 10
+const IWD2_SPELL_LEVELS: u64 = 9
+
+/// A page with more memorized spells of a kind comes from a broken file.
+const MOST_MEMORIZED: u32 = 0xFFFF
+
+/// Kinds of quick spells of IWD2.
+const QUICK_INNATE: u8 = 0xff
+const QUICK_SONG: u8 = 0xfe
+
+/// IE_INV_ITEM_*
+const IDENTIFIED: u32 = 1
+const STOLEN: u32 = 4
+const DESTRUCTIBLE: u32 = 0x20
+const EQUIPPED: u32 = 0x40
+const CRITICAL: u32 = 0x100
+const MAGICAL: u32 = 0x4000
+const STOLEN2: u32 = 0x40000
+const MAGIC_BIT: u32 = 0x8000000
+
+/// Values of abilities of items: ITEM_AT_MAGIC, CHG_NONE, CHG_DAY and IE_ITEM_RECHARGE.
+const MAGIC_ABILITY: u8 = 3
+const NEVER_DEPLETED: u16 = 0
+const DEPLETED_FOR_TODAY: u16 = 3
+const RECHARGES: u32 = 0x800
+
+const EMERGING: u8 = 14
+const ASLEEP: u8 = 16
+
+/// Ticks for a creature of two parts to come out of the ground.
+const EMERGE_TIME: u64 = 15
+
+/// IE_ANI_TWO_PIECE
+const TWO_PIECES: i32 = 17
+
+/// The avatar of the chunks of a body, which shows one of 9 cycles.
+const CHUNKS: u32 = 0x100
+
+/// The walking rate if nothing tells another one.
+const USUAL_RATE: u32 = 9
+
+pub layer Creatures.Files: Creatures needs { std.Log, gemrb.res.Resources } {
+    fn create(mut world: World, name: gemrb.strings.ResRef) -> Option<ActorId> {
+        let found = gemrb.res.Resources.find(name_of(name), gemrb.res.ResType.Cre.format(), false)
+        let .Some(file) = move found else {
+            gemrb.log.error("World", "No creature ${name_of(name)}")
+            return .None
+        }
+        defer gemrb.res.Resource.close(move file)
+        let data = try { gemrb.formats.read_creature(file.reader())? } catch { gemrb.formats.BadFormat { .. } => {
+            gemrb.log.error("World", "Broken creature ${name_of(name)}")
+            return .None
+        } }
+        .Some(world.load_actor(data))
+    }
+}
+
+pub fn World.load_actor(mut world: World, data: gemrb.formats.Creature) -> ActorId needs { std.Log, gemrb.res.Resources } {
+    let id = world.begin_actor(data)
+    world.start_stats(id)
+    id
+}
+
+/// An exported character (ReadChrHeader).
+// shortcut: a name or a folder with letters outside of ASCII is left out if it is not UTF-8, until WS-14 knows the encoding of the game
+pub fn World.load_character(mut world: World, data: gemrb.formats.Character) -> ActorId needs { std.Log, gemrb.res.Resources } {
+    let id = world.begin_actor(data.creature)
+    let name = gemrb.strings.trim(std.text.from_utf8_slice(data.name.to_bytes()) ?? "")
+    let personal = PersonalStats {
+        sound_set: data.sound_set, sound_folder: std.text.from_utf8_slice(data.sound_folder.to_bytes()) ?? "", quick: data.quick.clone(),
+    }
+    // the buttons show an innate ability or a song in the place of the spell
+    for (kind, names) in [(QUICK_INNATE, data.quick.innates.clone()), (QUICK_SONG, data.quick.songs.clone())] {
+        for i in 0..std.num.min(names.len(), std.num.min(personal.quick.spells.len(), personal.quick.spell_kinds.len())) {
+            if names[i].is_empty() { continue }
+            personal.quick.spells[i] = names[i]
+            personal.quick.spell_kinds[i] = kind
+        }
+    }
+    for i in 0..std.num.min(data.extra_settings.len(), personal.extra_settings.len()) { personal.extra_settings[i] = data.extra_settings[i] }
+    let own = Option.Some(move personal)
+    let _ = world.modify_actor(id) { mut a =>
+        if name != "" {
+            a.long_name = name.clone()
+            a.short_name = name.clone()
+        }
+        std.mem.swap(mut a.personal, mut own)
+    }
+    world.start_stats(id)
+    id
+}
+
+/// CREImporter::GetActor up to InitStatsOnLoad.
+priv fn World.begin_actor(mut world: World, data: gemrb.formats.Creature) -> ActorId needs { std.Log, gemrb.res.Resources } {
+    let id = world.add_actor()
+    let comment = (100 + world.draw(0, 350)).to_u32()
+    // RollSaves
+    let sides = std.num.max(world.tables.misc_rule("SAVING_THROW_DICE_SIDES"), 1)
+    let rolls: [u8; 5] = [0; 5]
+    for i in 0u64..5 { rolls[i] = (world.draw(1, sides) & 0xff).to_u8() }
+    let colors = [world.random_color(color.to_u32()) for color in data.colors]
+    let books = if data.version == .Iwd2 { world.iwd2_books(data) } else { world.plain_books(data) }
+    let has_ee_portraits = world.rules.has(gemrb.ie.GFFlags.HAS_EE_EFFECTS)
+    let _ = world.modify_actor(id) { mut a =>
+        a.timers.next_comment = comment
+        a.saves.rolls = rolls
+        // the trigger of the creation wants an update
+        a.core.flags = (a.core.flags & ~IF_USEDSAVE) | IF_FORCEUPDATE
+        a.fill_stats(data, colors)
+        a.fill_fields(data)
+        a.fill_saved(data)
+        if has_ee_portraits { a.small_portrait = small_portrait_name(a.small_portrait) } else if data.version != .Iwd2 {
+            if a.small_portrait.is_empty() { a.small_portrait = gemrb.strings.ResRef.new("NONE") }
+            if a.large_portrait.is_empty() { a.large_portrait = gemrb.strings.ResRef.new("NONE") }
+        }
+        // C++ wants to leave out the feats of IWD2 that are modes, but its list of them is always empty
+        for effect in data.effects { a.effects.add(LiveEffect { effect: effect.clone() }) }
+        std.mem.swap(mut a.spellbook.books, mut books)
+    }
+    world.fill_inventory(id, data)
+    id
+}
+
+/// NONE is no script.
+fn script_of(name: gemrb.strings.ResRef) -> gemrb.strings.ResRef { if name == gemrb.strings.ResRef.new("NONE") { gemrb.strings.ResRef.new("") } else { name } }
+
+/// BG2EE has the middle portrait in the place of the small one.
+priv fn small_portrait_name(portrait: gemrb.strings.ResRef) -> gemrb.strings.ResRef {
+    if portrait.is_empty() || portrait == gemrb.strings.ResRef.new("NONE") { return portrait }
+    // C++ changes one byte, whatever the encoding is
+    let bytes = portrait.to_bytes()
+    bytes[bytes.len() - 1] = 'S'
+    gemrb.strings.ResRef.from_bytes(bytes)
+}
+
+/// SetupColor: a number of randcolr.2da stands for one of the colors of its column.
+priv fn World.random_color(mut world: World, color: u32) -> u32 needs { std.Log, gemrb.res.Resources } {
+    let colors: Vec<u32> = []
+    let is_missing = false
+    if world.tables.load("randcolr", true) is .Some(table) {
+        // C++ passes over the first column. Of columns with the same number the first one counts
+        let (lowest, own): (Option<u64>, Option<u64>) = (.None, .None)
+        for column in 1..std.num.max(table.column_count(), 1) {
+            let number = table.uint(0, column)
+            if number == color && own.is_none() { own = .Some(column) }
+            let is_lower = if lowest is .Some(other) { number < table.uint(0, other) } else { true }
+            if is_lower { lowest = .Some(column) }
+        }
+        let .Some(first) = lowest else { return color }
+        if color < table.uint(0, first) { return color }
+        is_missing = own.is_none()
+        for row in 1..std.num.max(table.row_count(), 1) { colors.push(table.uint(row, own ?? first) & 0xff) }
+    }
+    if colors.is_empty() { return color }
+    if is_missing { gemrb.log.error("World", "No random color $color in randcolr.2da") }
+    colors[world.draw(0, colors.len().to_i32() - 1).to_u64()]
+}
+
+priv fn Actor.set_base(mut actor: Actor, stat: u32, value: i64) { actor.base[stat.to_u64()] = (value & 0xFFFFFFFF).to_u32() }
+
+priv fn Actor.set_bases(mut actor: Actor, values: [(u32, i64)]) { for (stat, value) in values { actor.set_base(stat, value) } }
+
+priv fn Actor.fill_stats(mut a: Actor, d: gemrb.formats.Creature, colors: Vec<u32>) {
+    a.set_bases([
+        // the first two are in no file
+        (gemrb.ie.IE_VISUALRANGE, if d.version == .Pst { 34 } else { 28 }), (gemrb.ie.IE_DIALOGRANGE, 15), (gemrb.ie.IE_MC_FLAGS, d.flags.to_i64()),
+        (gemrb.ie.IE_XP, d.xp.to_i64()), (gemrb.ie.IE_GOLD, d.gold.to_i64()), (gemrb.ie.IE_STATE_ID, d.state.to_i64()),
+        (gemrb.ie.IE_HITPOINTS, d.hit_points.to_i64()), (gemrb.ie.IE_MAXHITPOINTS, d.max_hit_points.to_i64()),
+        (gemrb.ie.IE_ANIMATION_ID, d.animation.to_i64()), (gemrb.ie.IE_REPUTATION, d.reputation.to_i64()),
+        (gemrb.ie.IE_HIDEINSHADOWS, d.hide_in_shadows.to_i64()), (gemrb.ie.IE_ARMORCLASS, d.armor_class.to_i64()),
+        (gemrb.ie.IE_ACCRUSHINGMOD, d.ac_crushing.to_i64()), (gemrb.ie.IE_ACMISSILEMOD, d.ac_missile.to_i64()),
+        (gemrb.ie.IE_ACPIERCINGMOD, d.ac_piercing.to_i64()), (gemrb.ie.IE_ACSLASHINGMOD, d.ac_slashing.to_i64()), (gemrb.ie.IE_TOHIT, d.thac0.to_i64()),
+        (gemrb.ie.IE_NUMBEROFATTACKS, d.attacks().to_i64()), (gemrb.ie.IE_SAVEVSDEATH, d.save_death.to_i64()),
+        (gemrb.ie.IE_SAVEVSWANDS, d.save_wands.to_i64()), (gemrb.ie.IE_SAVEVSPOLY, d.save_poly.to_i64()), (gemrb.ie.IE_SAVEVSBREATH, d.save_breath.to_i64()),
+        (gemrb.ie.IE_SAVEVSSPELL, d.save_spell.to_i64()), (gemrb.ie.IE_RESISTFIRE, d.resist_fire.to_i64()), (gemrb.ie.IE_RESISTCOLD, d.resist_cold.to_i64()),
+        (gemrb.ie.IE_RESISTELECTRICITY, d.resist_electricity.to_i64()), (gemrb.ie.IE_RESISTACID, d.resist_acid.to_i64()),
+        (gemrb.ie.IE_RESISTMAGIC, d.resist_magic.to_i64()), (gemrb.ie.IE_RESISTMAGICFIRE, d.resist_magic_fire.to_i64()),
+        (gemrb.ie.IE_RESISTMAGICCOLD, d.resist_magic_cold.to_i64()), (gemrb.ie.IE_RESISTSLASHING, d.resist_slashing.to_i64()),
+        (gemrb.ie.IE_RESISTCRUSHING, d.resist_crushing.to_i64()), (gemrb.ie.IE_RESISTPIERCING, d.resist_piercing.to_i64()),
+        (gemrb.ie.IE_RESISTMISSILE, d.resist_missile.to_i64()), (gemrb.ie.IE_FATIGUE, d.fatigue.to_i64()),
+        (gemrb.ie.IE_INTOXICATION, d.intoxication.to_i64()), (gemrb.ie.IE_LUCK, d.luck.to_i64()), (gemrb.ie.IE_STR, d.strength.to_i64()),
+        (gemrb.ie.IE_STREXTRA, d.strength_extra.to_i64()), (gemrb.ie.IE_INT, d.intelligence.to_i64()), (gemrb.ie.IE_WIS, d.wisdom.to_i64()),
+        (gemrb.ie.IE_DEX, d.dexterity.to_i64()), (gemrb.ie.IE_CON, d.constitution.to_i64()), (gemrb.ie.IE_CHR, d.charisma.to_i64()),
+        (gemrb.ie.IE_MORALE, d.morale.to_i64()), (gemrb.ie.IE_MORALEBREAK, d.morale_break.to_i64()),
+        (gemrb.ie.IE_MORALERECOVERYTIME, d.morale_recovery.to_i64() * if d.version == .Iwd2 { 60 } else { 1 }), (gemrb.ie.IE_KIT, d.kit().to_i64()),
+        (gemrb.ie.IE_EA, d.allegiance.to_i64()), (gemrb.ie.IE_GENERAL, d.general.to_i64()), (gemrb.ie.IE_RACE, d.race.to_i64()),
+        (gemrb.ie.IE_CLASS, d.class.to_i64()), (gemrb.ie.IE_SPECIFIC, d.specific.to_i64()), (gemrb.ie.IE_SEX, d.sex.to_i64()),
+        (gemrb.ie.IE_ALIGNMENT, d.alignment.to_i64()),
+    ])
+    if d.version == .Iwd2 { a.fill_iwd2_stats(d) } else {
+        a.set_bases([
+            (gemrb.ie.IE_XPVALUE, d.xp_value.to_i64()), (gemrb.ie.IE_DETECTILLUSIONS, d.detect_illusions.to_i64()),
+            (gemrb.ie.IE_SETTRAPS, d.set_traps.to_i64()), (gemrb.ie.IE_LORE, d.lore.to_i64()), (gemrb.ie.IE_LOCKPICKING, d.lockpicking.to_i64()),
+            (gemrb.ie.IE_STEALTH, d.stealth.to_i64()), (gemrb.ie.IE_TRAPS, d.traps.to_i64()), (gemrb.ie.IE_PICKPOCKET, d.pickpocket.to_i64()),
+            (gemrb.ie.IE_TRACKING, d.tracking.to_i64()),
+        ])
+        let level_stats: [u32; 3] = [gemrb.ie.IE_LEVELFIGHTER, gemrb.ie.IE_LEVELMAGE, gemrb.ie.IE_LEVELTHIEF]
+        for i in 0..std.num.min(d.levels.len(), level_stats.len()) { a.set_base(level_stats[i], d.levels[i].to_i64()) }
+        for i in 0u32..std.num.min(d.proficiencies.len(), 21).to_u32() {
+            a.set_base(gemrb.ie.IE_PROFICIENCYBASTARDSWORD + i, d.proficiencies[i.to_u64()].to_i64())
+        }
+        // an old mark of the dead
+        if d.hit_points <= 0 && signed_of(d.xp_value) < 0 { a.base[gemrb.ie.IE_STATE_ID.to_u64()] |= gemrb.ie.STATE_DEAD }
+    }
+    for i in 0u32..std.num.min(d.hated_races.len(), 8).to_u32() {
+        a.set_base(if i == 0 { gemrb.ie.IE_HATEDRACE } else { gemrb.ie.IE_HATEDRACE2 + i - 1 }, d.hated_races[i.to_u64()].to_i64())
+    }
+    for i in 0u32..std.num.min(d.internals.len(), 10).to_u32() { a.set_base(gemrb.ie.IE_INTERNAL_0 + i, d.internals[i.to_u64()].to_i64()) }
+    // each byte is the color of one kind of light
+    for i in 0u32..std.num.min(colors.len(), 7).to_u32() { a.set_base(gemrb.ie.IE_COLORS + i, colors[i.to_u64()].to_i64() * 0x01010101) }
+    if d.version == .Iwd || d.version == .Iwd2 {
+        a.set_bases([
+            (gemrb.ie.IE_AVATARREMOVAL, d.hidden.to_i64()), (gemrb.ie.IE_SAVEDXPOS, d.saved_x.to_i64()), (gemrb.ie.IE_SAVEDYPOS, d.saved_y.to_i64()),
+            (gemrb.ie.IE_SAVEDFACE, d.saved_face.to_i64()),
+        ])
+        // a byte with a sign in IWD
+        if d.version == .Iwd && d.hidden > 127 { a.set_base(gemrb.ie.IE_AVATARREMOVAL, d.hidden.to_i64() - 256) }
+    }
+    if d.version == .Pst {
+        for i in 0u32..std.num.min(d.pst_colors.len(), 6).to_u32() { a.set_base(gemrb.ie.IE_COLORS + i, d.pst_colors[i.to_u64()].to_i64()) }
+        a.set_bases([
+            (gemrb.ie.IE_FREESLOTS, d.free_proficiencies.to_i64()), (gemrb.ie.IE_XP_MAGE, d.xp_mage.to_i64()), (gemrb.ie.IE_XP_THIEF, d.xp_thief.to_i64()),
+            (gemrb.ie.IE_DIALOGRANGE, d.dialog_range.to_i64()), (gemrb.ie.IE_COLORCOUNT, d.color_count.to_i64()), (gemrb.ie.IE_SPECIES, d.species.to_i64()),
+            (gemrb.ie.IE_TEAM, d.team.to_i64()), (gemrb.ie.IE_FACTION, d.faction.to_i64()),
+        ])
+    }
+}
+
+priv fn Actor.fill_iwd2_stats(mut a: Actor, d: gemrb.formats.Creature) {
+    let level_stats: [u32; 11] = [
+        gemrb.ie.IE_LEVELBARBARIAN, gemrb.ie.IE_LEVELBARD, gemrb.ie.IE_LEVELCLERIC, gemrb.ie.IE_LEVELDRUID, gemrb.ie.IE_LEVELFIGHTER, gemrb.ie.IE_LEVELMONK,
+        gemrb.ie.IE_LEVELPALADIN, gemrb.ie.IE_LEVELRANGER, gemrb.ie.IE_LEVELTHIEF, gemrb.ie.IE_LEVELSORCERER, gemrb.ie.IE_LEVELMAGE,
+    ]
+    for i in 0..std.num.min(d.levels.len(), level_stats.len()) { a.set_base(level_stats[i], d.levels[i].to_i64()) }
+    for i in 0u32..std.num.min(d.proficiencies.len(), 26).to_u32() {
+        a.set_base(gemrb.ie.IE_PROFICIENCYBASTARDSWORD + i, d.proficiencies[i.to_u64()].to_i64())
+    }
+    // some of the skills have the place of a proficiency
+    let skill_stats: [u32; 16] = [
+        gemrb.ie.IE_ALCHEMY, gemrb.ie.IE_ANIMALS, gemrb.ie.IE_BLUFF, gemrb.ie.IE_CONCENTRATION, gemrb.ie.IE_DIPLOMACY, gemrb.ie.IE_TRAPS,
+        gemrb.ie.IE_HIDEINSHADOWS, gemrb.ie.IE_INTIMIDATE, gemrb.ie.IE_LORE, gemrb.ie.IE_STEALTH, gemrb.ie.IE_LOCKPICKING, gemrb.ie.IE_PICKPOCKET,
+        gemrb.ie.IE_SEARCH, gemrb.ie.IE_SPELLCRAFT, gemrb.ie.IE_MAGICDEVICE, gemrb.ie.IE_TRACKING,
+    ]
+    for i in 0..std.num.min(d.skills.len(), skill_stats.len()) { a.set_base(skill_stats[i], d.skills[i].to_i64()) }
+    for i in 0u32..std.num.min(d.feats.len(), 3).to_u32() { a.set_base(gemrb.ie.IE_FEATS1 + i, d.feats[i.to_u64()].to_i64()) }
+    a.set_bases([
+            (gemrb.ie.IE_MAGICDAMAGERESISTANCE, d.resist_magic_damage.to_i64()), (gemrb.ie.IE_CLASSLEVELSUM, d.total_level.to_i64()),
+            (gemrb.ie.IE_CR, d.challenge_rating.to_i64()), (gemrb.ie.IE_SUBRACE, d.subrace.to_i64()), (gemrb.ie.IE_TRANSLUCENT, d.translucency.to_i64()),
+            (gemrb.ie.IE_SPECFLAGS, d.special_flags.to_i64()), (gemrb.ie.IE_UNUSED_SKILLPTS, d.skill_points.to_i64()),
+    ])
+}
+
+/// All but the stats.
+priv fn Actor.fill_fields(mut a: Actor, d: gemrb.formats.Creature) {
+    a.version = d.version
+    a.long_name_ref = d.long_name
+    a.short_name_ref = if d.short_name == NO_TEXT { d.long_name } else { d.short_name }
+    a.armor_class.natural = d.armor_class.to_i32()
+    a.armor_class.total = a.armor_class.natural
+    a.to_hit.base = d.thac0.to_i32()
+    a.to_hit.total = a.to_hit.base
+    a.small_portrait = d.small_portrait
+    a.large_portrait = d.large_portrait
+    for i in 0..std.num.min(d.texts.len(), a.texts.len()) { a.texts[i] = d.texts[i] }
+    let places: [u64; 5] = [0, 4, 5, 6, 7]
+    for i in 0..std.num.min(d.scripts.len(), places.len()) { a.core.scripts[places[i]] = script_of(d.scripts[i]) }
+    if d.version == .Iwd2 {
+        a.core.scripts[2] = script_of(d.specifics_script)
+        a.core.scripts[1] = script_of(d.area_script)
+    }
+    a.core.name = gemrb.strings.VarName.from_bytes(d.script_name.to_bytes())
+    // NONE is no dialog
+    a.core.dialog = script_of(d.dialog)
+    a.kill_var = d.kill_var
+    a.kill_counter = d.kill_counter
+    a.sets_death_var = d.sets_death_var
+    a.counts_kill = d.counts_kill
+    for i in 0..std.num.min(d.death_counters.len(), a.death_counters.len()) { a.death_counters[i] = d.death_counters[i] }
+    if d.version == .Pst { a.appearance_flags = d.appearance }
+}
+
+/// Values that only a saved game needs.
+priv fn Actor.fill_saved(mut a: Actor, d: gemrb.formats.Creature) {
+    a.saved.global_id = d.global_id
+    a.saved.local_id = d.local_id
+    a.saved.original_name = d.script_name
+    a.saved.gender = d.gender
+    // its place among the stats is for the challenge rating
+    if d.version == .Iwd2 { a.saved.xp_value = d.xp_value }
+    a.saved.enchantment = d.enchantment
+    a.saved.pst_colors = d.color_places.clone()
+    a.saved.pst_personal_space = d.personal_space
+    a.saved.pst_overlay_offset = d.overlay_offset
+    a.saved.pst_words = d.pst_words.clone()
+    a.saved.pst_bg1_colors = d.colors.clone()
+    a.saved.pst_unknown = d.pst_unknown.clone()
+    a.saved.iwd_byte = d.iwd_byte
+    a.saved.iwd_auto_save = d.auto_save
+    a.saved.iwd_unknown = d.iwd_unknown.clone()
+    a.saved.iwd_unknown2 = d.iwd_unknown2.clone()
+}
+
+// items
+
+/// ReadInventory
+// shortcut: a creature with -1 as its weapon keeps the first one, until stage 9 has EquipBestWeapon
+priv fn World.fill_inventory(mut world: World, id: ActorId, data: gemrb.formats.Creature) needs { std.Log, gemrb.res.Resources } {
+    let count = match data.version { .Pst => PST_SLOTS, .Iwd2 => IWD2_SLOTS, _ => SLOTS }
+    let equipped = data.equipped
+    // the weapon sets of IWD2 have two slots each
+    if data.version == .Iwd2 && equipped > 0 && equipped <= 6 { equipped /= 2 }
+    if equipped == -1 { equipped = 0 }
+    let _ = world.modify_actor(id) { mut a =>
+        a.inventory.equipped = equipped
+        a.inventory.equipped_header = data.equipped_ability
+        for _ in 0..=count { a.inventory.slots.push(.None) }
+    }
+    let hour = world.game.time / std.num.max(world.rules.time.hour_size, 1)
+    for i in 0..std.num.min(count, data.slots.len()) {
+        let index = data.slots[i].to_u64()
+        if index == 0xffff { continue }
+        // the file does not have the slot of the fist, which also gets what has no slot
+        let slot = (if world.rules.slots.get_view(i + 1) is .Some(rules) { rules.slot } else { 0 }).to_u64()
+        if index >= data.items.len() || slot > count {
+            gemrb.log.error("World", "A creature has no item $index or no slot $slot")
+            continue
+        }
+        let item = world.make_item(data.items[index], hour)
+        let _ = world.modify_actor(id) { mut a => a.inventory.slots[slot] = .Some(item.clone()) }
+        // each new item takes the mark of the earlier ones that they are new
+        world.weigh(id)
+    }
+}
+
+/// ReadItem and SanitizeItem. `hour` is the hour of the game, from which the item lasts.
+// shortcut: no random treasure and no random gold (ResolveRandomItem), until stage 9. Where a game has random treasure, that also takes away
+// items without a file and empty placeholders, which stay here
+fn World.make_item(world: World, data: gemrb.formats.CarriedItem, hour: u32) -> InventoryItem needs { gemrb.res.Resources } {
+    let item = InventoryItem { item: data.clone() }
+    // a file has the days that are left
+    if data.expired != 0 && data.expired <= 255 {
+        item.item.expired = (hour.wrapping_add(data.expired.to_u32() * 24 + 255) & 0xFFFF).to_u16()
+    }
+    while item.item.usages.len() < 3 { item.item.usages.push(0) }
+    let flags = data.flags & ~(EQUIPPED | STACKED)
+    if flags & UNDROPPABLE != 0 && world.rules.has(gemrb.ie.GFFlags.MAGICBIT) { flags = (flags | MAGICAL | MAGIC_BIT) & ~UNDROPPABLE }
+    if world.rules.has(gemrb.ie.GFFlags.NO_UNDROPPABLE) { flags &= ~UNDROPPABLE }
+    if find_item(data.name) is .Some(file) {
+        item.max_stack = file.max_stack.to_i32()
+        if file.max_stack != 0 {
+            flags |= STACKED
+            if item.item.usages[0] == 0 { item.item.usages[0] = 1 }
+        } else {
+            sanitize_charges(mut item.item.usages, file)
+        }
+        // NO_DISPEL, NOT_OFFHAND and ADAMANTINE have places of their own above these
+        flags |= special_flags(file.flags) | ((file.flags & 0xFFFFFF) << 8)
+        if flags & CRITICAL == 0 { flags |= DESTRUCTIBLE }
+        // PST has steel in the place of stolen
+        if flags & STOLEN2 != 0 && !world.rules.has(gemrb.ie.GFFlags.PST_STATE_FLAGS) { flags |= STOLEN }
+        if file.lore == 0 { flags |= IDENTIFIED }
+    }
+    item.item.flags = flags
+    item
+}
+
+/// The flags of a file (NO_DISPEL, NOT_OFFHAND, ADAMANTINE) that a carried item has in other places than 8 bits higher.
+priv fn special_flags(flags: u32) -> u32 {
+    (flags & 0x1000000) | (if flags & 0x4000 != 0 { 0x2000000u32 } else { 0 }) | (if flags & 0x8000 != 0 { 0x4000000u32 } else { 0 })
+}
+
+/// SanitizeCharges
+priv fn sanitize_charges(mut usages: Vec<u16>, file: gemrb.formats.Item) {
+    for i in 0..usages.len() {
+        if i >= file.abilities.len() || file.abilities[i].effects.is_empty() || file.abilities[i].kind != MAGIC_ABILITY {
+            usages[i] = 0
+            continue
+        }
+        let (charges, depletion) = (file.abilities[i].charges, file.abilities[i].charge_depletion)
+        if charges == 0 {
+            // it is not used up
+            usages[i] = std.num.min(usages[i], 1)
+        } else if usages[i] == 0 && depletion != NEVER_DEPLETED && depletion != DEPLETED_FOR_TODAY && file.abilities[i].recharge_flags & RECHARGES == 0 {
+            usages[i] = charges
+        }
+    }
+}
+
+fn find_item(name: gemrb.strings.ResRef) -> Option<gemrb.formats.Item> needs { gemrb.res.Resources } {
+    let found = gemrb.res.Resources.find(name_of(name), gemrb.res.ResType.Itm.format(), true)
+    let .Some(file) = move found else { return .None }
+    defer gemrb.res.Resource.close(move file)
+    let item = try { gemrb.formats.read_item(file.reader())? } catch { gemrb.formats.BadFormat { .. } => return .None }
+    // shortcut: melee weapons keep their projectile in all games, until stage 9 needs it
+    item.normalize(true)
+    .Some(item)
+}
+
+/// CalculateWeight of what a creature carries.
+fn World.weigh(mut world: World, id: ActorId) needs { gemrb.res.Resources } {
+    let inventory = Inventory {}
+    let _ = world.modify_actor(id) { mut a => std.mem.swap(mut a.inventory, mut inventory) }
+    inventory.weigh()
+    let weight = to_bits(inventory.weight)
+    let _ = world.modify_actor(id) { mut a => std.mem.swap(mut a.inventory, mut inventory) }
+    let _ = world.change_base_only(id, gemrb.ie.IE_ENCUMBRANCE, weight)
+}
+
+// spells
+
+fn empty_books() -> Vec<Vec<SpellLevel>> {
+    let books: Vec<Vec<SpellLevel>> = []
+    for _ in 0..BOOKS { books.push([]) }
+    books
+}
+
+/// GetSpellMemorization: a book has all levels up to the highest one.
+fn add_level(mut books: Vec<Vec<SpellLevel>>, kind: u64, level: u64) {
+    while books[kind].len() <= level {
+        books[kind].push(SpellLevel { page: gemrb.formats.SpellPage { kind: kind.to_u16(), level: books[kind].len().to_u16() } })
+    }
+}
+
+/// ReadSpellbook: the known spells of a page come in the reverse order of the file.
+priv fn World.plain_books(world: World, data: gemrb.formats.Creature) -> Vec<Vec<SpellLevel>> needs { std.Log } {
+    let books = empty_books()
+    let used: Vec<bool> = Vec.filled(data.known_spells.len(), false)
+    for page in data.spell_pages {
+        let (kind, level) = (page.kind.to_u64(), page.level.to_u64())
+        if !world.rules.has_spell_page(kind, level) {
+            gemrb.log.warning("World", "A creature has spells of level $level in book $kind, which the game does not have")
+            continue
+        }
+        add_level(mut books, kind, level)
+        books[kind][level].page.slots = page.slots
+        books[kind][level].page.slots_with_bonus = page.slots
+        for spell in page.spells { books[kind][level].page.spells.push(spell) }
+        let i = data.known_spells.len()
+        while i > 0 {
+            i -= 1
+            let spell = data.known_spells[i]
+            if used[i] || spell.kind != page.kind || spell.level != page.level { continue }
+            used[i] = true
+            books[kind][level].known.push(spell)
+        }
+    }
+    books
+}
+
+/// GetIWD2Spellpage: a page has the rows of a table instead of names. C++ finds the lists of the domains and of the specialists by the names in listspll,
+/// so they always give the same name as that one.
+priv fn World.iwd2_books(mut world: World, data: gemrb.formats.Creature) -> Vec<Vec<SpellLevel>> needs { std.Log, gemrb.res.Resources } {
+    let books = empty_books()
+    let pages_with_levels = INNATE_BOOK * IWD2_SPELL_LEVELS
+    for i in 0..data.iwd2_pages.len() {
+        let (kind, level) = if i < pages_with_levels { (i / IWD2_SPELL_LEVELS, i % IWD2_SPELL_LEVELS) } else { (i - pages_with_levels + INNATE_BOOK, 0u64) }
+        if kind >= BOOKS { break }
+        add_level(mut books, kind, level)
+        let page = data.iwd2_pages[i]
+        // each level of a domain has one slot
+        let has_domain = kind == DOMAIN_BOOK && !page.spells.is_empty()
+        books[kind][level].page.slots = if has_domain { 1 } else { (page.slots & 0xffff).to_u16() }
+        books[kind][level].page.slots_with_bonus = if has_domain { 1 } else { (page.slots_with_bonus & 0xffff).to_u16() }
+        let list = match kind { INNATE_BOOK => "listinnt", SONG_BOOK => "listsong", SHAPE_BOOK => "listshap", _ => "listspll" }
+        let .Some(table) = world.tables.load(list) else { continue }
+        // the names are in the last column
+        if table.column_count() == 0 { continue }
+        for spell in page.spells {
+            let name = gemrb.strings.ResRef.new("")
+            if spell.index.to_u64() < table.row_count() { name = gemrb.strings.ResRef.new(table.field(spell.index.to_u64(), table.column_count() - 1)) }
+            if name.is_empty() {
+                gemrb.log.error("World", "No spell ${spell.index} in $list.2da")
+                continue
+            }
+            books[kind][level].known.push(gemrb.formats.KnownSpell { name, level: level.to_u16(), kind: kind.to_u16() })
+            for n in 0..std.num.min(spell.total, MOST_MEMORIZED) {
+                books[kind][level].page.spells.push(gemrb.formats.MemorizedSpell { name, flags: if n < spell.remaining { 1 } else { 0 } })
+            }
+        }
+    }
+    books
+}
+
+// stats and looks
+
+/// InitStatsOnLoad
+priv fn World.start_stats(mut world: World, id: ActorId) needs { std.Log, gemrb.res.Resources } {
+    let .Some(actor) = world.actor(id) else { return }
+    let (animation, state) = (base_of(actor, gemrb.ie.IE_ANIMATION_ID.to_u64()), base_of(actor, gemrb.ie.IE_STATE_ID.to_u64()))
+    world.set_animation(id, animation)
+    let emerges = if world.avatar_of(animation) is .Some(avatar) { avatar.kind == TWO_PIECES } else { false }
+    if state & gemrb.ie.STATE_DEAD != 0 {
+        world.set_stance(id, LYING)
+        let _ = world.modify_actor(id) { mut a => a.core.flags = (a.core.flags & ~(IF_ACTIVE | IF_IDLE)) | IF_REALLYDIED }
+    } else if state & gemrb.ie.STATE_SLEEP != 0 {
+        world.set_stance(id, ASLEEP)
+    } else if emerges {
+        world.set_stance(id, EMERGING)
+        let _ = world.modify_actor(id) { mut a => a.core.wait = EMERGE_TIME }
+    } else {
+        world.set_stance(id, AWAKE)
+    }
+    world.create_derived_stats(id)
+    let levels: u32 = 0
+    if world.actor(id) is .Some(derived) { levels = world.xp_level(derived, false) }
+    // nothing else is among the modified stats yet
+    let constitution = gemrb.ie.IE_CON.to_u64()
+    let _ = world.modify_actor(id) { mut a => a.modified[constitution] = a.base[constitution] }
+    let bonus = world.hit_point_bonus(id, signed_of(levels))
+    let _ = world.modify_actor(id) { mut a => a.base[HIT_POINTS] = a.base[HIT_POINTS].wrapping_add(to_bits(bonus)) }
+    world.set_up_fist(id)
+    let _ = world.modify_actor(id) { mut a => a.modified = a.base.clone() }
+    world.add_bonus_spells(id)
+}
+
+/// A row of avatars.2da.
+struct Avatar {
+    number: u32
+    /// The start of the names of its pictures.
+    prefix: str
+    kind: i32
+    circle_size: i32
+}
+
+/// CharAnimations::CharAnimations: the last avatar whose number is not above the one of the animation.
+priv fn World.avatar_of(mut world: World, animation: u32) -> Option<Avatar> needs { std.Log, gemrb.res.Resources } {
+    let wanted = animation & 0xffff
+    if world.rules.has(gemrb.ie.GFFlags.ONE_BYTE_ANIMID) && (wanted & 0xf000 == 0x6000 || wanted & 0xf000 == 0xe000) { wanted &= 0xff }
+    let .Some(table) = world.tables.load("avatars") else { return .None }
+    let best: Option<(u32, u64)> = .None
+    for row in 0..table.row_count() {
+        let number = number_at(table.row_name(row), 16)
+        let is_better = if best is .Some(other) { number >= other.0 } else { true }
+        if number <= wanted && is_better { best = .Some((number, row)) }
+    }
+    let .Some((number, row)) = best else { return .None }
+    .Some(Avatar { number, prefix: table.field(row, 0).to_owned(), kind: table.int(row, 4), circle_size: table.int(row, 5) })
+}
+
+/// The number of pictures in a cycle of a BAM file. None without the file.
+priv fn picture_count(name: str, cycle: u64) -> Option<i32> needs { std.Log, gemrb.res.Resources } {
+    let found = gemrb.res.Resources.find(name, gemrb.res.ResType.Bam.format(), false)
+    let .Some(file) = move found else { return .None }
+    defer gemrb.res.Resource.close(move file)
+    let bam = try { gemrb.image.decode_bam(file.reader())? } catch { gemrb.image.BadImage { .. } => return .None }
+    .Some(bam.cycle_size(cycle).to_i32())
+}
+
+/// SetUsedWeapon drops the pictures, and those of the stance are made again. A new picture starts at a random frame, but a single one draws nothing.
+// shortcut: only avatars with the file G17 that stand, until stage 11 knows the files of all kinds and stances
+fn World.renew_stance(mut world: World, id: ActorId) needs { std.Log, gemrb.res.Resources } {
+    let .Some(actor) = world.actor(id) else { return }
+    if world.rules.has(gemrb.ie.GFFlags.RESDATA_INI) || actor.motion.stance != AWAKE { return }
+    let face = actor.motion.new_orientation.index().to_u64()
+    let .Some(avatar) = world.avatar_of(base_of(actor, gemrb.ie.IE_ANIMATION_ID.to_u64())) else { return }
+    // the files have 9 of the 16 orientations, and the others are their mirror images
+    let cycle = 63 + (if face > 8 { 16 - face } else { face })
+    let count = picture_count("${avatar.prefix}G17", cycle) ?? 0
+    if count > 1 { let _ = world.draw(0, count - 1) }
+}
+
+/// SetAnimationID
+// shortcut: the speed of the games with resdata.ini, the colors of the circle and the colors of the figure come with stage 11
+fn World.set_animation(mut world: World, id: ActorId, animation: u32) needs { std.Log, gemrb.res.Resources } {
+    if world.rules.has(gemrb.ie.GFFlags.ONE_BYTE_ANIMID) && animation & 0xf000 == 0xe000 {
+        // PST does not color these
+        let _ = world.modify_actor(id) { mut a => a.base[gemrb.ie.IE_COLORCOUNT.to_u64()] = 0 }
+    }
+    let .Some(avatar) = world.avatar_of(animation) else {
+        gemrb.log.error("World", "No avatar for the animation 0x${hex_of(animation)}")
+        let _ = world.modify_actor(id) { mut a => a.figure.no_avatar = true }
+        return
+    }
+    let _ = world.modify_actor(id) { mut a =>
+        a.figure.no_avatar = false
+        a.base[gemrb.ie.IE_DONOTJUMP.to_u64()] = if avatar.circle_size == 0 { BIRD } else { 0 }
+        a.motion.circle_size = avatar.circle_size
+    }
+    let _ = world.change_base_only(id, gemrb.ie.IE_MOVEMENTRATE, USUAL_RATE)
+    if world.rules.has(gemrb.ie.GFFlags.RESDATA_INI) { return }
+    let rate: Option<i32> = .None
+    if world.tables.load("moverate", true) is .Some(table) {
+        if table.find_text(0, "0x${hex_of(animation)}", 0) is .Some(row) { rate = .Some(table.int(row, 1)) }
+    }
+    if rate.is_none() { rate = world.walk_pictures(avatar) }
+    if rate is .Some(number) { let _ = world.change_base_only(id, gemrb.ie.IE_MOVEMENTRATE, to_bits(number)) }
+    let speed = world.calculate_speed(id)
+    let _ = world.modify_actor(id) { mut a => a.figure.walk_scale = speed }
+}
+
+/// Makes the pictures of the walk to the south, which start at a random frame, and gives their number.
+// shortcut: only avatars with the file G11, until stage 11 knows the files of all kinds
+priv fn World.walk_pictures(mut world: World, avatar: Avatar) -> Option<i32> needs { std.Log, gemrb.res.Resources } {
+    // the cycle is drawn before the file is looked for
+    if avatar.number == CHUNKS { let _ = world.draw(0, 8) }
+    let count = picture_count("${avatar.prefix}G11", 0) ?? 0
+    if count == 0 { return .None }
+    if count > 1 { let _ = world.draw(0, count - 1) }
+    .Some(count)
+}
+
+/// At least two digits, as in moverate.2da.
+priv fn hex_of(value: u32) -> str {
+    let digits = std.text.to_hex([((value >> shift) & 0xff).to_u8() for shift in [24u32, 16, 8, 0]])
+    let first: u64 = 0
+    while first < 6 && digits.byte(first) == '0' { first += 1 }
+    digits[first..].clone()
+}

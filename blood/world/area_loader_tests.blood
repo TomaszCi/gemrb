@@ -80,7 +80,14 @@ priv fn trap_text(trap: Trapped) -> str {
 
 fn hash_text(bytes: [u8]) -> str { gemrb.testkit.hex64(gemrb.testkit.hash_bytes(bytes)) }
 
-/// AreaLines of WorldVectors.h, without the actors, which stage 6 loads, and the contents of containers, which stage 9 loads.
+/// HashOf of WorldVectors.h: of the little-endian 32-bit values.
+fn stats_hash(stats: [u32]) -> str {
+    let bytes: Vec<u8> = []
+    for value in stats { for shift in [0u32, 8, 16, 24] { bytes.push(((value >> shift) & 0xff).to_u8()) } }
+    hash_text(bytes)
+}
+
+/// AreaLines of WorldVectors.h, without the contents of containers, which stage 9 loads.
 priv fn area_lines(world: World, id: AreaId, base: u32) -> Vec<str> fails { NotFound } {
     let .Some(area) = world.area(id) else { fail NotFound {} }
     let lines: Vec<str> = []
@@ -88,8 +95,7 @@ priv fn area_lines(world: World, id: AreaId, base: u32) -> Vec<str> fails { NotF
     let t = area.terrain
     let weather = "${area.rain} ${area.snow} ${area.fog} ${area.lightning}"
     lines.push("area ${size.w},${size.h} ${t.size.w},${t.size.h} flags ${hex_text(area.flags)} type ${hex_text(area.kind.to_u32())} weather $weather master ${bit(area.master)} day ${bit(!area.night)} dreams ${res_text(area.dreams[0])} ${res_text(area.dreams[1])} difficulty ${area.difficulty} ${area.original_difficulty} wed ${res_text(area.wed_name)} scripts ${scripts_text(area.core)}")
-    let search = if area.actors.is_empty() { "-" } else { hash_text(t.search) }
-    lines.push("hashes $search ${hash_text(t.material)} ${hash_text(t.height)} ${hash_text(t.light)} ${hash_text(area.explored)} ${hash_text(area.visible)}")
+    lines.push("hashes ${hash_text(t.search)} ${hash_text(t.material)} ${hash_text(t.height)} ${hash_text(t.light)} ${hash_text(area.explored)} ${hash_text(area.visible)}")
     let songs = "songs"
     for song in area.songs { songs.push(" ${song.to_i32()}") }
     lines.push(songs)
@@ -100,6 +106,12 @@ priv fn area_lines(world: World, id: AreaId, base: u32) -> Vec<str> fails { NotF
     lines.push(rest)
     // C++ never sets the name in `tracking`
     lines.push("tracking - ${area.tracking.text.to_i32()} ${bit(area.tracking.enabled)} ${area.tracking.difficulty}")
+    for who in area.actors {
+        let .Some(a) = world.actor(who) else { fail NotFound {} }
+        let place = "${id_text(who.id, base)} ${point_text(a.core.position)} ${a.motion.orientation.index()} ${a.motion.stance} 0"
+        let scripts = std.text.join([res_text(name) for name in a.core.scripts], ",")
+        lines.push("actor ${var_text(a.core.name)} $place home ${point_text(a.motion.home)} ${a.motion.max_walk_distance} appearance ${hex_text(a.schedule)} party ${a.party_slot} flags ${hex_text(a.core.flags)} stats ${stats_hash(a.base)} ${stats_hash(a.modified)} hp ${a.base[0].to_i32()} scripts $scripts")
+    }
     for door in area.doors {
         let sounds = "${res_text(door.open_sound)} ${res_text(door.close_sound)} ${res_text(door.lock_sound)} ${res_text(door.unlock_sound)}"
         lines.push("door ${id_text(door.core.id, base)} ${var_text(door.core.name)} id ${res_text(door.wed_name)} flags ${hex_text(door.flags)} open ${bit(door.open)} box ${region_text(door.core.box)} ${region_text(door.closed_box)} at ${point_text(door.core.position)} ${point_text(door.open_points[0])} ${point_text(door.open_points[1])} tiles ${door.tiles.len()} index ${door.closed_index} sounds $sounds lock ${door.lock_difficulty} secret ${door.discovery} strings ${door.locked_text.to_i32()} ${door.name_text.to_i32()} hp ${door.hit_points} ac ${door.armor_class} link ${var_text(door.linked)} dialog ${res_text(door.core.dialog)} ${trap_text(door.trap)} scripts ${scripts_text(door.core)}")
@@ -149,26 +161,22 @@ priv fn area_lines(world: World, id: AreaId, base: u32) -> Vec<str> fails { NotF
 }
 
 /// What `area_lines` gives of a line of C++. The reverb is a hash of the numbers that gemrb.audio finds for it.
-/// `marked`: the actors are there and mark the search map, whose hash is the first one.
-priv fn comparable(line: str, marked: bool, section: str) -> Option<str> {
+priv fn comparable(line: str, section: str) -> Option<str> {
     let is_iwd = section.contains("in how") || section.contains("in iwd")
-    for start in ["actor ", "draws ", "#", "reverb "] { if line.starts_with(start) { return .None } }
+    for start in ["draws ", "#", "reverb "] { if line.starts_with(start) { return .None } }
     // the generator still has the large fog of the demo here, see the test of the small fog
     if line.starts_with("hashes ") && section.ends_with("in pst") { return .Some(line[line.len() - 85..line.len() - 34].clone()) }
-    if line.starts_with("hashes ") && !line.starts_with("hashes -") && !marked { return .Some("hashes -${line[23..line.len()]}") }
+    // The generator loads these two with the tables and START_ACTIVE of the demo (see FixtureArea of WorldVectors.h), so the flag 10000, the
+    // hashes of the stats and the hit points are those of no game. T598 compares creatures with the engines of both games.
+    if line.starts_with("actor ") && (section.ends_with("in iwd2") || section.ends_with("in pst")) {
+        let at = line.find(" flags ") ?? line.len()
+        let flags = if line[at + 7..at + 9] == "45" { "44${line[at + 9..at + 13]}" } else { "${line[at + 7..at + 13]}" }
+        return .Some("${line[0..at]} flags $flags${line[(line.find_from(" scripts ", at) ?? line.len())..line.len()]}")
+    }
     // C++ leaves this value to chance for a door that is not in the WED file
     if line.starts_with("door ") {
         let at = line.find(" tiles 0 index ") ?? line.len()
         return .Some("${line[0..at]}${line[(line.find_from(" sounds ", at) ?? line.len())..line.len()]}")
-    }
-    // a random first frame (flag 20) comes after the draws for items and actors, which are of stages 6 and 9
-    if line.starts_with("animation ") {
-        // the second digit from the right of the flags in the file
-        let end = line.find(" height ") ?? line.len()
-        if "2367abef".contains(line[end - 2..end - 1]) {
-            let frame = line.find(" frame ") ?? line.len()
-            return .Some("${line[0..frame]}${line[(line.find_from(" appearance ", frame) ?? line.len())..line.len()]}")
-        }
     }
     // the script that an area takes from its name depends on UseAsLibrary in C++, see the test of the scripts
     if is_iwd && line.starts_with("area ") { return .Some(line[0..line.find(" scripts ") ?? line.len()].clone()) }
@@ -192,16 +200,22 @@ priv fn comparable(line: str, marked: bool, section: str) -> Option<str> {
     .Some("${line[0..start]}${line[end..line.len()]}")
 }
 
+/// How many numbers C++ drew in a section.
+priv fn draws_of(section: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, NotFound } {
+    let lines = gemrb.testkit.section_lines("world.txt", section)?
+    for line in lines { if line.starts_with("draws ") { return std.num.parse_u64(line[6..line.len()]) ?? 0 } }
+    fail NotFound {}
+}
+
 priv fn assert_area(world: World, id: AreaId, base: u32, section: str) needs { std.sys.Fs, std.test.Asserts } fails {
     std.sys.IoError
     std.Malformed
     NotFound
 } {
-    let marked = if world.area(id) is .Some(area) { !area.actors.is_empty() } else { false }
     let got: Vec<str> = []
-    for line in area_lines(world, id, base)? { if comparable(line, marked, section) is .Some(text) { got.push(text) } }
+    for line in area_lines(world, id, base)? { if comparable(line, section) is .Some(text) { got.push(text) } }
     let want: Vec<str> = []
-    for line in gemrb.testkit.section_lines("world.txt", section)? { if comparable(line, marked, section) is .Some(text) { want.push(text) } }
+    for line in gemrb.testkit.section_lines("world.txt", section)? { if comparable(line, section) is .Some(text) { want.push(text) } }
     for i in 0..std.num.min(got.len(), want.len()) {
         if got[i] != want[i] { std.test.fail_msg("$section, line ${i + 1}: got ${got[i]}, C++ has ${want[i]}") }
     }
@@ -291,11 +305,13 @@ test "MapTest.FindPathTest" {
 test "T576 areas of the demo game" {
     provide { std.sys.Host } {
         gemrb.testkit.world.with_demo_game() { mut _world, files =>
-            provide { gemrb.res.Live(files), std.Log.Null } {
+            provide { gemrb.res.Live(files), std.Log.Null, Effects.Off, GuiRules.Off, Creatures.Files } {
                 for name in ["ar0100", "ar0110"] {
                     for (part, time) in [("day", 54000u32), ("night", 0u32)] {
                         let world = new_world(576, time)
+                        let before = world.rng.clone()
                         let id = world.load_area(resource(name))?
+                        assert draws(mut before, world.rng) == draws_of("area $name $part")?
                         assert_area(world, id, 10000, "area $name $part")?
                     }
                 }
@@ -308,7 +324,7 @@ test "T576 areas of the demo game" {
 test "T576 the maps of the demo areas" {
     provide { std.sys.Host } {
         gemrb.testkit.world.with_demo_game() { mut _world, files =>
-            provide { gemrb.res.Live(files), std.Log.Null } {
+            provide { gemrb.res.Live(files), std.Log.Null, Effects.Off, GuiRules.Off, Creatures.Files } {
                 let world = new_world(576)
                 let first = world.load_area(resource("ar0100"))?
                 assert world.load_area(resource("AR0100"))? == first && world.areas.len() == 1
@@ -343,7 +359,9 @@ fn game_files(game: str, first: str = "") -> gemrb.res.Manager needs { std.Log, 
     if first != "" { manager.add(first, gemrb.res.Source.cached(first)?) }
     for dir in [
         "gemrb/override/$game", "gemrb/override/shared", "gemrb/unhardcoded/$game", "gemrb/unhardcoded/shared",
-        "gemrb/tests/resources/world", "demo/override",
+        "gemrb/tests/resources/world", "gemrb/tests/resources/formats/cre", "gemrb/tests/resources/formats/chr",
+        "gemrb/tests/resources/formats/itm", "gemrb/tests/resources/formats/spl", "gemrb/tests/resources/formats/pro",
+        "gemrb/tests/resources/formats/sto", if game == "iwd2" { "gemrb/tests/resources/formats/tables" } else { "" }, "demo/override",
     ] {
         if std.sys.Fs.exists(dir)? { manager.add(dir, gemrb.res.Source.cached(dir)?) }
     }
@@ -352,14 +370,20 @@ fn game_files(game: str, first: str = "") -> gemrb.res.Manager needs { std.Log, 
 
 test "T577 area files of all games" {
     provide { std.sys.Host, std.Log.Null } {
+        // the process that wrote the vectors had no random colors, as here with a table that has only its header, see `check_random_colors`
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        std.sys.Fs.write("${t.path()}/randcolr.2da", std.bytes.of_str("2DA V1.0\n0\n 1 2\nA 200 201\n"))?
         for (file, game) in [("bg", "bg1"), ("bg", "bg2"), ("bg", "how"), ("iwd", "iwd"), ("iwd2", "iwd2"), ("pst", "pst")] {
-            let files = game_files(game)?
-            provide { gemrb.res.Live(files) } {
+            let files = game_files(game, t.path())?
+            provide { gemrb.res.Live(files), Creatures.Files, Effects.Off, GuiRules.Off } {
                 let world = new_world(577)
                 let bytes = std.sys.Fs.read(gemrb.testkit.fixture_path("formats/are/$file.are"))?
                 let data = gemrb.formats.read_area(gemrb.streams.Reader.new(bytes), .{ pst: file == "pst", iwd: world.rules.has(gemrb.ie.GFFlags.IWD2_SCRIPTNAME) })?
                 let base = world.next_id
+                let before = world.rng.clone()
                 let id = world.build_area(resource("AR0100"), data, true)?
+                assert draws(mut before, world.rng) == draws_of("area file $file in $game")?
                 assert_area(world, id, base, "area file $file in $game")?
                 assert world.areas[0].reverb == 3
             }
@@ -382,7 +406,7 @@ test "T577 doors" {
         std.sys.Fs.write("${t.path()}/defsound.2da", std.bytes.of_str("2DA V1.0\n*\n RESREF\nOPEN o1\nCLOSE c1\nHOPEN o2\nHCLOSE c2\n"))?
         for game in ["bg2", "iwd2"] {
             let files = game_files(game, t.path())?
-            provide { gemrb.res.Live(files) } {
+            provide { gemrb.res.Live(files), Creatures.Files, Effects.Off, GuiRules.Off } {
                 let world = new_world(577)
                 let data = small_area()
                 data.doors = [sound_door("Plain", 0, "", ""), sound_door("Secret", 128, "", ""), sound_door("Own", 0, "MINE", "YOURS")]
@@ -410,7 +434,7 @@ test "T577 places of regions" {
     provide { std.sys.Host, std.Log.Null } {
         for (game, flag) in [("bg2", 0x400u32), ("iwd2", 0x200), ("pst", 0), ("bg1", 0)] {
             let files = game_files(game)?
-            provide { gemrb.res.Live(files) } {
+            provide { gemrb.res.Live(files), Creatures.Files, Effects.Off, GuiRules.Off } {
                 let world = new_world(577)
                 let data = small_area()
                 for flags in [0u32, 0x200, 0x400] {
@@ -430,7 +454,7 @@ test "T577 places of regions" {
 test "T577 difficulty of IWD2" {
     provide { std.sys.Host, std.Log.Null } {
         let files = game_files("iwd2")?
-        provide { gemrb.res.Live(files) } {
+        provide { gemrb.res.Live(files), Creatures.Files, Effects.Off, GuiRules.Off } {
             // the second byte is for the third difficulty, but C++ stores it in 8 bits, so it never counts
             for (level, difficulty) in [(9u32, 1i32), (10, 2), (11, 2), (200, 2)] {
                 let world = new_world(577)
@@ -456,7 +480,7 @@ test "T577 scripts, tracking, reverb, spawns and notes" {
     provide { std.sys.Host, std.Log.Null } {
         for game in ["bg2", "iwd", "pst"] {
             let files = game_files(game)?
-            provide { gemrb.res.Live(files) } {
+            provide { gemrb.res.Live(files), Creatures.Files, Effects.Off, GuiRules.Off } {
                 let world = new_world(577)
                 let expected = world.rng.clone()
                 let data = small_area()
@@ -489,7 +513,7 @@ test "T577 scripts, tracking, reverb, spawns and notes" {
 }
 
 /// The demo files that ar0100 needs, without one of them.
-priv fn missing_file(without: str, flags: u8 = 0) -> str needs { std.sys.Env, std.sys.Fs, std.Log, std.test.Asserts } fails { std.sys.IoError } {
+priv fn missing_file(without: str, flags: u8 = 0) -> str needs { GuiRules, Effects, std.sys.Env, std.sys.Fs, std.Log, std.test.Asserts } fails { std.sys.IoError } {
     let t = std.r#test.TempDir.with_prefix("gemrb")?
     defer std.r#test.TempDir.close_quiet(move t)
     for name in ["ar0100.are", "AR0100.WED", "AR0100LM.BMP", "AR0100SR.BMP", "AR0100HT.BMP", "terrain.2da", "gemrb.ini", "defsound.2da", "gametime.2da"] {
@@ -501,7 +525,7 @@ priv fn missing_file(without: str, flags: u8 = 0) -> str needs { std.sys.Env, st
     let files = gemrb.res.Manager.new()
     files.add("files", gemrb.res.Source.cached(t.path())?)
     files.add("rules", gemrb.res.Source.cached("gemrb/unhardcoded/shared")?)
-    provide { gemrb.res.Live(files), std.Log.Null } {
+    provide { gemrb.res.Live(files), Creatures.Files, std.Log.Null } {
         // at midnight
         let world = new_world(577, 2400)
         let refused = try {
@@ -515,7 +539,7 @@ priv fn missing_file(without: str, flags: u8 = 0) -> str needs { std.sys.Env, st
 }
 
 test "T577 areas that do not load" {
-    provide { std.sys.Host, std.Log.Null } {
+    provide { std.sys.Host, std.Log.Null, Effects.Off, GuiRules.Off } {
         assert missing_file("")? == ""
         assert missing_file("ar0100.are")? == "ar0100.are"
         assert missing_file("AR0100.WED")? == "ar0100.wed"
@@ -535,7 +559,7 @@ test "T577 changed tiles of the search map" {
         defer std.r#test.TempDir.close_quiet(move t)
         std.sys.Fs.write("${t.path()}/smoverri.2da", std.bytes.of_str("2DA V1.0\n*\n X Y MATERIAL\nar0100 20 80 8\nar0100 21 80 14\nar0110 22 80 8\n"))?
         let files = game_files("bg2", t.path())?
-        provide { gemrb.res.Live(files) } {
+        provide { gemrb.res.Live(files), Creatures.Files, Effects.Off, GuiRules.Off } {
             let world = new_world(577)
             world.build_area(resource("OTHER"), small_area(), true)?
             let map = world.areas[0].terrain
@@ -568,7 +592,7 @@ test "T577 variables of var.var" {
         bytes.append_move(padded("AR0100  Broken", 42))
         std.sys.Fs.write("${t.path()}/var.var", bytes)?
         let files = game_files("bg2", t.path())?
-        provide { gemrb.res.Live(files) } {
+        provide { gemrb.res.Live(files), Creatures.Files, Effects.Off, GuiRules.Off } {
             // only the first 6 letters of the area count
             for name in ["AR0100", "AR0100B"] {
                 let world = new_world(577)
@@ -591,7 +615,7 @@ test "T577 variables of var.var" {
 test "T577 switches of AR6051" {
     provide { std.sys.Host, std.Log.Null } {
         let files = game_files("iwd2")?
-        provide { gemrb.res.Live(files) } {
+        provide { gemrb.res.Live(files), Creatures.Files, Effects.Off, GuiRules.Off } {
             let world = new_world(577)
             let data = small_area()
             data.version = .V91
@@ -608,11 +632,73 @@ test "T577 switches of AR6051" {
     }
 }
 
+/// AREImporter::GetActor: only IWD2 has these flags and takes out who is too easy for the area, and the troll of ar6104 in every case.
+test "T577 flags of actors in an area" {
+    provide { std.sys.Host, std.Log.Null } {
+        for game in ["iwd2", "bg2"] {
+            provide { gemrb.res.Live(game_files(game)?), Creatures.Files, Effects.Off, GuiRules.Off } {
+                let is_iwd2 = game == "iwd2"
+                let creature = gemrb.formats.read_creature(gemrb.streams.Reader.new(std.sys.Fs.read("gemrb/tests/resources/formats/cre/$game.cre")?))?
+                creature.flags = 0
+                creature.allegiance = 128
+                let (seen, safe, enabled) = (gemrb.ie.MC_SEENPARTY, gemrb.ie.MC_INVULNERABLE, gemrb.ie.MC_ENABLED)
+                // flags of the area, margin, name, name of the area, then those of the creature, and if it goes. The area has the difficulty 1
+                for (flags, margin, name, place, own, goes) in [
+                    (0u32, 0u8, "Guard", "AR6104", 0u32, false), (2, 0, "Guard", "AR6104", seen, false), (4, 0, "Guard", "AR6104", safe, false),
+                    (8, 0, "Guard", "AR6104", enabled, false), (14, 0, "Guard", "AR6104", seen | safe | enabled, false), (0, 4, "Guard", "AR6104", 0, true),
+                    (0, 5, "Guard", "AR6104", 0, false), (8, 4, "Guard", "AR6104", enabled, false), (0, 0, "Troll_11", "AR6104", 0, true),
+                    (8, 0, "troll_11", "ar6104", enabled, true), (0, 0, "Troll_11", "AR6105", 0, false), (0, 0, "Troll_1", "AR6104", 0, false),
+                ] {
+                    let world = new_world(577)
+                    let data = small_area()
+                    if is_iwd2 { data.version = .V91 }
+                    data.actors = [gemrb.formats.AreaActor {
+                        name: variable(name), position: at(600, 900), destination: at(600, 900), flags, difficulty_margin: margin, schedule: 0xFFFFFFFF,
+                        talk_count: 7, removal_time: 1234, creature: .Some(creature.clone()),
+                    }]
+                    let area = world.build_area(resource(place), data, true)?
+                    let actors = world.area(area).get()?.actors.clone()
+                    assert actors.len() == 1
+                    let who = world.actor(actors[0]).get()?
+                    let allegiance = who.base[gemrb.ie.IE_EA.to_u64()]
+                    let got = "${hex_text(who.base[gemrb.ie.IE_MC_FLAGS.to_u64()] & (seen | safe | enabled))} $allegiance ${who.core.flags & IF_CLEANUP != 0}"
+                    let has_flags = is_iwd2 && own & enabled != 0
+                    let wanted = "${hex_text(if is_iwd2 { own } else { 0 })} ${if has_flags { gemrb.ie.EA_EVILCUTOFF } else { 128u32 }} ${is_iwd2 && goes}"
+                    if got != wanted { std.test.fail_msg("$game, flags $flags, margin $margin, $name in $place: got $got, C++ has $wanted") }
+                    assert who.talk_count == 7 && who.timers.removal == 1234
+                }
+            }
+        }
+    }
+}
+
+/// AREImporter::GetActor leaves out a copy of Coaxmetal in PST, who is dead already and whose body goes. All others stay.
+test "T577 the dead of PST whose body goes" {
+    provide { std.sys.Host, std.Log.Null } {
+        for (game, state, flags, stays) in [
+            ("pst", gemrb.ie.STATE_DEAD, gemrb.ie.MC_REMOVE_CORPSE | gemrb.ie.MC_KEEP_CORPSE, false), ("pst", gemrb.ie.STATE_DEAD, gemrb.ie.MC_REMOVE_CORPSE, false),
+            ("pst", gemrb.ie.STATE_DEAD, gemrb.ie.MC_KEEP_CORPSE, true), ("pst", 0, gemrb.ie.MC_REMOVE_CORPSE, true),
+            ("bg2", gemrb.ie.STATE_DEAD, gemrb.ie.MC_REMOVE_CORPSE, true),
+        ] {
+            provide { gemrb.res.Live(game_files(game)?), Creatures.Files, Effects.Off, GuiRules.Off } {
+                let world = new_world(577)
+                let creature = gemrb.formats.read_creature(gemrb.streams.Reader.new(std.sys.Fs.read("gemrb/tests/resources/formats/cre/$game.cre")?))?
+                creature.state = state
+                creature.flags = flags
+                let data = small_area()
+                data.actors = [gemrb.formats.AreaActor { position: at(600, 900), destination: at(600, 900), schedule: 0xFFFFFFFF, creature: .Some(creature) }]
+                let area = world.build_area(resource("AR0201"), data, true)?
+                if world.area(area).get()?.actors.is_empty() == stays { std.test.fail_msg("$game, state $state, flags $flags: C++ keeps him: $stays") }
+            }
+        }
+    }
+}
+
 /// Game::AddMap
 test "T576 master areas come first" {
     provide { std.sys.Host } {
         gemrb.testkit.world.with_demo_game() { mut _world, files =>
-            provide { gemrb.res.Live(files), std.Log.Null } {
+            provide { gemrb.res.Live(files), std.Log.Null, Effects.Off, GuiRules.Off, Creatures.Files } {
                 for (masters, names) in [
                     (["none", "none"], ["ar0100", "ar0110"]), (["AR0100", "none"], ["ar0100", "ar0110"]),
                     (["AR0110", "none"], ["ar0110", "ar0100"]), (["AR0100", "AR0110"], ["ar0110", "ar0100"]),
@@ -634,7 +720,7 @@ test "T576 master areas come first" {
 test "T577 the region of a door" {
     provide { std.sys.Host, std.Log.Null } {
         let files = game_files("bg2")?
-        provide { gemrb.res.Live(files) } {
+        provide { gemrb.res.Live(files), Creatures.Files, Effects.Off, GuiRules.Off } {
             for (link, changed) in [("exit", 1u64), ("", 3), ("Nothing", 9)] {
                 let world = new_world(577)
                 let data = small_area()
@@ -675,7 +761,7 @@ test "T577 walls of doors that the WED file does not have" {
         }
         std.sys.Fs.write("${t.path()}/AR0100.WED", bytes)?
         let files = game_files("bg2", t.path())?
-        provide { gemrb.res.Live(files) } {
+        provide { gemrb.res.Live(files), Creatures.Files, Effects.Off, GuiRules.Off } {
             let world = new_world(577)
             let data = small_area()
             for id in ["none", "ONE", "none", "TWO", "none"] {
@@ -704,7 +790,7 @@ test "T577 tracking" {
             for i in 0u64..70 { strings.push("R$i ${if i == 65 { text } else if text == "-1" { "17" } else { "-1" }}\n") }
             std.sys.Fs.write("${t.path()}/strings.2da", std.bytes.of_str(strings))?
             let files = game_files("bg2", t.path())?
-            provide { gemrb.res.Live(files) } {
+            provide { gemrb.res.Live(files), Creatures.Files, Effects.Off, GuiRules.Off } {
                 for (name, number, difficulty, on) in [("ar0100", 811u32, 30i32, enabled), ("AR0110", 812, -5, false), ("AR0120", NO_TEXT, 0, false)] {
                     let world = new_world(577)
                     world.build_area(resource(name), small_area(), true)?

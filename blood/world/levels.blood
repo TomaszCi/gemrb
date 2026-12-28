@@ -1,0 +1,552 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+/// The levels of the classes, and the abilities that classes and kits give.
+namespace gemrb.world
+
+/// ISCLASS of C++. The other numbers are in rules.blood.
+const IS_FIGHTER: u64 = 0
+const IS_BARBARIAN: u64 = 3
+
+const CLASS_NAMES: [str; 13] = [
+    "FIGHTER", "MAGE", "THIEF", "BARBARIAN", "BARD", "CLERIC", "DRUID", "MONK", "PALADIN", "RANGER", "SORCERER", "SHAMAN", "CLASS13",
+]
+
+/// The stat with the level of each class in IWD2.
+const LEVEL_SLOTS: [u32; 13] = [
+    gemrb.ie.IE_LEVELFIGHTER, gemrb.ie.IE_LEVELMAGE, gemrb.ie.IE_LEVELTHIEF, gemrb.ie.IE_LEVELBARBARIAN, gemrb.ie.IE_LEVELBARD,
+    gemrb.ie.IE_LEVELCLERIC, gemrb.ie.IE_LEVELDRUID, gemrb.ie.IE_LEVELMONK, gemrb.ie.IE_LEVELPALADIN, gemrb.ie.IE_LEVELRANGER,
+    gemrb.ie.IE_LEVELSORCERER, gemrb.ie.IE_LEVELSHAMAN, gemrb.ie.IE_LEVELCLASS13,
+]
+
+/// The bit of IE_MC_FLAGS for the old class of somebody with two of them, or 0.
+const WAS_FLAGS: [u32; 13] = [
+    gemrb.ie.MC_WAS_FIGHTER, gemrb.ie.MC_WAS_MAGE, gemrb.ie.MC_WAS_THIEF, 0, 0, gemrb.ie.MC_WAS_CLERIC, gemrb.ie.MC_WAS_DRUID, 0, 0,
+    gemrb.ie.MC_WAS_RANGER, 0, 0, 0,
+]
+
+/// levelslotsbg: from the number of a class to ISCLASS.
+const CLASS_OF_ID: [u64; 23] = [
+    IS_FIGHTER, IS_MAGE, IS_FIGHTER, IS_CLERIC, IS_THIEF, IS_BARD, IS_PALADIN, 0, 0, 0, 0, IS_DRUID, IS_RANGER, 0, 0, 0, 0, 0, 0, IS_SORCERER, IS_MONK,
+    IS_SHAMAN, 12,
+]
+
+const NO_BOOK: u64 = 99
+
+/// The book of each class in IWD2.
+const CLASS_BOOKS: [u64; 13] = [NO_BOOK, 6, NO_BOOK, NO_BOOK, 0, 1, 2, NO_BOOK, 3, 4, 5, NO_BOOK, NO_BOOK]
+
+/// BG2_KITMASK and KIT_BASECLASS
+const KIT_MASK: u32 = 0xffffc000
+const KIT_BASE: u32 = 0x4000
+const KIT_SWASHBUCKLER: u32 = KIT_BASE + 12
+const KIT_BARBARIAN: u32 = KIT_BASE + 31
+
+/// IE_SPL_*
+const WIZARD_SPELL: u16 = 1
+const PRIEST_SPELL: u16 = 2
+const PSIONIC_SPELL: u16 = 3
+const INNATE_SPELL: u16 = 4
+const SONG_SPELL: u16 = 5
+
+/// Books of the games before IWD2. Only IWD has the one of the songs.
+const PLAIN_INNATE_BOOK: u64 = 2
+const PLAIN_SONG_BOOK: u64 = 3
+
+const HIGHEST_SPELL_LEVEL: u64 = 16
+
+// what the tables say
+
+/// A table whose field for a stat is a bonus. `column` is the one of the values of the stat, or -1 for the names of the rows.
+@derive(Copy)
+pub struct StatBonus {
+    pub table: gemrb.strings.ResRef
+    pub stat: u32
+    pub column: i32
+    pub field: u32
+}
+
+/// Lists of 13 are by ISCLASS, the others by the number of the class, which begins with 1.
+pub struct LevelRules {
+    /// classesiwd2: the number of the class, or 0.
+    pub ids: Vec<u32> = Vec.filled(CLASS_MASKS, 0)
+    /// By class, then by ISCLASS: the stat with the level.
+    pub level_stats: Vec<Vec<u32>> = []
+    pub dual_swap: Vec<u32> = []
+    /// A bit for each part of a class like FIGHTER_MAGE.
+    pub multi: Vec<u32> = []
+    /// The last level with a bonus of the constitution.
+    pub roll_levels: Vec<i32> = []
+    pub weapon_slots: Map<u32, u8> = Map.new()
+    /// The base attack bonus of IWD2 by level.
+    pub attack: Vec<Vec<i32>> = Vec.filled(CLASS_MASKS, [])
+    pub skill_races: Vec<Vec<i32>> = []
+    /// luck.2da
+    pub luck: Vec<StatBonus> = []
+    /// The highest value of an ability.
+    pub highest: i32 = 25
+    /// The stat whose value finds the fist.
+    pub fist_stat: u32 = gemrb.ie.IE_CLASS
+}
+
+fn LevelRules.load(mut tables: gemrb.formats.Tables, rules: Rules, highest: i32, fist_stat: i32) -> LevelRules needs { std.Log, gemrb.res.Resources } {
+    let levels = LevelRules { highest }
+    if fist_stat >= 0 && fist_stat.to_u64() < STATS { levels.fist_stat = fist_stat.to_u32() }
+    if tables.load("skillrac") is .Some(table) { levels.skill_races = skill_races_of(table) }
+    if tables.load("luck", true) is .Some(table) { levels.luck = stat_bonuses_of(table) }
+    if rules.has(gemrb.ie.GFFlags.LEVELSLOT_PER_CLASS) { levels.load_iwd2(mut tables, rules.classes.len()) } else { levels.load_plain(mut tables, rules.classes.len()) }
+    levels
+}
+
+/// Each row begins with the number of the race, which in IWD2 is that of the subrace too.
+priv fn skill_races_of(table: gemrb.formats.Table) -> Vec<Vec<i32>> needs { std.Log, gemrb.res.Resources } {
+    let names = gemrb.formats.load_symbols("subrace", true)
+    if names.is_none() { names = gemrb.formats.load_symbols("race", true) }
+    let rows: Vec<Vec<i32>> = []
+    for row in 0..table.row_count() {
+        let values: Vec<i32> = [if names is .Some(symbols) { symbols.value(table.row_name(row)) ?? -1 } else { 0 }]
+        for column in 0..table.column_count() { values.push(table.int(row, column)) }
+        rows.push(values)
+    }
+    rows
+}
+
+priv fn stat_bonuses_of(table: gemrb.formats.Table) -> Vec<StatBonus> needs { std.Log, gemrb.res.Resources } {
+    let .Some(stats) = gemrb.formats.load_symbols("stats") else { return [] }
+    [
+        StatBonus {
+            table: gemrb.strings.ResRef.new(table.row_name(row)), stat: gemrb.formats.translate_stat(stats, table.field(row, 0)), column: table.int(row, 1),
+            field: table.uint(row, 2),
+        } for row in 0..table.row_count()
+    ]
+}
+
+/// IWD2 has other names for two of the classes.
+priv fn iwd2_name(index: u64) -> str { match index { IS_THIEF => "ROGUE", IS_MAGE => "WIZARD", _ => CLASS_NAMES[index].clone() } }
+
+priv fn LevelRules.load_iwd2(mut levels: LevelRules, mut tables: gemrb.formats.Tables, count: u64) needs { std.Log, gemrb.res.Resources } {
+    let names: Vec<(u64, str)> = []
+    if tables.load("classes") is .Some(table) {
+        for i in 0..std.num.min(table.row_count(), std.num.min(count, CLASS_MASKS)) {
+            // the kits are in the same table
+            if table.uint_named(table.row_name(i), "CLASS") != 0 { continue }
+            levels.ids[i] = table.uint_named(iwd2_name(i), "CLASSID")
+            names.push((i, table.field_named(iwd2_name(i), "TOHIT").to_owned()))
+        }
+    }
+    for (i, name) in names { if tables.load(name, true) is .Some(table) { levels.attack[i] = [table.int(row, 0) for row in 0..table.row_count()] } }
+}
+
+/// The other games have three levels, whose classes the class of the actor tells.
+priv fn LevelRules.load_plain(mut levels: LevelRules, mut tables: gemrb.formats.Tables, count: u64) needs { std.Log, gemrb.res.Resources } {
+    levels.level_stats = Vec.filled(count, [])
+    levels.dual_swap = Vec.filled(count, 0)
+    levels.multi = Vec.filled(count, 0)
+    levels.roll_levels = Vec.filled(count, 0)
+    let ids: Map<str, u32> = Map.new()
+    let names: Map<u32, str> = Map.new()
+    if tables.load("clastext", true) is .Some(table) {
+        for i in 0..table.row_count() {
+            let id = table.uint_named(table.row_name(i), "CLASSID")
+            ids.insert(table.row_name(i).to_owned(), id)
+            if !names.contains(id) { names.insert(id, table.row_name(i).to_owned()) }
+        }
+    }
+    let known: Map<str, u32> = Map.new()
+    if tables.load("classes") is .Some(table) {
+        for i in 0..count {
+            let name = table.row_name(i).to_owned()
+            let id = ids.get_cloned(name) ?? 0
+            if id == 0 || id.to_u64() > count { continue }
+            known.insert(name.clone(), id)
+            // the barbarian of BG2 has the number of the fighter
+            if levels.level_stats[id.to_u64() - 1].is_empty() { levels.add_class(table, name, id, names) }
+        }
+    }
+    if tables.load("numwslot", true) is .Some(table) {
+        for i in 0..table.row_count() {
+            levels.weapon_slots.insert(known.get_cloned(table.row_name(i)) ?? 0, std.num.min(table.uint(i, table.column_index("SLOTS") ?? std.u64.MAX), 4).to_u8())
+        }
+    }
+}
+
+/// A row of classes.2da. `names`: those of the classes by number.
+priv fn LevelRules.add_class(mut levels: LevelRules, table: gemrb.formats.Table, name: str, id: u32, names: Map<u32, str>) {
+    let at = id.to_u64() - 1
+    levels.level_stats[at] = Vec.filled(CLASS_MASKS, 0)
+    let multi = table.uint_named(name, "MULTI")
+    levels.multi[at] = multi
+    let bonus_level = table.int_named(name, "CONBONLVL")
+    if multi == 0 {
+        if (CLASS_NAMES.find_index { other => other == name }) is .Some(index) {
+            levels.ids[index] = id
+            levels.level_stats[at][index] = gemrb.ie.IE_LEVEL
+            levels.roll_levels[at] = bonus_level
+        }
+        return
+    }
+    let count = count_bits(multi)
+    // the levels are in the order of the name, which is not the one of the bits
+    let parts = name.split("_")
+    let (has_warrior, found) = (false, 0u64)
+    for bit in 0u32..32 {
+        if (multi >> bit) & 1 == 0 { continue }
+        let part = names.get_cloned(bit + 1) ?? ""
+        if (CLASS_NAMES.find_index { other => other == part }) is .Some(index) {
+            for k in 0..parts.len() {
+                if parts[k] == part { levels.level_stats[at][index] = match k { 0 => gemrb.ie.IE_LEVEL, 1 => gemrb.ie.IE_LEVEL2, _ => gemrb.ie.IE_LEVEL3 } }
+            }
+            // that of a warrior counts more
+            if !has_warrior {
+                has_warrior = index == IS_FIGHTER || index == IS_RANGER || index == IS_PALADIN || index == IS_BARBARIAN
+                if bonus_level > levels.roll_levels[at] || has_warrior || found == 0 { levels.roll_levels[at] = bonus_level }
+            }
+        }
+        // the old class of two whose level is in IE_LEVEL and not in IE_LEVEL2
+        if count == 2 && (if found == 0 { part == parts[0] } else { levels.dual_swap[at] == 0 }) {
+            levels.dual_swap[at] = table.uint_named(part, "MC_WAS_ID")
+        }
+        found += 1
+    }
+}
+
+// levels
+
+fn base_of(actor: Actor, stat: u64) -> u32 { actor.base[stat] }
+
+/// A race of IWD2 has the subrace in its lower half.
+fn World.race_of(world: World, actor: Actor) -> u32 {
+    let (race, subrace) = (actor.stat(gemrb.ie.IE_RACE), actor.stat(gemrb.ie.IE_SUBRACE))
+    if world.rules.has(gemrb.ie.GFFlags.RULES_3ED) && subrace != 0 { ((race & 0xffff) << 16) | subrace } else { race }
+}
+
+/// HasPlayerClass: monsters have higher numbers.
+fn World.has_player_class(world: World, actor: Actor) -> bool {
+    let class = base_of(actor, gemrb.ie.IE_CLASS.to_u64())
+    class > 0 && class.to_u64() < world.rules.classes.len()
+}
+
+/// ResetMC
+fn World.reset_multiclass(mut world: World, id: ActorId) {
+    let multi: Vec<u32> = world.rules.levels.multi.clone()
+    let _ = world.modify_actor(id) { mut a =>
+        let class = base_of(a, gemrb.ie.IE_CLASS.to_u64()).to_u64()
+        a.multiclass = if a.version == .Iwd2 || class == 0 { 0 } else { multi.get_cloned(class - 1) ?? 0 }
+    }
+}
+
+/// The old class. 0 for two bits, as some monsters have garbage there.
+priv fn old_class_of(actor: Actor) -> u32 {
+    let flags = actor.stat(gemrb.ie.IE_MC_FLAGS) & gemrb.ie.MC_WAS_ANY
+    if count_bits(flags) == 1 { flags } else { 0 }
+}
+
+/// IsDualClassed: has given up a class for another one.
+fn World.is_dual_classed(world: World, actor: Actor) -> bool { world.has_player_class(actor) && old_class_of(actor) != 0 }
+
+/// GetXPLevel: the average of all classes, but the sum in IWD2.
+pub fn World.xp_level(world: World, actor: Actor, modified: bool) -> u32 {
+    let stats = if modified { actor.modified } else { actor.base }
+    if actor.version == .Iwd2 { return stats[gemrb.ie.IE_CLASSLEVELSUM.to_u64()] }
+    let levels = [stats[stat.to_u64()].to_u64() for stat in [gemrb.ie.IE_LEVEL, gemrb.ie.IE_LEVEL2, gemrb.ie.IE_LEVEL3]]
+    let count: u64 = 1
+    if world.is_dual_classed(actor) { if levels[1] > 0 { count = 2 } } else if actor.multiclass != 0 { count = std.num.min(count_bits(actor.multiclass), 3) }
+    let sum: u64 = 0
+    for i in 0..count { sum += levels[i] }
+    // rounded
+    ((2 * sum + count) / (2 * count)).to_u32()
+}
+
+/// IsDualSwap: the level of the old class comes first.
+priv fn World.is_dual_swap(world: World, actor: Actor) -> bool {
+    world.is_dual_classed(actor) && world.rules.levels.dual_swap.get_cloned(base_of(actor, gemrb.ie.IE_CLASS.to_u64()).to_u64() - 1) == .Some(old_class_of(actor))
+}
+
+/// The levels of the old and of the new class.
+fn World.dual_levels(world: World, actor: Actor) -> (u32, u32) {
+    let (first, second) = (base_of(actor, gemrb.ie.IE_LEVEL.to_u64()), base_of(actor, gemrb.ie.IE_LEVEL2.to_u64()))
+    if world.is_dual_swap(actor) { (first, second) } else { (second, first) }
+}
+
+/// IsDualInactive: the old class sleeps until the new one has more levels.
+pub fn World.is_dual_inactive(world: World, actor: Actor) -> bool {
+    world.is_dual_classed(actor) && world.dual_levels(actor).0 >= world.xp_level(actor, false)
+}
+
+/// GetActiveClass: the number of the class without the one that sleeps.
+pub fn World.active_class(world: World, actor: Actor) -> u32 {
+    if !world.is_dual_inactive(actor) {
+        // while the actor is made, it has no modified stats
+        let class = actor.stat(gemrb.ie.IE_CLASS)
+        return if class == 0 { base_of(actor, gemrb.ie.IE_CLASS.to_u64()) } else { class }
+    }
+    let flag = old_class_of(actor)
+    let index = (WAS_FLAGS.find_index { other => other == flag }) ?? (CLASS_MASKS - 1)
+    let old = world.rules.levels.ids[index]
+    if old == 0 { return 0 }
+    let left = actor.multiclass & ~(1u32 << ((old - 1) & 31))
+    for bit in 0u32..32 { if left == 1u32 << bit { return bit + 1 } }
+    old
+}
+
+/// GetClassLevel: `index` is ISCLASS. 0 for a class that sleeps.
+pub fn World.class_level(world: World, actor: Actor, index: u64) -> u32 {
+    if index >= CLASS_MASKS { return 0 }
+    if actor.version == .Iwd2 { return base_of(actor, LEVEL_SLOTS[index].to_u64()) }
+    if !world.has_player_class(actor) { return 0 }
+    let class = base_of(actor, gemrb.ie.IE_CLASS.to_u64()).to_u64()
+    // barbarians are a kit of the fighters
+    if index == IS_BARBARIAN && world.level_stat(class, IS_FIGHTER) != 0 && base_of(actor, gemrb.ie.IE_KIT.to_u64()) == KIT_BARBARIAN {
+        return base_of(actor, gemrb.ie.IE_LEVEL.to_u64())
+    }
+    // the nameless one has the levels of a fighter/mage/thief, whatever he is now
+    if world.is_nameless(actor) { class = 10 }
+    let stat = world.level_stat(class, index)
+    if stat == 0 || (world.is_dual_inactive(actor) && old_class_of(actor) == WAS_FLAGS[index]) { return 0 }
+    base_of(actor, stat.to_u64())
+}
+
+priv fn World.level_stat(world: World, class: u64, index: u64) -> u32 {
+    let stats = world.rules.levels.level_stats
+    // the row of a class that classes.2da does not have is empty
+    if class > stats.len() { 0 } else { stats[class - 1].get_cloned(index) ?? 0 }
+}
+
+fn World.is_nameless(world: World, actor: Actor) -> bool {
+    world.rules.has(gemrb.ie.GFFlags.PST_STATE_FLAGS) && base_of(actor, gemrb.ie.IE_SPECIFIC.to_u64()) == 2
+}
+
+/// GetClassMask: a bit for each class of IWD2.
+pub fn World.class_mask(world: World, actor: Actor) -> u32 {
+    let mask: u32 = 0
+    for i in 0..CLASS_MASKS {
+        // C++ shifts by -1 for a class without a number, which gives the highest bit
+        if actor.stat(LEVEL_SLOTS[i]) > 0 { mask |= 1u32 << (world.rules.levels.ids[i].wrapping_sub(1) & 31) }
+    }
+    mask
+}
+
+fn World.is_warrior(world: World, actor: Actor) -> bool {
+    [IS_FIGHTER, IS_BARBARIAN, IS_RANGER, IS_PALADIN].any { index => world.class_level(actor, index) != 0 }
+}
+
+/// GetLevelInClass: by the number of the class.
+fn World.level_in_class(world: World, actor: Actor, class: u32) -> u32 {
+    if actor.version == .Iwd2 {
+        return if (world.rules.levels.ids.find_index { id => id == class }) is .Some(index) { world.class_level(actor, index) } else { 0 }
+    }
+    world.class_level(actor, if class.to_u64() < CLASS_OF_ID.len() { CLASS_OF_ID[class.to_u64()] } else { IS_FIGHTER })
+}
+
+/// GetFavoredPenalties: how many neighbours in the list of levels are more than one apart.
+fn World.unfavoured_levels(world: World, actor: Actor) -> i32 {
+    if !world.rules.has(gemrb.ie.GFFlags.RULES_3ED) { return 0 }
+    let levels = [world.class_level(actor, i) for i in 0..CLASS_MASKS if world.class_level(actor, i) != 0]
+    if levels.len() < 2 { return 0 }
+    let race = world.race_of(actor)
+    let favoured: u32 = 0
+    for entry in world.rules.races { if to_bits(entry.id) == race { favoured = to_bits(entry.favored_class) } }
+    levels.sort()
+    if favoured == ANY_CLASS {
+        // the highest one is the favoured one
+        levels.truncate(levels.len() - 1)
+    } else {
+        // the number for men is in the lower byte
+        let own = world.level_in_class(actor, (if actor.stat(gemrb.ie.IE_SEX) == gemrb.ie.SEX_MALE { favoured } else { favoured >> 8 }) & 15)
+        let before = levels.len()
+        levels.retain { level => level != own }
+        let same = before - levels.len()
+        if same == before { return 0 }
+        // the other classes with this level go to the end, out of order
+        for _ in 1..std.num.max(same, 1) { levels.push(own) }
+    }
+    let count: i32 = 0
+    for i in 1..levels.len() { if levels[i].to_i64() - levels[i - 1].to_i64() > 1 { count += 1 } }
+    count
+}
+
+const ANY_CLASS: u32 = 0xFFFFFFFF
+
+// kits
+
+/// GetIWD2KitIndex: the place in `Rules.kits`, first among those of the class. `strict`: only there.
+priv fn World.kit_place(world: World, kit: u32, class: u32, strict: bool = false) -> Option<u64> {
+    let kits = world.rules.kits
+    if class != 0 {
+        let own = kits.find_index { other => other.class == class && other.id & kit != 0 }
+        if own.is_some() || strict { return own }
+    }
+    // the lowest class counts, then the first row
+    let best: Option<u64> = .None
+    for i in 0..kits.len() {
+        let is_better = if best is .Some(other) { kits[i].class < kits[other].class } else { true }
+        if kits[i].id & kit != 0 && is_better { best = .Some(i) }
+    }
+    best
+}
+
+/// GetKitName
+fn World.kit_name(world: World, kit: u32) -> str { if world.kit_place(kit, 0) is .Some(i) { world.rules.kits[i].name.clone() } else { "" } }
+
+/// GetClassName
+fn World.class_name(world: World, class: u32) -> str { if world.rules.classes.get_view(class.to_u64()) is .Some(rules) { rules.name.clone() } else { "" } }
+
+/// The table with the abilities of a class.
+priv fn World.class_abilities(world: World, class: u32) -> gemrb.strings.ResRef {
+    if world.rules.classes.get_view(class.to_u64()) is .Some(rules) { rules.abilities } else { gemrb.strings.ResRef.new("") }
+}
+
+/// IsKitInactive: the class of the kit sleeps.
+priv fn World.is_kit_inactive(world: World, actor: Actor) -> bool {
+    !world.rules.has(gemrb.ie.GFFlags.RULES_3ED) && world.is_dual_inactive(actor) &&
+        world.kit_place(actor.stat(gemrb.ie.IE_KIT), world.active_class(actor), true).is_none()
+}
+
+/// A table of abilities up to a level.
+@derive(Copy)
+struct AbilityUse { table: gemrb.strings.ResRef, level: i32, takes: bool, gives: bool }
+
+/// ApplyKit: gives the abilities of all levels, after those before the `gained` levels are taken. `remove`: only takes them.
+/// `class`: only IWD2 needs it, and any other game that knows which class has the new levels.
+pub fn World.apply_kit(mut world: World, id: ActorId, remove: bool, class: u32, gained: i32) -> bool needs { std.Log, gemrb.res.Resources, Effects } {
+    let .Some(actor) = world.actor(id) else { return false }
+    let kit = actor.stat(gemrb.ie.IE_KIT)
+    let own = if actor.version == .Iwd2 { class } else { actor.stat(gemrb.ie.IE_CLASS) }
+    let (table, kit_class) = (gemrb.strings.ResRef.new(""), 0u32)
+    if actor.version == .Iwd2 {
+        kit_class = own
+        table = if world.kit_place(kit, class, true) is .Some(i) { world.rules.kits[i].abilities } else { world.class_abilities(class) }
+    } else if kit & KIT_MASK != KIT_BASE || class != 0 {
+        if world.kit_place(kit, if class == 0 { world.active_class(actor) } else { class }) is .Some(i) {
+            // the first row stands for no kit
+            if world.rules.kits[i].row != 0 {
+                kit_class = world.rules.kits[i].class
+                table = world.rules.kits[i].abilities
+                if table.is_empty() {
+                    gemrb.log.error("World", "The kit $kit has no table of abilities")
+                    return false
+                }
+            }
+        }
+    }
+    let uses: Vec<AbilityUse> = []
+    if actor.multiclass != 0 {
+        let is_dual = world.is_dual_classed(actor)
+        let has_kit = !world.is_kit_inactive(actor)
+        for part in 1u32..std.num.min(world.rules.classes.len(), 33).to_u32() {
+            if (actor.multiclass >> (part - 1)) & 1 == 0 { continue }
+            let level = signed_of(world.level_in_class(actor, part))
+            uses.push(if part == kit_class && has_kit {
+                // whoever has the old class back lost its abilities when it went to sleep
+                AbilityUse { table, level, takes: !is_dual, gives: is_dual || !remove }
+            } else {
+                AbilityUse { table: world.class_abilities(part), level, takes: true, gives: !remove }
+            })
+        }
+    } else {
+        if own.to_u64() >= world.rules.classes.len() { return false }
+        let level = signed_of(world.level_in_class(actor, own))
+        uses.push(AbilityUse { table: if kit_class == own { table } else { world.class_abilities(own) }, level, takes: true, gives: !remove })
+    }
+    for entry in uses {
+        if entry.table.is_empty() || name_of(entry.table).starts_with("*") || entry.level == 0 { continue }
+        if entry.takes { world.use_abilities(id, entry.table, entry.level.wrapping_sub(std.num.max(gained, 0)), true) }
+        if entry.gives { world.use_abilities(id, entry.table, entry.level, false) }
+    }
+    true
+}
+
+/// ApplyClab: the table has a column for each level.
+priv fn World.use_abilities(mut world: World, id: ActorId, name: gemrb.strings.ResRef, levels: i32, remove: bool) needs { std.Log, gemrb.res.Resources, Effects } {
+    let entries: Vec<str> = []
+    if world.tables.load(name_of(name)) is .Some(table) {
+        for level in 0..std.num.max(levels, 0).to_u64() { for row in 0..table.row_count() { entries.push(table.field(row, level).to_owned()) } }
+    }
+    for entry in entries { world.use_ability(id, entry, remove) }
+}
+
+/// ApplyClabEntry: a kind of 3 letters, then the name of a spell.
+// shortcut: RA_ takes no abilities, until stage 10 finds spells by their number
+priv fn World.use_ability(mut world: World, id: ActorId, entry: str, remove: bool) needs { std.Log, gemrb.res.Resources, Effects } {
+    let is_name = has_prefix(entry, "FA_")
+    let is_song = has_prefix(entry, "FS_")
+    if has_prefix(entry, "GA_") {
+        let spell = gemrb.strings.ResRef.new(entry[3..])
+        if remove { world.forget_spell(id, spell) } else { world.learn(id, spell, .None, true) }
+    } else if has_prefix(entry, "AP_") || is_name || is_song {
+        let spell = gemrb.strings.ResRef.new(entry[3..])
+        if remove {
+            let _ = world.modify_actor(id) { mut a => a.effects.remove_source(spell) }
+            Effects.undo_spell(mut world, spell, id)
+            return
+        }
+        // C++ learns these two only to tell their names, but their slots stay
+        if is_name { world.learn(id, spell, .Some(INNATE_BOOK), true) } else if is_song { world.learn(id, spell, .Some(SONG_BOOK), false) }
+        if is_name || is_song { world.forget_spell(id, spell) }
+        Effects.apply_spell(mut world, spell, id, id, 0)
+    }
+}
+
+/// AddSpellMemorization: IWD2 has all books, and only IWD has one for songs besides the other three.
+fn Rules.has_spell_page(rules: Rules, kind: u64, level: u64) -> bool {
+    let books = if rules.has(gemrb.ie.GFFlags.HAS_SPELLLIST) { BOOKS } else if rules.has(gemrb.ie.GFFlags.IWD_MAP_DIMENSIONS) { 4u64 } else { 3u64 }
+    kind < books && level <= HIGHEST_SPELL_LEVEL
+}
+
+/// LearnSpell for the abilities of a class. `book`: only for IWD2, which has the others by the kind of the spell.
+// shortcut: no message, no numbers of spells in other books of IWD2, and no order of known spells by name, until stage 8
+priv fn World.learn(mut world: World, id: ActorId, spell: gemrb.strings.ResRef, book: Option<u64>, memorize: bool) needs { std.Log, gemrb.res.Resources } {
+    let .Some(actor) = world.actor(id) else { return }
+    if !memorize && (actor.spellbook.books.any { levels => levels.any { level => level.page.spells.any { s => s.flags != 0 && s.name == spell } } }) { return }
+    let found = gemrb.res.Resources.find(name_of(spell), gemrb.res.ResType.Spl.format(), false)
+    let .Some(file) = move found else { return }
+    defer gemrb.res.Resource.close(move file)
+    let data = try { gemrb.formats.read_spell(file.reader())? } catch { gemrb.formats.BadFormat { .. } => return }
+    let is_iwd2 = world.rules.has(gemrb.ie.GFFlags.HAS_SPELLLIST)
+    let (kind, level, innate) = if is_iwd2 {
+        // C++ keeps the level in 16 bits
+        (book ?? (if data.kind == SONG_SPELL { SONG_BOOK } else { INNATE_BOOK }), data.level.wrapping_sub(1).to_u64() & 0xffff, INNATE_BOOK)
+    } else {
+        let kind = match data.kind {
+            WIZARD_SPELL | PSIONIC_SPELL => WIZARD_SPELLS.to_u64(),
+            PRIEST_SPELL => PRIEST_SPELLS.to_u64(),
+            SONG_SPELL => PLAIN_SONG_BOOK,
+            _ => PLAIN_INNATE_BOOK,
+        }
+        (kind, if data.kind > SONG_SPELL { 0u64 } else { data.level.to_u64().saturating_sub(1) }, PLAIN_INNATE_BOOK)
+    }
+    if !world.rules.has_spell_page(kind, level) { return }
+    let is_memorized = memorize || data.kind == INNATE_SPELL
+    let _ = world.modify_actor(id) { mut a =>
+        if a.spellbook.books.is_empty() { a.spellbook.books = empty_books() }
+        let is_known = is_iwd2 && a.spellbook.books[kind].any { page => page.known.any { k => k.name == spell && k.level.to_u64() == level } }
+        add_level(mut a.spellbook.books, kind, level)
+        if !is_known {
+            a.spellbook.books[kind][level].known.push(gemrb.formats.KnownSpell { name: spell, level: level.to_u16(), kind: kind.to_u16() })
+            // an innate ability and a song bring their own slot
+            if kind == innate || kind == SONG_BOOK || kind == PLAIN_SONG_BOOK {
+                a.spellbook.books[kind][level].page.slots = a.spellbook.books[kind][level].page.slots.wrapping_add(1)
+                a.spellbook.books[kind][level].page.slots_with_bonus = a.spellbook.books[kind][level].page.slots_with_bonus.wrapping_add(1)
+            }
+            if !is_memorized { return }
+        }
+        let has_place = a.spellbook.books[kind][level].page.slots_with_bonus.to_u64() > a.spellbook.books[kind][level].page.spells.len()
+        if has_place || kind == innate || (a.spellbook.sorcerer >> kind.to_i32()) & 1 != 0 {
+            a.spellbook.books[kind][level].page.spells.push(gemrb.formats.MemorizedSpell { name: spell, flags: if is_memorized { 1 } else { 0 } })
+        }
+    }
+}
+
+/// RemoveSpell. The slots stay.
+priv fn World.forget_spell(mut world: World, id: ActorId, spell: gemrb.strings.ResRef) {
+    let _ = world.modify_actor(id) { mut a =>
+        for book in mut a.spellbook.books {
+            for level in mut book {
+                let before = level.known.len()
+                level.known.retain { k => k.name != spell }
+                if level.known.len() != before { level.page.spells.retain { s => s.name != spell } }
+            }
+        }
+    }
+}

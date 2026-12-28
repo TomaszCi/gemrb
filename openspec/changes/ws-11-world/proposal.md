@@ -40,6 +40,8 @@ A result that differs and is not on this list is a defect of the port.
 | D845 | a member whose area name changes while its area is loaded is afterwards in the lists of both areas (to confirm) | it leaves the old area |
 | D846 | resting until all are healed never ends if a rest heals nobody, for example with a lasting penalty on hit points, and closing the gaps in the party never ends if two members share a slot (to confirm) | both end |
 | D847 | a recovery rate of 0 in `intoxcon.2da` divides by zero (to confirm) | it removes no intoxication |
+| D848 | the experience limit of a class in IWD2 is stored by the internal index of the class and read by its number, so each class has the limit of another one (`Actor.cpp:1936` and `8228`, to confirm) | each class has its own limit |
+| D849 | the bonus of a negative ability is computed from the unsigned number: -4 gives 2147483641 (`Actor.cpp:10425`, to confirm) | -7, as the formula says |
 
 ## Out of scope
 

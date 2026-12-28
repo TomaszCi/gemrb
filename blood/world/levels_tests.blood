@@ -1,0 +1,389 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace gemrb.world
+
+// No vector has these cases, the values come from reading Actor.cpp. The vectors `[refreshing in ...]` cover the usual ones.
+
+const STAT_LEVEL: u32 = gemrb.ie.IE_LEVEL
+const STAT_LEVEL2: u32 = gemrb.ie.IE_LEVEL2
+/// Levels of IWD2 by class.
+const FIGHTER: u32 = 34
+const MAGE: u32 = 68
+const THIEF: u32 = 69
+const CLERIC: u32 = 242
+
+/// A protagon who is not in the party, with these stats in both sets.
+priv fn person(mut world: World, stats: [(u32, u32)]) -> ActorId needs { Creatures, Effects, GuiRules, std.Log, gemrb.res.Resources } fails { NotFound } {
+    let id = put_creature(mut world, world.game.current.get()?, .Protagon, at(600, 900))?
+    let _ = world.modify_actor(id) { mut a => for (stat, value) in stats { set_both(mut a, stat, value) } }
+    world.create_derived_stats(id)
+    let _ = world.take_events()
+    id
+}
+
+/// The active class, whether the actor has two classes and the old one is off, the average level, and the levels that are not 0 by class.
+priv fn class_text(world: World, id: ActorId) -> str fails { NotFound } {
+    let a = world.actor(id).get()?
+    let levels = std.text.join(["$i:${world.class_level(a, i)}" for i in 0u64..14 if world.class_level(a, i) != 0], ",")
+    "${world.active_class(a)} ${bit(world.is_dual_classed(a))}${bit(world.is_dual_inactive(a))} ${world.xp_level(a, false)} $levels"
+}
+
+priv fn class_number(world: World, name: str) -> u32 fails { NotFound } { world.rules.classes.find_index({ class => class.name == name }).get()?.to_u32() }
+
+test "T600 two classes one after the other" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { gemrb.res.Live(game_files("bg2")?), Creatures.Files, Noted } {
+            let world = vector_world(1)?
+            // a fighter/mage has the level of the fighter first
+            let class = class_number(world, "FIGHTER_MAGE")?
+            let (fighter, mage) = (class_number(world, "FIGHTER")?, class_number(world, "MAGE")?)
+            for (flags, first, second, expected) in [
+                // the old class sleeps until the new one has more levels, and the average rounds up
+                (gemrb.ie.MC_WAS_FIGHTER, 9u32, 1u32, "$mage 11 5 1:1"), (gemrb.ie.MC_WAS_FIGHTER, 9, 9, "$mage 11 9 1:9"),
+                (gemrb.ie.MC_WAS_FIGHTER, 9, 10, "$class 10 10 0:9,1:10"), (gemrb.ie.MC_WAS_FIGHTER, 1, 2, "$class 10 2 0:1,1:2"),
+                (gemrb.ie.MC_WAS_MAGE, 1, 9, "$fighter 11 5 0:1"), (gemrb.ie.MC_WAS_MAGE, 10, 9, "$class 10 10 0:10,1:9"),
+                // no new class yet
+                (gemrb.ie.MC_WAS_MAGE, 9, 0, "$class 10 9 0:9"),
+                // two old classes are a mistake in the file, then he has both classes at once
+                (gemrb.ie.MC_WAS_MAGE | gemrb.ie.MC_WAS_FIGHTER, 9, 1, "$class 00 5 0:9,1:1"), (0, 9, 2, "$class 00 6 0:9,1:2"),
+                // the other bits say nothing about classes
+                (gemrb.ie.MC_EXPORTABLE, 9, 2, "$class 00 6 0:9,1:2"),
+            ] {
+                let id = person(mut world, [(gemrb.ie.IE_CLASS, class), (gemrb.ie.IE_MC_FLAGS, flags), (STAT_LEVEL, first), (STAT_LEVEL2, second)])?
+                assert class_text(world, id)? == expected
+            }
+        }
+    }
+}
+
+test "T600 creatures without a class of players" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { gemrb.res.Live(game_files("bg2")?), Creatures.Files, Noted } {
+            let world = vector_world(1)?
+            for class in [0u32, world.rules.classes.len().to_u32(), 155] {
+                let id = person(mut world, [(gemrb.ie.IE_CLASS, class), (gemrb.ie.IE_MC_FLAGS, gemrb.ie.MC_WAS_MAGE), (STAT_LEVEL, 7), (STAT_LEVEL2, 9)])?
+                assert class_text(world, id)? == "$class 00 7 "
+                assert !world.apply_kit(id, false, 0, 0) || class == 0
+            }
+        }
+    }
+}
+
+test "T600 barbarians and the nameless one" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { gemrb.res.Live(game_files("bg2")?), Creatures.Files, Noted } {
+            let world = vector_world(1)?
+            // a barbarian is a kit of the fighter
+            let fighter = class_number(world, "FIGHTER")?
+            let id = person(mut world, [(gemrb.ie.IE_CLASS, fighter), (gemrb.ie.IE_KIT, 0x401F), (STAT_LEVEL, 7)])?
+            assert class_text(world, id)? == "$fighter 00 7 0:7,3:7"
+        }
+        provide { gemrb.res.Live(game_files("pst")?), Creatures.Files, Noted } {
+            let world = vector_world(1)?
+            // the nameless one counts as class 10, a fighter/mage/thief, which has no levels as classes.2da of PST has no column MULTI
+            for (specific, expected) in [(2u32, "2 00 7 "), (3, "2 00 7 0:7")] {
+                let id = person(mut world, [
+                    (gemrb.ie.IE_CLASS, 2), (gemrb.ie.IE_SPECIFIC, specific), (STAT_LEVEL, 7), (STAT_LEVEL2, 4), (gemrb.ie.IE_LEVEL3, 5),
+                ])?
+                assert class_text(world, id)? == expected
+            }
+        }
+    }
+}
+
+// abilities of the class and the kit
+
+/// The innate abilities, and the slots that came with them.
+priv fn abilities_text(world: World, id: ActorId) -> str fails { NotFound } {
+    let a = world.actor(id).get()?
+    let names: Vec<str> = []
+    let slots: u32 = 0
+    if a.spellbook.books.len() > 2 {
+        for level in a.spellbook.books[2] {
+            for spell in level.known { names.push(name_of(spell.name).lower()) }
+            slots += level.page.slots.to_u32()
+        }
+    }
+    "${std.text.join(names, ",")} $slots"
+}
+
+priv fn forget(mut world: World, id: ActorId) { let _ = world.modify_actor(id) { mut a => for book in mut a.spellbook.books { book = [] } } }
+
+/// The tables of the tests: a fighter gets SIMPLE at 1 and V1 at 9, KIT_ONE of the fighter has one more SIMPLE at 3.
+test "T600 abilities of the kit for a new member" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { gemrb.res.Live(game_files("bg2")?), Creatures.Files, Noted } {
+            let world = vector_world(1)?
+            let fighter = class_number(world, "FIGHTER")?
+            for (kit, level, flags, expected) in [
+                (0u32, 1u32, JP_JOIN, "simple 1"), (0, 9, JP_JOIN, "simple,v1 2"), (1, 1, JP_JOIN, "simple 1"), (1, 3, JP_JOIN, "simple,simple 2"),
+                (1, 9, JP_JOIN, "simple,simple,v1 3"),
+                // a base class is no kit
+                (0x4000, 3, JP_JOIN, "simple 1"),
+                // whoever comes back from a saved game has them already
+                (1, 9, 0, " 0"),
+            ] {
+                let id = person(mut world, [(gemrb.ie.IE_CLASS, fighter), (gemrb.ie.IE_KIT, kit), (STAT_LEVEL, level)])?
+                forget(mut world, id)
+                let _ = world.join_party(id, flags)
+                assert abilities_text(world, id)? == expected
+                // a member does not join again
+                let _ = world.join_party(id, JP_JOIN)
+                assert abilities_text(world, id)? == expected
+                let _ = world.remove_actor(id)
+            }
+        }
+        provide { gemrb.res.Live(game_files("how")?), Creatures.Files, Noted } {
+            let world = vector_world(1)?
+            let id = person(mut world, [(gemrb.ie.IE_CLASS, class_number(world, "DRUID")?), (STAT_LEVEL, 15)])?
+            let _ = game_events_text(mut world)
+            let _ = world.join_party(id, JP_JOIN)
+            let who = id_text(id.id)
+            assert game_events_text(mut world).contains("spell POISIMM on $who by $who level 0; spell FATIIMM on $who by $who level 0")
+        }
+    }
+}
+
+test "T600 abilities when levels are gained and lost" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { gemrb.res.Live(game_files("bg2")?), Creatures.Files, Noted } {
+            let world = vector_world(1)?
+            let fighter = class_number(world, "FIGHTER")?
+            let id = person(mut world, [(gemrb.ie.IE_CLASS, fighter), (gemrb.ie.IE_KIT, 1), (STAT_LEVEL, 3)])?
+            forget(mut world, id)
+            // three new levels: nothing to take away first, so the second time adds the same again
+            assert world.apply_kit(id, false, 0, 3) && abilities_text(world, id)? == "simple,simple 2"
+            assert world.apply_kit(id, false, 0, 3) && abilities_text(world, id)? == "simple,simple,simple,simple 4"
+            // without new levels the old abilities go first, but not their slots
+            assert world.apply_kit(id, false, 0, 0) && abilities_text(world, id)? == "simple,simple 6"
+            // fewer levels are no new levels
+            assert world.apply_kit(id, false, 0, -2) && abilities_text(world, id)? == "simple,simple 8"
+            assert world.apply_kit(id, true, 0, 3) && abilities_text(world, id)? == "simple,simple 8"
+            assert world.apply_kit(id, true, 0, 0) && abilities_text(world, id)? == " 8"
+            assert !world.apply_kit(ActorId { id: 99999 }, false, 0, 0)
+        }
+    }
+}
+
+/// With several classes each gives its abilities, and the kit counts for its own class.
+test "T600 abilities of several classes" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { gemrb.res.Live(game_files("bg2")?), Creatures.Files, Noted } {
+            let world = vector_world(1)?
+            let class = class_number(world, "FIGHTER_MAGE")?
+            for (kit, flags, fighter, mage, expected) in [
+                // by the number of the class: the mage first, who has V1 at 5
+                (0u32, 0u32, 3u32, 5u32, "v1,simple 2"), (1, 0, 3, 1, "simple,simple 2"),
+                // the old class and its kit sleep
+                (1, gemrb.ie.MC_WAS_FIGHTER, 9, 5, "v1 1"),
+                // and are back
+                (1, gemrb.ie.MC_WAS_FIGHTER, 4, 5, "v1,simple,simple 3"),
+            ] {
+                let id = person(mut world, [
+                    (gemrb.ie.IE_CLASS, class), (gemrb.ie.IE_KIT, kit), (gemrb.ie.IE_MC_FLAGS, flags), (STAT_LEVEL, fighter), (STAT_LEVEL2, mage),
+                ])?
+                forget(mut world, id)
+                assert world.apply_kit(id, false, 0, 0) && abilities_text(world, id)? == expected
+            }
+            // the abilities of the kit of a dual class are never taken back first, those of the other class are
+            let id = person(mut world, [
+                (gemrb.ie.IE_CLASS, class), (gemrb.ie.IE_KIT, 1), (gemrb.ie.IE_MC_FLAGS, gemrb.ie.MC_WAS_FIGHTER), (STAT_LEVEL, 4), (STAT_LEVEL2, 5),
+            ])?
+            forget(mut world, id)
+            for _ in 0..2 { let _ = world.apply_kit(id, false, 0, 0) }
+            assert abilities_text(world, id)? == "simple,simple,v1,simple,simple 6"
+        }
+    }
+}
+
+/// Without a kit of the active class the class with the lowest number wins, whatever the order in the table.
+test "T600 a kit that two classes share" {
+    provide { std.sys.Host, std.Log.Null } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        // CLABKIT2 has no file, CLABKIT1 gives SIMPLE at 1 and 3
+        let kits = "2DA V1.0\n*\n ROWNAME LOWER MIXED HELP ABILITIES PROF UNUSABLE CLASS\n0 RESERVE * * * * * * *\n1 A 1 1 1 CLABKIT2 1 0x1 4\n2 B 1 1 1 CLABKIT1 1 0x1 2\n"
+        std.sys.Fs.write("${t.path()}/kitlist.2da", std.bytes.of_str(kits))?
+        provide { gemrb.res.Live(game_files("bg2", t.path())?), Creatures.Files, Noted } {
+            let world = vector_world(1)?
+            let class = class_number(world, "FIGHTER_THIEF")?
+            let id = person(mut world, [(gemrb.ie.IE_CLASS, class), (gemrb.ie.IE_KIT, 1), (STAT_LEVEL, 3), (STAT_LEVEL2, 2)])?
+            forget(mut world, id)
+            // the thief takes SIMPLE of the fighter away before he learns his own, and the slots stay
+            assert world.apply_kit(id, false, 0, 0) && abilities_text(world, id)? == "simple 3"
+        }
+    }
+}
+
+/// The bytes of a spell with this kind and level.
+priv fn spell_bytes(kind: u8, level: u8) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.sys.Fs.read("gemrb/tests/resources/formats/spl/simple.spl")?
+    for (i, value) in [(0x1cu64, kind), (0x1d, 0), (0x34, level), (0x35, 0), (0x36, 0), (0x37, 0)] { bytes[i] = value }
+    bytes
+}
+
+/// Each level of the books with something in it: known spells, memorized spells and slots.
+priv fn books_text(world: World, id: ActorId) -> str fails { NotFound } {
+    let parts: Vec<str> = []
+    let books = world.actor(id).get()?.spellbook.books
+    for kind in 0..books.len() {
+        for level in 0..books[kind].len() {
+            let page = books[kind][level]
+            let text = "${page.known.len()},${page.page.spells.len()},${page.page.slots}"
+            if text != "0,0,0" { parts.push("$kind/$level:$text") }
+        }
+    }
+    std.text.join(parts, " ")
+}
+
+/// AddKnownSpell: a psionic spell goes to the wizard spells, a song only to a book of the Icewind Dale games. Songs and innate abilities bring a slot.
+test "T600 books for the abilities of a class" {
+    provide { std.sys.Host, std.Log.Null } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        for kind in 0u8..8 { std.sys.Fs.write("${t.path()}/kind$kind.spl", spell_bytes(kind, 2)?)? }
+        for (game, name, file, expected) in [
+            // by the kind of the spell
+            ("bg2", "FIGHTER", "clabfi01", ["2/1:1,1,1", "1/1:1,0,0", "0/1:1,0,0", "1/1:1,0,0", "2/1:1,1,1", "", "2/0:1,1,1", "2/0:1,1,1"]),
+            ("how", "DRUID", "clabdrui", ["2/1:1,1,1", "1/1:1,0,0", "0/1:1,0,0", "1/1:1,0,0", "2/1:1,1,1", "3/1:1,1,1", "2/0:1,1,1", "2/0:1,1,1"]),
+        ] {
+            for kind in 0u64..8 {
+                std.sys.Fs.write("${t.path()}/$file.2da", std.bytes.of_str("2DA V1.0\n****\n 1\nA1 GA_KIND$kind\n"))?
+                provide { gemrb.res.Live(game_files(game, t.path())?), Creatures.Files, Noted } {
+                    let world = vector_world(1)?
+                    let id = person(mut world, [(gemrb.ie.IE_CLASS, class_number(world, name)?), (gemrb.ie.IE_KIT, 0), (STAT_LEVEL, 1)])?
+                    forget(mut world, id)
+                    let _ = world.apply_kit(id, false, 0, 0)
+                    let got = books_text(world, id)?
+                    if got != expected[kind] { std.test.fail_msg("$game, kind $kind: $got") }
+                }
+            }
+        }
+    }
+}
+
+/// ApplyClabEntry of IWD2: FA_ and FS_ are learned and forgotten at once, which leaves their slots, and then applied.
+test "T600 abilities with a name of their own" {
+    provide { std.sys.Host, std.Log.Null } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        std.sys.Fs.write("${t.path()}/power.spl", spell_bytes(1, 3)?)?
+        std.sys.Fs.write("${t.path()}/song.spl", spell_bytes(5, 1)?)?
+        std.sys.Fs.write("${t.path()}/clabfi01.2da", std.bytes.of_str("2DA V1.0\n****\n 1\nA1 FA_POWER\nA2 FS_SONG\n"))?
+        provide { gemrb.res.Live(game_files("iwd2", t.path())?), Creatures.Files, Noted } {
+            let world = vector_world(1)?
+            let class = class_number(world, "FIGHTER")?
+            let id = person(mut world, [(gemrb.ie.IE_CLASS, class), (gemrb.ie.IE_KIT, 0), (STAT_LEVEL, 1)])?
+            forget(mut world, id)
+            let _ = game_events_text(mut world)
+            assert world.apply_kit(id, false, class, 1)
+            // IE_IWD2_SPELL_INNATE and IE_IWD2_SPELL_SONG
+            assert books_text(world, id)? == "8/2:0,0,1 9/0:0,0,1"
+            let who = id_text(id.id)
+            assert game_events_text(mut world).contains("spell POWER on $who by $who level 0; spell SONG on $who by $who level 0")
+            // taking them away only takes the effects
+            for name in ["POWER", "SONG", "OTHER"] {
+                let effect = gemrb.formats.Effect { opcode: 1, timing: 1, source_name: gemrb.strings.ResRef.new(name) }
+                let _ = world.modify_actor(id) { mut a => a.effects.effects.push(LiveEffect { effect: effect.clone() }) }
+            }
+            assert world.apply_kit(id, true, class, 0)
+            assert books_text(world, id)? == "8/2:0,0,1 9/0:0,0,1" && !game_events_text(mut world).contains("spell")
+            let left = [name_of(e.effect.source_name) for e in world.actor(id).get()?.effects.effects if is_live(e.effect)]
+            assert left == ["OTHER"]
+        }
+    }
+}
+
+// experience
+
+/// AddExperience of a member for 1000 points.
+priv fn gained(mut world: World, stats: [(u32, u32)]) -> u32 needs { Creatures, Effects, GuiRules, std.Log, gemrb.res.Resources } fails { NotFound } {
+    let id = person(mut world, stats)?
+    let _ = world.modify_actor(id) { mut a =>
+        set_both(mut a, gemrb.ie.IE_WIS, 10)
+        a.party_slot = 1
+    }
+    world.game.party = [id]
+    let before = world.actor(id).get()?.base[gemrb.ie.IE_XP.to_u64()]
+    world.share_experience(1000, 0)
+    let after = world.actor(id).get()?.base[gemrb.ie.IE_XP.to_u64()]
+    world.game.party = []
+    let _ = world.remove_actor(id)
+    after - before
+}
+
+/// xpcap.2da has a limit for each class and each pair of classes.
+test "T595 experience up to the limit of the active class" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { gemrb.res.Live(game_files("bg2")?), Creatures.Files, Noted } {
+            let world = vector_world(1)?
+            let class = class_number(world, "FIGHTER_MAGE")?
+            // 2005000 for the mage and 2010000 for both
+            for (flags, fighter, mage, old, expected) in [
+                (gemrb.ie.MC_WAS_FIGHTER, 9u32, 5u32, 2004900u32, 100u32), (gemrb.ie.MC_WAS_FIGHTER, 9, 10, 2004900, 1000),
+                (gemrb.ie.MC_WAS_FIGHTER, 9, 10, 2009900, 100), (0, 9, 5, 2004900, 1000),
+            ] {
+                assert gained(mut world, [
+                    (gemrb.ie.IE_CLASS, class), (gemrb.ie.IE_MC_FLAGS, flags), (STAT_LEVEL, fighter), (STAT_LEVEL2, mage), (gemrb.ie.IE_XP, old),
+                ])? == expected
+            }
+        }
+    }
+}
+
+/// GetFavoredPenalties: 20 % for each step of more than one level between the classes, without the favoured class of the race.
+test "T595 less experience for levels far apart" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { gemrb.res.Live(game_files("iwd2")?), Creatures.Files, Noted } {
+            let world = vector_world(1)?
+            // race, subrace and sex, then the levels: any class is the favoured one of a human, the fighter of a dwarf
+            let (human, dwarf, drow) = ((1u32, 0u32, 1u32), (4u32, 0u32, 1u32), (2u32, 1u32, 1u32))
+            let cases: Vec<((u32, u32, u32), Vec<(u32, u32)>, u32)> = [
+                (human, [(FIGHTER, 9)], 1000), (human, [(FIGHTER, 9), (MAGE, 1)], 1000),
+                // the highest one does not count
+                (human, [(FIGHTER, 10), (MAGE, 5), (THIEF, 1)], 800), (human, [(FIGHTER, 10), (MAGE, 5), (THIEF, 4)], 1000),
+                (human, [(FIGHTER, 10), (MAGE, 7), (THIEF, 4), (CLERIC, 1)], 600), (human, [(FIGHTER, 10), (MAGE, 3), (THIEF, 1)], 800),
+                (dwarf, [(FIGHTER, 1), (MAGE, 10)], 1000), (dwarf, [(FIGHTER, 3), (MAGE, 10), (THIEF, 1)], 800),
+                (dwarf, [(FIGHTER, 5), (MAGE, 5), (THIEF, 5)], 1000), (dwarf, [(FIGHTER, 5), (MAGE, 5), (THIEF, 1)], 800),
+                // without a fighter all count
+                (dwarf, [(MAGE, 5), (THIEF, 1)], 800), (dwarf, [(MAGE, 5), (THIEF, 4)], 1000),
+                // C++ puts another class with the level of the favoured one at the end of the sorted list, so 5 and 1 are no step up
+                (dwarf, [(FIGHTER, 1), (MAGE, 1), (THIEF, 5)], 1000),
+                // a drow by the subrace: the mage for men, the cleric for women
+                (drow, [(MAGE, 1), (CLERIC, 10), (THIEF, 2)], 800), ((2, 1, 2), [(MAGE, 1), (CLERIC, 10), (THIEF, 2)], 1000),
+                // an elf has the mage in both cases
+                ((2, 0, 2), [(MAGE, 1), (CLERIC, 10), (THIEF, 2)], 800),
+            ]
+            for ((race, subrace, sex), levels, expected) in cases {
+                let stats: Vec<(u32, u32)> = [
+                    (gemrb.ie.IE_CLASS, 5u32), (gemrb.ie.IE_RACE, race), (gemrb.ie.IE_SUBRACE, subrace), (gemrb.ie.IE_SEX, sex), (gemrb.ie.IE_XP, 1000),
+                ]
+                for stat in LEVEL_STATS { stats.push((stat, 0)) }
+                for (stat, level) in levels { stats.push((stat, level)) }
+                assert gained(mut world, stats)? == expected
+            }
+        }
+    }
+}
+
+/// D848: each class of IWD2 has its own limit in xpcap.2da, and C++ takes that of another one.
+test "T595 experience up to the limit of a class of IWD2" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { gemrb.res.Live(game_files("iwd2")?), Creatures.Files, Noted } {
+            let world = vector_world(1)?
+            for (name, stat, limit) in [
+                ("FIGHTER", FIGHTER, 2000000u32), ("ROGUE", THIEF, 2021000), ("WIZARD", MAGE, 2022000), ("CLERIC", CLERIC, 2003000),
+                ("BARBARIAN", gemrb.ie.IE_LEVELBARBARIAN, 2020000), ("MONK", gemrb.ie.IE_LEVELMONK, 2019000),
+            ] {
+                let class = class_number(world, name)?
+                let stats: Vec<(u32, u32)> = [(gemrb.ie.IE_CLASS, class), (gemrb.ie.IE_XP, limit - 100)]
+                for level in LEVEL_STATS { stats.push((level, 0)) }
+                stats.push((stat, 5))
+                let got = gained(mut world, stats)?
+                if got != 100 { std.test.fail_msg("$name: $got") }
+            }
+        }
+    }
+}

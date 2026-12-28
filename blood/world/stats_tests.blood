@@ -1,0 +1,906 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace gemrb.world
+
+/// The stats with the levels of the classes, in the order of C++: fighter, mage, thief, barbarian, bard, cleric, druid, monk, paladin, ranger,
+/// sorcerer, shaman and one without a name. Only IWD2 has all of them.
+const LEVEL_STATS: [u32; 13] = [34, 68, 69, 240, 241, 242, 243, 244, 245, 246, 247, 248, 249]
+/// By the number of the class in IWD2, its place in the list above.
+const PLACE_OF_IWD2: [u64; 12] = [0, 3, 4, 5, 6, 0, 7, 8, 9, 2, 10, 1]
+/// The bits 4 to 9 of IE_MC_FLAGS, and the former classes that they name.
+const FORMER_CLASSES: [str; 6] = ["MAGE", "CLERIC", "THIEF", "DRUID", "RANGER", ""]
+
+/// The classes with levels in the tables of the game. The demo has none, there everybody is of class 1.
+priv fn classes_of(game: str) -> u32 { match game { "demo" => 1, "bg2" => 20, "pst" => 10, "iwd2" => 11, _ => 18 } }
+
+priv fn put(mut stats: Vec<u32>, stat: u32, value: i32) { stats[stat.to_u64()] = to_bits(value) }
+
+/// MakePerson of WorldVectors.h.
+fn make_person(mut inputs: gemrb.testkit.Inputs, mut world: World, id: ActorId, number: u32, game: str) fails { NotFound } {
+    let third = game == "iwd2"
+    let class = number % classes_of(game) + 1
+    let kits = [kit.id for kit in world.rules.kits if kit.class == class]
+    let race = inputs.pick(1, 7)
+    let sex = inputs.pick(1, 2)
+    let order = inputs.pick(1, 3)
+    let stats = world.actor(id).get()?.base.clone()
+    put(mut stats, gemrb.ie.IE_CLASS, class.to_i32())
+    put(mut stats, gemrb.ie.IE_RACE, race)
+    put(mut stats, gemrb.ie.IE_SEX, sex)
+    put(mut stats, gemrb.ie.IE_ALIGNMENT, order * 16 + inputs.pick(1, 3))
+    for ability in [gemrb.ie.IE_STR, gemrb.ie.IE_DEX, gemrb.ie.IE_CON, gemrb.ie.IE_INT, gemrb.ie.IE_WIS, gemrb.ie.IE_CHR] {
+        put(mut stats, ability, inputs.pick(1, 25))
+    }
+    put(mut stats, gemrb.ie.IE_STREXTRA, inputs.pick(0, 100))
+    let has_kit = inputs.pick(0, 1) != 0 && !kits.is_empty()
+    stats[gemrb.ie.IE_KIT.to_u64()] = if has_kit { kits[inputs.pick(0, kits.len().to_i32() - 1).to_u64()] } else { 0 }
+    let steps: [i32; 4] = [1, 9, 20, if third { 30 } else { 40 }]
+    let levels: [i32; 3] = [0, 0, 0]
+    for i in 0u64..3 { levels[i] = steps[inputs.pick(0, 3).to_u64()] }
+    let has_former = inputs.pick(0, 3) == 0
+    let former = inputs.pick(4, 9)
+    let second = inputs.pick(0, 10).to_u64()
+    let flags: u32 = 0
+    if third {
+        for stat in LEVEL_STATS { put(mut stats, stat, 0) }
+        if has_former { put(mut stats, LEVEL_STATS[second], levels[1]) }
+        put(mut stats, LEVEL_STATS[PLACE_OF_IWD2[class.to_u64()]], levels[0])
+        let sum: u32 = 0
+        for i in 0u64..11 { sum += stats[LEVEL_STATS[i].to_u64()] }
+        stats[gemrb.ie.IE_CLASSLEVELSUM.to_u64()] = sum
+    } else {
+        for i in 0u64..3 { put(mut stats, LEVEL_STATS[i], levels[i]) }
+        let name = FORMER_CLASSES[former.to_u64() - 4]
+        if has_former && name != "" && world.rules.classes.any({ rules => rules.name == name }) { flags = 1u32 << former.to_u32() }
+    }
+    stats[gemrb.ie.IE_MC_FLAGS.to_u64()] = flags
+    put(mut stats, gemrb.ie.IE_MAXHITPOINTS, inputs.pick(1, 200))
+    stats[gemrb.ie.IE_HITPOINTS.to_u64()] = stats[gemrb.ie.IE_MAXHITPOINTS.to_u64()]
+    put(mut stats, gemrb.ie.IE_XP, inputs.pick(0, 3000000))
+    let _ = world.modify_actor(id) { mut a => a.base = stats.clone() }
+}
+
+/// PersonLine of WorldVectors.h.
+fn person_text(a: Actor) -> str {
+    let s = [signed(value) for value in a.base]
+    "class ${s[232]} kit ${hex_text(a.base[152])} mc ${hex_text(a.base[215])} race ${s[231]} align ${hex_text(a.base[217])} levels ${s[34]}/${s[68]}/${s[69]} abilities ${s[36]}/${s[37]},${s[40]},${s[41]},${s[38]},${s[39]},${s[42]}"
+}
+
+/// C++ prints a signed number.
+priv fn mask_text(mask: u32) -> str { if mask >= 0x80000000 { "-${hex_text(0u32.wrapping_sub(mask))}" } else { hex_text(mask) } }
+
+priv fn slots_text(spellbook: Spellbook) -> str {
+    let text = ""
+    for kind in 0..spellbook.books.len() {
+        for level in 0..spellbook.books[kind].len() {
+            let count = spellbook.books[kind][level].page.slots_with_bonus
+            if count != 0 { text.push(" $kind/$level:$count") }
+        }
+    }
+    if text == "" { " -" } else { text }
+}
+
+/// Refreshing of WorldVectors.h.
+priv fn refreshed_people(game: str, seed: u64) -> gemrb.testkit.Vectors needs { Creatures, Notes, Effects, GuiRules, std.Log, gemrb.res.Resources } fails { AreaError, NotFound } {
+    let world = vector_world(1)?
+    let area = world.game.current.get()?
+    let inputs = gemrb.testkit.Inputs.new(seed)
+    world.rng = gemrb.rng.Rng.new(seed)
+    let lines = gemrb.testkit.Vectors.new(100)
+    for n in 0u32..440 {
+        let id = put_creature(mut world, area, .Protagon, at(600, 900))?
+        let _ = game_events_text(mut world)
+        make_person(mut inputs, mut world, id, n, game)?
+        let fatigue = inputs.pick(0, 20)
+        let drunk = inputs.pick(0, 100)
+        let luck = inputs.pick(-5, 5)
+        let _ = world.modify_actor(id) { mut a =>
+            put(mut a.base, gemrb.ie.IE_FATIGUE, fatigue)
+            put(mut a.base, gemrb.ie.IE_INTOXICATION, drunk)
+            put(mut a.base, gemrb.ie.IE_LUCK, luck)
+        }
+        let start = {
+            let a = world.actor(id).get()?
+            lines.line("$n ${person_text(a)}")
+            a.base.clone()
+        }
+        let before = world.rng.clone()
+        world.create_derived_stats(id)
+        world.refresh_effects(id)
+        let own = {
+            let a = world.actor(id).get()?
+            lines.line("$n base ${changed_text(start, a.base)} modified ${changed_text(a.base, a.modified)}")
+            let levels = ["${world.class_level(a, i)}" for i in 0u64..13]
+            let c = a.armor_class
+            let parts = "${c.natural},${c.deflection},${c.armor},${c.shield},${c.dexterity},${c.wisdom},${c.generic}"
+            let class = "active ${world.active_class(a)} dual ${bit(world.is_dual_classed(a))} inactive ${bit(world.is_dual_inactive(a))} mask ${mask_text(world.class_mask(a))}"
+            "$class levels ${std.text.join(levels, ",")} armor ${c.total} $parts"
+        }
+        // the number of attacks sets the attack anew in IWD2, and C++ prints the attack from after that
+        let attacks = world.number_of_attacks(id)
+        let speed = world.calculate_speed(id)
+        let (attack, slots) = {
+            let a = world.actor(id).get()?
+            ("${a.to_hit.base}/${a.to_hit.total}", slots_text(a.spellbook))
+        }
+        let drawn = draws(mut before, world.rng)
+        lines.line("$n $own attack $attack number $attacks speed $speed slots$slots draws $drawn${game_events_text(mut world)}")
+        let _ = world.remove_actor(id)
+    }
+    lines
+}
+
+/// What C++ did while it wrote the vectors: it only wrote down the spells of class tables, but it took them back for real. That is the second
+/// part of RemoveAllEffects, which applies permanent changes backwards with 0xffffffff - parameter 1. Only Heart of Winter has the files of
+/// these spells, POISIMM and FATIIMM, and FatigueModifier (93) is the only opcode in them that can be taken back (EFFECT_SPECIAL_UNDO).
+// WS-12 owns the opcodes, its layer replaces this one
+priv layer Undoing: Effects needs { Effects, GuiRules, std.Log, gemrb.res.Resources } {
+    fn apply_all(mut world: World, actor: ActorId) { Effects.apply_all(mut world, actor) }
+    fn apply(mut world: World, effects: EffectList, target: ActorId, caster: Option<ScriptableRef>, at: gemrb.geom.Point) {
+        Effects.apply(mut world, effects, target, caster, at)
+    }
+    fn clean_up(mut world: World, actor: ActorId) { Effects.clean_up(mut world, actor) }
+    fn apply_spell(mut world: World, spell: gemrb.strings.ResRef, target: ActorId, caster: ActorId, level: i32) {
+        Effects.apply_spell(mut world, spell, target, caster, level)
+    }
+    fn undo_spell(mut world: World, spell: gemrb.strings.ResRef, target: ActorId) {
+        let found = gemrb.res.Resources.find(name_of(spell), gemrb.res.ResType.Spl.format(), false)
+        let .Some(file) = move found else { return }
+        defer gemrb.res.Resource.close(move file)
+        let data = try { gemrb.formats.read_spell(file.reader())? } catch { gemrb.formats.BadFormat { .. } => return }
+        if data.abilities.is_empty() { return }
+        for effect in data.abilities[0].effects {
+            if effect.timing != 1 || effect.opcode != 93 { continue }
+            let kind: StatChange = match effect.parameter2 { 0 => .Add, 1 => .Set, _ => .Percent }
+            let _ = world.adjust_base(target, gemrb.ie.IE_FATIGUE, 0xFFFFFFFF - effect.parameter1, kind)
+        }
+    }
+}
+
+/// The seven games are tests of their own, as each runs for some seconds.
+priv fn check_people(game: str, seed: u64) needs { std.Log, std.sys.Fs, std.test.Asserts } fails {
+    AreaError
+    NotFound
+    std.Malformed
+    std.sys.IoError
+} {
+    provide { gemrb.res.Live(game_files(game)?), Creatures.Files, Noted } {
+        provide { Undoing } {
+            let lines = refreshed_people(game, seed)?
+            lines.assert_equal("world.txt", "refreshing in $game")?
+        }
+    }
+}
+
+test "T600 refreshing in the demo" {
+    provide { std.sys.Host } {
+        gemrb.testkit.world.with_demo_game() { mut _world, files =>
+            provide { gemrb.res.Live(files), std.Log.Null, Creatures.Files, Noted } {
+                let lines = refreshed_people("demo", 600)?
+                lines.assert_equal("world.txt", "refreshing in demo")?
+            }
+        }?
+    }
+}
+
+test "T600 refreshing in BG1" { provide { std.sys.Host, std.Log.Null } { check_people("bg1", 601)? } }
+test "T600 refreshing in BG2" { provide { std.sys.Host, std.Log.Null } { check_people("bg2", 602)? } }
+test "T600 refreshing in Heart of Winter" { provide { std.sys.Host, std.Log.Null } { check_people("how", 603)? } }
+test "T600 refreshing in Icewind Dale" { provide { std.sys.Host, std.Log.Null } { check_people("iwd", 604)? } }
+test "T600 refreshing in IWD2" { provide { std.sys.Host, std.Log.Null } { check_people("iwd2", 605)? } }
+test "T600 refreshing in Planescape" { provide { std.sys.Host, std.Log.Null } { check_people("pst", 606)? } }
+
+/// Hard mode has no vector, the numbers come from reading CreateDerivedStats.
+priv fn hard_mode_text(game: str, allegiance: u32, flags: u32, slot: i32) -> str needs { std.Log, std.sys.Fs } fails {
+    AreaError
+    NotFound
+    std.sys.IoError
+} {
+    provide { gemrb.res.Live(game_files(game)?), Creatures.Files, Noted } {
+        let world = vector_world(1)?
+        let area = world.game.current.get()?
+        let texts: Vec<Vec<u32>> = []
+        let attack = 0i32
+        for hard in [false, true] {
+            // the loader makes the stats too, still without hard mode
+            world.game.hard_mode = false
+            let id = put_creature(mut world, area, .Protagon, at(600, 900))?
+            world.game.hard_mode = hard
+            let _ = world.modify_actor(id) { mut a =>
+                for stat in [
+                    gemrb.ie.IE_STR, gemrb.ie.IE_DEX, gemrb.ie.IE_CON, gemrb.ie.IE_INT, gemrb.ie.IE_WIS, gemrb.ie.IE_CHR, gemrb.ie.IE_SAVEVSDEATH,
+                    gemrb.ie.IE_SAVEVSWANDS, gemrb.ie.IE_SAVEVSPOLY, gemrb.ie.IE_SAVEVSBREATH, gemrb.ie.IE_SAVEVSSPELL,
+                ] { a.base[stat.to_u64()] = 10 }
+                for stat in LEVEL_STATS { a.base[stat.to_u64()] = 0 }
+                a.base[gemrb.ie.IE_CLASS.to_u64()] = 1
+                a.base[gemrb.ie.IE_LEVEL.to_u64()] = 3
+                a.base[gemrb.ie.IE_LEVEL3.to_u64()] = 5
+                a.base[gemrb.ie.IE_HITPOINTS.to_u64()] = 20
+                a.base[gemrb.ie.IE_MAXHITPOINTS.to_u64()] = 30
+                a.base[gemrb.ie.IE_XPVALUE.to_u64()] = 100
+                a.base[gemrb.ie.IE_GOLD.to_u64()] = 50
+                a.base[gemrb.ie.IE_SPECFLAGS.to_u64()] = 0
+                a.base[gemrb.ie.IE_EA.to_u64()] = allegiance
+                a.base[gemrb.ie.IE_MC_FLAGS.to_u64()] = flags
+                a.party_slot = slot.to_u8()
+            }
+            world.create_derived_stats(id)
+            // the second time only counts the new levels, which also gives the thief of IWD2 more dice for a backstab
+            if hard { world.create_derived_stats(id) }
+            let a = world.actor(id).get()?
+            texts.push(a.base.clone())
+            attack = a.to_hit.base - attack
+        }
+        "${changed_text(texts[0], texts[1])} attack $attack"
+    }
+}
+
+test "T600 hard mode" {
+    provide { std.sys.Host, std.Log.Null } {
+        let hof = gemrb.ie.MC_HOF_UPGRADED
+        let shown = signed(hof)
+        for (game, allegiance, expected) in [
+            ("bg2", gemrb.ie.EA_ENEMY, "0:140,1:170,7:15,8:4,9:9,10:9,11:9,12:9,13:9,34:15,43:1200,45:125,69:17,215:$shown,216:15 attack -5"),
+            ("bg2", gemrb.ie.EA_CONTROLLABLE, "0:60,1:80,7:15,8:4,9:9,10:9,11:9,12:9,13:9,34:15,43:1200,45:125,69:17,215:$shown,216:15 attack -5"),
+            ("bg2", gemrb.ie.EA_CONTROLLABLE + 1, "0:140,1:170,7:15,8:4,9:9,10:9,11:9,12:9,13:9,34:15,43:1200,45:125,69:17,215:$shown,216:15 attack -5"),
+            ("iwd2", gemrb.ie.EA_ENEMY, "0:140,1:170,34:15,36:20,38:20,39:20,40:20,41:20,42:20,43:110,56:9,69:17,124:1,215:$shown,216:32 attack 0"),
+        ] { assert hard_mode_text(game, allegiance, 0, 0)? == expected }
+        // members of the party, and whoever has it already or never gets it
+        assert hard_mode_text("bg2", gemrb.ie.EA_PC, 0, 1)? == "= attack 0"
+        for flag in [hof, gemrb.ie.MC_NO_NIGHTMARE_MODS] { assert hard_mode_text("bg2", gemrb.ie.EA_ENEMY, flag, 0)? == "= attack 0" }
+    }
+}
+
+test "T600 the party is refreshed when it closes its gaps" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { gemrb.res.Live(game_files("bg2")?), Creatures.Files, Noted } {
+            let world = vector_world(1)?
+            let area = world.game.current.get()?
+            for i in 0i32..3 { add_member(mut world, area, at(400 + 40 * i, 1000))? }
+            let other = put_creature(mut world, area, .Protagon, at(600, 900))?
+            let _ = world.modify_actor(world.game.party[2]) { mut a => a.party_slot = 5 }
+            // only a refresh takes the stats from the base set again
+            for id in [world.game.party[0], world.game.party[1], world.game.party[2], other] {
+                let _ = world.modify_actor(id) { mut a => a.modified[gemrb.ie.IE_REPUTATION.to_u64()] = 77 }
+            }
+            world.consolidate_party()
+            let slots: Vec<i32> = []
+            for id in world.game.party {
+                let a = world.actor(id).get()?
+                slots.push(a.party_slot.to_i32())
+                assert a.modified[gemrb.ie.IE_REPUTATION.to_u64()] == a.base[gemrb.ie.IE_REPUTATION.to_u64()]
+            }
+            assert slots == [1, 2, 3] && world.actor(other).get()?.modified[gemrb.ie.IE_REPUTATION.to_u64()] == 77
+        }
+    }
+}
+
+/// SetupFist: a table without a name for the class empties the slot. A name without an item changes nothing, as BG2 has random treasure.
+test "T600 the item of the fist" {
+    provide { std.sys.Host, std.Log.Null } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        // by class and level, and nothing for the other classes
+        std.sys.Fs.write("${t.path()}/fistweap.2da", std.bytes.of_str("2DA V1.0\n\n 0 1 2 3\n2 WDAGGER WDAGGER WSWORD NOITEM\n"))?
+        provide { gemrb.res.Live(game_files("bg2", t.path())?), Creatures.Files, Noted } {
+            let world = vector_world(1)?
+            let id = put_creature(mut world, world.game.current.get()?, .Protagon, at(600, 900))?
+            let slot = world.rules.slots[0].slot.to_u64()
+            for (class, level, selected, want) in [
+                (2u32, 1u32, false, "wdagger"), (2, 2, false, "wsword"), (2, 3, false, "wsword"), (2, 9, false, "wsword"), (1, 2, true, ""), (1, 2, true, ""),
+                (2, 1, true, "wdagger"), (1, 2, false, ""),
+            ] {
+                let old = if world.actor(id).get()?.inventory.slots[slot] is .Some(item) { name_of(item.item.name).lower() } else { "" }
+                let _ = world.modify_actor(id) { mut a =>
+                    set_both(mut a, gemrb.ie.IE_CLASS, class)
+                    set_both(mut a, gemrb.ie.IE_LEVEL, level)
+                    a.motion.selected = if selected { 1 } else { 0 }
+                }
+                let _ = world.take_events()
+                world.create_derived_stats(id)
+                let events = world.take_events()
+                let a = world.actor(id).get()?
+                let got = if a.inventory.slots[slot] is .Some(item) { name_of(item.item.name).lower() } else { "" }
+                if got != want { std.test.fail_msg("class $class, level $level: $got") }
+                // SetSlotItem: only the row of buttons of a selected actor is made again
+                assert events == (if want != old && selected { [.Refresh(EF_ACTION)] } else { [] })
+            }
+        }
+        // FistStat: PST takes the row by IE_SPECIFIC, and the other games by the class
+        std.sys.Fs.write("${t.path()}/fistweap.2da", std.bytes.of_str("2DA V1.0\n\n 0\n2 WDAGGER\n5 WSWORD\n"))?
+        for (game, class, specific, want) in [("pst", 2u32, 5u32, "wsword"), ("pst", 5, 2, "wdagger"), ("bg2", 2, 5, "wdagger")] {
+            provide { gemrb.res.Live(game_files(game, t.path())?), Creatures.Files, Noted } {
+                let world = vector_world(1)?
+                let id = put_creature(mut world, world.game.current.get()?, .Protagon, at(600, 900))?
+                let _ = world.modify_actor(id) { mut a =>
+                    set_both(mut a, gemrb.ie.IE_CLASS, class)
+                    set_both(mut a, gemrb.ie.IE_SPECIFIC, specific)
+                }
+                world.create_derived_stats(id)
+                let slot = world.rules.slots[0].slot.to_u64()
+                let got = if world.actor(id).get()?.inventory.slots[slot] is .Some(item) { name_of(item.item.name).lower() } else { "" }
+                if got != want { std.test.fail_msg("$game, class $class, specific $specific: $got") }
+            }
+        }
+    }
+}
+
+// rules that the vectors do not reach, the values come from reading Actor.cpp
+
+/// AddBonusSpells: more slots only for levels that have some.
+test "T600 bonus spells" {
+    provide { std.sys.Host, std.Log.Null } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        std.sys.Fs.write("${t.path()}/mxsplwis.2da", std.bytes.of_str("2DA V1.0\n0\n 1 2 3 4 5 6 7\n17 0 5 5 0 0 0 0\n18 2 3 1 0 0 0 0\n"))?
+        provide { gemrb.res.Live(game_files("bg2", t.path())?), Creatures.Files, Noted } {
+            let world = vector_world(1)?
+            let id = put_creature(mut world, world.game.current.get()?, .Protagon, at(600, 900))?
+            let cleric = world.rules.classes.find_index({ class => class.name == "CLERIC" }).get()?.to_u32()
+            let fighter = world.rules.classes.find_index({ class => class.name == "FIGHTER" }).get()?.to_u32()
+            // the second level has no slots, and a table row that begins with 0 gives nothing at all
+            for (class, wisdom, expected) in [(cleric, 18u32, " 0/0:6 0/2:2"), (cleric, 17, " 0/0:4 0/2:1"), (fighter, 18, " 0/0:4 0/2:1")] {
+                let _ = world.modify_actor(id) { mut a =>
+                    for (stat, value) in [(gemrb.ie.IE_CLASS, class), (gemrb.ie.IE_WIS, wisdom), (gemrb.ie.IE_LEVEL, 5)] { set_both(mut a, stat, value) }
+                    while a.spellbook.books.is_empty() { a.spellbook.books.push([]) }
+                    a.spellbook.books[0] = [
+                        SpellLevel { page: gemrb.formats.SpellPage { kind: 0, level, slots } } for (level, slots) in [(0u16, 4u16), (1, 0), (2, 1)]
+                    ]
+                }
+                world.create_derived_stats(id)
+                world.refresh_effects(id)
+                let got = slots_text(world.actor(id).get()?.spellbook)
+                if got != expected { std.test.fail_msg("class $class, wisdom $wisdom: $got") }
+            }
+        }
+    }
+}
+
+/// CalculateSpeedFromRate. The strength 10 carries 120.
+test "T600 the speed of somebody with a load" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { gemrb.res.Live(game_files("bg2")?), Creatures.Files, Noted } {
+            let world = vector_world(1)?
+            let id = put_creature(mut world, world.game.current.get()?, .Protagon, at(600, 900))?
+            for (weight, allegiance, expected) in [
+                (120i32, gemrb.ie.EA_PC, 150i32), (121, gemrb.ie.EA_PC, 300), (240, gemrb.ie.EA_PC, 300), (241, gemrb.ie.EA_PC, 0),
+                (241, gemrb.ie.EA_GOODCUTOFF, 0), (241, gemrb.ie.EA_GOODCUTOFF + 1, 150),
+            ] {
+                let _ = world.modify_actor(id) { mut a =>
+                    for (stat, value) in [(gemrb.ie.IE_STR, 10u32), (gemrb.ie.IE_KIT, 0), (gemrb.ie.IE_MOVEMENTRATE, 10), (gemrb.ie.IE_EA, allegiance)] {
+                        set_both(mut a, stat, value)
+                    }
+                    a.inventory.weight = weight
+                }
+                let got = world.calculate_speed(id)
+                if got != expected { std.test.fail_msg("weight $weight, allegiance $allegiance: $got") }
+            }
+        }
+    }
+}
+
+/// The first refresh compares with the base stats, so an actor who is loaded gets no abilities for the levels that he has.
+test "T600 the first refresh gives no abilities" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { gemrb.res.Live(game_files("bg2")?), Creatures.Files, Noted } {
+            let world = vector_world(1)?
+            let id = put_creature(mut world, world.game.current.get()?, .Protagon, at(600, 900))?
+            let fighter = world.rules.classes.find_index({ class => class.name == "FIGHTER" }).get()?.to_u32()
+            // whether it is the first one, and the slots of the ability SIMPLE that a fighter gets at 1
+            for (first, expected) in [(true, " -"), (false, " 2/0:1")] {
+                let _ = world.modify_actor(id) { mut a =>
+                    set_both(mut a, gemrb.ie.IE_CLASS, fighter)
+                    set_both(mut a, gemrb.ie.IE_KIT, 0)
+                    a.base[gemrb.ie.IE_LEVEL.to_u64()] = 3
+                    a.modified[gemrb.ie.IE_LEVEL.to_u64()] = 0
+                    a.spellbook = Spellbook {}
+                    if first { a.core.flags &= ~IF_INITIALIZED }
+                }
+                world.refresh_effects(id)
+                let got = slots_text(world.actor(id).get()?.spellbook)
+                if got != expected { std.test.fail_msg("first $first: $got") }
+            }
+        }
+    }
+}
+
+/// RefreshPCStats: the morale moves to 10, less what the drink takes: 1 from 20 on.
+test "T600 the recovery of the morale" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { gemrb.res.Live(game_files("bg2")?), Creatures.Files, Noted } {
+            let world = vector_world(1)?
+            let id = put_creature(mut world, world.game.current.get()?, .Protagon, at(600, 900))?
+            for (drink, old, time, expected) in [
+                (0u32, 12u32, 40000u32, 11u32), (0, 10, 40000, 10), (0, 8, 40000, 9), (0, 12, 40001, 12), (24, 11, 40000, 10), (24, 10, 40000, 9), (24, 9, 40000, 9),
+            ] {
+                world.game.time = time
+                let _ = world.modify_actor(id) { mut a =>
+                    for (stat, value) in [
+                        (gemrb.ie.IE_CLASS, 2u32), (gemrb.ie.IE_INTOXICATION, drink), (gemrb.ie.IE_MORALE, old), (gemrb.ie.IE_MORALERECOVERYTIME, 10), (gemrb.ie.IE_MORALEBREAK, 0),
+                    ] { set_both(mut a, stat, value) }
+                }
+                world.refresh_effects(id)
+                let got = world.actor(id).get()?.base[gemrb.ie.IE_MORALE.to_u64()]
+                if got != expected { std.test.fail_msg("drink $drink, morale $old at $time: $got") }
+            }
+        }
+    }
+}
+
+/// GetConHealAmount: hpconbon.2da gives 60 rounds for the constitution 20, and the nameless one has the last column, in ticks: 3.
+test "T600 hit points that come back" {
+    provide { std.sys.Host, std.Log.Null } {
+        for game in ["pst", "bg2"] {
+            provide { gemrb.res.Live(game_files(game)?), Creatures.Files, Noted } {
+                let world = vector_world(1)?
+                let area = world.game.current.get()?
+                for i in 0i32..2 { add_member(mut world, area, at(400 + 40 * i, 1000))? }
+                for place in 0u64..2 {
+                    let id = world.party_member(place, false).get()?
+                    let _ = world.modify_actor(id) { mut a =>
+                        set_both(mut a, gemrb.ie.IE_CLASS, 2)
+                        set_both(mut a, gemrb.ie.IE_CON, 20)
+                        set_both(mut a, gemrb.ie.IE_MAXHITPOINTS, 50)
+                    }
+                    // the bonus of the constitution comes into the hit points first
+                    for now in [44001u32, 44002] {
+                        world.game.time = now
+                        world.refresh_effects(id)
+                    }
+                    let is_nameless = game == "pst" && place == 0
+                    for (time, expected) in [
+                        (45000u32, 6u32), (45001, 5), (45003, if is_nameless { 6 } else { 5 }), (45060, if is_nameless { 6 } else { 5 }), (45900, 6),
+                    ] {
+                        let _ = world.modify_actor(id) { mut a => set_both(mut a, gemrb.ie.IE_HITPOINTS, 5) }
+                        world.game.time = time
+                        world.refresh_effects(id)
+                        let got = world.actor(id).get()?.base[gemrb.ie.IE_HITPOINTS.to_u64()]
+                        if got != expected { std.test.fail_msg("$game, member $place at $time: $got") }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// IE_IMPROVEDHASTE: 0 one more attack, rounded down to whole ones, 1 twice as many, -1 only rounded up, and nothing for other numbers.
+test "T600 attacks of somebody with haste" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { gemrb.res.Live(game_files("bg2")?), Creatures.Files, Noted } {
+            let world = vector_world(1)?
+            let id = put_creature(mut world, world.game.current.get()?, .Protagon, at(600, 900))?
+            for (kind, attacks, expected) in [(0i32, 3u32, 4u32), (0, 4, 6), (1, 3, 6), (-1, 3, 4), (-1, 4, 4), (2, 3, 3)] {
+                let _ = world.modify_actor(id) { mut a =>
+                    set_both(mut a, gemrb.ie.IE_STATE_ID, gemrb.ie.STATE_HASTED)
+                    set_both(mut a, gemrb.ie.IE_IMPROVEDHASTE, to_bits(kind))
+                    set_both(mut a, gemrb.ie.IE_NUMBEROFATTACKS, attacks)
+                }
+                world.refresh_effects(id)
+                let got = world.actor(id).get()?.stat(gemrb.ie.IE_NUMBEROFATTACKS)
+                if got != expected { std.test.fail_msg("haste $kind with $attacks: $got") }
+            }
+        }
+    }
+}
+
+/// GetSkillBonus of IWD2 takes the subrace, if there is one.
+test "T600 skills by subrace" {
+    provide { std.sys.Host, std.Log.Null } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        std.sys.Fs.write("${t.path()}/subrace.ids", std.bytes.of_str("IDS\n2 ELF\n0x20001 ELF_DROW\n"))?
+        std.sys.Fs.write("${t.path()}/skillrac.2da", std.bytes.of_str("2DA V1.0\n0\n PICK OPEN FIND MOVE HIDE\nELF 10 0 0 0 0\nELF_DROW 30 0 0 0 0\n"))?
+        provide { gemrb.res.Live(game_files("iwd2", t.path())?), Creatures.Files, Noted } {
+            let world = vector_world(1)?
+            let id = put_creature(mut world, world.game.current.get()?, .Protagon, at(600, 900))?
+            // the dexterity 10 gives 2
+            for (subrace, expected) in [(0u32, 12u32), (1, 32), (2, 2)] {
+                let _ = world.modify_actor(id) { mut a =>
+                    for (stat, value) in [
+                        (gemrb.ie.IE_RACE, 2u32), (gemrb.ie.IE_SUBRACE, subrace), (gemrb.ie.IE_DEX, 10), (gemrb.ie.IE_PICKPOCKET, 0),
+                    ] { set_both(mut a, stat, value) }
+                }
+                world.refresh_effects(id)
+                let got = world.actor(id).get()?.stat(gemrb.ie.IE_PICKPOCKET)
+                if got != expected { std.test.fail_msg("subrace $subrace: $got") }
+            }
+        }
+    }
+}
+
+/// UpdateFatigue: a member who is just loaded has rested 4 hours ago for each point, and 2 hours more. Then a point comes every 4 hours.
+test "T600 the last rest of a new member" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { gemrb.res.Live(game_files("bg2")?), Creatures.Files, Noted } {
+            let world = vector_world(1)?
+            let id = add_member(mut world, world.game.current.get()?, at(600, 900))?
+            let hour = world.rules.time.hour_size
+            world.game.time = 100 * hour
+            let _ = world.modify_actor(id) { mut a =>
+                set_both(mut a, gemrb.ie.IE_CLASS, 2)
+                set_both(mut a, gemrb.ie.IE_FATIGUE, 2)
+                a.timers.last_rested = 0
+                a.timers.last_fatigue_check = 0
+            }
+            // hours, and the fatigue
+            for (hours, expected) in [(100u32, 2u32), (101, 2), (102, 3), (105, 3), (106, 4), (114, 6)] {
+                world.game.time = hours * hour
+                world.refresh_effects(id)
+                let a = world.actor(id).get()?
+                let got = "${a.base[gemrb.ie.IE_FATIGUE.to_u64()]} ${a.timers.last_rested}"
+                if got != "$expected ${90 * hour}" { std.test.fail_msg("after $hours hours: $got") }
+            }
+        }
+    }
+}
+
+/// UpdateFatigue: the bonus of the constitution takes fatigue away, but not below 0.
+test "T600 fatigue and constitution" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { gemrb.res.Live(game_files("bg2")?), Creatures.Files, Noted } {
+            let world = vector_world(1)?
+            let id = add_member(mut world, world.game.current.get()?, at(600, 900))?
+            // hpconbon.2da: 1 for the constitution 16, and 5 for 25
+            for (constitution, fatigue, expected) in [(16u32, 2u32, 1u32), (16, 0, 0), (25, 2, 0), (25, 5, 0), (25, 6, 1)] {
+                let now = world.game.time.to_u64()
+                let _ = world.modify_actor(id) { mut a =>
+                    for (stat, value) in [(gemrb.ie.IE_CLASS, 2u32), (gemrb.ie.IE_CON, constitution), (gemrb.ie.IE_FATIGUE, fatigue)] { set_both(mut a, stat, value) }
+                    a.timers.last_rested = now
+                    a.timers.last_fatigue_check = now
+                }
+                world.refresh_effects(id)
+                let got = world.actor(id).get()?.stat(gemrb.ie.IE_FATIGUE)
+                if got != expected { std.test.fail_msg("constitution $constitution, fatigue $fatigue: $got") }
+            }
+        }
+    }
+}
+
+/// RefreshEffects: until the first tick of the game is over, a new character gets the bonus of the constitution once more.
+test "T600 hit points of a new character" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { gemrb.res.Live(game_files("bg1")?), Creatures.Files, Noted } {
+            let world = vector_world(1)?
+            let id = put_creature(mut world, world.game.current.get()?, .Protagon, at(600, 900))?
+            // STARTING_TIME is 2100 seconds, and a fighter of level 1 with the constitution 16 has 2 more
+            for (time, expected) in [(31500u32, 7u32), (31501, 7), (31502, 5)] {
+                world.game.time = time
+                let _ = world.modify_actor(id) { mut a =>
+                    for (stat, value) in [
+                        (gemrb.ie.IE_CLASS, 2u32), (gemrb.ie.IE_LEVEL, 1), (gemrb.ie.IE_CON, 16), (gemrb.ie.IE_HITPOINTS, 5), (gemrb.ie.IE_MAXHITPOINTS, 50),
+                    ] { set_both(mut a, stat, value) }
+                    a.timers.last_constitution_bonus = 2
+                    a.timers.check_hit_points = 1
+                    a.timers.check_hit_points_time = 1
+                }
+                world.refresh_effects(id)
+                let a = world.actor(id).get()?
+                let got = a.base[gemrb.ie.IE_HITPOINTS.to_u64()]
+                if got != expected { std.test.fail_msg("at $time: $got") }
+                assert a.timers.last_constitution_bonus == 2
+            }
+        }
+    }
+}
+
+/// CreateDerivedStatsBG: a swashbuckler has the level of a thief but never a multiple backstab.
+test "T600 the backstab of a swashbuckler" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { gemrb.res.Live(game_files("bg2")?), Creatures.Files, Noted } {
+            let world = vector_world(1)?
+            let id = put_creature(mut world, world.game.current.get()?, .Protagon, at(600, 900))?
+            let thief = world.rules.classes.find_index({ class => class.name == "THIEF" }).get()?.to_u32()
+            for (kit, level, expected) in [(0u32, 1u32, 2u32), (0, 5, 3), (KIT_SWASHBUCKLER, 1, 1), (KIT_SWASHBUCKLER, 5, 1), (KIT_SWASHBUCKLER, 17, 1)] {
+                let _ = world.modify_actor(id) { mut a =>
+                    for (stat, value) in [(gemrb.ie.IE_CLASS, thief), (gemrb.ie.IE_KIT, kit), (gemrb.ie.IE_LEVEL, level)] { set_both(mut a, stat, value) }
+                }
+                world.create_derived_stats(id)
+                let got = world.actor(id).get()?.base[gemrb.ie.IE_BACKSTABDAMAGEMULTIPLIER.to_u64()]
+                if got != expected { std.test.fail_msg("kit ${hex_text(kit)}, level $level: $got") }
+            }
+        }
+    }
+}
+
+/// RefreshPCStats: a tiefling (153) picks pockets better by 20, but not in IWD2. The dexterity 10 gives 2.
+test "T600 the pick pockets of a tiefling" {
+    provide { std.sys.Host, std.Log.Null } {
+        for (game, race, expected) in [("bg2", 153u32, 22u32), ("bg2", 154, 2), ("pst", 153, 22), ("iwd2", 153, 2)] {
+            provide { gemrb.res.Live(game_files(game)?), Creatures.Files, Noted } {
+                let world = vector_world(1)?
+                let id = put_creature(mut world, world.game.current.get()?, .Protagon, at(600, 900))?
+                let _ = world.modify_actor(id) { mut a =>
+                    for (stat, value) in [
+                        (gemrb.ie.IE_CLASS, 2u32), (gemrb.ie.IE_RACE, race), (gemrb.ie.IE_SUBRACE, 0), (gemrb.ie.IE_DEX, 10), (gemrb.ie.IE_PICKPOCKET, 0),
+                    ] { set_both(mut a, stat, value) }
+                }
+                world.refresh_effects(id)
+                let got = world.actor(id).get()?.stat(gemrb.ie.IE_PICKPOCKET)
+                if got != expected { std.test.fail_msg("$game, race $race: $got") }
+            }
+        }
+    }
+}
+
+/// What effects do to an actor in each refresh: the bonus of the dexterity in the armor class, and portrait icons.
+// WS-12 owns the opcodes
+priv layer Enchanted(armor: i32, shown: Vec<i8>): Effects {
+    fn apply_all(mut world: World, actor: ActorId) {
+        let _ = world.modify_actor(actor) { mut a =>
+            a.armor_class.dexterity = armor
+            a.modify_personal() { mut p => for i in 0..shown.len() { p.icons[i] = PortraitIcon { enabled: true, state: shown[i] } } }
+        }
+    }
+    fn apply(mut _world: World, _effects: EffectList, _target: ActorId, _caster: Option<ScriptableRef>, _at: gemrb.geom.Point) {}
+    fn clean_up(mut _world: World, _actor: ActorId) {}
+    fn apply_spell(mut _world: World, _spell: gemrb.strings.ResRef, _target: ActorId, _caster: ActorId, _level: i32) {}
+    fn undo_spell(mut _world: World, _spell: gemrb.strings.ResRef, _target: ActorId) {}
+}
+
+/// An effect in the list of an actor.
+priv fn give_effect(mut world: World, id: ActorId, name: str, parameter2: u32) fails { NotFound } {
+    let opcode = world.rules.opcode(name).get()?
+    let effect = gemrb.formats.Effect { opcode, parameter2, timing: 1 }
+    let _ = world.modify_actor(id) { mut a => a.effects.effects.push(LiveEffect { effect: effect.clone() }) }
+}
+
+/// RefreshEffects: SetDexterityBonus replaces the bonus, as `mod` is 1 if it is not given (CombatInfo.h). What an effect gave before does not count.
+test "T600 armor bonuses of the dexterity" {
+    provide { std.sys.Host, std.Log.Null } {
+        // the bonus of an effect, the dexterity, and its bonus
+        for (game, old, dexterity, expected) in [
+            ("iwd2", 0i32, 16u32, 3i32), ("iwd2", 0, 4, -3), ("iwd2", 2, 16, 3), ("iwd2", 4, 16, 3), ("iwd2", -2, 16, 3), ("iwd2", -5, 16, 3), ("iwd2", 3, 8, -1),
+            ("iwd2", 3, 4, -3), ("iwd2", -1, 4, -3), ("iwd2", -4, 4, -3), ("iwd2", 5, 10, 0), ("bg2", 0, 17, -3), ("bg2", 2, 17, -3), ("bg2", -5, 17, -3), ("bg2", 2, 10, 0),
+        ] {
+            provide { gemrb.res.Live(game_files(game)?), Creatures.Files, GuiRules.Off, Enchanted(old, []) } {
+                let world = vector_world(1)?
+                let id = put_creature(mut world, world.game.current.get()?, .Protagon, at(600, 900))?
+                let _ = world.modify_actor(id) { mut a =>
+                    set_both(mut a, gemrb.ie.IE_DEX, dexterity)
+                    a.armor_class.natural = 10
+                }
+                world.refresh_effects(id)
+                let a = world.actor(id).get()?
+                let got = "${a.armor_class.dexterity} ${a.armor_class.total}"
+                if got != "$expected ${10 + expected}" { std.test.fail_msg("$game, $old and the dexterity $dexterity: $got") }
+            }
+        }
+    }
+}
+
+/// GetDexterityAC: somebody blind has no bonus without the feat Blind Fight (6).
+test "T600 the armor class of the blind" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { gemrb.res.Live(game_files("iwd2")?), Creatures.Files, Noted } {
+            let world = vector_world(1)?
+            let id = put_creature(mut world, world.game.current.get()?, .Protagon, at(600, 900))?
+            for (state, feats, expected) in [(0u32, 0u32, 3i32), (gemrb.ie.STATE_BLIND, 0, 0), (gemrb.ie.STATE_BLIND, 1 << 6, 3), (gemrb.ie.STATE_BLIND, 1 << 5, 0)] {
+                let _ = world.modify_actor(id) { mut a =>
+                    for (stat, value) in [(gemrb.ie.IE_DEX, 16u32), (gemrb.ie.IE_STATE_ID, state), (gemrb.ie.IE_FEATS1, feats)] { set_both(mut a, stat, value) }
+                }
+                world.refresh_effects(id)
+                let got = world.actor(id).get()?.armor_class.dexterity
+                if got != expected { std.test.fail_msg("state $state, feats $feats: $got") }
+            }
+        }
+    }
+}
+
+/// GetMaxEncumbrance: the feat Strong Back (66) carries half as much more, here 180 instead of 120.
+test "T600 the load of a strong back" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { gemrb.res.Live(game_files("iwd2")?), Creatures.Files, Noted } {
+            let world = vector_world(1)?
+            let id = put_creature(mut world, world.game.current.get()?, .Protagon, at(600, 900))?
+            for (feats, weight, expected) in [(0u32, 121i32, 300i32), (4, 121, 150), (4, 180, 150), (4, 181, 300), (4, 360, 300), (4, 361, 0), (2, 121, 300)] {
+                let _ = world.modify_actor(id) { mut a =>
+                    for (stat, value) in [(gemrb.ie.IE_STR, 10u32), (gemrb.ie.IE_KIT, 0), (gemrb.ie.IE_MOVEMENTRATE, 10), (gemrb.ie.IE_FEATS3, feats)] {
+                        set_both(mut a, stat, value)
+                    }
+                    a.inventory.weight = weight
+                }
+                let got = world.calculate_speed(id)
+                if got != expected { std.test.fail_msg("feats $feats, weight $weight: $got") }
+            }
+        }
+    }
+}
+
+/// GetNumberOfAttacks of IWD2, doubled: RPD_SLOW (10) and RPD_CONTAGION (13) take one each, also below 0.
+test "T600 attacks of the sick" {
+    provide { std.sys.Host, std.Log.Null } {
+        for (kinds, state, expected) in [
+            (Vec<u32>.new(), 0u32, 2i32), ([10u32].to_vec(), 0, 0), ([13u32].to_vec(), 0, 0), ([10u32, 13].to_vec(), 0, -2), ([11u32].to_vec(), 0, 2),
+            ([10u32].to_vec(), gemrb.ie.STATE_HASTED, 2),
+        ] {
+            provide { gemrb.res.Live(game_files("iwd2")?), Creatures.Files, Noted } {
+                let world = vector_world(1)?
+                let id = put_creature(mut world, world.game.current.get()?, .Protagon, at(600, 900))?
+                let _ = world.modify_actor(id) { mut a =>
+                    for stat in LEVEL_STATS { set_both(mut a, stat, 0) }
+                    for (stat, value) in [(gemrb.ie.IE_LEVEL, 5u32), (gemrb.ie.IE_NUMBEROFATTACKS, 0), (gemrb.ie.IE_STATE_ID, state)] { set_both(mut a, stat, value) }
+                }
+                world.create_derived_stats(id)
+                for kind in kinds { give_effect(mut world, id, "State:Diseased", kind)? }
+                let got = world.number_of_attacks(id)
+                if got != expected { std.test.fail_msg("$kinds, state $state: $got") }
+            }
+        }
+    }
+}
+
+/// SetBaseAPRandAB: with fists only the levels of the monk count, and a step is 3. With a weapon a monk is as good as a thief.
+test "T600 attacks of a monk" {
+    provide { std.sys.Host, std.Log.Null } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        // the table of the thief, which is otherwise the same as that of the monk: 4 for all levels
+        let rows = std.text.join(["$level 4 1" for level in 1u32..31], "\n")
+        std.sys.Fs.write("${t.path()}/baatnfg.2da", std.bytes.of_str("2DA V1.0\n0\n BAB APR\n$rows\n"))?
+        provide { gemrb.res.Live(game_files("iwd2", t.path())?), Creatures.Files, Noted } {
+            let world = vector_world(1)?
+            let id = put_creature(mut world, world.game.current.get()?, .Protagon, at(600, 900))?
+            // baatmku.2da has 8 for the level 11, and baatfgt.2da 5 for the level 5
+            for (fighter, equipped, expected) in [(0u32, NO_EQUIPPED, "6 8 3"), (0, 0i16, "2 4 5"), (5, NO_EQUIPPED, "6 8 3"), (5, 0, "4 9 5")] {
+                let _ = world.modify_actor(id) { mut a =>
+                    for stat in LEVEL_STATS { set_both(mut a, stat, 0) }
+                    for (stat, value) in [(gemrb.ie.IE_LEVEL, fighter), (gemrb.ie.IE_LEVELMONK, 11), (gemrb.ie.IE_NUMBEROFATTACKS, 0)] { set_both(mut a, stat, value) }
+                    a.inventory.equipped = equipped
+                }
+                world.create_derived_stats(id)
+                let attacks = world.number_of_attacks(id)
+                let a = world.actor(id).get()?
+                let got = "$attacks ${a.to_hit.base} ${a.to_hit.decrement}"
+                if got != expected { std.test.fail_msg("fighter $fighter, equipped $equipped: $got") }
+            }
+        }
+    }
+}
+
+/// ResolveStatBonus: luck.2da names tables, a stat, and where its value and the bonus are. The easy level of BG2 gives 6 more.
+test "T600 luck by tables and by difficulty" {
+    provide { std.sys.Host, std.Log.Null } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        std.sys.Fs.write("${t.path()}/luck.2da", std.bytes.of_str("2DA V1.0\n*\nFILE STAT CHECKCOL READCOL\nbyvalue CHR 1 2\nbyname STR -1 0\nnofile STR -1 0\n"))?
+        std.sys.Fs.write("${t.path()}/byvalue.2da", std.bytes.of_str("2DA V1.0\n0\n A KEY LUCK\n12 5 10 3\n10 6 12 40\n7 7 10 80\n"))?
+        std.sys.Fs.write("${t.path()}/byname.2da", std.bytes.of_str("2DA V1.0\n0\n LUCK\n10 100\n11 200\n"))?
+        provide { gemrb.res.Live(game_files("bg2", t.path())?), Creatures.Files, Noted } {
+            let world = vector_world(1)?
+            let id = add_member(mut world, world.game.current.get()?, at(600, 900))?
+            world.game.time = 40001
+            // the option for the difficulty, hard mode, charisma, strength, luck
+            for (option, hard, charisma, strength, expected) in [
+                (1i32, false, 10u32, 10u32, 103u32), (1, false, 12, 11, 240), (1, false, 13, 9, 0), (0, false, 13, 9, 6), (4, false, 13, 9, 0), (0, true, 13, 9, 0),
+            ] {
+                world.control.difficulty = option
+                world.game.hard_mode = hard
+                let _ = world.modify_actor(id) { mut a =>
+                    for (stat, value) in [
+                        (gemrb.ie.IE_CLASS, 2u32), (gemrb.ie.IE_CHR, charisma), (gemrb.ie.IE_STR, strength), (gemrb.ie.IE_LUCK, 0), (gemrb.ie.IE_INTOXICATION, 0),
+                    ] { set_both(mut a, stat, value) }
+                }
+                world.refresh_effects(id)
+                let got = world.actor(id).get()?.stat(gemrb.ie.IE_LUCK)
+                if got != expected { std.test.fail_msg("difficulty $option, hard $hard, charisma $charisma, strength $strength: $got") }
+            }
+        }
+    }
+}
+
+/// DisableState: the icons for a drunk and for a tired member go off, unless Icon:Display has shown that of the fatigue. Others stay.
+test "T600 icons that are switched off" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { gemrb.res.Live(game_files("bg2")?), Creatures.Files, GuiRules.Off, Enchanted(0, [5, 7, 39]) } {
+            // drink, fatigue, second parameter of the effect, and the icons, with - for those that are off
+            for (drink, fatigue, shown, expected) in [
+                (0u32, 0u32, Option<u32>.None, "-5 7 -39"), (49, 0, .None, "-5 7 -39"), (50, 0, .None, "5 7 -39"), (0, 30, .None, "-5 7 39"),
+                (0, 0, .Some(39u32), "-5 7 39"), (0, 0, .Some(5), "-5 7 -39"),
+            ] {
+                let world = vector_world(1)?
+                let id = add_member(mut world, world.game.current.get()?, at(600, 900))?
+                world.game.time = 40001
+                if shown is .Some(icon) { give_effect(mut world, id, "Icon:Display", icon)? }
+                let _ = world.modify_actor(id) { mut a =>
+                    for (stat, value) in [(gemrb.ie.IE_CLASS, 2u32), (gemrb.ie.IE_INTOXICATION, drink), (gemrb.ie.IE_FATIGUE, fatigue)] { set_both(mut a, stat, value) }
+                }
+                world.refresh_effects(id)
+                let got = if world.actor(id).get()?.personal is .Some(p) {
+                    std.text.join(["${if icon.enabled { "" } else { "-" }}${icon.state}" for icon in p.icons if icon.state != -1], " ")
+                } else { "" }
+                if got != expected { std.test.fail_msg("drink $drink, fatigue $fatigue, effect $shown: $got") }
+            }
+        }
+    }
+}
+
+/// RefreshEffects: who is charmed is himself again when a friend of the charmer attacks him, and all triggers are marked (TEF_PROCESSED_EFFECTS).
+test "T600 the end of a charm" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { gemrb.res.Live(game_files("bg2")?), Creatures.Files, Noted } {
+            let world = vector_world(1)?
+            let area = world.game.current.get()?
+            let other = put_creature(mut world, area, .Protagon, at(500, 900))?
+            let (charmed, charmed_pc, enemy, pc) = (gemrb.ie.EA_CHARMED, gemrb.ie.EA_CHARMEDPC, gemrb.ie.EA_ENEMY, gemrb.ie.EA_PC)
+            let (good, evil) = (gemrb.ie.EA_GOODCUTOFF, gemrb.ie.EA_EVILCUTOFF)
+            // the allegiance, that of the attacker, the kind of the effect, the trigger, and what comes out
+            for (own, side, kind, trigger, expected) in [
+                (charmed, pc, 1u32, 2u16, enemy), (charmed, good, 1, 2, enemy), (charmed, good + 1, 1, 2, charmed), (charmed_pc, enemy, 1, 2, pc),
+                (charmed_pc, evil, 1, 2, pc), (charmed_pc, evil - 1, 1, 2, charmed_pc), (charmed, pc, 1001, 2, enemy), (charmed, pc, 3, 2, charmed),
+                (charmed, pc, 1, 3, charmed),
+            ] {
+                let _ = world.modify_actor(other) { mut a => set_both(mut a, gemrb.ie.IE_EA, side) }
+                let id = put_creature(mut world, area, .Protagon, at(600, 900))?
+                give_effect(mut world, id, "State:Charmed", kind)?
+                let _ = world.modify_actor(id) { mut a =>
+                    set_both(mut a, gemrb.ie.IE_EA, own)
+                    a.core.last.attacker = other.id
+                    a.core.triggers = [TriggerEntry { id: 7 }, TriggerEntry { id: trigger, flags: 4 }]
+                }
+                world.refresh_effects(id)
+                let a = world.actor(id).get()?
+                let got = "${a.stat(gemrb.ie.IE_EA)} ${a.effects.effects.len()} ${a.core.triggers[0].flags} ${a.core.triggers[1].flags}"
+                if got != "$expected ${bit(expected == own)} 1 5" { std.test.fail_msg("$own attacked by $side, kind $kind, trigger $trigger: $got") }
+                let _ = world.remove_actor(id)
+            }
+        }
+    }
+}
+
+/// timeStartStep: an actor who cannot move does not catch up later.
+test "T600 the next step of an actor who cannot move" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { gemrb.res.Live(game_files("bg2")?), Creatures.Files, Noted } {
+            let world = vector_world(1)?
+            let id = put_creature(mut world, world.game.current.get()?, .Protagon, at(600, 900))?
+            world.game.core.ticks = 700
+            for (held, expected) in [(0u32, 3u32), (1, 700)] {
+                let _ = world.modify_actor(id) { mut a =>
+                    set_both(mut a, gemrb.ie.IE_HELD, held)
+                    a.motion.step_start = 3
+                }
+                world.refresh_effects(id)
+                assert world.actor(id).get()?.motion.step_start == expected
+            }
+        }
+    }
+}
+
+/// UpdateFatigue: the complaint comes after 5 times 3 rolls of a round, whose length is in gametime.2da. The first tick is over at once.
+test "T600 the complaint about fatigue" {
+    provide { std.sys.Host, std.Log.Null } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let times = "2DA V1.0\n0\n DURATION\nROUND_SECONDS 2\nTURN_SECONDS 60\nATTACK_ROUND 100\nFADE_RESET 150\nFADE_DEFAULT 20\nSTARTING_TIME 0\n"
+        std.sys.Fs.write("${t.path()}/gametime.2da", std.bytes.of_str(times))?
+        provide { gemrb.res.Live(game_files("bg2", t.path())?), Creatures.Files, Noted } {
+            let world = vector_world(1)?
+            let id = add_member(mut world, world.game.current.get()?, at(600, 900))?
+            world.game.time = 40001
+            let _ = world.modify_actor(id) { mut a =>
+                set_both(mut a, gemrb.ie.IE_CLASS, 2)
+                set_both(mut a, gemrb.ie.IE_FATIGUE, 30)
+                a.timers.last_rested = 0
+            }
+            let before = world.rng.clone()
+            world.refresh_effects(id)
+            let sum: i64 = 0
+            for _ in 0u64..3 { sum += before.between(1, 30)? }
+            assert world.actor(id).get()?.timers.fatigue_complaint_delay.to_i64() == 5 * sum - 1
+            // Verbal::Tired
+            let _ = world.modify_actor(id) { mut a =>
+                a.texts = [NO_TEXT; 100]
+                a.texts[7] = 77
+                a.timers.fatigue_complaint_delay = 2
+            }
+            for complains in [false, true, false] {
+                let _ = world.take_events()
+                world.refresh_effects(id)
+                let events = world.take_events()
+                assert events.any({ event => event is .Message(m) && m.text == .Reference(77) }) == complains
+            }
+        }
+    }
+}

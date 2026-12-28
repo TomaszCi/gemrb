@@ -51,8 +51,16 @@ const PASSABLE: [u8; 16] = [4, 1, 1, 1, 1, 1, 1, 1, 0, 1, 8, 0, 0, 0, 3, 1]
 /// Two doors of IWD2 that are switches, whose traps can be detected without having the flag.
 const SWITCHES: [str; 2] = ["AR6051_Lava_Switch", "AR6051_Acid_Switch"]
 
+/// Flags of an actor in an area. AF_NAME_OVERRIDE is AF_ENABLED in IWD2.
+const AF_SEEN_PARTY: u32 = 2
+const AF_INVULNERABLE: u32 = 4
+const AF_NAME_OVERRIDE: u32 = 8
+
+/// The slots of the scripts of such an actor, in the order of the file.
+const SCRIPT_PLACES: [u64; 6] = [0, 6, 4, 5, 7, 2]
+
 /// Game::LoadMap. Gives the area that is loaded already.
-pub fn World.load_area(mut world: World, name: gemrb.strings.ResRef) -> AreaId needs { std.Log, gemrb.res.Resources } fails { AreaError } {
+pub fn World.load_area(mut world: World, name: gemrb.strings.ResRef) -> AreaId needs { Creatures, GuiRules, Effects, std.Log, gemrb.res.Resources } fails { AreaError } {
     for area in world.areas { if area.name == name { return AreaId { id: area.core.id } } }
     let data = world.read_file(name)?
     let hour = hour_of(world.game.time)
@@ -63,9 +71,103 @@ pub fn World.load_area(mut world: World, name: gemrb.strings.ResRef) -> AreaId n
         let area = world.areas.try_remove(index)
         if move area is .Some(first) { world.areas.insert(0, move first) ?? () }
     }
-    world.bring_back(id, world.game.party.clone())
+    // the members settle in with all others below
+    world.bring_back(id, world.game.party.clone(), false)
     world.place_persistents(id)
+    // InitActors, which begins with the last one
+    let actors: Vec<ActorId> = if world.area(id) is .Some(area) { area.actors.clone() } else { [] }
+    actors.reverse()
+    for actor in actors {
+        // the NPCs have their area already, so C++ marks them again, also those who were in an area before
+        let marks = if world.actor(actor) is .Some(a) { a.blocks_search_map() && (world.game.npcs.any { npc => npc == actor }) } else { false }
+        if marks {
+            world.clear_mark_of(actor)
+            world.mark_actor(actor)
+        }
+        world.settle_in(actor)
+    }
+    if world.rules.has(gemrb.ie.GFFlags.SPAWN_INI) {
+        world.look_around(id)
+        world.load_spawns(id, name)?
+    }
     id
+}
+
+/// LoadIniSpawn: an area without a file of its own gets one without events.
+priv fn World.load_spawns(mut world: World, id: AreaId, name: gemrb.strings.ResRef) needs {
+    GuiRules
+    Effects
+    Creatures
+    std.Log
+    gemrb.res.Resources
+} fails { AreaError } {
+    let .Some(area) = world.area(id) else { return }
+    let file = name_of(if world.rules.has(gemrb.ie.GFFlags.RESDATA_INI) { name } else { area.wed_name })
+    let detail = world.control.options.get_cloned("Detail Level") ?? 0
+    let data = if gemrb.formats.load_ini(file, true) is .Some(ini) { gemrb.formats.SpawnFile.parse(ini, file, detail) } else { gemrb.formats.SpawnFile.empty(file) }
+    world.enter_spawns(id, move data)?
+}
+
+/// AREImporter::GetActor: a creature that cannot be read is left out.
+priv fn World.load_area_actor(mut world: World, area: AreaId, data: gemrb.formats.AreaActor) needs { GuiRules, Effects, Creatures, std.Log, gemrb.res.Resources } {
+    let made = if data.creature is .Some(own) { Option.Some(world.load_actor(own)) } else { Creatures.create(mut world, data.creature_name) }
+    let .Some(id) = made else { return }
+    let .Some(actor) = world.actor(id) else { return }
+    let .Some(map) = world.area(area) else { return }
+    let is_iwd2 = world.rules.has(gemrb.ie.GFFlags.RULES_3ED)
+    let is_renamed = data.flags & AF_NAME_OVERRIDE != 0 || world.rules.has(gemrb.ie.GFFlags.IWD2_SCRIPTNAME)
+    // a copy of Coaxmetal in PST that nobody should see, who is dead already, so that no other rule takes the body away
+    let is_dead = base_of(actor, gemrb.ie.IE_STATE_ID.to_u64()) & gemrb.ie.STATE_DEAD != 0
+    let has_no_corpse = base_of(actor, gemrb.ie.IE_MC_FLAGS.to_u64()) & gemrb.ie.MC_REMOVE_CORPSE != 0
+    if world.rules.has(gemrb.ie.GFFlags.AUTOMAP_INI) && is_dead && has_no_corpse {
+        let _ = world.remove_actor(id)
+        return
+    }
+    let too_easy = data.flags & AF_NAME_OVERRIDE == 0 && data.difficulty_margin != 0 && data.difficulty_margin.to_u32() & to_bits(map.difficulty) == 0
+    // C++ also takes out a troll that is in the way of others
+    let is_troll = data.name == gemrb.strings.VarName.new("Troll_11") && map.name == gemrb.strings.ResRef.new("ar6104")
+    let _ = world.modify_actor(id) { mut a =>
+        a.core.position = data.position
+        a.motion.old_position = data.position
+        a.motion.destination = data.destination
+        a.motion.home = data.destination
+        a.motion.max_walk_distance = data.walk_distance
+        a.spawned = data.spawned != 0
+        a.schedule = data.schedule
+        if is_renamed {
+            a.core.name = script_name(data.name)
+            a.saved.original_name = data.name
+        }
+        if is_iwd2 {
+            a.base[gemrb.ie.IE_MC_FLAGS.to_u64()] |= iwd2_flags(data.flags)
+            // the same bit has another meaning here
+            if data.flags & AF_NAME_OVERRIDE != 0 { a.base[gemrb.ie.IE_EA.to_u64()] = gemrb.ie.EA_EVILCUTOFF }
+            if too_easy || is_troll { a.core.flags |= IF_CLEANUP }
+        }
+        a.saved.difficulty_margin = data.difficulty_margin
+        a.saved.alternate_name = data.alternate_name
+        a.saved.letter = data.letter
+        // what the area does not say stays as in the creature
+        if !data.dialog.is_empty() { a.core.dialog = data.dialog }
+        for i in 0..std.num.min(data.scripts.len(), SCRIPT_PLACES.len()) {
+            if !data.scripts[i].is_empty() { a.core.scripts[SCRIPT_PLACES[i]] = script_of(data.scripts[i]) }
+        }
+        if !data.area_script.is_empty() { a.core.scripts[AREA_SCRIPT] = script_of(data.area_script) }
+        a.motion.orientation = gemrb.geom.Orientation.from_index((data.orientation & 0xff).to_i32())
+        a.motion.new_orientation = a.motion.orientation
+        a.talk_count = data.talk_count
+        a.timers.removal = data.removal_time
+    }
+    // the first refresh comes before the actor knows its area
+    world.refresh_effects(id)
+    try { world.move_actor(id, .Some(area))? } catch { NotFound {} => return }
+}
+
+/// The flags of an actor in an area that IWD2 has as MC_*.
+priv fn iwd2_flags(flags: u32) -> u32 {
+    (if flags & AF_SEEN_PARTY != 0 { gemrb.ie.MC_SEENPARTY } else { 0u32 }) |
+        (if flags & AF_INVULNERABLE != 0 { gemrb.ie.MC_INVULNERABLE } else { 0u32 }) |
+        (if flags & AF_NAME_OVERRIDE != 0 { gemrb.ie.MC_ENABLED } else { 0u32 })
 }
 
 priv fn World.read_file(world: World, name: gemrb.strings.ResRef) -> gemrb.formats.Area needs { gemrb.res.Resources } fails { AreaError } {
@@ -77,8 +179,11 @@ priv fn World.read_file(world: World, name: gemrb.strings.ResRef) -> gemrb.forma
     try { gemrb.formats.read_area(file.reader(), game)? } catch { gemrb.formats.BadFormat { .. } => fail missing }
 }
 
-/// AREImporter::GetMap without actors, items and traps. `day`: whether it is day, which counts only for areas with a map of the night.
+/// AREImporter::GetMap without traps and without the items of containers. `day`: whether it is day, which counts only for areas with a map of the night.
 pub fn World.build_area(mut world: World, name: gemrb.strings.ResRef, move data: gemrb.formats.Area, day: bool) -> AreaId needs {
+    GuiRules
+    Effects
+    Creatures
     std.Log
     gemrb.res.Resources
 } fails { AreaError } {
@@ -114,6 +219,7 @@ pub fn World.build_area(mut world: World, name: gemrb.strings.ResRef, move data:
     }
     world.load_doors(id, index, data, wed)
     for entry in data.spawns { world.areas[index].spawns.push(spawn_of(entry)) }
+    for entry in data.actors { world.load_area_actor(id, entry) }
     for entry in data.animations { world.load_animation(id, entry) }
     let variables = if data.variables.is_empty() { initial_values(name) } else { data.variables.clone() }
     for variable in variables { world.areas[index].core.locals.insert(variable.name, variable.value) }

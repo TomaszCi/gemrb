@@ -4,11 +4,74 @@
 
 namespace gemrb.world
 
-/// The creatures of the demo, with what stage 3 asks them. Stage 6 loads them.
+/// The creatures of the demo, which `Creatures.Files` loads.
 @derive(Copy, Eq)
 enum Creature { Protagon, Rabbit, Riddler }
 
-fn put_creature(mut world: World, area: AreaId, kind: Creature, place: gemrb.geom.Point) -> ActorId fails { NotFound } {
+/// CreatureOf of WorldVectors.h: the creatures of the demo have too few slots for IWD2 and PST. In their place comes the character of
+/// the formats without its items and effects, and with some stats of the one of the demo.
+priv fn creature_of(mut world: World, game: str, name: str) -> Option<ActorId> needs { GuiRules, Effects, std.Log, gemrb.res.Resources, Creatures } {
+    let found = gemrb.res.Resources.find(game, gemrb.res.ResType.Chr.format(), false)
+    let .Some(file) = move found else { return .None }
+    defer gemrb.res.Resource.close(move file)
+    let data = gemrb.formats.read_character(file.reader()) catch { gemrb.formats.BadFormat { .. } => return .None }
+    // C++ draws no colors there, see the test of the characters
+    data.creature.colors = Vec.filled(7, 0)
+    let id = world.load_character(data)
+    // it is made only for its stats
+    let .Some(model) = Creatures.create(mut world, resource(name)) else { return .None }
+    let .Some(other) = world.actor(model) else { return .None }
+    let stats = other.base.clone()
+    let _ = world.modify_actor(id) { mut a =>
+        a.effects = EffectList {}
+        for slot in mut a.inventory.slots { slot = .None }
+        a.core.name = variable(name)
+        a.modify_personal() { mut p =>
+            for i in 0u64..8 { p.extra_settings[i] = 0 }
+            p.extra_settings[3] = 2
+            p.extra_settings[4] = 3
+        }
+        a.base = Vec.filled(256, 0)
+        for stat in [0u64, 1, 36, 40, 41, 38, 39, 42, 251, 252, 46, 234, 35, 231, 7, 2, 8, 44, 232, 34] { a.base[stat] = stats[stat] }
+        if game == "iwd2" {
+            a.base[gemrb.ie.IE_CLASS.to_u64()] = 5
+            a.base[gemrb.ie.IE_LEVELFIGHTER.to_u64()] = 1
+            a.base[gemrb.ie.IE_CLASSLEVELSUM.to_u64()] = 1
+        }
+        let (armor, to_hit) = (a.base[2].to_i64(), a.base[7].to_i64())
+        a.armor_class = ArmorClass { natural: armor.to_i32(), total: armor.to_i32() }
+        a.to_hit = ToHit { base: to_hit.to_i32(), total: to_hit.to_i32() }
+    }
+    let _ = world.remove_actor(model)
+    world.change_base(id, gemrb.ie.IE_ANIMATION_ID, stats[gemrb.ie.IE_ANIMATION_ID.to_u64()])
+    let _ = world.modify_actor(id) { mut a => a.modified = a.base.clone() }
+    .Some(id)
+}
+
+/// The creature in no area, without scripts.
+fn new_creature(mut world: World, kind: Creature) -> ActorId needs { GuiRules, Effects, std.Log, gemrb.res.Resources, Creatures } fails { NotFound } {
+    let name = match kind { .Protagon => "protagon", .Rabbit => "rabbit", .Riddler => "riddler" }
+    let made = if world.rules.has(gemrb.ie.GFFlags.RULES_3ED) { creature_of(mut world, "iwd2", name) }
+        else if world.rules.has(gemrb.ie.GFFlags.PST_STATE_FLAGS) { creature_of(mut world, "pst", name) }
+        else { Creatures.create(mut world, resource(name)) }
+    let id = made.get()?
+    let _ = world.modify_actor(id) { mut a => a.core.scripts = [resource(""); 8] }
+    id
+}
+
+/// AddCreature of WorldVectors.h: a new creature without scripts enters the area.
+fn put_creature(mut world: World, area: AreaId, kind: Creature, place: gemrb.geom.Point) -> ActorId needs {
+    std.Log, gemrb.res.Resources, Creatures, Effects, GuiRules
+} fails { NotFound } {
+    let id = new_creature(mut world, kind)?
+    world.enter_area(id, area)
+    world.set_position(id, place, false)
+    world.refresh_effects(id)
+    id
+}
+
+/// A creature made by hand, for the scenes without files, whose worlds have no rules and no tables.
+fn put_stand_in(mut world: World, area: AreaId, kind: Creature, place: gemrb.geom.Point) -> ActorId fails { NotFound } {
     let id = world.add_actor()
     world.move_actor(id, .Some(area))?
     let (animation, size, allegiance, name, dialog) = match kind {
@@ -33,17 +96,31 @@ fn put_creature(mut world: World, area: AreaId, kind: Creature, place: gemrb.geo
     id
 }
 
-/// DemoArea of WorldVectors.h: an area without scripts, and its actors.
-fn demo_area(mut world: World, name: str) -> AreaId needs { std.Log, gemrb.res.Resources } fails { AreaError, NotFound } {
+/// StartEngine of WorldVectors.h takes the actors out of the areas of the demo, so in the other games their numbers go to those who come next.
+/// Only the folders of `game_files` have the creatures of the formats.
+fn leave_empty(mut world: World, area: AreaId) needs { std.Log, gemrb.res.Resources } {
+    let found = gemrb.res.Resources.find("bg1", gemrb.res.ResType.Cre.format(), true)
+    let .Some(file) = move found else { return }
+    gemrb.res.Resource.close(move file)
+    let actors: Vec<ActorId> = if world.area(area) is .Some(a) { a.actors.clone() } else { [] }
+    for id in actors {
+        let _ = world.remove_actor(id)
+        world.next_id -= 1
+    }
+}
+
+/// DemoArea of WorldVectors.h: an area and its actors, all without scripts and effects.
+fn demo_area(mut world: World, name: str) -> AreaId needs { std.Log, gemrb.res.Resources, Creatures, Effects, GuiRules } fails { AreaError, NotFound } {
     let id = world.load_area(resource(name))?
+    leave_empty(mut world, id)
     world.game.current = .Some(id)
     let index = world.areas.len() - 1
     for entry in mut world.areas[index].regions { entry.core.scripts = [resource(""); 8] }
-    // until stage 6 loads them
-    if name == "ar0100" && world.areas[index].actors.is_empty() {
-        put_creature(mut world, id, .Riddler, at(850, 743))?
-        put_creature(mut world, id, .Rabbit, at(200, 950))?
-        put_creature(mut world, id, .Rabbit, at(250, 850))?
+    for actor in world.areas[index].actors.clone() {
+        let _ = world.modify_actor(actor) { mut a =>
+            a.core.scripts = [resource(""); 8]
+            a.effects = EffectList {}
+        }
     }
     let _ = world.take_events()
     id
@@ -59,7 +136,7 @@ priv fn count(bits: [u8]) -> u64 {
 test "T578 exploring" {
     provide { std.sys.Host } {
         gemrb.testkit.world.with_demo_game() { mut _world, files =>
-            provide { gemrb.res.Live(files), std.Log.Null } {
+            provide { gemrb.res.Live(files), std.Log.Null, Effects.Off, GuiRules.Off, Creatures.Files } {
                 let world = new_world(1)
                 let id = demo_area(mut world, "ar0100")?
                 world.areas[0].fill_explored(false)
@@ -116,7 +193,7 @@ test "T578 exploring" {
 test "T578 tiles of the fog" {
     provide { std.sys.Host } {
         gemrb.testkit.world.with_demo_game() { mut _world, files =>
-            provide { gemrb.res.Live(files), std.Log.Null } {
+            provide { gemrb.res.Live(files), std.Log.Null, Effects.Off, GuiRules.Off, Creatures.Files } {
                 let world = new_world(1)
                 let id = demo_area(mut world, "ar0100")?
                 // 51 by 37 tiles of 32 pixels, in rows without gaps
@@ -162,7 +239,7 @@ test "T578 tiles of the fog" {
 test "T578 walls stop the view" {
     provide { std.sys.Host } {
         gemrb.testkit.world.with_demo_game() { mut _world, files =>
-            provide { gemrb.res.Live(files), std.Log.Null } {
+            provide { gemrb.res.Live(files), std.Log.Null, Effects.Off, GuiRules.Off, Creatures.Files } {
                 let world = new_world(1)
                 let id = demo_area(mut world, "ar0100")?
                 let before = at(860, 486)
@@ -194,7 +271,7 @@ test "T578 walls stop the view" {
 test "T578 what stays visible, and how far actors see" {
     provide { std.sys.Host } {
         gemrb.testkit.world.with_demo_game() { mut _world, files =>
-            provide { gemrb.res.Live(files), std.Log.Null } {
+            provide { gemrb.res.Live(files), std.Log.Null, Effects.Off, GuiRules.Off, Creatures.Files } {
                 // bits of the screen and of the dialog, and whether the last place stays visible
                 for (screen, dialog, stays) in [(0u32, 0u32, false), (1 | 2, 2, false), (4, 0, true), (0, 1, true)] {
                     let world = new_world(1)

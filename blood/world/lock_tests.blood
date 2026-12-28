@@ -7,10 +7,11 @@ namespace gemrb.world
 // Shared by the tests of doors, containers and regions. The texts and inputs are those of blood/e2e/WorldVectors.h.
 
 /// The area ar0100 in the rules of a game, with all of it explored.
-fn game_world(game: str) -> (World, AreaId) needs { std.Log, gemrb.res.Resources } fails { AreaError, NotFound } {
+fn game_world(game: str) -> (World, AreaId) needs { Creatures, GuiRules, Effects, std.Log, gemrb.res.Resources } fails { AreaError, NotFound } {
     if game == "demo" { return explored_demo(1)? }
     let world = new_world(1)
     let area = world.load_area(resource("ar0100"))?
+    leave_empty(mut world, area)
     world.game.current = .Some(area)
     for entry in mut world.areas[0].regions { entry.core.scripts = [resource(""); 8] }
     world.areas[0].fill_explored(true)
@@ -18,42 +19,17 @@ fn game_world(game: str) -> (World, AreaId) needs { std.Log, gemrb.res.Resources
 }
 
 /// Two protagons of the party and a rabbit who is not in it.
-fn three_actors(mut world: World, area: AreaId, game: str) -> Vec<ActorId> fails { NotFound } {
+fn three_actors(mut world: World, area: AreaId, game: str) -> Vec<ActorId> needs { std.Log, Creatures, gemrb.res.Resources, GuiRules, Effects } fails { NotFound } {
     let actors: Vec<ActorId> = []
     for i in 0u8..3 {
         let kind: Creature = if i == 2 { .Rabbit } else { .Protagon }
-        let id = put_walker(mut world, area, kind, at(450 + 50 * i.to_i32(), 1000))?
-        // the creatures of these games are files of their own, whose loading takes a number more, and they have no luck
-        let own = game == "pst" || game == "iwd2"
-        if own { world.next_id += 1 }
-        // these files have an animation with the circle of the protagon, with which the rabbit is marked
-        if i == 2 && own {
-            world.clear_mark_of(id)
-            let _ = world.modify_actor(id) { mut a => a.motion.circle_size = 2 }
-            world.mark_actor(id)
+        let id = put_creature(mut world, area, kind, at(450 + 50 * i.to_i32(), 1000))?
+        if i < 2 {
+            let _ = world.modify_actor(id) { mut a => a.party_slot = i + 1 }
+            world.game.party.push(id)
         }
-        // except in the demo and PST the animation of the rabbit is an eagle, whose size is 0
-        let is_bird = i == 2 && (game == "bg2" || game == "iwd2")
-        if i == 2 && game == "bg2" { world.clear_mark_of(id) }
-        let _ = world.modify_actor(id) { mut a =>
-            for (stat, protagon, rabbit) in [(gemrb.ie.IE_LUCK, 1u32, 3u32), (gemrb.ie.IE_INT, 11, 5), (gemrb.ie.IE_DEX, 10, 16)] {
-                let value = if own && stat == gemrb.ie.IE_LUCK { 0 } else if i == 2 { rabbit } else { protagon }
-                a.base[stat.to_u64()] = value
-                a.modified[stat.to_u64()] = value
-            }
-            if i < 2 { a.party_slot = i + 1 }
-            if is_bird {
-                a.motion.circle_size = 0
-                a.base[gemrb.ie.IE_DONOTJUMP.to_u64()] = 3
-                // C++ takes the value over with the next effects, so in IWD2 it still marks one tile
-                if game == "bg2" { a.modified[gemrb.ie.IE_DONOTJUMP.to_u64()] = 3 }
-            }
-        }
-        if i < 2 { world.game.party.push(id) }
         actors.push(id)
     }
-    // in PST the own animation of both, which comes after the mark, has a larger circle
-    if game == "pst" { for id in actors { let _ = world.modify_actor(id) { mut a => a.motion.circle_size = 3 } } }
     actors
 }
 
@@ -88,17 +64,30 @@ fn give_item(mut world: World, id: ActorId, name: str) {
     let _ = world.modify_actor(id) { mut a => a.inventory.slots.push(.Some(InventoryItem { item: gemrb.formats.CarriedItem { name: resource(name) } })) }
 }
 
-/// The colors and names of those who speak, which stage 6 loads.
-priv fn speaker_text(world: World, game: str, id: ActorId) -> (str, str) {
-    if game == "iwd2" { return ("C5A59EFF", "gwtiRfVKZApRzUZCTB") }
-    let is_rabbit = if world.actor(id) is .Some(a) { a.party_slot == 0 } else { false }
-    if is_rabbit { ("FFB389FF", "$109") } else { ("5593ACFF", "$1") }
+/// GetSpeakerColor and GetDefaultName of C++: the fifth color of the palette for the major color of the creature, and its name. All games of the vectors have
+/// the palettes of the demo.
+priv fn speaker_text(world: World, id: ActorId) -> (str, str) needs { gemrb.res.Resources, std.test.Asserts } {
+    let .Some(a) = world.actor(id) else { return ("nobody", "nobody") }
+    let found = gemrb.res.Resources.find("pal16", gemrb.res.ResType.Png.format(), true)
+    let .Some(file) = move found else { return ("no palette", "") }
+    defer gemrb.res.Resource.close(move file)
+    let reader = file.reader()
+    let palettes = try { gemrb.image.decode_png(reader.read(reader.size())?)? } catch {
+        gemrb.image.BadImage {} => return ("bad palette", "")
+        gemrb.streams.OutOfBounds {} => return ("short palette", "")
+    }
+    let color = palettes.pixel(at(4, (a.base[gemrb.ie.IE_MAJOR_COLOR.to_u64()] & 0xff).to_i32()))
+    // C++ makes darker ones gray, which none of these is
+    assert color.r.to_u32() + color.g.to_u32() + color.b.to_u32() >= 75
+    let number = (color.r.to_u64() << 24) | (color.g.to_u64() << 16) | (color.b.to_u64() << 8) | 0xff
+    let name = if a.talk_count == 0 { shown_name(a.short_name, a.short_name_ref) } else { shown_name(a.long_name, a.long_name_ref) }
+    (gemrb.testkit.hex64(number)[8..].upper(), name)
 }
 
 priv fn volume(game: str, channel: str) -> u32 { if game == "demo" && channel == "ACTIONS" { 65 } else { 100 } }
 
 /// Events of WorldVectors.h, which are taken: a sound shows the volume of its channel, and the bits to draw again come last.
-fn events_text(mut world: World, game: str) -> str {
+fn events_text(mut world: World, game: str) -> str needs { gemrb.res.Resources, std.test.Asserts } {
     let parts: Vec<str> = []
     let bits: u32 = 0
     for event in world.take_events() {
@@ -118,7 +107,7 @@ fn events_text(mut world: World, game: str) -> str {
                 }
                 let color = gemrb.testkit.hex64(message.color.to_u64())[8..].upper()
                 if message.speaker is .Some(.Actor(id)) {
-                    let (own, name) = speaker_text(world, game, id)
+                    let (own, name) = speaker_text(world, id)
                     parts.push("markup [color=$own]$name - [/color][p][color=$color]$text[/color][/p]")
                 } else { parts.push("say $color $text") }
             }

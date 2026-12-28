@@ -10,31 +10,37 @@ priv service Notes {
     fn written() -> Vec<(u64, str, Option<ActorId>)>
 }
 
-/// Makes the creatures of the demo by hand until stage 6 reads their files, and writes down the calls of the GUI scripts.
-/// The random numbers are those that C++ takes for each file. Only the demo has a rabbit for the animation 0xd000: it is an eagle in
-/// the other games, and the search map does not hinder birds.
-layer Noted(rabbit_is_bird: bool): Creatures, GuiRules, Notes {
+/// Writes down the calls of the GUI scripts and of effects. C++ tells there too that the equipped slot is empty, which it does when a
+/// creature first enters an area, after its feats.
+layer Noted: Effects, GuiRules, Notes {
     let notes: std.sync.Mutex<Vec<(u64, str, Option<ActorId>)>> = std.sync.Mutex.new([])
-    fn create(mut world: World, name: gemrb.strings.ResRef) -> Option<ActorId> {
-        let (kind, draws) = if name == resource("rabbit") { (Creature.Rabbit, 6u64) } else if name == resource("protagon") {
-            (Creature.Protagon, if rabbit_is_bird { 6u64 } else { 9u64 })
-        } else if name == resource("riddler") { (Creature.Riddler, if rabbit_is_bird { 6u64 } else { 9u64 }) } else { return .None }
-        for _i in 0..draws { let _ = world.rng.next() }
-        let id = new_creature(mut world, kind)
-        if kind == .Rabbit && rabbit_is_bird { let _ = world.modify_actor(id) { mut a => set_both(mut a, gemrb.ie.IE_DONOTJUMP, 3) } }
+    fn apply_all(mut _world: World, _actor: ActorId) {}
+    fn apply(mut _world: World, _effects: EffectList, _target: ActorId, _caster: Option<ScriptableRef>, _at: gemrb.geom.Point) {}
+    fn clean_up(mut _world: World, _actor: ActorId) {}
+    fn apply_spell(mut world: World, spell: gemrb.strings.ResRef, target: ActorId, caster: ActorId, level: i32) {
+        let text = "spell ${res_text(spell)} on ${id_text(target.id)} by ${id_text(caster.id)} level $level"
         notes.with { mut n =>
-            n.push((world.events.len(), "gui LUCommon.ApplyFeats(${id_text(id.id)})", .Some(id)))
-            if kind != .Rabbit { n.push((world.events.len(), "effects off slot 35", .Some(id))) }
+            // the empty slot comes last
+            let after = [note.clone() for note in n[n.len().saturating_sub(1)..n.len()] if note.1.starts_with("effects off")]
+            n.truncate(n.len() - after.len())
+            n.push((world.events.len(), text, .Some(target)))
+            for note in move after { n.push(note) }
         }
-        .Some(id)
     }
+    fn undo_spell(mut _world: World, _spell: gemrb.strings.ResRef, _target: ActorId) {}
     fn can_level_up(world: World, actor: ActorId) -> bool {
         let slot = if world.actor(actor) is .Some(a) { a.party_slot } else { 0 }
         notes.with { mut n => n.push((world.events.len(), "gui LUCommon.CanLevelUp($slot)", .None)) }
         false
     }
     fn apply_feats(mut world: World, actor: ActorId) {
-        notes.with { mut n => n.push((world.events.len(), "gui LUCommon.ApplyFeats(${id_text(actor.id)})", .None)) }
+        let .Some(a) = world.actor(actor) else { return }
+        let first = if world.rules.has(gemrb.ie.GFFlags.RULES_3ED) { 45i32 } else { 35i32 }
+        let equipped = a.inventory.equipped
+        notes.with { mut n =>
+            n.push((world.events.len(), "gui LUCommon.ApplyFeats(${id_text(actor.id)})", .None))
+            if equipped != NO_EQUIPPED { n.push((world.events.len(), "effects off slot ${first + equipped.to_i32()}", .None)) }
+        }
     }
     fn written() -> Vec<(u64, str, Option<ActorId>)> { notes.with { mut n => std.mem.take(mut n) } }
 }
@@ -45,41 +51,15 @@ fn set_both(mut actor: Actor, stat: u32, value: u32) {
     actor.modified[stat.to_u64()] = value
 }
 
-/// The creature without an area, with what stages 3 and 5 ask it.
-priv fn new_creature(mut world: World, kind: Creature) -> ActorId {
-    let id = world.add_actor()
-    let _ = world.modify_actor(id) { mut a => dress(mut a, kind) }
-    id
-}
-
-priv fn dress(mut a: Actor, kind: Creature) {
-    let (animation, size, allegiance, name) = match kind {
-        .Protagon => (0xc800u32, 2i32, gemrb.ie.EA_PC, "PROTAGON"),
-        .Rabbit => (0xd000u32, 1i32, gemrb.ie.EA_NEUTRAL, ""),
-        .Riddler => (0xc800u32, 2i32, gemrb.ie.EA_NEUTRAL, "RIDDLER"),
-    }
-    a.core.name = variable(name)
-    a.motion.circle_size = size
-    a.schedule = 0xFFFFFFFF
-    set_both(mut a, gemrb.ie.IE_ANIMATION_ID, animation)
-    set_both(mut a, gemrb.ie.IE_EA, allegiance)
-    set_both(mut a, gemrb.ie.IE_CON, 10)
-    set_both(mut a, gemrb.ie.IE_LEVEL, 1)
-    set_both(mut a, gemrb.ie.IE_CLASSLEVELSUM, 1)
-    set_both(mut a, gemrb.ie.IE_HITPOINTS, 20)
-    set_both(mut a, gemrb.ie.IE_MAXHITPOINTS, 20)
-}
-
 /// AddMember of WorldVectors.h: a new protagon that joins the party.
-fn add_member(mut world: World, area: AreaId, place: gemrb.geom.Point) -> ActorId needs { std.Log, gemrb.res.Resources } fails { NotFound } {
+fn add_member(mut world: World, area: AreaId, place: gemrb.geom.Point) -> ActorId needs { Creatures, GuiRules, Effects, std.Log, gemrb.res.Resources } fails { NotFound } {
     let id = put_creature(mut world, area, .Protagon, place)?
-    let _ = world.modify_actor(id) { mut a => dress(mut a, .Protagon) }
     let _ = world.join_party(id, JP_JOIN)
     id
 }
 
 /// GameWorld of WorldVectors.h: ar0100 without scripts, explored and in view, all messages on, and what the saved game of the demo has.
-fn vector_world(seed: u64) -> World needs { std.Log, gemrb.res.Resources } fails { AreaError, NotFound } {
+fn vector_world(seed: u64) -> World needs { Creatures, GuiRules, Effects, std.Log, gemrb.res.Resources } fails { AreaError, NotFound } {
     let world = new_world(seed)
     world.load_game_tables()
     world.control.feedback = 0xFFFFFFFF
@@ -202,7 +182,7 @@ fn without_events(line: str, left_out: [str]) -> str {
 test "GameTest.GetPCOnlyAliveSkipsDeadPCs" {
     provide { std.sys.Host } {
         gemrb.testkit.world.with_demo_game() { mut world, files =>
-            provide { gemrb.res.Live(files), std.Log.Null, Noted(false) } {
+            provide { gemrb.res.Live(files), std.Log.Null, Creatures.Files, Noted } {
                 let joined: Vec<ActorId> = []
                 for _i in 0i32..3 {
                     let actor = Creatures.create(mut world, resource("protagon")).get()?
@@ -232,7 +212,7 @@ test "GameTest.GetPCOnlyAliveSkipsDeadPCs" {
 test "T590 the end of the game" {
     provide { std.sys.Host } {
         gemrb.testkit.world.with_demo_game() { mut _world, files =>
-            provide { gemrb.res.Live(files), std.Log.Null, Effects.Off, Scripts.Off, Noted(false) } {
+            provide { gemrb.res.Live(files), std.Log.Null, Scripts.Off, Creatures.Files, Noted } {
                 for (mode, first, second, ends) in [
                     (ProtagonistMode.No, true, false, false), (.No, true, true, false), (.Yes, true, false, true), (.Yes, false, true, false),
                     (.Yes, true, true, true), (.Team, true, false, false), (.Team, false, true, false), (.Team, true, true, true), (.Team, false, false, false),
@@ -277,7 +257,7 @@ priv fn songs_of(mut world: World) -> Vec<u32> {
 test "T593 a battle with the song of the hour" {
     provide { std.sys.Host } {
         gemrb.testkit.world.with_demo_game() { mut _world, files =>
-            provide { gemrb.res.Live(files), std.Log.Null, Noted(false) } {
+            provide { gemrb.res.Live(files), std.Log.Null, Creatures.Files, Noted } {
                 for (hour, song, wanted) in [(8u32, 0xFFFFFFFEu32, 1u32), (22, 0xFFFFFFFE, 2), (8, 4, 4), (22, 4, 4)] {
                     let world = vector_world(1)?
                     world.game.time = hour * 4500
@@ -295,7 +275,7 @@ test "T593 a battle with the song of the hour" {
 /// PlayAreaSong in games with HAS_CONTINUATION. ar0100 is a master area with the day song 1 and without one for battles, and its file is loaded for them.
 test "T593 songs of the last master area" {
     provide { std.sys.Host, std.Log.Null } {
-        provide { gemrb.res.Live(game_files("bg1")?), Noted(true) } {
+        provide { gemrb.res.Live(game_files("bg1")?), Creatures.Files, Noted } {
             let none: u32 = 0xFFFFFFFF
             // is it loaded with other songs, the last master area, and the song
             for (is_loaded, last, wanted) in [(true, "ar0100", 7u32), (false, "ar0100", 1), (false, "nowhere", 19)] {

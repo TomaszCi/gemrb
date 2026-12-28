@@ -140,7 +140,7 @@ priv fn OldTiles.set_position(mut old: OldTiles, mut world: World, id: ActorId, 
 }
 
 /// All steps of WorldVectors.h with four doors.
-priv fn door_steps(mut world: World, area: AreaId, game: str, seed: u64) needs { std.sys.Fs, std.test.Asserts } fails {
+priv fn door_steps(mut world: World, area: AreaId, game: str, seed: u64) needs { std.Log, Creatures, gemrb.res.Resources, GuiRules, Effects, std.sys.Fs, std.test.Asserts } fails {
     std.sys.IoError
     std.Malformed
     NotFound
@@ -224,7 +224,7 @@ priv fn door_steps(mut world: World, area: AreaId, game: str, seed: u64) needs {
     assert old.door_steps == (if game == "iwd2" { 2 } else { 0 })
 }
 
-priv fn doors_of(game: str, seed: u64) needs { std.sys.Fs, std.Log, std.test.Asserts } fails {
+priv fn doors_of(game: str, seed: u64) needs { GuiRules, Effects, std.sys.Fs, std.Log, std.test.Asserts } fails {
     AreaError
     std.sys.IoError
     std.Malformed
@@ -232,7 +232,7 @@ priv fn doors_of(game: str, seed: u64) needs { std.sys.Fs, std.Log, std.test.Ass
     gemrb.geom.InvalidPolygon
 } {
     let files = game_files(game)?
-    provide { gemrb.res.Live(files) } {
+    provide { gemrb.res.Live(files), Creatures.Files } {
         let (world, area) = game_world(game)?
         door_steps(mut world, area, game, seed)?
     }
@@ -241,12 +241,12 @@ priv fn doors_of(game: str, seed: u64) needs { std.sys.Fs, std.Log, std.test.Ass
 test "T587 doors of the games" {
     provide { std.sys.Host } {
         gemrb.testkit.world.with_demo_game() { mut _world, files =>
-            provide { gemrb.res.Live(files), std.Log.Null } {
+            provide { gemrb.res.Live(files), std.Log.Null, Effects.Off, GuiRules.Off, Creatures.Files } {
                 let (world, area) = game_world("demo")?
                 door_steps(mut world, area, "demo", 587)?
             }
         }?
-        provide { std.Log.Null } {
+        provide { std.Log.Null, Effects.Off, GuiRules.Off } {
             doors_of("bg2", 5870)?
             doors_of("pst", 5871)?
             doors_of("iwd2", 5872)?
@@ -412,7 +412,7 @@ test "T587 a pushed actor is marked on its new tile (D842)" {
 test "T587 C++ marks a pushed actor on its old tile (D842)" {
     provide { std.sys.Host } {
         gemrb.testkit.world.with_demo_game() { mut _world, files =>
-            provide { gemrb.res.Live(files), std.Log.Null } {
+            provide { gemrb.res.Live(files), std.Log.Null, Effects.Off, GuiRules.Off, Creatures.Files } {
                 let (world, area) = game_world("demo")?
                 let door = new_door(mut world, area, "door", 400, 0)?
                 let old = at(440, 918)
@@ -792,6 +792,38 @@ test "T587 who has not learned to disarm traps in IWD2" {
         scene.world.disarm_trap(.Door(scene.door), scene.hero)
         assert (scene.world.areas[0].doors[0].trap.trapped == 0) == disarmed
         assert scene.triggers() == [(if disarmed { 0x56u16 } else { 0x5f }, scene.hero.id)]
+    }
+}
+
+/// The numbers of the roll show the skill without the bonus of the intelligence 14, which is 2. A name that is no stat counts as a stat of 0, so its bonus is -5 (GetStat, Actor.cpp:441), and what a row
+/// does not have is the default value of the table, as with QueryField.
+test "T587 a broken table of skills in IWD2" {
+    provide { std.sys.Host, std.Log.Null } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        // the default value, the rows, the skill, and the numbers of the roll after the die: skill, bonus and what is needed
+        for (default, rows, trained, expected) in [
+            ("-1", "Disable_Device TRAPS INT 0", 12u32, [12i32, 2, 13]), ("-1", "Disable_Device TRAPS NOSTAT 0", 12, [5, 2, 13]),
+            // with a whole row before it, and as the first row
+            ("-1", "Alchemy ALCHEMY INT 0\nDisable_Device TRAPS INT", 0, [0, 2, 13]), ("0", "Alchemy ALCHEMY INT 0\nDisable_Device TRAPS INT", 0, [-2, 2, 100]),
+            ("-1", "Disable_Device TRAPS INT", 12, [12, 2, 13]), ("-1", "Disable_Device TRAPS INT", 0, [0, 2, 13]), ("-1", "Disable_Device TRAPS", 12, [5, 2, 13]),
+        ] {
+            std.sys.Fs.write("${t.path()}/skillsta.2da", std.bytes.of_str("2DA V1.0\n$default\n STAT ABILITY UNTRAINED\n$rows\n"))?
+            let scene = door_scene(0, .Some(gemrb.ie.GFFlags.RULES_3ED))?
+            provide { gemrb.res.Live(game_files("iwd2", t.path())?) } { scene.world.rules.skill_stats = new_world(587).rules.skill_stats.clone() }
+            set_skills(mut scene.world, scene.hero, 0, trained, 10)
+            let _ = scene.world.modify_actor(scene.hero) { mut a => a.modified[gemrb.ie.IE_INT.to_u64()] = 14 }
+            let _ = scene.world.control.options.insert("EnableRollFeedback", 1)
+            scene.change() { mut d =>
+                d.trap.trapped = 1
+                d.trap.detected = 1
+                d.trap.removal = 21
+            }
+            let thrown = next_of_20(scene.world.rng)
+            scene.world.disarm_trap(.Door(scene.door), scene.hero)
+            let got = scene.world.take_events()[0].clone()
+            if got != roll(scene.hero, 39266, [thrown, expected[0], expected[1], expected[2]]) { std.test.fail_msg("$rows with the skill $trained: C++ rolls ${expected.to_vec()}") }
+        }
     }
 }
 

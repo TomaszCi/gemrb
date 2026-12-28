@@ -21,9 +21,6 @@ const HIGHEST_REPUTATION: u32 = 200
 /// MAX_CRLEVEL
 const HIGHEST_RATING: i32 = 32
 
-/// SetBase does not go beyond it.
-const HIGHEST_XP: i32 = 999999999
-
 // Difficulty
 const EASY: i32 = 1
 const INSANE: i32 = 5
@@ -99,7 +96,7 @@ priv fn World.tell_value(mut world: World, text: u32, color: str, value: u32) {
 
 /// SetReputation, in tenths.
 // shortcut: paladins do not fall and nobody is happy about it, until stage 8
-pub fn World.set_reputation(mut world: World, value: u32, minimum: u32) needs { std.Log, gemrb.res.Resources } {
+pub fn World.set_reputation(mut world: World, value: u32, minimum: u32) needs { GuiRules, Effects, std.Log, gemrb.res.Resources } {
     let old = world.game.reputation
     let new = std.num.max(minimum, std.num.min(value, HIGHEST_REPUTATION))
     if old != new && world.control.feedback & FT_MISC != 0 {
@@ -108,7 +105,7 @@ pub fn World.set_reputation(mut world: World, value: u32, minimum: u32) needs { 
         }
     }
     world.game.reputation = new
-    for id in world.game.party.clone() { world.change_base(id, gemrb.ie.IE_REPUTATION, new) }
+    for id in world.game.party.clone() { let _ = world.change_base(id, gemrb.ie.IE_REPUTATION, new) }
 }
 
 /// AddGold. The party cannot have less than nothing.
@@ -126,7 +123,7 @@ pub fn World.add_gold(mut world: World, amount: i32) needs { std.Log, gemrb.res.
 // experience
 
 /// ShareXP: `flags` are `SX_*`.
-pub fn World.share_experience(mut world: World, amount: i32, flags: u32) needs { std.Log, gemrb.res.Resources, GuiRules } {
+pub fn World.share_experience(mut world: World, amount: i32, flags: u32) needs { Effects, std.Log, gemrb.res.Resources, GuiRules } {
     let total = if flags & SX_CR != 0 { world.experience_for_rating(amount) } else { amount }
     let share = total
     if flags & SX_DIVIDE != 0 {
@@ -160,13 +157,14 @@ priv fn World.experience_for_rating(mut world: World, rating: i32) -> i32 needs 
 }
 
 /// AddExperience
-// shortcut: no penalty for a class of IWD2 that is not the favoured one, and dual classes have the limit of the new one, until stage 6
 @overflow(wrap)
-priv fn World.add_experience(mut world: World, id: ActorId, amount: i32, combat: bool) needs { std.Log, gemrb.res.Resources, GuiRules } {
+priv fn World.add_experience(mut world: World, id: ActorId, amount: i32, combat: bool) needs { Effects, std.Log, gemrb.res.Resources, GuiRules } {
     let .Some(actor) = world.actor(id) else { return }
-    let (wisdom, own_class, base_class) = (actor.stat(gemrb.ie.IE_WIS), actor.stat(gemrb.ie.IE_CLASS), actor.base[gemrb.ie.IE_CLASS.to_u64()])
+    let (wisdom, base_class) = (actor.stat(gemrb.ie.IE_WIS), actor.base[gemrb.ie.IE_CLASS.to_u64()])
+    let (unfavoured, active) = (world.unfavoured_levels(actor), world.active_class(actor))
     let bonus = world.ability_field("wisxpbon", 0, wisdom)
     if combat { bonus += world.combat_bonus() }
+    bonus -= 20 * unfavoured
     // only the nameless one has a number for each class
     let is_nameless = world.rules.has(gemrb.ie.GFFlags.PST_STATE_FLAGS) && world.party_member(0, false) == .Some(id)
     let stat = if is_nameless && base_class == PST_THIEF { gemrb.ie.IE_XP_THIEF } else if is_nameless && base_class == PST_MAGE { gemrb.ie.IE_XP_MAGE } else {
@@ -174,18 +172,23 @@ priv fn World.add_experience(mut world: World, id: ActorId, amount: i32, combat:
     }
     let .Some(owner) = world.actor(id) else { return }
     let old = owner.base[stat.to_u64()]
-    let new = std.num.min(amount * (100 + bonus) / 100 + old.to_i32(), HIGHEST_XP)
-    let limit = world.experience_limit(if own_class == 0 { base_class } else { own_class })
+    let new = amount * (100 + bonus) / 100 + signed_of(old)
+    let limit = world.experience_limit(active)
     if limit > 0 { new = std.num.min(new, limit) }
-    if to_bits(new) == old { return }
-    world.change_base(id, stat, to_bits(new))
-    if stat == gemrb.ie.IE_XP { world.tell_level_up(id) }
+    let _ = world.change_base(id, stat, to_bits(new))
 }
+
+/// Rows of difflvls.2da
+const EXPERIENCE_MOD: u64 = 1
+const LUCK_MOD: u64 = 2
+
+/// UpdateActorConfig: the option begins with 0, and the columns of difflvls.2da with a default.
+fn World.difficulty(world: World) -> u64 { (if world.game.hard_mode { INSANE } else { std.num.clamp(world.control.difficulty.saturating_add(1), EASY, INSANE) }).to_u64() }
 
 /// The part of the difficulty in percent, which the player can switch off if it is not a loss.
 priv fn World.combat_bonus(mut world: World) -> i32 needs { std.Log, gemrb.res.Resources } {
-    let difficulty = if world.game.hard_mode { INSANE } else { std.num.clamp(world.control.difficulty.saturating_add(1), EASY, INSANE) }
-    let bonus = world.tables.difficulty_mod(1, difficulty.to_u64())
+    let level = world.difficulty()
+    let bonus = world.tables.difficulty_mod(EXPERIENCE_MOD, level)
     if bonus >= 0 && (world.control.options.get_cloned("Suppress Extra Difficulty Damage") ?? 0) != 0 { 0 } else { bonus }
 }
 
@@ -197,7 +200,7 @@ priv fn World.experience_limit(mut world: World, class: u32) -> i32 needs { std.
 }
 
 /// pcf_xp: tells once that a member can reach a new level.
-priv fn World.tell_level_up(mut world: World, id: ActorId) needs { GuiRules } {
+fn World.tell_level_up(mut world: World, id: ActorId) needs { GuiRules } {
     let .Some(actor) = world.actor(id) else { return }
     if actor.party_slot == 0 || actor.level_up_told || !GuiRules.can_level_up(world, id) { return }
     let _ = world.modify_actor(id) { mut a => a.level_up_told = true }
