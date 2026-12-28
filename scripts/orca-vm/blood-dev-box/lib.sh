@@ -44,6 +44,9 @@ GIT_SERVER_CONTAINER="$(cfg BLOOD_DEV_BOX_GIT_SERVER_CONTAINER gitServerContaine
 # Home-relative dirs shared read-only from the host (space-separated).
 SHARED_DIRS="$(cfg BLOOD_DEV_BOX_SHARED_DIRS sharedDirs '.claude/skills .agents/skills')"
 
+# Original game files, mounted read-only at /game by the blood-dev-box-game recipe only.
+GAME_DIR="$(cfg BLOOD_DEV_BOX_GAME_DIR gameDir '')"
+
 SHARE_PLUGINS="$(cfg BLOOD_DEV_BOX_SHARE_PLUGINS sharePlugins true)"
 
 cred_mounts() { # prints docker -v args, one per line
