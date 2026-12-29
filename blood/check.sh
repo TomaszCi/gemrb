@@ -5,8 +5,8 @@
 
 # Runs the checks of the Blood migration, see "Checks" in blood/AGENTS.md:
 #   blood/check.sh          Blood only
-#   blood/check.sh full     and everything that needs the C++ builds
-# Steps that do not need each other run at the same time. The builds, the copies of the
+#   blood/check.sh full     and everything that needs the C++ build
+# Steps that do not need each other run at the same time. The build, the copies of the
 # checkout and the logs stay in build/blood-check, so only changed files are compiled again.
 
 set -euo pipefail
@@ -131,26 +131,23 @@ if [ "$mode" != full ]; then
 	exit 0
 fi
 
-all_builds() { # one after the other, as each takes all cores and much memory
+cpp_build() {
 	build cpp -DGEMRB_TRACE=ON || return 1
-	cmake --build "$builds/cpp" --target blood_vectors || return 1
-	build default
+	cmake --build "$builds/cpp" --target blood_vectors
 }
 
 # not in the background with `start`, as guarded_tests waits for all that were started
-nice -n 19 bash -c "$(declare -f build all_builds); builds='$builds'; all_builds" > "$logs/builds.log" 2>&1 &
+nice -n 19 bash -c "$(declare -f build cpp_build); builds='$builds'; cpp_build" > "$logs/build.log" 2>&1 &
 building=$!
 trap 'kill "$building" 2> /dev/null || true' EXIT
 guarded_tests
-wait "$building" || { tail -n 40 "$logs/builds.log" >&2; echo "FAILED: the builds" >&2; exit 1; }
+wait "$building" || { tail -n 40 "$logs/build.log" >&2; echo "FAILED: the C++ build" >&2; exit 1; }
 trap - EXIT
-echo "== all builds done"
+echo "== C++ build done"
 
 start guard-slow in_copy slow blood test --guard --tag slow --timeout 600
 start test-generate python3 blood/e2e/test_generate.py
 start vectors python3 blood/e2e/vectors_e2e.py "$builds/cpp/gemrb/blood_vectors"
 finish
-start ctest-cpp xvfb-run -a ctest --test-dir "$builds/cpp" --output-on-failure
-start ctest-default xvfb-run -a ctest --test-dir "$builds/default" --output-on-failure
-finish
+step xvfb-run -a ctest --test-dir "$builds/cpp" --output-on-failure
 step xvfb-run -a python3 blood/e2e/host_e2e.py

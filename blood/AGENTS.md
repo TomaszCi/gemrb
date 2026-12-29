@@ -8,15 +8,15 @@ Blood is pre-alpha: read `blood guide` and `blood guide std` instead of guessing
 | Command | Runs | Use it |
 |---|---|---|
 | `blood/check.sh` | the Blood checks | after every edit |
-| `blood/check.sh full` | and the C++ builds with their tests, the vectors and the traces | if the change touches C++, at the end of a round, and before the branch is pushed |
+| `blood/check.sh full` | and the C++ build with its tests, the vectors and the traces | if the change touches C++, at the end of a round, and before the branch is pushed |
 
 Steps that do not need each other run at the same time, tests in copies of the checkout. Logs are in `build/blood-check/logs/`.
 Single sections of the world vectors run in seconds, for work on `WorldVectors*.h`:
 `python3 blood/e2e/only.py build/blood-check/cpp/gemrb/blood_vectors <output directory> "things inventory bg1"`.
 
-Most of the time goes into the C++ builds, so:
+Most of the time goes into the C++ build, so:
 
-- Keep `build/blood-check/`. Without it, both builds start from nothing.
+- Keep `build/blood-check/`. Without it, the build starts from nothing.
 - In a review loop, one role runs `full` per round. The others read its result and run only
   what they need for their own findings.
 - Break code on purpose only where the round changed it. Try mutants of Blood code with
