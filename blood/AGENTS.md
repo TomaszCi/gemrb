@@ -10,7 +10,7 @@ Blood is pre-alpha: read `blood guide` and `blood guide std` instead of guessing
 | `blood/check.sh` | the Blood checks | after every edit |
 | `blood/check.sh full` | and the C++ build with its tests, the vectors and the traces | if the change touches C++, at the end of a round, and before the branch is pushed |
 
-Steps that do not need each other run at the same time, tests in copies of the checkout. Logs are in `build/blood-check/logs/`.
+Steps that do not need each other run at the same time. The tests are one run that uses all cores: `blood test` runs at the same time share their workers. Logs are in `build/blood-check/logs/`.
 Single sections of the world vectors run in seconds, for work on `WorldVectors*.h`:
 `python3 blood/e2e/only.py build/blood-check/cpp/gemrb/blood_vectors <output directory> "things inventory bg1"`.
 
