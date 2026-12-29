@@ -69,7 +69,7 @@ Packages that load data SHALL need only the service `Resources`, and MUST NOT de
 For every valid input outside of D18 to D25, the package SHALL give the results of the C++ plugins.
 
 #### Scenario: T114 Vectors of resources come from the C++ code
-- **GIVEN** a build without `USE_BLOOD`
+- **GIVEN** a C++ build
 - **WHEN** `python3 blood/e2e/vectors_e2e.py` runs its program `blood_vectors`
 - **THEN** `resources.txt` and `known_differences_resources.txt` are identical to the committed files
 

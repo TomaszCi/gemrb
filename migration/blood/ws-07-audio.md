@@ -37,6 +37,4 @@
 `Test_RingBuffer` (4). Compare decoded samples, presets, reverb, playlists, the
 order of the music and the schedule of ambients with committed vectors from the
 C++ code. Fixtures cover formats absent from the demo. An OpenAL loopback device
-renders what is played, so the tests need no sound card. As in WS-03, there is no
-C++ bridge or `USE_BLOOD` shim for this workstream (an exception to migration
-rule 4).
+renders what is played, so the tests need no sound card.

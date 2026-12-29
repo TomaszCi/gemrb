@@ -5,9 +5,6 @@
 #include "RNG.h"
 
 #include <ctime>
-#ifdef USE_BLOOD
-	#include "gemrb_blood.h"
-#endif
 
 namespace GemRB {
 
@@ -37,24 +34,8 @@ RNG::RNG()
 #ifdef GEMRB_TRACE
 	seed = Trace::Seed(seed);
 #endif
-#ifdef USE_BLOOD
-	gemrb_blood_rng_seed(state, 313, seed);
-#else
 	engine.seed(seed);
-#endif
 }
-
-#ifdef USE_BLOOD
-uint64_t RNG::DrawUpTo(uint64_t span) noexcept
-{
-	return gemrb_blood_rng_up_to(state, 313, span);
-}
-
-bool RNG::DrawChance(float_t pct) noexcept
-{
-	return gemrb_blood_rng_chance(state, 313, pct);
-}
-#endif
 
 /**
  * Singleton.

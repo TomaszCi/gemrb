@@ -40,7 +40,7 @@ The layer `Host.Sdl` SHALL show surfaces in a window and give its input as event
 The committed vectors SHALL come from the C++ code.
 
 #### Scenario: T427 Vectors and differences are current
-- **GIVEN** a build of `blood_vectors` without `USE_BLOOD`
+- **GIVEN** a build of `blood_vectors`
 - **WHEN** `vectors_e2e.py` runs
 - **THEN** the files `host.txt` and `known_differences_host.txt` equal the committed ones, and the second one shows D130 to D135, D138 and D139, and `host.txt` shows D136
 

@@ -36,7 +36,7 @@ The package SHALL read CHU files with their windows and all kinds of controls.
 The committed vectors and the files in `formats/expected/` SHALL come from the C++ code.
 
 #### Scenario: T203 Vectors of the formats are current
-- **GIVEN** a build without `USE_BLOOD`
+- **GIVEN** a C++ build
 - **WHEN** `python3 blood/e2e/vectors_e2e.py` runs its program `blood_vectors`
 - **THEN** `formats.txt`, `known_differences_formats.txt` and the files in `formats/expected/` are identical to the committed ones
 

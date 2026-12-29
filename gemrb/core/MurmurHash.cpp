@@ -4,10 +4,6 @@
 
 #include "MurmurHash.h"
 
-#ifdef USE_BLOOD
-	#include "gemrb_blood.h"
-#endif
-
 namespace GemRB {
 
 MurmurHash::MurmurHash(uint32_t v)
@@ -27,21 +23,6 @@ bool MurmurHash::operator==(uint32_t other) const
 {
 	return value == other;
 }
-
-#ifdef USE_BLOOD
-
-void MurmurHash3_32::Feed(uint32_t value)
-{
-	state = gemrb_blood_murmur3_mix(state, value);
-	calls++;
-}
-
-MurmurHash MurmurHash3_32::GetHash() const
-{
-	return { gemrb_blood_murmur3_finalize(state, calls) };
-}
-
-#else
 
 void MurmurHash3_32::Feed(uint32_t value)
 {
@@ -67,7 +48,5 @@ MurmurHash MurmurHash3_32::GetHash() const
 
 	return { hash };
 }
-
-#endif
 
 }

@@ -15,7 +15,7 @@ pre-alpha with no backward compatibility before 1.0, so the toolchain is pinned
 | File | Content |
 |---|---|
 | [00-architecture.md](00-architecture.md) | Current GemRB architecture and main concepts |
-| [01-strategy.md](01-strategy.md) | Migration strategy, C++/Blood bridge, UI kit mapping, risks |
+| [01-strategy.md](01-strategy.md) | Migration strategy, no C++/Blood bridge, UI kit mapping, risks |
 | [02-test-parity.md](02-test-parity.md) | Existing tests and how they gate each workstream |
 | `ws-NN-*.md` | One file per workstream: scope, inputs, deliverables, acceptance tests |
 
@@ -33,7 +33,7 @@ pre-alpha with no backward compatibility before 1.0, so the toolchain is pinned
 
 | WS | Name | Depends on | Parallel wave |
 |---|---|---|---|
-| [00](ws-00-bootstrap.md) | Bootstrap: workspace, C ABI bridge, test harness | – | 0 |
+| [00](ws-00-bootstrap.md) | Bootstrap: workspace, trace hooks, test harness | – | 0 |
 | [01](ws-01-foundations.md) | Foundations: strings, logging, geometry, hashing, RNG, constants | 00 | 1 |
 | [02](ws-02-streams-vfs.md) | Streams, VFS, file cache | 01 | 2 |
 | [03](ws-03-resources.md) | Resource manager, archives (KEY/BIF/SAV), plugin registry → services | 02 | 3 |
@@ -133,9 +133,11 @@ toolchain upgrades and changes to this plan.
 
 1. Port the existing tests of the module to Blood **first**. They must fail
    before the port and pass after it.
-2. Until the C++ module is deleted, run the C++ GoogleTest and the Blood test on
+2. Until WS-17 deletes the C++ code, run the C++ GoogleTest and the Blood test on
    the same fixtures locally. Both must pass.
 3. Keep file formats, save games and game data byte-compatible. Differential
    tests against the C++ implementation are the oracle where no test exists.
-4. Every workstream ends with: Blood tests green, C++ module unlinked (or
-   bridged), `blood lint` clean, `demo/` game boots (local `xvfb` run).
+4. Every workstream ends with: Blood tests green, `blood lint` clean, `demo/` game
+   boots (local `xvfb` run). The C++ module stays as the reference until WS-17.
+5. Never link C++ and Blood code: no exported C functions, no shims, no build option for it. See
+   [01-strategy.md](01-strategy.md#no-bridge-between-c-and-blood).

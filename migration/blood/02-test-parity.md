@@ -84,7 +84,7 @@ GameScript, Interface), use the C++ engine as the oracle:
 3. Run both engines with the same seed and inputs; the traces must be equal.
    First divergence = bug report with tick number.
 4. Use `verify.compare` for pure functions (parsers, stat formulas) with random
-   input: C++ shim and Blood implementation must agree.
+   input: the Blood implementation must agree with vectors from the C++ code.
 
 RNG must be bit-identical between engines: WS-01 ports `RNG` first and the trace
 records its draws.

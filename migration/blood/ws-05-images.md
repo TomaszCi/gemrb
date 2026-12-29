@@ -30,8 +30,7 @@
 `Test_BMPImporter` (param., 4 files), `Test_PVRZImporter` (5),
 `Test_Palette` (5). Compare decoded sprites and playback with committed
 vectors from the C++ importers and a controlled clock. Fixtures cover formats
-absent from the demo. As in WS-03, there is no C++ bridge or `USE_BLOOD` shim
-for this workstream (an exception to migration rule 4).
+absent from the demo.
 
 ## Split
 

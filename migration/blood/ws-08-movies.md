@@ -17,8 +17,7 @@
   It uses `ResType.Mve.format()` for both codecs. WS-05 represents `Format` as a struct.
 - WS-09 presents the game surface and dispatches input. WS-07 streams PCM. The caller supplies subtitle
   references and an overlay, leaving font rendering and game state to later integration.
-- As in WS-07, the approved exception to migration rule 4 defers the C ABI and removal of the C++ plugins.
-  WS-08 omits VLC, seeking, multiple Bink tracks, other Bink versions and external soundtrack overrides.
+- WS-08 omits VLC, seeking, multiple Bink tracks, other Bink versions and external soundtrack overrides.
 - See Movies in `blood/AGENTS.md` for D810 to D819 and the C++ evidence. These changes apply only to Blood.
   The 26-byte Interplay signature ends in `33 11` in the PST override and fixtures. The C++ literal ends in
   `11 33` but the comparison stops at the embedded zero.

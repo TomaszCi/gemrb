@@ -53,7 +53,7 @@ The package SHALL read INI files and give values as text, whole numbers, floats 
 For every valid input outside of the known differences, the package SHALL give the results of the C++ plugins.
 
 #### Scenario: T123 Vectors of text tables come from the C++ code
-- **GIVEN** a build without `USE_BLOOD`
+- **GIVEN** a C++ build
 - **WHEN** `python3 blood/e2e/vectors_e2e.py` runs its program `blood_vectors`
 - **THEN** `tables.txt` and `known_differences_tables.txt` are identical to the committed files
 

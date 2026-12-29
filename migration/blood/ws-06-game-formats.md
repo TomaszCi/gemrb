@@ -30,7 +30,6 @@ Writers are needed for save games (WS-14).
 - The structs hold the values of the file. `normalize` functions make the changes
   that need only the file or a game flag. The rules left for WS-10, 11, 13 and 14 and the
   differences D60 to D73 are in `blood/AGENTS.md`, section "Game formats".
-- There is no bridge for the C++ engine, as in WS-03 to WS-05.
 
 ## Tests
 

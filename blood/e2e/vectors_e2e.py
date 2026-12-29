@@ -85,12 +85,6 @@ class VectorsTest(unittest.TestCase):
 	def test_T203_saved_files_are_current(self):
 		self.compare(self.saved, read(os.path.join(VECTORS, SAVED)))
 
-	def test_T59_refuses_to_build_with_blood(self):
-		build = subprocess.run([os.environ.get("CXX", "c++"), "-fsyntax-only", "-DUSE_BLOOD", os.path.join(HERE, "Vectors.cpp")],
-			stderr=subprocess.PIPE)
-		self.assertNotEqual(build.returncode, 0)
-		self.assertIn(b"build without USE_BLOOD", build.stderr)
-
 
 if __name__ == "__main__":
 	if "--update" in sys.argv:

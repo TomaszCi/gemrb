@@ -251,14 +251,6 @@ IF (BUILD_TESTING)
       && ${CMAKE_COMMAND} -E copy_directory ${CMAKE_SOURCE_DIR}/gemrb/tests/resources $<TARGET_FILE_DIR:gemrb_core>/tests/resources
   )
 
-  IF(USE_BLOOD)
-    ADD_EXECUTABLE(Test_blood_bridge ${CMAKE_SOURCE_DIR}/blood/e2e/Test_Bridge.cpp)
-    TARGET_LINK_LIBRARIES(Test_blood_bridge GTest::gtest GTest::gtest_main gemrb_core)
-    ADD_TEST(NAME Test_blood_bridge COMMAND Test_blood_bridge
-      WORKING_DIRECTORY $<TARGET_FILE_DIR:gemrb_core>
-    )
-  ENDIF()
-
   # Prints the test vectors of the Blood port from the C++ code, see blood/e2e/vectors_e2e.py
   ADD_EXECUTABLE(blood_vectors EXCLUDE_FROM_ALL ${CMAKE_SOURCE_DIR}/blood/e2e/Vectors.cpp
     plugins/BIKPlayer/GetBitContext.cpp)

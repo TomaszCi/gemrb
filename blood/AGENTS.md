@@ -8,19 +8,15 @@ Blood is pre-alpha: read `blood guide` and `blood guide std` instead of guessing
 | Command | Runs | Use it |
 |---|---|---|
 | `blood/check.sh` | the Blood checks | after every edit |
-| `blood/check.sh bridge` | and the C++ tests of the build with `USE_BLOOD` | if the change touches C++, `blood/cabi/` or a package it exports |
-| `blood/check.sh full` | and the builds without it, the vectors and the traces | once at the end of a round, and before the branch is pushed |
+| `blood/check.sh full` | and the C++ builds with their tests, the vectors and the traces | if the change touches C++, at the end of a round, and before the branch is pushed |
 
 Most of the time goes into the C++ builds, so:
 
-- Keep `build/blood-check/`. The three builds take 15 minutes in empty folders. In kept folders an
-  edit of Blood code rebuilds one of them in 2 minutes, nearly all of it for linking.
-- Leave `USE_LTO` on. Without it a first build takes longer, and `bridge_e2e.py` fails, because
-  it looks for symbols that the compiler then inlines.
+- Keep `build/blood-check/`. Without it, both builds start from nothing.
 - In a review loop, one role runs `full` per round. The others read its result and run only
   what they need for their own findings.
 - Break code on purpose only where the round changed it. Try mutants of Blood code with
-  `blood test`, and build the C++ engine only for mutants of the bridge.
+  `blood test`.
 - To show that a test hangs without the fix, use a limit of a few times its normal duration, and
   a few runs.
 
@@ -41,57 +37,29 @@ Most of the time goes into the C++ builds, so:
   not equal the name of a function in the package.
 - `gemrb.testkit` has `fixture_path`, which is relative to the repository root, and the hashes
   for bytes, pixels and PCM samples.
-- `blood/e2e/` holds the tests that run the C++ side. CTest runs the bridge and trace tests when
-  `USE_BLOOD` or `GEMRB_TRACE` is ON. Run the others from the repository root:
+- `blood/e2e/` holds the tests that run the C++ side. CTest runs the trace tests when
+  `GEMRB_TRACE` is ON. Run the others from the repository root:
 
   ```sh
   python3 blood/ie/generate.py --check         # ie.blood is current, without --check it is written
   python3 blood/e2e/test_generate.py
-  # a build without USE_BLOOD, after `cmake --build build/cpp --target blood_vectors`
+  # after `cmake --build build/cpp --target blood_vectors`
   # with --update it writes them; after a change of the SAV writer first write blood.sav, see T116 in vectors_tests.blood
   python3 blood/e2e/vectors_e2e.py build/cpp/gemrb/blood_vectors
-  # both builds with GEMRB_TRACE=ON, the second one with USE_BLOOD=ON
-  xvfb-run -a python3 blood/e2e/bridge_e2e.py build/cpp/gemrb/gemrb build/cpp/gemrb/plugins \
-      build/blood/gemrb/gemrb build/blood/gemrb/plugins
-  # a build without both options and one with USE_BLOOD=ON
-  xvfb-run -a python3 blood/e2e/builds_e2e.py build/default build/blood
   ```
 
-## Calling Blood from C++
+## No bridge to C++
 
-`cmake -DUSE_BLOOD=ON` builds `gemrb.cabi` into `libgemrb_blood.a` and `gemrb_blood.h` and links
-them into `gemrb_core`. To add a function:
+The C++ engine never calls Blood, and Blood never calls the engine. Do not add `@export` functions, a static
+library or a build option for that. The two are compared only through files: vectors and traces.
+`blood/check.sh` fails if a bridge comes back. The reasons are in
+[01-strategy.md](../migration/blood/01-strategy.md#no-bridge-between-c-and-blood).
 
-1. Write the code in the package of its area, with its tests.
-2. Add that package to `deps` in `blood/cabi/package.blood`.
-3. Add a wrapper to `blood/cabi/cabi.blood`:
-   ```blood
-   @export("gemrb_blood_hash")
-   pub fn hash(bytes: [u8]) -> u64 {
-       strings.hash(bytes)
-   }
-   ```
-   The C name must start with `gemrb_blood_`. An export cannot be generic and cannot have
-   `fails`. A slice becomes a pointer and a `size_t` in C.
-4. Include `gemrb_blood.h` in C++, inside `#ifdef USE_BLOOD` if the C++ code stays as well.
-5. Raise `abi_version` when an existing function changes its signature.
-
-The engine calls these functions with `USE_BLOOD`:
-
-| C function | Used by |
-|---|---|
-| `gemrb_blood_rng_seed`, `_rng_up_to`, `_rng_chance` | `RNG`, which owns the state of 313 words |
-| `gemrb_blood_murmur3_mix`, `_murmur3_finalize` | `MurmurHash3_32` |
-| `gemrb_blood_decode`, `_encode` | `StringConversion.cpp`; -1 is an unknown encoding, -2 malformed text, -3 a buffer that is too small |
-| `gemrb_blood_stream_decrypt` | `DataStream::ReadDecrypted` |
-| `gemrb_blood_fix_path`, `_resolve_case` | `FixPath` and `ResolveCase` in `VFS.cpp`; -2 is a path that is not UTF-8, whose case stays, -3 a buffer that is too small |
+## Encodings
 
 `gemrb.strings` converts encodings with iconv, through a C file. Its `decode` and `encode` need the
 service `Iconv`: call them inside `provide { gemrb.strings.Iconv } { ... }`, and write
 `Dep { name: "gemrb.strings", allow_ffi: true }` in the package.
-
-If a call traps, it returns 0. Check `blood_last_trap_code()` right after it, on the same thread.
-See `blood guide ffi`.
 
 ## Differences from C++
 
@@ -101,14 +69,14 @@ The modules reproduce C++, including its oddities, except for these defects:
 |---|---|---|
 | D1 | `UTF8_stricmp` treats all non-ASCII characters of equal width as equal | equal only if their lower case is equal |
 | D2 | the main log level drops the more severe messages | a level keeps itself and everything more severe |
-| D3 | `StringFromTLK` cuts text in wide encodings to a multiple of `sizeof(wchar_t)` | all bytes are decoded, also in C++ with `USE_BLOOD` |
+| D3 | `StringFromTLK` cuts text in wide encodings to a multiple of `sizeof(wchar_t)` | all bytes are decoded |
 | D4 | `LRUCache::Touch` on the only entry loses it for eviction | the least recently used entry is evicted, and the size limit holds |
 | D5 | `PlotEllipse` of a region of 1 by 1 gives a huge circle | all points are the one pixel |
 | D6 | `FlipOrientation(S)` gives the invalid 16 | S |
-| D7 | text in CP1255 and CP1258 can lose its last character, and ISO-2022-JP its closing shift sequence | both are kept, also in C++ with `USE_BLOOD` |
+| D7 | text in CP1255 and CP1258 can lose its last character, and ISO-2022-JP its closing shift sequence | both are kept |
 | D8 | `LRUCache::SetAt` of a key that exists evicts an entry first if the cache is full | nothing is evicted, and the first value stays |
-| D9 | `FixPath` loses text if a path has doubled separators and one at its end: `a//b//c/` gives `a/b` | `a/b/c`, also in C++ with `USE_BLOOD` |
-| D10 | `FixPath("/")` gives an empty path | `/`, also in C++ with `USE_BLOOD` |
+| D9 | `FixPath` loses text if a path has doubled separators and one at its end: `a//b//c/` gives `a/b` | `a/b/c` |
+| D10 | `FixPath("/")` gives an empty path | `/` |
 | D11 | `ReadLine` never gets past a CR that is the last byte | the CR ends the line |
 | D12 | `Seek` in an encrypted `FileStream` is off by 2 bytes | the position is right, as in a mapped file |
 | D13 | a clone of an encrypted stream, and a second `CheckEncrypted`, lose the decryption | both keep it |
@@ -141,8 +109,7 @@ The modules reproduce C++, including its oddities, except for these defects:
 | D40 | a custom string with characters that the encoding of the game does not have is stored as an empty text: a new one is empty, and an old one keeps its start (D29) | `Strings.update` gives `.None`, and nothing changes |
 | D41 | binary numbers such as `0b11` in 2DA and IDS files are read if the C library does it, as glibc from version 2.38 on: 3 | they are 0, as with older libraries |
 
-D1 also affects paths: `ResolveCase` in C++ takes `ä.txt` for a file `Ö.txt`. Blood does not, also in
-C++ with `USE_BLOOD`.
+D1 also affects paths: `ResolveCase` in C++ takes `ä.txt` for a file `Ö.txt`. Blood does not.
 
 Where C++ has no defined result, single pixels or values can differ:
 

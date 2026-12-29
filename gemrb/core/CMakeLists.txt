@@ -184,11 +184,6 @@ IF(WIN32)
 	TARGET_LINK_LIBRARIES(gemrb_core shlwapi)
 ENDIF()
 
-IF(USE_BLOOD)
-	INCLUDE(Blood)
-	LINK_BLOOD(gemrb_core)
-ENDIF()
-
 IF(USE_TRACY)
   TARGET_LINK_LIBRARIES(gemrb_core Tracy)
 ENDIF()

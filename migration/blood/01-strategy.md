@@ -17,35 +17,34 @@
 
 ## Three phases
 
-### Phase A: strangler over the C ABI (waves 0–5)
+### No bridge between C++ and Blood
 
-Leaf modules (parsers, decoders, data structures) are ported first. Each Blood
-module is built as a static library with `@export` C functions:
+The C++ engine and the Blood code are never linked together, in either direction: no `@export` functions for the
+engine, no static library or generated header, no CMake option that needs the Blood toolchain, no shims. An earlier
+bridge (`USE_BLOOD`, package `gemrb.cabi`) was deleted. The core shares raw pointers and globals, so most modules
+could not use it, and its code would be thrown away with the C++ tree.
 
-```sh
-blood build gemrb_blood --emit staticlib --emit-header gemrb_blood.h -o libgemrb_blood.a
-```
+The C++ code is only the reference. It gives the oracle through files: vectors (`blood_vectors`) and traces
+(`GEMRB_TRACE`). FFI from Blood to third-party C libraries, such as SDL2, OpenAL, libvorbis and iconv, is not a bridge.
 
-The C++ side keeps its class and replaces the body with a call into Blood. Data
-crosses as byte slices (`(ptr, size_t)`) and flat `@repr(C)` structs, or packed
-with `@derive(bind.Pack)`. CMake links `libgemrb_blood.a` into `gemrb_core`.
+### Phase A: leaf modules (waves 0–5)
+
+Leaf modules (parsers, decoders, data structures) are ported first, as Blood packages that nothing in C++ calls.
 
 Rules:
-- The C++ public interface does not change in phase A, so the C++ GoogleTests
-  keep running and keep guarding behavior.
+- The C++ code of a ported module stays unchanged, and the C++ GoogleTests keep running, until WS-17 deletes the
+  whole C++ tree.
 - The ported tests run in Blood (`blood test`) on the same fixture files.
-- A module is "flipped" when both suites pass and the local demo run passes.
-  Then its C++ implementation is deleted; only the shim stays.
+- Where the C++ tests have gaps, the Blood code is compared with committed vectors that the C++ code wrote.
 
-Good phase-A candidates: Strings, MurmurHash, RNG, Geometry, Streams, VFS,
+Phase-A modules: Strings, MurmurHash, RNG, Geometry, Streams, VFS,
 2DA/IDS/INI/TLK, all image decoders, BIF/KEY/SAV, ACM/OGG/WAV, BIK/MVE decoders,
 CRE/ITM/SPL/EFF/STO/DLG/PRO/ARE/WED/WMP/GAM readers.
 
 ### Phase B: core flip (waves 6–9)
 
 `Interface`, `Game`, `Map`, `Actor`, `EffectQueue`, `GameScript` and the GUI
-share raw pointers and globals. Bridging them one class at a time over a C ABI
-costs more than it saves. Instead:
+share raw pointers and globals, so they are ported together:
 
 1. Port them in Blood behind the Blood-side data model built in phase A, as a
    new engine `gemrb.engine` that does not link C++.

@@ -6,10 +6,6 @@
 // Usage, from a directory in which ../../tester.cfg exists: blood_vectors <output directory>
 // The format and the inputs must stay in step with Vectors and Inputs in blood/testkit/testkit.blood.
 
-#ifdef USE_BLOOD
-	#error "the vectors must come from the C++ code, build without USE_BLOOD"
-#endif
-
 #include "ie_stats.h"
 
 #include "Cache.h"

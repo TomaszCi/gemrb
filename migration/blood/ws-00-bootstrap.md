@@ -20,29 +20,23 @@ Set up everything the other workstreams need before they port code.
    `gemrb.movie`, `gemrb.host`, `gemrb.gui`, `gemrb.world`, `gemrb.fx`,
    `gemrb.script`, `gemrb.save`, `gemrb.guiscripts.<game>`, `gemrb.engine`,
    `gemrb.app`). Each sets `caps` to the minimum it needs.
-2. **C ABI bridge**: package `gemrb.cabi` that re-exports `@export` functions of
-   the ported modules; CMake rule that runs
-   `blood build gemrb.cabi --emit staticlib --emit-header ${BIN}/gemrb_blood.h`
-   and links the result into `gemrb_core`. CMake option `USE_BLOOD` (default
-   OFF until WS-01 flips the first module).
-3. **Test harness**: helper package `gemrb.testkit` with
+2. **Test harness**: helper package `gemrb.testkit` with
    - `fixture_path(rel)` → path under `gemrb/tests/resources`,
    - `with_demo_game` placeholder (filled by WS-11/16),
    - hash helpers for pixel/PCM/bytes comparisons.
-4. **C++ trace hooks** for the differential oracle (see
+3. **C++ trace hooks** for the differential oracle (see
    [02-test-parity.md](02-test-parity.md#differential-oracle)): CMake option
    `GEMRB_TRACE`, trace writer in `core/`, input recorder/replayer.
-5. **Local checks**: `blood check`, `blood lint`, `blood test` and `make test` run
+4. **Local checks**: `blood check`, `blood lint`, `blood test` and `make test` run
    in `blood-dev-box`, whose image has the pinned toolchain and all dependencies.
    No CI job.
-6. `blood/AGENTS.md` / contributor notes: naming (`blood guide naming`), test
-   layout (`*_tests.blood`), how to add an `@export` to the bridge.
+5. `blood/AGENTS.md` / contributor notes: naming (`blood guide naming`), test
+   layout (`*_tests.blood`).
 
 ## Acceptance
 
 - `blood test` runs an empty smoke test locally.
-- C++ build with `USE_BLOOD=ON` links a trivial exported Blood function and
-  `make test` passes.
+- `make test` passes, and the C++ build does not need the Blood toolchain.
 - C++ build with `GEMRB_TRACE=ON` produces a trace for a 60 s demo session.
 
 ## Notes
@@ -64,7 +58,9 @@ Recorded when this workstream was done. The full spec is in `openspec/specs/`.
 - `blood test --asan` does not run in `blood-dev-box`: Clang's `compiler-rt` is missing from the
   image. `blood test --guard` runs instead.
 - Input is recorded for mouse, keyboard and text, not for touch and controllers.
-- How to use the bridge, the trace and the replay is described in
+- The bridge that this workstream added (`USE_BLOOD`, `gemrb.cabi`) was deleted later. Do not add it again, see
+  [01-strategy.md](01-strategy.md#no-bridge-between-c-and-blood).
+- How to use the trace and the replay is described in
   [blood/AGENTS.md](../../blood/AGENTS.md).
 
 ## Worker task

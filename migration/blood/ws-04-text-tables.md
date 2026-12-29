@@ -21,7 +21,6 @@
 - Custom strings (`TlkOverride.cpp`) are kept in memory. WS-14 reads and writes the
   TOH and TOT files.
 - `SpawnFile` has the names of variables. WS-11 looks up their values and spawns.
-- The C++ engine does not call this code, also not with `USE_BLOOD`.
 
 ## Tests
 

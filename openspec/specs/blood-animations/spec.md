@@ -54,7 +54,7 @@ Animations SHALL choose the frames that C++ chooses for the same clock and rando
 For every valid input outside of D42 to D59, the package SHALL give the results of the C++ importers.
 
 #### Scenario: T175 Vectors of images come from the C++ code
-- **GIVEN** a build without `USE_BLOOD`
+- **GIVEN** a C++ build
 - **WHEN** `python3 blood/e2e/vectors_e2e.py` runs its program `blood_vectors`
 - **THEN** `images.txt`, `animations.txt` and `known_differences_images.txt` are identical to the committed files
 

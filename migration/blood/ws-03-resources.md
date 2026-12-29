@@ -16,8 +16,6 @@
   `Resources` (lookup by name and `Format`), which the engine root provides from
   a `Manager`. The sources are values, because the search path is only known at
   run time. BIF, SAV and zlib are functions, as each has one implementation.
-- The C++ engine does not call this code, also not with `USE_BLOOD`: its archive
-  classes own streams and plugins, and a bridge for them would be thrown away.
 - `SClass_ID` → `enum ResType` with the IE numeric codes (keep the numbers, they
   are on disk in KEY files).
 - Search order (override → saves → cache → BIFs) stays identical; make it data

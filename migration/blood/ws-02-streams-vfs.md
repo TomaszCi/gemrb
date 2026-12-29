@@ -25,9 +25,3 @@
 `Test_DataStream` (11) on `tests/resources/streams/*`, `Test_VFS` (19) on
 `tests/resources/VFS/encoding`. Add: sliced stream bounds, mmap vs file read
 equality (property test with `verify`).
-
-## Bridge
-
-With `USE_BLOOD`, C++ calls Blood for the stateless parts: `gemrb_blood_stream_decrypt`,
-`gemrb_blood_fix_path` and `gemrb_blood_resolve_case`. The C++ stream classes keep their
-file handles and positions, and the C++ code stays for builds without `USE_BLOOD`.
