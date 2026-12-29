@@ -1,0 +1,846 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace gemrb.world
+
+/// PartyLine of WorldVectors.h.
+priv fn party_text(world: World) -> str fails { NotFound } {
+    let members: Vec<str> = []
+    for id in world.game.party {
+        let who = world.actor(id).get()?
+        members.push("${id_text(id.id)}=${who.party_slot}@${res_text(who.motion.area_name)}:${point_text(who.core.position)}")
+    }
+    let npcs: Vec<str> = []
+    for id in world.game.npcs { npcs.push("${id_text(id.id)}@${res_text(world.actor(id).get()?.motion.area_name)}") }
+    "${std.text.join(members, ",")} npcs ${std.text.join(npcs, ",")}"
+}
+
+priv fn answer_text(answer: Option<u64>) -> str { if answer is .Some(n) { "$n" } else { "-1" } }
+
+/// Inputs as in Party of WorldVectors.h.
+test "T591 members come, go and move" {
+    provide { std.sys.Host } {
+        gemrb.testkit.world.with_demo_game() { mut _world, files =>
+            provide { gemrb.res.Live(files), std.Log.Null, Creatures.Files, Noted } {
+                let world = new_world(1)
+                world.control.options.insert("Selection Sounds Frequency", 2)
+                world.control.feedback = 0xFFFFFFFF
+                world.game.current_area = resource("ar0100")
+                demo_area(mut world, "ar0110")?
+                let area = demo_area(mut world, "ar0100")?
+                let actors: Vec<ActorId> = []
+                for i in 0i32..8 { actors.push(put_creature(mut world, area, .Protagon, at(400 + 40 * i, 1000))?) }
+                world.game.core.triggers.clear()
+                let inputs = gemrb.testkit.Inputs.new(591)
+                world.rng = gemrb.rng.Rng.new(591)
+                let before = world.rng.clone()
+                let _ = game_events_text(mut world)
+                let v = gemrb.testkit.Vectors.new(60)
+                for n in 0i32..400 {
+                    let kind = inputs.pick(0, 9)
+                    let who = actors[inputs.pick(0, 7).to_u64()]
+                    let answer = "0"
+                    match kind {
+                        0 | 1 => answer = answer_text(world.join_party(who, inputs.pick(0, 15).to_u32()))
+                        2 => { if world.party_count(false) > 1 { answer = answer_text(world.leave_party(who)) } }
+                        3 => {
+                            let first = inputs.pick(1, 8)
+                            let second = inputs.pick(1, 8)
+                            if world.member_in_slot(1).is_some() { world.swap_members(first, second) }
+                        }
+                        4 | 5 => {
+                            let select = inputs.pick(0, 1) != 0
+                            answer = "${bit(world.select_actor(who, select, inputs.pick(0, 3).to_u32()))}"
+                        }
+                        6 => {
+                            world.select_all(inputs.pick(0, 1) != 0, SELECT_NORMAL)
+                            answer = "1"
+                        }
+                        7 => {
+                            let name = if inputs.pick(0, 1) != 0 { "ar0100" } else { "ar0110" }
+                            let x = inputs.pick(0, 200)
+                            let y = inputs.pick(0, 200)
+                            let face = inputs.pick(-1, 15)
+                            world.move_party(resource(name), at(500 + x, 500 + y), if face < 0 { .None } else { .Some(gemrb.geom.Orientation.from_index(face)) })?
+                        }
+                        8 => world.game.party_size = inputs.pick(1, 8).to_u64()
+                        _ => answer = "${bit(world.select_single(inputs.pick(0, 8)))}"
+                    }
+                    let actor = world.actor(who).get()?
+                    let stats = "${actor.base[gemrb.ie.IE_EXPLORE.to_u64()]},${actor.base[gemrb.ie.IE_EA.to_u64()]}"
+                    let selected = list_or_dash([id_text(id.id) for id in world.game.selected], ",")
+                    let state = "selected $selected single ${world.game.selected_single} areas ${world.areas.len()} stats $stats ${core_triggers_text(world.game.core)}"
+                    let draws = draws_after(mut before, world.rng)
+                    v.line("$n $kind ${id_text(who.id)} $answer ${bit(world.party_overflows())} ${party_text(world)?} $state draws $draws${game_events_text(mut world)}")
+                    world.game.core.triggers.clear()
+                }
+                v.assert_equal("world.txt", "party")?
+            }
+        }?
+    }
+}
+
+test "T591 what a new member brings" {
+    provide { std.sys.Host } {
+        gemrb.testkit.world.with_demo_game() { mut world, files =>
+            provide { gemrb.res.Live(files), std.Log.Null, Creatures.Files, Noted } {
+                let area = world.game.current.get()?
+                let first = put_creature(mut world, area, .Protagon, at(400, 1000))?
+                let second = put_creature(mut world, area, .Protagon, at(440, 1000))?
+                for (id, reputation) in [(first, 120u32), (second, 30u32)] {
+                    let _ = world.modify_actor(id) { mut a => set_both(mut a, gemrb.ie.IE_REPUTATION, reputation) }
+                }
+                assert world.join_party(first, JP_JOIN) == .Some(0) && world.join_party(second, JP_JOIN) == .Some(1)
+                // only the first one brings a reputation
+                assert world.game.reputation == 120
+                let personal = world.actor(second).get()?.personal.clone()
+                assert personal.get()?.join_date == world.game.time
+                assert world.join_party(ActorId { id: 99999 }, JP_JOIN) == .None && world.party_count(false) == 2
+
+                let _ = world.leave_party(first)
+                assert world.game.party == [second] && world.game.npcs == [first] && world.actor(second).get()?.party_slot == 1
+                assert world.actor(first).get()?.core.flags & IF_FROMGAME != 0 && world.actor(first).get()?.party_slot == 0
+                // whoever is asked for keeps the place in the area
+                assert world.actor(first).get()?.core.area == .Some(area)
+            }
+        }?
+    }
+}
+
+test "T591 a party beyond its size" {
+    provide { std.sys.Host } {
+        gemrb.testkit.world.with_demo_game() { mut world, files =>
+            provide { gemrb.res.Live(files), std.Log.Null, Creatures.Files, Noted } {
+                let area = world.game.current.get()?
+                for i in 0i32..3 { add_member(mut world, area, at(400 + 40 * i, 1000))? }
+                world.game.party_size = 3
+                assert !world.party_overflows()
+                world.game.party_size = 2
+                assert world.party_overflows()
+                // 0 is no limit
+                world.game.party_size = 0
+                assert !world.party_overflows()
+                world.game.party_size = 2
+                // in a dialog, at a container or with frozen scripts it has to wait
+                for flags in [DF_IN_DIALOG, DF_IN_CONTAINER, DF_FREEZE_SCRIPTS] {
+                    world.control.dialog_flags = flags
+                    assert !world.party_overflows()
+                }
+            }
+        }?
+    }
+}
+
+/// The world map knows the areas that the party has been to.
+test "T591 the party in another area" {
+    provide { std.sys.Host } {
+        gemrb.testkit.world.with_demo_game() { mut world, files =>
+            provide { gemrb.res.Live(files), std.Log.Null, Creatures.Files, Noted } {
+                let member = add_member(mut world, world.game.current.get()?, at(400, 1000))?
+                world.maps = [LiveWorldMap.new(gemrb.formats.WorldMap {
+                    areas: [gemrb.formats.MapArea { name: resource("AR0110"), area: resource("AR0110"), first_link: Vec.filled(4, 0), link_count: Vec.filled(4, 0) }],
+                })]
+                world.move_party(resource("ar0110"), at(600, 600), .Some(.E))?
+                assert world.map_area_status(0, 0) == WMP_ENTRY_VISIBLE | WMP_ENTRY_VISITED
+                let who = world.actor(member).get()?
+                assert world.area(who.core.area.get()?).get()?.name == resource("ar0110") && who.motion.orientation == .E
+                // the old area has no mark of the actor any more
+                assert world.areas[0].terrain.search.all { cell => cell & (PathMapFlags.PC | PathMapFlags.NPC) != PathMapFlags.PC }
+            }
+        }?
+    }
+}
+
+test "T591 selection sound frequency of the demo" {
+    provide { std.sys.Host } {
+        gemrb.testkit.world.with_demo_game() { mut _world, files =>
+            provide { gemrb.res.Live(files), std.Log.Null, Creatures.Files, Noted } {
+                let world = vector_world(1)?
+                world.control.options.insert("Selection Sounds Frequency", 2)
+                let area = world.game.current.get()?
+                let member = add_member(mut world, area, at(400, 1000))?
+                // Frequency 2 draws for a rare voice only when the first roll is at most 20.
+                for seed in 1u64..201 {
+                    world.select_all(false, SELECT_QUIET)
+                    world.rng = gemrb.rng.Rng.new(seed)
+                    let before = world.rng.clone()
+                    let probe = before.clone()
+                    let roll = probe.between(1, 100)?
+                    assert world.select_actor(member, true, SELECT_NORMAL)
+                    assert count_draws(mut before, world.rng) == (if roll <= 20 { 2u32 } else { 1u32 })
+                }
+            }
+        }?
+    }
+}
+
+/// `last_target` and `last_spell_target` of members count always, those of others only up to EA_CONTROLLABLE (15).
+test "T591 what the game asks and tells the party" {
+    provide { std.sys.Host } {
+        gemrb.testkit.world.with_demo_game() { mut world, files =>
+            provide { gemrb.res.Live(files), std.Log.Null, Creatures.Files, Noted } {
+                let area = world.game.current.get()?
+                let members: Vec<ActorId> = []
+                for i in 0i32..3 { members.push(add_member(mut world, area, at(400 + 40 * i, 1000))?) }
+                let npc = put_creature(mut world, area, .Rabbit, at(600, 1000))?
+                let _ = world.add_npc(npc)
+
+                let _ = world.take_events()
+                world.reverse_party()
+                assert [world.actor(id).get()?.party_slot for id in members] == [3u8, 2, 1]
+                assert world.game.party == members && world.take_events() == [.Refresh(4 | 128)]
+
+                world.select_all(false, SELECT_QUIET)
+                assert world.only_npcs_selected()
+                for id in [members[0], npc] {
+                    let _ = world.modify_actor(id) { mut a =>
+                        a.motion.selected = 1
+                        a.core.triggers.clear()
+                        set_both(mut a, gemrb.ie.IE_SEX, gemrb.ie.SEX_BOTH)
+                    }
+                    world.game.selected.push(id)
+                }
+                let _ = world.modify_actor(members[1]) { mut a => a.core.triggers.clear() }
+                assert world.only_npcs_selected()
+                let _ = world.modify_actor(members[0]) { mut a => set_both(mut a, gemrb.ie.IE_SEX, 4) }
+                assert !world.only_npcs_selected()
+
+                world.send_hot_key(77)
+                for (id, heard) in [(members[0], true), (members[1], false), (npc, true)] {
+                    let core = world.actor(id).get()?.core
+                    assert core_triggers_text(core) == (if heard { "21(77,0)" } else { "-" })
+                }
+
+                assert !world.is_targeted(50)
+                let _ = world.modify_actor(members[2]) { mut a =>
+                    a.core.last.target = 50
+                    a.core.last.spell_target = 51
+                }
+                assert world.is_targeted(50) && world.is_targeted(51)
+                for (allegiance, counts) in [(15u32, true), (16, false)] {
+                    let _ = world.modify_actor(npc) { mut a =>
+                        set_both(mut a, gemrb.ie.IE_EA, allegiance)
+                        a.core.last.target = 60
+                        a.core.last.spell_target = 61
+                    }
+                    assert world.is_targeted(60) == counts && world.is_targeted(61) == counts
+                }
+            }
+        }?
+    }
+}
+
+/// With the option one living member in the area who has it is enough. Without it all who are selected need it, and somebody has to be.
+test "T591 infravision of the party" {
+    provide { std.sys.Host } {
+        gemrb.testkit.world.with_demo_game() { mut world, files =>
+            provide { gemrb.res.Live(files), std.Log.Null, Creatures.Files, Noted } {
+                let area = world.game.current.get()?
+                let members = [add_member(mut world, area, at(400, 1000))?, add_member(mut world, area, at(440, 1000))?]
+                // racedata.2da has infravision for elves and for all whom it does not know
+                world.rules.races = [RaceRules { id: 1, name: "HUMAN", favored_class: 0 }, RaceRules { id: 2, name: "ELF", favored_class: 0 }]
+                for id in members { let _ = world.modify_actor(id) { mut a => set_both(mut a, gemrb.ie.IE_RACE, 1) } }
+                // the option, who has it, who is selected, a state of the first one, and the answer
+                let cases: Vec<(i32, [bool; 2], [bool; 2], u32, bool)> = [
+                    (0, [true, false], [true, false], 0, true),
+                    (0, [true, false], [false, true], 0, false),
+                    (0, [true, false], [true, true], 0, false),
+                    (0, [false, true], [true, true], 0, false),
+                    (0, [true, true], [true, true], 0, true),
+                    (0, [true, true], [false, false], 0, false),
+                    (1, [true, false], [false, false], 0, true),
+                    (1, [true, false], [false, true], 0, true),
+                    (1, [false, false], [true, true], 0, false),
+                    // the dead do not count
+                    (1, [true, false], [false, false], gemrb.ie.STATE_DEAD, false),
+                    (0, [false, true], [true, true], gemrb.ie.STATE_DEAD, true),
+                ]
+                for (option, has, selected, state, answer) in cases {
+                    world.control.options.insert("infravision", option)
+                    for i in 0u64..2 {
+                        let bits = (if has[i] { gemrb.ie.STATE_INFRA } else { 0 }) | (if i == 0 { state } else { 0 })
+                        let _ = world.modify_actor(members[i]) { mut a =>
+                            set_both(mut a, gemrb.ie.IE_STATE_ID, bits)
+                            a.motion.selected = if selected[i] { 1 } else { 0 }
+                        }
+                    }
+                    world.update_infravision()
+                    if world.game.has_infravision != answer { std.test.fail_msg("option $option, has it ${bit(has[0])}${bit(has[1])}, selected ${bit(selected[0])}${bit(selected[1])}, state $state") }
+                }
+                let _ = world.modify_actor(members[1]) { mut a =>
+                    set_both(mut a, gemrb.ie.IE_STATE_ID, 0)
+                    set_both(mut a, gemrb.ie.IE_RACE, 2)
+                }
+                world.update_infravision()
+                assert world.game.has_infravision
+                let _ = world.modify_actor(members[1]) { mut a => set_both(mut a, gemrb.ie.IE_RACE, 1) }
+                // nor do those in other areas
+                world.control.options.insert("infravision", 1)
+                let _ = world.modify_actor(members[0]) { mut a => set_both(mut a, gemrb.ie.IE_STATE_ID, gemrb.ie.STATE_INFRA) }
+                world.move_actor(members[0], .None)?
+                world.update_infravision()
+                assert !world.game.has_infravision
+            }
+        }?
+    }
+}
+
+/// AddNPC. C++ has it off for the rules of IWD2 if games are saved as the original does it.
+test "T591 characters that the game keeps" {
+    provide { std.sys.Host, std.Log.Null } {
+        for game in ["bg2", "iwd2"] {
+            provide { gemrb.res.Live(game_files(game)?), Creatures.Files, Effects.Off, GuiRules.Off } {
+                let world = new_world(591)
+                let is_off = game == "iwd2"
+                let (member, known, other) = (new_creature(mut world, .Protagon)?, new_creature(mut world, .Riddler)?, new_creature(mut world, .Protagon)?)
+                let _ = world.join_party(member, 0)
+                world.game.npcs.push(known)
+                assert world.add_npc(member) == .None && world.game.party == [member] && world.game.npcs == [known]
+                assert world.add_npc(known) == .Some(0) && world.game.npcs == [known]
+
+                // selected, but not in the list yet
+                let _ = world.modify_actor(other) { mut a =>
+                    a.party_slot = 9
+                    a.motion.selected = 1
+                }
+                let answer = world.add_npc(other)
+                if is_off {
+                    assert answer == .None && world.game.npcs == [known] && world.game.selected.is_empty()
+                    assert world.actor(other).get()?.core.flags & IF_FROMGAME == 0
+                    continue
+                }
+                assert answer == .Some(1) && world.add_npc(other) == .Some(1) && world.game.npcs == [known, other]
+                let a = world.actor(other).get()?
+                assert a.party_slot == 0 && a.core.flags & IF_FROMGAME != 0 && a.personal.is_some()
+                assert world.game.selected == [other] && a.motion.selected == 1
+            }
+        }
+    }
+}
+
+/// ConsolidateParty closes the gaps, from the front.
+test "T591 slots without gaps" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { gemrb.res.Live(game_files("bg2")?), Creatures.Files, Effects.Off, GuiRules.Off } {
+            for (before, after) in [([2u8, 4, 7], [1u8, 2, 3]), ([7, 2, 4], [3, 1, 2]), ([3, 1, 2], [3, 1, 2])] {
+                let world = new_world(591)
+                for slot in before {
+                    let id = new_creature(mut world, .Protagon)?
+                    let _ = world.modify_actor(id) { mut a => a.party_slot = slot }
+                    world.game.party.push(id)
+                }
+                world.consolidate_party()
+                assert [world.actor(id).get()?.party_slot for id in world.game.party] == after
+            }
+        }
+    }
+}
+
+/// LoadMap: the members come first, then PlacePersistents.
+test "T591 an area that is loaded again has its characters" {
+    provide { std.sys.Host } {
+        gemrb.testkit.world.with_demo_game() { mut world, files =>
+            provide { gemrb.res.Live(files), std.Log.Null, Creatures.Files, Noted } {
+                let away = put_creature(mut world, world.game.current.get()?, .Protagon, at(400, 1000))?
+                let old = world.load_area(resource("ar0110"))?
+                let npc = put_creature(mut world, old, .Protagon, at(500, 500))?
+                let second = put_creature(mut world, old, .Rabbit, at(600, 500))?
+                let stranger = new_creature(mut world, .Riddler)?
+                for id in [npc, second, away, stranger] { let _ = world.add_npc(id) }
+                let member = add_member(mut world, old, at(550, 500))?
+                assert world.remove_area(old) && world.actor(member).get()?.core.area == .None
+
+                let new = world.load_area(resource("AR0110"))?
+                assert new != old && world.area(new).get()?.actors == [member, npc, second]
+                for id in [member, npc, second] { assert world.actor(id).get()?.core.area == .Some(new) }
+                assert world.actor(away).get()?.core.area == world.game.current
+                assert world.actor(stranger).get()?.core.area == .None
+
+                // the party goes back itself, in the order of its members, and nobody enters twice
+                let friend = add_member(mut world, new, at(650, 500))?
+                assert world.remove_area(new)
+                world.move_party(resource("ar0110"), at(600, 600), .None)?
+                let new = world.load_area(resource("ar0110"))?
+                assert world.area(new).get()?.actors == [member, friend, npc, second]
+
+                // C++ asks for the name only, so a member comes from another area too
+                assert world.remove_area(new)
+                world.move_actor(friend, world.game.current)?
+                let _ = world.modify_actor(friend) { mut a => a.motion.area_name = resource("AR0110") }
+                let new = world.load_area(resource("ar0110"))?
+                assert world.area(new).get()?.actors == [member, friend, npc, second]
+                assert !world.area(world.game.current.get()?).get()?.actors.contains(friend)
+
+                // alone, for those whom the game has just got
+                let late = new_creature(mut world, .Riddler)?
+                let _ = world.modify_actor(late) { mut a => a.motion.area_name = resource("AR0110") }
+                let _ = world.add_npc(late)
+                for id in [member, friend, npc, second] { let _ = world.remove_actor(id) }
+                world.place_persistents(new)
+                assert world.area(new).get()?.actors == [late] && world.actor(late).get()?.core.area == .Some(new)
+            }
+        }?
+    }
+}
+
+/// SetExpansion with the places of all members by their slots, as InitActorPos takes them.
+test "T591 the next part of the game" {
+    provide { std.sys.Host, std.Log.Null } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        for (name, text) in [
+            ("start", "NONE\n XPOS YPOS AREA ROT\nNORMAL NX NY NA NR\nTUTORIAL NX NY NA NR\nEXPANSION EX EY EA ER\n"),
+            ("startpos", "0\n 1 2 3\nNX 1 1 1\nNY 1 1 1\nNR 1 1 1\nEX 100 200 300\nEY 110 210 310\nER 4 8 12\n"),
+            ("startare", "NONE\n VALUE\nNA AR0100\nEA AR4000\n"),
+        ] { std.sys.Fs.write(t.join("$name.2da")?, std.bytes.of_str("2DA V1.0\n$text"))? }
+        provide { gemrb.res.Live(game_files("bg2", t.path())?), Creatures.Files, Effects.Off, GuiRules.Off } {
+            let world = new_world(591)
+            for slot in [3u8, 1] {
+                let id = new_creature(mut world, .Protagon)?
+                let _ = world.modify_actor(id) { mut a => a.party_slot = slot }
+                world.game.party.push(id)
+            }
+            let _ = world.take_events()
+            // bigger than before, or nothing happens
+            for (value, now, is_new) in [(2u32, 2u32, true), (2, 2, false), (1, 2, false), (3, 3, true)] {
+                world.set_expansion(value)
+                assert world.game.expansion == now && world.take_events() == (if is_new { [.Refresh(512)] } else { [] })
+            }
+            assert world.control.options.get_cloned("PlayMode") == .None
+
+            world.set_expansion(0)
+            assert world.game.expansion == 3 && world.control.options.get_cloned("PlayMode") == .Some(2)
+            assert world.take_events().contains(.Refresh(512))
+            for (index, place, face) in [(0u64, at(300, 310), 12i32), (1, at(100, 110), 4)] {
+                let a = world.actor(world.game.party[index]).get()?
+                assert a.core.position == place && a.motion.destination == place && a.motion.home == place
+                assert a.motion.orientation == gemrb.geom.Orientation.from_index(face) && a.motion.area_name == resource("AR4000")
+            }
+        }
+    }
+}
+
+/// ReinitQuickSlots: a class with two weapons loses the others, but with three C++ leaves the fourth as it is.
+test "T591 weapons of a class with three slots" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { gemrb.res.Live(game_files("bg2")?), Creatures.Files, Noted } {
+            let world = vector_world(1)?
+            let area = world.game.current.get()?
+            let lines: Vec<str> = []
+            // numwslot.2da
+            for (name, expected) in [("PALADIN", "fist fist fist 7"), ("FIGHTER", "fist fist fist fist"), ("MAGE", "fist fist - -")] {
+                let class = world.rules.classes.find_index({ class => class.name == name }).get()?.to_u32()
+                let id = put_creature(mut world, area, .Protagon, at(600, 900))?
+                let _ = world.modify_actor(id) { mut a =>
+                    set_both(mut a, gemrb.ie.IE_CLASS, class)
+                    a.make_personal()
+                    a.inventory.slots = [.None for _ in a.inventory.slots]
+                    a.modify_personal() { mut p =>
+                        p.quick.weapons = Vec.filled(8, 7)
+                        p.quick.weapon_abilities = Vec.filled(8, 0)
+                    }
+                }
+                world.create_derived_stats(id)
+                let fist = world.rules.slots[0].slot.to_u16()
+                let got = if world.actor(id).get()?.personal is .Some(p) {
+                    std.text.join([if slot == fist { "fist" } else if slot == 0xffff { "-" } else { "$slot" } for slot in p.quick.weapons[0..4]], " ")
+                } else { "" }
+                if got != expected { std.test.fail_msg("$name: $got") }
+                lines.push("$name = $got")
+                let _ = world.remove_actor(id)
+            }
+            assert_lines(lines, "quick weapons by class", [])?
+        }
+    }
+}
+
+/// The number of the weapon after the first area, and the attacks after a refresh. The vectors have no effects of the file.
+priv fn weapon_text(mut world: World, id: ActorId) -> str needs { Effects, GuiRules, std.Log, gemrb.res.Resources } fails { NotFound } {
+    let equipped = world.actor(id).get()?.inventory.equipped
+    world.refresh_effects(id)
+    "$equipped attacks ${world.number_of_attacks(id)}"
+}
+
+/// SetMap: EquipItem and then SetEquippedSlot, for creatures without a row of buttons. A set of weapons in IWD2 has two slots, and its number is half of that
+/// of the file up to 6. GetEquippedSlot takes the first set for a higher number. Without an item there the fists fight.
+test "T591 the weapon of a creature that first enters an area of IWD2" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { gemrb.res.Live(game_files("iwd2")?), Creatures.Files, Effects.Off, GuiRules.Off } {
+            let world = vector_world(1)?
+            let area = world.game.current.get()?
+            // SLOT_EFFECT_MELEE
+            let melee = world.rules.slots.find_index({ slot => slot.effects == 4 }).get()?
+            // SLOT_EFFECT_MAGIC
+            let magic = world.rules.slots.find_index({ slot => slot.effects == 3 }).get()?
+            let data = gemrb.formats.read_creature(gemrb.streams.Reader.new(std.sys.Fs.read("gemrb/tests/resources/formats/cre/iwd2.cre")?))?
+            // the only slot with an item, from the first weapon on, and the number of the set by the number in the file, where 1000 are the fists
+            let sets = [
+                (0u64, [0i16, 0, 1000, 1000, 1000, 1000, 1000, 0]), (1, [1000, 1000, 1000, 1000, 1000, 1000, 1000, 1000]),
+                (2, [1000, 1000, 1, 1, 1000, 1000, 1000, 1000]), (3, [1000, 1000, 1000, 1000, 1000, 1000, 1000, 1000]),
+                (4, [1000, 1000, 1000, 1000, 2, 2, 1000, 1000]), (6, [1000, 1000, 1000, 1000, 1000, 1000, 3, 1000]),
+            ]
+            data.effects = []
+            let lines: Vec<str> = []
+            let wrong: Vec<str> = []
+            for (place, wanted) in sets {
+                for number in 0u64..8 {
+                    data.equipped = number.to_i16()
+                    let id = world.load_actor(data)
+                    let _ = world.modify_actor(id) { mut a =>
+                        for i in 0u64..8 { a.inventory.slots[melee + i] = .None }
+                        a.inventory.slots[magic] = .None
+                        a.inventory.slots[melee + place] = .Some(InventoryItem { item: gemrb.formats.CarriedItem { name: resource("wdagger") } })
+                    }
+                    world.enter_area(id, area)
+                    let got = world.actor(id).get()?.inventory.equipped
+                    if got != wanted[number] { wrong.push("item in slot $place, number $number in the file: got $got, C++ has ${wanted[number]}") }
+                    lines.push("$place $number = ${weapon_text(mut world, id)?}")
+                    let _ = world.remove_actor(id)
+                }
+            }
+            if !wrong.is_empty() { std.test.fail_msg(std.text.join(wrong, "\n")) }
+            // the file has an item in the slot of the magic weapon, which goes before the others: SetEquippedSlot (Inventory.cpp:1314) sets its number, counted from the first weapon
+            for number in [0i16, 1, 7] {
+                data.equipped = number
+                let id = world.load_actor(data)
+                let _ = world.modify_actor(id) { mut a =>
+                    for i in 0u64..8 { a.inventory.slots[melee + i] = .None }
+                    a.inventory.slots[melee] = .Some(InventoryItem { item: gemrb.formats.CarriedItem { name: resource("wdagger") } })
+                }
+                world.enter_area(id, area)
+                assert world.actor(id).get()?.inventory.equipped.to_i32() == magic.to_i32() - melee.to_i32()
+                lines.push("magic $number = ${weapon_text(mut world, id)?}")
+                let _ = world.remove_actor(id)
+            }
+            assert_part(lines, "first area", 0, 9)?
+        }
+    }
+}
+
+/// For a number above 3, GetEquippedSlot (Inventory.cpp:1293) names the first set, and EquipItem does nothing if that is empty. Then SetEquippedSlot takes
+/// the number as the slot itself (GetWeaponSlot), and keeps it if there is an item.
+test "T591 the weapon behind the sets of IWD2" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { gemrb.res.Live(game_files("iwd2")?), Creatures.Files, Effects.Off, GuiRules.Off } {
+            let world = vector_world(1)?
+            let area = world.game.current.get()?
+            let melee = world.rules.slots.find_index({ slot => slot.effects == 4 }).get()?
+            // SLOT_EFFECT_MAGIC
+            let magic = world.rules.slots.find_index({ slot => slot.effects == 3 }).get()?
+            let data = gemrb.formats.read_creature(gemrb.streams.Reader.new(std.sys.Fs.read("gemrb/tests/resources/formats/cre/iwd2.cre")?))?
+            data.effects = []
+            let lines: Vec<str> = []
+            // the number, the slots with an item from the first weapon on, the item in the first of them, and the number after the first area. Only 7 can
+            // come from a file. EquipItem fails for an item without a file, and the number stays
+            for (number, places, item, wanted) in [
+                (7u64, [7u64].to_vec(), "wdagger", 7i16), (4, [4], "wdagger", 4), (5, [5], "wdagger", 5), (6, [6], "wdagger", 6), (7, [6], "wdagger", 1000),
+                (4, [5], "wdagger", 1000), (7, [0, 7], "wdagger", 0), (5, [0, 5], "wdagger", 0), (7, [0, 7], "noitem", 7),
+            ] {
+                data.equipped = 7
+                let id = world.load_actor(data)
+                assert world.actor(id).get()?.inventory.equipped == 7
+                let _ = world.modify_actor(id) { mut a =>
+                    a.inventory.equipped = number.to_i16()
+                    for i in 0u64..8 { a.inventory.slots[melee + i] = .None }
+                    a.inventory.slots[magic] = .None
+                    for place in places { a.inventory.slots[melee + place] = .Some(InventoryItem { item: gemrb.formats.CarriedItem { name: resource(if place == places[0] { item } else { "wdagger" }) } }) }
+                }
+                world.enter_area(id, area)
+                let got = world.actor(id).get()?.inventory.equipped
+                if got != wanted { std.test.fail_msg("number $number with items in $places, $item first: got $got, C++ has $wanted") }
+                lines.push("set $number ${std.text.join(["$place," for place in places], "")} ${item.upper()} = ${weapon_text(mut world, id)?}")
+                let _ = world.remove_actor(id)
+            }
+            assert_part(lines, "first area", 51, 0)?
+        }
+    }
+}
+
+/// The same with quick slots, which SetEquippedQuickSlot asks: "usual" has the first weapons of the four sets and then the second ones, and in "empty"
+/// that of the equipped number is not there.
+test "T591 the weapon of somebody with quick slots who first enters an area of IWD2" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { gemrb.res.Live(game_files("iwd2")?), Creatures.Files, Effects.Off, GuiRules.Off } {
+            let world = vector_world(1)?
+            let area = world.game.current.get()?
+            // SLOT_EFFECT_MELEE and SLOT_EFFECT_MAGIC
+            let melee = world.rules.slots.find_index({ slot => slot.effects == 4 }).get()?
+            let magic = world.rules.slots.find_index({ slot => slot.effects == 3 }).get()?
+            let data = gemrb.formats.read_creature(gemrb.streams.Reader.new(std.sys.Fs.read("gemrb/tests/resources/formats/cre/iwd2.cre")?))?
+            data.effects = []
+            // the start of the line, the number, the slots with an item from the first weapon on, and the item in the first of them
+            let cases: Vec<(str, i16, Vec<u64>, str)> = []
+            for place in [0u64, 1, 2, 3, 4, 6] { for number in 0i16..8 { cases.push(("$place $number", number, [place], "WDAGGER")) } }
+            for number in [0i16, 1, 7] { cases.push(("magic $number", number, [0], "WDAGGER")) }
+            for (number, places, item) in [
+                (7i16, [7u64].to_vec(), "WDAGGER"), (4, [4], "WDAGGER"), (5, [5], "WDAGGER"), (6, [6], "WDAGGER"), (7, [6], "WDAGGER"), (4, [5], "WDAGGER"), (7, [0, 7], "WDAGGER"),
+                (5, [0, 5], "WDAGGER"), (7, [0, 7], "NOITEM"),
+            ] { cases.push(("set $number ${std.text.join(["$place," for place in places], "")} $item", number, places.clone(), item.clone())) }
+            let lines: Vec<str> = []
+            for kind in ["usual", "empty"] {
+                for (title, number, places, item) in cases {
+                    let is_set = title.starts_with("set")
+                    data.equipped = if is_set { 7 } else { number }
+                    let id = world.load_actor(data)
+                    let _ = world.modify_actor(id) { mut a =>
+                        if is_set { a.inventory.equipped = number }
+                        for i in 0u64..8 { a.inventory.slots[melee + i] = .None }
+                        // the file has an item there, which goes before all weapons
+                        if !title.starts_with("magic") { a.inventory.slots[magic] = .None }
+                        for place in places { a.inventory.slots[melee + place] = .Some(InventoryItem { item: gemrb.formats.CarriedItem { name: resource(if place == places[0] { item } else { "WDAGGER" }) } }) }
+                        let weapons = [(melee + i).to_u16() for i in [0u64, 2, 4, 6, 1, 3, 5, 7]]
+                        let equipped = a.inventory.equipped
+                        if kind == "empty" && equipped >= 0 && equipped < 8 { weapons[equipped.to_u64()] = 0xffff }
+                        a.make_personal()
+                        a.modify_personal() { mut p =>
+                            p.quick.weapons = weapons.clone()
+                            p.quick.weapon_abilities = Vec.filled(8, 0)
+                        }
+                    }
+                    world.enter_area(id, area)
+                    lines.push("$kind $title = ${weapon_text(mut world, id)?}")
+                    let _ = world.remove_actor(id)
+                }
+            }
+            assert lines.len() == 120
+            assert_lines(lines, "first area with quick slots", [])?
+        }
+    }
+}
+
+/// LoadMap calls SetMap twice for an NPC (PlacePersistents and InitActors). The first call ends early for one who had an area before (IF_GOTAREA), and the
+/// second one marks him. A member has only the second one, which then is the first, and gets the mark with his position. The dead have no mark.
+test "T591 marks of those whose area is loaded later" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { gemrb.res.Live(game_files("bg2")?), Creatures.Files, Effects.Off, GuiRules.Off } {
+            let lines: Vec<str> = []
+            for (is_member, had_area, is_dead, expected) in [
+                (false, false, false, true), (false, true, false, true), (true, false, false, true), (true, true, false, false), (false, true, true, false),
+            ] {
+                let world = new_world(591)
+                let id = new_creature(mut world, .Protagon)?
+                let _ = world.modify_actor(id) { mut a =>
+                    a.motion.area_name = resource("ar0100")
+                    a.core.position = at(600, 900)
+                    if had_area { a.core.flags |= IF_GOTAREA }
+                    if is_member { a.party_slot = 1 }
+                    if is_dead { a.core.flags |= IF_REALLYDIED }
+                }
+                if is_member { world.game.party.push(id) } else { world.game.npcs.push(id) }
+                let area = world.load_area(resource("ar0100"))?
+                assert world.actor(id).get()?.core.area == .Some(area)
+                let marks: u32 = 0
+                for cell in world.area(area).get()?.terrain.search { if cell & (PathMapFlags.PC | PathMapFlags.NPC) == PathMapFlags.PC { marks += 1 } }
+                let is_marked = marks != 0
+                if is_marked != expected { std.test.fail_msg("member $is_member, had an area $had_area, dead $is_dead: marked $is_marked") }
+                lines.push("${bit(is_member)} ${bit(had_area)} ${bit(is_dead)} = 1 $marks")
+            }
+            assert_lines(lines, "marks after loading", [])?
+        }
+    }
+}
+
+/// ApplyExtraSettings: the first area applies the spell of each modal feat that is on (mdfeats.2da), with the level of its setting.
+test "T591 spells of the feats of IWD2" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { gemrb.res.Live(game_files("iwd2")?), Creatures.Files, Noted } {
+            let world = vector_world(1)?
+            let id = new_creature(mut world, .Protagon)?
+            // the first one has no spell, and POWERATTACK (4) is off
+            let _ = world.modify_actor(id) { mut a => a.modify_personal() { mut p =>
+                for (place, level) in [(0u64, 5u32), (3, 2), (4, 0), (5, 3), (6, 0), (7, 1)] { p.extra_settings[place] = level }
+            } }
+            let lines: Vec<str> = []
+            for expected in [["SPIN276 2", "SPIN277 3", "SPIN279 1"].to_vec(), []] {
+                let _ = Notes.written()
+                world.enter_area(id, world.game.current.get()?)
+                let who = id_text(id.id)
+                let wanted = [
+                    "spell ${std.text.split(spell, " ")[0]} on $who by $who level ${std.text.split(spell, " ")[1]}" for spell in expected
+                ]
+                let got = [note.1.clone() for note in Notes.written() if note.1.starts_with("spell")]
+                if got != wanted { std.test.fail_msg("got $got, C++ has $wanted") }
+                lines.push("${if lines.is_empty() { "first" } else { "again" }} = ${spells_on(got, id)}")
+                // only the first area counts
+                world.move_actor(id, .None)?
+            }
+            assert_part(lines, "spells of feats and classes", 0, 2)?
+        }
+    }
+}
+
+/// JoinParty of IWD2 gives the abilities of the class of the actor, as each class has a level of its own.
+test "T591 abilities of a new member in IWD2" {
+    provide { std.sys.Host, std.Log.Null } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        std.sys.Fs.write("${t.path()}/clabfi01.2da", std.bytes.of_str("2DA V1.0\n****\n 1\nA1 AP_POWER\n"))?
+        provide { gemrb.res.Live(game_files("iwd2", t.path())?), Creatures.Files, Noted } {
+            let world = vector_world(1)?
+            // a fighter of level 1
+            let id = put_creature(mut world, world.game.current.get()?, .Protagon, at(600, 900))?
+            assert world.rules.classes[world.actor(id).get()?.base[gemrb.ie.IE_CLASS.to_u64()].to_u64()].name == "FIGHTER"
+            let lines: Vec<str> = []
+            for expected in [1u64, 0] {
+                let _ = Notes.written()
+                assert world.join_party(id, JP_JOIN) == .Some(0)
+                let who = id_text(id.id)
+                let notes = [note.1.clone() for note in Notes.written()]
+                let given = [note.clone() for note in notes if note == "spell POWER on $who by $who level 0"]
+                assert given.len() == expected
+                lines.push("join ${lines.len()} = 0 ${spells_on(notes, id)}")
+            }
+            assert_part(lines, "spells of feats and classes", 2, 0)?
+        }
+    }
+}
+
+/// Inputs as in PartyQuestions of WorldVectors5.h.
+test "T591 infravision and slots of a party" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { gemrb.res.Live(game_files("bg2")?), Creatures.Files, Noted } {
+            let world = vector_world(1)?
+            let area = world.game.current.get()?
+            let other = demo_area(mut world, "ar0110")?
+            world.game.current = .Some(area)
+            let party: Vec<ActorId> = []
+            for i in 0i32..3 { party.push(add_member(mut world, if i < 2 { area } else { other }, at(400 + 40 * i, 1000))?) }
+
+            let inputs = gemrb.testkit.Inputs.new(5914)
+            let v = gemrb.testkit.Vectors.new(100)
+            for n in 0i32..200 {
+                let option = inputs.pick(0, 1)
+                world.control.options.insert("infravision", option)
+                let members = ""
+                for id in party {
+                    let race = inputs.pick(1, 7).to_u32()
+                    let state: u32 = if inputs.pick(0, 3) != 0 { 0 } else { gemrb.ie.STATE_INFRA }
+                    if inputs.pick(0, 5) == 0 { state |= gemrb.ie.STATE_DEAD }
+                    let selected = inputs.pick(0, 1).to_u16()
+                    let _ = world.modify_actor(id) { mut a =>
+                        set_both(mut a, gemrb.ie.IE_RACE, race)
+                        set_both(mut a, gemrb.ie.IE_STATE_ID, state)
+                        a.motion.selected = selected
+                    }
+                    members = "$members $race/${hex_text(state)}/$selected"
+                }
+                world.update_infravision()
+                v.line("$n $option$members ${bit(world.game.has_infravision)}")
+            }
+            v.assert_equal("world.txt", "infravision")?
+
+            for id in party { let _ = world.modify_actor(id) { mut a => set_both(mut a, gemrb.ie.IE_STATE_ID, 0) } }
+            let inputs = gemrb.testkit.Inputs.new(5915)
+            let lines: Vec<str> = []
+            for n in 0i32..60 {
+                let slots: Vec<i32> = []
+                while slots.len() < party.len() {
+                    let slot = inputs.pick(1, 9)
+                    if !slots.contains(slot) { slots.push(slot) }
+                }
+                for i in 0..party.len() { let _ = world.modify_actor(party[i]) { mut a => a.party_slot = slots[i].to_u8() } }
+                world.consolidate_party()
+                let now = std.text.join(["${world.actor(id).get()?.party_slot}" for id in party], " ")
+                lines.push("$n ${std.text.join(["$slot" for slot in slots], " ")} to $now")
+            }
+            assert_lines(lines, "slots of the party", [])?
+        }
+    }
+}
+
+priv fn places_in(actors: [ActorId], list: [ActorId]) -> str {
+    let places: Vec<str> = []
+    for id in list { if actors.find_index({ one => one == id }) is .Some(i) { places.push("$i") } }
+    list_or_dash(places, ",")
+}
+
+/// AddNPC, as in KeptCharacters of WorldVectors5.h. Blood has only the rule of SaveAsOriginal, which is the default of C++.
+test "T591 characters that the game keeps as C++ does" {
+    provide { std.sys.Host, std.Log.Null } {
+        for game in ["bg2", "iwd2"] {
+            provide { gemrb.res.Live(game_files(game)?), Creatures.Files, Noted } {
+                let world = vector_world(1)?
+                let area = world.game.current.get()?
+                let actors = [add_member(mut world, area, at(600, 900))?].to_vec()
+                for i in 0i32..3 { actors.push(put_creature(mut world, area, .Rabbit, at(640 + 40 * i, 900))?) }
+                world.select_all(false, SELECT_QUIET)
+                for i in [2u64, 3] { let _ = world.modify_actor(actors[i]) { mut a => a.motion.selected = 1 } }
+                let _ = world.modify_actor(actors[3]) { mut a => a.party_slot = 9 }
+                let _ = game_events_text(mut world)
+                let lines: Vec<str> = []
+                for place in [0u64, 1, 2, 3, 1] {
+                    let answer = answer_text(world.add_npc(actors[place]))
+                    let lists = "npcs ${places_in(actors, world.game.npcs)} selected ${places_in(actors, world.game.selected)}"
+                    let a = world.actor(actors[place]).get()?
+                    let state = "kept ${bit(a.core.flags & IF_FROMGAME != 0)} slot ${a.party_slot}"
+                    lines.push("1 $place $answer $lists $state${game_events_text(mut world)}")
+                }
+                let section = "characters that the game keeps in $game"
+                let wanted = gemrb.testkit.section_lines("world.txt", section)?.filter { line => line.starts_with("1 ") }
+                if lines != wanted { std.test.fail_msg("$section: got\n${std.text.join(lines, "\n")}\nC++ has\n${std.text.join(wanted, "\n")}") }
+            }
+        }
+    }
+}
+
+/// Inputs as in ComingBack of WorldVectors5.h.
+test "T591 characters that come back to an area" {
+    provide { std.sys.Host } {
+        gemrb.testkit.world.with_demo_game() { mut _world, files =>
+            provide { gemrb.res.Live(files), std.Log.Null, Creatures.Files, Noted } {
+                let inputs = gemrb.testkit.Inputs.new(5916)
+                let lines: Vec<str> = []
+                for n in 0i32..40 {
+                    let kinds = [inputs.pick(0, 4) for _ in 0i32..6]
+                    let way = inputs.pick(0, 1)
+                    let world = vector_world(1)?
+                    let area = world.game.current.get()?
+                    let actors: Vec<ActorId> = []
+                    for i in 0i32..6 {
+                        let kind = kinds[i.to_u64()]
+                        let id = new_creature(mut world, .Protagon)?
+                        let is_here = kind == 2 || kind == 3
+                        if is_here { world.enter_area(id, area) }
+                        if kind == 0 || kind == 2 { let _ = world.join_party(id, JP_JOIN) } else { let _ = world.add_npc(id) }
+                        let _ = world.modify_actor(id) { mut a =>
+                            a.core.position = at(400 + 40 * i, 600)
+                            if !is_here { a.motion.area_name = resource(if kind == 4 { "AR0120" } else { "AR0110" }) }
+                        }
+                        actors.push(id)
+                    }
+                    if way != 0 { world.move_party(resource("AR0110"), at(600, 600), .None)? } else { let _ = world.load_area(resource("AR0110"))? }
+                    // without members nobody loads it
+                    let new = if world.areas.find_index({ a => a.name == resource("AR0110") }) is .Some(i) { places_in(actors, world.areas[i].actors) } else { "-" }
+                    let old = places_in(actors, world.area(area).get()?.actors)
+                    lines.push("$n ${std.text.join(["$kind" for kind in kinds], "")} $way new $new old $old")
+                }
+                assert_lines(lines, "characters that come back to an area", [])?
+            }
+        }?
+    }
+}
+
+/// D845: C++ has them in both areas, as in KnownStartArea of WorldVectors5.h.
+test "T591 members whose area changes while it is loaded (D845)" {
+    provide { std.sys.Host, std.Log.Null } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        for (name, text) in [
+            ("start", "NONE\n XPOS YPOS AREA ROT\nNORMAL NX NY NA NR\nTUTORIAL NX NY NA NR\nEXPANSION EX EY EA ER\n"),
+            ("startpos", "0\n 1 2\nNX 1 1\nNY 1 1\nNR 1 1\nEX 500 540\nEY 600 600\nER 4 8\n"), ("startare", "NONE\n VALUE\nNA AR0100\nEA AR0110\n"),
+        ] { std.sys.Fs.write(t.join("$name.2da")?, std.bytes.of_str("2DA V1.0\n$text"))? }
+        provide { gemrb.res.Live(game_files("bg2", t.path())?), Creatures.Files, Effects.Off, GuiRules.Off } {
+            let world = vector_world(1)?
+            let area = world.game.current.get()?
+            for x in [600i32, 640] { add_member(mut world, area, at(x, 900))? }
+            let party = world.game.party.clone()
+            world.set_expansion(0)
+            let new = world.load_area(resource("AR0110"))?
+            assert places_in(party, world.area(area).get()?.actors) == "-" && places_in(party, world.area(new).get()?.actors) == "0,1"
+            assert gemrb.testkit.section_lines("known_differences_world.txt", "members whose area changes while it is loaded (D845)")? == [
+                "before AR0100 0 1 AR0110", "expansion AR0100 0 1 AR0110", "loaded AR0100 0 1 AR0110 0 1",
+            ]
+        }
+    }
+}

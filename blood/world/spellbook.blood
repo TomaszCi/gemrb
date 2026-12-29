@@ -1,0 +1,589 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+/// The spells that an actor knows and has memorized.
+namespace gemrb.world
+
+/// Books of the games before IWD2. Only IWD has the one of the songs.
+const PLAIN_INNATE_BOOK: u64 = 2
+const PLAIN_SONG_BOOK: u64 = 3
+
+/// MAX_SPELL_LEVEL
+const HIGHEST_SPELL_LEVEL: u64 = 16
+
+/// SpecialSpell::NoClone
+const NOT_COPIED: i32 = 128
+
+/// The books for the numbers of spells by their thousands (ITEM, SPPR, SPWI, SPIN and SPCL), with a bit for each book.
+const PLAIN_SECTIONS: [u32; 5] = [8, 1, 2, 4, 4]
+/// IWD2 has divine and arcane spells in several books.
+const IWD2_SECTIONS: [u32; 5] = [1, 0x9e, 0xe1, 0x100, 0x10]
+
+/// What the game says about books. It is a copy, as a change of an actor cannot ask the world.
+@derive(Copy, Eq, Show)
+pub struct BookRules { pub count: u64 = 0, pub innate: u64 = 0 }
+
+/// The place of a known or of a memorized spell.
+@derive(Copy, Eq, Show)
+pub struct SpellPlace { pub book: u64, pub level: u64, pub index: u64 }
+
+/// Which of the memorized spells count.
+@derive(Copy, Eq, Show)
+pub enum MemorizedState { Any, Used, Usable }
+
+/// An entry of the action bar: SpellExtHeader.
+pub struct SpellEntry {
+    pub name: gemrb.strings.ResRef
+    pub level: u32
+    pub book: u64
+    pub count: u32
+    /// The first of the memorized spells. None for a spell of a list that was chosen.
+    pub slot: Option<u64>
+    pub header: u64
+    pub form: u8
+    pub icon: gemrb.strings.ResRef
+    pub target: u8
+    pub target_count: u8
+    pub range: u16
+    pub projectile: u16
+    pub casting_time: u16
+    /// The number of the name in the texts.
+    pub text: u32
+}
+
+/// InitializeSpellbook
+pub fn Rules.books(rules: Rules) -> BookRules {
+    if rules.has(gemrb.ie.GFFlags.HAS_SPELLLIST) { return BookRules { count: BOOKS, innate: INNATE_BOOK } }
+    BookRules { count: if rules.has(gemrb.ie.GFFlags.IWD_MAP_DIMENSIONS) { 4 } else { 3 }, innate: PLAIN_INNATE_BOOK }
+}
+
+/// AddSpellMemorization
+fn BookRules.has_page(rules: BookRules, kind: u64, level: u64) -> bool { kind < rules.count && level <= HIGHEST_SPELL_LEVEL }
+
+/// GetType: the books for the number of a spell, with a bit for each.
+priv fn BookRules.books_of(rules: BookRules, number: i32) -> u32 {
+    // the numbers from -999 to -1 have the thousands 0 too, as in C++
+    if number <= -1000 || number >= 5000 { return 0 }
+    let section = (number / 1000).to_u64()
+    if rules.innate == INNATE_BOOK { IWD2_SECTIONS[section] } else { PLAIN_SECTIONS[section] }
+}
+
+/// The number in the name of a spell, behind its first 4 bytes.
+priv fn spell_number(name: gemrb.strings.ResRef) -> i32 {
+    let bytes = name.to_bytes()
+    if bytes.len() <= 4 { 0 } else { gemrb.formats.parse_decimal(bytes[4..]) }
+}
+
+// questions
+
+priv fn is_in(mask: u32, book: u64) -> bool { book < 32 && (mask >> book.to_u32()) & 1 != 0 }
+
+/// Whether the book casts what it knows, without memorizing.
+priv fn Spellbook.chooses_freely(book: Spellbook, kind: u64) -> bool { is_in(to_bits(book.sorcerer), kind) }
+
+/// The sum over the pages of a book, or of all, and of one level, or of all.
+priv fn Spellbook.sum(book: Spellbook, kind: Option<u64>, level: Option<u64>, count: |SpellLevel| -> u64) -> u64 {
+    let total: u64 = 0
+    for i in 0..book.books.len() {
+        if kind.is_some() && kind != .Some(i) { continue }
+        for j in 0..book.books[i].len() { if level.is_none() || level == .Some(j) { total += count(book.books[i][j]) } }
+    }
+    total
+}
+
+/// The first memorized spell that fits.
+priv fn Spellbook.find(book: Spellbook, fits: |u64, SpellLevel, gemrb.formats.MemorizedSpell| -> bool) -> Option<SpellPlace> {
+    for i in 0..book.books.len() {
+        for j in 0..book.books[i].len() {
+            for k in 0..book.books[i][j].page.spells.len() {
+                if fits(i, book.books[i][j], book.books[i][j].page.spells[k]) { return .Some(SpellPlace { book: i, level: j, index: k }) }
+            }
+        }
+    }
+    .None
+}
+
+/// GetSpellLevelCount
+pub fn Spellbook.level_count(book: Spellbook, kind: u64) -> u64 { if kind < book.books.len() { book.books[kind].len() } else { 0 } }
+
+/// GetKnownSpellsCount and GetTotalKnownSpellsCount
+pub fn Spellbook.known_count(book: Spellbook, kind: Option<u64>, level: Option<u64>) -> u64 { book.sum(kind, level) { l => l.known.len() } }
+
+/// GetMemorizedSpellsCount and GetTotalMemorizedSpellsCount
+pub fn Spellbook.memorized_count(book: Spellbook, kind: Option<u64>, level: Option<u64>, usable_only: bool) -> u64 {
+    book.sum(kind, level) { l => l.page.spells.count { s => !usable_only || s.flags != 0 } }
+}
+
+/// CountSpells
+pub fn Spellbook.count_spell(book: Spellbook, name: gemrb.strings.ResRef, kind: Option<u64>, usable_only: bool) -> u64 {
+    if name.is_empty() { return 0 }
+    book.sum(kind, .None) { l => l.page.spells.count { s => s.name == name && (!usable_only || s.flags != 0) } }
+}
+
+/// GetMemorizableSpellsCount
+pub fn Spellbook.slots(book: Spellbook, kind: u64, level: u64, with_bonus: bool) -> u16 {
+    if level >= book.level_count(kind) { return 0 }
+    let page = book.books[kind][level].page
+    if with_bonus { page.slots_with_bonus } else { page.slots }
+}
+
+/// KnowSpell
+pub fn Spellbook.knows(book: Spellbook, name: gemrb.strings.ResRef, kind: Option<u64>, level: Option<u16>) -> bool {
+    book.sum(kind, .None) { l => l.known.count { k => k.name == name && (level.is_none() || level == .Some(k.level)) } } != 0
+}
+
+pub fn Spellbook.knows_number(book: Spellbook, rules: BookRules, number: i32) -> bool {
+    let kinds = rules.books_of(number)
+    for kind in 0..book.books.len() {
+        if is_in(kinds, kind) && book.books[kind].any({ level => level.known.any { k => spell_number(k.name) == number % 1000 } }) { return true }
+    }
+    false
+}
+
+/// HaveSpell
+pub fn Spellbook.has_spell(book: Spellbook, name: gemrb.strings.ResRef) -> bool { book.find_usable(name).is_some() }
+
+pub fn Spellbook.has_number(book: Spellbook, rules: BookRules, number: i32) -> bool { book.find_number(rules, number).is_some() }
+
+priv fn Spellbook.find_usable(book: Spellbook, name: gemrb.strings.ResRef) -> Option<SpellPlace> { book.find { _, _, s => s.flags != 0 && s.name == name } }
+
+priv fn Spellbook.find_number(book: Spellbook, rules: BookRules, number: i32) -> Option<SpellPlace> {
+    let kinds = rules.books_of(number)
+    book.find { kind, _, s => s.flags != 0 && is_in(kinds, kind) && spell_number(s.name) == number % 1000 }
+}
+
+/// FindUnchargedSpell. `without` has a bit for each book that does not count.
+pub fn Spellbook.find_used(book: Spellbook, without: u32, level: Option<u16>) -> Option<SpellPlace> {
+    book.find { kind, l, s => s.flags == 0 && !is_in(without, kind) && (level.is_none() || level == .Some(l.page.level)) }
+}
+
+// slots
+
+/// GetSpellMemorization: makes the levels up to this one. False if the game does not have it.
+priv fn Spellbook.make_page(mut book: Spellbook, rules: BookRules, kind: u64, level: u64) -> bool {
+    if !rules.has_page(kind, level) { return false }
+    for _ in std.num.min(book.books.len(), rules.count)..rules.count { book.books.push([]) }
+    add_level(mut book.books, kind, level)
+    true
+}
+
+/// SetMemorizableSpellsCount. The bonus stays.
+pub fn Spellbook.set_slots(mut book: Spellbook, rules: BookRules, kind: u64, level: u64, count: i32) {
+    if !book.make_page(rules, kind, level) { return }
+    let page = book.books[kind][level].page
+    let bonus = page.slots_with_bonus.wrapping_sub(page.slots)
+    let slots = (to_bits(count) & 0xffff).to_u16()
+    book.books[kind][level].page.slots = slots
+    book.books[kind][level].page.slots_with_bonus = slots.wrapping_add(bonus)
+}
+
+/// SetMemorizableSpellsCount for the bonus. 0 doubles the slots, and a level without slots gets none.
+pub fn Spellbook.add_slots(mut book: Spellbook, rules: BookRules, kind: u64, level: u64, count: i32) {
+    if !book.make_page(rules, kind, level) || book.slots(kind, level, false) == 0 { return }
+    let slots = book.slots(kind, level, true)
+    book.books[kind][level].page.slots_with_bonus = slots.wrapping_add(if count == 0 { slots } else { (to_bits(count) & 0xffff).to_u16() })
+}
+
+/// The bonus for a level. Without one for the first level there is none at all.
+priv fn bonus_at(bonuses: [i32], level: u64) -> i32 { if level >= bonuses.len() || bonuses[0] == 0 { 0 } else { bonuses[level] } }
+
+/// BonusSpells
+pub fn Spellbook.add_ability_slots(mut book: Spellbook, kind: u64, bonuses: [i32]) {
+    for i in 0..book.level_count(kind) {
+        let slots = book.slots(kind, i, true)
+        // no spells of a level that the actor cannot cast yet
+        if slots != 0 { book.books[kind][i].page.slots_with_bonus = slots.wrapping_add((to_bits(bonus_at(bonuses, i)) & 0xffff).to_u16()) }
+    }
+}
+
+/// ClearBonus
+pub fn Spellbook.clear_bonus_slots(mut book: Spellbook) {
+    for levels in mut book.books { for level in mut levels { level.page.slots_with_bonus = level.page.slots } }
+}
+
+// changes
+
+/// MemorizeSpell
+pub fn Spellbook.memorize(mut book: Spellbook, rules: BookRules, spell: gemrb.formats.KnownSpell, usable: bool) -> bool {
+    let (kind, level) = (spell.kind.to_u64(), spell.level.to_u64())
+    if level >= book.level_count(kind) { return false }
+    let has_place = book.slots(kind, level, true).to_u64() > book.books[kind][level].page.spells.len()
+    if !has_place && kind != rules.innate && !book.chooses_freely(kind) { return false }
+    book.books[kind][level].page.spells.push(gemrb.formats.MemorizedSpell { name: spell.name, flags: if usable { 1 } else { 0 } })
+    book.chosen = []
+    true
+}
+
+priv fn Spellbook.has_place(book: Spellbook, place: SpellPlace) -> bool {
+    place.level < book.level_count(place.book) && place.index < book.books[place.book][place.level].page.spells.len()
+}
+
+priv fn Spellbook.set_flags(mut book: Spellbook, place: SpellPlace, flags: u32) {
+    book.books[place.book][place.level].page.spells[place.index].flags = flags
+    book.chosen = []
+}
+
+/// DepleteSpell, and DepleteLevel for a book that chooses freely: a cast there takes one of each spell of the level.
+priv fn Spellbook.spend(mut book: Spellbook, found: Option<SpellPlace>) -> bool {
+    let .Some(place) = found else { return false }
+    book.set_flags(place, 0)
+    if book.chooses_freely(place.book) {
+        let except = book.books[place.book][place.level].page.spells[place.index].name
+        let last = gemrb.strings.ResRef.new("")
+        for spell in mut book.books[place.book][place.level].page.spells {
+            if spell.flags == 0 || spell.name == last || spell.name == except { continue }
+            last = spell.name
+            spell.flags = 0
+        }
+    }
+    true
+}
+
+/// HaveSpell with HS_DEPLETE
+pub fn Spellbook.cast(mut book: Spellbook, name: gemrb.strings.ResRef) -> bool {
+    let found = book.find_usable(name)
+    book.spend(found)
+}
+
+pub fn Spellbook.cast_number(mut book: Spellbook, rules: BookRules, number: i32) -> bool {
+    let found = book.find_number(rules, number)
+    book.spend(found)
+}
+
+/// DepleteSpell for a book: the first spell of the highest level.
+pub fn Spellbook.use_up_highest(mut book: Spellbook, kind: u64) -> bool {
+    let level = book.level_count(kind)
+    while level > 0 {
+        level -= 1
+        if book.books[kind][level].page.spells.find_index({ s => s.flags != 0 }) is .Some(index) { return book.spend(.Some(SpellPlace { book: kind, level, index })) }
+    }
+    false
+}
+
+priv fn Spellbook.find_state(book: Spellbook, name: gemrb.strings.ResRef, state: MemorizedState) -> Option<SpellPlace> {
+    book.find { _, _, s => s.name == name && (match state { .Any => true, .Used => s.flags == 0, .Usable => s.flags != 0 }) }
+}
+
+/// UnmemorizeSpell with `deplete`
+pub fn Spellbook.use_up(mut book: Spellbook, name: gemrb.strings.ResRef, state: MemorizedState) -> bool {
+    let .Some(place) = book.find_state(name, state) else { return false }
+    book.set_flags(place, 0)
+    true
+}
+
+/// UnmemorizeSpell
+pub fn Spellbook.unmemorize(mut book: Spellbook, name: gemrb.strings.ResRef, state: MemorizedState) -> bool {
+    let .Some(place) = book.find_state(name, state) else { return false }
+    book.unmemorize_at(place)
+}
+
+pub fn Spellbook.unmemorize_at(mut book: Spellbook, place: SpellPlace) -> bool {
+    if !book.has_place(place) { return false }
+    let _ = book.books[place.book][place.level].page.spells.try_remove(place.index)
+    book.chosen = []
+    true
+}
+
+/// ChargeSpell
+pub fn Spellbook.recharge_at(mut book: Spellbook, place: SpellPlace) -> bool {
+    if !book.has_place(place) { return false }
+    book.set_flags(place, 1)
+    true
+}
+
+/// ChargeSpell by name: the first one of each level.
+pub fn Spellbook.recharge(mut book: Spellbook, name: gemrb.strings.ResRef, kind: u64) {
+    for level in 0..book.level_count(kind) {
+        if book.books[kind][level].page.spells.find_index({ s => s.name == name }) is .Some(index) { book.set_flags(SpellPlace { book: kind, level, index }, 1) }
+    }
+}
+
+/// ChargeAllSpells
+pub fn Spellbook.recharge_all(mut book: Spellbook) {
+    for kind in 0..book.books.len() {
+        if book.chooses_freely(kind) {
+            book.fill(kind, false)
+        } else {
+            for level in mut book.books[kind] { for spell in mut level.page.spells { spell.flags = 1 } }
+        }
+    }
+    book.chosen = []
+}
+
+/// CreateSorcererMemory
+pub fn Spellbook.fill_from_known(mut book: Spellbook, rules: BookRules, kind: u64) {
+    let has_limit = kind != rules.innate && !book.chooses_freely(kind)
+    book.fill(kind, has_limit)
+}
+
+/// Memorizes each known spell as often as there are slots, with a limit only until the slots are full.
+priv fn Spellbook.fill(mut book: Spellbook, kind: u64, has_limit: bool) {
+    book.chosen = []
+    if kind >= book.books.len() { return }
+    for level in mut book.books[kind] {
+        let slots = level.page.slots_with_bonus.to_u64()
+        level.page.spells = []
+        for spell in level.known {
+            for _ in 0..slots {
+                if has_limit && level.page.spells.len() >= slots { break }
+                level.page.spells.push(gemrb.formats.MemorizedSpell { name: spell.name, flags: 1 })
+            }
+        }
+    }
+}
+
+/// RemoveSpell. The slots stay.
+pub fn Spellbook.forget(mut book: Spellbook, name: gemrb.strings.ResRef, keep_memorized: bool) { book.forget_where(keep_memorized) { _, k => k.name == name } }
+
+pub fn Spellbook.forget_number(mut book: Spellbook, rules: BookRules, number: i32) {
+    let kinds = rules.books_of(number)
+    book.forget_where(false) { kind, k => is_in(kinds, kind) && spell_number(k.name) == number % 1000 }
+}
+
+priv fn Spellbook.forget_where(mut book: Spellbook, keep_memorized: bool, fits: |u64, gemrb.formats.KnownSpell| -> bool) {
+    for kind in 0..book.books.len() {
+        for level in 0..book.books[kind].len() {
+            let names = [k.name for k in book.books[kind][level].known if fits(kind, k)]
+            if names.is_empty() { continue }
+            book.books[kind][level].known.retain { k => !names.contains(k.name) }
+            if !keep_memorized { book.books[kind][level].page.spells.retain { s => !names.contains(s.name) } }
+            book.chosen = []
+        }
+    }
+}
+
+/// RemoveSpell for one known spell, which takes all memorized ones of its name in the level.
+pub fn Spellbook.forget_at(mut book: Spellbook, place: SpellPlace) -> bool {
+    if place.level >= book.level_count(place.book) { return false }
+    let .Some(spell) = book.books[place.book][place.level].known.get_cloned(place.index) else { return false }
+    let _ = book.books[place.book][place.level].known.try_remove(place.index)
+    book.books[place.book][place.level].page.spells.retain { s => s.name != spell.name }
+    book.chosen = []
+    true
+}
+
+/// AddKnownSpell, before the known spell at `index`.
+priv fn Spellbook.add_known(mut book: Spellbook, rules: BookRules, spell: gemrb.formats.KnownSpell, index: u64, memorize: bool) -> bool {
+    let (kind, level) = (spell.kind.to_u64(), spell.level.to_u64())
+    if !book.make_page(rules, kind, level) { return false }
+    try { book.books[kind][level].known.insert(index, spell)? } catch { std.NotFound { .. } => return false }
+    // an innate ability and a song bring their own slot, but no spell of a paladin in IWD2, whose book has the number of the songs of IWD (D906)
+    if kind == rules.innate || kind == (if rules.innate == INNATE_BOOK { SONG_BOOK } else { PLAIN_SONG_BOOK }) {
+        book.books[kind][level].page.slots = book.slots(kind, level, false).wrapping_add(1)
+        book.books[kind][level].page.slots_with_bonus = book.slots(kind, level, true).wrapping_add(1)
+    }
+    if memorize { let _ = book.memorize(rules, spell, true) }
+    true
+}
+
+// what needs files
+
+/// LearnSpell: the level of the spell, or 0 if it was not learned. `classes` has a bit for each book, and only IWD2 uses it, the kit and the level.
+pub fn World.learn_spell(
+    mut world: World, id: ActorId, name: gemrb.strings.ResRef, memorize: bool, classes: u32, kit: u32, level: Option<u16>,
+) -> u32 needs { std.Log, gemrb.res.Resources } {
+    let .Some(found) = world.spell(name) else { return 0 }
+    let (kind, spell_level) = (found.data.kind, found.data.level)
+    let rules = world.rules.books()
+    let spell = gemrb.formats.KnownSpell { name }
+    if world.rules.has(gemrb.ie.GFFlags.HAS_SPELLLIST) {
+        // C++ keeps the level in 16 bits
+        let wanted = level ?? (spell_level.wrapping_sub(1) & 0xffff).to_u16()
+        let (book, book_level) = if count_bits(classes) == 1 {
+            (std.u32.trailing_zeros(classes).to_u64(), wanted)
+        } else {
+            world.book_of_spell(name, wanted, classes, kit)
+        }
+        spell.kind = book.to_u16()
+        spell.level = book_level
+        let .Some(actor) = world.actor(id) else { return 0 }
+        // C++ asks with the level from before the lists (D908). For a spell of level 0 that is -1, which stands for all levels
+        let known_level: Option<u16> = if level.is_none() && spell_level == 0 { .None } else { .Some(book_level) }
+        if actor.spellbook.knows(name, .Some(book), known_level) {
+            let is_memorized = false
+            let _ = world.modify_actor(id) { mut a => is_memorized = a.spellbook.memorize(rules, spell, memorize) }
+            return if is_memorized { spell_level } else { 0 }
+        }
+    } else {
+        let book = match kind {
+            WIZARD_SPELL | PSIONIC_SPELL => WIZARD_SPELLS.to_u64(),
+            PRIEST_SPELL => PRIEST_SPELLS.to_u64(),
+            SONG_SPELL => PLAIN_SONG_BOOK,
+            _ => PLAIN_INNATE_BOOK,
+        }
+        spell.kind = book.to_u16()
+        if kind <= SONG_SPELL { spell.level = (spell_level.saturating_sub(1) & 0xffff).to_u16() }
+    }
+    let index = world.place_of_known(id, spell)
+    let is_learned = false
+    let _ = world.modify_actor(id) { mut a => is_learned = a.spellbook.add_known(rules, spell, index, memorize) }
+    if is_learned { spell_level } else { 0 }
+}
+
+/// Where a new spell goes among the known ones: BG2 sorts them by their names in descending order, the other games add it at the end.
+priv fn World.place_of_known(mut world: World, id: ActorId, spell: gemrb.formats.KnownSpell) -> u64 needs { std.Log, gemrb.res.Resources } {
+    let .Some(actor) = world.actor(id) else { return 0 }
+    let (kind, level) = (spell.kind.to_u64(), spell.level.to_u64())
+    if level >= actor.spellbook.level_count(kind) { return 0 }
+    let names = [k.name for k in actor.spellbook.books[kind][level].known]
+    if world.rules.has(gemrb.ie.GFFlags.ORDERED_KNOWN_SPELLS) {
+        let text = world.name_order(spell.name)
+        for i in 0..names.len() { if std.bytes.cmp(text, world.name_order(names[i])) == .Greater { return i } }
+    }
+    names.len()
+}
+
+/// The name of a spell as bytes in the order of UTF-16, by which C++ compares. A spell without a file has no name.
+priv fn World.name_order(mut world: World, name: gemrb.strings.ResRef) -> Vec<u8> needs { std.Log, gemrb.res.Resources } {
+    let .Some(spell) = world.spell(name) else { return [] }
+    let number = spell.data.name.to_u64()
+    let .Some(texts) = world.texts else { return [] }
+    // UTF-16 has the characters above U+FFFF (from 0xF0 in UTF-8) before those from U+E000 (0xEE and 0xEF)
+    [if byte == 0xEE || byte == 0xEF { byte + 0x10 } else { byte } for byte in std.bytes.of_str(texts.get_cloned(number) ?? "")]
+}
+
+/// CopyFrom. Some spells of the enhanced editions cannot be copied.
+pub fn World.copy_spellbook(mut world: World, from: ActorId, to: ActorId) needs { std.Log, gemrb.res.Resources } {
+    let .Some(source) = world.actor(from) else { return }
+    let (books, sorcerer) = (source.spellbook.books.clone(), source.spellbook.sorcerer)
+    for levels in mut books {
+        for level in mut levels {
+            level.known = [k for k in level.known if world.can_be_copied(k.name)]
+            level.page.spells = [s for s in level.page.spells if world.can_be_copied(s.name)]
+        }
+    }
+    let _ = world.modify_actor(to) { mut a =>
+        std.mem.swap(mut a.spellbook.books, mut books)
+        a.spellbook.sorcerer = sorcerer
+        a.spellbook.chosen = []
+    }
+}
+
+priv fn World.can_be_copied(mut world: World, name: gemrb.strings.ResRef) -> bool needs { std.Log, gemrb.res.Resources } {
+    world.tables.special_spell(name_of(name)) & NOT_COPIED == 0
+}
+
+/// GetSpellInfo: the spells for the action bar. `kinds` has a bit for each book, and 0 is for all.
+pub fn World.spell_list(mut world: World, id: ActorId, kinds: u32) -> Vec<SpellEntry> needs { std.Log, gemrb.res.Resources } {
+    let .Some(actor) = world.actor(id) else { return [] }
+    let entries = actor.spellbook.chosen.clone()
+    if entries.is_empty() {
+        // GenerateSpellInfo
+        let spells: Vec<(gemrb.strings.ResRef, u32, u64, Option<u64>)> = []
+        for levels in actor.spellbook.books {
+            for level in levels {
+                for i in 0..level.page.spells.len() {
+                    let spell = level.page.spells[i]
+                    if spell.flags != 0 { spells.push((spell.name, level.page.level.to_u32(), level.page.kind.to_u64(), .Some(i))) }
+                }
+            }
+        }
+        entries = world.entries_of(spells)
+    }
+    if kinds != 0 { entries.retain { e => is_in(kinds, e.book) } }
+    entries
+}
+
+/// SetCustomSpellInfo: a list of these spells, or without names of all known ones in these books but `without`.
+pub fn World.choose_spells(mut world: World, id: ActorId, names: [gemrb.strings.ResRef], without: gemrb.strings.ResRef, kinds: u32) needs {
+    std.Log, gemrb.res.Resources
+} {
+    let .Some(actor) = world.actor(id) else { return }
+    let spells: Vec<(gemrb.strings.ResRef, u32, u64, Option<u64>)> = [(name, 0u32, 0u64, .None) for name in names]
+    if names.is_empty() {
+        for kind in 0..actor.spellbook.books.len() {
+            if !is_in(kinds, kind) { continue }
+            for level in actor.spellbook.books[kind] {
+                for spell in level.known { if spell.name != without { spells.push((spell.name, level.page.level.to_u32(), level.page.kind.to_u64(), .None)) } }
+            }
+        }
+    }
+    let entries = world.entries_of(spells)
+    let _ = world.modify_actor(id) { mut a => std.mem.swap(mut a.spellbook.chosen, mut entries) }
+}
+
+/// AddSpellInfo for each spell with its level, its book and its place: equal ones share an entry.
+priv fn World.entries_of(mut world: World, spells: [(gemrb.strings.ResRef, u32, u64, Option<u64>)]) -> Vec<SpellEntry> needs { std.Log, gemrb.res.Resources } {
+    let entries: Vec<SpellEntry> = []
+    for (name, level, book, slot) in spells {
+        if entries.find_index({ e => e.level == level && e.book == book && e.name == name }) is .Some(i) {
+            entries[i].count += 1
+            continue
+        }
+        let .Some(spell) = world.spell(name) else { continue }
+        let abilities = spell.data.abilities
+        if abilities.is_empty() { continue }
+        // the ability for level 0
+        let header: u64 = 0
+        while header + 1 < abilities.len() && abilities[header + 1].level == 0 { header += 1 }
+        let ability = abilities[header]
+        entries.push(SpellEntry {
+            name, level, book, count: 1, slot, header, form: ability.form, icon: ability.icon, target: ability.target, target_count: ability.target_count,
+            range: ability.range, projectile: ability.projectile, casting_time: (ability.casting_time & 0xffff).to_u16(), text: spell.data.name,
+        })
+    }
+    entries
+}
+
+// bonus slots of items
+
+/// RemoveEquippingEffects: ends the effects of the item in this slot, or of all items, and takes the memorized spells for which they gave slots.
+pub fn World.remove_equipping_effects(mut world: World, id: ActorId, slot: Option<i32>) -> bool needs { std.Log, gemrb.res.Resources } {
+    let opcodes = [(PRIEST_SPELLS, world.rules.opcode("PriestSpellSlotsModifier")), (WIZARD_SPELLS, world.rules.opcode("WizardSpellSlotsModifier"))]
+    let by_ability = world.ability_slots(id)
+    let removed = false
+    let _ = world.modify_actor(id) { mut a =>
+        for (kind, opcode) in opcodes {
+            let ended = [e.effect.clone() for e in a.effects.effects if is_equipped_in(e.effect, slot) && opcode == .Some(e.effect.opcode)]
+            let bonuses: Vec<i32> = []
+            for (book, values) in by_ability { if book == kind.to_u64() { bonuses = values.clone() } }
+            a.spellbook.take_bonus(kind.to_u64(), ended, bonuses)
+        }
+        removed = a.effects.remove_equipping(slot)
+    }
+    removed
+}
+
+/// RemoveBonusMemorizations for all effects that end together: undoes them from the last to the first. `by_ability` came after all effects, so it is left out
+/// of that. A level keeps as many spells as it has slots then, and never fewer than fit into its own slots (D907). In a book that chooses freely it keeps as
+/// many copies of each spell.
+priv fn Spellbook.take_bonus(mut book: Spellbook, kind: u64, ended: [gemrb.formats.Effect], by_ability: [i32]) {
+    for level in 0..book.level_count(kind) {
+        let (slots, with_bonus) = (book.slots(kind, level, false).to_i64(), book.slots(kind, level, true).to_i64())
+        // an item takes back only what it gave
+        if with_bonus <= slots { continue }
+        let bonus = bonus_at(by_ability, level).to_i64()
+        let left = with_bonus - bonus
+        let i = ended.len()
+        while i > 0 {
+            i -= 1
+            let first = ended[i].parameter1.to_u64()
+            let (is_for_level, doubles) = match ended[i].parameter2 {
+                0 => (level < first, true),
+                // the opcode counts the level from 1 (D902)
+                0x200 => (level + 1 == first, true),
+                _ => (is_in(ended[i].parameter2, level), first == 0),
+            }
+            if !is_for_level { continue }
+            // shortcut: the half is too small if a later effect of another item stays, until the slots are counted again without the effects that end
+            left = if doubles { left >> 1 } else { left - signed_of(ended[i].parameter1).to_i64() }
+        }
+        if left + bonus >= with_bonus { continue }
+        let kept = std.num.max(slots, left + bonus).to_u64()
+        let count = book.books[kind][level].page.spells.len()
+        if book.chooses_freely(kind) {
+            let copies: Map<gemrb.strings.ResRef, u64> = Map.new()
+            let staying: Vec<gemrb.formats.MemorizedSpell> = []
+            for spell in book.books[kind][level].page.spells {
+                let before = copies.get_cloned(spell.name) ?? 0
+                copies.insert(spell.name, before + 1)
+                if before < kept { staying.push(spell) }
+            }
+            std.mem.swap(mut book.books[kind][level].page.spells, mut staying)
+        } else if kept < count {
+            book.books[kind][level].page.spells.truncate(kept)
+        }
+        if book.books[kind][level].page.spells.len() < count { book.chosen = [] }
+    }
+}

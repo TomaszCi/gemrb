@@ -1,0 +1,288 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+/// The maps on which the party travels between areas.
+namespace gemrb.world
+
+/// The area shows on the map.
+pub const WMP_ENTRY_VISIBLE: u32 = 1
+/// It shows as soon as the party is in an area next to it.
+pub const WMP_ENTRY_ADJACENT: u32 = 2
+pub const WMP_ENTRY_ACCESSIBLE: u32 = 4
+pub const WMP_ENTRY_VISITED: u32 = 8
+
+const WALKABLE: u32 = WMP_ENTRY_VISIBLE | WMP_ENTRY_ACCESSIBLE
+
+/// The length of a way that does not exist.
+const NO_WAY: u32 = 0xFFFFFFFF
+
+/// NO_ICON of an area that is not in the file.
+const NO_ICON: u32 = 0xFFFFFFFF
+
+pub struct LiveWorldMap {
+    pub data: gemrb.formats.WorldMap
+    /// The link into each area on the way from the area that was measured last. All three lists are empty before.
+    pub reached_by: Vec<Option<u64>> = []
+    /// The area from which that link was taken, as areas can share links.
+    priv came_from: Vec<u64> = []
+    priv distances: Vec<u32> = []
+    /// The place of the area that was added for an encounter.
+    priv encounter: Option<u64> = .None
+}
+
+/// The link that the party takes, and whether it is stopped there.
+@derive(Copy, Eq, Show)
+pub struct MapTravel { pub link: u64, pub encounter: bool }
+
+pub fn LiveWorldMap.new(move data: gemrb.formats.WorldMap) -> LiveWorldMap { LiveWorldMap { data } }
+
+/// GetArea without FLEXIBLE_WMAP. The last one counts.
+priv fn LiveWorldMap.area_named(map: LiveWorldMap, name: gemrb.strings.ResRef) -> Option<u64> {
+    let areas = map.data.areas
+    for i in 0..areas.len() { if areas[areas.len() - 1 - i].name == name { return .Some(areas.len() - 1 - i) } }
+    for i in 0..areas.len() { if areas[areas.len() - 1 - i].area == name { return .Some(areas.len() - 1 - i) } }
+    .None
+}
+
+/// The number behind the first two letters of a name.
+priv fn number_in(name: gemrb.strings.ResRef, digits: u64) -> i32 {
+    let bytes = name.to_bytes()
+    let number: i32 = 0
+    for i in 2..std.num.min(bytes.len(), 2 + digits) {
+        if bytes[i] < '0' || bytes[i] > '9' { break }
+        number = number * 10 + (bytes[i] - '0').to_i32()
+    }
+    number
+}
+
+/// FindNearestEntry: the area with the next smaller number, down to a full thousand.
+pub fn LiveWorldMap.nearest_area(map: LiveWorldMap, name: gemrb.strings.ResRef) -> Option<u64> {
+    let bytes = name.to_bytes()
+    let prefix = bytes[..std.num.min(bytes.len(), 2)].to_vec()
+    let number = number_in(name, 4)
+    loop {
+        let wanted = prefix.clone()
+        for unit in [1000i32, 100, 10, 1] { wanted.push('0' + (number / unit % 10).to_u8()) }
+        if map.area_named(gemrb.strings.ResRef.from_bytes(wanted)) is .Some(i) { return .Some(i) }
+        if number % 1000 == 0 { return .None }
+        number -= 1
+    }
+}
+
+/// GetDistance
+pub fn LiveWorldMap.distance_to(map: LiveWorldMap, name: gemrb.strings.ResRef) -> Option<u32> {
+    let .Some(i) = map.area_named(name) else { return .None }
+    let distance = map.distances.get(i) ?? NO_WAY
+    if distance == NO_WAY { .None } else { .Some(distance) }
+}
+
+/// The links of one side. None if they are not all in the table, or lead to an area that is not.
+priv fn LiveWorldMap.links_of(map: LiveWorldMap, area: u64, side: u64) -> Option<(u64, u64)> {
+    let first = (map.data.areas[area].first_link.get(side) ?? 0).to_u64()
+    let end = first + (map.data.areas[area].link_count.get(side) ?? 0).to_u64()
+    if end > map.data.links.len() { return .None }
+    for link in first..end { if map.data.links[link].area.to_u64() >= map.data.areas.len() { return .None } }
+    .Some((first, end))
+}
+
+/// GetLink, by the places of the areas: the first link in the order of the sides.
+priv fn LiveWorldMap.link_between(map: LiveWorldMap, from: u64, to: gemrb.strings.ResRef) -> Option<u64> {
+    for side in 0u64..4 {
+        let .Some((first, end)) = map.links_of(from, side) else { continue }
+        for link in first..end { if map.data.areas[map.data.links[link].area.to_u64()].name == to { return .Some(link) } }
+    }
+    .None
+}
+
+/// WhoseLinkAmI: the first area that has the link.
+priv fn LiveWorldMap.owner_of(map: LiveWorldMap, link: u64) -> Option<u64> {
+    for area in 0..map.data.areas.len() {
+        for side in 0u64..4 { if map.links_of(area, side) is .Some((first, end)) { if link >= first && link < end { return .Some(area) } } }
+    }
+    .None
+}
+
+/// GetArea
+pub fn World.map_area_named(world: World, map: u64, name: gemrb.strings.ResRef) -> Option<u64> {
+    let .Some(found) = world.maps.get_view(map) else { return .None }
+    if found.area_named(name) is .Some(i) { return .Some(i) }
+    if !world.rules.has(gemrb.ie.GFFlags.FLEXIBLE_WMAP) { return .None }
+    // areas of IWD2 that are parts of others: ar4101 is in ar4100
+    let number = number_in(name, 6)
+    let areas = found.data.areas
+    for i in 0..areas.len() {
+        let place = areas.len() - 1 - i
+        let other = number_in(areas[place].name, 6)
+        if number > other && number - other < 100 { return .Some(place) }
+    }
+    .None
+}
+
+/// GetWorldMap: the map that has the area. If none does, it is the one that was used last.
+fn World.use_map_of(mut world: World, area: gemrb.strings.ResRef) -> u64 {
+    for map in 0..world.maps.len() {
+        if world.map_area_named(map, area).is_some() {
+            world.map_in_use = map
+            break
+        }
+    }
+    world.map_in_use
+}
+
+/// GetAreaStatus: bits `WMP_ENTRY_*`.
+pub fn World.map_area_status(world: World, map: u64, area: u64) -> u32 {
+    let status = world.maps[map].data.areas[area].status
+    if world.rules.has(gemrb.ie.GFFlags.KNOW_WORLD) { status | WMP_ENTRY_VISITED } else { status }
+}
+
+/// SetBits. None for an operation that does not exist.
+fn change_bits(old: u32, bits: u32, op: i32) -> Option<u32> {
+    match op {
+        gemrb.ie.BitOp.SET => .Some(bits),
+        gemrb.ie.BitOp.AND => .Some(old & bits),
+        gemrb.ie.BitOp.OR => .Some(old | bits),
+        gemrb.ie.BitOp.XOR => .Some(old ^ bits),
+        gemrb.ie.BitOp.NAND => .Some(old & ~bits),
+        _ => .None,
+    }
+}
+
+/// SetAreaStatus. `op`: BitOp.
+pub fn World.change_map_area(mut world: World, map: u64, name: gemrb.strings.ResRef, bits: u32, op: i32) {
+    let .Some(i) = world.map_area_named(map, name) else { return }
+    let old = world.maps[map].data.areas[i].status
+    world.maps[map].data.areas[i].status = change_bits(old, bits, op) ?? old
+}
+
+/// CalculateDistances: the ways from this area to all others, and what the party sees on the map now. `side` is where it leaves
+/// the area. Without one, only the map is updated. False if the area is not on the map.
+pub fn World.measure_map(mut world: World, map: u64, from: gemrb.strings.ResRef, side: Option<Edge>) -> bool needs { std.Log, gemrb.res.Resources } {
+    if map >= world.maps.len() { return false }
+    world.open_map_areas(map)
+    world.show_map_area(map, from, side)
+    if side.is_none() { return true }
+    let .Some(start) = world.map_area_named(map, from) else {
+        gemrb.log.error("WorldMap", "CalculateDistances for invalid Area: ${name_of(from)}")
+        return false
+    }
+    let is_open = [world.map_area_status(map, i) & WALKABLE == WALKABLE for i in 0..world.maps[map].data.areas.len()]
+    world.maps[map].measure(start, is_open)
+    true
+}
+
+@overflow(wrap)
+priv fn LiveWorldMap.measure(mut map: LiveWorldMap, start: u64, is_open: [bool]) {
+    let count = is_open.len()
+    map.distances = Vec.filled(count, NO_WAY)
+    map.reached_by = [Option<u64>.None for _ in 0..count]
+    map.came_from = Vec.filled(count, start)
+    map.distances[start] = 0
+    let pending: Vec<u64> = [start]
+    let next: u64 = 0
+    while next < pending.len() {
+        let place = pending[next]
+        next += 1
+        let seen = Vec.filled(count, false)
+        for side in 0u64..4 {
+            let .Some((first, end)) = map.links_of(place, side) else { break }
+            for link in first..end {
+                let to = map.data.links[link].area.to_u64()
+                // of several links to an area, only the first one counts
+                if seen[to] { continue }
+                seen[to] = true
+                let distance = map.distances[place] + map.data.links[link].distance * 4
+                if !is_open[to] || map.distances[to] <= distance { continue }
+                map.distances[to] = distance
+                map.reached_by[to] = .Some(link)
+                map.came_from[to] = place
+                pending.push(to)
+            }
+        }
+    }
+}
+
+/// UpdateReachableAreas: variables can open areas.
+priv fn World.open_map_areas(mut world: World, map: u64) needs { std.Log, gemrb.res.Resources } {
+    let opened: Vec<gemrb.strings.ResRef> = []
+    if world.tables.load("worlde", true) is .Some(table) {
+        for row in 0..table.row_count() {
+            let is_set = (world.game.core.locals.get_cloned(gemrb.strings.VarName.new(table.field(row, 0))) ?? 0) != 0
+            if is_set { opened.push(gemrb.strings.ResRef.new(table.field(row, 1))) }
+        }
+    }
+    for name in opened { world.change_map_area(map, name, WMP_ENTRY_VISIBLE | WMP_ENTRY_ADJACENT | WMP_ENTRY_ACCESSIBLE, gemrb.ie.BitOp.OR) }
+}
+
+/// UpdateAreaVisibility
+priv fn World.show_map_area(mut world: World, map: u64, name: gemrb.strings.ResRef, side: Option<Edge>) {
+    let .Some(area) = world.map_area_named(map, name) else { return }
+    world.maps[map].data.areas[area].status |= WMP_ENTRY_VISITED | WMP_ENTRY_VISIBLE | WMP_ENTRY_ACCESSIBLE
+    let .Some(edge) = side else { return }
+    let number: u64 = match edge { .North => 0, .West => 1, .South => 2, .East => 3 }
+    let .Some((first, end)) = world.maps[map].links_of(area, number) else { return }
+    for link in first..end {
+        let to = world.maps[map].data.links[link].area.to_u64()
+        if world.maps[map].data.areas[to].status & WMP_ENTRY_ADJACENT != 0 { world.maps[map].data.areas[to].status |= WALKABLE }
+    }
+}
+
+/// GetLink
+pub fn World.map_link(world: World, map: u64, from: gemrb.strings.ResRef, to: gemrb.strings.ResRef) -> Option<u64> {
+    let .Some(area) = world.map_area_named(map, from) else { return .None }
+    world.maps[map].link_between(area, to)
+}
+
+/// GetEncounterLink: the way to this area up to the first encounter. None without a way.
+pub fn World.travel_map(mut world: World, map: u64, to: gemrb.strings.ResRef) -> Option<MapTravel> {
+    let .Some(target) = world.map_area_named(map, to) else { return .None }
+    let way: Vec<u64> = []
+    let seen: Vec<u64> = []
+    let place = target
+    while !seen.contains(place) {
+        seen.push(place)
+        let .Some(link) = (world.maps[map].reached_by.get_cloned(place) ?? .None) else { break }
+        way.push(link)
+        place = world.maps[map].came_from[place]
+    }
+    if way.is_empty() { return .None }
+    way.reverse()
+    for link in way {
+        if world.maps[map].data.links[link].encounter_chance > world.draw(0, 99).to_u32() { return .Some(MapTravel { link, encounter: true }) }
+    }
+    .Some(MapTravel { link: way[way.len() - 1], encounter: false })
+}
+
+/// SetEncounterArea: an area for the time of an encounter on this link, in the middle of it.
+pub fn World.add_encounter_area(mut world: World, map: u64, name: gemrb.strings.ResRef, link: u64) {
+    if map >= world.maps.len() || world.map_area_named(map, name).is_some() || link >= world.maps[map].data.links.len() { return }
+    let entry = world.maps[map]
+    let target = entry.data.links[link].area.to_u64()
+    let .Some(source) = entry.owner_of(link) else { return }
+    let a = entry.data.areas[source].position
+    let b = entry.data.areas[target].position
+    let .Some(way_back) = world.map_link(map, entry.data.areas[target].name, entry.data.areas[source].name) else { return }
+    let half = entry.data.links[way_back].clone()
+    half.distance /= 2
+    half.encounter_chance = 0
+    let first = entry.data.links.len().to_u32()
+    let area = gemrb.formats.MapArea {
+        name, area: name, status: WMP_ENTRY_VISIBLE | WMP_ENTRY_ACCESSIBLE | WMP_ENTRY_VISITED, icon: NO_ICON, caption: NO_TEXT, tooltip: NO_TEXT,
+        position: gemrb.geom.Point.new(a.x + (b.x - a.x) / 2, a.y + (b.y - a.y) / 2), first_link: Vec.filled(4, first), link_count: Vec.filled(4, 2),
+    }
+    // C++ also copies this one twice, so both lead to the area where the link began
+    world.maps[map].data.links.push(half.clone())
+    world.maps[map].data.links.push(half)
+    world.maps[map].encounter = .Some(world.maps[map].data.areas.len())
+    world.maps[map].data.areas.push(area)
+}
+
+/// ClearEncounterArea. Nothing else adds links in the meantime.
+pub fn World.remove_encounter_area(mut world: World, map: u64) {
+    let .Some(entry) = world.maps.get_view(map) else { return }
+    let .Some(place) = entry.encounter else { return }
+    let first = entry.data.areas[place].first_link[0].to_u64()
+    for _ in 0u64..2 { let _ = world.maps[map].data.links.try_remove(first) }
+    let _ = world.maps[map].data.areas.try_remove(place)
+    world.maps[map].encounter = .None
+}

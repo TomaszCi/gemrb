@@ -39,3 +39,15 @@ here, headless, null audio). Then differential traces on demo areas.
 ## Order
 
 11a → 11c (parallel with 11b) → 11d, 11g → 11e, 11f, 11h → 11i.
+
+## Open points
+
+- **A short rest gives no spells back.** To be done as a separate change after stage 10 (decided on 2026-12-29).
+  - **C++ defect:** `Actor::Rest` with less than 8 hours should restore 10 spell levels for each hour, the lowest first. It calls `RestoreSpellLevel(level, -1)`,
+    which means "allow any" and sets the mask `~0`. In `Spellbook::FindUnchargedSpell` a set bit leaves a book out, so no spell is ever found.
+    The mask for all books is 0. The loop over `i` in `RestoreSpellLevel` also asks for `maxlevel` each time and never for a lower level.
+  - **Blood:** `World.refresh_actor` in `blood/world/rest.blood` copies the result without a D number. `Spellbook.find_used` and `recharge_at` in
+    `spellbook.blood` (stage 10) are what it needs.
+  - **Needed:** a decision on the order of books and levels, a D number, a run in `known_differences_world.txt`, a requirement with a scenario, and tests before the code.
+    The opcode RestoreSpells (`FXOpcodes.cpp:7259`, WS-12) has the same defect if its type is neither 0 (mage) nor 1 (cleric).
+  - **Found in:** `.e2e-first/ws-11-world/review-stage10-books-1.md`, finding 11.

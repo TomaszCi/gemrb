@@ -1,0 +1,377 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+/// Changes of stats, their limits and what follows from them.
+namespace gemrb.world
+
+/// How an effect or a script changes a stat, in the order of the numbers of C++.
+@derive(Copy, Eq, Show)
+pub enum StatChange { Add, Set, Percent, Multiply, Divide, Modulo, And, Or, BitAnd, BitOr, Not }
+
+/// Verbal::Hurt
+const HURT_SOUND: u64 = 20
+
+const HIGHEST_MORALE: u32 = 20
+const HIGHEST_INTOXICATION: u32 = 100
+
+/// Without REVERSE_TOHIT a high armor class is a good one.
+const HIGHEST_ARMOR_CLASS: u32 = 199
+
+/// The highest value of each stat, or 0 for those without a limit.
+const HIGHEST: [u32; 256] = [
+    32767, 32767, 20, 100, 100, 100, 100, 25, 10, 25, 25, 25, 25, 25, 200, 200,
+    200, 200, 200, 200, 200, 100, 100, 100, 100, 100, 255, 255, 255, 255, 100, 100,
+    200, 200, 128, 255, 25, 100, 25, 25, 25, 25, 25, 999999999, 999999999, 999999999, 25, 25,
+    200, 255, 200, 100, 100, 200, 200, 25, 10, 100, 1, 1, 255, 1, 1, 0,
+    1023, 1, 1, 1, 128, 128, 1, 9999, 25, 200, 200, 255, 1, 20, 20, 25,
+    25, 1, 1, 255, 25, 25, 255, 255, 25, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 4294967295, 4294967295, 4294967295, 255, 100, 100, 100, 999999, 5, 5, 999999, 1, 1,
+    1, 25, 25, 255, 1, 1, 1, 25, 0, 100, 100, 1, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 20, 255, 255, 1, 20, 255, 999999999, 999999999, 1, 1,
+    999999999, 999999999, 0, 0, 20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 25, 25, 255, 255, 255, 65535, 65535, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 128, 255, 65535, 3, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 65535, 65535, 15, 0,
+    128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 0, 0, 0, 0, 0, 0,
+]
+
+/// ClampStat
+priv fn World.limit_stat(world: World, stat: u32, value: u32) -> u32 {
+    // the bits of the sanctuary are never limited, and neither is a negative number
+    if stat == gemrb.ie.IE_SANCTUARY || value >= 0x80000000 { return value }
+    let highest = HIGHEST[stat.to_u64()]
+    if stat >= gemrb.ie.IE_STR && stat <= gemrb.ie.IE_CHR && stat != gemrb.ie.IE_STREXTRA { highest = to_bits(world.rules.levels.highest) }
+    if stat == gemrb.ie.IE_ARMORCLASS && !world.rules.has(gemrb.ie.GFFlags.REVERSE_TOHIT) { highest = HIGHEST_ARMOR_CLASS }
+    if highest > 0 { std.num.min(value, highest) } else { value }
+}
+
+/// SetBase: the effects on the stat stay.
+@overflow(wrap)
+pub fn World.change_base(mut world: World, id: ActorId, stat: u32, value: u32) -> bool needs { std.Log, gemrb.res.Resources, Effects, GuiRules } {
+    let .Some(a) = world.actor(id) else { return false }
+    if stat.to_u64() >= STATS { return false }
+    let i = stat.to_u64()
+    let diff = a.modified[i] - a.base[i]
+    let reacts = a.core.flags & IF_INITIALIZED != 0
+    let new = world.limit_stat(stat, value)
+    let _ = world.modify_actor(id) { mut a => a.base[i] = new }
+    world.change_stat(id, stat, new + diff, reacts)
+}
+
+/// SetBaseNoPCF: `change_base` without a reaction.
+@overflow(wrap)
+pub fn World.change_base_only(mut world: World, id: ActorId, stat: u32, value: u32) -> bool {
+    let .Some(a) = world.actor(id) else { return false }
+    if stat.to_u64() >= STATS { return false }
+    let i = stat.to_u64()
+    let diff = a.modified[i] - a.base[i]
+    let new = world.limit_stat(stat, value)
+    let both = world.limit_stat(stat, new + diff)
+    world.modify_actor(id) { mut a =>
+        a.base[i] = new
+        a.modified[i] = both
+    }
+}
+
+/// SetStat: `react` tells if the reaction to the change runs.
+pub fn World.change_stat(mut world: World, id: ActorId, stat: u32, value: u32, react: bool) -> bool needs { std.Log, gemrb.res.Resources, Effects, GuiRules } {
+    let .Some(a) = world.actor(id) else { return false }
+    if stat.to_u64() >= STATS { return false }
+    let i = stat.to_u64()
+    let old = if a.previous.is_empty() { a.modified[i] } else { a.previous[i] }
+    let new = world.limit_stat(stat, value)
+    let _ = world.modify_actor(id) { mut a => a.modified[i] = new }
+    if old != new && react { world.react(id, stat, old, new) }
+    true
+}
+
+/// None for a division by 0, which changes nothing.
+priv fn changed(base: u32, now: u32, value: u32, kind: StatChange) -> Option<u32> {
+    match kind {
+        .Add => .Some(now.wrapping_add(value)),
+        .Set => .Some(value),
+        .Percent => .Some(base.wrapping_mul(value) / 100),
+        .Multiply => .Some(base.wrapping_mul(value)),
+        .Divide => if value == 0 { .None } else { .Some(base / value) },
+        .Modulo => if value == 0 { .None } else { .Some(base % value) },
+        .And => .Some(if base != 0 && value != 0 { 1 } else { 0 }),
+        .Or => .Some(if base != 0 || value != 0 { 1 } else { 0 }),
+        .BitAnd => .Some(base & value),
+        .BitOr => .Some(base | value),
+        .Not => .Some(if base == 0 { 1 } else { 0 }),
+    }
+}
+
+/// NewBase: how much the base changed.
+pub fn World.adjust_base(mut world: World, id: ActorId, stat: u32, value: u32, kind: StatChange) -> i32 needs { std.Log, gemrb.res.Resources, Effects, GuiRules } {
+    let .Some(a) = world.actor(id) else { return 0 }
+    if stat.to_u64() >= STATS { return 0 }
+    let old = a.base[stat.to_u64()]
+    if changed(old, old, value, kind) is .Some(new) { let _ = world.change_base(id, stat, new) }
+    let .Some(b) = world.actor(id) else { return 0 }
+    signed_of(b.base[stat.to_u64()].wrapping_sub(old))
+}
+
+/// NewStat: how much the value changed. The change counts from the base, except for a sum.
+pub fn World.adjust_stat(mut world: World, id: ActorId, stat: u32, value: u32, kind: StatChange) -> i32 needs { std.Log, gemrb.res.Resources, Effects, GuiRules } {
+    let .Some(a) = world.actor(id) else { return 0 }
+    if stat.to_u64() >= STATS { return 0 }
+    let old = a.modified[stat.to_u64()]
+    if changed(a.base[stat.to_u64()], old, value, kind) is .Some(new) { let _ = world.change_stat(id, stat, new, true) }
+    let .Some(b) = world.actor(id) else { return 0 }
+    signed_of(b.modified[stat.to_u64()].wrapping_sub(old))
+}
+
+/// The post change functions.
+// shortcut: no fall of paladins, no happiness from reputation and alignment, and no buttons of the class, until stage 8
+// shortcut: no overlays (entangle, sanctuary, globes, grease, web and bounce) and no seven eyes, until stage 12 has the effects that set them
+fn World.react(mut world: World, id: ActorId, stat: u32, old: u32, new: u32) needs { std.Log, gemrb.res.Resources, Effects, GuiRules } {
+    let .Some(actor) = world.actor(id) else { return }
+    let in_party = actor.party_slot != 0
+    let is_selected = actor.motion.selected == 1
+    match stat {
+        gemrb.ie.IE_HITPOINTS => world.settle_hit_points(id, old, new),
+        gemrb.ie.IE_MAXHITPOINTS => {
+            let now = world.game.time
+            let _ = world.modify_actor(id) { mut a =>
+                if a.timers.check_hit_points == 0 {
+                    a.timers.check_hit_points = 1
+                    a.timers.check_hit_points_time = now
+                }
+            }
+        }
+        gemrb.ie.IE_MINHITPOINTS => if signed_of(new) > signed_of(base_of(actor, HIT_POINTS)) {
+            let _ = world.modify_actor(id) { mut a => a.base[HIT_POINTS] = new }
+            world.settle_hit_points(id, 0, new)
+        }
+        gemrb.ie.IE_INTOXICATION => world.settle_intoxication(id, old, new),
+        gemrb.ie.IE_STR | gemrb.ie.IE_INT | gemrb.ie.IE_WIS | gemrb.ie.IE_DEX | gemrb.ie.IE_CON | gemrb.ie.IE_CHR => world.settle_ability(id, stat, old, new),
+        gemrb.ie.IE_XP => world.tell_level_up(id),
+        gemrb.ie.IE_GOLD => if in_party {
+            // members give theirs to the party
+            world.add_gold(signed_of(base_of(actor, gemrb.ie.IE_GOLD.to_u64())))
+            let _ = world.modify_actor(id) { mut a => a.base[gemrb.ie.IE_GOLD.to_u64()] = 0 }
+        }
+        gemrb.ie.IE_MORALEBREAK => world.settle_morale(id, 0, new.wrapping_sub(old)),
+        gemrb.ie.IE_MORALE => world.settle_morale(id, old, new),
+        gemrb.ie.IE_LEVELFIGHTER => world.settle_level(id, 0, old, new),
+        gemrb.ie.IE_LEVELMAGE => world.settle_level(id, 1, old, new),
+        gemrb.ie.IE_LEVELTHIEF => world.settle_level(id, 2, old, new),
+        gemrb.ie.IE_AVATARREMOVAL => if new != 0 { world.clear_mark_of(id) } else { world.mark_actor(id) }
+        gemrb.ie.IE_DISABLEDBUTTON | gemrb.ie.IE_CASTING => if is_selected { world.report(.Refresh(EF_ACTION)) }
+        gemrb.ie.IE_ANIMATION_ID => world.set_animation(id, new),
+        gemrb.ie.IE_STATE_ID => {
+            if in_party { world.report(.Refresh(EF_PORTRAIT)) }
+            if new & (gemrb.ie.STATE_PETRIFIED | gemrb.ie.STATE_FROZEN) != 0 {
+                world.color_figure(id, locked_colors(new), true)
+            } else {
+                world.update_infravision()
+                let _ = world.modify_actor(id) { mut a => a.modify_animation() { mut animation => animation.locked = false } }
+                world.show_own_colors(id)
+            }
+        }
+        gemrb.ie.IE_CLASS => {
+            world.reset_multiclass(id)
+            world.settle_book(id, new)
+        }
+        gemrb.ie.IE_EA => {
+            if new > gemrb.ie.EA_GOODCUTOFF { let _ = world.select_actor(id, false, SELECT_NORMAL) }
+            world.update_circle(id)
+        }
+        gemrb.ie.IE_CHECKFORBERSERK => world.update_circle(id),
+        gemrb.ie.IE_ARMOR_TYPE => {
+            let _ = world.modify_actor(id) { mut a => a.modify_animation() { mut animation => animation.set_armor(std.num.min(new, 255).to_u8()) } }
+        }
+        _ => if stat >= gemrb.ie.IE_COLORS && stat < gemrb.ie.IE_COLORS + 7 {
+            world.show_own_colors(id)
+        // only IWD2 has a level for each class
+        } else if stat >= gemrb.ie.IE_LEVELBARBARIAN && stat <= gemrb.ie.IE_LEVELSORCERER && world.rules.has(gemrb.ie.GFFlags.RULES_3ED) {
+            world.settle_level(id, (stat - gemrb.ie.IE_LEVELBARBARIAN + 3).to_u64(), old, new)
+        }
+    }
+}
+
+const HIT_POINTS: u64 = gemrb.ie.IE_HITPOINTS.to_u64()
+
+/// STONE_GRADIENT and ICE_GRADIENT
+const STONE_COLOR: u32 = 93
+const ICE_COLOR: u32 = 71
+
+/// Those who are petrified are gray, and those who are frozen are white.
+fn locked_colors(state: u32) -> [u32; 7] { [if state & gemrb.ie.STATE_PETRIFIED != 0 { STONE_COLOR } else { ICE_COLOR }; 7] }
+
+/// pcf_color
+priv fn World.show_own_colors(mut world: World, id: ActorId) needs { std.Log, gemrb.res.Resources } {
+    let .Some(actor) = world.actor(id) else { return }
+    let colors = colors_of(actor.modified)
+    world.color_figure(id, colors, false)
+}
+
+/// pcf_intoxication: the effects count as part of the base.
+priv fn World.settle_intoxication(mut world: World, id: ActorId, old: u32, new: u32) needs { std.Log, gemrb.res.Resources } {
+    let .Some(actor) = world.actor(id) else { return }
+    let constitution = "${actor.stat(gemrb.ie.IE_CON)}"
+    let highest = HIGHEST_INTOXICATION
+    let change = signed_of(new.wrapping_sub(old))
+    if world.tables.load("intoxcon", true) is .Some(table) {
+        highest = table.uint_named(constitution, "INTOXICATION_CAP")
+        change = std.num.min(change, table.int_named(constitution, "INTOXICATION_RATE"))
+    }
+    let value = std.num.min(to_bits(std.num.max(signed_of(old).wrapping_add(change), 0)), highest)
+    let _ = world.modify_actor(id) { mut a =>
+        a.base[gemrb.ie.IE_INTOXICATION.to_u64()] = value
+        a.modified[gemrb.ie.IE_INTOXICATION.to_u64()] = value
+    }
+}
+
+/// pcf_stat and what the wisdom, the dexterity and the constitution do.
+priv fn World.settle_ability(mut world: World, id: ActorId, stat: u32, old: u32, new: u32) needs { std.Log, gemrb.res.Resources } {
+    let .Some(actor) = world.actor(id) else { return }
+    let checks_hit_points = stat == gemrb.ie.IE_CON && actor.timers.check_hit_points == 0
+    let hit_points = base_of(actor, HIT_POINTS)
+    if signed_of(new) <= 0 {
+        let survives = if world.rules.opcode("MinimumBaseStats") is .Some(opcode) { actor.effects.find_parameter2(opcode, 1).is_some() } else { false }
+        if world.rules.has(gemrb.ie.GFFlags.DEATH_ON_ZERO_STAT) && !survives {
+            world.fall_dead(id)
+        } else {
+            let _ = world.modify_actor(id) { mut a => a.modified[stat.to_u64()] = 1 }
+        }
+    }
+    if checks_hit_points { world.settle_hit_points(id, 0, hit_points) }
+    if world.rules.has(gemrb.ie.GFFlags.RULES_3ED) {
+        let save = match stat {
+            gemrb.ie.IE_WIS => gemrb.ie.IE_SAVEWILL,
+            gemrb.ie.IE_DEX => gemrb.ie.IE_SAVEREFLEX,
+            gemrb.ie.IE_CON => gemrb.ie.IE_SAVEFORTITUDE,
+            _ => return,
+        }
+        let _ = world.modify_actor(id) { mut a => a.add_to_stat(save, half_bonus(a.stat(stat)) - half_bonus(old)) }
+    } else if stat == gemrb.ie.IE_WIS {
+        if world.tables.load("luckbon", true) is .Some(table) {
+            let luck = table.int(new.to_u64(), 0).wrapping_sub(table.int(old.to_u64(), 0))
+            let _ = world.modify_actor(id) { mut a => a.add_to_stat(gemrb.ie.IE_LUCK, luck) }
+        }
+    }
+}
+
+fn Actor.add_to_stat(mut actor: Actor, stat: u32, amount: i32) {
+    actor.modified[stat.to_u64()] = actor.modified[stat.to_u64()].wrapping_add(to_bits(amount))
+}
+
+/// ChangeSorcererType: the books whose spells are cast without memorizing them.
+priv fn World.settle_book(mut world: World, id: ActorId, class: u32) {
+    if class.to_u64() >= world.rules.classes.len() { return }
+    let rules = world.rules.classes[class.to_u64()]
+    let is_iwd2 = world.rules.has(gemrb.ie.GFFlags.RULES_3ED)
+    let book: i32 = match rules.book_type {
+        ARCANE_STYLE => if is_iwd2 { rules.spell_type } else { WIZARD_SPELLS },
+        DIVINE_STYLE => if is_iwd2 { rules.spell_type } else { PRIEST_SPELLS },
+        SHAPE_STYLE => SHAPE_BOOK.to_i32(),
+        _ => return,
+    }
+    let _ = world.modify_actor(id) { mut a => a.spellbook.sorcerer |= 1i32 << (book & 31) }
+}
+
+/// The kinds of books in the class tables that need no memorizing.
+const ARCANE_STYLE: i32 = 2
+const DIVINE_STYLE: i32 = 3
+const SHAPE_STYLE: i32 = 5
+
+/// Numbers of spellbooks.
+const PRIEST_SPELLS: i32 = 0
+const WIZARD_SPELLS: i32 = 1
+
+/// pcf_level. `index` is the number of the class among the names of C++ (ISFIGHTER and so on).
+priv fn World.settle_level(mut world: World, id: ActorId, index: u64, old: u32, new: u32) needs { std.Log, gemrb.res.Resources, Effects } {
+    world.refresh_levels(id)
+    let class = world.rules.levels.ids[index]
+    if old != new { let _ = world.apply_kit(id, false, class, signed_of(new.wrapping_sub(old))) }
+    let _ = world.modify_actor(id) { mut a => a.level_up_told = false }
+    // fighters, thieves, barbarians and monks have no book
+    let has_book = index != 0 && index != 2 && index != 3 && index != 7
+    if old != new && has_book { world.settle_book(id, class) }
+}
+
+/// GetSafeStat: the value before the refresh that runs, if one does.
+priv fn Actor.safe_stat(actor: Actor, stat: u32) -> i32 {
+    signed_of(if actor.previous.is_empty() { actor.stat(stat) } else { actor.previous[stat.to_u64()] })
+}
+
+/// pcf_hitpoint
+priv fn World.settle_hit_points(mut world: World, id: ActorId, old: u32, new: u32) needs { std.Log, gemrb.res.Resources } {
+    let .Some(actor) = world.actor(id) else { return }
+    // 2: the bonus of the constitution is not in the hit points yet
+    if actor.timers.check_hit_points == 2 || actor.core.flags & IF_REALLYDIED != 0 { return }
+    let in_party = actor.party_slot != 0
+    let (highest, lowest) = (actor.safe_stat(gemrb.ie.IE_MAXHITPOINTS), actor.safe_stat(gemrb.ie.IE_MINHITPOINTS))
+    let value = signed_of(new)
+    if highest != 0 { value = std.num.min(value, highest) }
+    if lowest != 0 { value = std.num.max(value, lowest) }
+    if value <= 0 {
+        world.fall_dead(id)
+    } else if signed_of(old.wrapping_mul(3)) > highest && value.wrapping_mul(3) < highest {
+        let count = world.tables.vb_data("SPECIAL_COUNT")
+        let _ = world.speak(id, HURT_SOUND, count)
+    }
+    let _ = world.modify_actor(id) { mut a =>
+        a.base[HIT_POINTS] = to_bits(value)
+        a.modified[HIT_POINTS] = to_bits(value)
+    }
+    if old != to_bits(value) && in_party { world.report(.Refresh(EF_PORTRAIT)) }
+}
+
+/// pcf_morale
+priv fn World.settle_morale(mut world: World, id: ActorId, old: u32, new: u32) needs { std.Log, gemrb.res.Resources, Effects, GuiRules } {
+    let .Some(before) = world.actor(id) else { return }
+    if !world.shows_morale(before) { return }
+    let morale = gemrb.ie.IE_MORALE.to_u64()
+    let _ = world.modify_actor(id) { mut a =>
+        if signed_of(a.base[morale]) < 0 {
+            a.base[morale] = 0
+            a.modified[morale] = 0
+        }
+    }
+    let .Some(actor) = world.actor(id) else { return }
+    let (value, breaking) = (actor.stat(gemrb.ie.IE_MORALE), actor.stat(gemrb.ie.IE_MORALEBREAK))
+    let state = base_of(actor, gemrb.ie.IE_STATE_ID.to_u64())
+    let has_panic = state & gemrb.ie.STATE_PANIC != 0
+    let rise = new.wrapping_sub(old)
+    let is_ordered = if actor.core.current.action is .Some(action) { action.flags & ACF_OVERRIDE != 0 } else { false }
+    let stays_calm = old == 0 || is_ordered || world.is_in_cutscene() || (world.game.state_override_flag != 0 && world.game.state_override_time != 0)
+    if !has_panic && value <= breaking && breaking != 0 && !stays_calm {
+        // shortcut: only the draw for the kind of panic, until stage 8 has Panic
+        let _ = world.draw(1, 3)
+    } else if has_panic && signed_of(rise) > 0 {
+        // a panic that does not come from the morale stays
+        if breaking == 0 || (value > breaking && value.wrapping_sub(rise) <= breaking) {
+            let without = actor.stat(gemrb.ie.IE_STATE_ID) & ~gemrb.ie.STATE_PANIC
+            let reacts = actor.core.flags & IF_INITIALIZED != 0
+            let _ = world.modify_actor(id) { mut a => a.base[gemrb.ie.IE_STATE_ID.to_u64()] = state & ~gemrb.ie.STATE_PANIC }
+            let _ = world.change_stat(id, gemrb.ie.IE_STATE_ID, without, reacts)
+            world.clear_actions(.Actor(id))
+        }
+    } else if base_of(actor, morale) > HIGHEST_MORALE {
+        let _ = world.modify_actor(id) { mut a => a.base[morale] = HIGHEST_MORALE }
+    }
+    world.update_circle(id)
+}
+
+/// Die
+// shortcut: only the flags, the mark, the stance and the selection, until stage 7. It has the message and the sound, the cures, the chunks of Gore,
+// the triggers, the killer with morale, experience and reputation, PartyMemberDied and the pause, ReleaseCurrentAction, ClearPath and SetModal(None),
+// PM_KILLED, EXTRACOUNT, DeathWindowPlot and ImmediateEvent
+priv fn World.fall_dead(mut world: World, id: ActorId) needs { std.Log, gemrb.res.Resources } {
+    let .Some(actor) = world.actor(id) else { return }
+    if actor.core.flags & IF_REALLYDIED != 0 { return }
+    let falls = actor.motion.stance != DYING && actor.stat(gemrb.ie.IE_STATE_ID) & gemrb.ie.STATE_FROZEN == 0
+    let _ = world.select_actor(id, false, SELECT_NORMAL)
+    world.clear_mark_of(id)
+    let _ = world.modify_actor(id) { mut a =>
+        a.core.flags = (a.core.flags | IF_REALLYDIED | IF_JUSTDIED) & ~IF_IDLE
+        a.base[gemrb.ie.IE_GENERAL.to_u64()] = gemrb.ie.GEN_DEAD
+    }
+    if falls { world.set_stance(id, DYING) }
+}

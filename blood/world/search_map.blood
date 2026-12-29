@@ -1,0 +1,188 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+/// What the tiles of an area let through: walls, doors and actors.
+namespace gemrb.world
+
+pub const PathMapFlags.IMPASSABLE: u8 = 0
+/// A tile without an actor.
+pub const PathMapFlags.UNMARKED: u8 = 0
+pub const PathMapFlags.PASSABLE: u8 = 1
+pub const PathMapFlags.TRAVEL: u8 = 2
+pub const PathMapFlags.NO_SEE: u8 = 4
+pub const PathMapFlags.SIDEWALL: u8 = 8
+pub const PathMapFlags.AREAMASK: u8 = 15
+pub const PathMapFlags.DOOR_OPAQUE: u8 = 16
+pub const PathMapFlags.DOOR_IMPASSABLE: u8 = 32
+pub const PathMapFlags.DOOR: u8 = 48
+pub const PathMapFlags.PC: u8 = 64
+pub const PathMapFlags.NPC: u8 = 128
+pub const PathMapFlags.ACTOR: u8 = 192
+
+/// What an actor who can be pushed adds to a cell of Traversability.
+pub const BUMPABLE_ACTOR: u8 = 1
+
+/// What any other actor adds. More than 14 on a cell are solid too.
+pub const SOLID_ACTOR: u8 = 15
+
+/// The size of the largest circles on the search map.
+const MAX_CIRCLE_SIZE: u16 = 8
+
+/// The rows of the filled `gemrb.geom.circle`: how far each reaches to both sides, by radius and by distance from the middle row.
+const CIRCLE_ROWS: [[i32; 8]; 8] = [
+    [0, 0, 0, 0, 0, 0, 0, 0],
+    [1, 1, 0, 0, 0, 0, 0, 0],
+    [2, 2, 1, 0, 0, 0, 0, 0],
+    [3, 3, 2, 1, 0, 0, 0, 0],
+    [4, 4, 4, 3, 2, 0, 0, 0],
+    [5, 5, 5, 4, 3, 2, 0, 0],
+    [6, 6, 6, 5, 5, 4, 2, 0],
+    [7, 7, 7, 6, 6, 5, 4, 2],
+]
+
+/// Whose neighbours get their marks back when an actor leaves.
+const NEIGHBOUR_FEET: i32 = 9
+
+/// An actor whose circle is on the search map.
+@derive(Copy)
+pub struct MarkedActor {
+    pub actor: ActorId
+    pub position: gemrb.geom.Point
+    pub tile: gemrb.geom.Tile
+    pub circle_size: i32
+    pub is_pc: bool
+}
+
+pub fn Terrain.new(size: gemrb.geom.Size) -> Terrain {
+    let cells = (size.w * size.h).to_u64()
+    Terrain { size, search: Vec.filled(cells, 0), material: Vec.filled(cells, 0), height: Vec.filled(cells, 0), light: Vec.filled(cells, 0) }
+}
+
+/// The place of a tile in the lists of a map, or .None outside of it.
+fn cell_of(size: gemrb.geom.Size, tile: gemrb.geom.Tile) -> Option<u64> {
+    if tile.x < 0 || tile.y < 0 || tile.x >= size.w || tile.y >= size.h { return .None }
+    .Some((tile.y * size.w + tile.x).to_u64())
+}
+
+fn value_at(size: gemrb.geom.Size, values: [u8], tile: gemrb.geom.Tile, outside: u8) -> u8 {
+    if cell_of(size, tile) is .Some(cell) { values[cell] } else { outside }
+}
+
+/// The bits as they are stored.
+pub fn Terrain.flags(terrain: Terrain, tile: gemrb.geom.Tile) -> u8 { value_at(terrain.size, terrain.search, tile, PathMapFlags.IMPASSABLE) }
+
+/// Does nothing outside of the map.
+pub fn Terrain.set_flags(mut terrain: Terrain, tile: gemrb.geom.Tile, flags: u8) {
+    if cell_of(terrain.size, tile) is .Some(cell) { terrain.search[cell] = flags }
+}
+
+pub fn Terrain.material_at(terrain: Terrain, tile: gemrb.geom.Tile) -> u8 { value_at(terrain.size, terrain.material, tile, 0) }
+
+pub fn Terrain.height_at(terrain: Terrain, tile: gemrb.geom.Tile) -> u8 { value_at(terrain.size, terrain.height, tile, 128) }
+
+pub fn Terrain.light_at(terrain: Terrain, tile: gemrb.geom.Tile) -> u8 { value_at(terrain.size, terrain.light, tile, 0) }
+
+/// From -7 to 7.
+pub fn Terrain.elevation_at(terrain: Terrain, tile: gemrb.geom.Tile) -> i32 { terrain.height_at(tile).to_i32() * 14 / 255 - 7 }
+
+/// Marks the circle of an actor, or clears it with UNMARKED. Walls take no marks.
+pub fn Terrain.paint(mut terrain: Terrain, center: gemrb.geom.Tile, circle_size: i32, mark: u8) {
+    let radius = std.num.clamp(circle_size.to_u16(), 1, MAX_CIRCLE_SIZE) - 1
+    let reach = radius.to_i32()
+    for dy in -reach..=reach {
+        let side = CIRCLE_ROWS[radius.to_u64()][std.i32.abs(dy).to_u64()]
+        for dx in -side..=side {
+            let tile = gemrb.geom.Tile { x: center.x + dx, y: center.y + dy }
+            let flags = terrain.flags(tile)
+            if flags & (PathMapFlags.PASSABLE | PathMapFlags.TRAVEL) != 0 { terrain.set_flags(tile, (flags & ~PathMapFlags.ACTOR) | mark) }
+        }
+    }
+}
+
+/// GetBlockedTile: what the bits of a tile mean for those who want to walk or see.
+pub fn Terrain.blocked(terrain: Terrain, tile: gemrb.geom.Tile) -> u8 {
+    let flags = terrain.flags(tile)
+    if flags & PathMapFlags.DOOR_OPAQUE != 0 { return PathMapFlags.SIDEWALL }
+    if flags & (PathMapFlags.DOOR_IMPASSABLE | PathMapFlags.ACTOR) != 0 { return flags & ~PathMapFlags.PASSABLE }
+    if flags & PathMapFlags.TRAVEL != 0 { flags | PathMapFlags.PASSABLE } else { flags }
+}
+
+/// The answer for several tiles, from the bits of all of them: one obstacle is enough.
+fn blocked_by_all(seen: u8) -> u8 {
+    if seen & (PathMapFlags.DOOR_IMPASSABLE | PathMapFlags.ACTOR | PathMapFlags.SIDEWALL) != 0 { seen & ~PathMapFlags.PASSABLE } else { seen }
+}
+
+/// GetBlockedInRadiusTile: like blocked, for all tiles that an actor of this size needs. The circle is smaller than that
+/// of paint, so actors get closer to walls than to each other.
+pub fn Terrain.blocked_around(terrain: Terrain, tile: gemrb.geom.Tile, circle_size: i32) -> u8 {
+    let radius = std.num.clamp(circle_size.to_u16(), 2, MAX_CIRCLE_SIZE) - 2
+    if radius == 0 { return blocked_by_all(terrain.blocked(tile)) }
+    let reach = radius.to_i32()
+    let seen: u8 = 0
+    for dy in -reach..=reach {
+        let side = CIRCLE_ROWS[radius.to_u64()][std.i32.abs(dy).to_u64()]
+        for dx in -side..=side {
+            let flags = terrain.blocked(gemrb.geom.Tile { x: tile.x + dx, y: tile.y + dy })
+            if flags == PathMapFlags.IMPASSABLE { return PathMapFlags.IMPASSABLE }
+            seen |= flags
+        }
+    }
+    blocked_by_all(seen)
+}
+
+/// Clears the mark of an actor, and paints those of its neighbours again, which it may have shared tiles with.
+pub fn Terrain.clear_mark(mut terrain: Terrain, leaving: MarkedActor, others: [MarkedActor]) {
+    terrain.paint(leaving.tile, leaving.circle_size, PathMapFlags.UNMARKED)
+    for other in others {
+        if other.actor != leaving.actor && is_within_feet(other.position, leaving.position, NEIGHBOUR_FEET) { terrain.paint_actor(other) }
+    }
+}
+
+fn Terrain.paint_actor(mut terrain: Terrain, actor: MarkedActor) {
+    terrain.paint(actor.tile, actor.circle_size, if actor.is_pc { PathMapFlags.PC } else { PathMapFlags.NPC })
+}
+
+/// WithinRange: a foot is 16 pixels wide and 12 pixels high.
+fn is_within_feet(from: gemrb.geom.Point, to: gemrb.geom.Point, feet: i32) -> bool {
+    gemrb.geom.distance(from, to).to_f32() <= foot_towards(from, to) * feet.to_f32()
+}
+
+/// Feet2Pixels: the length of a foot in this direction.
+fn foot_towards(from: gemrb.geom.Point, to: gemrb.geom.Point) -> f32 {
+    let angle = gemrb.geom.angle(from, to)
+    let down = std.f32.sin(angle) / 12.0
+    let across = std.f32.cos(angle) / 16.0
+    std.f32.sqrt(1.0 / (across * across + down * down))
+}
+
+/// Who stands on each tile, as the sum of BUMPABLE_ACTOR and SOLID_ACTOR of all actors there. It is filled anew for a search.
+pub struct Traversability {
+    pub size: gemrb.geom.Size
+    pub cells: Vec<u8>
+}
+
+pub fn Traversability.new(size: gemrb.geom.Size) -> Traversability { Traversability { size, cells: Vec.filled((size.w * size.h).to_u64(), 0) } }
+
+pub fn Traversability.at(actors: Traversability, tile: gemrb.geom.Tile) -> u8 { value_at(actors.size, actors.cells, tile, 0) }
+
+pub fn Traversability.add(mut actors: Traversability, position: gemrb.geom.Point, circle_size: i32, bumpable: bool) {
+    let middle = position.to_tile()
+    let reach = std.num.max(circle_size, 1)
+    for y in middle.y - reach..=middle.y + reach {
+        for x in middle.x - reach..=middle.x + reach {
+            let tile = gemrb.geom.Tile { x, y }
+            if !is_covered(tile, position, circle_size) { continue }
+            if cell_of(actors.size, tile) is .Some(cell) {
+                actors.cells[cell] = actors.cells[cell].wrapping_add(if bumpable { BUMPABLE_ACTOR } else { SOLID_ACTOR })
+            }
+        }
+    }
+}
+
+/// ActorFootprint: true if the middle of the tile is in the circle of an actor at `position`.
+fn is_covered(tile: gemrb.geom.Tile, position: gemrb.geom.Point, circle_size: i32) -> bool {
+    if circle_size >= 2 { return tile.center().is_within_ellipse(circle_size - 1, position) }
+    let d = tile.center().sub(position)
+    d.x >= -12 && d.x < 12 && d.y >= -9 && d.y < 9
+}

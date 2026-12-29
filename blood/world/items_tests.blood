@@ -1,0 +1,962 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace gemrb.world
+
+/// The items of gemrb/tests/resources/world and of the demo, and copies of a sword whose names give it effects. Then follows the one of the format.
+const ITEM_NAMES: [str; 24] = [
+    "WSWORD", "WDAGGER", "WTWOHAN", "WBOW", "WARROW", "WDART", "WCURSED", "WBROKEN", "WARMOR", "WSHIELD", "WHELM", "WRING", "WBOOTS", "WPOTION", "WWAND",
+    "WBAG", "WSCROLL", "WQUEST", "FIST", "RUBY", "ZZ05WE", "ZZ30WE", "ZZJ9WE", "ZZH5WE",
+]
+const SIX_ABILITIES: [u32; 6] = [
+    gemrb.ie.IE_STR, gemrb.ie.IE_DEX, gemrb.ie.IE_CON, gemrb.ie.IE_INT, gemrb.ie.IE_WIS, gemrb.ie.IE_CHR,
+]
+const NO_ABILITY: u64 = 0xFFFF
+
+// what is left of an item is still charged (CHG_NONE)
+const CHARGED: u16 = 0
+
+/// The files of a game, and before them `dir` with copies of WSWORD under these names.
+priv fn files_with_swords(game: str, dir: str, names: [str]) -> gemrb.res.Manager needs { std.Log, std.sys.Fs } fails { std.sys.IoError } {
+    let sword = std.sys.Fs.read("gemrb/tests/resources/world/wsword.itm")?
+    for name in names { std.sys.Fs.write("$dir/$name.itm", sword)? }
+    game_files(game, dir)?
+}
+
+/// The names of projectiles by number, as in the constructor of ProjectileServer. The own ones of GemRB count before those of the game.
+priv fn projectile_names() -> Vec<str> needs { gemrb.res.Resources } {
+    let names: Vec<str> = [""]
+    for file in ["projectl", "gemprjtl"] {
+        let .Some(symbols) = gemrb.formats.load_symbols(file) else { continue }
+        // the first of two rows with the same number counts
+        for i in 0..symbols.len() {
+            let row = symbols.len() - 1 - i
+            let number = symbols.value_at(row)
+            if number < 0 || number > 0x1fff { continue }
+            while names.len() <= number.to_u64() { names.push("") }
+            names[number.to_u64()] = symbols.text_at(row).to_owned()
+        }
+    }
+    names
+}
+
+/// Effects with opcodes that C++ does not have. It reads behind its table for them, so the vectors leave them out.
+priv fn is_known(effects: [gemrb.formats.Effect]) -> bool { !effects.any({ e => e.opcode >= 512 }) }
+
+priv fn charges_text(usages: [u16]) -> str { "${usages[0]}/${usages[1]}/${usages[2]}" }
+
+/// ItemAnswers of WorldVectors.h.
+priv fn item_answers(game: str, seed: u64) -> gemrb.testkit.Vectors needs { Creatures, Notes, Effects, GuiRules, std.Log, gemrb.res.Resources } fails { AreaError, NotFound } {
+    let world = vector_world(seed)?
+    // C++ loads the area without its creatures, so that only its animation has drawn a number
+    world.rng = gemrb.rng.Rng.new(seed)
+    let _ = world.rng.next()
+    let id = add_member(mut world, world.game.current.get()?, at(600, 900))?
+    let clean = world.actor(id).get()?.base.clone()
+    let _ = game_events_text(mut world)
+    let inputs = gemrb.testkit.Inputs.new(seed)
+    let before = gemrb.rng.Rng.new(seed)
+    let lines = gemrb.testkit.Vectors.new()
+    let projectiles = projectile_names()
+    let names = [name.clone() for name in ITEM_NAMES]
+    names.push(match game { "iwd2" => "IWD2", "pst" => "PST", _ => "V1" })
+    for number in 0..names.len() {
+        let text = names[number].clone()
+        let name = resource(text)
+        let item = world.load_item(name).get()?
+        let count = item.abilities.len()
+        let tips = list_or_dash(["${signed(world.rules.tooltip(name, i))}" for i in 0..count], ",")
+        let headers = "${item.weapon_ability(false) ?? NO_ABILITY} ${item.weapon_ability(true) ?? NO_ABILITY} ${item.equipment_ability(0) ?? NO_ABILITY} ${item.equipment_ability(1) ?? NO_ABILITY}"
+        let distance = if count > 0 { item.casting_distance(0) } else { 0 }
+        lines.line("$text item tips $tips exclusion ${world.rules.exclusion(name)} proficiency ${item.proficiency} headers $count $headers damage ${item.damage_potential(false)} ${item.damage_potential(true)} distance $distance")
+
+        let worn = if is_known(item.effects) { world.item_effects(id, name, item, .None, 3, 0, at(600, 900)) } else { EffectList {} }
+        let glow: str = if game != "pst" { "-" } else if world.glow_effect(item.wield_color.to_u32() % 32) is .Some(effect) { effects_text(EffectList { effects: [effect.clone()] }) } else { "none" }
+        lines.line("$text equip ${effects_text(worn)} glow $glow${game_events_text(mut world)}")
+
+        for which in -2i32..count.to_i32() {
+            let .Some(ability) = item.ability_number(which) else { continue }
+            let usages: Vec<u16> = []
+            for _ in 0..3 { usages.push(inputs.pick(0, 3).to_u16()) }
+            let before_use = usages.clone()
+            let peek = item.use_charge(mut usages, which, false)
+            let use = item.use_charge(mut usages, which, true)
+            // where nothing was left, C++ goes on to 65535 (D899)
+            let counter: u64 = if which < 0 || item.max_stack != 0 { 0 } else { which.to_u64() }
+            if before_use[counter] == 0 && use != CHARGED && usages[counter] == 0 { usages[counter] = 65535 }
+            lines.line("$text $which charges ${charges_text(before_use)} $peek $use ${charges_text(usages)}")
+
+            let projectile = item_projectile(item, which).get()?
+            let effects = if ability < count && is_known(item.abilities[ability].effects) {
+                world.item_effects(id, name, item, .Some(ability), 3, projectile.number, at(700, 900))
+            } else {
+                EffectList {}
+            }
+            // the name of the kind of damage is not there yet when C++ reads its table
+            let hits = ["${detail.dice_thrown}d${detail.dice_sides}+${detail.bonus}:${detail.chance}" for detail in world.damage_details(item, which)]
+            let tooltip = std.text.join([" :$hit" for hit in hits], "")
+            let shown = resource(projectiles[if projectile.number.to_u64() < projectiles.len() { projectile.number.to_u64() } else { 0 }])
+            let line = "$text $which pro ${res_text(shown)} range ${projectile.range} form ${projectile.form} ${effects_text(effects)}"
+            lines.line("$line tooltip${if tooltip == "" { " -" } else { tooltip }} draws ${draws(mut before, world.rng)}${game_events_text(mut world)}")
+        }
+
+        for class in 1u32..=classes_of(game) {
+            let kits: Vec<u32> = [0]
+            for kit in world.rules.kits { if kit.class == class { kits.push(kit.id) } }
+            let stats = clean.clone()
+            for ability in SIX_ABILITIES { stats[ability.to_u64()] = 18 }
+            stats[gemrb.ie.IE_MC_FLAGS.to_u64()] = 0
+            stats[gemrb.ie.IE_CLASS.to_u64()] = class
+            stats[gemrb.ie.IE_LEVEL.to_u64()] = 1
+            if game == "iwd2" {
+                for stat in LEVEL_STATS { stats[stat.to_u64()] = 0 }
+                stats[LEVEL_STATS[PLACE_OF_IWD2[class.to_u64()]].to_u64()] = 1
+            }
+            let answers = std.bytes.Bytes.new()
+            let usable = 0u32
+            for kit in kits { for race in 1u32..=7 { for align in 0u32..9 {
+                stats[gemrb.ie.IE_KIT.to_u64()] = kit
+                stats[gemrb.ie.IE_RACE.to_u64()] = race
+                stats[gemrb.ie.IE_ALIGNMENT.to_u64()] = (align / 3 + 1) * 16 + align % 3 + 1
+                let _ = world.modify_actor(id) { mut a =>
+                    a.base = stats.clone()
+                    a.modified = stats.clone()
+                }
+                let answer = bit(world.check_usability(id, item).is_none())
+                answers.push_u32_le(answer)
+                usable += answer
+            } } }
+            lines.line("$text use $class $usable/${kits.len() * 63} ${hash_text(answers.view_of())}")
+        }
+
+        for n in 0u32..20 {
+            let _ = world.modify_actor(id) { mut a => a.base = clean.clone() }
+            make_person(mut inputs, mut world, id, n + number.to_u32(), game)?
+            let _ = world.modify_actor(id) { mut a =>
+                a.base[(gemrb.ie.IE_PROFICIENCYBASTARDSWORD + n).to_u64()] = n % 5
+                a.modified = a.base.clone()
+            }
+            let base = world.actor(id).get()?.base.clone()
+            let person = "class ${base[gemrb.ie.IE_CLASS.to_u64()]} kit ${hex_text(base[gemrb.ie.IE_KIT.to_u64()])} mc ${hex_text(base[gemrb.ie.IE_MC_FLAGS.to_u64()])}"
+            let answer = if world.why_unusable(id, name, item) is .Some(why) { why.to_i32() } else { -1 }
+            let skill = "proficiency ${world.proficiency(id, item.proficiency)} stars ${world.stars(id, item.proficiency.to_u32())}"
+            lines.line("$text person $n $person answer $answer $skill draws ${draws(mut before, world.rng)}")
+        }
+    }
+    lines
+}
+
+/// The six games are tests of their own, as each runs for some seconds.
+priv fn check_items(game: str, seed: u64) needs { std.Log, std.sys.Env, std.sys.Fs, std.test.Asserts } fails {
+    AreaError
+    NotFound
+    std.Malformed
+    std.sys.IoError
+} {
+    let t = std.r#test.TempDir.with_prefix("gemrb")?
+    defer std.r#test.TempDir.close_quiet(move t)
+    provide { gemrb.res.Live(files_with_swords(game, t.path(), ITEM_NAMES[20..])?), Creatures.Files, Noted } {
+        let lines = item_answers(game, seed)?
+        lines.assert_equal("world.txt", "items in $game")?
+    }
+}
+
+test "T608 items in BG1" { provide { std.sys.Host, std.Log.Null } { check_items("bg1", 608)? } }
+test "T608 items in BG2" { provide { std.sys.Host, std.Log.Null } { check_items("bg2", 6081)? } }
+test "T608 items in Heart of Winter" { provide { std.sys.Host, std.Log.Null } { check_items("how", 6082)? } }
+test "T608 items in Icewind Dale" { provide { std.sys.Host, std.Log.Null } { check_items("iwd", 6083)? } }
+test "T608 items in IWD2" { provide { std.sys.Host, std.Log.Null } { check_items("iwd2", 6084)? } }
+test "T608 items in Planescape" { provide { std.sys.Host, std.Log.Null } { check_items("pst", 6085)? } }
+
+/// The inputs in the lines of a section of world.txt for a game, which are the texts before " = ". The answers are never read here.
+/// `count`: how many there have to be, as nothing else shows that the section has lost some.
+priv fn asked_of(section: str, game: str, count: u64) -> Vec<str> needs { std.sys.Fs, std.test.Asserts } fails { std.sys.IoError, std.Malformed, NotFound } {
+    let inputs = [line.split(" = ")[0].clone() for line in gemrb.testkit.section_lines("world.txt", section)? if line.starts_with("$game ")]
+    if inputs.len() != count { std.test.fail_msg("$section has ${inputs.len()} lines of $game and not $count") }
+    inputs
+}
+
+/// "stat:value,stat:value", or "-"
+priv fn stats_of(text: str) -> Vec<(u32, u32)> {
+    if text == "-" { return [] }
+    let stats: Vec<(u32, u32)> = []
+    for part in text.split(",") {
+        let pair = part.split(":")
+        stats.push((number_at(pair[0], 10), number_at(pair[1], 10)))
+    }
+    stats
+}
+
+// Tests with "read from C++" are for rules that no vector reaches.
+
+/// An ability of a kind (ITEM_AT_*: 1 melee, 2 projectile, 3 magic, 4 bow) at a location (ITEM_LOC_*: 1 weapon, 3 equipment).
+priv fn ability(kind: u8, location: u8, range: u16 = 0) -> gemrb.formats.ItemAbility { gemrb.formats.ItemAbility { kind, location, range } }
+
+/// Read from C++: GetWeaponHeaderNumber, GetEquipmentHeaderNumber and GetExtHeader of Item.cpp.
+test "T608 abilities by their kind and place" {
+    let item = gemrb.formats.Item {
+        abilities: [ability(3, 1), ability(1, 3), ability(4, 3), ability(3, 3), ability(1, 1), ability(4, 1), ability(1, 1), ability(2, 1), ability(3, 2), ability(3, 3)]
+    }
+    assert item.weapon_ability(false) == .Some(4)
+    assert item.weapon_ability(true) == .Some(5)
+    assert [item.equipment_ability(0), item.equipment_ability(1), item.equipment_ability(2)] == [Option<u64>.Some(3), .Some(9), .None]
+    for (which, want) in [(-1i32, Option<u64>.Some(4)), (-2, .Some(5)), (-3, .Some(4)), (0, .Some(0)), (9, .Some(9)), (10, .None), (65535, .None)] {
+        let got = item.ability_number(which)
+        if got != want { std.test.fail_msg("ability $which: got $got, C++ has $want") }
+    }
+    // a throwing weapon has one of the other ranged kind
+    let thrown = gemrb.formats.Item { abilities: [ability(1, 1), ability(2, 1), ability(4, 1)] }
+    assert thrown.weapon_ability(true) == .Some(1)
+}
+
+/// Read from C++: all questions to an item without abilities.
+test "T608 an item without abilities" {
+    provide { std.Log.Null } {
+        let item = gemrb.formats.Item {}
+        assert item.weapon_ability(false) == .None && item.weapon_ability(true) == .None && item.equipment_ability(0) == .None
+        assert item.ability_number(-1) == .None && item.ability_number(-2) == .None && item.ability_number(0) == .None
+        assert item.damage_potential(false) == -1 && item.damage_potential(true) == -1
+        assert item.casting_distance(-1) == 0 && item.casting_distance(0) == 0
+        let usages: Vec<u16> = [2, 3, 4]
+        for which in -2i32..3 { assert item.use_charge(mut usages, which, true) == CHARGED && usages == [2, 3, 4] }
+        assert item_projectile(item, -1) == .None && item_projectile(item, 0) == .None
+        assert World.new(Rules.new(), 608).damage_details(item, 0) == []
+    }
+}
+
+/// Read from C++: GetDamagePotential multiplies before it halves. C++ overflows for the last one (D881).
+test "T608 the average damage" {
+    for (thrown, sides, bonus, want) in [
+        (1u16, 4u16, 0i16, 2i32), (3, 4, 0, 7), (3, 4, -9, -2), (1, 1, 0, 1), (0, 6, 5, 5), (2, 6, 1, 8), (65535, 65535, 32767, 2147483647),
+    ] {
+        for (kind, ranged) in [(1u8, false), (2, true), (4, true)] {
+            let item = gemrb.formats.Item { abilities: [ability(3, 3), gemrb.formats.ItemAbility { kind, location: 1, dice_thrown: thrown, dice_sides: sides, damage_bonus: bonus }] }
+            let got = item.damage_potential(ranged)
+            if got != want { std.test.fail_msg("${thrown}d$sides+$bonus of kind $kind: got $got, C++ has $want") }
+            // the other way to fight has none
+            assert item.damage_potential(!ranged) == -1
+        }
+    }
+}
+
+/// Read from C++: GetCastingDistance logs an ability that is missing.
+test "T608 the casting distance" {
+    provide { std.sys.Host } {
+        let item = gemrb.formats.Item { abilities: [ability(3, 3, 30), ability(1, 1, 2), ability(4, 1, 65535)] }
+        provide { std.sys.Stdio.Capture, gemrb.log.Stdout(.Error) } {
+            for (which, want) in [(0i32, 30u32), (1, 2), (2, 65535), (-1, 2), (-2, 65535)] { assert item.casting_distance(which) == want }
+            assert std.sys.Stdio.Capture.stdout_text()? == ""
+            assert item.casting_distance(3) == 0
+            assert std.sys.Stdio.Capture.stdout_text()?.contains("[Item")
+        }
+    }
+}
+
+/// Read from C++: GetItemName and GetItemDesc. Numbers from 2^31 on are missing, and 0 is not.
+test "T608 names and descriptions" {
+    let none: u32 = 0xFFFFFFFF
+    let low: u32 = 0x80000000
+    for (plain, identified, want_plain, want_identified) in [
+        (5u32, 7u32, 5u32, 7u32), (5, none, 5, 5), (none, 7, 7, 7), (0, 7, 0, 7), (7, 0, 7, 0), (none, none, none, none), (low, 7, 7, 7), (5, low, 5, 5),
+        (none, low, low, none), (0x7FFFFFFF, 1, 0x7FFFFFFF, 1),
+    ] {
+        // the other pair must not count
+        let item = gemrb.formats.Item { name: plain, identified_name: identified, description: 100, identified_description: 101 }
+        let got = (item.name_text(false), item.name_text(true))
+        if got != (want_plain, want_identified) { std.test.fail_msg("name $plain, identified $identified: got ${got.0} and ${got.1}") }
+        assert (item.description_text(false), item.description_text(true)) == (100, 101)
+        item = gemrb.formats.Item { name: 100, identified_name: 101, description: plain, identified_description: identified }
+        let other = (item.description_text(false), item.description_text(true))
+        if other != (want_plain, want_identified) { std.test.fail_msg("description $plain, identified $identified: got ${other.0} and ${other.1}") }
+        assert (item.name_text(false), item.name_text(true)) == (100, 101)
+    }
+}
+
+/// Which of the three numbers an ability uses, and what happens to the item. The inputs are those of AskedCharges in WorldVectors9.h.
+test "T663 charges for each kind of depletion" {
+    provide { std.sys.Host } {
+        let section = "asking for charges"
+        let four: Vec<gemrb.formats.ItemAbility> = []
+        // the first melee ability is the third one
+        for (kind, location, depletion) in [(3u8, 3u8, 0u16), (3, 3, 1), (1, 1, 2), (4, 1, 3)] {
+            let next = ability(kind, location)
+            next.charges = 1
+            next.charge_depletion = depletion
+            four.push(next)
+        }
+        let got: Vec<str> = []
+        let want: Vec<str> = []
+        for line in gemrb.testkit.section_lines("world.txt", section)? {
+            // where nothing was left, C++ goes on to 65535, and here 0 stays (D899)
+            want.push(line.replace("65535", "0"))
+            let inputs = line.split(" = ")[0]
+            let fields = inputs.split(" ")
+            let item = gemrb.formats.Item { max_stack: number_at(fields[0], 10).to_u16() }
+            let counters = fields[fields.len() - 1].clone()
+            if fields[1] != "-" {
+                let magic = ability(3, 3)
+                magic.charges = number_at(fields[1], 10).to_u16()
+                magic.charge_depletion = number_at(fields[2], 10).to_u16()
+                item.abilities = [magic]
+            } else if counters == "1/1/1" {
+                item.abilities = four.clone()
+            }
+            let which = gemrb.formats.parse_decimal(fields[fields.len() - 2])
+            let usages = [number_at(part, 10).to_u16() for part in counters.split("/")]
+            let peek = item.use_charge(mut usages, which, false)
+            if charges_text(usages) != counters { std.test.fail_msg("$inputs: asking changes it to ${charges_text(usages)}") }
+            let use = item.use_charge(mut usages, which, true)
+            got.push("$inputs = $peek $use ${charges_text(usages)}")
+        }
+        assert got.len() == 67
+        for i in 0..got.len() { if got[i] != want[i] { std.test.fail_msg("line ${i + 1}: got ${got[i]}, expected ${want[i]}") } }
+    }
+}
+
+/// Read from C++: GetProjectile, and that a missing ability has none.
+test "T608 the projectile of an ability" {
+    let item = gemrb.formats.Item { abilities: [
+        gemrb.formats.ItemAbility { kind: 3, location: 3, range: 30, projectile: 40000 }, gemrb.formats.ItemAbility { kind: 1, location: 1, range: 2, projectile: 78 },
+        gemrb.formats.ItemAbility { kind: 4, location: 1, range: 100, projectile: 5 },
+    ] }
+    let magic = ItemProjectile { number: 40000, range: 30, form: 3 }
+    let melee = ItemProjectile { number: 78, range: 2, form: 1 }
+    let bow = ItemProjectile { number: 5, range: 100, form: 4 }
+    assert item_projectile(item, 0) == .Some(magic) && item_projectile(item, 1) == .Some(melee) && item_projectile(item, 2) == .Some(bow)
+    assert item_projectile(item, -1) == .Some(melee) && item_projectile(item, -2) == .Some(bow) && item_projectile(item, 3) == .None
+}
+
+/// Read from C++: ReadItemTable of Interface.cpp and the questions about types: only weapons have critical hits of their own, and only armor and shields a failure.
+/// A type that the table does not have fits nowhere (D880).
+test "T608 types of items" {
+    provide { std.sys.Host, std.Log.Null } {
+        // the names of the bits are in Inventory.h
+        for (game, kind, want) in [
+            ("bg2", 2u32, ItemKind { slots: 32770 }), ("bg2", 0, ItemKind { slots: 34816 }), ("bg2", 16, ItemKind { slots: 33024 }), ("bg2", 1000, ItemKind {}),
+            ("iwd2", 15, ItemKind { slots: 33024, critical_multiplier: 3 }), ("iwd2", 16, ItemKind { slots: 33024, critical_range: 19 }),
+            // arrows have a multiplier of 3 in the table, but they are no weapon
+            ("iwd2", 5, ItemKind { slots: 33280 }), ("iwd2", 68, ItemKind { slots: 32770, failure: 5, skill_penalty: 3 }),
+            ("iwd2", 47, ItemKind { slots: 32772, failure: 3, skill_penalty: 2 }), ("iwd2", 41, ItemKind { slots: 32772, skill_penalty: 1 }),
+        ] {
+            provide { gemrb.res.Live(game_files(game)?) } {
+                let rules = new_world(608).rules
+                let got = rules.item_kind(kind)
+                if got != want { std.test.fail_msg("type $kind in $game: got $got, C++ has $want") }
+                for bit in 0u32..16 {
+                    if rules.fits(kind, 1u32 << bit) != (want.slots & (1u32 << bit) != 0) { std.test.fail_msg("type $kind in $game in slot $bit") }
+                }
+                // any one of them is enough
+                assert rules.fits(kind, 0xFFFF) == (want.slots != 0) && !rules.fits(kind, 0)
+            }
+        }
+    }
+}
+
+/// Read from C++: ITMImporter::GetItem and ItemManager.
+test "T608 what an item has from the tables" {
+    provide { std.sys.Host, std.Log.Null } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        // copies of WSWORD with another type (at 0x1c) and proficiency (at 0x31)
+        for (name, kind, own) in [("hand", 0x1cu8, 0u8), ("dagger", 0x10, 0), ("bow", 0x0f, 0), ("own", 0x10, 7), ("shield", 0x0c, 0), ("far", 0xff, 0)] {
+            let bytes = std.sys.Fs.read("gemrb/tests/resources/world/wsword.itm")?
+            bytes[0x1c] = kind
+            bytes[0x31] = own
+            std.sys.Fs.write("${t.path()}/$name.itm", bytes)?
+        }
+        provide { gemrb.res.Live(game_files("iwd2", t.path())?) } {
+            let world = new_world(608)
+            // -2 and -1 in the table become 254 and 255, and a type behind the table has 0
+            for (name, want) in [("HAND", 254u8), ("DAGGER", 11), ("BOW", 0), ("OWN", 7), ("SHIELD", 255), ("FAR", 0)] {
+                let got = world.load_item(resource(name)).get()?.proficiency
+                if got != want { std.test.fail_msg("proficiency of $name: got $got, C++ has $want") }
+            }
+            assert world.load_item(resource("NOTHING")).is_none()
+        }
+        provide { gemrb.res.Live(game_files("bg2", t.path())?) } {
+            let world = new_world(608)
+            assert world.load_item(resource("BOW")).get()?.proficiency == 2 && world.load_item(resource("DAGGER")).get()?.proficiency == 1
+            // the name counts without case, and other items have 0
+            assert [world.rules.tooltip(resource("wwand"), i) for i in 0u64..4] == [505, 506, 0, 0]
+            assert world.rules.tooltip(resource("WSWORD"), 0) == 507 && world.rules.tooltip(resource("WBOW"), 0) == 0
+            assert [world.rules.exclusion(resource(name)) for name in ["wboots", "WHELM", "RUBY", "WSWORD"]] == [3, 2, 1, 0]
+            // the dialog comes from itemdial.2da
+            let ruby = world.load_item(resource("RUBY")).get()?
+            assert ruby.dialog == resource("RIDDLER") && ruby.dialog_name == 505
+        }
+        // PST has the dialog in the file
+        provide { gemrb.res.Live(game_files("pst")?) } {
+            let world = new_world(608)
+            let raw = find_item(resource("PST")).get()?
+            let item = world.load_item(resource("PST")).get()?
+            assert item.dialog == raw.dialog && item.dialog_name == raw.dialog_name && item.wield_color == 2279
+        }
+    }
+}
+
+/// The one of an item without a row in itemdial.2da has the name * in C++, and here it has none.
+test "T608 dialogs of items (D886)" {
+    provide { std.sys.Host, std.Log.Null } {
+        let got: Vec<str> = []
+        for game in ["bg2", "iwd2"] {
+            provide { gemrb.res.Live(game_files(game)?) } {
+                let world = new_world(608)
+                for name in ["RUBY", "WSWORD", "WRING"] {
+                    let item = world.load_item(resource(name)).get()?
+                    got.push("$game $name = ${res_text(item.dialog)} ${signed(item.dialog_name)}")
+                }
+            }
+        }
+        let lines = gemrb.testkit.section_lines("known_differences_world.txt", "the dialog of an item without a row in itemdial.2da (D886)")?
+        assert got == [line.replace(" * ", " - ") for line in lines] && got != lines
+    }
+}
+
+/// Read from C++: melee weapons use their projectile only with MELEEHEADER_USESPROJECTILE.
+test "T608 projectiles of melee weapons" {
+    provide { std.sys.Host, std.Log.Null } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let ini = std.sys.Fs.read_text("gemrb/unhardcoded/bg2/gemrb.ini")?
+        for (value, melee) in [("0", 78u16), ("1", 0)] {
+            std.sys.Fs.write("${t.path()}/gemrb.ini", std.bytes.of_str(ini.replace("MeleeHeaderUsesProjectile = 0", "MeleeHeaderUsesProjectile = $value")))?
+            provide { gemrb.res.Live(game_files("bg2", t.path())?) } {
+                let item = new_world(608).load_item(resource("WDAGGER")).get()?
+                if item.abilities[0].projectile != melee { std.test.fail_msg("option $value: got ${item.abilities[0].projectile}, C++ has $melee") }
+                assert item.abilities[1].projectile == 0
+            }
+        }
+    }
+}
+
+// effects
+
+priv service Applied { fn taken() -> Vec<(EffectList, ActorId, Option<ScriptableRef>, gemrb.geom.Point)> }
+
+/// Keeps what is applied.
+priv layer Kept: Effects, Applied {
+    let kept: std.sync.Mutex<Vec<(EffectList, ActorId, Option<ScriptableRef>, gemrb.geom.Point)>> = std.sync.Mutex.new([])
+    fn apply_all(mut _world: World, _actor: ActorId) {}
+    fn apply(mut _world: World, effects: EffectList, target: ActorId, caster: Option<ScriptableRef>, at: gemrb.geom.Point) {
+        kept.with { mut k => k.push((effects.clone(), target, caster, at)) }
+    }
+    fn clean_up(mut _world: World, _actor: ActorId) {}
+    fn apply_spell(mut _world: World, _spell: gemrb.strings.ResRef, _target: ActorId, _caster: ActorId, _level: i32) {}
+    fn undo_spell(mut _world: World, _spell: gemrb.strings.ResRef, _target: ActorId) {}
+    fn add_equipping(mut _world: World, _effects: EffectList, _target: ActorId) {}
+    fn remove_equipping(mut _world: World, _target: ActorId, _slot: i32) -> bool { false }
+    fn taken() -> Vec<(EffectList, ActorId, Option<ScriptableRef>, gemrb.geom.Point)> { kept.with { mut k => std.mem.take(mut k) } }
+}
+
+/// BlockText of WorldVectors9.h.
+priv fn block_text(e: LiveEffect) -> str {
+    let f = e.effect
+    "${f.opcode}:${f.target} ${id_text(e.caster)} ${f.caster_level} ${f.projectile} ${hex_text(f.source_flags)} ${f.source_type} ${res_text(f.source_name)} ${f.slot} ${point_text(f.position)} ${f.parameter1}"
+}
+
+/// BlockEffect of WorldVectors9.h: an effect whose fields for the block all have other values.
+priv fn effect_of(opcode: u32, target: u32) -> gemrb.formats.Effect {
+    gemrb.formats.Effect { opcode, target, caster_level: 3, projectile: 44, source_flags: 0xff, slot: 9, position: at(1, 2), parameter1: opcode + 100 }
+}
+
+/// The items and the lines of AskedEffects in WorldVectors9.h.
+test "T608 the block of effects" {
+    provide { std.sys.Host, std.Log.Null } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        std.sys.Fs.write("${t.path()}/miscrule.2da", std.bytes.of_str("2DA V1.0\n0\n VALUE\nDEFAULT_AC 10\nITEM_CASTERLEVEL 7\n"))?
+        let section = "asking for effects"
+        let sword = gemrb.formats.Item {
+            wield_color: 0xffff, effects: [effect_of(20, 1), effect_of(21, 2)],
+            abilities: [
+                gemrb.formats.ItemAbility { kind: 1, location: 1, recharge_flags: 0x20801, effects: [effect_of(30, 2), effect_of(31, 1), effect_of(32, 3), effect_of(33, 1), effect_of(34, 0)] },
+                gemrb.formats.ItemAbility { kind: 3, location: 3, recharge_flags: 5, effects: [effect_of(40, 2)] },
+            ]
+        }
+        let lines = gemrb.testkit.section_lines("world.txt", section)?
+        // 12 of BG2, 8 of IWD2, and 4 of PST and of Heart of Winter
+        assert lines.len() == 28
+        let count = 0u64
+        for (game, has_own_level) in [("bg2", false), ("bg2", true), ("iwd2", false), ("pst", false), ("how", false)] {
+            provide { gemrb.res.Live(game_files(game, if has_own_level { t.path() } else { "" })?), Creatures.Files, Noted } { provide { Kept } {
+                let world = vector_world(1)?
+                let id = wearer(mut world)?
+                let _ = Applied.taken()
+                for line in lines {
+                    let inputs = line.split(" = ")[0]
+                    let fields = inputs.replace(" own ", " ").split(" ")
+                    if fields[0] != game || inputs.contains(" own ") != has_own_level { continue }
+                    count += 1
+                    // an item with one effect, or an ability of the sword with a slot, a projectile and a place
+                    let (item, which, slot, projectile, place) = if fields.len() == 3 {
+                        (gemrb.formats.Item { wield_color: 0xffff, effects: [effect_of(number_at(fields[1], 10), number_at(fields[2], 10))] }, -1i32, 3i32, 0u32, at(600, 900))
+                    } else {
+                        let xy = fields[4].split(",")
+                        (
+                            sword.clone(), gemrb.formats.parse_decimal(fields[1]), gemrb.formats.parse_decimal(fields[2]), number_at(fields[3], 10),
+                            at(gemrb.formats.parse_decimal(xy[0]), gemrb.formats.parse_decimal(xy[1])),
+                        )
+                    }
+                    let ability: Option<u64> = if which < 0 { .None } else { .Some(which.to_u64()) }
+                    let left = world.item_effects(id, resource("WSWORD"), item, ability, slot, projectile, place)
+                    let texts: Map<u32, str> = Map.new()
+                    for e in left.effects { texts.insert(e.effect.parameter1, block_text(e)) }
+                    let events = ""
+                    for (list, target, caster, applied_at) in Applied.taken() {
+                        // C++ gives the queue to the wearer without a place
+                        assert target == id && caster == .Some(.Actor(id)) && applied_at == at(-1, -1)
+                        events = "$events | effects on ${id_text(target.id)} ${effects_text(list)}"
+                        for e in list.effects { texts.insert(e.effect.parameter1, block_text(e)) }
+                    }
+                    // C++ changes the effects of the item in place, and prints all of them once more
+                    let effects: Vec<gemrb.formats.Effect> = if which < 0 { item.effects.clone() } else if which.to_u64() < item.abilities.len() { item.abilities[which.to_u64()].effects.clone() } else { [] }
+                    let all = [texts.get_cloned(e.parameter1) ?? "lost" for e in effects]
+                    let got = "$inputs = ${list_or_dash([block_text(e) for e in left.effects], "; ")} own: ${list_or_dash(all, "; ")}$events"
+                    if got != line { std.test.fail_msg("got $got, C++ has $line") }
+                }
+            } }
+        }
+        assert count == lines.len()
+    }
+}
+
+/// Opcodes above 511 are like the others. C++ reads behind its table for them (D837).
+test "T608 an effect of an item with an unknown opcode" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { gemrb.res.Live(game_files("bg2")?), Kept } {
+            let world = new_world(608)
+            let id = world.add_actor()
+            let item = gemrb.formats.Item { effects: [effect_of(600, 1), effect_of(600, 3)] }
+            assert [e.effect.target for e in world.item_effects(id, resource("RUBY"), item, .None, 3, 0, at(600, 900)).effects] == [3]
+            assert Applied.taken().len() == 1
+        }
+    }
+}
+
+/// BonusText of WorldVectors9.h. An effect gets its source here when it is used, and in C++ when the item is read.
+priv fn bonus_text(mut world: World, id: ActorId, name: str) -> str needs { std.Log, gemrb.res.Resources, Effects, Applied } fails { NotFound } {
+    let item = world.load_item(resource(name)).get()?
+    let used = world.item_effects(id, resource(name), item, .None, 0, 0, at(0, 0)).effects
+    // none of these items has both effects on the wearer and others
+    for (list, _target, _caster, _place) in Applied.taken() { used = list.effects.clone() }
+    let text = "proficiency ${item.proficiency}"
+    for i in 0..item.effects.len() {
+        let e = item.effects[i]
+        let source = "${used[i].effect.source_type} ${res_text(used[i].effect.source_name)}"
+        text = "$text; ${e.opcode}:${e.target} ${signed(e.parameter1)} ${signed(e.parameter2)} ${signed(e.parameter3)} ${e.timing} ${e.probability_min}/${e.probability_max} ${point_text(e.position)} $source"
+    }
+    text
+}
+
+/// AskedBonuses of WorldVectors9.h: the third letter is an alignment or a race, and the number after it the bonus.
+test "T608 weapons with a bonus in their name" {
+    provide { std.sys.Host, std.Log.Null } {
+        let section = "asking for bonuses in names"
+        let got: Vec<str> = []
+        for game in ["bg1", "bg2", "how", "iwd2", "pst"] {
+            let t = std.r#test.TempDir.with_prefix("gemrb")?
+            defer std.r#test.TempDir.close_quiet(move t)
+            let inputs = asked_of(section, game, 14)?
+            let names = [line.split(" ")[1].lower() for line in inputs]
+            let _ = files_with_swords(game, t.path(), names)?
+            // its version has no bonus
+            if game == "pst" { std.sys.Fs.write("${t.path()}/zz05we.itm", std.sys.Fs.read("gemrb/tests/resources/formats/itm/pst.itm")?)? }
+            provide { gemrb.res.Live(game_files(game, t.path())?), Kept } {
+                let world = new_world(608)
+                let id = world.add_actor()
+                for line in inputs { got.push("$line = ${bonus_text(mut world, id, line.split(" ")[1])?}") }
+            }
+        }
+        assert_lines(got, section, [])?
+    }
+}
+
+/// C++ loads zzweaps.2da with the first item that has no proficiency of its own. Before that, the bonus is against race or alignment 0.
+test "T608 a bonus in the name of the first item (D882)" {
+    provide { std.sys.Host, std.Log.Null } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        for (name, proficiency) in [("zz05we", 7u8), ("wplain", 0), ("zz14we", 7)] {
+            let bytes = std.sys.Fs.read("gemrb/tests/resources/world/wsword.itm")?
+            bytes[0x31] = proficiency
+            std.sys.Fs.write("${t.path()}/$name.itm", bytes)?
+        }
+        provide { gemrb.res.Live(game_files("bg2", t.path())?), Kept } {
+            let world = new_world(608)
+            let id = world.add_actor()
+            let got: Vec<str> = []
+            for name in ["ZZ05WE", "WPLAIN", "ZZ14WE"] { got.push("$name = ${bonus_text(mut world, id, name)?}") }
+            let lines = gemrb.testkit.section_lines("known_differences_world.txt", "the bonus in the name of the first item (D882)")?
+            // lawful is 16
+            assert got[0] == lines[0].replace(":1 0 8 1 ", ":1 16 8 1 ") && got[0] != lines[0]
+            assert got[1..] == lines[1..]
+        }
+    }
+}
+
+/// The color 16 of the rows 0, 5, 31 and 78 of mpalette.bmp in PST.
+const GLOW_0: u32 = 0x181415
+const GLOW_5: u32 = 0x9b9d93
+const GLOW_31: u32 = 0x4f979d
+const GLOW_78: u32 = 0x0000ff
+
+/// Read from C++: BuildGlowEffect and its use in GetEffectBlock. In PST itself effects.ids has another name for the opcode, so nothing glows there.
+test "T608 the glow of a weapon" {
+    provide { std.sys.Host, std.Log.Null } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        std.sys.Fs.write("${t.path()}/mpalette.bmp", std.sys.Fs.read("gemrb/unhardcoded/pst/MPALETTE.bmp")?)?
+        provide { gemrb.res.Live(game_files("bg2", t.path())?), Kept } {
+            let world = new_world(608)
+            let id = world.add_actor()
+            // the color 16 of the rows 0, 5 and 31 of the picture. It has 79 rows, and the number counts in 8 bits
+            for (gradient, color) in [(5u32, GLOW_5), (31, GLOW_31), (0, GLOW_0), (78, GLOW_78), (79, GLOW_0), (200, GLOW_0), (261, GLOW_5)] {
+                let glow = world.glow_effect(gradient).get()?.effect
+                let got = "${glow.opcode} ${glow.target} ${hex_text(glow.parameter1)} ${hex_text(glow.parameter2)} ${glow.timing} ${glow.probability_min} ${glow.probability_max} ${point_text(glow.position)}"
+                let want = "9 1 ${hex_text(color)} 800000 2 0 100 -1,-1"
+                if got != want { std.test.fail_msg("gradient $gradient: got $got, C++ has $want") }
+            }
+            let own: Vec<gemrb.formats.Effect> = [gemrb.formats.Effect { opcode: 21, target: 2 }]
+            // flags, color, ability, and whether it glows
+            for (flags, color, which, glows) in [
+                (0x1000u32, 5u16, Option<u64>.None, true), (0x1040, 0, .None, true), (0, 5, .None, false), (0x1000, 0xffff, .None, false), (0x1000, 5, .Some(0), false),
+            ] {
+                let item = gemrb.formats.Item { flags, wield_color: color, effects: own.clone(), abilities: [gemrb.formats.ItemAbility { effects: own.clone() }] }
+                let effects = world.item_effects(id, resource("RUBY"), item, which, 6, 12, at(600, 900)).effects
+                let got = [(e.effect.opcode, e.effect.slot, e.effect.projectile) for e in effects]
+                let want: Vec<(u32, i32, u32)> = if glows { [(21, 6, 12), (9, 6, 12)] } else { [(21, 6, 12)] }
+                if got != want { std.test.fail_msg("flags $flags, color $color, ability $which: got ${got.len()} effects") }
+                if glows { assert effects[1].effect.parameter1 == (if color == 5 { GLOW_5 } else { GLOW_0 }) }
+                assert Applied.taken().is_empty()
+            }
+        }
+        // no picture with the colors, where C++ reads outside of its list (D883)
+        provide { gemrb.res.Live(game_files("bg2")?) } { assert new_world(608).glow_effect(5).is_none() }
+        provide { gemrb.res.Live(game_files("pst")?) } { assert new_world(608).glow_effect(5).is_none() }
+    }
+}
+
+priv fn hit(kind: u32, bonus: u32) -> gemrb.formats.Effect {
+    gemrb.formats.Effect { opcode: 12, parameter1: bonus, parameter2: (kind << 16) | 3, dice_thrown: 2, dice_sides: 6, probability_min: 10, probability_max: 60 }
+}
+
+/// Read from C++: GetDamageOpcodesDetails, for abilities and not for wearing.
+test "T608 details of the damage" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { gemrb.res.Live(game_files("bg2")?) } {
+            let world = new_world(608)
+            let item = gemrb.formats.Item {
+                effects: [hit(1, 1)],
+                abilities: [
+                    // 0x2000 is no kind of damage
+                    gemrb.formats.ItemAbility { kind: 1, location: 1, effects: [hit(0, 0xFFFFFFFE), gemrb.formats.Effect { opcode: 13 }, hit(0x2000, 5), hit(8, 4), hit(0x100, 0)] },
+                    gemrb.formats.ItemAbility { kind: 4, location: 1, effects: [hit(0x4000, 7)] },
+                ]
+            }
+            let want = [
+                DamageDetail { text: number, dice_thrown: 2, dice_sides: 6, bonus, chance: 50 }
+                for (number, bonus) in [(121u32, -2i32), (122, 4), (119, 0)]
+            ]
+            assert world.damage_details(item, 0) == want && world.damage_details(item, -1) == want
+            assert [detail.text for detail in world.damage_details(item, -2)] == [117] && world.damage_details(item, 2) == []
+        }
+    }
+}
+
+// who can use an item
+
+/// A member of the party in the rules of a game.
+priv fn wearer(mut world: World) -> ActorId needs { Creatures, Effects, GuiRules, std.Log, gemrb.res.Resources } fails { NotFound } {
+    let id = add_member(mut world, world.game.current.get()?, at(600, 900))?
+    let _ = world.modify_actor(id) { mut a => a.effects = EffectList {} }
+    id
+}
+
+priv fn set_stats(mut world: World, id: ActorId, stats: [(u32, u32)]) { let _ = world.modify_actor(id) { mut a => for (stat, value) in stats { set_both(mut a, stat, value) } } }
+
+/// "opcode:resource:source:parameters 1 to 3:is_variable:timing" of effects, or "-"
+priv fn effects_from(text: str) -> Vec<gemrb.formats.Effect> {
+    let effects: Vec<gemrb.formats.Effect> = []
+    if text == "-" { return effects }
+    for part in text.split(",") {
+        let f = part.split(":")
+        effects.push(gemrb.formats.Effect {
+            opcode: number_at(f[0], 10), resource: resource(f[1].replace("-", "")), source_name: resource(f[2].replace("-", "")), parameter1: to_bits(gemrb.formats.parse_decimal(f[3])), parameter2: number_at(f[4], 10),
+            parameter3: number_at(f[5], 10), is_variable: number_at(f[6], 10).to_u16(), timing: number_at(f[7], 10).to_u16(),
+        })
+    }
+    effects
+}
+
+priv fn put_effects(mut world: World, id: ActorId, effects: [gemrb.formats.Effect]) {
+    let _ = world.modify_actor(id) { mut a => a.effects = EffectList { effects: [LiveEffect { effect: e.clone() } for e in effects] } }
+}
+
+/// AskedBans of WorldVectors9.h.
+test "T663 effects that forbid an item" {
+    provide { std.sys.Host, std.Log.Null } {
+        let section = "asking what forbids an item"
+        let got: Vec<str> = []
+        for game in ["bg1", "bg2", "how", "iwd2", "pst"] {
+            provide { gemrb.res.Live(game_files(game)?), Creatures.Files, Noted } {
+                let world = vector_world(1)?
+                let id = wearer(mut world)?
+                for inputs in asked_of(section, game, 16)? {
+                    let fields = inputs.split(" ")
+                    put_effects(mut world, id, effects_from(fields[1]))
+                    let text = world.disabled_text(id, resource("WSWORD"), 20)
+                    assert text != .Some(NO_TEXT)
+                    got.push("$inputs = ${signed(text ?? NO_TEXT)}")
+                }
+            }
+        }
+        assert_lines(got, section, [])?
+    }
+}
+
+/// CanUse of WorldVectors9.h: a person who can use everything in BG2, with level 5 and all abilities 10.
+priv fn can_use(mut world: World, id: ActorId, name: str, item: gemrb.formats.Item, stats: [(u32, u32)]) -> bool {
+    set_stats(mut world, id, [
+        (gemrb.ie.IE_CLASS, 2), (gemrb.ie.IE_KIT, 0), (gemrb.ie.IE_MC_FLAGS, 0), (gemrb.ie.IE_LEVEL, 5), (gemrb.ie.IE_CLASSLEVELSUM, 5), (gemrb.ie.IE_STREXTRA, 0),
+        (gemrb.ie.IE_CANUSEANYITEM, 0), (gemrb.ie.IE_ALIGNMENT, 0x11),
+    ])
+    set_stats(mut world, id, [(ability, 10) for ability in SIX_ABILITIES])
+    // only the modified ones count
+    let _ = world.modify_actor(id) { mut a => for (stat, value) in stats { a.modified[stat.to_u64()] = value } }
+    world.why_unusable(id, resource(name), item).is_none()
+}
+
+/// AskedPermits of WorldVectors9.h: permission skips only the check of the class.
+test "T663 effects that permit an item" {
+    provide { std.sys.Host, std.Log.Null } {
+        let section = "asking what permits an item"
+        let got: Vec<str> = []
+        for game in ["bg1", "bg2", "how", "iwd2", "pst"] {
+            provide { gemrb.res.Live(game_files(game)?), Creatures.Files, Noted } {
+                let world = vector_world(1)?
+                let id = wearer(mut world)?
+                for inputs in asked_of(section, game, 21)? {
+                    let fields = inputs.split(" ")
+                    put_effects(mut world, id, effects_from(fields[1]))
+                    let item = gemrb.formats.Item { usability: number_at(fields[2], 16), min_level: number_at(fields[3], 10).to_u8() }
+                    let plain = can_use(mut world, id, "WSWORD", item, [])
+                    got.push("$inputs = ${bit(plain)} ${bit(can_use(mut world, id, "WSWORD", item, [(gemrb.ie.IE_CANUSEANYITEM, 1)]))}")
+                }
+            }
+        }
+        assert_lines(got, section, [])?
+    }
+}
+
+/// AskedMinimums of WorldVectors9.h. Abilities count only in BG2 and IWD2, and itemabil.2da of IWD2 tells for which items.
+test "T663 a level and abilities that are too low" {
+    provide { std.sys.Host, std.Log.Null } {
+        let section = "asking what an item demands"
+        let got: Vec<str> = []
+        for game in ["bg1", "bg2", "how", "iwd2", "pst"] {
+            provide { gemrb.res.Live(game_files(game)?), Creatures.Files, Noted } {
+                let world = vector_world(1)?
+                let id = wearer(mut world)?
+                for inputs in asked_of(section, game, 40)? {
+                    let fields = inputs.split(" ")
+                    let strength = fields[3].split("/")
+                    let least = [number_at(field, 10).to_u8() for field in [fields[2].clone(), strength[0].clone(), strength[1].clone(), fields[4].clone(), fields[5].clone(), fields[6].clone(), fields[7].clone(), fields[8].clone()]]
+                    let item = gemrb.formats.Item {
+                        min_level: least[0], min_strength: least[1], min_strength_bonus: least[2], min_dexterity: least[3], min_constitution: least[4],
+                        min_intelligence: least[5], min_wisdom: least[6], min_charisma: least[7],
+                    }
+                    got.push("$inputs = ${bit(can_use(mut world, id, fields[1], item, stats_of(fields[9])))}")
+                }
+            }
+        }
+        assert_lines(got, section, [])?
+    }
+}
+
+/// C++ stops when it asks for a row of the table that is missing, and here no item is in it.
+test "T663 IWD2 without itemabil.2da (D884)" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { gemrb.res.Live(game_files("iwd2")?), Creatures.Files, Noted } {
+            let world = vector_world(1)?
+            assert world.rules.items.demanding.is_some()
+            world.rules.items.demanding = .None
+            let id = wearer(mut world)?
+            let high = gemrb.formats.Item { min_level: 6 }
+            assert can_use(mut world, id, "WTWOHAN", high, []) && can_use(mut world, id, "WBOW", high, [])
+            assert !can_use(mut world, id, "WTWOHAN", gemrb.formats.Item { usability: 0xFFFFFFFF }, [])
+            // this one is never looked up
+            assert !can_use(mut world, id, "00AX2H94", high, []) && can_use(mut world, id, "00AX2H94", gemrb.formats.Item {}, [])
+        }
+        assert gemrb.testkit.section_lines("known_differences_world.txt", "no itemabil.2da in IWD2 (D884)")? == ["WTWOHAN = crash", "WBOW = crash", "00AX2H94 = goes on"]
+    }
+}
+
+/// AskedClasses of WorldVectors9.h. In IWD2 one class that can use the item is enough, the kits of the other classes do not count, and Use Magic Device
+/// helps with wands and scrolls. In BG2 a class that sleeps and its kit do not count. PST also has the faction and the person.
+test "T663 classes and kits" {
+    provide { std.sys.Host, std.Log.Null } {
+        let section = "asking classes and kits"
+        let got: Vec<str> = []
+        for (game, count) in [("iwd2", 19u64), ("bg2", 14), ("pst", 10)] {
+            provide { gemrb.res.Live(game_files(game)?), Creatures.Files, Noted } {
+                let world = vector_world(1)?
+                let id = wearer(mut world)?
+                for inputs in asked_of(section, game, count)? {
+                    let fields = inputs.split(" ")
+                    set_stats(mut world, id, [(stat, 0) for stat in LEVEL_STATS])
+                    set_stats(mut world, id, [
+                        (gemrb.ie.IE_CLASS, 0), (gemrb.ie.IE_KIT, 0), (gemrb.ie.IE_MC_FLAGS, 0), (gemrb.ie.IE_LEVEL, 0), (gemrb.ie.IE_LEVEL2, 0), (gemrb.ie.IE_LEVEL3, 0),
+                        (gemrb.ie.IE_MAGICDEVICE, 0), (gemrb.ie.IE_FACTION, 0), (gemrb.ie.IE_SPECIFIC, 0), (gemrb.ie.IE_CHR, 10), (gemrb.ie.IE_RACE, 1), (gemrb.ie.IE_ALIGNMENT, 0x11),
+                    ])
+                    set_stats(mut world, id, stats_of(fields[4]))
+                    if game == "bg2" {
+                        // the numbers of the classes in a dual class come from here
+                        world.create_derived_stats(id)
+                        let _ = world.modify_actor(id) { mut a => a.modified = a.base.clone() }
+                    }
+                    let kits = number_at(fields[3], 16)
+                    let item = gemrb.formats.Item {
+                        kind: number_at(fields[1], 10).to_u16(), usability: number_at(fields[2], 16),
+                        kits: [(kits >> 24).to_u8(), (kits >> 16 & 0xff).to_u8(), (kits >> 8 & 0xff).to_u8(), (kits & 0xff).to_u8()],
+                    }
+                    got.push("$inputs = ${bit(world.check_usability(id, item).is_none())}")
+                }
+            }
+        }
+        assert_lines(got, section, [])?
+    }
+}
+
+/// Whether kits forbid an item to somebody.
+priv fn kits_forbid(world: World, id: ActorId, kits: u8) -> bool { world.check_usability(id, gemrb.formats.Item { kits: [0, 0, 0, kits] }).is_some() }
+
+/// Read from C++: GetKitIndex gives 0 for a kit that is not in the table, and CheckUsability then reads the first row. In the tables of this repository that row is empty.
+test "T663 a kit that is not in kitlist.2da" {
+    provide { std.sys.Host, std.Log.Null } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        // C++ looks for the rows 0, 1 and 2 by name, so it never finds the kit of row 3
+        let kits = "2DA V1.0\n*\n ROWNAME LOWER MIXED HELP ABILITIES PROF UNUSABLE CLASS\n0 FIRST 1 1 1 * 1 0x10 9\n1 A 1 1 1 * 1 0x20 2\n3 B 1 1 1 * 1 0x40 2\n"
+        std.sys.Fs.write("${t.path()}/kitlist.2da", std.bytes.of_str(kits))?
+        provide { gemrb.res.Live(game_files("bg2", t.path())?), Creatures.Files, Noted } {
+            let world = vector_world(1)?
+            let id = wearer(mut world)?
+            for (kit, forbidden) in [(0x20u32, 0x20u8), (0x80, 0x10), (0x40, 0x10), (0, 0x10)] {
+                set_stats(mut world, id, [(gemrb.ie.IE_CLASS, 2), (gemrb.ie.IE_KIT, kit), (gemrb.ie.IE_MC_FLAGS, 0)])
+                let got = [bits for bits in [0x10u8, 0x20, 0x40, 0x80] if kits_forbid(world, id, bits)]
+                if got != [forbidden] { std.test.fail_msg("kit $kit: forbidden by $got, C++ has $forbidden") }
+            }
+        }
+    }
+}
+
+/// Read from C++: a creature of another game in IWD2 has its kit looked up by the row in classes.2da, where the kits come after 11 classes.
+test "T663 the kit of a creature of BG2 in IWD2" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { gemrb.res.Live(game_files("iwd2")?), Creatures.Files, Noted } {
+            let world = vector_world(1)?
+            let id = world.load_actor(demo_creature("rabbit")?)
+            assert world.actor(id).get()?.version == .Bg2
+            // an abjurer, in row 18, and the 8th kit
+            set_stats(mut world, id, [(gemrb.ie.IE_CLASS, 11), (gemrb.ie.IE_KIT, 0x40), (gemrb.ie.IE_MC_FLAGS, 0)])
+            assert [bits for bits in [1u8, 2, 4, 8, 0x10, 0x20, 0x40, 0x80] if kits_forbid(world, id, bits)] == [0x40]
+        }
+    }
+}
+
+/// Read from C++: GetProficiency and GetStars.
+test "T608 proficiencies" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { gemrb.res.Live(game_files("bg2")?) } {
+            let world = new_world(608)
+            let id = world.add_actor()
+            // each stat has its own number, and the base stats do not count
+            let _ = world.modify_actor(id) { mut a => for i in 0..a.modified.len() { a.modified[i] = 1000 + i.to_u32() } }
+            for (kind, want) in [
+                // the number of a type counts from 89 on, and one of BG2 is the stat itself
+                (0u8, 1089i32), (7, 1096), (45, 1134), (46, 0), (88, 0), (89, 1089), (90, 1090), (134, 1134), (135, 0), (253, 0),
+                // a hand is always known, and what is no weapon never
+                (254, 1), (255, 0),
+            ] {
+                let got = world.proficiency(id, kind)
+                if got != want { std.test.fail_msg("proficiency $kind: got $got, C++ has $want") }
+            }
+            for (value, want) in [(0u32, 0i32), (2, 2), (3, 3), (4, 3), (5, 3), (7, 3), (8, 0), (0b11010, 2)] {
+                let _ = world.modify_actor(id) { mut a => a.modified[90] = value }
+                let got = world.stars(id, 90)
+                if got != want { std.test.fail_msg("stars of $value: got $got, C++ has $want") }
+            }
+        }
+    }
+}
+
+priv fn held_item(name: str, usages: Vec<u16>) -> Option<InventoryItem> {
+    .Some(InventoryItem { item: gemrb.formats.CarriedItem { name: resource(name), usages: usages.clone() } })
+}
+
+/// SlotInfoLine of WorldVectors9.h.
+priv fn button_text(found: Option<SlotItem>) -> str {
+    let item = found ?? SlotItem {}
+    let a = item.ability
+    "${res_text(item.name)} slot ${item.slot} header ${item.ability_number} charges ${item.charges} of depletion ${a.charge_depletion} attack ${a.kind} target ${a.target}/${a.target_count} range ${a.range} projectile ${a.projectile}"
+}
+
+/// AskedSlots of WorldVectors9.h.
+test "T663 the item of a quick slot" {
+    provide { std.sys.Host, std.Log.Null } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        // WDART with four abilities, which are the same one four times
+        let bytes = std.sys.Fs.read("gemrb/tests/resources/world/wdart.itm")?
+        let start = bytes[0x64].to_u64() + bytes[0x65].to_u64() * 256
+        let one = bytes.slice(start, start + 56)
+        assert bytes.len() == start + 56
+        for _ in 0..3 { for byte in one { bytes.push(byte) } }
+        bytes[0x68] = 4
+        std.sys.Fs.write("${t.path()}/four.itm", bytes)?
+        provide { gemrb.res.Live(game_files("bg2", t.path())?), Creatures.Files, Noted } {
+            let world = vector_world(1)?
+            let id = wearer(mut world)?
+            let _ = world.modify_actor(id) { mut a =>
+                a.inventory.slots = [.None, held_item("WWAND", [7, 8, 9]), held_item("FOUR", [4, 5, 6]), held_item("NOTHING", [1, 1, 1]), held_item("WRING", [1, 1, 1])]
+                a.modify_personal() { mut p =>
+                    p.quick.items = [1, 2, 0, 3, 0xffff]
+                    p.quick.item_abilities = [1, 0, 0, 0, 0xffff]
+                }
+            }
+            let got: Vec<str> = []
+            for line in gemrb.testkit.section_lines("world.txt", "asking quick items")? {
+                let inputs = line.split(" = ")[0]
+                if inputs.starts_with("no ability chosen") { let _ = world.modify_actor(id) { mut a => a.modify_personal() { mut p => p.quick.item_abilities = [0xffffu16; 5].to_vec() } } }
+                // only characters of the player have quick items
+                if inputs.starts_with("nobody") { let _ = world.modify_actor(id) { mut a => a.personal = .None } }
+                let fields = inputs.split(" ")
+                let last = number_at(fields[fields.len() - 1], 10).to_u64()
+                // "slot place ability", or "button number"
+                let found = if fields[fields.len() - 2] == "button" { world.slot_item(id, last, .None) } else { world.slot_item(id, number_at(fields[fields.len() - 2], 10).to_u64(), .Some(last)) }
+                got.push("$inputs = ${button_text(found)}")
+            }
+            assert_lines(got, "asking quick items", [])?
+            assert got.len() == 17
+            // each ability has its own tooltip
+            assert [found.tooltip for found in [world.slot_item(id, 1, .Some(0)).get()?, world.slot_item(id, 1, .Some(1)).get()?]] == [505, 506]
+        }
+    }
+}
+
+/// C++ stops the program for a slot behind the inventory, and here nothing is there.
+test "T663 the item of a slot behind the inventory (D889)" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { gemrb.res.Live(game_files("bg2")?), Creatures.Files, Noted } {
+            let world = vector_world(1)?
+            let id = wearer(mut world)?
+            let _ = world.modify_actor(id) { mut a => for slot in mut a.inventory.slots { slot = .None } }
+            assert world.actor(id).get()?.inventory.slots.len() == 39
+            for slot in [0u64, 38, 39, 77] { assert world.slot_item(id, slot, .Some(0)).is_none() }
+        }
+        assert gemrb.testkit.section_lines("known_differences_world.txt", "a slot behind the inventory is asked for its item (D889)")? == [
+            "0 = goes on", "38 = goes on", "39 = stop", "77 = stop", "slots 39",
+        ]
+    }
+}

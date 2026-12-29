@@ -1,0 +1,370 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace gemrb.world
+
+/// The length of a tick of the timer in ms.
+priv const INTERVAL: u64 = 66
+priv const TIME_LIMIT: u64 = 5000
+
+/// Sets the time to the start of an hour, so that the few ticks of a test never reach the next one. The first update only records the start time.
+priv fn started(mut world: World) -> u64 needs { std.Log, gemrb.res.Resources, Creatures, Effects, GuiRules, Scripts } {
+    world.game.time = world.rules.time.hour_size
+    world.control.viewport = gemrb.geom.Region.new(100, 100, 640, 480)
+    let _ = world.update_timer(1000)
+    1000
+}
+
+/// Updates several times per tick until the fade and the shake are over, and gives the time it took.
+priv fn run_until_idle(mut world: World, mut now: u64) -> u64 needs { std.Log, gemrb.res.Resources, Creatures, Effects, GuiRules, Scripts } {
+    let elapsed: u64 = 0
+    while (world.game.timer.is_fading() || world.game.timer.is_viewport_moving()) && elapsed < TIME_LIMIT {
+        now += INTERVAL / 4
+        elapsed += INTERVAL / 4
+        let _ = world.update_timer(now)
+    }
+    elapsed
+}
+
+test "GlobalTimerTest.FadeToColorLastsItsLength" {
+    provide { std.sys.Host } {
+        gemrb.testkit.world.with_demo_game() { mut world, files =>
+            provide { gemrb.res.Live(files), std.Log.Null, Scripts.Off, Creatures.Files, Noted } {
+                let now = started(mut world)
+                let length: u64 = 12
+                world.fade_to_black(length)
+                assert world.game.timer.is_fading()
+
+                let elapsed = run_until_idle(mut world, mut now)
+                assert !world.game.timer.is_fading()
+                assert elapsed >= (length - 1) * INTERVAL
+            }
+        }?
+    }
+}
+
+test "GlobalTimerTest.FadeFromColorLastsItsLength" {
+    provide { std.sys.Host } {
+        gemrb.testkit.world.with_demo_game() { mut world, files =>
+            provide { gemrb.res.Live(files), std.Log.Null, Scripts.Off, Creatures.Files, Noted } {
+                let now = started(mut world)
+                let length: u64 = 12
+                world.fade_from_black(length)
+                assert world.game.timer.is_fading()
+
+                let elapsed = run_until_idle(mut world, mut now)
+                assert !world.game.timer.is_fading()
+                assert elapsed >= (length - 1) * INTERVAL
+            }
+        }?
+    }
+}
+
+test "GlobalTimerTest.FadeToThenFromColor" {
+    provide { std.sys.Host } {
+        gemrb.testkit.world.with_demo_game() { mut world, files =>
+            provide { gemrb.res.Live(files), std.Log.Null, Scripts.Off, Creatures.Files, Noted } {
+                let now = started(mut world)
+                world.fade_to_black(6)
+                let _ = run_until_idle(mut world, mut now)
+                assert !world.game.timer.is_fading()
+
+                world.fade_from_black(6)
+                assert world.game.timer.is_fading()
+                let _ = run_until_idle(mut world, mut now)
+                assert !world.game.timer.is_fading()
+            }
+        }?
+    }
+}
+
+/// Pauses longer than the whole fade must end it, not leave it running for ever. The second one is longer than the first, as the one
+/// that used to wrap the counter around.
+test "GlobalTimerTest.FadeFromColorSurvivesHitches" {
+    provide { std.sys.Host } {
+        gemrb.testkit.world.with_demo_game() { mut world, files =>
+            provide { gemrb.res.Live(files), std.Log.Null, Scripts.Off, Creatures.Files, Noted } {
+                let now = started(mut world)
+                let length: u64 = 3
+                world.fade_from_black(length)
+
+                now += (length + 2) * INTERVAL
+                let _ = world.update_timer(now)
+                now += 2 * (length + 2) * INTERVAL
+                let _ = world.update_timer(now)
+
+                let _ = run_until_idle(mut world, mut now)
+                assert !world.game.timer.is_fading()
+            }
+        }?
+    }
+}
+
+test "GlobalTimerTest.FadeToColorSurvivesHitches" {
+    provide { std.sys.Host } {
+        gemrb.testkit.world.with_demo_game() { mut world, files =>
+            provide { gemrb.res.Live(files), std.Log.Null, Scripts.Off, Creatures.Files, Noted } {
+                let now = started(mut world)
+                let length: u64 = 3
+                world.fade_to_black(length)
+
+                now += (length + 2) * INTERVAL
+                let _ = world.update_timer(now)
+                assert !world.game.timer.is_fading()
+            }
+        }?
+    }
+}
+
+/// A fade to a color with no fade from a color after it is undone after `fade_reset` steps.
+test "GlobalTimerTest.FadeToColorFallback" {
+    provide { std.sys.Host } {
+        gemrb.testkit.world.with_demo_game() { mut world, files =>
+            provide { gemrb.res.Live(files), std.Log.Null, Scripts.Off, Creatures.Files, Noted } {
+                let _ = started(mut world)
+                let reset = world.rules.time.fade_reset.to_u64()
+                assert reset > 1
+
+                let length: u64 = 3
+                world.fade_to_black(length)
+                assert world.game.timer.to_black_fallback == reset
+
+                // the fallback does not run down while the fade to a color is going
+                for _i in 0..length {
+                    world.step_fade(1)
+                    assert world.game.timer.to_black_fallback == reset
+                }
+                assert !world.game.timer.is_fading()
+
+                // then it counts down once per step and fires at 0
+                for _i in 1..reset { world.step_fade(1) }
+                assert world.game.timer.to_black_fallback == 1
+                world.step_fade(1)
+                assert world.game.timer.to_black_fallback == 0
+
+                // a fade from a color cancels it
+                world.fade_to_black(length)
+                world.fade_from_black(length)
+                assert world.game.timer.to_black_fallback == 0
+            }
+        }?
+    }
+}
+
+test "GlobalTimerTest.ScreenShakeLastsItsLength" {
+    provide { std.sys.Host } {
+        gemrb.testkit.world.with_demo_game() { mut world, files =>
+            provide { gemrb.res.Live(files), std.Log.Null, Scripts.Off, Creatures.Files, Noted } {
+                let now = started(mut world)
+                let origin = world.control.viewport.origin()
+
+                let length: i32 = 12
+                world.shake_screen(at(8, 8), length)
+                assert world.game.timer.is_viewport_moving()
+
+                let elapsed = run_until_idle(mut world, mut now)
+                assert !world.game.timer.is_viewport_moving()
+                assert elapsed >= (length - 1).to_u64() * INTERVAL
+                // the shake is relative to where the viewport was, so it ends back there
+                assert world.control.viewport.origin() == origin
+            }
+        }?
+    }
+}
+
+/// Scripts and the time of the game stop while fading and go on once the fade is over.
+test "GlobalTimerTest.GameTimeStopsWhileFading" {
+    provide { std.sys.Host } {
+        gemrb.testkit.world.with_demo_game() { mut world, files =>
+            provide { gemrb.res.Live(files), std.Log.Null, Scripts.Off, Creatures.Files, Noted } {
+                let now = started(mut world)
+                world.fade_from_black(30)
+
+                now += 2 * INTERVAL
+                assert !world.update_timer(now)
+                assert world.game.timer.is_fading()
+                let time = world.game.time
+
+                let _ = run_until_idle(mut world, mut now)
+                assert world.game.time == time + 1
+
+                now += 2 * INTERVAL
+                assert world.update_timer(now)
+                assert world.game.time == time + 2
+            }
+        }?
+    }
+}
+
+test "T592 a fade ends with its last tick" {
+    provide { std.sys.Host } {
+        gemrb.testkit.world.with_demo_game() { mut world, files =>
+            provide { gemrb.res.Live(files), std.Log.Null, Scripts.Off, Creatures.Files, Noted } {
+                for to_black in [true, false] {
+                    world.game.timer = GlobalTimer {}
+                    let now = started(mut world)
+                    if to_black { world.fade_to_black(12) } else { world.fade_from_black(12) }
+                    for tick in 1i32..13 {
+                        // less than a tick changes nothing
+                        assert !world.update_timer(now + INTERVAL - 1)
+                        now += INTERVAL
+                        assert world.update_timer(now) == (tick == 12)
+                        assert world.game.timer.is_fading() == (tick != 12)
+                    }
+                }
+            }
+        }?
+    }
+}
+
+/// The view moves by at most the shake in each direction while it lasts.
+test "T592 a shake moves the view" {
+    provide { std.sys.Host } {
+        gemrb.testkit.world.with_demo_game() { mut world, files =>
+            provide { gemrb.res.Live(files), std.Log.Null, Scripts.Off, Creatures.Files, Noted } {
+                let now = started(mut world)
+                world.shake_screen(at(8, 3), 12)
+                let places: Set<gemrb.geom.Point> = Set.new()
+                let (wide, high) = (0i32, 0i32)
+                let ticks: u64 = 0
+                while world.game.timer.is_viewport_moving() && ticks < 50 {
+                    now += INTERVAL
+                    let _ = world.update_timer(now)
+                    let place = world.control.viewport.origin()
+                    wide = std.num.max(wide, std.num.max(place.x - 100, 100 - place.x))
+                    high = std.num.max(high, std.num.max(place.y - 100, 100 - place.y))
+                    places.insert(place)
+                    ticks += 1
+                }
+                assert ticks == 13 && wide <= 8 && high <= 3 && places.len() > 3
+            }
+        }?
+    }
+}
+
+/// A number for each line that somebody can say.
+priv fn talking_pair(mut world: World) -> [ActorId; 2] needs { Creatures, GuiRules, Effects, std.Log, gemrb.res.Resources } fails { NotFound } {
+    let area = world.game.current.get()?
+    let pair = [add_member(mut world, area, at(400, 1000))?, add_member(mut world, area, at(440, 1000))?]
+    for id in pair {
+        let _ = world.modify_actor(id) { mut a => for i in 0u64..100 { a.texts[i] = 1000 + i.to_u32() } }
+    }
+    world.areas[0].spawns = []
+    world.control.viewport = gemrb.geom.Region.new(100, 100, 640, 480)
+    pair
+}
+
+/// Who says which line.
+priv fn spoken(mut world: World) -> Vec<(ScriptableRef, u32)> {
+    let lines: Vec<(ScriptableRef, u32)> = []
+    for event in world.take_events() {
+        if event is .Message(message) { if message.text is .Reference(line) { if message.speaker is .Some(who) { lines.push((who, line)) } } }
+    }
+    lines
+}
+
+/// Every 600 ticks C++ rolls 10 percent for a banter and then 16 percent for a comment, whose line is that of the last row of comment.2da that fits.
+test "T592 comments on the area" {
+    provide { std.sys.Host } {
+        gemrb.testkit.world.with_demo_game() { mut _world, files =>
+            provide { gemrb.res.Live(files), std.Log.Null, Scripts.Off, Creatures.Files, Noted } {
+                let world = vector_world(1)?
+                let pair = talking_pair(mut world)?
+                world.control.options.insert("Bored Timeout", 0)
+                let (comments, banters) = (0u64, 0u64)
+                for seed in 1u64..121 {
+                    // the kind of the area, the time after the tick, and the line: 36000 is at 8 o'clock and 600 at night
+                    let (kind, time, line) = [
+                        (0x10u16, 36000u32, 21u32), (0x20, 36000, 23), (8, 36000, 22), (2, 36000, 24), (2, 600, 25), (0x32, 600, 25),
+                    ][seed % 6]
+                    world.areas[0].kind = kind
+                    for late in [0u32, 1] {
+                        world.game.timer = GlobalTimer {}
+                        let _ = world.update_timer(1000)
+                        world.game.time = time + late - 1
+                        world.game.last_banter = .None
+                        world.game.last_commenter = .None
+                        let _ = world.take_events()
+                        world.rng = gemrb.rng.Rng.new(seed)
+                        let probe = world.rng.clone()
+                        let wanted: Vec<(ScriptableRef, u32)> = []
+                        if late == 0 {
+                            if probe.between(1, 100)? <= 10 {
+                                banters += 1
+                                let _ = probe.between(1, 2)?
+                            }
+                            if probe.between(1, 100)? <= 16 {
+                                comments += 1
+                                wanted.push((.Actor(pair[probe.between(1, 2)?.to_u64() - 1]), 1000 + line))
+                            }
+                        }
+                        assert world.update_timer(1000 + INTERVAL)
+                        assert world.game.time == time + late && spoken(mut world) == wanted
+                        // nothing else is drawn, but the line itself could be
+                        if wanted.is_empty() { assert world.rng.next() == probe.next() }
+                    }
+                }
+                assert comments > 5 && banters > 5
+            }
+        }?
+    }
+}
+
+/// CheckBored: after half of "Bored Timeout" someone who can take orders complains, or it is tried again after a round.
+test "T592 bored members" {
+    provide { std.sys.Host } {
+        gemrb.testkit.world.with_demo_game() { mut _world, files =>
+            provide { gemrb.res.Live(files), std.Log.Null, Scripts.Off, Creatures.Files, Noted } {
+                let world = vector_world(1)?
+                let pair = talking_pair(mut world)?
+                let now = started(mut world)
+                world.control.options.insert("Bored Timeout", 10)
+                world.game.next_bored = 0
+                // only the second one can be asked, and says the first line for it
+                let _ = world.modify_actor(pair[0]) { mut a => set_both(mut a, gemrb.ie.IE_HELD, 1) }
+                let _ = world.take_events()
+                for tick in 1i32..11 {
+                    now += INTERVAL
+                    assert world.update_timer(now)
+                    assert world.game.next_bored == tick % 5
+                    assert spoken(mut world) == (if tick % 5 == 0 { [(ScriptableRef.Actor(pair[1]), 1008u32)] } else { [] })
+                }
+                let _ = world.modify_actor(pair[1]) { mut a => set_both(mut a, gemrb.ie.IE_HELD, 1) }
+                for _i in 0i32..5 {
+                    now += INTERVAL
+                    assert world.update_timer(now)
+                }
+                assert spoken(mut world).is_empty() && world.game.next_bored == 5 - world.rules.time.round_size.to_i32()
+            }
+        }?
+    }
+}
+
+/// SetMoveViewPort: 10 pixels in a tick, or at once.
+test "T592 the view moves to a place" {
+    provide { std.sys.Host } {
+        gemrb.testkit.world.with_demo_game() { mut world, files =>
+            provide { gemrb.res.Live(files), std.Log.Null, Scripts.Off, Creatures.Files, Noted } {
+                let now = started(mut world)
+                world.move_viewport(at(800, 600), 0, true)
+                assert world.control.viewport.origin() == at(480, 360) && !world.game.timer.is_viewport_moving()
+
+                world.move_viewport(at(540, 360), 10)
+                assert world.control.viewport.origin() == at(480, 360) && world.game.timer.is_viewport_moving()
+                now += INTERVAL
+                let _ = world.update_timer(now)
+                let first = world.control.viewport.origin()
+                // the way is calculated with small floats
+                assert first.x >= 489 && first.x <= 490 && first.y >= 359 && first.y <= 360
+                let ticks: u64 = 1
+                while world.game.timer.is_viewport_moving() && ticks < 20 {
+                    now += INTERVAL
+                    let _ = world.update_timer(now)
+                    ticks += 1
+                }
+                assert (ticks == 6 || ticks == 7) && world.control.viewport.origin() == at(540, 360)
+            }
+        }?
+    }
+}

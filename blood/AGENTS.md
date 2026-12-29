@@ -10,6 +10,10 @@ Blood is pre-alpha: read `blood guide` and `blood guide std` instead of guessing
 | `blood/check.sh` | the Blood checks | after every edit |
 | `blood/check.sh full` | and the C++ builds with their tests, the vectors and the traces | if the change touches C++, at the end of a round, and before the branch is pushed |
 
+Steps that do not need each other run at the same time, tests in copies of the checkout. Logs are in `build/blood-check/logs/`.
+Single sections of the world vectors run in seconds, for work on `WorldVectors*.h`:
+`python3 blood/e2e/only.py build/blood-check/cpp/gemrb/blood_vectors <output directory> "things inventory bg1"`.
+
 Most of the time goes into the C++ builds, so:
 
 - Keep `build/blood-check/`. Without it, both builds start from nothing.
@@ -35,6 +39,7 @@ Most of the time goes into the C++ builds, so:
 - Tests are in `<module>_tests.blood`, next to the module.
 - A ported test keeps its GoogleTest name: `test "DataStream.ReadLE"`. A test name must
   not equal the name of a function in the package.
+- A test that takes minutes with `--guard` has `@tag("slow")`. `check.sh` runs these without the guard, and `check.sh full` also with it.
 - `gemrb.testkit` has `fixture_path`, which is relative to the repository root, and the hashes
   for bytes, pixels and PCM samples.
 - `blood/e2e/` holds the tests that run the C++ side. CTest runs the trace tests when

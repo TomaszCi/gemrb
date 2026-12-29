@@ -1,0 +1,459 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+/// Questions about an area: who and what is at a place, and how the place is.
+namespace gemrb.world
+
+/// What somebody wants to do with an actor. One of the first ones, and any of the bits.
+pub const GA_DEFAULT: u32 = 0
+pub const GA_TALK: u32 = 1
+pub const GA_ATTACK: u32 = 2
+pub const GA_SPELL: u32 = 3
+pub const GA_DEFEND: u32 = 4
+pub const GA_PICK: u32 = 5
+pub const GA_ACTION: u32 = 15
+pub const GA_SELECT: u32 = 16
+pub const GA_NO_DEAD: u32 = 32
+pub const GA_NO_HIDDEN: u32 = 128
+pub const GA_NO_ALLY: u32 = 256
+pub const GA_NO_ENEMY: u32 = 512
+pub const GA_NO_NEUTRAL: u32 = 1024
+pub const GA_NO_SELF: u32 = 2048
+pub const GA_NO_LOS: u32 = 4096
+pub const GA_NO_UNSCHEDULED: u32 = 16384
+pub const GA_ONLY_BUMPABLE: u32 = 32768
+pub const GA_CAN_BUMP: u32 = 65536
+pub const GA_BIGBAD: u32 = 131072
+
+pub const IE_CONTAINER_PILE: u16 = 4
+
+// flags of regions
+pub const TRAP_SILENT: u32 = 128
+const TRAP_DETECTABLE: u32 = 8
+const TRAP_DEACTIVATED: u32 = 256
+
+/// The bit of `trapped` of a portal of PST that is open.
+const PORTAL_CURSOR: u16 = 1
+
+/// SS_SANCTUARY
+const SANCTUARY: u32 = 20
+
+/// SPAWN_RANGE
+const ENEMY_DISTANCE: u32 = 400
+
+/// AF_DREAM
+const DREAM: u32 = 8
+
+// the parts of the area that wall groups are about
+const GROUP_WIDTH: i32 = 640
+const GROUP_HEIGHT: i32 = 480
+
+@derive(Copy, Eq, Show)
+pub enum Edge { North, West, South, East }
+
+/// Whether a schedule has the bit of the hour.
+fn is_hour_of(schedule: u32, time: u32) -> bool { (schedule >> schedule_hour(time)) & 1 != 0 }
+
+fn Actor.stat(actor: Actor, stat: u32) -> u32 { actor.modified[stat.to_u64()] }
+
+/// Actor::Schedule for those who can be seen. Unlike GA_NO_UNSCHEDULED, it also counts for the party.
+priv fn Actor.is_present(actor: Actor, time: u32) -> bool { actor.core.flags & IF_VISIBLE != 0 && is_hour_of(actor.schedule, time) }
+
+/// ValidTarget. False if the actor is gone.
+pub fn World.is_valid_target(world: World, id: ActorId, flags: u32, asking: Option<ActorId> = .None) -> bool {
+    if world.actor(id) is .Some(actor) { world.is_target(actor, flags, asking) } else { false }
+}
+
+fn World.is_target(world: World, actor: Actor, flags: u32, asking: Option<ActorId>) -> bool {
+    let allegiance = actor.stat(gemrb.ie.IE_EA)
+    let state = actor.stat(gemrb.ie.IE_STATE_ID)
+    let in_party = actor.party_slot != 0
+    if flags & GA_NO_SELF != 0 && asking == .Some(ActorId { id: actor.core.id }) { return false }
+    if flags & GA_NO_UNSCHEDULED != 0 && !actor.is_scheduled(schedule_hour(world.game.time)) { return false }
+    if flags & GA_NO_HIDDEN != 0 && world.is_hidden_from(actor, asking) { return false }
+    if flags & GA_NO_ALLY != 0 && (in_party || allegiance <= gemrb.ie.EA_GOODCUTOFF) { return false }
+    if flags & GA_NO_ENEMY != 0 && !in_party && allegiance >= gemrb.ie.EA_EVILCUTOFF { return false }
+    if flags & GA_NO_NEUTRAL != 0 && allegiance > gemrb.ie.EA_GOODCUTOFF && allegiance < gemrb.ie.EA_EVILCUTOFF { return false }
+    match flags & GA_ACTION {
+        GA_PICK => { if state & gemrb.ie.STATE_CANTSTEAL != 0 { return false } }
+        GA_TALK => {
+            // circles of size 0 are bats and birds
+            if state & (gemrb.ie.STATE_CANTLISTEN ^ gemrb.ie.STATE_SLEEP) != 0 || allegiance >= gemrb.ie.EA_EVILCUTOFF || actor.motion.circle_size == 0 { return false }
+        }
+        _ => {}
+    }
+    if flags & GA_NO_DEAD != 0 && actor.is_dead() { return false }
+    if flags & GA_SELECT != 0 && !world.is_selectable(actor) { return false }
+    let fighting = world.game.combat_counter != 0
+    if flags & GA_ONLY_BUMPABLE != 0 && !actor.is_bumpable(fighting) { return false }
+    if flags & GA_CAN_BUMP != 0 && (fighting || (allegiance > gemrb.ie.EA_CONTROLLABLE && actor.stat(gemrb.ie.IE_NPCBUMP) == 0)) { return false }
+    flags & GA_BIGBAD == 0 || is_big_animation(actor.stat(gemrb.ie.IE_ANIMATION_ID))
+}
+
+/// A part of the numbers 0x1200 to 0x12FF and 0x1400 to 0x1FFF.
+priv fn is_big_animation(id: u32) -> bool {
+    (id >= 0x1200 && id < 0x1300 || id >= 0x1400 && id < 0x2000) && id & 0xf00 == 0x200 && id & 0xf < 9
+}
+
+/// IsInvisibleTo with its default flags.
+priv fn World.is_hidden_from(world: World, actor: Actor, asking: Option<ActorId>) -> bool {
+    if world.rules.has(gemrb.ie.GFFlags.RULES_3ED) && (actor.stat(gemrb.ie.IE_MC_FLAGS) & gemrb.ie.MC_SEENPARTY != 0 || world.control.dialog_flags & DF_IN_DIALOG != 0) {
+        return false
+    }
+    if actor.is_underground() { return true }
+    if asking is .Some(id) {
+        if world.actor(id) is .Some(other) { if other.stat(gemrb.ie.IE_SEEINVISIBLE) != 0 { return false } }
+    }
+    world.is_invisible(actor) || (!actor.spell_states.is_empty() && actor.spell_states[0] & (1u32 << SANCTUARY) != 0)
+}
+
+/// The state alone, `stateInvisible` of C++.
+fn World.is_invisible(world: World, actor: Actor) -> bool {
+    let invisible = if world.rules.has(gemrb.ie.GFFlags.PST_STATE_FLAGS) { gemrb.ie.STATE_PST_INVIS } else { gemrb.ie.STATE_INVISIBLE }
+    actor.stat(gemrb.ie.IE_STATE_ID) & invisible != 0
+}
+
+/// Immobile: held, or the time stands still.
+fn World.is_immobile(world: World, actor: Actor) -> bool {
+    let stopper = world.game.time_stopper
+    let time_stopped = stopper != 0 && stopper != actor.core.id && actor.stat(gemrb.ie.IE_DISABLETIMESTOP) == 0
+    actor.stat(gemrb.ie.IE_CASTERHOLD) != 0 || actor.stat(gemrb.ie.IE_HELD) != 0 || actor.stat(gemrb.ie.IE_STATE_ID) & gemrb.ie.STATE_STILL != 0 || time_stopped
+}
+
+/// GA_SELECT: the player can give orders.
+priv fn World.is_selectable(world: World, actor: Actor) -> bool {
+    let state = actor.stat(gemrb.ie.IE_STATE_ID)
+    if actor.core.unselectable_ticks != 0 || world.is_immobile(actor) || state & (gemrb.ie.STATE_MINDLESS ^ gemrb.ie.STATE_CHARMED) != 0 { return false }
+    // whom enemies have charmed obeys them
+    if state & gemrb.ie.STATE_CHARMED != 0 && actor.stat(gemrb.ie.IE_EA) == gemrb.ie.EA_CHARMEDPC { return false }
+    state & gemrb.ie.STATE_BERSERK == 0 || actor.stat(gemrb.ie.IE_CHECKFORBERSERK) == 0
+}
+
+/// IsOver: the point is in the circle of the actor.
+pub fn Actor.is_over(actor: Actor, p: gemrb.geom.Point) -> bool {
+    let middle = actor.core.position.to_tile().center()
+    let size = actor.motion.circle_size
+    if size >= 2 { return p.is_within_ellipse(size - 1, middle) }
+    let d = p.sub(middle)
+    d.x >= -8 && d.x < 8 && d.y >= -6 && d.y < 6
+}
+
+/// PersonalDistance: to the circle of the actor, not to its middle.
+fn Actor.distance_from(actor: Actor, p: gemrb.geom.Point) -> u32 {
+    let d = p.sub(actor.core.position)
+    let radius = (actor.motion.circle_size - 1) * 4
+    if radius < 4 { radius = 3 }
+    let distance = std.f64.sqrt(d.x.to_f64() * d.x.to_f64() + d.y.to_f64() * d.y.to_f64()) - (radius * 4).to_f64()
+    if distance < 0.0 { 0 } else { distance.to_u32() }
+}
+
+/// The actors of an area for whom the answer is true, in the order of the area.
+priv fn World.actors_who(world: World, area: AreaId, is_wanted: |Actor| -> bool) -> Vec<ActorId> {
+    let .Some(map) = world.area(area) else { return [] }
+    let found: Vec<ActorId> = []
+    for id in map.actors {
+        if world.actor(id) is .Some(actor) { if is_wanted(actor) { found.push(id) } }
+    }
+    found
+}
+
+/// `flags` are `GA_*`. `asking` is who wants to know, for GA_NO_SELF and GA_NO_HIDDEN.
+pub fn World.actor_at(world: World, area: AreaId, p: gemrb.geom.Point, flags: u32, asking: Option<ActorId> = .None) -> Option<ActorId> {
+    world.actors_who(area) { actor => actor.is_over(p) && world.is_target(actor, flags, asking) }.get_cloned(0)
+}
+
+/// GetActorInRadius: the radius is in pixels, and starts at the circle of the actor.
+pub fn World.actor_near(world: World, area: AreaId, p: gemrb.geom.Point, flags: u32, radius: u32, asking: Option<ActorId> = .None) -> Option<ActorId> {
+    world.actors_who(area) { actor => actor.distance_from(p) <= radius && world.is_target(actor, flags, asking) }.get_cloned(0)
+}
+
+/// GetAllActorsInRadius: the radius is in feet. Only actors in sight of the point, except with GA_NO_LOS.
+pub fn World.actors_near(world: World, area: AreaId, p: gemrb.geom.Point, flags: u32, radius: u32, asking: Option<ActorId> = .None) -> Vec<ActorId> {
+    let .Some(map) = world.area(area) else { return [] }
+    world.actors_who(area) { actor =>
+        is_within_feet(actor.core.position, p, radius.to_i32()) && world.is_target(actor, flags, asking) &&
+            (flags & GA_NO_LOS != 0 || map.terrain.can_see(actor.core.position, p))
+    }
+}
+
+/// GetActorsInRect: also those whose circle has the corner of the box, as a small box can be inside of it.
+pub fn World.actors_in(world: World, area: AreaId, box: gemrb.geom.Region, flags: u32) -> Vec<ActorId> {
+    world.actors_who(area) { actor => world.is_target(actor, flags, .None) && (box.contains(actor.core.position) || actor.is_over(box.origin())) }
+}
+
+/// Those who are saved with the area, not with the party.
+pub fn World.unkept_actors(world: World, area: AreaId) -> Vec<ActorId> { world.actors_who(area) { actor => !actor.is_kept() } }
+
+/// The one who came last, as several can have the name.
+pub fn World.last_actor_named(world: World, area: AreaId, name: gemrb.strings.VarName, flags: u32) -> Option<ActorId> {
+    let found = world.actors_who(area) { actor => actor.core.name == name && world.is_target(actor, flags, .None) }
+    if found.is_empty() { .None } else { .Some(found[found.len() - 1]) }
+}
+
+pub fn World.actor_named(world: World, area: AreaId, name: gemrb.strings.VarName) -> Option<ActorId> {
+    world.actors_who(area) { actor => actor.core.name == name }.get_cloned(0)
+}
+
+/// The first actor whose name begins with that of the file.
+pub fn World.actor_of_resource(world: World, area: AreaId, name: gemrb.strings.ResRef) -> Option<ActorId> {
+    let wanted = name.to_bytes()
+    world.actors_who(area) { actor =>
+        let own = actor.core.name.to_bytes()
+        own.len() >= wanted.len() && gemrb.strings.ResRef.from_bytes(own[..wanted.len()]) == name
+    }.get_cloned(0)
+}
+
+/// AnyEnemyNearPoint
+pub fn World.is_enemy_near(world: World, area: AreaId, p: gemrb.geom.Point) -> bool {
+    let enemies = world.actors_who(area) { actor =>
+        actor.is_present(world.game.time) && actor.core.flags & IF_STOPATTACK == 0 && actor.stat(gemrb.ie.IE_AVATARREMOVAL) == 0 &&
+            gemrb.geom.distance(actor.core.position, p) <= ENEMY_DISTANCE && actor.stat(gemrb.ie.IE_EA) > gemrb.ie.EA_EVILCUTOFF
+    }
+    !enemies.is_empty()
+}
+
+/// AnyPCSeesEnemy
+pub fn World.is_enemy_seen(world: World, area: AreaId) -> bool {
+    let .Some(map) = world.area(area) else { return false }
+    let enemies = world.actors_who(area) { actor =>
+        actor.stat(gemrb.ie.IE_EA) >= gemrb.ie.EA_EVILCUTOFF && map.is_visible(actor.core.position) && actor.is_present(world.game.time)
+    }
+    !enemies.is_empty()
+}
+
+priv fn Trapped.is_over(trap: Trapped, p: gemrb.geom.Point) -> bool { if trap.outline is .Some(outline) { outline.contains(p) } else { false } }
+
+/// GetScriptable: an actor, else a door, container or region with an outline there, whatever its flags are.
+pub fn World.object_at(world: World, area: AreaId, p: gemrb.geom.Point, flags: u32, asking: Option<ActorId> = .None) -> Option<ScriptableRef> {
+    if world.actor_at(area, p, flags, asking) is .Some(id) { return .Some(.Actor(id)) }
+    let .Some(map) = world.area(area) else { return .None }
+    for door in map.doors { if door.trap.is_over(p) { return .Some(.Door(DoorId { area, id: door.core.id })) } }
+    for container in map.containers { if container.trap.is_over(p) { return .Some(.Container(ContainerId { area, id: container.core.id })) } }
+    for entry in map.regions { if entry.trap.is_over(p) { return .Some(.Region(RegionId { area, id: entry.core.id })) } }
+    .None
+}
+
+/// GetScriptablesInRect: doors, containers and regions, but no actors. The radius is in feet.
+pub fn World.objects_near(world: World, area: AreaId, p: gemrb.geom.Point, radius: u32) -> Vec<ScriptableRef> {
+    let .Some(map) = world.area(area) else { return [] }
+    let reach = radius.to_i32() * 16
+    let box = gemrb.geom.Region.new(p.x, p.y, 0, 0)
+    box.expand_sides(reach)
+    box.y += reach / 4
+    box.h -= reach / 2
+    let found: Vec<ScriptableRef> = []
+    // also for a shut door, C++ takes the box of the open one
+    for door in map.doors { if door.core.box.intersects(box) { found.push(.Door(DoorId { area, id: door.core.id })) } }
+    for container in map.containers { if container.core.box.intersects(box) { found.push(.Container(ContainerId { area, id: container.core.id })) } }
+    for entry in map.regions { if entry.core.box.intersects(box) { found.push(.Region(RegionId { area, id: entry.core.id })) } }
+    found
+}
+
+/// GetScriptableByDialog
+pub fn World.object_with_dialog(world: World, area: AreaId, dialog: gemrb.strings.ResRef) -> Option<ScriptableRef> {
+    let actors = world.actors_who(area) { actor => actor.core.dialog == dialog }
+    if !actors.is_empty() { return .Some(.Actor(actors[0])) }
+    if !world.rules.has(gemrb.ie.GFFlags.INFOPOINT_DIALOGS) { return .None }
+    let .Some(map) = world.area(area) else { return .None }
+    for entry in map.regions { if entry.core.dialog == dialog { return .Some(.Region(RegionId { area, id: entry.core.id })) } }
+    for door in map.doors { if door.core.dialog == dialog { return .Some(.Door(DoorId { area, id: door.core.id })) } }
+    .None
+}
+
+priv fn World.first_door(world: World, area: AreaId, is_wanted: |Door| -> bool) -> Option<DoorId> {
+    let .Some(map) = world.area(area) else { return .None }
+    for door in map.doors { if is_wanted(door) { return .Some(DoorId { area, id: door.core.id }) } }
+    .None
+}
+
+/// Not for hidden doors.
+pub fn World.door_at(world: World, area: AreaId, p: gemrb.geom.Point) -> Option<DoorId> {
+    world.first_door(area) { door =>
+        let is_open = door.flags & DOOR_OPEN != 0
+        let outline = if is_open { door.open_outline.clone() } else { door.closed_outline.clone() }
+        let covers = if outline is .Some(polygon) { polygon.contains(p) } else if is_open { door.core.box.contains(p) } else { door.closed_box.contains(p) }
+        door.flags & DOOR_HIDDEN == 0 && covers
+    }
+}
+
+pub fn World.door_named(world: World, area: AreaId, name: gemrb.strings.VarName) -> Option<DoorId> {
+    world.first_door(area) { door => door.core.name == name }
+}
+
+/// The door that actors open from this point.
+pub fn World.door_opened_from(world: World, area: AreaId, p: gemrb.geom.Point) -> Option<DoorId> {
+    world.first_door(area) { door => door.open_points[0] == p || door.open_points[1] == p }
+}
+
+/// Only those who ask for piles find an empty one.
+priv fn Container.is_kind(container: Container, kind: Option<u16>) -> bool {
+    if kind is .Some(wanted) { return container.kind == wanted }
+    container.kind != IE_CONTAINER_PILE || !container.inventory.slots.is_empty()
+}
+
+pub fn World.container_at(world: World, area: AreaId, p: gemrb.geom.Point, kind: Option<u16> = .None) -> Option<ContainerId> {
+    let .Some(map) = world.area(area) else { return .None }
+    for container in map.containers {
+        // piles have no outline
+        let covers = container.core.box.contains(p) && (container.kind == IE_CONTAINER_PILE || container.trap.is_over(p))
+        if covers && container.is_kind(kind) { return .Some(ContainerId { area, id: container.core.id }) }
+    }
+    .None
+}
+
+/// GetContainerByPosition: exactly at this point.
+pub fn World.container_placed_at(world: World, area: AreaId, p: gemrb.geom.Point, kind: Option<u16> = .None) -> Option<ContainerId> {
+    let .Some(map) = world.area(area) else { return .None }
+    for container in map.containers {
+        if container.core.position == p && container.is_kind(kind) { return .Some(ContainerId { area, id: container.core.id }) }
+    }
+    .None
+}
+
+/// The region that the player can use there. `skip_silent`: not those that show nothing.
+pub fn World.region_at(world: World, area: AreaId, p: gemrb.geom.Point, skip_silent: bool) -> Option<RegionId> {
+    let .Some(map) = world.area(area) else { return .None }
+    let is_pst = world.rules.has(gemrb.ie.GFFlags.REVERSE_DOOR)
+    for entry in map.regions {
+        let trap = entry.trap
+        if entry.flags & (INFO_DOOR | TRAP_DEACTIVATED) != 0 || entry.core.flags & IF_ACTIVE == 0 || (skip_silent && entry.flags & TRAP_SILENT != 0) { continue }
+        let is_seen = trap.trapped != 0 && trap.detected != 0 && entry.flags & TRAP_DETECTABLE != 0 && !entry.core.scripts[0].is_empty()
+        if entry.kind == .Trap && !is_seen { continue }
+        let is_portal = is_pst && entry.kind == .Travel && trap.cursor == gemrb.ie.IE_CURSOR_PORTAL
+        if is_portal && trap.trapped & PORTAL_CURSOR == 0 { continue }
+        let covers = if trap.outline is .Some(outline) { outline.contains(p) } else { entry.core.box.contains(p) }
+        if covers { return .Some(RegionId { area, id: entry.core.id }) }
+    }
+    .None
+}
+
+/// GetGlobalTint, whose colors are of the area that the player sees.
+priv fn World.global_tint(world: World) -> (i32, i32, i32) {
+    let none = (0i32, 0i32, 0i32)
+    let .Some(current) = world.game.current else { return none }
+    let .Some(area) = world.area(current) else { return none }
+    if area.flags & DREAM != 0 { return (0xf0, 0xe0, 0xd0) }
+    let has_night = area.kind & (AT_OUTDOOR | AT_DAYNIGHT | AT_EXTENDED_NIGHT) == AT_OUTDOOR | AT_DAYNIGHT ||
+        (area.kind & AT_PST_DAYNIGHT != 0 && world.rules.has(gemrb.ie.GFFlags.PST_STATE_FLAGS))
+    let hour = hour_of(world.game.time)
+    if !has_night || (hour >= 4 && hour <= 20) { return none }
+    if hour < 2 || hour > 22 { (0x80, 0x80, 0xe0) } else { (0xe0, 0x80, 0x80) }
+}
+
+/// Below 0 it wraps around, as in C++.
+pub fn World.light_level(world: World, area: AreaId, p: gemrb.geom.Point) -> u32 {
+    let .Some(map) = world.area(area) else { return 0 }
+    let color = map.light_at(p)
+    let (r, g, b) = world.global_tint()
+    to_bits(((color.r.to_i32() - r) * 114 + (color.g.to_i32() - g) * 587 + (color.b.to_i32() - b) * 299) / 2550)
+}
+
+/// ResolveTerrainSound: the sound of steps for the material there. The only group is SOUND, a row of terrain.2da.
+pub fn World.terrain_sound(mut world: World, area: AreaId, group: gemrb.strings.ResRef, p: gemrb.geom.Point) -> gemrb.strings.ResRef needs {
+    std.Log
+    gemrb.res.Resources
+} {
+    let none = gemrb.strings.ResRef.new("")
+    if group != gemrb.strings.ResRef.new("SOUND") { return none }
+    let .Some(map) = world.area(area) else { return none }
+    let material = map.terrain.material_at(p.to_tile())
+    let .Some(table) = world.tables.load("terrain") else { return none }
+    let .Some(row) = table.row_index("SOUND") else { return none }
+    gemrb.strings.ResRef.new(table.field(row, material.to_u64()))
+}
+
+/// In pixels.
+pub fn Area.size(area: Area) -> gemrb.geom.Size { area.map_size }
+
+pub fn Area.fill_explored(mut area: Area, explored: bool) { area.explored = Vec.filled(area.explored.len(), if explored { 0xff } else { 0 }) }
+
+pub fn Area.is_explored(area: Area, p: gemrb.geom.Point) -> bool { is_uncovered(area.explored, area.fog_cell(p)) }
+
+pub fn Area.is_visible(area: Area, p: gemrb.geom.Point) -> bool { is_uncovered(area.visible, area.fog_cell(p)) }
+
+/// Outside of the area is always fog.
+priv fn is_uncovered(bits: [u8], cell: Option<u64>) -> bool { if cell is .Some(i) { bits[i / 8] & (1u8 << (i % 8).to_u8()) != 0 } else { false } }
+
+/// GetBlocked: PathMapFlags.
+pub fn Area.search_at(area: Area, p: gemrb.geom.Point) -> u8 { area.terrain.blocked(p.to_tile()) }
+
+/// From -7 to 7.
+pub fn Area.height_at(area: Area, p: gemrb.geom.Point) -> i32 { area.terrain.elevation_at(p.to_tile()) }
+
+/// Black in an area without a light map.
+pub fn Area.light_at(area: Area, p: gemrb.geom.Point) -> gemrb.image.Color {
+    area.terrain.colors.get(area.terrain.light_at(p.to_tile()).to_u64()) ?? gemrb.image.Color { r: 0, g: 0, b: 0, a: 0 }
+}
+
+/// GetCursor: one of `gemrb.ie.IE_CURSOR_*`.
+pub fn Area.cursor_at(area: Area, p: gemrb.geom.Point) -> i32 {
+    if !area.is_explored(p) { return gemrb.ie.IE_CURSOR_INVALID }
+    match area.search_at(p) & (PathMapFlags.PASSABLE | PathMapFlags.TRAVEL) {
+        0 => gemrb.ie.IE_CURSOR_BLOCKED.to_i32(),
+        1 => gemrb.ie.IE_CURSOR_WALK.to_i32(),
+        _ => gemrb.ie.IE_CURSOR_TRAVEL.to_i32(),
+    }
+}
+
+/// WhichEdge: the side of the area that a tile for travel is nearest to.
+pub fn Area.edge_at(area: Area, p: gemrb.geom.Point) -> Option<Edge> {
+    if area.search_at(p) & PathMapFlags.TRAVEL == 0 { return .None }
+    let size = area.terrain.size
+    let x = p.to_tile().x * size.h
+    let y = p.to_tile().y * size.w
+    let half = size.w * size.h
+    .Some(if x > y { if x + y < half { .North } else { .East } } else { if x + y > half { .South } else { .West } })
+}
+
+/// `box`: what is drawn of the object at the point.
+pub fn Area.is_behind_wall(area: Area, p: gemrb.geom.Point, box: gemrb.geom.Region) -> bool { !area.walls_around(box, p).0.is_empty() }
+
+/// WallsIntersectingRegion: the walls in front of the point and those behind it. A wall is there once for each group.
+fn Area.walls_around(area: Area, box: gemrb.geom.Region, p: gemrb.geom.Point) -> (Vec<u64>, Vec<u64>) {
+    let part = box
+    if part.x < 0 {
+        part.w += part.x
+        part.x = 0
+    }
+    if part.y < 0 {
+        part.h += part.y
+        part.y = 0
+    }
+    let end = part.maximum()
+    let columns = divided_up(area.map_size.w, GROUP_WIDTH)
+    let last_row = std.num.min(divided_up(area.map_size.h, GROUP_HEIGHT), divided_up(end.y, GROUP_HEIGHT))
+    let last_column = std.num.min(columns, divided_up(end.x, GROUP_WIDTH))
+    let front: Vec<u64> = []
+    let back: Vec<u64> = []
+    for y in part.y / GROUP_HEIGHT..last_row {
+        for x in part.x / GROUP_WIDTH..last_column {
+            let .Some(group) = area.wall_groups.get_view((y * columns + x).to_u64()) else { continue }
+            for i in 0..group.len() {
+                let index = group[i]
+                let wall = area.walls[index]
+                if wall.flags & gemrb.geom.WALL_DISABLED != 0 || !part.intersects(wall.polygon.bounds()) { continue }
+                if wall.is_behind(p) { front.push(index) } else { back.push(index) }
+            }
+        }
+    }
+    (front, back)
+}
+
+priv fn divided_up(a: i32, b: i32) -> i32 { (a + b - 1) / b }
+
+/// The last note that is nearer than the radius.
+pub fn Area.note_at(area: Area, p: gemrb.geom.Point, radius: u32) -> Option<view gemrb.formats.AreaNote> {
+    let i = area.notes.len()
+    while i > 0 {
+        i -= 1
+        if gemrb.geom.distance(p, area.notes[i].position) < radius { return area.notes.get_view(i) }
+    }
+    .None
+}
+
+/// Takes the place of a note at the same point that can be changed.
+pub fn Area.add_note(mut area: Area, move note: gemrb.formats.AreaNote) {
+    if (area.notes.find_index { old => old.read_only == 0 && old.position == note.position }) is .Some(i) { let _ = area.notes.try_remove(i) }
+    area.notes.push(note)
+}

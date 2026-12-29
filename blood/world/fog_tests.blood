@@ -1,0 +1,314 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace gemrb.world
+
+/// The creatures of the demo, which `Creatures.Files` loads.
+@derive(Copy, Eq)
+enum Creature { Protagon, Rabbit, Riddler }
+
+/// CreatureOf of WorldVectors.h: the creatures of the demo have too few slots for IWD2 and PST. In their place comes the character of
+/// the formats without its items and effects, and with some stats of the one of the demo.
+priv fn creature_of(mut world: World, game: str, name: str) -> Option<ActorId> needs { GuiRules, Effects, std.Log, gemrb.res.Resources, Creatures } {
+    let found = gemrb.res.Resources.find(game, gemrb.res.ResType.Chr.format(), false)
+    let .Some(file) = move found else { return .None }
+    defer gemrb.res.Resource.close(move file)
+    let data = gemrb.formats.read_character(file.reader()) catch { gemrb.formats.BadFormat { .. } => return .None }
+    // C++ draws no colors there, see the test of the characters
+    data.creature.colors = Vec.filled(7, 0)
+    let id = world.load_character(data)
+    // it is made only for its stats
+    let .Some(model) = Creatures.create(mut world, resource(name)) else { return .None }
+    let .Some(other) = world.actor(model) else { return .None }
+    let stats = other.base.clone()
+    let _ = world.modify_actor(id) { mut a =>
+        a.effects = EffectList {}
+        for slot in mut a.inventory.slots { slot = .None }
+        a.core.name = variable(name)
+        a.modify_personal() { mut p =>
+            for i in 0u64..8 { p.extra_settings[i] = 0 }
+            p.extra_settings[3] = 2
+            p.extra_settings[4] = 3
+        }
+        a.base = Vec.filled(256, 0)
+        for stat in [0u64, 1, 36, 40, 41, 38, 39, 42, 251, 252, 46, 234, 35, 231, 7, 2, 8, 44, 232, 34] { a.base[stat] = stats[stat] }
+        if game == "iwd2" {
+            a.base[gemrb.ie.IE_CLASS.to_u64()] = 5
+            a.base[gemrb.ie.IE_LEVELFIGHTER.to_u64()] = 1
+            a.base[gemrb.ie.IE_CLASSLEVELSUM.to_u64()] = 1
+        }
+        let (armor, to_hit) = (a.base[2].to_i64(), a.base[7].to_i64())
+        a.armor_class = ArmorClass { natural: armor.to_i32(), total: armor.to_i32() }
+        a.to_hit = ToHit { base: to_hit.to_i32(), total: to_hit.to_i32() }
+    }
+    let _ = world.remove_actor(model)
+    world.change_base(id, gemrb.ie.IE_ANIMATION_ID, stats[gemrb.ie.IE_ANIMATION_ID.to_u64()])
+    let _ = world.modify_actor(id) { mut a => a.modified = a.base.clone() }
+    .Some(id)
+}
+
+/// The creature in no area, without scripts.
+fn new_creature(mut world: World, kind: Creature) -> ActorId needs { GuiRules, Effects, std.Log, gemrb.res.Resources, Creatures } fails { NotFound } {
+    let name = match kind { .Protagon => "protagon", .Rabbit => "rabbit", .Riddler => "riddler" }
+    let made = if world.rules.has(gemrb.ie.GFFlags.RULES_3ED) { creature_of(mut world, "iwd2", name) }
+        else if world.rules.has(gemrb.ie.GFFlags.PST_STATE_FLAGS) { creature_of(mut world, "pst", name) }
+        else { Creatures.create(mut world, resource(name)) }
+    let id = made.get()?
+    let _ = world.modify_actor(id) { mut a => a.core.scripts = [resource(""); 8] }
+    id
+}
+
+/// AddCreature of WorldVectors.h: a new creature without scripts enters the area.
+fn put_creature(mut world: World, area: AreaId, kind: Creature, place: gemrb.geom.Point) -> ActorId needs {
+    std.Log, gemrb.res.Resources, Creatures, Effects, GuiRules
+} fails { NotFound } {
+    let id = new_creature(mut world, kind)?
+    world.enter_area(id, area)
+    world.set_position(id, place, false)
+    world.refresh_effects(id)
+    id
+}
+
+/// A creature made by hand, for the scenes without files, whose worlds have no rules and no tables.
+fn put_stand_in(mut world: World, area: AreaId, kind: Creature, place: gemrb.geom.Point) -> ActorId fails { NotFound } {
+    let id = world.add_actor()
+    world.move_actor(id, .Some(area))?
+    let (animation, size, allegiance, name, dialog) = match kind {
+        .Protagon => (0xc800u32, 2i32, gemrb.ie.EA_PC, "PROTAGON", ""),
+        .Rabbit => (0xd000u32, 1i32, gemrb.ie.EA_NEUTRAL, "", ""),
+        .Riddler => (0xc800u32, 2i32, gemrb.ie.EA_NEUTRAL, "RIDDLER", "RIDDLER"),
+    }
+    let _ = world.modify_actor(id) { mut a =>
+        a.core.name = variable(name)
+        a.core.dialog = resource(dialog)
+        a.core.position = place
+        a.motion.circle_size = size
+        a.schedule = 0xFFFFFFFF
+        for (stat, value) in [(gemrb.ie.IE_ANIMATION_ID, animation), (gemrb.ie.IE_EA, allegiance)] {
+            a.base[stat.to_u64()] = value
+            a.modified[stat.to_u64()] = value
+        }
+    }
+    for entry in mut world.areas {
+        if entry.core.id == area.id { entry.terrain.paint(place.to_tile(), size, if kind == .Protagon { PathMapFlags.PC } else { PathMapFlags.NPC }) }
+    }
+    id
+}
+
+/// StartEngine of WorldVectors.h takes the actors out of the areas of the demo, so in the other games their numbers go to those who come next.
+/// Only the folders of `game_files` have the creatures of the formats.
+fn leave_empty(mut world: World, area: AreaId) needs { std.Log, gemrb.res.Resources } {
+    let found = gemrb.res.Resources.find("bg1", gemrb.res.ResType.Cre.format(), true)
+    let .Some(file) = move found else { return }
+    gemrb.res.Resource.close(move file)
+    let actors: Vec<ActorId> = if world.area(area) is .Some(a) { a.actors.clone() } else { [] }
+    for id in actors {
+        let _ = world.remove_actor(id)
+        world.next_id -= 1
+    }
+}
+
+/// DemoArea of WorldVectors.h: an area and its actors, all without scripts and effects.
+fn demo_area(mut world: World, name: str) -> AreaId needs { std.Log, gemrb.res.Resources, Creatures, Effects, GuiRules } fails { AreaError, NotFound } {
+    let id = world.load_area(resource(name))?
+    leave_empty(mut world, id)
+    world.game.current = .Some(id)
+    let index = world.areas.len() - 1
+    for entry in mut world.areas[index].regions { entry.core.scripts = [resource(""); 8] }
+    for actor in world.areas[index].actors.clone() {
+        let _ = world.modify_actor(actor) { mut a =>
+            a.core.scripts = [resource(""); 8]
+            a.effects = EffectList {}
+        }
+    }
+    let _ = world.take_events()
+    id
+}
+
+/// The bits of a bitmap that are set.
+priv fn count(bits: [u8]) -> u64 {
+    let total: u64 = 0
+    for byte in bits { for i in 0u8..8 { if byte & (1 << i) != 0 { total += 1 } } }
+    total
+}
+
+test "T578 exploring" {
+    provide { std.sys.Host } {
+        gemrb.testkit.world.with_demo_game() { mut _world, files =>
+            provide { gemrb.res.Live(files), std.Log.Null, Effects.Off, GuiRules.Off, Creatures.Files } {
+                let world = new_world(1)
+                let id = demo_area(mut world, "ar0100")?
+                world.areas[0].fill_explored(false)
+                let lines: Vec<str> = []
+                let inputs = gemrb.testkit.Inputs.new(578)
+                for n in 0..60 {
+                    let kind = inputs.pick(0, 3)
+                    let answer = false
+                    if kind < 2 {
+                        let x = inputs.pick(0, 99)
+                        let y = inputs.pick(0, 95)
+                        let range = inputs.pick(0, 40)
+                        let sight = inputs.pick(0, 1) != 0
+                        let tile = gemrb.geom.Tile { x, y }
+                        answer = if kind == 1 { world.explore_tile(id, tile.origin(), sight) } else { world.explore(id, tile, range, sight) }
+                    } else if kind == 2 {
+                        let x = inputs.pick(0, 1599)
+                        let y = inputs.pick(0, 1151)
+                        let who = put_creature(mut world, id, .Protagon, at(x, y))?
+                        let range = inputs.pick(0, 30).to_u32()
+                        let state: u32 = [0u32, gemrb.ie.STATE_BLIND, gemrb.ie.STATE_SLEEP][inputs.pick(0, 2).to_u64()]
+                        let explores = inputs.pick(0, 1).to_u32()
+                        assert world.modify_actor(who) { mut a =>
+                            a.modified[gemrb.ie.IE_VISUALRANGE.to_u64()] = range
+                            a.modified[gemrb.ie.IE_STATE_ID.to_u64()] = state
+                            a.modified[gemrb.ie.IE_EXPLORE.to_u64()] = explores
+                        }
+                        world.update_fog(id)
+                    } else {
+                        let door = world.areas[0].doors[inputs.pick(0, world.areas[0].doors.len().to_i32() - 1).to_u64()]
+                        let (number, open) = (door.core.id, door.open)
+                        world.place_door(DoorId { area: id, id: number }, !open)
+                        world.update_fog(id)
+                    }
+                    let seen: Vec<str> = []
+                    for actor in world.areas[0].actors {
+                        let .Some(who) = world.actor(actor) else { fail NotFound {} }
+                        if world.areas[0].is_visible(who.core.position) { seen.push(id_text(actor.id)) }
+                    }
+                    let events: u32 = 0
+                    for event in world.take_events() { if event is .Refresh(bits) { events |= bits } }
+                    let tail = if events == 0 { "" } else { " | flags ${hex_text(events)}" }
+                    let area = world.areas[0]
+                    lines.push("$n $kind ${bit(answer)} ${hash_text(area.explored)} ${hash_text(area.visible)} ${list_or_dash(seen, ",")}$tail")
+                }
+                // the script that C++ runs for a new creature is not about the fog
+                let want = [line[0..line.find(" | gui ") ?? line.len()].clone() for line in gemrb.testkit.section_lines("world.txt", "exploring")? if !line.starts_with("#")]
+                assert lines == want
+            }
+        }?
+    }
+}
+
+test "T578 tiles of the fog" {
+    provide { std.sys.Host } {
+        gemrb.testkit.world.with_demo_game() { mut _world, files =>
+            provide { gemrb.res.Live(files), std.Log.Null, Effects.Off, GuiRules.Off, Creatures.Files } {
+                let world = new_world(1)
+                let id = demo_area(mut world, "ar0100")?
+                // 51 by 37 tiles of 32 pixels, in rows without gaps
+                assert world.explore_tile(id, at(64, 32), false)
+                assert count(world.areas[0].explored) == 1 && world.areas[0].explored[6] == 1 << 5
+                assert world.areas[0].is_explored(at(64, 32)) && world.areas[0].is_explored(at(95, 63)) && !world.areas[0].is_explored(at(96, 32))
+                assert world.areas[0].is_visible(at(64, 32))
+
+                // only explored, not visible
+                assert world.explore_tile(id, at(0, 0), true)
+                assert world.areas[0].is_explored(at(0, 0)) && !world.areas[0].is_visible(at(0, 0))
+
+                // the last tile, and those behind it
+                assert world.explore_tile(id, at(1600, 1152), false) && !world.explore_tile(id, at(1632, 0), false) && !world.explore_tile(id, at(0, 1184), false)
+                assert !world.areas[0].is_visible(at(1632, 0)) && !world.areas[0].is_explored(at(-40, 0))
+
+                world.areas[0].fill_explored(true)
+                assert world.areas[0].explored == Vec.filled(236, 0xffu8) && count(world.areas[0].visible) == 2
+                assert !world.areas[0].is_explored(at(-40, 0))
+
+                // nobody explores, so an update leaves nothing visible
+                world.update_fog(id)
+                assert count(world.areas[0].visible) == 0
+                // the blind see 2 tiles around themselves, and the dead nothing
+                let who = put_creature(mut world, id, .Protagon, at(1126, 601))?
+                let seen: Vec<u64> = []
+                for (range, state) in [(30u32, 0u32), (30, gemrb.ie.STATE_BLIND), (0, 0), (30, gemrb.ie.STATE_DEAD)] {
+                    assert world.modify_actor(who) { mut a =>
+                        a.modified[gemrb.ie.IE_VISUALRANGE.to_u64()] = range
+                        a.modified[gemrb.ie.IE_STATE_ID.to_u64()] = state
+                        a.modified[gemrb.ie.IE_EXPLORE.to_u64()] = 1
+                    }
+                    world.update_fog(id)
+                    seen.push(count(world.areas[0].visible))
+                }
+                assert seen[0] > seen[1] && seen[1] == seen[2] && seen[1] > 0 && seen[3] == 0
+            }
+        }?
+    }
+}
+
+/// By hand from ExploreMapChunk, on tiles that are all free, with a wall of one kind.
+test "T578 walls stop the view" {
+    provide { std.sys.Host } {
+        gemrb.testkit.world.with_demo_game() { mut _world, files =>
+            provide { gemrb.res.Live(files), std.Log.Null, Effects.Off, GuiRules.Off, Creatures.Files } {
+                let world = new_world(1)
+                let id = demo_area(mut world, "ar0100")?
+                let before = at(860, 486)
+                let behind = at(1100, 486)
+                // the kind of tile, the types outdoors and city, and whether what is behind is explored and visible
+                for (wall, kind, explored, visible) in [
+                    (PathMapFlags.PASSABLE, 1u16, true, true), (PathMapFlags.NO_SEE, 1, false, false), (PathMapFlags.SIDEWALL, 1, false, false),
+                    (PathMapFlags.DOOR_OPAQUE, 1, false, false), (PathMapFlags.DOOR_IMPASSABLE, 1, true, false), (PathMapFlags.DOOR_IMPASSABLE, 0, true, true),
+                    (PathMapFlags.DOOR_IMPASSABLE, 1 | 8, true, true),
+                ] {
+                    world.areas[0].terrain.search = Vec.filled(9600, PathMapFlags.PASSABLE)
+                    for y in 0i32..96 { for x in 60i32..63 { world.areas[0].terrain.set_flags(gemrb.geom.Tile { x, y }, wall) } }
+                    world.areas[0].kind = kind
+                    for by_sight in [true, false] {
+                        world.areas[0].fill_explored(false)
+                        world.areas[0].visible = Vec.filled(world.areas[0].visible.len(), 0)
+                        assert world.explore(id, gemrb.geom.Tile { x: 50, y: 40 }, 30, by_sight)
+                        let area = world.areas[0]
+                        assert area.is_explored(before) && area.is_visible(before)
+                        assert area.is_explored(behind) == (explored || !by_sight) && area.is_visible(behind) == (visible || !by_sight)
+                    }
+                }
+            }
+        }?
+    }
+}
+
+/// UpdateFog, InCutSceneMode and Scriptable::GetVisualRange.
+test "T578 what stays visible, and how far actors see" {
+    provide { std.sys.Host } {
+        gemrb.testkit.world.with_demo_game() { mut _world, files =>
+            provide { gemrb.res.Live(files), std.Log.Null, Effects.Off, GuiRules.Off, Creatures.Files } {
+                // bits of the screen and of the dialog, and whether the last place stays visible
+                for (screen, dialog, stays) in [(0u32, 0u32, false), (1 | 2, 2, false), (4, 0, true), (0, 1, true)] {
+                    let world = new_world(1)
+                    let id = demo_area(mut world, "ar0100")?
+                    let who = put_creature(mut world, id, .Protagon, at(1126, 601))?
+                    assert world.modify_actor(who) { mut a =>
+                        a.modified[gemrb.ie.IE_VISUALRANGE.to_u64()] = 5
+                        a.modified[gemrb.ie.IE_EXPLORE.to_u64()] = 1
+                    }
+                    world.update_fog(id)
+                    assert world.areas[0].is_visible(at(1126, 601))
+                    assert world.modify_actor(who) { mut a => a.core.position = at(300, 950) }
+                    world.control.screen_flags = screen
+                    world.control.dialog_flags = dialog
+                    world.update_fog(id)
+                    assert world.areas[0].is_visible(at(300, 950)) && world.areas[0].is_visible(at(1126, 601)) == stays
+                }
+
+                // in PST everybody sees 34 tiles, which are cut to 30, but not the blind
+                let world = new_world(1)
+                let id = demo_area(mut world, "ar0100")?
+                let who = put_creature(mut world, id, .Protagon, at(800, 576))?
+                world.areas[0].terrain.search = Vec.filled(9600, PathMapFlags.PASSABLE)
+                let seen: Vec<u64> = []
+                for (pst, range, state) in [(false, 30u32, 0u32), (false, 28, 0), (true, 5, 0), (true, 0, 0), (true, 30, gemrb.ie.STATE_BLIND), (false, 2, 0)] {
+                    set_feature(mut world, gemrb.ie.GFFlags.PST_STATE_FLAGS, pst)
+                    assert world.modify_actor(who) { mut a =>
+                        a.motion.circle_size = 0
+                        a.modified[gemrb.ie.IE_VISUALRANGE.to_u64()] = range
+                        a.modified[gemrb.ie.IE_STATE_ID.to_u64()] = state
+                        a.modified[gemrb.ie.IE_EXPLORE.to_u64()] = 1
+                    }
+                    world.update_fog(id)
+                    seen.push(count(world.areas[0].visible))
+                }
+                assert seen[0] > seen[1] && seen[2] == seen[0] && seen[3] == seen[0] && seen[4] == seen[5] && seen[5] < seen[1]
+            }
+        }?
+    }
+}

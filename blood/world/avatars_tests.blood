@@ -1,0 +1,165 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace gemrb.world
+
+const AVATARS: str = "2DA V1.0
+*
+ AT_1 AT_2 AT_3 AT_4 TYPE SPACE PALETTE SIZE
+0x300 C1 C2 C3 C4 300 2 BL WM
+0x100 A1 A1 A1 A1 13 0 0 *
+0x200 B1 B1 B1 B1 6 3 1 S
+0x200 B2 B2 B2 B2 6 3 1 S
+"
+
+/// Tables whose ranges are right.
+const BLOOD: str = "2DA V1.0\n*\n VALUE MIN MAX FLAGS\na 5 0x100 0x200 6"
+const SOUNDS: str = "2DA V1.0\n*\n RESREF MIN MAX RANGE\na WAL_1 0 0xffff 3"
+
+/// The avatars that these tables give.
+priv fn avatars_with(files: [(str, str)]) -> Vec<Avatar> needs { std.Log, std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let t = std.r#test.TempDir.with_prefix("gemrb")?
+    defer std.r#test.TempDir.close_quiet(move t)
+    let manager = files_in(t.path(), [(name.clone(), std.bytes.of_str(text)) for (name, text) in files])?
+    provide { gemrb.res.Live(manager) } {
+        let tables = gemrb.formats.Tables.new()
+        load_avatars(mut tables, gemrb.formats.load_ini("resdata", true))
+    }
+}
+
+test "T613 avatars without the optional tables" {
+    provide { std.sys.Host, std.Log.Null } {
+        let avatars = avatars_with([("avatars.2da", AVATARS)])?
+        assert [a.id for a in avatars] == [0x100, 0x200, 0x200, 0x300]
+        // rows with the same number keep their order
+        assert avatars[1].prefixes[0] == resource("B1") && avatars[2].prefixes[0] == resource("B2")
+        assert avatars[3].prefixes == [resource("C1"), resource("C2"), resource("C3"), resource("C4")]
+        assert [a.kind for a in avatars] == [13, 6, 6, 255]
+        assert [a.circle_size for a in avatars] == [0, 3, 3, 2]
+        assert [a.size for a in avatars] == [0, 'S', 'S', 'W']
+        assert avatars[3].palette == resource("BL")
+        for a in avatars {
+            assert a.blood_color == 0 && a.flags == 0 && a.walk_scale == 0 && a.run_scale == 0 && a.bestiary == -1
+            assert a.walk_sound.is_empty() && a.walk_sound_count == 0 && a.shadow.is_empty()
+            for i in 0u8..19 { assert a.stances[i.to_u64()] == i }
+        }
+    }
+}
+
+test "T613 avatars with each optional table" {
+    provide { std.sys.Host, std.Log.Null } {
+        let blood = "2DA V1.0\n*\n VALUE MIN MAX FLAGS\na -5 0x100 0x200 6\nb 9 0x300 0x200 1\nc 9 0 0x10000 1\nd 7 0x200 0x200 3\n"
+        let avatars = avatars_with([("avatars.2da", AVATARS), ("bloodclr.2da", blood.clone())])?
+        assert [(a.blood_color.to_i32(), a.flags) for a in avatars] == [(-5, 6), (7, 3), (7, 3), (0, 0)]
+
+        // the flags come on top of the others, for the first row with the number
+        let wings = "2DA V1.0\n0\n FLAGS\n0x200 0x1001\n0x201 4\n"
+        avatars = avatars_with([("avatars.2da", AVATARS), ("bloodclr.2da", blood), ("wingbuff.2da", wings)])?
+        assert [a.flags for a in avatars] == [6, 0x1003, 3, 0]
+
+        let sounds = "2DA V1.0\n*\n RESREF MIN MAX RANGE\na WAL_1 0x0 0xffff 300\nb * 0x200 0x200 5\nc WAL_2 0x300 0x100 5\nd WAL_2 0 0x10000 5\n"
+        avatars = avatars_with([("avatars.2da", AVATARS), ("walksnd.2da", sounds)])?
+        assert [res_text(a.walk_sound) for a in avatars] == ["WAL_1", "-", "-", "WAL_1"]
+        assert [a.walk_sound_count for a in avatars] == [255, 0, 0, 255]
+
+        let stances = "2DA V1.0\n*\n STANCE OVERRIDE\n0x200 11 13\n0x200 12 0\n0x300 19 1\n0x300 1 19\n0x250 2 3\n"
+        avatars = avatars_with([("avatars.2da", AVATARS), ("stances.2da", stances)])?
+        for row in 0u64..4 {
+            for i in 0u8..19 {
+                let to = if row == 1 && i == 11 { 13 } else if row == 1 && i == 12 { 0 } else { i }
+                assert avatars[row].stances[i.to_u64()] == to
+            }
+        }
+
+        avatars = avatars_with([("avatars.2da", AVATARS), ("shadows.2da", "2DA V1.0\n*\n SHADOW\n0x200 CSHD\n0x201 NONE\n")])?
+        assert [res_text(a.shadow) for a in avatars] == ["-", "CSHD", "-", "-"]
+
+        // the sections count the rows of the file
+        let ini = "[0]\nwalkscale=8\nrunscale=3.0\nbestiary=12\n[1]\nwalkscale=0\n[3]\nrunscale=0.5\n"
+        avatars = avatars_with([("avatars.2da", AVATARS), ("resdata.ini", ini)])?
+        assert [(a.walk_scale, a.run_scale, a.bestiary) for a in avatars] == [(0, 0, -1), (0, 0, -1), (0, 2000, -1), (125, 333, 12)]
+    }
+}
+
+test "T613 resdata.ini counts only in games that have it" {
+    provide { std.sys.Host, std.Log.Null } {
+        for (game, scale) in [("bg2", 0u32), ("pst", 125)] {
+            let t = std.r#test.TempDir.with_prefix("gemrb")?
+            defer std.r#test.TempDir.close_quiet(move t)
+            std.sys.Fs.write("${t.path()}/resdata.ini", std.bytes.of_str("[0]\nwalkscale=8\n"))?
+            let manager = game_files(game, t.path())?
+            provide { gemrb.res.Live(manager) } {
+                let tables = gemrb.formats.Tables.new()
+                assert Rules.load(mut tables).avatars[0].walk_scale == scale
+            }
+        }
+    }
+}
+
+test "T613 no avatars without avatars.2da" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture, gemrb.log.Stdout(.Error) } {
+            // D862: C++ ends the program
+            assert avatars_with([("bloodclr.2da", "2DA V1.0\n0\n VALUE MIN MAX FLAGS\na 1 0 0xffff 1\n")])?.is_empty()
+            assert std.sys.Stdio.Capture.stdout_text()?.contains("[CharAnimations/ERROR]: A critical animation file is missing!")
+        }
+    }
+}
+
+test "T613 the avatar of a number" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture, gemrb.log.Stdout(.Error) } {
+            for (game, one_byte) in [("bg2", false), ("pst", true)] {
+                let manager = game_files(game)?
+                provide { gemrb.res.Live(manager) } {
+                    let tables = gemrb.formats.Tables.new()
+                    let rules = Rules.load(mut tables)
+                    rules.avatars = [Avatar { id, prefixes: [resource("x"); 4] } for id in [0x10u32, 0x20, 0x20, 0x5000, 0x6020]]
+                    rules.avatars[2].kind = 1
+                    // the last row that is not above the number
+                    for (id, found) in [(0x10u32, 0x10u32), (0x1f, 0x10), (0x4fff, 0x20), (0x5015, 0x5000), (0xffffffff, 0x6020)] {
+                        assert rules.avatar(id).get()?.id == found
+                    }
+                    assert rules.avatar(0x20).get()?.kind == 1
+                    // games with short numbers know the families 0x6000 and 0xe000 by their last byte
+                    for id in [0x6021u32, 0xe021] { assert rules.avatar(id).get()?.id == if one_byte { 0x20 } else { 0x6020 } }
+                    assert rules.avatar(0xf021).get()?.id == 0x6020
+                    // D835: below the first row
+                    assert rules.avatar(0xf).is_none()
+                    assert rules.avatar(0x6005).is_none() == one_byte
+
+                    let before = std.sys.Stdio.Capture.stdout_text()?.len()
+                    assert CharacterAnimation.new(rules, 0x10, 0).is_some()
+                    assert std.sys.Stdio.Capture.stdout_text()?.len() == before
+                    assert CharacterAnimation.new(rules, 0xf, 0).is_none()
+                    assert std.sys.Stdio.Capture.stdout_text()?[before..].contains("[CharAnimations/ERROR]: Invalid or nonexistent avatar entry: ")
+                }
+            }
+        }
+    }
+}
+
+test "T613 the log of a wrong stance" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture, gemrb.log.Stdout(.Error) } {
+            let _ = avatars_with([("avatars.2da", AVATARS), ("bloodclr.2da", BLOOD), ("walksnd.2da", SOUNDS), ("stances.2da", "2DA V1.0\n*\n STANCE OVERRIDE\n0x300 19 1\n0x300 1 18\n")])?
+            let wrong = [line.clone() for line in std.sys.Stdio.Capture.stdout_text()?.lines() if line.contains("[CharAnimations/ERROR]: ")]
+            assert wrong == ["[CharAnimations/ERROR]: Invalid stances entry: 0x300 19 1"]
+        }
+    }
+}
+
+test "T613 the log names the table with a wrong range" {
+    provide { std.sys.Host } {
+        for (file, text) in [("bloodclr.2da", BLOOD), ("walksnd.2da", SOUNDS)] {
+            provide { std.sys.Stdio.Capture, gemrb.log.Stdout(.Error) } {
+                // one row is upside down, and one goes too far
+                let _ = avatars_with([("avatars.2da", AVATARS), (file.clone(), "$text\nup 1 0x300 0x100 5\nfar 1 0 0x10000 5\n")])?
+                let wrong = [line.clone() for line in std.sys.Stdio.Capture.stdout_text()?.lines() if line.contains("[CharAnimations/ERROR]: ")]
+                assert wrong.len() == 2
+                for line in wrong { assert line.contains(file) }
+            }
+        }
+    }
+}

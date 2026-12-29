@@ -1,0 +1,506 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace gemrb.world
+
+// The tests with a dot in their names are those of gemrb/tests/core/Test_PathFinder.cpp.
+// Size 0 stands for a question without an actor.
+
+fn sees_end(map: DrawnMap) -> bool fails { BadDrawing } { map.terrain.can_see_tile(map.start_point()?.to_tile(), map.end_point()?.to_tile()) }
+
+/// If actors are walls.
+fn walks_to_end(map: DrawnMap) -> bool fails { BadDrawing } { map.terrain.can_walk(map.start_point()?, map.end_point()?, true, 0) }
+
+/// If a wall is on the line between the tiles of start and end.
+fn tile_line_has_wall(map: DrawnMap) -> bool fails { BadDrawing } {
+    map.terrain.blocked_on_tile_line(map.start_point()?.to_tile(), map.end_point()?.to_tile(), false, 0) & PathMapFlags.SIDEWALL != 0
+}
+
+test "PathFinderTest.IsLineWalkableRespectsGeometry" {
+    assert is_line_walkable(PathMapFlags.PASSABLE, true)
+    assert is_line_walkable(PathMapFlags.PASSABLE, false)
+
+    assert !is_line_walkable(PathMapFlags.IMPASSABLE, true)
+    assert !is_line_walkable(PathMapFlags.IMPASSABLE, false)
+
+    assert !is_line_walkable(PathMapFlags.ACTOR, true)
+    assert is_line_walkable(PathMapFlags.ACTOR, false)
+    assert is_line_walkable(PathMapFlags.PC, false)
+    assert is_line_walkable(PathMapFlags.NPC, false)
+
+    assert !is_line_walkable(PathMapFlags.SIDEWALL, true)
+    assert !is_line_walkable(PathMapFlags.SIDEWALL, false)
+    assert !is_line_walkable(PathMapFlags.DOOR_IMPASSABLE, true)
+    assert !is_line_walkable(PathMapFlags.DOOR_IMPASSABLE, false)
+
+    // an actor next to a wall makes no hole in it
+    assert !is_line_walkable(PathMapFlags.SIDEWALL | PathMapFlags.ACTOR, false)
+    assert !is_line_walkable(PathMapFlags.DOOR_IMPASSABLE | PathMapFlags.ACTOR, false)
+    assert !is_line_walkable(PathMapFlags.SIDEWALL | PathMapFlags.PASSABLE, false)
+}
+
+test "PathFinderTest.WallStaysSolidWithActorsAlongIt" {
+    let map = draw_map([
+        "##########",
+        "#S..##...#",
+        "#..2##2..#",
+        "#E..##...#",
+        "##########",
+    ])?
+    assert map.difference([
+        "##########",
+        "#SPP##PP.#",
+        "#.PP##PP.#",
+        "#EPP##PP.#",
+        "##########",
+    ]) == .None
+    let west = map.actor_position(0)?
+    let east = map.actor_position(1)?
+    assert !map.terrain.can_walk(west, east, true, 0)
+    assert !map.terrain.can_walk(west, east, false, 0)
+    assert !map.terrain.can_see_tile(west.to_tile(), east.to_tile())
+    assert walks_to_end(map)?
+}
+
+test "PathFinderTest.ActorBlocksOnlyWhenActorsAreBlocking" {
+    let map = draw_map([
+        "########",
+        "#S.a..E#",
+        "########",
+    ])?
+    assert map.difference([
+        "########",
+        "#S.N..E#",
+        "########",
+    ]) == .None
+    let from = map.start_point()?
+    let to = map.end_point()?
+    assert !map.terrain.can_walk(from, to, true, 0)
+    assert map.terrain.can_walk(from, to, false, 0)
+}
+
+struct WalledCorridor {
+    map: DrawnMap
+    name: str
+}
+
+/// A corridor with a wall of 1 to 3 tiles at each place between start and end.
+fn walled_corridors() -> Vec<WalledCorridor> fails { BadDrawing } {
+    let corridors: Vec<WalledCorridor> = []
+    for thickness in 1i32..=3 {
+        for first in 2i32..=9 - thickness {
+            let map = draw_map([
+                "###########",
+                "#S.......E#",
+                "###########",
+            ])?
+            for x in first..first + thickness { map.set_tile(x, 1, GLYPH_WALL)? }
+            corridors.push(WalledCorridor { map, name: "a wall of $thickness from tile $first on" })
+        }
+    }
+    corridors
+}
+
+test "PathFinderTest.AWallAlwaysBlocksSight" {
+    let corridors = walled_corridors()?
+    assert corridors.len() == 18
+    for corridor in corridors { std.test.assert_msg(!sees_end(corridor.map)?, corridor.name) }
+}
+
+test "PathFinderTest.AWallIsAlwaysSeenOnTheNavmapLine" {
+    for stop in [false, true] {
+        for corridor in walled_corridors()? {
+            let seen = corridor.map.terrain.blocked_on_line(corridor.map.start_point()?, corridor.map.end_point()?, stop, 0)
+            std.test.assert_msg(seen & PathMapFlags.SIDEWALL != 0, "${corridor.name}, stop $stop")
+        }
+    }
+}
+
+/// If the end is visible, for a door on each tile between start and end.
+fn views_past_doors(glyph: u8) -> Vec<bool> fails { BadDrawing } {
+    let views: Vec<bool> = []
+    for x in 2i32..=5 {
+        let map = draw_map([
+            "########",
+            "#S....E#",
+            "########",
+        ])?
+        map.set_tile(x, 1, glyph)?
+        views.push(sees_end(map)?)
+    }
+    views
+}
+
+test "PathFinderTest.APlainDoorIsSeenThroughWhereverItStands" {
+    assert views_past_doors(GLYPH_DOOR)? == [true, true, true, true]
+}
+
+test "PathFinderTest.AnOpaqueDoorBlocksSightWhereverItStands" {
+    assert views_past_doors(GLYPH_OPAQUE_DOOR)? == [false, false, false, false]
+}
+
+test "PathFinderTest.SamePointIsVisibleToItself" {
+    let map = draw_map([
+        "####",
+        "#SE#",
+        "####",
+    ])?
+    let tile = map.start_point()?.to_tile()
+    assert map.terrain.can_see_tile(tile, tile)
+}
+
+test "PathFinderTest.OpenCorridorIsVisible" {
+    assert sees_end(draw_map([
+        "##########",
+        "#S.......#",
+        "#........#",
+        "#.......E#",
+        "##########",
+    ])?)?
+}
+
+test "PathFinderTest.HorizontalVerticalAndDiagonalLinesAreVisible" {
+    let map = draw_map([
+        "#######",
+        "#S....#",
+        "#.....#",
+        "#....E#",
+        "#######",
+    ])?
+    let s = map.start_point()?.to_tile()
+    let e = map.end_point()?.to_tile()
+    assert map.terrain.can_see_tile(s, tile_at(e.x, s.y))
+    assert map.terrain.can_see_tile(s, tile_at(s.x, e.y))
+    assert map.terrain.can_see_tile(s, e)
+}
+
+test "PathFinderTest.WallRightNextToStartBlocks" {
+    assert !sees_end(draw_map([
+        "########",
+        "#S#...E#",
+        "########",
+    ])?)?
+}
+
+test "PathFinderTest.WallRightNextToTargetBlocks" {
+    assert !sees_end(draw_map([
+        "########",
+        "#S...#E#",
+        "########",
+    ])?)?
+}
+
+test "PathFinderTest.AdjacentTilesAreVisible" {
+    assert sees_end(draw_map([
+        "#####",
+        "#SE.#",
+        "#####",
+    ])?)?
+}
+
+test "PathFinderTest.SingleTileWallBlocksSight" {
+    assert !sees_end(draw_map([
+        "#########",
+        "#S..#..E#",
+        "#########",
+    ])?)?
+}
+
+test "PathFinderTest.ThickWallBlocksSight" {
+    assert !sees_end(draw_map([
+        "###########",
+        "#S..###..E#",
+        "###########",
+    ])?)?
+}
+
+// the line goes through the corner that four tiles share, and is in neither wall
+test "PathFinderTest.SightPassesThroughDiagonalWallJoints" {
+    assert sees_end(draw_map([
+        "####",
+        "#S#.",
+        "##E.",
+        "####",
+    ])?)?
+}
+
+test "PathFinderTest.WalkingThreadsDiagonalWallJoints" {
+    assert walks_to_end(draw_map([
+        "####",
+        "#S#.",
+        "##E.",
+        "####",
+    ])?)?
+}
+
+test "PathFinderTest.WalkingRoundsASingleCornerDiagonally" {
+    assert walks_to_end(draw_map([
+        "##########",
+        "#S########",
+        "#..#######",
+        "##..######",
+        "###..#####",
+        "####..####",
+        "#####..###",
+        "######.E##",
+        "##########",
+    ])?)?
+    assert walks_to_end(draw_map([
+        "##########",
+        "#S########",
+        "##.#######",
+        "###.######",
+        "####.#####",
+        "#####.####",
+        "######.###",
+        "#######E##",
+        "##########",
+    ])?)?
+}
+
+test "PathFinderTest.LineQueriesFollowTheRealSegment" {
+    let map = draw_map([
+        "#####################",
+        "#.........#.........#",
+        "#.........#.........#",
+        "#..S......#.........#",
+        "#.........#.........#",
+        "#...................#",
+        "#.........#.........#",
+        "#.........#......E..#",
+        "#.........#.........#",
+        "#.........#.........#",
+        "#####################",
+    ])?
+    assert sees_end(map)?
+    assert map.terrain.blocked_on_line(map.start_point()?, map.end_point()?, false, 0) & PathMapFlags.SIDEWALL == 0
+    assert walks_to_end(map)?
+}
+
+test "PathFinderTest.NavmapPixelLOSUsesTheSameTileWalk" {
+    let map = draw_map([
+        "##########",
+        "#S...#...#",
+        "#....#...#",
+        "#....#..E#",
+        "##########",
+    ])?
+    assert !map.terrain.can_see(map.start_point()?, map.end_point()?)
+    let clear = draw_map([
+        "##########",
+        "#S.......#",
+        "#........#",
+        "#.......E#",
+        "##########",
+    ])?
+    assert clear.terrain.can_see(clear.start_point()?, clear.end_point()?)
+}
+
+test "PathFinderTest.ShallowLineSeesPastAWallBesideTheSegment" {
+    let map = draw_map([
+        "####################",
+        "#.................E#",
+        "#........#.........#",
+        "#..................#",
+        "#..................#",
+        "#..................#",
+        "#..................#",
+        "#..................#",
+        "#S.................#",
+        "####################",
+    ])?
+    assert sees_end(map)?
+    assert !tile_line_has_wall(map)?
+    assert map.terrain.can_see(map.start_point()?, map.end_point()?)
+    assert walks_to_end(map)?
+}
+
+test "PathFinderTest.ShallowLineReportsTheWallUnderTheStaircase" {
+    let map = draw_map([
+        "####################",
+        "#.................E#",
+        "#..................#",
+        "#..................#",
+        "#.........#........#",
+        "#..................#",
+        "#..................#",
+        "#..................#",
+        "#S.................#",
+        "####################",
+    ])?
+    assert !sees_end(map)?
+    assert tile_line_has_wall(map)?
+    assert !walks_to_end(map)?
+}
+
+// the line crosses three tiles, of which that of Bresenham misses the one in the middle
+test "PathFinderTest.TheCornerRegionBetweenEndpointsIsThreeTiles" {
+    let map = draw_map([
+        "#####",
+        "#S..#",
+        "#.#.#",
+        "#.E.#",
+        "#####",
+    ])?
+    assert !sees_end(map)?
+    assert tile_line_has_wall(map)?
+    assert !walks_to_end(map)?
+}
+
+test "PathFinderTest.TheOneTileTheRasterLineRoundsAway" {
+    let shallow = draw_map([
+        "###########",
+        "#S........#",
+        "#..#......#",
+        "#........E#",
+        "###########",
+    ])?
+    assert !sees_end(shallow)?
+    assert tile_line_has_wall(shallow)?
+    assert !walks_to_end(shallow)?
+
+    let steep = draw_map([
+        "#####",
+        "#S..#",
+        "#...#",
+        "#.#.#",
+        "#...#",
+        "#...#",
+        "#...#",
+        "#...#",
+        "#...#",
+        "#..E#",
+        "#####",
+    ])?
+    assert !sees_end(steep)?
+    assert tile_line_has_wall(steep)?
+    assert !walks_to_end(steep)?
+}
+
+test "PathFinderTest.TheWallOnTheDiagonalIsNotSteppedOver" {
+    let walled = draw_map([
+        "###########",
+        "#S........#",
+        "#.........#",
+        "#.........#",
+        "#.........#",
+        "#.........#",
+        "#.....#...#",
+        "#.........#",
+        "#.........#",
+        "#.........#",
+        "#........E#",
+        "###########",
+    ])?
+    assert !sees_end(walled)?
+    assert tile_line_has_wall(walled)?
+    assert !walks_to_end(walled)?
+
+    let clear = draw_map([
+        "###########",
+        "#S........#",
+        "#.........#",
+        "#.........#",
+        "#.........#",
+        "#.........#",
+        "#.........#",
+        "#.........#",
+        "#.........#",
+        "#.........#",
+        "#........E#",
+        "###########",
+    ])?
+    assert sees_end(clear)?
+    assert walks_to_end(clear)?
+}
+
+test "PathFinderTest.AdjustPositionFindsPassableGround" {
+    let map = draw_map([
+        "##########",
+        "#XXXXXXXX#",
+        "#XXXXXXXX#",
+        "#XXXXX...#",
+        "##########",
+    ])?
+    // C++ draws from a random seed. These draw both orders of the two directions.
+    for seed in 0u64..8 {
+        let rng = gemrb.rng.Rng.new(seed)
+        let goal = map.terrain.adjust_position(tile_at(2, 1), mut rng)
+        std.test.assert_msg(map.terrain.blocked(goal) & PathMapFlags.PASSABLE != 0, "seed $seed: $goal is blocked")
+        assert goal.y == 3
+
+        // from outside of the map
+        let outside = map.terrain.adjust_position(tile_at(99, 99), mut rng)
+        assert outside.x < map.terrain.size.w && outside.y < map.terrain.size.h
+        assert map.terrain.blocked(outside) & PathMapFlags.PASSABLE != 0
+    }
+
+    // without a radius only the tile itself
+    let none = gemrb.geom.Size { w: 0, h: 0 }
+    assert map.terrain.adjust_position_x(tile_at(7, 3), none, .None) == .Some(tile_at(7, 3))
+    assert map.terrain.adjust_position_y(tile_at(7, 3), none, .None) == .Some(tile_at(7, 3))
+}
+
+test "PathFinderTest.LinePathStopsPassesOrReboundsAtAWall" {
+    let map = draw_map([
+        "##########",
+        "#........#",
+        "#........#",
+        "#S...#..E#",
+        "#........#",
+        "##########",
+    ])?
+    let from = map.start_point()?
+    let to = map.end_point()?
+    let stopped = map.terrain.line_path(from, to, 1, .E, .Stop)
+    let passed = map.terrain.line_path(from, to, 1, .E, .Pass)
+    let rebounded = map.terrain.line_path(from, to, 1, .E, .Rebound)
+
+    assert !stopped.is_empty()
+    assert last_tile(stopped) == tile_at(5, 3)
+    assert stopped.len() < passed.len()
+    assert last_tile(passed) == to.to_tile()
+
+    let passing = orientations(passed)
+    let rebounding = orientations(rebounded)
+    assert !passing.contains(.W)
+    assert rebounding.contains(.W)
+    for face in passing { assert face == .E }
+}
+
+// C++ never mirrors the destination, so both lines end at the same place
+test "PathFinderTest.DISABLED_AReboundedLineDoesNotEndWhereAnUnimpededOneWould" {
+    let map = draw_map([
+        "##########",
+        "#........#",
+        "#........#",
+        "#S...#..E#",
+        "#........#",
+        "##########",
+    ])?
+    let passed = map.terrain.line_path(map.start_point()?, map.end_point()?, 1, .E, .Pass)
+    let rebounded = map.terrain.line_path(map.start_point()?, map.end_point()?, 1, .E, .Rebound)
+    assert !passed.is_empty()
+    assert !rebounded.is_empty()
+    let wanted = last_point(rebounded) != last_point(passed)
+    assert !wanted
+}
+
+test "PathFinderTest.LineEndIsClampedToTheMap" {
+    let map = draw_map([
+        "##########",
+        "#........#",
+        "#........#",
+        "#S.......#",
+        "#........#",
+        "##########",
+    ])?
+    let end = map.terrain.line_end(map.start_point()?, 100, .E)
+    let edge = tile_at(map.terrain.size.w - 1, map.terrain.size.h - 1).origin()
+    assert end.point.x <= edge.x
+    assert end.point.y <= edge.y
+    assert end.point.x >= 1
+    assert end.point.y >= 1
+    assert end.orientation == .E
+}

@@ -1,0 +1,577 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+/// The time of the day, the weather and the rests of the party.
+namespace gemrb.world
+
+// RestChecks: what can forbid a rest
+pub const REST_AREA: u32 = 1
+pub const REST_SCATTERED: u32 = 2
+pub const REST_IN_CONTROL: u32 = 4
+pub const REST_ENEMIES: u32 = 8
+/// Forbids nothing, but the party rests only once, even if not all are healed.
+pub const REST_ONCE: u32 = 16
+
+const HOUR: u32 = HOUR_SECONDS * TICKS_PER_SECOND
+
+/// The hours of a full rest.
+const REST_HOURS: u32 = 8
+
+/// The option for rests until all are healed, and its value while such a rest goes on.
+const HEAL_ON_REST: str = "Heal Party on Rest"
+const HEALING_NOW: i32 = 99
+
+/// trigger_partyrested
+const PARTY_RESTED: u16 = 0x93
+
+/// EF_TEXTSCREEN
+const EF_TEXT_SCREEN: u32 = 0x2000
+
+/// In BG1, doors with it do not close by themselves.
+const DOOR_CANTCLOSE: u32 = 32
+
+// AreaFlags of PST
+const AF_TUTORIAL: u32 = 2
+const AF_DEADMAGIC: u32 = 4
+
+// kinds of areas
+const AT_FOREST: u16 = 0x10
+const AT_DUNGEON: u16 = 0x20
+const AT_CAN_REST_INDOORS: u16 = 0x80
+
+/// The message "healed", which silence_healing keeps back.
+const HEALED_TEXT: u32 = 14022
+
+/// The enemies of a rest appear this many tiles away.
+const ENCOUNTER_RADIUS: gemrb.geom.Size = gemrb.geom.Size { w: 20, h: 20 }
+
+// WB_*
+const WB_RAIN: u16 = 1
+const WB_SNOW: u16 = 2
+const WB_LIGHTNING: u16 = 0xc0
+const WB_INCREASE_STORM: u16 = 0x100
+const WB_HAS_WEATHER: u16 = 0x200
+
+/// SPARK_COLOR_WHITE
+const WHITE_SPARKS: u8 = 8
+
+const NO_NAME: gemrb.strings.ResRef = gemrb.strings.ResRef.new("")
+
+// the time
+
+/// IsDay: with the dawn, and as the areas have their maps.
+pub fn World.is_day(world: World) -> bool { is_day_hour(hour_of(world.game.time)) }
+
+priv fn is_day_hour(hour: u32) -> bool { hour >= 6 && hour <= 20 }
+
+/// TimeOfDay for TIMEOFDAY_DAY: without the dawn.
+fn World.is_daytime(world: World) -> bool {
+    let hour = hour_of(world.game.time)
+    hour >= 7 && hour < 21
+}
+
+/// AdvanceTime. With `tiring` false, the party thinks that no time has passed.
+pub fn World.advance_time(mut world: World, ticks: u32, tiring: bool = true) needs { std.Log, gemrb.res.Resources, Creatures, Effects, GuiRules } {
+    let before = world.game.time
+    world.game.time = before.wrapping_add(ticks)
+    let now = world.game.time
+    let heals_only = world.control.options.get_cloned(HEAL_ON_REST) == .Some(HEALING_NOW)
+    if before / HOUR != now / HOUR && !heals_only {
+        // the next one who asks gets new weather
+        world.game.weather_bits &= ~WB_HAS_WEATHER
+        world.report(.Window(.Clock))
+        if world.game.current is .Some(area) { if world.area(area) is .Some(map) { for id in map.actors.clone() { world.check_expiry(id, now / HOUR) } } }
+        if is_day_hour(hour_of(before)) != is_day_hour(hour_of(now)) { world.change_song(false, true) }
+    }
+
+    if ticks >= HOUR {
+        for id in world.game.party.clone() {
+            world.delay_comment(id)
+            world.regenerate(id, ticks)
+        }
+        if heals_only { return }
+        if world.game.current is .Some(area) {
+            world.close_doors(area)
+            world.fetch_familiars(area)
+        }
+    }
+
+    if !tiring {
+        for id in world.game.party.clone() {
+            let _ = world.modify_actor(id) { mut a =>
+                a.timers.last_rested = a.timers.last_rested.wrapping_add(ticks.to_u64())
+                a.timers.last_fatigue_check = a.timers.last_fatigue_check.wrapping_add(ticks.to_u64())
+            }
+        }
+    }
+
+    let .Some(id) = world.game.current else { return }
+    let is_day = world.is_day()
+    if !world.change_area_map(id, is_day) || !tiring { return }
+    let .Some(area) = world.area(id) else { return }
+    world.play_movie((if is_day { world.game.night_movies } else { world.game.day_movies }).get_cloned(movie_kind(area)) ?? NO_NAME)
+}
+
+/// The row of restmov.2da.
+priv fn movie_kind(area: Area) -> u64 { ((area.kind & (AT_CITY | AT_FOREST | AT_DUNGEON)) >> 3).to_u64() }
+
+/// PlayMovie. A star is no movie.
+priv fn World.play_movie(mut world: World, name: gemrb.strings.ResRef) {
+    if !name.is_empty() && !name_of(name).starts_with("*") { world.report(.Movie(name)) }
+}
+
+/// What effects and the constitution heal in this time.
+priv fn World.regenerate(mut world: World, id: ActorId, ticks: u32) needs { GuiRules, Effects, std.Log, gemrb.res.Resources } {
+    let rate = to_bits(world.regeneration_time(id))
+    let .Some(actor) = world.actor(id) else { return }
+    // C++ takes each effect for a permanent one
+    if world.rules.opcode("State:Regenerating") is .Some(opcode) {
+        if actor.effects.find_opcode(opcode).is_some() {
+            world.heal(id, 0)
+            return
+        }
+    }
+    if rate != 0 { world.heal(id, (ticks / rate).to_i32()) }
+}
+
+/// GetConHealAmount: the ticks for a hit point, or 0.
+fn World.regeneration_time(mut world: World, id: ActorId) -> i32 needs { std.Log, gemrb.res.Resources } {
+    if world.rules.has(gemrb.ie.GFFlags.RULES_3ED) { return 0 }
+    let .Some(actor) = world.actor(id) else { return 0 }
+    let constitution = actor.stat(gemrb.ie.IE_CON)
+    // the nameless one has a column of his own
+    if world.rules.has(gemrb.ie.GFFlags.AREA_OVERRIDE) && world.party_member(0, false) == .Some(id) { return world.ability_field("hpconbon", 4, constitution) }
+    world.ability_field("hpconbon", 3, constitution).wrapping_mul(TICKS_PER_SECOND.to_i32())
+}
+
+/// ReadAbilityTable: the first row counts for all lower values too.
+fn World.ability_field(mut world: World, table: str, column: u64, value: u32) -> i32 needs { std.Log, gemrb.res.Resources } {
+    let .Some(rows) = world.tables.load(table, true) else { return 0 }
+    let first = std.num.parse_u64(rows.row_name(0)) ?? 0
+    rows.int(value.to_u64().saturating_sub(first), column)
+}
+
+/// Heal: 0 is for all hit points.
+priv fn World.heal(mut world: World, id: ActorId, amount: i32) needs { std.Log, gemrb.res.Resources, GuiRules, Effects } {
+    let .Some(actor) = world.actor(id) else { return }
+    let maximum = actor.stat(gemrb.ie.IE_MAXHITPOINTS)
+    let healed = actor.base[gemrb.ie.IE_HITPOINTS.to_u64()].wrapping_add(to_bits(amount))
+    let _ = world.change_base(id, gemrb.ie.IE_HITPOINTS, if amount > 0 { std.num.min(healed, maximum) } else { maximum })
+}
+
+/// AutoLockDoors of BG1
+priv fn World.close_doors(mut world: World, id: AreaId) {
+    if !world.rules.has(gemrb.ie.GFFlags.RANDOM_BANTER_DIALOGS) { return }
+    let .Some(area) = world.area(id) else { return }
+    let doors = [DoorId { area: id, id: door.core.id } for door in area.doors if door.flags & (DOOR_CANTCLOSE | DOOR_LOCKED) == 0]
+    for door in doors { if world.draw(1, 2) == 1 { world.set_door_open(door, false, false) } }
+}
+
+/// Familiars come back to the first member.
+priv fn World.fetch_familiars(mut world: World, id: AreaId) needs { Creatures, GuiRules, Effects, std.Log, gemrb.res.Resources } {
+    let .Some(area) = world.area(id) else { return }
+    if area.kind & AT_DAYNIGHT == 0 { return }
+    let .Some(first) = world.party_member(0, false) else { return }
+    let .Some(leader) = world.actor(first) else { return }
+    let (name, place) = (area.name, leader.core.position)
+    world.move_familiars(name, place) catch { AreaError { file } => gemrb.log.error("World", "The familiar cannot come without $file") }
+}
+
+/// TimeStop. Nobody ends it.
+pub fn World.stop_time(mut world: World, who: Option<ActorId>, end: u32) {
+    world.game.time_stopper = if who is .Some(id) { id.id } else { 0 }
+    world.game.time_stop_end = end
+}
+
+/// RemainingTimestop: in ticks.
+pub fn World.remaining_time_stop(world: World) -> u32 {
+    let left = world.game.time_stop_end.wrapping_sub(world.game.time)
+    // more is a negative number in C++
+    if left <= 0x7FFFFFFF { left } else { 0 }
+}
+
+/// IsTimestopActive
+pub fn World.is_time_stopped(world: World) -> bool { world.game.time_stop_end > world.game.time }
+
+/// TimeStoppedFor
+pub fn World.is_time_stopped_for(world: World, id: ActorId) -> bool {
+    if world.game.time_stopper == 0 || world.game.time_stopper == id.id { return false }
+    if world.actor(id) is .Some(actor) { actor.stat(gemrb.ie.IE_DISABLETIMESTOP) == 0 } else { true }
+}
+
+// the weather
+
+/// StartRainOrSnow: `weather` has the bits `WB_*`. `conditional`: not if there is rain or snow already.
+pub fn World.start_weather(mut world: World, conditional: bool, weather: u16) {
+    let falls = WB_RAIN | WB_SNOW
+    if conditional && weather & falls != 0 && world.game.weather_bits & falls != 0 { return }
+    world.game.weather_bits = weather | WB_HAS_WEATHER
+    if weather & WB_LIGHTNING != 0 {
+        // the one that is far away comes first
+        let sound = if weather & WB_INCREASE_STORM == 0 { gemrb.ie.DS_LIGHTNING3 } else if world.game.time & 1 != 0 { gemrb.ie.DS_LIGHTNING1 } else { gemrb.ie.DS_LIGHTNING2 }
+        world.default_sound(sound, "AREA_AMB")
+    }
+    if weather & WB_SNOW != 0 {
+        world.default_sound(gemrb.ie.DS_SNOW, "AREA_AMB")
+        world.let_fall(0, 2)
+        world.game.weather.color_index = WHITE_SPARKS
+        world.game.weather.color = 0
+    } else if weather & WB_RAIN != 0 {
+        world.default_sound(gemrb.ie.DS_RAIN, "AREA_AMB")
+        world.let_fall(1, 3)
+        let hour = hour_of(world.game.time)
+        world.game.weather.color = if hour == 6 || hour == 21 { 0x5A5A64FF } else if hour < 6 || hour > 21 { 0x46465AFF } else { 0x6E6E6EFF }
+    } else {
+        // what falls comes to its end
+        world.game.weather.phase = 1
+    }
+}
+
+/// `kind` is SP_TYPE_*, and `path` is SP_PATH_*.
+priv fn World.let_fall(mut world: World, kind: u8, path: u8) {
+    world.game.weather.kind = kind
+    world.game.weather.path = path
+    // SP_SPAWN_SOME and P_GROW
+    world.game.weather.spawn = 2
+    world.game.weather.phase = 0
+}
+
+// may the party rest?
+
+/// CanPartyRest: why not, or none. Nobody can say why a party without a living member does not rest.
+pub fn World.rest_refusal(world: World, checks: u32) -> Option<MessageText> {
+    if checks == 0 { return .None }
+    if world.rules.opcode("DisableRest") is .Some(opcode) {
+        for id in world.game.party {
+            let .Some(actor) = world.actor(id) else { continue }
+            let .Some(place) = actor.effects.find_opcode(opcode) else { continue }
+            let effect = actor.effects.effects[place].effect
+            if effect.parameter2 != 1 { return .Some(.Reference(effect.parameter1)) }
+        }
+    }
+    if checks & REST_IN_CONTROL != 0 {
+        for id in world.game.party {
+            let .Some(actor) = world.actor(id) else { continue }
+            if actor.stat(gemrb.ie.IE_STATE_ID) & gemrb.ie.STATE_MINDLESS != 0 || actor.stat(gemrb.ie.IE_CHECKFORBERSERK) != 0 {
+                return .Some(.Constant(gemrb.ie.HCStrings.CantRestNoControl))
+            }
+        }
+    }
+
+    let nameless: Option<MessageText> = .Some(.Reference(NO_TEXT))
+    let .Some(first) = world.party_member(0, true) else { return nameless }
+    let .Some(leader) = world.actor(first) else { return nameless }
+    let .Some(id) = leader.core.area else { return nameless }
+    let .Some(area) = world.area(id) else { return nameless }
+    let p = leader.core.position
+    if checks & REST_SCATTERED != 0 && !world.is_everyone_near(id, p, 0) { return .Some(.Constant(gemrb.ie.HCStrings.Scattered)) }
+    if checks & REST_ENEMIES != 0 && (world.game.combat_counter != 0 || world.is_enemy_near(id, p)) {
+        return .Some(.Constant(gemrb.ie.HCStrings.CantRestMonsters))
+    }
+    if checks & REST_AREA != 0 { world.refusal_of_area(area) } else { .None }
+}
+
+priv fn World.refusal_of_area(world: World, area: Area) -> Option<MessageText> {
+    let forbidden: Option<MessageText> = .Some(.Constant(gemrb.ie.HCStrings.MayNotRest))
+    if area.flags & NO_SAVE != 0 { return forbidden }
+    if world.rules.has(gemrb.ie.GFFlags.AREA_OVERRIDE) {
+        // PST has another use for these flags, and none for the kinds of areas
+        match (area.flags & AF_TUTORIAL != 0, area.flags & AF_DEADMAGIC != 0) {
+            (true, true) => return .Some(.Reference(ieStrRef.PST_REST_PERM))
+            (true, false) => return .Some(.Reference(ieStrRef.PST_REST_NOT_HERE))
+            (false, true) => return forbidden
+            (false, false) => {}
+        }
+    } else if area.kind & (AT_FOREST | AT_DUNGEON | AT_CAN_REST_INDOORS) == 0 {
+        // C++ does not look at the familiars then
+        return if area.kind & AT_OUTDOOR != 0 && !world.rules.has(gemrb.ie.GFFlags.AREA_VISITED_VAR) { .None } else { forbidden }
+    }
+    for id in world.familiars() {
+        let .Some(familiar) = world.actor(id) else { continue }
+        let .Some(place) = familiar.core.area else { continue }
+        if world.area(place) is .Some(other) { if other.kind & (AT_OUTDOOR | AT_DUNGEON | AT_CAN_REST_INDOORS) == 0 { return forbidden } }
+    }
+    .None
+}
+
+priv fn World.familiars(world: World) -> Vec<ActorId> {
+    world.game.npcs.filter { id => if world.actor(id) is .Some(actor) { actor.base[gemrb.ie.IE_EA.to_u64()] == gemrb.ie.EA_FAMILIAR } else { false } }
+}
+
+// rests
+
+/// CheckRestInterruptsAndPassTime: the hours that are left when enemies come.
+priv fn World.pass_hours(mut world: World, hours: u32) -> u32 needs { std.Log, gemrb.res.Resources, Creatures, Effects, GuiRules } {
+    let rest = gemrb.formats.RestEncounters {}
+    if world.game.current is .Some(id) { if world.area(id) is .Some(area) { rest = area.rest.clone() } }
+    if rest.creature_count == 0 || rest.enabled == 0 || rest.maximum == 0 {
+        world.advance_time(hours * HOUR)
+        return 0
+    }
+    let chance = if world.is_daytime() { rest.day_chance } else { rest.night_chance }
+    if world.draw(0, 99) >= chance.to_i32() {
+        world.advance_time(hours * HOUR)
+        return 0
+    }
+
+    if world.rules.has(gemrb.ie.GFFlags.IWD_REST_SPAWNS) {
+        world.advance_time(HOUR)
+        let .Some(name) = world.draw_encounter(rest) else { return 0 }
+        let count = std.num.max(1, rest.maximum.to_i32() + world.draw(-2, 2)) + (if world.game.hard_mode { 1 } else { 0 })
+        let limits: Option<SpawnLimits> = .None
+        for _ in 0..count { if !world.spawn_encounter(name, rest.walk_distance, mut limits) { break } }
+        return hours - 1
+    }
+
+    let level = world.total_party_level(true)
+    let limits: Option<SpawnLimits> = .Some(SpawnLimits { difficulty: std.num.max(level.wrapping_mul(rest.difficulty.to_u32()).to_i32(), 1), count: 0 })
+    for hour in 0..hours {
+        let .Some(name) = world.draw_encounter(rest) else {
+            world.advance_time(HOUR)
+            continue
+        }
+        while limits is .Some(left) && left.difficulty > 0 && left.count < rest.maximum.to_u32() {
+            if !world.spawn_encounter(name, rest.walk_distance, mut limits) { break }
+        }
+        return hours - hour
+    }
+    0
+}
+
+/// Chooses who comes and tells it. None if there is no such creature.
+priv fn World.draw_encounter(mut world: World, rest: gemrb.formats.RestEncounters) -> Option<gemrb.strings.ResRef> needs { Creatures } {
+    let index = world.draw(0, rest.creature_count.to_i32() - 1).to_u64()
+    let name = rest.creatures.get_cloned(index) ?? NO_NAME
+    // C++ makes one for the question and forgets it, which takes a number and draws
+    let .Some(probe) = Creatures.create(mut world, name) else { return .None }
+    let _ = world.remove_actor(probe)
+    let text = rest.texts.get_cloned(index) ?? NO_TEXT
+    if text != NO_TEXT { world.report(.Message(Message { text: .Reference(text), color: world.rules.colors.get("GOT_GOLD") })) }
+    .Some(name)
+}
+
+priv fn World.spawn_encounter(mut world: World, name: gemrb.strings.ResRef, walk_distance: u16, mut limits: Option<SpawnLimits>) -> bool needs {
+    GuiRules
+    Effects
+    std.Log
+    gemrb.res.Resources
+    Creatures
+} {
+    let .Some(area) = world.game.current else { return false }
+    let .Some(first) = world.party_member(0, true) else { return false }
+    let .Some(leader) = world.actor(first) else { return false }
+    let place = leader.core.position
+    world.spawn_creature(area, place, name, mut limits, SpawnOptions { radius: ENCOUNTER_RADIUS, walk_distance }).is_some()
+}
+
+@derive(Copy)
+priv struct RestResult {
+    /// How long the party has rested.
+    hours: u32
+    interrupted: bool
+    needs_healing: bool = false
+}
+
+/// RestPartyInternal
+priv fn World.rest_once(mut world: World, checks: u32, hit_points: i32, until_healed: bool) -> RestResult needs {
+    std.Log
+    gemrb.res.Resources
+    Creatures
+    Effects
+    GuiRules
+} {
+    let left: u32 = 0
+    if checks & REST_AREA != 0 { left = world.pass_hours(REST_HOURS) } else { world.advance_time(REST_HOURS * HOUR) }
+    let hours = REST_HOURS - left
+    let result = RestResult { hours, interrupted: left != 0 }
+    if hours == 0 { return result }
+    // 0 would heal all
+    let healed = if left != 0 && hit_points != 0 { std.num.max(1, hit_points.wrapping_mul(hours.to_i32()) / REST_HOURS.to_i32()) } else { hit_points }
+
+    let members = world.living_members()
+    members.reverse()
+    for i in 0..members.len() {
+        world.lie_down(members[i], healed)
+        if i == 0 {
+            if until_healed { world.silence_healing() }
+            result.needs_healing = world.is_healing_needed()
+        }
+        world.wake_up(members[i], result)
+    }
+    for id in world.familiars() {
+        world.lie_down(id, healed)
+        world.wake_up(id, result)
+    }
+    result
+}
+
+// shortcut: SetModal also ends songs that linger and tells about it, which comes with stage 8
+priv fn World.lie_down(mut world: World, id: ActorId, hit_points: i32) needs { std.Log, gemrb.res.Resources, GuiRules, Effects } {
+    world.clear_path(id)
+    let _ = world.modify_actor(id) { mut a => a.modal.kind = .None }
+    world.heal(id, hit_points)
+}
+
+priv fn World.wake_up(mut world: World, id: ActorId, result: RestResult) needs { GuiRules, Effects, std.Log, gemrb.res.Resources } {
+    world.refresh_actor(id, result.hours)
+    if !result.interrupted { world.add_trigger(.Actor(id), TriggerEntry { id: PARTY_RESTED }) }
+}
+
+/// Actor::Rest
+// shortcut: a short rest gives no spells back, a defect of C++ that is copied, see "Open points" in migration/blood/ws-11-world.md
+fn World.refresh_actor(mut world: World, id: ActorId, hours: u32) needs { GuiRules, Effects, std.Log, gemrb.res.Resources } {
+    if hours < REST_HOURS {
+        let detox = world.detox_of(id, hours.to_i32())
+        let .Some(actor) = world.actor(id) else { return }
+        let old = actor.base[gemrb.ie.IE_INTOXICATION.to_u64()].to_i64()
+        let _ = world.change_base(id, gemrb.ie.IE_INTOXICATION, std.num.max(old - detox.to_i64(), 0).to_u32())
+        world.charge_items(id, hours * 10)
+    } else {
+        let time = world.game.time.to_u64()
+        let _ = world.modify_actor(id) { mut a =>
+            a.timers.last_rested = time
+            a.timers.last_fatigue_check = time
+            a.spellbook.recharge_all()
+        }
+        let _ = world.change_base(id, gemrb.ie.IE_FATIGUE, 0)
+        let _ = world.change_base(id, gemrb.ie.IE_INTOXICATION, 0)
+        world.charge_items(id, 0)
+    }
+    world.delay_comment(id)
+}
+
+/// By how much the intoxication falls in these hours.
+priv fn World.detox_of(mut world: World, id: ActorId, hours: i32) -> i32 needs { std.Log, gemrb.res.Resources } {
+    let constitution = if world.actor(id) is .Some(actor) { actor.stat(gemrb.ie.IE_CON) } else { 0 }
+    let .Some(table) = world.tables.load("intoxcon", true) else { return hours * 25 }
+    let rate = std.num.min(100, table.int_named("$constitution", "RECOVERY_RATE"))
+    // C++ divides by zero here
+    if rate == 0 { 0 } else { hours * HOUR_SECONDS.to_i32() / rate }
+}
+
+/// CastOnRest: whether someone needs healing after the spells for a rest.
+// shortcut: nobody casts them until stage 12, so each rest heals only as many hit points as it does alone
+priv fn World.is_healing_needed(mut world: World) -> bool needs { std.Log, gemrb.res.Resources } {
+    if world.tables.special_spells().is_empty() { return false }
+    world.living_members().any { id =>
+        if world.actor(id) is .Some(actor) {
+            actor.stat(gemrb.ie.IE_MAXHITPOINTS).wrapping_sub(actor.stat(gemrb.ie.IE_HITPOINTS)).to_i32() > 0
+        } else { false }
+    }
+}
+
+priv fn World.hit_points_of_party(world: World) -> Vec<u32> {
+    [if world.actor(id) is .Some(actor) { actor.stat(gemrb.ie.IE_HITPOINTS) } else { 0 } for id in world.living_members()]
+}
+
+/// SilenceHealing: no messages about the healing for a round.
+priv fn World.silence_healing(mut world: World) {
+    let .Some(opcode) = world.rules.opcode("Protection:String") else { return }
+    let duration = world.rules.time.round_size.wrapping_add(world.game.time)
+    for id in world.living_members() {
+        let _ = world.modify_actor(id) { mut a =>
+            a.effects.add(LiveEffect { effect: gemrb.formats.Effect {
+                opcode, target: 1, parameter1: HEALED_TEXT, probability_max: 100, duration, position: gemrb.geom.Point.new(-1, -1),
+            } })
+        }
+    }
+}
+
+/// RestParty. `dream`: none, 0 or more than 7 for the one of the area, or else a row of restmov.2da. `hit_points`: how many
+/// come back, or 0 for all. True if a dream begins that is a cutscene.
+pub fn World.rest_party(mut world: World, checks: u32, dream: Option<u32>, hit_points: i32) -> bool needs {
+    std.Log
+    gemrb.res.Resources
+    Creatures
+    Effects
+    GuiRules
+} {
+    if world.rest_refusal(checks).is_some() { return false }
+    let option = world.control.options.get_cloned(HEAL_ON_REST) ?? 0
+    let repeats = option != 0 && checks & REST_ONCE == 0
+    let first = world.rest_once(checks, hit_points, repeats && hit_points != 0)
+    if first.interrupted { return false }
+
+    let hours = first.hours
+    if hit_points == 0 || !repeats {
+        world.tell_of_rest(gemrb.ie.HCStrings.HealingRest)
+    } else if first.needs_healing {
+        // the time passes without what else happens in it
+        world.control.options.insert(HEAL_ON_REST.clone(), HEALING_NOW)
+        let before = world.hit_points_of_party()
+        while world.rest_once(0, hit_points, true).needs_healing {
+            let now = world.hit_points_of_party()
+            // no rest heals what an effect takes away, and C++ never ends
+            if now == before { break }
+            before = now
+            hours = hours.saturating_add(REST_HOURS)
+        }
+        world.control.options.insert(HEAL_ON_REST.clone(), option)
+        // once more, for the change from day to night
+        world.game.time = world.game.time.wrapping_sub(REST_HOURS * HOUR)
+        world.advance_time(REST_HOURS * HOUR)
+        world.tell_of_rest(gemrb.ie.HCStrings.HealingRestFull)
+    }
+    // the healing may come later
+    world.silence_healing()
+
+    let is_cutscene = if dream is .Some(number) { world.dream(number) } else { false }
+    world.add_trigger(.Game, TriggerEntry { id: PARTY_RESTED })
+    if world.game.current is .Some(area) { world.add_trigger(.Area(area), TriggerEntry { id: PARTY_RESTED }) }
+    world.report(.Refresh(EF_ACTION))
+    world.tell_of_rest(gemrb.ie.HCStrings.Rested, [Token { name: "HOUR", value: "$hours" }])
+    is_cutscene
+}
+
+priv fn World.tell_of_rest(mut world: World, text: u32, tokens: Vec<Token> = []) {
+    world.report(.Message(Message { text: .Constant(text), color: world.rules.colors.get("WHITE"), tokens: tokens.clone() }))
+}
+
+// dreams
+
+/// True for a cutscene.
+priv fn World.dream(mut world: World, number: u32) -> bool needs { std.Log, gemrb.res.Resources } {
+    // shortcut: the script of the dream runs nowhere, until WS-13 has scripts
+    let is_cutscene = gemrb.res.Resources.has("player1d", gemrb.res.ResType.Bcs.format(), true)
+    if !is_cutscene && has_text_dreams() {
+        is_cutscene = true
+        world.show_text_dream()
+    }
+
+    let movie = NO_NAME
+    let row = number.to_u64()
+    if number == 0 || number > 7 {
+        if world.game.current is .Some(id) {
+            if world.area(id) is .Some(area) {
+                // GetDream
+                movie = if world.is_day() { area.dreams[1] } else { area.dreams[0] }
+                row = movie_kind(area)
+            }
+        }
+    }
+    if movie.is_empty() { movie = world.game.rest_movies.get_cloned(row) ?? NO_NAME }
+    world.play_movie(movie)
+    is_cutscene
+}
+
+/// Some games have an empty file.
+priv fn has_text_dreams() -> bool needs { gemrb.res.Resources } {
+    let found = gemrb.res.Resources.find("drmtxt2", gemrb.res.ResType.TwoDa.format(), true)
+    let .Some(file) = move found else { return false }
+    defer gemrb.res.Resource.close(move file)
+    file.reader().size() > 0
+}
+
+/// TextDream
+// shortcut: the protagonist learns no spell from it until stage 8
+priv fn World.show_text_dream(mut world: World) needs { gemrb.res.Resources } {
+    let chapter = world.game.core.locals.get_cloned(gemrb.strings.VarName.new("CHAPTER")) ?? 0
+    let dream = world.game.core.locals.get_cloned(gemrb.strings.VarName.new("DREAM")) ?? 1
+    let next = dream.wrapping_add(1)
+    let name = "drmtxt$next"
+    world.game.text_screen = gemrb.strings.ResRef.new(name)
+    if chapter <= dream || world.draw(1, 100) > 33 || !gemrb.res.Resources.has(name, gemrb.res.ResType.TwoDa.format(), false) { return }
+    world.game.core.locals.insert(gemrb.strings.VarName.new("DREAM"), next)
+    world.report(.Refresh(EF_TEXT_SCREEN))
+}

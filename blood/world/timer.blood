@@ -1,0 +1,260 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+/// GlobalTimer of C++: the time of the game, fades and the movement of the view. Times are in milliseconds.
+namespace gemrb.world
+
+/// Ticks between two chances for a comment on the area.
+const COMMENT_INTERVAL: u32 = 600
+
+/// The original uses 16 percent.
+const COMMENT_CHANCE: i32 = 16
+
+const SHAKE_SPEED: i32 = 1000
+
+/// How far the view goes beyond the area.
+const SIDE_MARGIN: i32 = 64
+const BOTTOM_MARGIN: i32 = 50
+
+/// IsFading
+pub fn GlobalTimer.is_fading(timer: GlobalTimer) -> bool { timer.to_black_counter != 0 || timer.from_black_counter != timer.from_black_max }
+
+/// ViewportIsMoving
+pub fn GlobalTimer.is_viewport_moving(timer: GlobalTimer) -> bool {
+    timer.shake_counter != 0 || (timer.goal != NO_GOAL && timer.goal != timer.viewport.origin())
+}
+
+const NO_GOAL: gemrb.geom.Point = gemrb.geom.Point.new(-1, -1)
+
+/// Update: `now` is in milliseconds. True if the scripts run now.
+// shortcut: the length of a tick is fixed. C++ has half of "Maximum Frame Rate" as the ticks of a second, until WS-16 has the option
+// shortcut: projectiles do not move (UpdateProjectiles, while the screen shakes and after the effects), until stage 12
+pub fn World.update_timer(mut world: World, now: u64) -> bool needs { std.Log, gemrb.res.Resources, Creatures, Effects, GuiRules, Scripts } {
+    if world.game.timer.start == 0 {
+        world.game.timer.start = now
+        return true
+    }
+    if world.game.timer.last_fade == 0 { world.game.timer.last_fade = world.rules.time.fade_default.to_u64() }
+    let count = now.saturating_sub(world.game.timer.start) / (1000 / TICKS_PER_SECOND.to_u64())
+    if count == 0 { return false }
+    world.step_viewport(std.num.min(count, 0x7FFFFFFF).to_i32())
+    world.step_fade(count)
+    world.game.timer.start = now
+    let .Some(area) = world.game.current else { return true }
+
+    let is_shaking = world.game.timer.shake_counter != 0
+    if world.game.timer.is_fading() || is_shaking {
+        if world.game.timer.to_black_counter == 0 { world.look_around(area) }
+        world.game.real_time = world.game.real_time.wrapping_add(1)
+        return false
+    }
+    if world.control.dialog_flags & DF_IN_DIALOG == 0 || world.control.dialog_flags & DF_FREEZE_SCRIPTS == 0 {
+        world.look_around(area)
+        let actors: Vec<ActorId> = if world.area(area) is .Some(a) { a.actors.clone() } else { [] }
+        actors.reverse()
+        for id in actors { Effects.apply_all(mut world, id) }
+        world.advance_time(1)
+        if !world.start_banter() { world.comment_on_area() }
+        world.complain()
+    }
+    // pauses count too
+    world.game.real_time = world.game.real_time.wrapping_add(1)
+    true
+}
+
+/// UpdateFog with the creatures that appear when the party comes near.
+fn World.look_around(mut world: World, area: AreaId) needs { GuiRules, Effects, std.Log, gemrb.res.Resources, Creatures } {
+    world.update_fog(area)
+    world.trigger_near_spawns(area)
+}
+
+// fades
+
+/// SetFadeToColor. 0 ticks are as many as the last time.
+pub fn World.fade_to_black(mut world: World, ticks: u64, factor: u16 = 1) {
+    if ticks != 0 { world.game.timer.last_fade = ticks }
+    let count = world.game.timer.last_fade
+    world.game.timer.to_black_counter = count
+    world.game.timer.to_black_max = count
+    world.game.timer.to_black_factor = factor
+    // for the case that nobody asks for the way back
+    world.game.timer.to_black_fallback = world.rules.time.fade_reset.to_u64()
+    world.game.timer.from_black_counter = 0
+    world.game.timer.from_black_max = 0
+    world.report(.Fade(Fade { to_black: std.num.min(count, 0xFFFFFFFF).to_u32() }))
+}
+
+/// SetFadeFromColor
+pub fn World.fade_from_black(mut world: World, ticks: u64, factor: u16 = 1) {
+    if ticks != 0 { world.game.timer.last_fade = ticks }
+    let count = world.game.timer.last_fade
+    world.game.timer.to_black_fallback = 0
+    world.game.timer.from_black_counter = 0
+    world.game.timer.from_black_max = count
+    world.game.timer.from_black_factor = factor
+    world.report(.Fade(Fade { from_black: std.num.min(count, 0xFFFFFFFF).to_u32() }))
+}
+
+/// DoFadeStep without the color, which follows from the counters.
+pub fn World.step_fade(mut world: World, count: u64) {
+    if world.game.timer.to_black_fallback > 0 {
+        // it waits while the screen turns black
+        if world.game.timer.to_black_counter == 0 || world.game.timer.to_black_fallback == 1 { world.game.timer.to_black_fallback -= 1 }
+        if world.game.timer.to_black_fallback == 0 { return }
+    }
+    let left = world.game.timer.from_black_max.saturating_sub(world.game.timer.from_black_counter)
+    if world.game.timer.to_black_counter != 0 {
+        if count > world.game.timer.to_black_counter { world.game.timer.to_black_factor = 1 }
+        world.game.timer.to_black_counter = world.game.timer.to_black_counter.saturating_sub(count)
+    } else if left != 0 {
+        if count >= left { world.game.timer.from_black_factor = 1 }
+        world.game.timer.from_black_counter += std.num.min(count, left)
+    }
+}
+
+// the view
+
+/// SetScreenShake
+pub fn World.shake_screen(mut world: World, by: gemrb.geom.Point, ticks: i32) {
+    world.game.timer.shake = gemrb.geom.Point.new(distance_of(by.x), distance_of(by.y))
+    world.game.timer.shake_counter = std.num.max(0, ticks.wrapping_add(1))
+    if world.game.timer.goal != NO_GOAL { return }
+    world.game.timer.viewport = world.control.viewport
+    world.game.timer.goal = world.control.viewport.origin()
+    world.game.timer.speed = SHAKE_SPEED
+}
+
+priv fn distance_of(length: i32) -> i32 { if length < 0 { 0i32.wrapping_sub(length) } else { length } }
+
+/// SetMoveViewPort. Speed 0 jumps.
+pub fn World.move_viewport(mut world: World, to: gemrb.geom.Point, speed: i32, center: bool = false) {
+    let view = world.control.viewport
+    let goal = if center { gemrb.geom.Point.new(to.x - view.w / 2, to.y - view.h / 2) } else { to }
+    world.game.timer.viewport = view
+    if world.game.timer.goal == goal { return }
+    world.game.timer.goal = goal
+    world.game.timer.speed = speed
+    if speed == 0 {
+        let _ = world.place_viewport(goal)
+        world.game.timer.viewport = world.control.viewport
+    }
+}
+
+/// DoStep
+priv fn World.step_viewport(mut world: World, count: i32) {
+    if !world.game.timer.is_viewport_moving() {
+        world.game.timer.goal = NO_GOAL
+        return
+    }
+    let goal = world.game.timer.goal
+    let p = world.game.timer.viewport.origin()
+    if p != goal && goal != NO_GOAL {
+        let distance = gemrb.geom.distance(goal, p)
+        let step = count.to_i64() * world.game.timer.speed.to_i64()
+        if distance.to_i64() <= step { p = goal } else {
+            let part = step.to_f32() / distance.to_f32()
+            p = gemrb.geom.Point.new(((1.0 - part) * p.x.to_f32() + part * goal.x.to_f32()).to_i32(), ((1.0 - part) * p.y.to_f32() + part * goal.y.to_f32()).to_i32())
+        }
+    }
+    // a goal beyond the map is as near as possible now
+    if !world.place_viewport(p) { world.game.timer.goal = world.control.viewport.origin() }
+    // the shake comes on top and goes beyond the limits
+    if world.game.timer.shake_counter > 0 {
+        world.game.timer.shake_counter = std.num.max(0, world.game.timer.shake_counter - count)
+        if world.game.timer.shake_counter != 0 {
+            let shake = world.game.timer.shake
+            let x = world.draw(-shake.x, shake.x)
+            let y = world.draw(-shake.y, shake.y)
+            world.control.viewport.x += x
+            world.control.viewport.y += y
+        }
+    }
+    world.game.timer.viewport = world.control.viewport
+}
+
+/// MoveViewportTo inside of the limits of the area: false if the view did not move or a limit stopped it.
+// shortcut: C++ adds the height of the window with the messages to the lower limit, which WS-16 knows
+fn World.place_viewport(mut world: World, to: gemrb.geom.Point) -> bool {
+    let view = world.control.viewport
+    if to == view.origin() { return false }
+    let .Some(current) = world.game.current else { return false }
+    let .Some(area) = world.area(current) else { return false }
+    let size = area.map_size
+    let x = if view.w >= size.w + SIDE_MARGIN { (size.w - view.w) / 2 } else { std.num.clamp(to.x, -SIDE_MARGIN, size.w - view.w + SIDE_MARGIN) }
+    let y = if view.h >= size.h + BOTTOM_MARGIN { (size.h - view.h) / 2 + BOTTOM_MARGIN } else {
+        std.num.clamp(to.y, 0, size.h - view.h + BOTTOM_MARGIN)
+    }
+    let is_stopped = x != to.x || y != to.y || to.x == size.w - view.w + SIDE_MARGIN || to.y == size.h - view.h + BOTTOM_MARGIN
+    world.control.viewport.x = x
+    world.control.viewport.y = y
+    !is_stopped
+}
+
+// what the party says
+
+/// CheckPartyBanter: true if someone began to talk.
+priv fn World.start_banter(mut world: World) -> bool needs { std.Log, gemrb.res.Resources } {
+    let size = world.game.party.len()
+    if size < 2 || world.game.banter_block_flag != 0 || world.game.banter_block_time > world.game.time { return false }
+    if world.is_in_cutscene() || world.game.combat_counter != 0 { return false }
+    let .Some(table) = world.tables.load("banttimg", true) else { return false }
+    let frequency = table.int_named("FREQUENCY", "VALUE")
+    let chance = table.int_named("PROBABILITY", "VALUE")
+    let special_chance = table.int_named("SPECIALPROBABILITY", "VALUE")
+    if frequency <= 0 || world.game.time % frequency.to_u32() != 0 || world.draw(1, 100) > chance { return false }
+
+    let first = world.game.party[world.draw(1, size.to_i32()).to_u64() - 1]
+    let .Some(actor) = world.actor(first) else { return false }
+    if actor.core.area != world.game.current { return false }
+    if world.game.last_banter == .Some(first) && world.draw(1, 100) > special_chance { return false }
+    world.game.last_banter = .Some(first)
+    // shortcut: nobody answers, until GetPartyComment comes with stage 8 and its dialogs with WS-13
+    false
+}
+
+/// CheckAreaComment
+priv fn World.comment_on_area(mut world: World) needs { std.Log, gemrb.res.Resources } {
+    if world.game.combat_counter != 0 || world.is_in_cutscene() || world.game.time % COMMENT_INTERVAL != 0 { return }
+    if world.draw(1, 100) > COMMENT_CHANCE || world.game.party.is_empty() { return }
+    let id = world.game.party[world.draw(1, world.game.party.len().to_i32()).to_u64() - 1]
+    if world.game.last_commenter == .Some(id) && world.draw(1, 10) != 1 { return }
+    world.game.last_commenter = .Some(id)
+    let .Some(actor) = world.actor(id) else { return }
+    let .Some(current) = actor.core.area else { return }
+    let .Some(area) = world.area(current) else { return }
+    let kind = area.kind.to_i32()
+    let is_night = !world.is_day()
+    let sound: Option<u64> = .None
+    if world.tables.load("comment", true) is .Some(table) {
+        // the last row counts
+        for row in 0..table.row_count() {
+            if kind & table.int(row, 0) == 0 { continue }
+            let other = if table.int(row, 2) != 0 && is_night { 1u64 } else { 0u64 }
+            sound = .Some(table.uint(row, 1).to_u64() + other)
+        }
+    }
+    if sound is .Some(first) { let _ = world.speak(id, first, 1) }
+}
+
+/// CheckBored
+priv fn World.complain(mut world: World) needs { std.Log, gemrb.res.Resources } {
+    let timeout = world.control.options.get_cloned("Bored Timeout") ?? BORED_TIMEOUT
+    if timeout == 0 || world.is_in_cutscene() { return }
+    world.game.next_bored += 1
+    if world.game.next_bored < timeout / 2 { return }
+    let size = world.game.party.len()
+    if size != 0 {
+        let first = world.draw(1, size.to_i32()).to_u64()
+        for i in first..first + size {
+            let id = world.game.party[i % size]
+            if !world.is_valid_target(id, GA_SELECT) { continue }
+            let count = world.tables.vb_data("SPECIAL_COUNT")
+            let _ = world.speak(id, BORED_SOUND, count)
+            world.game.next_bored = 0
+            return
+        }
+    }
+    // the next try is in a round
+    world.game.next_bored -= world.rules.time.round_size.to_i32()
+}

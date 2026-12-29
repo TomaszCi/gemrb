@@ -1,0 +1,116 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+/// What the party has explored and what it sees.
+namespace gemrb.world
+
+/// Explore::MaxVisibility
+const MAX_SIGHT: i32 = 30
+
+/// The place of a point in the bitmaps. A point left of the area by less than a tile is in the first one, as in C++.
+fn Area.fog_cell(area: Area, p: gemrb.geom.Point) -> Option<u64> { cell_of(area.fog_size, gemrb.geom.Tile { x: p.x / 32, y: p.y / 32 }) }
+
+priv fn Area.uncover(mut area: Area, p: gemrb.geom.Point, only_explored: bool) -> bool {
+    let .Some(cell) = area.fog_cell(p) else { return false }
+    let bit = 1u8 << (cell % 8).to_u8()
+    area.explored[cell / 8] |= bit
+    if !only_explored { area.visible[cell / 8] |= bit }
+    true
+}
+
+/// ExploreTile. False outside of the area.
+pub fn World.explore_tile(mut world: World, area: AreaId, p: gemrb.geom.Point, only_explored: bool) -> bool {
+    let .Some(index) = world.find_area(area) else { return false }
+    world.areas[index].uncover(p, only_explored)
+}
+
+/// The circle of Explore::Init, which has other points than gemrb.geom.circle.
+priv fn sight_ends() -> Vec<gemrb.geom.Point> {
+    let ends: Vec<gemrb.geom.Point> = []
+    let (x, y) = (MAX_SIGHT, 0i32)
+    let (x_change, y_change) = (1 - 2 * MAX_SIGHT, 1i32)
+    let error: i32 = 0
+    while x >= y {
+        for (a, b) in [(x, y), (y, x)] {
+            for (c, d) in [(a, b), (-a, b), (-a, -b), (a, -b)] { ends.push(gemrb.geom.Point.new(c, d)) }
+        }
+        y += 1
+        error += y_change
+        y_change += 2
+        if 2 * error + x_change > 0 {
+            x -= 1
+            error += x_change
+            x_change += 2
+        }
+    }
+    ends
+}
+
+/// ExploreMapChunk: uncovers a circle around the tile. `by_sight`: walls and doors end it. False if nothing of it is in the area.
+pub fn World.explore(mut world: World, area: AreaId, tile: gemrb.geom.Tile, range: i32, by_sight: bool) -> bool {
+    let .Some(index) = world.find_area(area) else { return false }
+    // the fog that is larger than the area is moved by half a tile
+    let shift: i32 = if world.rules.has(gemrb.ie.GFFlags.SMALL_FOG) { 0 } else { 1 }
+    world.areas[index].explore_circle(tile, std.num.min(range, MAX_SIGHT), by_sight, shift)
+}
+
+priv fn Area.explore_circle(mut area: Area, middle: gemrb.geom.Tile, range: i32, by_sight: bool, shift: i32) -> bool {
+    // outside, one can look over doors. In cities that would only cover too much with fog
+    let sees_doors = area.kind & AT_OUTDOOR != 0 && area.kind & AT_CITY == 0
+    let any = false
+    for end in sight_ends() {
+        // one step into a wall is seen
+        let steps_left: i32 = 2
+        let blocked = false
+        let in_sidewall = false
+        let only_explored = false
+        for step in 0..range {
+            let half = MAX_SIGHT / 2
+            let tile = gemrb.geom.Tile { x: middle.x + (end.x * step + half) / MAX_SIGHT + shift, y: middle.y + (end.y * step + half) / MAX_SIGHT + shift }
+            if by_sight && !blocked {
+                let flags = area.terrain.blocked(tile)
+                if flags & PathMapFlags.NO_SEE != 0 {
+                    blocked = true
+                } else if flags & PathMapFlags.SIDEWALL != 0 {
+                    in_sidewall = true
+                } else if in_sidewall {
+                    blocked = true
+                } else if flags & PathMapFlags.DOOR_IMPASSABLE != 0 && sees_doors {
+                    only_explored = true
+                }
+            }
+            if blocked {
+                steps_left -= 1
+                if steps_left == 0 { break }
+            }
+            if area.uncover(tile.origin(), only_explored) { any = true }
+        }
+    }
+    any
+}
+
+/// InCutSceneMode: a cutscene or a dialog.
+fn World.is_in_cutscene(world: World) -> bool {
+    world.control.screen_flags & SCREEN_CUTSCENE != 0 || world.control.dialog_flags & DF_IN_DIALOG != 0
+}
+
+/// UpdateFog without the creatures that appear when the party comes near.
+pub fn World.update_fog(mut world: World, area: AreaId) {
+    let .Some(index) = world.find_area(area) else { return }
+    // a cutscene can show places where nobody is
+    if !world.is_in_cutscene() {
+        world.areas[index].visible = Vec.filled(world.areas[index].visible.len(), 0)
+    }
+    for who in world.areas[index].actors.clone() {
+        let .Some(actor) = world.actor(who) else { continue }
+        let state = actor.stat(gemrb.ie.IE_STATE_ID)
+        if actor.drawing.animation.is_none() || actor.stat(gemrb.ie.IE_EXPLORE) == 0 || state & gemrb.ie.STATE_CANTSEE != 0 { continue }
+        let sight = world.visual_range(.Actor(who))
+        // who sees nothing still sees the place itself. Large numbers are negative ones
+        let range = if state & gemrb.ie.STATE_BLIND != 0 || sight < 2 || sight > 0x7FFFFFFF { 2 } else { std.num.min(sight.to_i32(), MAX_SIGHT) }
+        let tile = actor.core.position.to_tile()
+        let size = actor.motion.circle_size
+        let _ = world.explore(area, tile, range + size, true)
+    }
+}

@@ -1,0 +1,439 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace gemrb.world
+
+const WALK: u32 = PF_SIGHT | PF_ACTORS_ARE_BLOCKING
+
+/// A world with one drawn area and an actor for each one of the drawing.
+struct Walkers {
+    world: World
+    area: AreaId
+    map: DrawnMap
+    actors: Vec<ActorId>
+}
+
+/// A neutral actor of size 1, with its mark on the map.
+fn Walkers.add(mut w: Walkers, tile: gemrb.geom.Tile) -> ActorId fails { NotFound } {
+    let id = w.world.add_actor()
+    w.world.move_actor(id, .Some(w.area))?
+    w.world.modify_actor(id) { mut a =>
+        a.core.position = tile.center()
+        a.motion.circle_size = 1
+        a.modified[gemrb.ie.IE_EA.to_u64()] = gemrb.ie.EA_NEUTRAL
+    }
+    w.world.areas[0].terrain.paint(tile, 1, PathMapFlags.NPC)
+    id
+}
+
+fn walkers(rows: [str], mode: PathMode) -> Walkers fails { BadDrawing, NotFound } {
+    let world = World.new(Rules.new(), 573)
+    let area = world.add_area(gemrb.strings.ResRef.new("ar0100"))
+    let map = draw_map(rows, false)?
+    world.areas[0].terrain = map.terrain.clone()
+    world.paths.mode = mode
+    let tiles_of_actors = [actor.tile for actor in map.actors]
+    let w = Walkers { world, area, map, actors: [] }
+    for tile in tiles_of_actors {
+        let id = w.add(tile)?
+        w.actors.push(id)
+    }
+    w
+}
+
+/// To the end of the map.
+fn Walkers.request(w: Walkers, index: u64, tick: u32 = 0, priority: PathPriority = .Normal) -> PathRequest fails { BadDrawing } {
+    PathRequest {
+        id: 0, actor: w.actors[index], area: w.area, priority, source: w.map.actor_position(index)?, destination: w.map.end_point()?, flags: WALK, tick,
+    }
+}
+
+fn motion_of(world: World, id: ActorId) -> (MovementState, u16) fails { NotFound } {
+    let .Some(actor) = world.actor(id) else { fail NotFound {} }
+    (actor.motion.state, actor.motion.request)
+}
+
+/// The nodes of the result, "-" for a result without nodes and "nothing" without a result.
+fn answer(mut world: World, id: ActorId) -> str {
+    let .Some(found) = world.take_path(id) else { return "nothing" }
+    path_line(found.nodes)
+}
+
+const HALL: [str; 5] = [
+    "#########",
+    "#1......#",
+    "#a.#....#",
+    "#b.#...E#",
+    "#########",
+]
+
+test "T573 immediate answers in the call and queued at the end of the tick" {
+    let now = walkers(HALL, .Immediate)?
+    let who = now.actors[0]
+    let id = now.world.request_path(now.request(0)?)
+    assert id != 0 && now.world.paths.waiting.is_empty()
+    assert motion_of(now.world, who)? == (.FindPathScheduled, id)
+    let .Some(found) = now.world.take_path(who) else { fail NotFound {} }
+    assert found.request.id == id && found.request.actor == who && found.request.destination == nav(7, 3)
+    assert path_flaw(now.map, nav(1, 1), found.nodes) == .None
+    assert last_tile(found.nodes) == tile_at(7, 3)
+    assert motion_of(now.world, who)?.1 == 0
+    // once only
+    assert answer(mut now.world, who) == "nothing"
+
+    let later = walkers(HALL, .Queued)?
+    let queued = later.world.request_path(later.request(0)?)
+    assert queued != 0 && later.world.paths.waiting.len() == 1
+    assert answer(mut later.world, who) == "nothing"
+    assert motion_of(later.world, who)? == (.FindPathScheduled, queued)
+    later.world.search_paths(0)
+    assert later.world.paths.waiting.is_empty()
+    assert answer(mut later.world, who) == path_line(found.nodes)
+}
+
+test "T573 higher priorities and older requests come first" {
+    let w = walkers([
+        "########",
+        "#1.....#",
+        "#a.....#",
+        "#b.....#",
+        "#c.....#",
+        "#d....E#",
+        "########",
+    ], .Queued)?
+    let _ = w.world.request_path(w.request(0, 1, .Normal)?)
+    let _ = w.world.request_path(w.request(1, 2, .High)?)
+    let _ = w.world.request_path(w.request(2, 2, .Normal)?)
+    let _ = w.world.request_path(w.request(3, 3, .Highest)?)
+    let _ = w.world.request_path(w.request(4, 3, .High)?)
+    w.world.search_paths(3)
+    let order = [found.request.actor for found in w.world.paths.found]
+    assert order == [w.actors[3], w.actors[1], w.actors[4], w.actors[0], w.actors[2]]
+}
+
+test "T573 a second request replaces the first" {
+    for mode in [PathMode.Immediate, .Queued] {
+        let w = walkers(HALL, mode)?
+        let who = w.actors[0]
+        let first = w.world.request_path(w.request(0)?)
+        // another actor is not affected
+        let _ = w.world.request_path(w.request(1)?)
+        let again = w.request(0)?
+        again.destination = nav(2, 3)
+        let second = w.world.request_path(again)
+        assert second != first && second != 0
+        w.world.search_paths(0)
+        assert w.world.paths.found.len() == 2
+        let .Some(found) = w.world.take_path(who) else { fail NotFound {} }
+        assert found.request.id == second && last_tile(found.nodes) == tile_at(2, 3)
+        assert answer(mut w.world, w.actors[1]) != "nothing"
+
+        // also a result that nobody took
+        let _ = w.world.request_path(w.request(0)?)
+        w.world.search_paths(1)
+        let last = w.world.request_path(again)
+        w.world.search_paths(2)
+        assert w.world.paths.found.len() == 1 && w.world.paths.found[0].request.id == last
+    }
+}
+
+test "T573 a cancelled request gives nothing" {
+    let w = walkers(HALL, .Queued)?
+    let who = w.actors[0]
+    let _ = w.world.request_path(w.request(0)?)
+    let _ = w.world.request_path(w.request(1)?)
+    w.world.cancel_path(who)
+    assert motion_of(w.world, who)? == (.NoMovement, 0)
+    w.world.search_paths(0)
+    assert answer(mut w.world, who) == "nothing"
+    assert answer(mut w.world, w.actors[1]) != "nothing"
+
+    // who still has a path goes on with it, and a result goes too
+    w.world.modify_actor(who) { mut a => a.motion.path.nodes.push(PathNode { point: nav(2, 1), orientation: .E }) }
+    let _ = w.world.request_path(w.request(0)?)
+    w.world.search_paths(1)
+    w.world.cancel_path(who)
+    assert motion_of(w.world, who)? == (.Moving, 0)
+    assert answer(mut w.world, who) == "nothing"
+}
+
+test "T573 requests of removed actors and areas" {
+    let w = walkers(HALL, .Queued)?
+    let gone = w.actors[0]
+    let member = w.actors[1]
+    let walking = w.actors[2]
+    // both stay when their area goes
+    for id in [member, walking] { w.world.modify_actor(id) { mut a => a.party_slot = 1 } }
+    w.world.modify_actor(walking) { mut a => a.motion.path.nodes.push(PathNode { point: nav(2, 1), orientation: .E }) }
+    for i in 0u64..3 { assert w.world.request_path(w.request(i)?) != 0 }
+
+    assert w.world.remove_actor(gone)
+    assert w.world.remove_area(w.area)
+    w.world.search_paths(0)
+    assert w.world.paths.waiting.is_empty() && w.world.paths.found.is_empty()
+    assert answer(mut w.world, gone) == "nothing"
+    assert motion_of(w.world, member)? == (.NoMovement, 0)
+    assert motion_of(w.world, walking)? == (.Moving, 0)
+
+    // nobody waits for a request that cannot be answered
+    for mode in [PathMode.Immediate, .Queued] {
+        w.world.paths.mode = mode
+        assert w.world.request_path(w.request(0)?) == 0
+        assert w.world.request_path(w.request(1)?) == 0
+        assert motion_of(w.world, member)? == (.NoMovement, 0)
+        assert w.world.paths.waiting.is_empty() && w.world.paths.found.is_empty()
+    }
+}
+
+test "T573 the result of a removed actor" {
+    let w = walkers(HALL, .Immediate)?
+    let _ = w.world.request_path(w.request(0)?)
+    assert w.world.remove_actor(w.actors[0])
+    assert answer(mut w.world, w.actors[0]) == "nothing"
+}
+
+test "T573 a request expires after 60 ticks" {
+    let w = walkers(HALL, .Queued)?
+    let _ = w.world.request_path(w.request(0, 100)?)
+    let _ = w.world.request_path(w.request(1, 101)?)
+    w.world.search_paths(160)
+    // as in C++, an empty path, from which the actor learns that it failed
+    assert answer(mut w.world, w.actors[0]) == "-"
+    assert motion_of(w.world, w.actors[0])?.1 == 0
+    assert answer(mut w.world, w.actors[1]).len() > 1
+    assert w.world.paths.waiting.is_empty()
+}
+
+test "T573 numbers of requests start again" {
+    let w = walkers(HALL, .Queued)?
+    w.world.paths.last_id = 65533
+    let ids: Vec<u16> = [w.world.request_path(w.request(0)?) for _ in 0..3]
+    assert !ids.contains(0) && !ids.contains(65535)
+    assert ids[0] == 65534 && ids[1] != ids[0] && ids[2] != ids[1]
+}
+
+test "T573 the actor does not stand in its own way" {
+    let w = walkers([
+        "########",
+        "#..1..E#",
+        "########",
+    ], .Immediate)?
+    let who = w.actors[0]
+    w.world.modify_actor(who) { mut a =>
+        a.motion.circle_size = 3
+        a.modified[gemrb.ie.IE_EA.to_u64()] = gemrb.ie.EA_ENEMY
+    }
+    // size 3 does not fit between the walls, size 2 does
+    let _ = w.world.request_path(w.request(0)?)
+    assert answer(mut w.world, who) == "-"
+    w.world.modify_actor(who) { mut a => a.motion.circle_size = 2 }
+    w.world.areas[0].terrain.paint(tile_at(3, 1), 3, PathMapFlags.UNMARKED)
+    w.world.areas[0].terrain.paint(tile_at(3, 1), 2, PathMapFlags.NPC)
+    let before = w.world.areas[0].terrain.search.clone()
+    let _ = w.world.request_path(w.request(0)?)
+    assert answer(mut w.world, who) == "104,18:12"
+    assert w.world.areas[0].terrain.search == before
+
+    // a flying one marks nothing, neither before nor after
+    w.world.areas[0].terrain.paint(tile_at(3, 1), 2, PathMapFlags.UNMARKED)
+    w.world.modify_actor(who) { mut a => a.modified[gemrb.ie.IE_DONOTJUMP.to_u64()] = 2 }
+    let _ = w.world.request_path(w.request(0)?)
+    assert answer(mut w.world, who) == "104,18:12"
+    assert w.world.areas[0].terrain.flags(tile_at(3, 1)) == PathMapFlags.PASSABLE
+}
+
+test "T573 others in the way" {
+    let w = walkers([
+        "########",
+        "#1.a..E#",
+        "########",
+    ], .Immediate)?
+    let who = w.actors[0]
+    let other = w.actors[1]
+    let polite = w.request(0)?
+    let pushing = polite
+    pushing.may_ignore_actors = true
+
+    let _ = w.world.request_path(polite)
+    assert answer(mut w.world, who) == "-"
+    let _ = w.world.request_path(pushing)
+    assert answer(mut w.world, who) == "104,18:12"
+
+    // in a fight nobody can be pushed
+    w.world.game.combat_counter = 1
+    let _ = w.world.request_path(pushing)
+    assert answer(mut w.world, who) == "-"
+    w.world.game.combat_counter = 0
+
+    // also not an enemy, but a dead one is not in the way
+    w.world.modify_actor(other) { mut a => a.modified[gemrb.ie.IE_EA.to_u64()] = gemrb.ie.EA_ENEMY }
+    let _ = w.world.request_path(pushing)
+    assert answer(mut w.world, who) == "-"
+    w.world.modify_actor(other) { mut a => a.core.flags = a.core.flags | IF_REALLYDIED }
+    w.world.areas[0].terrain.paint(tile_at(3, 1), 1, PathMapFlags.UNMARKED)
+    let _ = w.world.request_path(pushing)
+    assert answer(mut w.world, who) == "104,18:12"
+}
+
+test "T573 marks follow the allegiance and not the party" {
+    let w = walkers(HALL, .Immediate)?
+    let who = w.actors[0]
+    let neighbour = w.actors[1]
+    let cases: Vec<(u32, u8, u8)> = [
+        (gemrb.ie.EA_PC, 0, PathMapFlags.PC), (gemrb.ie.EA_CHARMED, 0, PathMapFlags.PC), (gemrb.ie.EA_CHARMED + 1, 0, PathMapFlags.NPC),
+        (gemrb.ie.EA_NEUTRAL, 1, PathMapFlags.NPC),
+    ]
+    for (allegiance, party_slot, mark) in cases {
+        for id in [who, neighbour] {
+            w.world.modify_actor(id) { mut a =>
+                a.modified[gemrb.ie.IE_EA.to_u64()] = allegiance
+                a.party_slot = party_slot
+            }
+        }
+        let _ = w.world.request_path(w.request(0)?)
+        // the own mark after the search, and that of a neighbour who is painted again
+        std.test.assert_eq("allegiance $allegiance", w.world.areas[0].terrain.flags(tile_at(1, 1)), PathMapFlags.PASSABLE | mark)
+        std.test.assert_eq("neighbour, allegiance $allegiance", w.world.areas[0].terrain.flags(tile_at(1, 2)), PathMapFlags.PASSABLE | mark)
+    }
+}
+
+// SCHEDULE_MASK of globals.h: hours begin at half past, and the time before the first one wraps around in 32 bits
+test "T573 an actor is in the way only in the hours of its schedule" {
+    let w = walkers([
+        "########",
+        "#1.a..E#",
+        "########",
+    ], .Immediate)?
+    let who = w.actors[0]
+    // a flying one has no mark, so only its cells block
+    w.world.areas[0].terrain.paint(tile_at(3, 1), 1, PathMapFlags.UNMARKED)
+    w.world.modify_actor(w.actors[1]) { mut a => a.modified[gemrb.ie.IE_DONOTJUMP.to_u64()] = 2 }
+    for (time, hour) in [(0u32, 4u32), (2249, 5), (2250, 0), (6749, 0), (6750, 1), (110249, 23), (110250, 0)] {
+        w.world.game.time = time
+        for on in [true, false] {
+            w.world.modify_actor(w.actors[1]) { mut a => a.schedule = if on { 1u32 << hour } else { ~(1u32 << hour) } }
+            let _ = w.world.request_path(w.request(0)?)
+            std.test.assert_eq("time $time, scheduled $on", answer(mut w.world, who), if on { "-" } else { "104,18:12" })
+        }
+    }
+}
+
+test "T573 results of removed actors and areas" {
+    // whether the end of a tick or the actor finds out first
+    for tick_ends in [true, false] {
+        let w = walkers(HALL, .Immediate)?
+        let gone = w.actors[0]
+        let member = w.actors[1]
+        let walking = w.actors[2]
+        for id in [member, walking] { w.world.modify_actor(id) { mut a => a.party_slot = 1 } }
+        w.world.modify_actor(walking) { mut a => a.motion.path.nodes.push(PathNode { point: nav(2, 1), orientation: .E }) }
+        for i in 0u64..3 { assert w.world.request_path(w.request(i)?) != 0 }
+        assert w.world.paths.found.len() == 3
+
+        assert w.world.remove_actor(gone)
+        assert w.world.remove_area(w.area)
+        if tick_ends {
+            w.world.search_paths(1)
+            assert w.world.paths.found.is_empty()
+        }
+        for id in w.actors { assert answer(mut w.world, id) == "nothing" }
+        assert motion_of(w.world, member)? == (.NoMovement, 0)
+        assert motion_of(w.world, walking)? == (.Moving, 0)
+        assert w.world.paths.found.is_empty()
+    }
+}
+
+test "T573 a request that cannot be answered still replaces the older one" {
+    let w = walkers(HALL, .Queued)?
+    let elsewhere = w.world.add_area(gemrb.strings.ResRef.new("ar0110"))
+    assert w.world.remove_area(elsewhere)
+    let nowhere = w.request(0)?
+    nowhere.area = elsewhere
+    for found_already in [false, true] {
+        assert w.world.request_path(w.request(0)?) != 0
+        if found_already { w.world.search_paths(0) }
+        assert w.world.request_path(nowhere) == 0
+        assert w.world.paths.waiting.is_empty() && w.world.paths.found.is_empty()
+        assert motion_of(w.world, w.actors[0])? == (.NoMovement, 0)
+    }
+
+    // and the older one of an actor who is gone
+    assert w.world.request_path(w.request(1)?) != 0
+    let late = w.request(1)?
+    assert w.world.remove_actor(w.actors[1])
+    assert w.world.request_path(late) == 0
+    assert w.world.paths.waiting.is_empty()
+}
+
+test "T573 a request from a later tick has not expired" {
+    let w = walkers(HALL, .Queued)?
+    let _ = w.world.request_path(w.request(0, 5)?)
+    let _ = w.world.request_path(w.request(1, 4000000000)?)
+    w.world.search_paths(3)
+    assert answer(mut w.world, w.actors[0]).len() > 1
+    assert answer(mut w.world, w.actors[1]).len() > 1
+}
+
+test "T573 the second search only drops the flag for actors" {
+    // in the first map the way bends a little, in the second one the goal is near behind a wall
+    let maps: Vec<Vec<str>> = [[
+        "########",
+        "#..1...#",
+        "#......#",
+        "#XXXaXX#",
+        "#XXXX.X#",
+        "#......#",
+        "#.E....#",
+        "########",
+    ], [
+        "#########",
+        "#1a.....#",
+        "#######.#",
+        "#E......#",
+        "#########",
+    ]]
+    let distances: [u32; 2] = [0, tiles(5)]
+    let answers: Vec<Vec<str>> = []
+    for i in 0..maps.len() {
+        let w = walkers(maps[i], .Immediate)?
+        let search = Search {}
+        let ways: Vec<str> = []
+        for flags in [0u32, PF_SIGHT, PF_BACKAWAY, PF_SIGHT | PF_BACKAWAY] {
+            let request = w.request(0)?
+            request.min_distance = distances[i]
+            request.flags = flags | PF_ACTORS_ARE_BLOCKING
+            let _ = w.world.request_path(request)
+            assert answer(mut w.world, w.actors[0]) == "-"
+            request.may_ignore_actors = true
+            let _ = w.world.request_path(request)
+            let way = answer(mut w.world, w.actors[0])
+            let alone = search.path(w.map, drawn_actors(w.map), request.source, request.destination, flags: flags, min_distance: distances[i])
+            std.test.assert_eq("flags $flags", way, path_line(alone))
+            ways.push(way)
+        }
+        answers.push(ways)
+    }
+    // so each flag makes a difference in one of them
+    assert answers[0][1] != answers[0][3]
+    assert answers[1][0] != answers[1][1]
+}
+
+test "T573 no mark is left in an area that the actor has left" {
+    let w = walkers(HALL, .Queued)?
+    let who = w.actors[0]
+    let next = w.world.add_area(gemrb.strings.ResRef.new("ar0110"))
+    w.world.areas[1].terrain = w.map.terrain.clone()
+    let _ = w.world.request_path(w.request(0)?)
+    // the drawing has no marks, and only the other two get one
+    let left = w.map.terrain.clone()
+    for i in 1u64..3 { left.paint(w.map.actor(i)?.tile, 1, PathMapFlags.NPC) }
+    assert w.world.areas[0].terrain.search != left.search
+    w.world.move_actor(who, .Some(next))?
+    assert w.world.areas[0].terrain.search == left.search
+    let entered = w.world.areas[1].terrain.search.clone()
+    w.world.search_paths(0)
+    assert answer(mut w.world, who) == "nothing"
+    assert w.world.areas[0].terrain.search == left.search
+    assert w.world.areas[1].terrain.search == entered
+}

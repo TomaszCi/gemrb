@@ -1,0 +1,1328 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace gemrb.world
+
+// The cases and texts of WorldVectorsSpells.h and of SpellAnswers in WorldVectors.h, in the same order. Expected values that nobody could take from a run of
+// C++ say so.
+
+const WIZARD: u16 = 1
+const PRIEST: u16 = 2
+const INNATE: u16 = 4
+const SIMPLE_SPELL: u32 = 0x40
+const HOSTILE_SPELL: u32 = 0x400
+const SPELL_DURATION: str = "SpellDurationModifier"
+const KIT_OF_WILD_MAGE: u32 = 0x4000 + 30
+/// Feat::SubvocalCasting, 68, is this bit of IE_FEATS3.
+const SUBVOCAL_CASTING: u32 = 1 << 4
+
+// ---- files made here ----
+
+@derive(Copy)
+struct FileEffect { opcode: u32, target: u32, timing: u32, duration: u32 }
+
+struct FileAbility {
+    hostile: u32 = 0
+    target: u32 = 1
+    range: u32 = 0
+    level: u32 = 0
+    time: u32 = 0
+    projectile: u32 = 0
+    effects: Vec<FileEffect> = []
+}
+
+struct SpellFile {
+    kind: u16 = WIZARD
+    flags: u32 = 0
+    graphics: u32 = 0
+    primary: u32 = 0
+    per_level: u32 = 0
+    constant: u32 = 0
+    /// SPL V2.0
+    second: bool = false
+    abilities: Vec<FileAbility> = []
+    own: Vec<FileEffect> = []
+}
+
+/// Little-endian numbers of these sizes, one after another.
+priv fn numbers(fields: [(u32, u64)]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for (value, size) in fields { for i in 0..size { out.push(if i < 4 { ((value >> (8 * i).to_u32()) & 0xff).to_u8() } else { 0 }) } }
+    out
+}
+
+/// An effect of version 1: power 2, parameters 5 and 6, any chance, saving throw bonus 3.
+priv fn effect_bytes(e: FileEffect) -> Vec<u8> {
+    numbers([
+        (e.opcode, 2), (e.target, 1), (2, 1), (5, 4), (6, 4), (e.timing, 1), (0, 1), (e.duration, 4), (100, 1), (0, 1), (0, 8), (0, 12), (3, 4), (0, 4),
+    ])
+}
+
+/// Bytes of WorldVectorsSpells.h. The secondary type of the spell is 4 and its level 3.
+priv fn spell_file(spell: SpellFile) -> Vec<u8> {
+    let start: u32 = if spell.second { 0x82 } else { 0x72 }
+    let count = spell.abilities.len().to_u32()
+    let out = std.bytes.of_str(if spell.second { "SPL V2.0" } else { "SPL V1  " })
+    out.append_copy(numbers([
+        (0, 16), (spell.flags, 4), (spell.kind.to_u32(), 2), (0, 4), (spell.graphics, 2), (0, 1), (spell.primary, 2), (4, 1), (spell.per_level, 4),
+        (spell.constant, 4), (0, 4), (3, 4), (0, 44), (start, 4), (count, 2), (start + 40 * count, 4), (0, 2), (spell.own.len().to_u32(), 2),
+    ]))
+    if spell.second { out.append_copy(numbers([(spell.per_level, 1), (spell.constant, 1), (0, 14)])) }
+    let effects: Vec<u8> = []
+    for e in spell.own { effects.append_copy(effect_bytes(e)) }
+    for a in spell.abilities {
+        out.append_copy(numbers([
+            (1, 1), (a.hostile, 1), (0, 10), (a.target, 1), (0, 1), (a.range, 2), (a.level, 2), (a.time, 4), (0, 8), (a.effects.len().to_u32(), 2),
+            ((effects.len() / 48).to_u32(), 2), (0, 4), (a.projectile, 2),
+        ]))
+        for e in a.effects { effects.append_copy(effect_bytes(e)) }
+    }
+    out.append_copy(effects)
+    out
+}
+
+/// Three abilities for the levels 0, 5 and 9 with the ranges 30, 60 and 100 and the times 9, 4 and 12.
+priv fn growing(target: u32, flags: u32 = 0) -> SpellFile {
+    SpellFile {
+        flags, abilities: [
+            FileAbility { target, range: 30, time: 9 }, FileAbility { target, range: 60, level: 5, time: 4 },
+            FileAbility { target, range: 100, level: 9, time: 12 },
+        ],
+    }
+}
+
+priv fn table_bytes(text: str) -> Vec<u8> { std.bytes.of_str("2DA V1.0\n$text") }
+
+// ---- texts ----
+
+/// The sound of a glow, which has to be a voice at the place of the caster in his direction. `applied` is what goes to him at once.
+priv fn told(mut world: World, id: ActorId, applied: EffectList) -> str fails { NotFound } {
+    let parts: Vec<str> = []
+    let events = world.take_events()
+    let caster = world.actor(id).get()?
+    for event in events {
+        parts.push(match event {
+            .Sound(sound) => if sound.preset == .SpatialVoice && sound.channel == "CASTING" && sound.facing == .Some(caster.motion.orientation) {
+                "sound ${res_text(sound.name)} 100 at ${if sound.place is .Some(p) { point_text(p) } else { "none" }},0"
+            } else {
+                "another voice"
+            },
+            _ => "another event",
+        })
+    }
+    if !applied.effects.is_empty() { parts.push("effects on ${id_text(id.id)} ${effects_text(applied)}") }
+    if parts.is_empty() { "" } else { " | ${std.text.join(parts, "; ")}" }
+}
+
+/// WholeEffects of WorldVectorsSpells.h.
+priv fn whole_effects(list: EffectList) -> str {
+    list_or_dash([
+        "${e.effect.opcode}>${e.effect.target} ${e.effect.power}(${e.effect.parameter1},${e.effect.parameter2}) t${e.effect.timing} d${e.effect.duration} b${signed(e.effect.save_bonus)} v${e.effect.is_variable} q${e.effect.primary_type}/${e.effect.secondary_type} s${res_text(e.effect.source_name)}/${e.effect.source_type} f${hex_text(e.effect.source_flags)} i${e.effect.slot} j${e.effect.projectile} l${e.spell_level}/${signed(e.effect.caster_level)} c${number_text(e.caster)} @${point_text(e.effect.position)}"
+        for e in list.effects
+    ], ", ")
+}
+
+priv fn cast_text(block: SpellEffects) -> str { "${whole_effects(block.projectile)} ; ${whole_effects(block.caster)}" }
+
+// ---- who casts ----
+
+/// Put of WorldVectors6.h.
+priv fn put_signed_stats(mut world: World, id: ActorId, stats: [(u32, i32)]) {
+    let _ = world.modify_actor(id) { mut a => for (stat, value) in stats { set_both(mut a, stat, to_bits(value)) } }
+}
+
+/// NoLevels of WorldVectors6.h.
+priv fn clear_levels(mut world: World, id: ActorId) { put_signed_stats(mut world, id, [(stat, 0i32) for stat in LEVEL_SLOTS]) }
+
+/// Protagon of WorldVectors6.h.
+priv fn put_caster(mut world: World, stats: [(u32, i32)]) -> ActorId needs { Creatures, Effects, GuiRules, std.Log, gemrb.res.Resources } fails { NotFound } {
+    let id = put_creature(mut world, world.game.current.get()?, .Protagon, at(600, 900))?
+    put_signed_stats(mut world, id, stats)
+    let _ = world.take_events()
+    id
+}
+
+/// Member of WorldVectors6.h.
+priv fn put_party_caster(mut world: World) -> ActorId needs { Creatures, Effects, GuiRules, std.Log, gemrb.res.Resources } fails { NotFound } {
+    let id = add_member(mut world, world.game.current.get()?, at(600, 900))?
+    let _ = world.take_events()
+    id
+}
+
+priv fn first_door(world: World) -> ScriptableRef { .Door(DoorId { area: AreaId { id: world.areas[0].core.id }, id: world.areas[0].doors[0].core.id }) }
+
+/// The only effect on an actor, forever, or none.
+priv fn put_effect(mut world: World, id: ActorId, name: str, parameter1: i32, parameter2: i32) {
+    let opcode = world.rules.opcode(name)
+    let _ = world.modify_actor(id) { mut a =>
+        a.effects = EffectList {}
+        if opcode is .Some(number) {
+            a.effects.add(LiveEffect { effect: gemrb.formats.Effect { opcode: number, parameter1: to_bits(parameter1), parameter2: to_bits(parameter2), timing: 1 } })
+        }
+    }
+}
+
+// ---- T611: the spells of each game ----
+
+priv fn are_known(effects: [gemrb.formats.Effect]) -> bool { !effects.any { e => e.opcode > 511 } }
+
+/// SpellAnswers of WorldVectors.h. `pro -` is a fixed text, as C++ finds no file for these projectiles. "other casts" has their numbers. `dir` takes the copies of spells that WorldVectors.h makes.
+priv fn check_spells(game: str, seed: u64, dir: str) needs { std.Log, std.sys.Fs, std.test.Asserts } fails {
+    AreaError, std.sys.IoError, std.Malformed, NotFound
+} {
+    for (copy, original) in [("spwi101", "wmagic1"), ("spwi102", "wmagic2"), ("sppr101", "wpray1"), ("spin101", "winnate")] {
+        std.sys.Fs.write("$dir/$copy.spl", std.sys.Fs.read("gemrb/tests/resources/world/$original.spl")?)?
+    }
+    provide { gemrb.res.Live(game_files(game, dir)?), Creatures.Files, Noted } {
+        let third = game == "iwd2"
+        let world = vector_world(seed)?
+        let before = world.rng.clone()
+        let id = put_party_caster(mut world)?
+        let caster: ScriptableRef = .Actor(id)
+        let clean = world.actor(id).get()?.base.clone()
+        let v = gemrb.testkit.Vectors.new()
+        // C++ draws one more while it makes the world, which the first line counts too
+        let earlier: u64 = 1
+        let names: Vec<str> = [
+            "WMAGIC1", "WMAGIC2", "WMAGIC3", "WPRAY1", "WPRAY2", "WINNATE", "WSONG", "WPOINT", "SPWI101", "SPWI102", "SPPR101", "SPIN101",
+        ]
+        if third { names.push("IWD2") } else { for name in ["V1", "SIMPLE"] { names.push(name.clone()) } }
+        for text in names {
+            let name = resource(text)
+            for level in 0i32..21 {
+                let index: Option<u64> = .None
+                let (range, form, projectile, known, empty) = (0u16, 0u8, 0u32, false, true)
+                if world.spell(name) is .Some(spell) {
+                    index = spell.ability_index(level)
+                    if index is .Some(i) {
+                        let ability = spell.ability(i).get()?
+                        range = ability.range
+                        form = ability.form
+                        projectile = ability.projectile.to_u32()
+                        known = are_known(ability.effects)
+                        empty = ability.effects.is_empty()
+                    }
+                }
+                let .Some(i) = index else {
+                    v.line("$text $level -1")
+                    continue
+                }
+                if !known {
+                    v.line("$text $level $i range $range opcode")
+                    continue
+                }
+                let block = if empty { SpellEffects {} } else { world.spell_effects(name, .Some(i), level, .Some(caster), at(700, 900), projectile) }
+                let distance = world.casting_distance(name, caster)
+                let drawn = draws(mut before, world.rng) + earlier
+                earlier = 0
+                v.line("$text $level $i range $range pro - $distance $form ${effects_text(block.projectile)} draws $drawn${told(mut world, id, block.caster)?}")
+            }
+
+            let (kind, known, own_known) = (0u16, false, false)
+            if world.spell(name) is .Some(spell) {
+                kind = spell.data.kind
+                known = !spell.data.abilities.any { a => !are_known(a.effects) }
+                own_known = are_known(spell.data.effects)
+            }
+            let distances = ""
+            for class in 1u32..12 {
+                if !third && (world.rules.levels.level_stats.get_cloned(class.to_u64() - 1) ?? []).is_empty() { continue }
+                let stats = clean.clone()
+                stats[gemrb.ie.IE_MC_FLAGS.to_u64()] = 0
+                stats[gemrb.ie.IE_CLASS.to_u64()] = class
+                for stat in [gemrb.ie.IE_LEVEL, gemrb.ie.IE_LEVEL2, gemrb.ie.IE_LEVEL3] { stats[stat.to_u64()] = 9 }
+                if third { for i in 0u64..13 { stats[LEVEL_SLOTS[i].to_u64()] = if world.rules.levels.ids[i] == class { 9 } else { 0 } } }
+                let _ = world.modify_actor(id) { mut a =>
+                    a.base = stats.clone()
+                    a.modified = stats.clone()
+                }
+                distances.push(" $class:${world.caster_level(id, kind)}:${world.casting_distance(name, caster)}")
+            }
+            let taming = if known { bit(world.is_taming_spell(name)).to_i32() } else { -1 }
+            v.line("$text distance$distances damage ${bit(world.is_damage_spell(name))} taming $taming")
+            for ticks in [1u32, 3, 4, 60] {
+                for sex in 1u32..5 {
+                    let glow = EffectList {}
+                    if world.casting_glow(name, id, ticks, sex) is .Some(effect) { glow.add(effect) }
+                    v.line("$text glow $ticks $sex ${effects_text(glow)}${told(mut world, id, EffectList {})?}")
+                }
+            }
+            if !known || !own_known { continue }
+
+            let times: Vec<u32> = []
+            for speed in -3i32..13 {
+                let _ = world.modify_actor(id) { mut a =>
+                    a.modified = a.base.clone()
+                    a.modified[gemrb.ie.IE_MENTALSPEED.to_u64()] = to_bits(speed)
+                }
+                times.push(world.casting_time(name, caster, 5))
+            }
+            let glow = EffectList {}
+            if world.casting_glow(name, id, times[0], world.actor(id).get()?.stat(gemrb.ie.IE_SEX)) is .Some(effect) { glow.add(effect) }
+            // The casts themselves are T619: each draws 11 numbers and refreshes the actions of the member. The rest of the line is known here.
+            v.line("$text time ${std.text.join(["$t" for t in times], " ")} draws 176${told(mut world, id, glow)?}; flags 8")
+        }
+
+        let special = world.tables.special_spells()
+        for i in 0..special.len() {
+            let name = special[i].name
+            let _ = world.modify_actor(id) { mut a =>
+                a.modified = clean.clone()
+                a.modified[gemrb.ie.IE_STATE_ID.to_u64()] = gemrb.ie.STATE_SILENCED
+            }
+            let silenced = world.check_special_spell(name, id)
+            let _ = world.modify_actor(id) { mut a => a.modified[gemrb.ie.IE_STATE_ID.to_u64()] = 0 }
+            let flags = world.tables.special_spell(name_of(name))
+            v.line("special $i ${res_text(name)} $flags ${special[i].amount} ${special[i].bonus_limit} $silenced ${world.check_special_spell(name, id)}")
+        }
+        if third {
+            for list in ["listspll", "listinnt", "listdomn", "listsong", "listshap"] {
+                let spells: Vec<str> = []
+                if world.tables.load(list) is .Some(table) {
+                    for row in 0..table.row_count() { spells.push(table.field(row, table.field_count(row) - 1).to_owned()) }
+                }
+                for spell in spells {
+                    let books = ""
+                    for class in 0u32..7 {
+                        let (book, level) = world.book_of_spell(resource(spell), 0, 1u32 << class, 0x8000)
+                        books.push(" $book:$level")
+                    }
+                    v.line("book $list ${res_text(resource(spell))}$books")
+                }
+            }
+        }
+        v.assert_equal("world.txt", "spells in $game")?
+    }
+}
+
+test "T611 spells in Baldur's Gate" {
+    provide { std.sys.Host, std.Log.Null } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        check_spells("bg1", 611, t.path())?
+    }
+}
+
+test "T611 spells in Baldur's Gate 2" {
+    provide { std.sys.Host, std.Log.Null } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        check_spells("bg2", 6111, t.path())?
+    }
+}
+
+test "T611 spells in Heart of Winter" {
+    provide { std.sys.Host, std.Log.Null } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        check_spells("how", 6112, t.path())?
+    }
+}
+
+test "T611 spells in Icewind Dale 2" {
+    provide { std.sys.Host, std.Log.Null } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        check_spells("iwd2", 6113, t.path())?
+    }
+}
+
+test "T611 spells in Planescape" {
+    provide { std.sys.Host, std.Log.Null } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        check_spells("pst", 6114, t.path())?
+    }
+}
+
+/// GameData::GetSpell: C++ logs a file that is missing or has a wrong signature and has no spell, and keeps the others.
+/// D60: CUT is a whole head without its abilities. C++ does not see that and keeps a spell with undefined fields. Expected is no spell.
+test "T611 files of spells" {
+    provide { std.sys.Host, std.Log.Null } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let whole = spell_file(growing(1))
+        std.sys.Fs.write("${t.path()}/whole.spl", whole)?
+        std.sys.Fs.write("${t.path()}/cut.spl", whole.slice(0, 0x72))?
+        std.sys.Fs.write("${t.path()}/other.spl", std.bytes.of_str("ITM V1  "))?
+        provide { gemrb.res.Live(game_files("bg2", t.path())?) } {
+            let world = new_world(1)
+            for name in ["nofile", "cut", "other", ""] {
+                assert world.spell(resource(name)).is_none()
+                assert world.casting_time(resource(name), .Game, 1) == 0
+                assert cast_text(world.spell_effects(resource(name), .Some(0), 1, .None, at(0, 0), 0)) == "- ; -"
+            }
+            assert world.spell(resource("whole")) is .Some(spell) && spell.data.abilities.len() == 3 && spell.name == resource("whole")
+            // it is not read again
+            std.sys.Fs.write("${t.path()}/whole.spl", spell_file(SpellFile {}))?
+            assert world.spell(resource("WHOLE")) is .Some(kept) && kept.data.abilities.len() == 3 && world.spells.len() == 1
+        }
+    }
+}
+
+// ---- T611: glow and sounds, special spells, books, opcodes ----
+
+test "T611 glows of casts" {
+    provide { std.sys.Host, std.Log.Null } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let rows = "*\n RESREF SOUND EFFECT\n"
+        let numbers_of_sounds = ["*", "0", "5", "9", "10", "12", "99", "100", "255", "256", "-1", "-2", "300"]
+        for i in 0..numbers_of_sounds.len() { rows.push("R$i GLOW$i ${numbers_of_sounds[i]} *\n") }
+        std.sys.Fs.write("${t.path()}/cgtable.2da", table_bytes(rows))?
+        let graphics: Vec<u32> = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 65535]
+        for number in graphics {
+            for kind in 0u16..6 { std.sys.Fs.write("${t.path()}/g${number}k$kind.spl", spell_file(SpellFile { graphics: number, kind }))? }
+        }
+        let cases: Vec<(u32, u16, u32, u32)> = [(number, WIZARD, 60, 1) for number in graphics]
+        for number in [2u32, 5] { for ticks in 0u32..5 { for sex in 1u32..3 { cases.push((number, WIZARD, ticks, sex)) } } }
+        for sex in 0u32..11 { cases.push((5, WIZARD, 60, sex)) }
+        for kind in 0u16..6 { cases.push((5, kind, 60, 2)) }
+
+        let lines: Vec<str> = []
+        for game in ["bg1", "bg2", "how", "pst"] {
+            provide { gemrb.res.Live(game_files(game, t.path())?), Creatures.Files, Noted } {
+                let world = vector_world(1)?
+                let id = put_party_caster(mut world)?
+                for (number, kind, ticks, sex) in cases {
+                    let name = resource("G${number}K$kind")
+                    let sound = if world.spell(name) is .Some(spell) { "${spell.casting_sound}" } else { "no spell" }
+                    let glow = EffectList {}
+                    if world.casting_glow(name, id, ticks, sex) is .Some(effect) { glow.add(effect) }
+                    let projectile = if glow.effects.is_empty() { "none" } else { "${glow.effects[0].effect.projectile}" }
+                    lines.push("$game $number $kind $ticks $sex = $sound ${effects_text(glow)} j$projectile${told(mut world, id, EffectList {})?}")
+                }
+            }
+        }
+        assert_lines(lines, "glows of casts", [])?
+    }
+}
+
+test "T611 special spells" {
+    provide { std.sys.Host, std.Log.Null } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let rows = "0\n FLAGS AMOUNT LIMIT\n"
+        let flags: Vec<i32> = [0, 1, 2, 3, 4, 5, 6, 7, 8, 32, 64, 128, -1]
+        for i in 0..flags.len() { rows.push("FLAG$i ${flags[i]} 0 0\n") }
+        std.sys.Fs.write("${t.path()}/splspec.2da", table_bytes(rows))?
+        let lines: Vec<str> = []
+        for game in ["bg2", "iwd2"] {
+            provide { gemrb.res.Live(game_files(game, t.path())?), Creatures.Files, Noted } {
+                let world = vector_world(1)?
+                for state in ["speaks", "silenced", "feat", "vocalize"] {
+                    let id = put_caster(mut world, [(gemrb.ie.IE_FEATS1, 0), (gemrb.ie.IE_FEATS1 + 1, 0), (gemrb.ie.IE_FEATS1 + 2, 0), (gemrb.ie.IE_STATE_ID, 0)])?
+                    let _ = world.modify_actor(id) { mut a =>
+                        if state != "speaks" { a.modified[gemrb.ie.IE_STATE_ID.to_u64()] = gemrb.ie.STATE_SILENCED }
+                        if state == "feat" { a.base[(gemrb.ie.IE_FEATS1 + 2).to_u64()] = SUBVOCAL_CASTING }
+                        if state == "vocalize" {
+                            a.spell_states = Vec.filled(8, 0)
+                            a.spell_states[(gemrb.ie.SS_VOCALIZE >> 5).to_u64()] = 1u32 << (gemrb.ie.SS_VOCALIZE & 31)
+                        }
+                    }
+                    let a = world.actor(id).get()?
+                    lines.push("$game $state = silenced ${bit(world.is_silenced(a))}")
+                    for i in 0..flags.len() + 1 {
+                        lines.push("$game FLAG$i $state = ${world.tables.special_spell("FLAG$i")} ${world.check_special_spell(resource("FLAG$i"), id)}")
+                    }
+                }
+            }
+        }
+        assert_lines(lines, "special spells", [])?
+    }
+}
+
+/// SPELL_LISTS of WorldVectorsSpells.h.
+priv fn write_spell_lists(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for (name, text) in [
+        ("listspll", "0\n BARD CLERIC DRUID PALADIN RANGER SORCERER WIZARD NAME\n0 0 2 0 0 3 0 0 SPAAA\n1 1 1 1 1 1 1 1 SPBBB\n2 0 0 0 0 0 5 6 SPCCC\n3 0 0 0 0 0 0 0 SPDDD\n4 9 8 7 6 5 4 3 SPEEE\n5 4 4 4 4 4 4 4 SPFFF\n"),
+        ("listmage", "0\n A B C D E F G H I NAME\n0 7 7 7 7 7 7 7 7 7 SPCCC\n"),
+        ("listdomn", "0\n A B C D E F G H I NAME\n0 0 3 0 0 0 0 0 0 1 SPAAA\n1 1 1 1 1 1 1 1 1 1 **CCC\n2 2 2 0 0 0 0 0 0 0 SPEEE\n3 0 4 5 0 0 0 0 0 0 SPEEE\n"),
+        ("listinnt", "0\n NAME\n0 SPINN\n1 SPFFF\n"), ("listsong", "0\n X NAME\n0 1 SPSNG\n1 1 SPTWO\n"),
+        ("listshap", "0\n NAME\n0 SPSHP\n1 SPTWO\n2 SPINN\n"),
+    ] { std.sys.Fs.write("$dir/$name.2da", table_bytes(text))? }
+}
+
+test "T611 books of spells" {
+    provide { std.sys.Host, std.Log.Null } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        write_spell_lists(t.path())?
+        let cases: Vec<(str, u16, u32, u32)> = []
+        for name in ["SPAAA", "spbbb", "SPCCC", "SPDDD", "SPEEE", "SPFFF", "SPINN", "SPSNG", "SPSHP", "SPTWO", "SPGONE", "**CCC"] {
+            for classes in [0u32, 1, 2, 0x12, 0x20, 0x40, 0x60, 0x7f, 0x80, 0x700] { cases.push((name.clone(), 9, classes, 0x8000)) }
+        }
+        for name in ["SPAAA", "SPEEE"] {
+            for kit in [0x8000u32, 0x10000, 0x18000, 0x20000, 0x800000, 0x1000000] {
+                for level in 0u16..5 { cases.push((name.clone(), level, 2, kit)) }
+            }
+        }
+        provide { gemrb.res.Live(game_files("iwd2", t.path())?) } {
+            let world = new_world(1)
+            let lines: Vec<str> = []
+            for (name, before, classes, kit) in cases {
+                let (book, level) = world.book_of_spell(resource(name), before, classes, kit)
+                lines.push("$name $before ${hex_text(classes)} ${hex_text(kit)} = $book $level")
+            }
+            assert_lines(lines, "books of spells", [])?
+        }
+    }
+}
+
+/// D953 and D955: C++ ends with an assertion for a spell of a domain that is not in listspll.2da, and takes the logarithm of 0 for a kit before those of the clerics.
+/// Expected are the spell without the domain and no domain.
+test "T611 books that C++ cannot find" {
+    provide { std.sys.Host, std.Log.Null } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        write_spell_lists(t.path())?
+        std.sys.Fs.write("${t.path()}/listdomn.2da", table_bytes("0\n A B C D E F G H I NAME\n0 1 1 1 1 1 1 1 1 1 SPGONE\n1 0 3 0 0 0 0 0 0 0 SPAAA\n"))?
+        provide { gemrb.res.Live(game_files("iwd2", t.path())?) } {
+            let world = new_world(1)
+            assert world.book_of_spell(resource("SPGONE"), 0, 2, 0x8000) == (6, 0)
+            // the rows behind it count
+            assert world.book_of_spell(resource("SPAAA"), 2, 2, 0x10000) == (7, 2)
+            for kit in [0u32, 0x4000] { assert world.book_of_spell(resource("SPAAA"), 2, 2, kit) == (1, 1) }
+        }
+        // D953: only the names in one of the lists. For the domains C++ reads behind the end of an empty list, and for the others it has the book 6 with level 0.
+        // Expected are no domain, and the book of the class with level 0.
+        for (list, want) in [("listdomn", (1u64, 1u16)), ("listspll", (1, 0))] {
+            write_spell_lists(t.path())?
+            for name in ["listmage", "listdomn", list.clone()] { std.sys.Fs.write("${t.path()}/$name.2da", table_bytes("0\n NAME\n0 SPAAA\n"))? }
+            provide { gemrb.res.Live(game_files("iwd2", t.path())?) } {
+                let world = new_world(1)
+                assert world.book_of_spell(resource("SPAAA"), 0, 2, 0x8000) == want
+            }
+        }
+        // the same without listdomn.2da, read from C++ (GetKitSpell), as its engine always finds it
+        let alone = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move alone)
+        write_spell_lists(alone.path())?
+        std.sys.Fs.remove("${alone.path()}/listdomn.2da")?
+        std.sys.Fs.write("${alone.path()}/gemrb.ini", std.sys.Fs.read("gemrb/unhardcoded/iwd2/gemrb.ini")?)?
+        let files = gemrb.res.Manager.new()
+        files.add(alone.path(), gemrb.res.Source.cached(alone.path())?)
+        provide { gemrb.res.Live(files) } {
+            let world = new_world(1)
+            assert world.book_of_spell(resource("SPAAA"), 0, 2, 0x8000) == (1, 1)
+        }
+    }
+}
+
+/// A spell that no file has, instead of the last one.
+priv fn insert_spell(mut world: World, move data: gemrb.formats.Spell) -> gemrb.strings.ResRef {
+    let name = resource("MADE")
+    let _ = world.spells.insert(name, LoadedSpell { name, data, casting_sound: -1 })
+    name
+}
+
+test "T611 opcodes of spells" {
+    provide { std.sys.Host, std.Log.Null } {
+        let lines: Vec<str> = []
+        for game in ["bg1", "bg2", "how", "iwd", "iwd2", "pst"] {
+            provide { gemrb.res.Live(game_files(game)?), Creatures.Files, Noted } {
+                let world = vector_world(1)?
+                let id = put_party_caster(mut world)?
+                // all for the caster
+                let effects = [gemrb.formats.Effect { opcode, target: 1 } for opcode in 0u32..512]
+                let all = insert_spell(mut world, gemrb.formats.Spell { abilities: [gemrb.formats.SpellAbility { effects: effects.clone() }] })
+                let block = world.spell_effects(all, .Some(0), 1, .Some(.Actor(id)), at(600, 900), 0)
+                assert block.caster.effects.len() + block.projectile.effects.len() == 512
+                let (taming, damage) = ("", "")
+                for effect in effects {
+                    let name = insert_spell(mut world, gemrb.formats.Spell { abilities: [gemrb.formats.SpellAbility { effects: [effect.clone()] }] })
+                    if world.is_taming_spell(name) { taming.push(" ${effect.opcode}") }
+                    if world.is_damage_spell(name) { damage.push(" ${effect.opcode}") }
+                }
+                lines.push("$game other target${std.text.join([" ${e.effect.opcode}" for e in block.projectile.effects], "")}")
+                lines.push("$game taming$taming")
+                lines.push("$game damage$damage")
+                let both = [gemrb.formats.Effect { opcode } for opcode in [12u32, world.rules.opcode("Cure:Death").get()?]]
+                for (kind, spell) in [
+                    ("two abilities", gemrb.formats.Spell { abilities: [gemrb.formats.SpellAbility {}, gemrb.formats.SpellAbility { effects: both.clone() }] }),
+                    ("simple", gemrb.formats.Spell {
+                        flags: SIMPLE_SPELL, abilities: [gemrb.formats.SpellAbility {}, gemrb.formats.SpellAbility { effects: both.clone() }],
+                    }),
+                    ("own", gemrb.formats.Spell { abilities: [gemrb.formats.SpellAbility {}, gemrb.formats.SpellAbility {}], effects: both.clone() }),
+                ] {
+                    let name = insert_spell(mut world, spell.clone())
+                    lines.push("$game $kind = damage ${bit(world.is_damage_spell(name))} taming ${bit(world.is_taming_spell(name))}")
+                }
+            }
+        }
+        assert_lines(lines, "opcodes of spells", [])?
+    }
+}
+
+// ---- T672: blocks of effects ----
+
+/// Two abilities, for the levels 0 and 5. Only the second is hostile.
+priv fn block_spell(kind: u16, flags: u32 = 0, primary: u32 = 0) -> SpellFile {
+    let mixed: Vec<FileEffect> = [
+        FileEffect { opcode, target, timing, duration }
+        for (opcode, target, timing, duration) in [
+            (12u32, 2u32, 1u32, 0u32), (15, 1, 0, 100), (17, 0, 3, 100), (258, 1, 4, 50), (259, 1, 9, 50), (12, 1, 10, 7), (195, 2, 0, 60), (44, 5, 0, 33),
+        ]
+    ]
+    SpellFile {
+        kind, flags, primary,
+        abilities: [
+            FileAbility { range: 30, time: 1, projectile: 6, effects: mixed },
+            FileAbility {
+                hostile: 4, range: 60, level: 5, time: 1, projectile: 10,
+                effects: [FileEffect { opcode: 12, target: 2, timing: 1, duration: 0 }, FileEffect { opcode: 15, target: 1, timing: 0, duration: 200 }],
+            },
+        ],
+        own: [
+            FileEffect { opcode: 15, target: 2, timing: 0, duration: 100 }, FileEffect { opcode: 12, target: 0, timing: 1, duration: 0 },
+            FileEffect { opcode: 44, target: 5, timing: 4, duration: 30 },
+        ],
+    }
+}
+
+/// BlockFiles of WorldVectorsSpells.h.
+priv fn write_block_files(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let simple = block_spell(WIZARD, SIMPLE_SPELL)
+    simple.per_level = 3
+    simple.constant = 4
+    std.sys.Fs.write("$dir/simple1.spl", spell_file(simple))?
+    simple.flags = 0x4000
+    simple.second = true
+    std.sys.Fs.write("$dir/simple2.spl", spell_file(simple))?
+    let large = block_spell(WIZARD)
+    large.abilities[0].effects = [
+        FileEffect { opcode: 15, target: 2, timing: 0, duration: 100000000 }, FileEffect { opcode: 15, target: 2, timing: 0, duration: 3 },
+    ]
+    std.sys.Fs.write("$dir/large.spl", spell_file(large))?
+    std.sys.Fs.write("$dir/hostile.spl", spell_file(block_spell(WIZARD, HOSTILE_SPELL)))?
+    for kind in 0u16..6 { std.sys.Fs.write("$dir/kind$kind.spl", spell_file(block_spell(kind)))? }
+    for primary in [1u32, 2, 4, 6, 9] { std.sys.Fs.write("$dir/school$primary.spl", spell_file(block_spell(INNATE, 0, primary)))? }
+}
+
+struct BlockCase {
+    name: str
+    index: i32 = 0
+    level: i32 = 1
+    stats: Vec<(u32, i32)> = []
+    /// Parameter 2 of an effect SpellDurationModifier with 200, or -1 for none.
+    modifier: i32 = -1
+    /// A member, a door or nobody
+    caster: str = "m"
+    projectile: u32 = 0
+}
+
+/// The cases that all three games have.
+priv fn block_cases() -> Vec<BlockCase> {
+    let longer: Vec<(u32, i32)> = [(gemrb.ie.IE_SPELLDURATIONMODMAGE, 50), (gemrb.ie.IE_SPELLDURATIONMODMAGE + 1, 150)]
+    let cases: Vec<BlockCase> = [
+        BlockCase { name: "KIND1" }, BlockCase { name: "KIND1", index: 1, level: 5 }, BlockCase { name: "KIND1", index: 1, level: 5, projectile: 77 },
+        BlockCase { name: "KIND1", index: -1, level: 5 }, BlockCase { name: "KIND1", index: -1, level: 5, stats: longer.clone() },
+        BlockCase { name: "HOSTILE" }, BlockCase { name: "KIND1", stats: longer.clone(), caster: "d" },
+        BlockCase { name: "KIND1", stats: longer.clone(), caster: "n" }, BlockCase { name: "KIND1", index: -1, caster: "n" },
+    ]
+    for kind in 0i32..6 { cases.push(BlockCase { name: "KIND$kind", stats: longer.clone() }) }
+    for value in [250i32, -50] { cases.push(BlockCase { name: "LARGE", stats: [(gemrb.ie.IE_SPELLDURATIONMODMAGE, value)] }) }
+    // the modifier 2, for songs, is D956
+    for name in ["KIND5", "KIND3"] { for modifier in 0i32..2 { cases.push(BlockCase { name: name.clone(), stats: longer.clone(), modifier }) } }
+    cases.push(BlockCase { name: "KIND1", modifier: 2 })
+    for name in ["SIMPLE1", "SIMPLE2"] {
+        for level in [0i32, 1, 20] { cases.push(BlockCase { name: name.clone(), index: level, level }) }
+        cases.push(BlockCase { name: name.clone(), index: 7, level: 7, stats: longer.clone() })
+        cases.push(BlockCase { name: name.clone(), index: -1, level: 7 })
+    }
+    cases
+}
+
+/// Compares the lines of one game. `before` and `after` are the numbers of lines of the other games.
+priv fn check_blocks(game: str, dir: str, cases: [BlockCase], before: u64, after: u64) needs { std.Log, std.sys.Fs, std.test.Asserts } fails {
+    AreaError, std.sys.IoError, std.Malformed, NotFound
+} {
+    write_block_files(dir)?
+    provide { gemrb.res.Live(game_files(game, dir)?), Creatures.Files, Noted } {
+        let world = vector_world(1)?
+        let id = put_party_caster(mut world)?
+        let clean = world.actor(id).get()?.modified.clone()
+        let lines: Vec<str> = []
+        for one in cases {
+            put_effect(mut world, id, if one.modifier < 0 { "" } else { SPELL_DURATION }, 200, one.modifier)
+            let _ = world.modify_actor(id) { mut a =>
+                a.modified = clean.clone()
+                for (stat, value) in one.stats { a.modified[stat.to_u64()] = to_bits(value) }
+            }
+            let caster: Option<ScriptableRef> = match one.caster { "m" => .Some(.Actor(id)), "d" => .Some(first_door(world)), _ => .None }
+            let index: Option<u64> = if one.index < 0 { .None } else { .Some(one.index.to_u64()) }
+            let block = world.spell_effects(resource(one.name), index, one.level, caster, at(700, 900), one.projectile)
+            let stats = list_or_dash(["$stat:$value" for (stat, value) in one.stats], ",")
+            lines.push("$game ${one.name} ${one.index} ${one.level} ${one.projectile} ${one.caster} $stats ${one.modifier} = ${cast_text(block)}")
+            // it only answers, the caller applies what is for the caster
+            assert world.take_events().is_empty()
+        }
+        assert_part(lines, "blocks of effects", before, after)?
+    }
+}
+
+test "T672 blocks of effects in Baldur's Gate 2" {
+    provide { std.sys.Host, std.Log.Null } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let cases = block_cases()
+        for name in ["SCHOOL1", "SCHOOL2", "SCHOOL9"] {
+            for value in [0i32, 1, 2, 9] { cases.push(BlockCase { name: name.clone(), stats: [(100, value), (101, value)] }) }
+        }
+        cases.push(BlockCase { name: "SCHOOL1", index: -1, stats: [(100, 1)] })
+        cases.push(BlockCase { name: "SCHOOL1", stats: [(100, 1)], caster: "d" })
+        std.sys.Fs.write("${t.path()}/splfocus.2da", table_bytes("0\n STAT SLOT1 SLOT2\nNONE 0 2 4\nONE 100 2 4\nTWO 101 7 300\n"))?
+        check_blocks("bg2", t.path(), cases, 0, 90)?
+    }
+}
+
+test "T672 blocks of effects in Planescape" {
+    provide { std.sys.Host, std.Log.Null } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let cases = block_cases()
+        for kind in 1i32..6 { for level in [1i32, 9] { cases.push(BlockCase { name: "KIND$kind", level }) } }
+        for (name, index) in [("KIND1", 1i32), ("KIND1", -1), ("KIND2", -1), ("HOSTILE", 1)] { cases.push(BlockCase { name: name.clone(), index, level: 9 }) }
+        let rows = "0\n BASE PER_LEVEL SKIP_FX_IDX DELAY MAX\nkind1 10 5 -1 7 40\nkind2 20 1 1 0 0\nKIND3 0 5 6 0 25\nKIND5 9 0 -1 0 0\n"
+        std.sys.Fs.write("${t.path()}/spldurat.2da", table_bytes(rows))?
+        check_blocks("pst", t.path(), cases, 46, 44)?
+    }
+}
+
+test "T672 blocks of effects in Icewind Dale 2" {
+    provide { std.sys.Host, std.Log.Null } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let cases = block_cases()
+        for name in ["SCHOOL1", "SCHOOL4", "SCHOOL6", "SCHOOL9"] {
+            for value in 0i32..3 { cases.push(BlockCase { name: name.clone(), stats: [(stat, value) for stat in [105u32, 106, 107, 108]] }) }
+        }
+        check_blocks("iwd2", t.path(), cases, 92, 0)?
+    }
+}
+
+/// D956: C++ gives the modifier for songs to psionic spells (kind 3) and not to songs (kind 5). Expected are songs that last twice as long, and no other kind.
+test "T672 the modifier for the duration of songs" {
+    provide { std.sys.Host, std.Log.Null } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        write_block_files(t.path())?
+        for game in ["bg2", "pst", "iwd2"] {
+            provide { gemrb.res.Live(game_files(game, t.path())?), Creatures.Files, Noted } {
+                let world = vector_world(1)?
+                let id = put_party_caster(mut world)?
+                for kind in 0i32..6 {
+                    let name = resource("KIND$kind")
+                    put_effect(mut world, id, "", 0, 0)
+                    let want = world.spell_effects(name, .Some(0), 1, .Some(.Actor(id)), at(700, 900), 0)
+                    assert want.projectile.effects.len() + want.caster.effects.len() == 8
+                    if kind == 5 {
+                        for e in mut want.projectile.effects { e.effect.duration *= 2 }
+                        for e in mut want.caster.effects { e.effect.duration *= 2 }
+                    }
+                    put_effect(mut world, id, SPELL_DURATION, 200, 2)
+                    let got = cast_text(world.spell_effects(name, .Some(0), 1, .Some(.Actor(id)), at(700, 900), 0))
+                    if got != cast_text(want) { std.test.fail_msg("$game, kind $kind: got $got, expected ${cast_text(want)}") }
+                }
+            }
+        }
+    }
+}
+
+/// D950: C++ changes the spell with each question, so its durations and bonuses grow. Expected is its first answer, each time.
+/// D951: C++ crashes without an ability. Expected are no effects.
+test "T672 a block that is asked for again, and one without an ability" {
+    provide { std.sys.Host, std.Log.Null } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        std.sys.Fs.write("${t.path()}/again.spl", spell_file(block_spell(WIZARD, 0, 1)))?
+        std.sys.Fs.write("${t.path()}/none.spl", spell_file(SpellFile { own: [FileEffect { opcode: 15, target: 1, timing: 0, duration: 100 }] }))?
+        std.sys.Fs.write("${t.path()}/splfocus.2da", table_bytes("0\n STAT SLOT1 SLOT2\nNONE 0 2 4\nONE 100 2 4\n"))?
+        provide { gemrb.res.Live(game_files("bg2", t.path())?), Creatures.Files, Noted } {
+            let world = vector_world(1)?
+            let id = put_party_caster(mut world)?
+            let _ = world.modify_actor(id) { mut a =>
+                a.modified[gemrb.ie.IE_SPELLDURATIONMODMAGE.to_u64()] = 200
+                a.modified[100] = 1
+            }
+            for _ in 0..3 {
+                let block = world.spell_effects(resource("again"), .Some(0), 1, .Some(.Actor(id)), at(600, 900), 0)
+                assert block.caster.effects.len() == 3 && block.projectile.effects.len() == 5
+                assert block.caster.effects[0].effect.duration == 200 && block.caster.effects[0].effect.save_bonus == 5
+                assert block.projectile.effects[1].effect.duration == 200 && block.projectile.effects[1].effect.save_bonus == 5
+            }
+            for (name, index) in [("none", 0u64), ("none", 1), ("again", 2)] {
+                assert cast_text(world.spell_effects(resource(name), .Some(index), 1, .Some(.Actor(id)), at(600, 900), 0)) == "- ; -"
+            }
+            // the effects of the spell itself need no ability
+            let own = world.spell_effects(resource("none"), .None, 1, .Some(.Actor(id)), at(600, 900), 0)
+            assert own.caster.effects.len() == 1 && own.projectile.effects.is_empty()
+        }
+    }
+}
+
+// ---- T673: levels, distances and times ----
+
+test "T673 distances of spells" {
+    provide { std.sys.Host, std.Log.Null } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        for (name, target, flags) in [
+            ("grows", 1u32, 0u32), ("dead", 3, 0), ("simple", 1, SIMPLE_SPELL), ("spwi207", 1, 0), ("spin103", 1, 0), ("spin108", 2, 0),
+        ] { std.sys.Fs.write("${t.path()}/$name.spl", spell_file(growing(target, flags)))? }
+        std.sys.Fs.write("${t.path()}/none.spl", spell_file(SpellFile {}))?
+        let lines: Vec<str> = []
+        for game in ["bg2", "pst", "iwd2"] {
+            provide { gemrb.res.Live(game_files(game, t.path())?), Creatures.Files, Noted } {
+                let world = vector_world(1)?
+                let id = put_party_caster(mut world)?
+                clear_levels(mut world, id)
+                for text in ["GROWS", "DEAD", "SIMPLE", "SPWI207", "SPIN103", "SPIN108", "NONE"] {
+                    let name = resource(text)
+                    let target = "-"
+                    if world.spell(name) is .Some(spell) && !spell.data.abilities.is_empty() { target = "${spell.data.abilities[0].target}" }
+                    for (range, level) in [(200i32, 0i32), (200, 1), (200, 4), (200, 5), (200, 12), (14, 9), (45, 9), (0, 9)] {
+                        put_signed_stats(mut world, id, [
+                            (gemrb.ie.IE_CLASS, 1), (gemrb.ie.IE_LEVEL, level), (gemrb.ie.IE_LEVELMAGE, level), (gemrb.ie.IE_CLASSLEVELSUM, level),
+                            (gemrb.ie.IE_VISUALRANGE, range),
+                        ])
+                        lines.push("$game $text $range $level = target $target distance ${world.casting_distance(name, .Actor(id))}")
+                    }
+                    lines.push("$game $text door = distance ${world.casting_distance(name, first_door(world))}")
+                }
+            }
+        }
+        assert_lines(lines, "distances of spells", [])?
+    }
+}
+
+/// CasterLevels of WorldVectorsSpells.h.
+priv fn caster_levels_text(mut world: World, id: ActorId) -> str needs { std.Log, gemrb.res.Resources } fails { NotFound } {
+    let text = ""
+    for kind in 0u16..6 {
+        let bonus = world.caster_level(id, kind)
+        let a = world.actor(id).get()?
+        text.push(" $kind:${world.base_caster_level(a, kind, false)}:${world.base_caster_level(a, kind, true)}:$bonus")
+    }
+    let a = world.actor(id).get()?
+    "$text any ${world.any_caster_level(a)}"
+}
+
+test "T673 levels of casters" {
+    provide { std.sys.Host, std.Log.Null } {
+        let lines: Vec<str> = []
+        let (level, level2) = (gemrb.ie.IE_LEVEL, gemrb.ie.IE_LEVEL2)
+        let (fighter, cleric) = (gemrb.ie.MC_WAS_FIGHTER, gemrb.ie.MC_WAS_CLERIC)
+        let cases: Vec<(u32, u32, Vec<(u32, i32)>)> = [(class, 0, []) for class in 0u32..23]
+        cases.push((130, 0, []))
+        for (class, flag) in [(7u32, fighter), (14, cleric)] {
+            cases.push((class, flag, []))
+            cases.push((class, flag, [(level2, 9)]))
+            cases.push((class, flag, [(level, 2), (level2, 2)]))
+        }
+        for class in 1u32..4 { cases.push((class, 0, [(gemrb.ie.IE_CASTINGLEVELBONUSMAGE, 2), (gemrb.ie.IE_CASTINGLEVELBONUSCLERIC, -3)])) }
+        cases.push((2, 0, [(gemrb.ie.IE_SPECIFIC, 2)]))
+        for game in ["bg1", "bg2", "how", "pst"] {
+            provide { gemrb.res.Live(game_files(game)?), Creatures.Files, Noted } {
+                let world = vector_world(1)?
+                for (class, flags, more) in cases {
+                    let id = put_caster(mut world, [
+                        (gemrb.ie.IE_CLASS, class.to_i32()), (gemrb.ie.IE_KIT, 0), (gemrb.ie.IE_MC_FLAGS, flags.to_i32()), (gemrb.ie.IE_SPECIFIC, 0),
+                        (level, 7), (level2, 5), (gemrb.ie.IE_LEVEL3, 3),
+                    ])?
+                    put_signed_stats(mut world, id, more)
+                    world.reset_multiclass(id)
+                    let got = caster_levels_text(mut world, id)?
+                    if game == "bg1" && (class == 19 || class == 20) {
+                        // D954: C++ reads past the end of an empty list. Expected is a class that casts nothing, like the fighter.
+                        assert got == " 0:7:0:7 1:7:0:7 2:7:0:7 3:7:0:7 4:7:0:7 5:7:0:7 any 0"
+                        continue
+                    }
+                    lines.push("$game $class ${hex_text(flags)}${std.text.join([" $stat:$value" for (stat, value) in more], "")} =$got")
+                }
+            }
+        }
+        provide { gemrb.res.Live(game_files("iwd2")?), Creatures.Files, Noted } {
+            let world = vector_world(1)?
+            let mixed: Vec<(Vec<(u64, i32)>, Vec<(u32, i32)>)> = [([(class, 7i32)], []) for class in 0u64..11]
+            for (first, second) in [(IS_CLERIC, IS_DRUID), (IS_PALADIN, IS_RANGER), (IS_MAGE, IS_BARD), (IS_BARD, IS_SORCERER)] {
+                mixed.push(([(first, 3), (second, 5)], []))
+            }
+            mixed.push(([(IS_CLERIC, 3), (IS_MAGE, 5)], [(gemrb.ie.IE_CASTINGLEVELBONUSMAGE, 2), (gemrb.ie.IE_CASTINGLEVELBONUSCLERIC, 1)]))
+            for (levels, more) in mixed {
+                let id = put_caster(mut world, [])?
+                clear_levels(mut world, id)
+                let (text, sum) = ("", 0i32)
+                for (class, count) in levels {
+                    let number = world.rules.levels.ids[class].to_i32()
+                    put_signed_stats(mut world, id, [(LEVEL_SLOTS[class], count), (gemrb.ie.IE_CLASS, number)])
+                    text.push(" $class:$count")
+                    sum += count
+                }
+                put_signed_stats(mut world, id, [(gemrb.ie.IE_CLASSLEVELSUM, sum)])
+                put_signed_stats(mut world, id, more)
+                for (stat, value) in more { text.push(" stat $stat:$value") }
+                lines.push("iwd2$text =${caster_levels_text(mut world, id)?}")
+            }
+        }
+        assert_lines(lines, "levels of casters", [])?
+    }
+}
+
+/// The message of a wild mage and the value of LEVELDIF for it. C++ sets the token also without a message.
+priv fn surge_text(mut world: World, id: ActorId) -> (str, str) {
+    let (text, token) = ("", "none")
+    for event in world.take_events() {
+        if event is .Message(m) && m.text is .Constant(number) && m.speaker == .Some(.Actor(id)) && m.over_head.is_none() && m.color == 0xF0F0F0FF {
+            text.push(" | markup [color=5593ACFF]$$1 - [/color][p][color=FF0000FF]$$H$number[/color][/p]")
+            for entry in m.tokens { if entry.name == "LEVELDIF" { token = entry.value.clone() } }
+        } else {
+            text.push(" | another event")
+        }
+    }
+    (text, token)
+}
+
+test "T673 levels of wild mages" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { gemrb.res.Live(game_files("bg2")?), Creatures.Files, Noted } {
+            let world = vector_world(1)?
+            let id = put_caster(mut world, [(gemrb.ie.IE_KIT, KIT_OF_WILD_MAGE.to_i32()), (gemrb.ie.IE_MC_FLAGS, 0)])?
+            world.rng = gemrb.rng.Rng.new(1)
+            let want = gemrb.testkit.section_lines("world.txt", "levels of wild mages")?
+            let lines: Vec<str> = []
+            // level, class, kind and feedback, asked again after a modifier
+            let cases: Vec<(i32, i32, u16, u32, bool)> = []
+            for level in [0i32, 1, 2, 3, 5, 6, 11, 12, 21, 40] { for _ in 0..4 { cases.push((level, 1, WIZARD, 65535, true)) } }
+            for _ in 0..4 { cases.push((2, 1, WIZARD, 65527, false)) }
+            for kind in [0u16, 2, 3, 4, 5] { cases.push((2, 1, kind, 65535, false)) }
+            cases.push((2, 2, WIZARD, 65535, false))
+            for _ in 0..3 { cases.push((2, 1, WIZARD, 65535, false)) }
+            for i in 0..cases.len() {
+                let (level, class, kind, feedback, twice) = cases[i]
+                if i == cases.len() - 3 { put_signed_stats(mut world, id, [(gemrb.ie.IE_CASTINGLEVELBONUSMAGE, 3)]) }
+                put_signed_stats(mut world, id, [(gemrb.ie.IE_CLASS, class), (gemrb.ie.IE_LEVEL, level)])
+                world.control.feedback = feedback
+                let _ = world.modify_actor(id) { mut a => a.wild_magic_modifier = 0 }
+                for again in [false, true] {
+                    if again && (!twice || world.actor(id).get()?.wild_magic_modifier == 0) { continue }
+                    let before = world.rng.clone()
+                    let answer = world.caster_level(id, kind)
+                    let (text, token) = surge_text(mut world, id)
+                    let drawn = draws(mut before, world.rng)
+                    let modifier = world.actor(id).get()?.wild_magic_modifier
+                    // the token goes with the message here, so without one its value is that of C++
+                    if text == "" { token = (want.get_cloned(lines.len()) ?? "").split(" token ").get_cloned(1) ?? "" }
+                    lines.push("$level $class $kind $feedback ${if again { "again" } else { "new" }} = $answer modifier $modifier draws $drawn$text token $token")
+                }
+            }
+            assert_lines(lines, "levels of wild mages", [])?
+        }
+    }
+}
+
+/// D952: without columns in lvlmodwm.2da C++ reads past the end of an empty list. Expected is a mage like any other.
+test "T673 a wild mage without modifiers" {
+    provide { std.sys.Host, std.Log.Null } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        std.sys.Fs.write("${t.path()}/lvlmodwm.2da", table_bytes("0\n\n"))?
+        provide { gemrb.res.Live(game_files("bg2", t.path())?), Creatures.Files, Noted } {
+            let world = vector_world(1)?
+            let id = put_caster(mut world, [(gemrb.ie.IE_CLASS, 1), (gemrb.ie.IE_LEVEL, 4), (gemrb.ie.IE_KIT, KIT_OF_WILD_MAGE.to_i32())])?
+            assert world.caster_level(id, WIZARD) == 4
+            assert world.actor(id).get()?.wild_magic_modifier == 0 && world.take_events().is_empty()
+        }
+    }
+}
+
+test "T673 levels with a boon" {
+    provide { std.sys.Host, std.Log.Null } {
+        let lines: Vec<str> = []
+        for game in ["iwd2", "bg2"] {
+            provide { gemrb.res.Live(game_files(game)?), Creatures.Files, Noted } {
+                let world = vector_world(1)?
+                let id = put_caster(mut world, [])?
+                for name in ["SPIN263", "SPIN271", "spin265", "SPIN262", "SPIN272", "SPIN2", "SPIN26", "SPIN1263", "SPWI263", ""] {
+                    for level in [0i32, 3] {
+                        clear_levels(mut world, id)
+                        put_signed_stats(mut world, id, [
+                            (gemrb.ie.IE_CLASS, if game == "bg2" { 3 } else { 5 }), (gemrb.ie.IE_CLASSLEVELSUM, 9), (gemrb.ie.IE_LEVEL, level),
+                            (gemrb.ie.IE_LEVELCLERIC, level),
+                        ])
+                        let _ = world.modify_actor(id) { mut a => a.core.spell.name = resource(name) }
+                        let levels = [world.caster_level(id, kind) for kind in [WIZARD, PRIEST, INNATE]]
+                        lines.push("$game ${if name == "" { "-" } else { name }} $level = ${levels[0]} ${levels[1]} ${levels[2]}")
+                    }
+                }
+            }
+        }
+        assert_lines(lines, "levels with a boon", [])?
+    }
+}
+
+test "T673 times of casts" {
+    provide { std.sys.Host, std.Log.Null } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        std.sys.Fs.write("${t.path()}/grows.spl", spell_file(growing(1)))?
+        std.sys.Fs.write("${t.path()}/simple.spl", spell_file(growing(1, SIMPLE_SPELL)))?
+        std.sys.Fs.write("${t.path()}/none.spl", spell_file(SpellFile {}))?
+        let lines: Vec<str> = []
+        for game in ["bg2", "iwd2", "pst"] {
+            provide { gemrb.res.Live(game_files(game, t.path())?), Creatures.Files, Noted } {
+                let world = vector_world(1)?
+                let id = put_party_caster(mut world)?
+                clear_levels(mut world, id)
+                put_signed_stats(mut world, id, [(gemrb.ie.IE_CLASS, 1), (gemrb.ie.IE_LEVEL, 6), (gemrb.ie.IE_CLASSLEVELSUM, 6)])
+                // name, level, mental speed, and parameters 2 and 1 of CastingSpeedModifier
+                let cases: Vec<(str, i32, i32, Option<(i32, i32)>)> = []
+                for name in ["GROWS", "SIMPLE"] {
+                    for level in [0i32, 1, 5, 9, 20] { for speed in [-3i32, 0, 2, 9, 20] { cases.push((name.clone(), level, speed, .None)) } }
+                }
+                if game != "pst" {
+                    for limit in [(2i32, 0i32), (2, 3), (2, 5), (2, 9), (2, 10), (2, 12), (2, -1), (1, 3), (0, 3)] {
+                        for level in [1i32, 5, 9] { for speed in [0i32, 2, -3] { cases.push(("GROWS", level, speed, .Some(limit))) } }
+                    }
+                }
+                for (name, level, speed, limit) in cases {
+                    let shown = "-"
+                    if limit is .Some((kind, value)) {
+                        put_effect(mut world, id, "CastingSpeedModifier", value, kind)
+                        shown = "$kind:$value"
+                    } else {
+                        put_effect(mut world, id, "", 0, 0)
+                    }
+                    let _ = world.modify_actor(id) { mut a => a.modified[gemrb.ie.IE_MENTALSPEED.to_u64()] = to_bits(speed) }
+                    // SpellCast asks the caster at level 0. Here the one who casts does that, and keeps the level for the effects.
+                    let given = if level == 0 { world.caster_level(id, WIZARD) } else { level }
+                    lines.push("$game $name $level $speed $shown = ${world.casting_time(resource(name), .Actor(id), given)}")
+                }
+                for name in ["GROWS", "SIMPLE"] {
+                    for level in [0i32, 9] { lines.push("$game $name $level door = ${world.casting_time(resource(name), first_door(world), level)}") }
+                }
+                // D951: C++ crashes without an ability. Expected is no time.
+                for level in [-1i32, 0, 1] { assert world.casting_time(resource("none"), .Actor(id), level) == 0 }
+            }
+        }
+        assert_lines(lines, "times of casts", [])?
+    }
+}
+
+// ---- files that no game has ----
+
+/// UnusualFiles of WorldVectorsSpells.h.
+test "T611 unusual files of spells" {
+    provide { std.sys.Host, std.Log.Null } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let lines: Vec<str> = []
+        let plain = spell_file(SpellFile {
+            abilities: [
+                FileAbility { range: 30, time: 1, effects: [FileEffect { opcode: 12, target: 2, timing: 1, duration: 0 }] },
+                FileAbility { range: 60, level: 1, time: 1 },
+            ],
+        })
+
+        let icons: [(str, u32); 4] = [("SPWI101B", 0x2000001), ("B", 0x800001), ("", 0x2800000), ("SPWI101C", 1)]
+        for i in 0..icons.len() {
+            let bytes = plain.clone()
+            let icon = std.bytes.of_str(icons[i].0)
+            for k in 0..icon.len() { bytes[0x3a + k] = icon[k] }
+            // behind the head and two abilities
+            let saving = numbers([(icons[i].1, 4)])
+            for k in 0u64..4 { bytes[0x72 + 2 * 40 + 36 + k] = saving[k] }
+            std.sys.Fs.write("${t.path()}/icon$i.spl", bytes)?
+        }
+        for game in ["bg1", "bg2", "bg2ee"] {
+            provide { gemrb.res.Live(game_files(game, t.path())?) } {
+                let world = new_world(1)
+                for i in 0..icons.len() {
+                    let spell = world.spell(resource("ICON$i")).get()?
+                    let (icon, saving) = icons[i]
+                    lines.push("$game icon ${if icon == "" { "-" } else { icon }} saving throw ${hex_text(saving)} = ${res_text(spell.data.icon)} ${hex_text(spell.data.abilities[0].effects[0].save_type)}")
+                }
+            }
+        }
+
+        std.sys.Fs.write("${t.path()}/splspec.2da", table_bytes("0\n FLAGS AMOUNT LIMIT\nBOTH 96 0 0\nAREA 32 0 0\nDEAD 64 0 0\n"))?
+        for name in ["both", "area", "dead", "near"] { std.sys.Fs.write("${t.path()}/$name.spl", plain)? }
+        provide { gemrb.res.Live(game_files("bg2", t.path())?), Creatures.Files, Noted } {
+            let world = vector_world(1)?
+            let id = put_party_caster(mut world)?
+            for name in ["BOTH", "AREA", "DEAD", "NEAR"] { lines.push("$name target ${world.spell(resource(name)).get()?.data.abilities[0].target}") }
+            for bonus in [0i32, 1, -3] {
+                put_signed_stats(mut world, id, [
+                    (gemrb.ie.IE_CLASS, 1), (gemrb.ie.IE_LEVEL, 0), (gemrb.ie.IE_VISUALRANGE, 200), (gemrb.ie.IE_CASTINGLEVELBONUSMAGE, bonus),
+                ])
+                lines.push("level 0 and $bonus = distance ${world.casting_distance(resource("NEAR"), .Actor(id))}")
+            }
+            let glow = world.casting_glow(resource("NEAR"), id, 5, 1).get()?.effect
+            lines.push("glow target ${glow.target} chance ${glow.probability_min} to ${glow.probability_max} at ${point_text(glow.position)}")
+        }
+
+        write_block_files(t.path())?
+        std.sys.Fs.write("${t.path()}/spldurat.2da", table_bytes("0\n BASE PER_LEVEL SKIP_FX_IDX DELAY MAX\nKIND2 20 1 -1 70000 0\nSIMPLE1 10 5 -1 7 0\n"))?
+        provide { gemrb.res.Live(game_files("pst", t.path())?), Creatures.Files, Noted } {
+            let world = vector_world(1)?
+            let id = put_party_caster(mut world)?
+            for name in ["KIND2", "SIMPLE1"] {
+                for index in [Option.Some(0u64), .None] {
+                    let block = world.spell_effects(resource(name), index, 1, .Some(.Actor(id)), at(700, 900), 0)
+                    lines.push("$name ${if index.is_some() { "0" } else { "-1" }} = ${cast_text(block)}")
+                }
+            }
+        }
+
+        write_spell_lists(t.path())?
+        for (name, text) in [
+            ("listsong", "0\n NAME\nSPAAA\n"), ("listshap", "0\n NAME\nSPAAA\n"), ("listmage", "0\n A B C D E F G H I NAME\n0 7 7 7 7 7 7 7 7 7 3GUARD\n"),
+            ("listspll", "0\n BARD CLERIC DRUID PALADIN RANGER SORCERER WIZARD NAME\n0 0 2 0 0 3 0 0 **CCC\n1 0 2 0 0 0 0 0 3GUARD\n"),
+            ("listdomn", "0\n A B C D E F G H I NAME\n0 3 3 3 3 3 3 3 3 3 **CCC\n1 3 0 0 0 0 0 0 0 3 3GUARD\n"),
+        ] { std.sys.Fs.write("${t.path()}/$name.2da", table_bytes(text))? }
+        provide { gemrb.res.Live(game_files("iwd2", t.path())?), Creatures.Files, Noted } {
+            let world = vector_world(1)?
+            for (first, second) in [(IS_DRUID, IS_PALADIN), (IS_RANGER, IS_SHAMAN), (IS_MAGE, IS_SORCERER)] {
+                let id = put_caster(mut world, [])?
+                clear_levels(mut world, id)
+                put_signed_stats(mut world, id, [
+                    (LEVEL_SLOTS[first], 3), (LEVEL_SLOTS[second], 5), (gemrb.ie.IE_CLASS, world.rules.levels.ids[first].to_i32()), (gemrb.ie.IE_CLASSLEVELSUM, 8),
+                ])
+                lines.push("$first:3 $second:5 =${caster_levels_text(mut world, id)?}")
+            }
+            for name in ["**CCC", "3GUARD", "SPAAA"] {
+                for kit in [0x8000u32, 0x800000, 0x1000000, 0x2000000] {
+                    let (book, level) = world.book_of_spell(resource(name), 2, 2, kit)
+                    lines.push("$name ${hex_text(kit)} = $book $level")
+                }
+            }
+        }
+
+        let rows = "0\n 1\n${std.text.join(["$i $i\n" for i in 1u32..131], "")}"
+        for (count, table) in [(130u32, rows), (2, "4\n 1\n1 1\n2 0\n")] {
+            std.sys.Fs.write("${t.path()}/lvlmodwm.2da", table_bytes(table))?
+            provide { gemrb.res.Live(game_files("bg2", t.path())?), Creatures.Files, Noted } {
+                let world = vector_world(1)?
+                let id = put_caster(mut world, [(gemrb.ie.IE_CLASS, 1), (gemrb.ie.IE_KIT, KIT_OF_WILD_MAGE.to_i32()), (gemrb.ie.IE_MC_FLAGS, 0)])?
+                for level in [0i32, 1, 2, 3, 50, 51, 127, 128, 129, 200] {
+                    put_signed_stats(mut world, id, [(gemrb.ie.IE_LEVEL, level)])
+                    let _ = world.modify_actor(id) { mut a => a.wild_magic_modifier = 0 }
+                    let answer = world.caster_level(id, WIZARD)
+                    let (text, _) = surge_text(mut world, id)
+                    lines.push("$count modifiers, level $level = $answer modifier ${world.actor(id).get()?.wild_magic_modifier}$text")
+                }
+            }
+        }
+        assert_lines(lines, "unusual files of spells", [])?
+    }
+}
+
+/// Read from C++ (Initializer and GetCGSound, GetSpellTable, GetKitSpell and FindSpellType), as its engine always finds these tables: there is no sound, and nothing is
+/// a song, a shape, an innate ability or of a domain.
+test "T611 spells without cgtable.2da and the lists of IWD2" {
+    provide { std.sys.Host, std.Log.Null } {
+        for game in ["bg2", "iwd2"] {
+            let t = std.r#test.TempDir.with_prefix("gemrb")?
+            defer std.r#test.TempDir.close_quiet(move t)
+            std.sys.Fs.write("${t.path()}/gemrb.ini", std.sys.Fs.read("gemrb/unhardcoded/$game/gemrb.ini")?)?
+            std.sys.Fs.write("${t.path()}/plain.spl", spell_file(growing(1)))?
+            let files = gemrb.res.Manager.new()
+            files.add(t.path(), gemrb.res.Source.cached(t.path())?)
+            provide { gemrb.res.Live(files) } {
+                let world = new_world(1)
+                assert world.rules.has(gemrb.ie.GFFlags.CASTING_SOUNDS)
+                assert world.spell(resource("PLAIN")).get()?.casting_sound == -1
+                assert world.book_of_spell(resource("PLAIN"), 3, 2, 0x8000) == (6, 0)
+            }
+        }
+    }
+}
+
+/// D957: C++ reads a stat from 256 on behind the list of the stats. Expected is no bonus.
+test "T672 a school whose stat does not exist" {
+    provide { std.sys.Host, std.Log.Null } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        write_block_files(t.path())?
+        std.sys.Fs.write("${t.path()}/splfocus.2da", table_bytes("0\n STAT SLOT1 SLOT2\nNONE 0 2 4\nONE 255 2 4\nTWO 256 2 4\nTHREE 0 0 0\nFOUR 300 2 4\n"))?
+        provide { gemrb.res.Live(game_files("bg2", t.path())?), Creatures.Files, Noted } {
+            let world = vector_world(1)?
+            let id = put_party_caster(mut world)?
+            let _ = world.modify_actor(id) { mut a => a.modified[255] = 1 }
+            for (name, bonus) in [("SCHOOL1", 5u32), ("SCHOOL2", 3), ("SCHOOL4", 3)] {
+                let block = world.spell_effects(resource(name), .Some(0), 1, .Some(.Actor(id)), at(700, 900), 0)
+                assert block.projectile.effects[0].effect.save_bonus == bonus
+            }
+        }
+    }
+}
+
+// ---- wild mages who cast, and casters whose stats changed ----
+
+/// WildCasts of WorldVectorsSpells.h.
+test "T673 casts of wild mages" {
+    provide { std.sys.Host, std.Log.Null } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let grows = growing(1)
+        grows.own = [FileEffect { opcode: 12, target: 1, timing: 1, duration: 0 }]
+        std.sys.Fs.write("${t.path()}/grows.spl", spell_file(grows))?
+        std.sys.Fs.write("${t.path()}/lvlmodwm.2da", table_bytes("0\n 1 2 3 4\n1 0 -1 1 2\n2 -2 1 0 3\n3 -3 4 -1 0\n4 1 0 0 -4\n5 -5 1 0 2\n"))?
+        let name = resource("GROWS")
+        // SpellCast draws these after the level, for the comments of the caster (T619)
+        let others: u64 = 10
+        let lines: Vec<str> = []
+        for game in ["bg2", "iwd2"] {
+            provide { gemrb.res.Live(game_files(game, t.path())?), Creatures.Files, Noted } {
+                let world = vector_world(1)?
+                let id = put_party_caster(mut world)?
+                clear_levels(mut world, id)
+                let seed: u64 = 0
+                for level in 1i32..6 {
+                    put_signed_stats(mut world, id, [
+                        (gemrb.ie.IE_CLASS, 1), (gemrb.ie.IE_KIT, KIT_OF_WILD_MAGE.to_i32()), (gemrb.ie.IE_MC_FLAGS, 0), (gemrb.ie.IE_VISUALRANGE, 200),
+                        (gemrb.ie.IE_LEVEL, level), (gemrb.ie.IE_LEVELMAGE, level), (gemrb.ie.IE_CLASSLEVELSUM, level),
+                    ])
+                    for _ in 0..4 {
+                        for step in ["distance", "again", "own level", "level 9"] {
+                            if step != "again" { let _ = world.modify_actor(id) { mut a => a.wild_magic_modifier = 0 } }
+                            seed += 1
+                            world.rng = gemrb.rng.Rng.new(seed)
+                            let before = world.rng.clone()
+                            if step == "distance" || step == "again" {
+                                let distance = world.casting_distance(name, .Actor(id))
+                                let modifier = world.actor(id).get()?.wild_magic_modifier
+                                lines.push("$game $level $step = $distance modifier $modifier draws ${draws(mut before, world.rng)}")
+                                continue
+                            }
+                            // one level for the whole cast
+                            let used = if step == "own level" { world.caster_level(id, WIZARD) } else { 9 }
+                            let ticks = world.casting_time(name, .Actor(id), used)
+                            let block = world.spell_effects(name, .None, used, .Some(.Actor(id)), at(600, 900), 0)
+                            let told = signed(block.caster.effects[0].effect.caster_level)
+                            lines.push("$game $level $step = $ticks level $told draws ${draws(mut before, world.rng) + others}")
+                        }
+                    }
+                }
+            }
+        }
+        assert_lines(lines, "casts of wild mages", [])?
+    }
+}
+
+/// D951: C++ crashes for a level below 0, as the spell has no ability for it. Expected is the first ability, as for the distance, and the effects of the spell itself.
+test "T673 casts with a level below 0" {
+    provide { std.sys.Host, std.Log.Null } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let grows = growing(1)
+        grows.own = [FileEffect { opcode: 12, target: 1, timing: 1, duration: 0 }]
+        std.sys.Fs.write("${t.path()}/grows.spl", spell_file(grows))?
+        std.sys.Fs.write("${t.path()}/simple.spl", spell_file(growing(1, SIMPLE_SPELL)))?
+        std.sys.Fs.write("${t.path()}/lvlmodwm.2da", table_bytes("0\n 1\n1 -4\n2 -4\n3 -4\n"))?
+        provide { gemrb.res.Live(game_files("bg2", t.path())?), Creatures.Files, Noted } {
+            let world = vector_world(1)?
+            let id = put_party_caster(mut world)?
+            let name = resource("GROWS")
+            for (kit, bonus, want) in [(KIT_OF_WILD_MAGE.to_i32(), 0i32, -1i32), (0, -4, -1), (0, -3, 0)] {
+                put_signed_stats(mut world, id, [
+                    (gemrb.ie.IE_CLASS, 1), (gemrb.ie.IE_LEVEL, 3), (gemrb.ie.IE_VISUALRANGE, 200), (gemrb.ie.IE_MENTALSPEED, 0), (gemrb.ie.IE_KIT, kit),
+                    (gemrb.ie.IE_CASTINGLEVELBONUSMAGE, bonus),
+                ])
+                let level = world.caster_level(id, WIZARD)
+                assert level == want
+                assert world.casting_time(name, .Actor(id), level) == 81
+                assert world.casting_distance(name, .Actor(id)) == 30
+                let block = world.spell_effects(name, .None, level, .Some(.Actor(id)), at(600, 900), 0)
+                assert block.caster.effects.len() == 1 && signed(block.caster.effects[0].effect.caster_level) == level
+            }
+            for text in ["GROWS", "SIMPLE"] {
+                for level in [-5i32, -1, 0] { assert world.spell(resource(text)).get()?.ability_index(level) == .Some(0) }
+            }
+        }
+    }
+}
+
+/// OtherCasts of WorldVectorsSpells.h.
+test "T673 other casts" {
+    provide { std.sys.Host, std.Log.Null } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        write_block_files(t.path())?
+        let field = spell_file(SpellFile {
+            abilities: [FileAbility { range: 30, time: 1, effects: [FileEffect { opcode: 15, target: 2, timing: 0, duration: 100 }] }],
+        })
+        // the field IsVariable of the effect
+        field[0x72 + 40 + 44] = 9
+        for (name, bytes) in [
+            ("grows.spl", spell_file(growing(1))), ("simple.spl", spell_file(growing(1, SIMPLE_SPELL))), ("none.spl", spell_file(SpellFile {})), ("field.spl", field),
+            ("lvlmodwm.2da", table_bytes("0\n 1\n5 7\n5 7\n5 7\n5 7\n5 7\n")),
+            ("spldurat.2da", table_bytes("0\n BASE PER_LEVEL SKIP_FX_IDX DELAY MAX\nKIND2 20 1 -1 7 0\nFIELD 20 1 -1 0 0\n")),
+        ] { std.sys.Fs.write("${t.path()}/$name", bytes)? }
+        for bits in 0u32..8 {
+            let attack = FileAbility { hostile: bits, range: 30, time: 1, effects: [FileEffect { opcode: 12, target: 2, timing: 1, duration: 0 }] }
+            std.sys.Fs.write("${t.path()}/attack$bits.spl", spell_file(SpellFile { abilities: [attack] }))?
+        }
+        let lines: Vec<str> = []
+        for game in ["bg1", "bg2", "how", "iwd2", "pst"] {
+            provide { gemrb.res.Live(game_files(game, t.path())?), Creatures.Files, Noted } {
+                let world = vector_world(1)?
+                let id = put_party_caster(mut world)?
+                clear_levels(mut world, id)
+                for name in ["WMAGIC1", "WMAGIC2", "WMAGIC3", "WPRAY1", "WPRAY2", "WINNATE", "WSONG", "WPOINT", "KIND1"] {
+                    let numbers = std.text.join([" ${a.projectile}" for a in world.spell(resource(name)).get()?.data.abilities], "")
+                    lines.push("$game projectiles $name =$numbers")
+                }
+
+                for (text, stat, base, modified) in [
+                    ("mage bonus", gemrb.ie.IE_CASTINGLEVELBONUSMAGE, 1u32, 2u32), ("cleric bonus", gemrb.ie.IE_CASTINGLEVELBONUSCLERIC, 3, 4),
+                    ("kit", gemrb.ie.IE_KIT, KIT_OF_WILD_MAGE, 0), ("kit", gemrb.ie.IE_KIT, 0, KIT_OF_WILD_MAGE), ("sight", gemrb.ie.IE_VISUALRANGE, 10, 20),
+                ] {
+                    put_signed_stats(mut world, id, [
+                        (gemrb.ie.IE_CLASS, 1), (gemrb.ie.IE_KIT, 0), (gemrb.ie.IE_MC_FLAGS, 0), (gemrb.ie.IE_VISUALRANGE, 200), (gemrb.ie.IE_LEVEL, 5),
+                        (gemrb.ie.IE_LEVELMAGE, 5), (gemrb.ie.IE_CLASSLEVELSUM, 5),
+                    ])
+                    let _ = world.modify_actor(id) { mut a =>
+                        a.base[stat.to_u64()] = base
+                        a.modified[stat.to_u64()] = modified
+                        a.wild_magic_modifier = 0
+                    }
+                    let (wizard, priest) = (world.caster_level(id, WIZARD), world.caster_level(id, PRIEST))
+                    let _ = world.modify_actor(id) { mut a => a.wild_magic_modifier = 0 }
+                    lines.push("$game $text $base $modified = levels $wizard $priest distance ${world.casting_distance(resource("GROWS"), .Actor(id))}")
+                    put_signed_stats(mut world, id, [(stat, 0)])
+                }
+
+                for bits in 0u32..8 {
+                    let block = world.spell_effects(resource("ATTACK$bits"), .Some(0), 1, .Some(.Actor(id)), at(600, 900), 0)
+                    lines.push("$game hostile $bits = flags ${hex_text(block.projectile.effects[0].effect.source_flags)}")
+                }
+
+                let made = resource("LOUD")
+                let _ = world.spells.insert(made, LoadedSpell { name: made, data: gemrb.formats.Spell { kind: WIZARD }, casting_sound: 5 })
+                let _ = world.take_events()
+                for direction in [0i32, 3, 8, 15] {
+                    let _ = world.modify_actor(id) { mut a => a.motion.orientation = gemrb.geom.Orientation.from_index(direction) }
+                    let _ = world.casting_glow(made, id, 60, 1)
+                    let heard = ""
+                    for event in world.take_events() { if event is .Sound(sound) && sound.facing is .Some(facing) { heard.push(" ${facing.index()}") } }
+                    lines.push("$game direction $direction =$heard")
+                }
+
+                for name in ["KIND2", "FIELD"] {
+                    let block = world.spell_effects(resource(name), .Some(0), 1, .Some(.Actor(id)), at(700, 900), 0)
+                    lines.push("$game $name = ${cast_text(block)}")
+                }
+
+                for level in [-1i32, 0, 1] {
+                    let index = if world.spell(resource("NONE")).get()?.ability_index(level) is .Some(i) { "$i" } else { "-1" }
+                    lines.push("$game NONE $level index $index")
+                }
+                put_signed_stats(mut world, id, [(gemrb.ie.IE_MENTALSPEED, 0)])
+                for level in [-5i32, -1] { lines.push("$game SIMPLE $level = ${world.casting_time(resource("SIMPLE"), .Actor(id), level)}") }
+            }
+        }
+        assert_lines(lines, "other casts", [])?
+    }
+}

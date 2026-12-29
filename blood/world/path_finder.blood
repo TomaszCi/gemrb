@@ -1,0 +1,489 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+/// Ways through an area: Theta* on the tiles of the search map, and simpler walks.
+namespace gemrb.world
+
+/// The place at the minimum distance has to see the goal.
+pub const PF_SIGHT: u32 = 1
+
+/// Walks backwards where the way is nearly straight.
+pub const PF_BACKAWAY: u32 = 2
+
+/// Actors are obstacles, also those who can be pushed.
+pub const PF_ACTORS_ARE_BLOCKING: u32 = 4
+
+/// What a straight line does at a wall.
+@derive(Copy, Eq, Show)
+pub enum AtWall { Stop, Pass, Rebound }
+
+@derive(Copy)
+pub struct PathOptions {
+    pub circle_size: i32 = 1
+    /// Whether others can push the actor who walks.
+    pub bumpable: bool = true
+    /// In pixels.
+    pub min_distance: u32 = 0
+    /// Bits `PF_*`.
+    pub flags: u32 = PF_SIGHT
+}
+
+@derive(Copy)
+pub struct AdjustOptions {
+    /// Where the search starts.
+    pub radius: gemrb.geom.Size = gemrb.geom.Size { w: 0, h: 0 }
+    /// .None looks at single tiles.
+    pub circle_size: Option<i32> = .None
+}
+
+/// What the search knows about a tile. It counts only if `run` is that of the search.
+@derive(Copy)
+priv struct Visit {
+    run: u32 = 0
+    closed: bool = false
+    parent: gemrb.geom.Tile = gemrb.geom.Tile { x: 0, y: 0 }
+    /// From the start, in 256ths of a tile.
+    distance: u32 = 0
+}
+
+/// The buffers of the search, which one search leaves to the next.
+pub struct PathFinder {
+    priv open: gemrb.collections.CellQueue
+    priv visits: Vec<Visit>
+    priv run: u32
+}
+
+/// Who walks, and what is in the way.
+@derive(Copy)
+priv struct Mover {
+    terrain: view Terrain
+    actors: view Traversability
+    from: gemrb.geom.Point
+    circle_size: i32
+    actors_block: bool
+    /// The sum on a cell from which on it is blocked.
+    limit: u8
+    /// What the mover adds to its own cells.
+    own: u8
+}
+
+/// The order decides between ways of the same length.
+const NEIGHBOURS: [gemrb.geom.Tile; 8] = [
+    gemrb.geom.Tile { x: 1, y: 0 }, gemrb.geom.Tile { x: 0, y: 1 }, gemrb.geom.Tile { x: -1, y: 0 }, gemrb.geom.Tile { x: 0, y: -1 },
+    gemrb.geom.Tile { x: 1, y: 1 }, gemrb.geom.Tile { x: 1, y: -1 }, gemrb.geom.Tile { x: -1, y: 1 }, gemrb.geom.Tile { x: -1, y: -1 },
+]
+
+/// The directions in the order of Orientation.
+const DIRECTIONS_X: [f32; 16] = [
+    0.0, -0.383, -0.707, -0.924, -1.0, -0.924, -0.707, -0.383, 0.0, 0.383, 0.707, 0.924, 1.0, 0.924, 0.707, 0.383,
+]
+
+const DIRECTIONS_Y: [f32; 16] = [
+    1.0, 0.924, 0.707, 0.383, 0.0, -0.383, -0.707, -0.924, -1.0, -0.924, -0.707, -0.383, 0.0, 0.383, 0.707, 0.924,
+]
+
+/// Of a tile, in pixels.
+const TILE_DIAGONAL: i32 = 20
+
+/// After more turns than this, a walk is stuck.
+const MAX_TURNS: u32 = 16
+
+pub fn PathFinder.new() -> PathFinder { PathFinder { open: gemrb.collections.CellQueue.new(0), visits: [], run: 0 } }
+
+/// FindPath: the nodes to the goal, or to a free place near it, or none. The goal is the last node.
+pub fn PathFinder.find_path(
+    mut finder: PathFinder, terrain: Terrain, actors: Traversability, from: gemrb.geom.Point, to: gemrb.geom.Point, mut rng: gemrb.rng.Rng,
+    options: PathOptions,
+) -> Vec<PathNode> {
+    let clicked = to.to_tile()
+    let goal = to
+    if terrain.blocked_around(clicked, options.circle_size) & PathMapFlags.PASSABLE == 0 {
+        goal = terrain.adjust_position_directed(goal, gemrb.geom.Orientation.facing(goal, from), options.circle_size, options.min_distance, mut rng)
+    }
+    let start = from.to_tile()
+    let target = goal.to_tile()
+    if start == target || cell_of(terrain.size, start).is_none() { return [] }
+    if options.min_distance < options.circle_size.to_u32() && !fits(terrain.blocked_around(target, options.circle_size)) { return [] }
+
+    let actors_block = options.flags & PF_ACTORS_ARE_BLOCKING != 0
+    let mover = Mover {
+        terrain, actors, from, circle_size: options.circle_size, actors_block, limit: if actors_block { BUMPABLE_ACTOR } else { SOLID_ACTOR },
+        own: if options.bumpable { BUMPABLE_ACTOR } else { SOLID_ACTOR },
+    }
+    // the queue has all cells of the map, so it knows them all
+    let found = finder.search(mover, target, goal, clicked, options) catch { gemrb.collections.UnknownCell {} => .None }
+    let .Some(end) = found else { return [] }
+    let route = mover.straighten(finder.route_to(end, terrain.size))
+    nodes_of(from, route, options.flags & PF_BACKAWAY != 0)
+}
+
+/// True if an actor could stand there, perhaps after pushing another one.
+priv fn fits(flags: u8) -> bool { flags & (PathMapFlags.PASSABLE | PathMapFlags.ACTOR) != 0 }
+
+/// The tile where the way ends: the target, or one within the minimum distance of the goal.
+priv fn PathFinder.search(
+    mut finder: PathFinder, mover: Mover, target: gemrb.geom.Tile, goal: gemrb.geom.Point, clicked: gemrb.geom.Tile, options: PathOptions,
+) -> Option<gemrb.geom.Tile> fails { gemrb.collections.UnknownCell } {
+    let size = mover.terrain.size
+    let cells = (size.w * size.h).to_u64()
+    if finder.visits.len() != cells {
+        finder.open = gemrb.collections.CellQueue.new(cells)
+        finder.visits = Vec.filled(cells, Visit {})
+        finder.run = 0
+    }
+    finder.open.clear()
+    finder.run += 1
+    let run = finder.run
+    let near = options.min_distance.wrapping_mul(options.min_distance)
+    let start = mover.from.to_tile()
+    finder.reach(size, start, Visit { run, parent: start }, 0)?
+
+    while finder.open.pop() is .Some(cell) {
+        let tile = gemrb.geom.Tile { x: cell.to_i32() % size.w, y: cell.to_i32() / size.w }
+        if tile == target { return .Some(tile) }
+        let parent = finder.visits[cell.to_u64()].parent
+        if options.min_distance != 0 && parent != tile && gemrb.geom.squared_distance(tile.center(), goal) < near &&
+            (options.flags & PF_SIGHT == 0 || mover.terrain.can_see_tile(tile, clicked)) { return .Some(tile) }
+        finder.visits[cell.to_u64()].closed = true
+        let to_parent = finder.visits[(parent.y * size.w + parent.x).to_u64()].distance
+
+        for step in NEIGHBOURS {
+            let child = gemrb.geom.Tile { x: tile.x + step.x, y: tile.y + step.y }
+            let .Some(at) = cell_of(size, child) else { continue }
+            let known = finder.visits[at]
+            let is_known = known.run == run
+            if is_known && known.closed || !mover.can_stand(child) { continue }
+            // straight from the parent, or else over the best neighbour
+            let old = if is_known { known.distance } else { std.u32.MAX }
+            let way = Visit { run, parent, distance: to_parent + step_cost(parent, child) }
+            if way.distance >= old { continue }
+            if !mover.can_cross(TileWalk.between_tiles(parent, child)) {
+                way = finder.best_neighbour(mover, child)
+                if way.distance >= old { continue }
+            }
+            finder.reach(size, child, way, std.f32.floor(1.5 * length_in_tiles(child, target) * 256.0 + 0.5).to_u32())?
+        }
+    }
+    .None
+}
+
+/// Notes the way to a tile, and queues the tile. `rest` is the guess for the way from there to the target.
+priv fn PathFinder.reach(mut finder: PathFinder, size: gemrb.geom.Size, tile: gemrb.geom.Tile, way: Visit, rest: u32) fails { gemrb.collections.UnknownCell } {
+    let cell = (tile.y * size.w + tile.x).to_u32()
+    finder.visits[cell.to_u64()] = way
+    finder.open.push(cell, way.distance + rest)?
+}
+
+/// The way over the closed neighbour with the shortest one, with the distance u32.MAX if there is none.
+priv fn PathFinder.best_neighbour(finder: PathFinder, mover: Mover, child: gemrb.geom.Tile) -> Visit {
+    let best = Visit { run: finder.run, parent: child, distance: std.u32.MAX }
+    for step in NEIGHBOURS {
+        let near = gemrb.geom.Tile { x: child.x + step.x, y: child.y + step.y }
+        let .Some(at) = cell_of(mover.terrain.size, near) else { continue }
+        let visit = finder.visits[at]
+        if visit.run != finder.run || !visit.closed { continue }
+        // a big actor does not fit through every corner
+        if step.x != 0 && step.y != 0 && !mover.can_cross(TileWalk.between_tiles(near, child)) { continue }
+        let distance = visit.distance + step_cost(near, child)
+        if distance < best.distance {
+            best.parent = near
+            best.distance = distance
+        }
+    }
+    best
+}
+
+/// All tiles where the way turns, from the start to the end.
+priv fn PathFinder.route_to(finder: PathFinder, end: gemrb.geom.Tile, size: gemrb.geom.Size) -> Vec<gemrb.geom.Tile> {
+    let route: Vec<gemrb.geom.Tile> = [end]
+    let at = end
+    loop {
+        let parent = finder.visits[(at.y * size.w + at.x).to_u64()].parent
+        if parent == at { break }
+        route.push(parent)
+        at = parent
+    }
+    route.reverse()
+    route
+}
+
+priv fn length_in_tiles(from: gemrb.geom.Tile, to: gemrb.geom.Tile) -> f32 {
+    let dx = from.x - to.x
+    let dy = from.y - to.y
+    std.f32.sqrt((dx * dx + dy * dy).to_f32())
+}
+
+priv fn step_cost(from: gemrb.geom.Tile, to: gemrb.geom.Tile) -> u32 { std.f32.floor(256.0 * length_in_tiles(from, to) + 0.5).to_u32() }
+
+priv fn Mover.can_stand(mover: Mover, tile: gemrb.geom.Tile) -> bool {
+    // C++ looks at a small actor's tile without the rule for several tiles, which differs for a passable wall
+    let flags = if mover.circle_size > 2 { mover.terrain.blocked_around(tile, mover.circle_size) } else { mover.terrain.blocked(tile) }
+    fits(flags) && !mover.is_stopped_at(tile)
+}
+
+/// True if others on the tile block it. The mover does not block itself.
+priv fn Mover.is_stopped_at(mover: Mover, tile: gemrb.geom.Tile) -> bool {
+    let sum = mover.actors.at(tile)
+    if sum < mover.limit { return false }
+    !is_covered(tile, mover.from, mover.circle_size) || sum.wrapping_sub(mover.own) >= mover.limit
+}
+
+priv fn Mover.can_cross(mover: Mover, move walk: TileWalk) -> bool {
+    let seen: u8 = 0
+    while walk.next() is .Some(tile) {
+        let flags = if mover.circle_size != 0 { mover.terrain.blocked_around(tile, mover.circle_size) } else { mover.terrain.blocked(tile) }
+        if flags == PathMapFlags.IMPASSABLE { return false }
+        // if all actors block, their marks do it
+        if !mover.actors_block && mover.is_stopped_at(tile) { return false }
+        seen |= flags
+    }
+    is_line_walkable(blocked_by_all(seen), mover.actors_block)
+}
+
+/// Leaves out the tiles that the way does not need. The start stays only if the actor stands beside its middle and
+/// cannot go straight to the next tile.
+priv fn Mover.straighten(mover: Mover, route: [gemrb.geom.Tile]) -> Vec<gemrb.geom.Tile> {
+    let kept: Vec<gemrb.geom.Tile> = []
+    let anchor = mover.from
+    let first: u64 = if mover.from == route[0].center() { 1 } else { 0 }
+    for i in first + 1..route.len() {
+        if mover.can_cross(TileWalk.between(anchor, route[i].center())) { continue }
+        anchor = route[i - 1].center()
+        kept.push(route[i - 1])
+    }
+    kept.push(route[route.len() - 1])
+    kept
+}
+
+priv fn nodes_of(from: gemrb.geom.Point, route: [gemrb.geom.Tile], back_away: bool) -> Vec<PathNode> {
+    let nodes: Vec<PathNode> = []
+    let before = from
+    for i in 0..route.len() {
+        let point = route[i].center()
+        let orientation = gemrb.geom.Orientation.facing(before, point)
+        if back_away && i + 1 < route.len() {
+            let bend = gemrb.geom.area2(point, route[i + 1].center(), before)
+            if bend > -300 && bend < 300 { orientation = gemrb.geom.Orientation.facing(point, before) }
+        }
+        nodes.push(PathNode { point, orientation })
+        before = point
+    }
+    nodes
+}
+
+/// A passable tile near the goal, in growing rectangles around it. Without one, the goal, moved to the edge of the map
+/// if it is behind it.
+pub fn Terrain.adjust_position(terrain: Terrain, goal: gemrb.geom.Tile, mut rng: gemrb.rng.Rng, options: AdjustOptions = .{}) -> gemrb.geom.Tile {
+    let from = terrain.limit_tile(goal)
+    let radius = options.radius
+    while radius.w < terrain.size.w || radius.h < terrain.size.h {
+        let x_first = flip(mut rng)
+        for along_x in [x_first, !x_first] {
+            let found = if along_x {
+                terrain.adjust_position_x(from, radius, options.circle_size)
+            } else {
+                terrain.adjust_position_y(from, radius, options.circle_size)
+            }
+            if found is .Some(tile) { return tile }
+        }
+        if radius.w < terrain.size.w { radius.w += 1 }
+        if radius.h < terrain.size.h { radius.h += 1 }
+    }
+    from
+}
+
+/// One tile behind the edge is allowed, as in C++.
+priv fn Terrain.limit_tile(terrain: Terrain, tile: gemrb.geom.Tile) -> gemrb.geom.Tile {
+    gemrb.geom.Tile { x: std.num.min(tile.x, terrain.size.w), y: std.num.min(tile.y, terrain.size.h) }
+}
+
+priv fn flip(mut rng: gemrb.rng.Rng) -> bool { (rng.between(0, 1) ?? 0) == 1 }
+
+priv fn Terrain.is_free(terrain: Terrain, tile: gemrb.geom.Tile, circle_size: Option<i32>) -> bool {
+    let flags = if circle_size is .Some(size) { terrain.blocked_around(tile, size) } else { terrain.blocked(tile) }
+    flags & PathMapFlags.PASSABLE != 0
+}
+
+/// Looks at the upper and the lower side of the rectangle.
+pub fn Terrain.adjust_position_x(terrain: Terrain, goal: gemrb.geom.Tile, radius: gemrb.geom.Size, circle_size: Option<i32>) -> Option<gemrb.geom.Tile> {
+    for x in std.num.max(goal.x - radius.w, 0)..std.num.min(goal.x + radius.w + 1, terrain.size.w) {
+        for y in [goal.y - radius.h, goal.y + radius.h] {
+            let tile = gemrb.geom.Tile { x, y }
+            if terrain.is_free(tile, circle_size) { return .Some(tile) }
+        }
+    }
+    .None
+}
+
+/// Looks at the left and the right side of the rectangle.
+pub fn Terrain.adjust_position_y(terrain: Terrain, goal: gemrb.geom.Tile, radius: gemrb.geom.Size, circle_size: Option<i32>) -> Option<gemrb.geom.Tile> {
+    for y in std.num.max(goal.y - radius.h, 0)..std.num.min(goal.y + radius.h + 1, terrain.size.h) {
+        for x in [goal.x - radius.w, goal.x + radius.w] {
+            let tile = gemrb.geom.Tile { x, y }
+            if terrain.is_free(tile, circle_size) { return .Some(tile) }
+        }
+    }
+    .None
+}
+
+/// A free place in this direction from the goal. Of those within the minimum distance it is the farthest one, else the
+/// nearest one, and adjust_position without any.
+pub fn Terrain.adjust_position_directed(
+    terrain: Terrain, goal: gemrb.geom.Point, direction: gemrb.geom.Orientation, radius: i32, min_distance: u32, mut rng: gemrb.rng.Rng,
+) -> gemrb.geom.Point {
+    let from = terrain.limit_tile(goal.to_tile())
+    let offsets: Vec<gemrb.geom.Point> = []
+    for face in [direction, direction.next(2), direction.previous(2), direction.next(), direction.previous()] {
+        let offset = face.offset(1)
+        if !offsets.contains(offset) { offsets.push(offset) }
+    }
+    // C++ goes through them by x, then by y, and takes the last one of equal distances
+    offsets.sort_by_key { offset => offset.x * 3 + offset.y }
+    let limit = min_distance.wrapping_mul(min_distance)
+    let nearest: Option<gemrb.geom.Tile> = .None
+    let nearest_range = std.u32.MAX
+    let farthest: Option<gemrb.geom.Tile> = .None
+    let farthest_range: u32 = 0
+    for length in radius - 1..2 * radius {
+        for offset in offsets {
+            let tile = gemrb.geom.Tile { x: from.x + offset.x * length, y: from.y + offset.y * length }
+            if !terrain.is_free(tile, .Some(radius)) { continue }
+            let range = gemrb.geom.squared_distance(tile.center(), goal)
+            if range <= nearest_range {
+                nearest_range = range
+                nearest = .Some(tile)
+            }
+            if range <= limit && range >= farthest_range {
+                farthest_range = range
+                farthest = .Some(tile)
+            }
+        }
+    }
+    if farthest is .Some(tile) { return tile.center() }
+    if nearest is .Some(tile) { return tile.center() }
+    terrain.adjust_position(from, mut rng).center()
+}
+
+/// ScaleDeltas: the way of one frame in this direction, but not more than the way itself.
+fn scale_step(x: f32, y: f32, factor: f32) -> (f32, f32) {
+    if x == 0.0 && y == 0.0 { return (0.0, 0.0) }
+    // an eighth of a tile
+    let scale = std.num.min(0.125 / std.f32.hypot(x / 16.0, y / 12.0) * factor, 1.0)
+    (x * scale, y * scale)
+}
+
+/// NormalizeDeltas: the step of a walk in this direction, with at least one pixel along each axis that it uses. C++ keeps it
+/// as floats, which are whole numbers then.
+priv fn step_towards(x: f32, y: f32, factor: f32) -> gemrb.geom.Point {
+    let (dx, dy) = scale_step(x, y, factor)
+    gemrb.geom.Point.new(away_from_zero(dx), away_from_zero(dy))
+}
+
+priv fn away_from_zero(value: f32) -> i32 { (if value < 0.0 { std.f32.floor(value) } else { std.f32.ceil(value) }).to_i32() }
+
+/// The square of a number of tiles, in pixels.
+priv fn squared_tiles(count: i32) -> u32 { count.wrapping_mul(count).wrapping_mul(TILE_DIAGONAL * TILE_DIAGONAL).to_u32() }
+
+/// Where to run from a threat, at most `length` tiles, or .None without a speed or a direction.
+pub fn Terrain.run_away_point(
+    terrain: Terrain, from: gemrb.geom.Point, threat: gemrb.geom.Point, length: i32, speed: i32, circle_size: i32, step_time: i32,
+    mut rng: gemrb.rng.Rng,
+) -> Option<gemrb.geom.Point> {
+    if speed == 0 { return .None }
+    let away = from.sub(threat)
+    let step = step_towards(away.x.to_f32(), away.y.to_f32(), step_time.to_f32() / speed.to_f32())
+    if step.x == 0 && step.y == 0 { return .None }
+    let at = from
+    let sign_x: i32 = 1
+    let sign_y: i32 = 1
+    let turns: u32 = 0
+    while gemrb.geom.squared_distance(at, from) < squared_tiles(length) {
+        let next = at.add(gemrb.geom.Point.new(3 * sign_x * step.x, 3 * sign_y * step.y))
+        if terrain.is_free(next.to_tile(), .Some(circle_size)) {
+            at = next
+            continue
+        }
+        turns += 1
+        if turns > MAX_TURNS { break }
+        sign_x = if flip(mut rng) { -1 } else { 1 }
+        sign_y = if flip(mut rng) { -1 } else { 1 }
+    }
+    .Some(at)
+}
+
+/// The end of a random walk of `radius` tiles, or .None without a speed or a way.
+pub fn Terrain.random_walk_point(
+    terrain: Terrain, from: gemrb.geom.Point, circle_size: i32, radius: i32, speed: i32, step_time: i32, mut rng: gemrb.rng.Rng,
+) -> Option<PathNode> {
+    if speed == 0 { return .None }
+    let factor = step_time.to_f32() / speed.to_f32()
+    let step = random_step(factor, mut rng)
+    let at = from
+    let turns: u32 = 0
+    while gemrb.geom.squared_distance(at, from) < squared_tiles(radius) {
+        if terrain.is_free(at.add(step).to_tile(), .Some(circle_size)) {
+            at = at.add(step)
+            continue
+        }
+        turns += 1
+        if turns > MAX_TURNS { return .None }
+        step = random_step(factor, mut rng)
+        at = from
+    }
+    while !fits(terrain.blocked_around(at.add(step).to_tile(), circle_size)) { at = at.sub(step) }
+    .Some(PathNode { point: terrain.limit_point(at), orientation: gemrb.geom.Orientation.facing(from, at) })
+}
+
+priv fn random_step(factor: f32, mut rng: gemrb.rng.Rng) -> gemrb.geom.Point {
+    let direction = rng.between_u64(0, 15) ?? 0
+    step_towards(3.0 * DIRECTIONS_X[direction], 3.0 * DIRECTIONS_Y[direction], factor)
+}
+
+/// From 1 to the top left pixel of the last tile.
+priv fn Terrain.limit_point(terrain: Terrain, p: gemrb.geom.Point) -> gemrb.geom.Point {
+    let last = gemrb.geom.Tile { x: terrain.size.w - 1, y: terrain.size.h - 1 }.origin()
+    gemrb.geom.Point.new(std.num.max(std.num.min(p.x, last.x), 1), std.num.max(std.num.min(p.y, last.y), 1))
+}
+
+/// CalculateLinePath: a node after each `speed` + 1 pixels. A rebound changes only the orientation, as in C++.
+pub fn Terrain.line_path(
+    terrain: Terrain, from: gemrb.geom.Point, to: gemrb.geom.Point, speed: i32, orientation: gemrb.geom.Orientation, at_wall: AtWall,
+) -> Vec<PathNode> {
+    let facing = orientation
+    let nodes: Vec<PathNode> = [PathNode { point: from, orientation }]
+    let length = gemrb.geom.distance(from, to).to_i64()
+    let way = to.sub(from)
+    let end = gemrb.geom.Tile { x: terrain.size.w, y: terrain.size.h }.origin()
+    let wait: i32 = 0
+    for i in 0..length {
+        let point = from.add(gemrb.geom.Point.new((way.x.to_i64() * i / length).to_i32(), (way.y.to_i64() * i / length).to_i32()))
+        if point.x < 0 || point.y < 0 || point.x > end.x || point.y > end.y { break }
+        let node = PathNode { point, orientation: facing }
+        if wait == 0 {
+            nodes.push(node)
+            wait = speed
+        } else {
+            // the last node goes along until the next one
+            nodes[nodes.len() - 1] = node
+            wait -= 1
+        }
+        if terrain.blocked(point.to_tile()) & (PathMapFlags.DOOR_IMPASSABLE | PathMapFlags.SIDEWALL) == 0 { continue }
+        match at_wall {
+            .Stop => break,
+            .Pass => {}
+            .Rebound => { facing = facing.reflected() }
+        }
+    }
+    nodes
+}
+
+/// CalculateLineEnd: a point `steps` tiles away in this direction, on the map.
+pub fn Terrain.line_end(terrain: Terrain, from: gemrb.geom.Point, steps: i32, orientation: gemrb.geom.Orientation) -> PathNode {
+    let direction = orientation.index().to_u64()
+    let length = (steps * TILE_DIAGONAL).to_f32()
+    let x = from.x.to_f32() + length * DIRECTIONS_X[direction]
+    let y = from.y.to_f32() + length * DIRECTIONS_Y[direction]
+    let point = terrain.limit_point(gemrb.geom.Point.new(x.to_i32(), y.to_i32()))
+    PathNode { point, orientation: gemrb.geom.Orientation.facing(from, point) }
+}

@@ -1,0 +1,525 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// The values come from reading Map.cpp, but for the last two tests, which have vectors.
+namespace gemrb.world
+
+const TRAVEL: u16 = 300
+const OF_SCRIPT: u16 = 301
+
+/// Writes down who gets which order. The script of an exit gives one order to the exit.
+priv layer Orderly(understands: bool): Scripts, Told {
+    let told: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
+    fn run(mut world: World, who: ScriptableRef, slot: u64, _continuing: bool) -> ScriptResult {
+        told.with { mut t => t.push("script $slot ${triggers_text(world, who)}") }
+        let _ = world.modify_core(who) { mut c => c.actions.push(Action { id: OF_SCRIPT, text0: "of the script" }) }
+        .Ended
+    }
+    fn execute(mut world: World, who: ScriptableRef, action: Action) {
+        let id = if world.core(who) is .Some(c) { c.id } else { 0 }
+        let saved = if world.events.contains(.Autosave) { "saved " } else { "" }
+        told.with { mut t => t.push("$saved${id_text(id)} ${action.text0}") }
+        world.release_action(who)
+    }
+    fn compile(text: str) -> Option<Action> { if understands { .Some(Action { id: TRAVEL, text0: text.clone() }) } else { .None } }
+    fn check(mut _world: World, _who: ScriptableRef, _trigger: Trigger) -> bool { false }
+    fn taken() -> Vec<str> { told.with { mut t => std.mem.take(mut t) } }
+}
+
+/// The orders to go to this place of ar0200, in this order.
+priv fn leaving(who: [ActorId], place: str = "1280.960", face: i32 = -1) -> Vec<str> {
+    ["${id_text(id.id)} LeaveArea(\"AR0200\",[$place],$face)" for id in who]
+}
+
+/// The scene of region_tests.blood with an exit to ar0200, which has 1280 by 960 pixels and where nobody can save.
+priv fn exit_scene(flags: u32 = 0) -> (World, RegionId, ActorId) needs { std.Log, Creatures, gemrb.res.Resources, GuiRules, Effects } fails { NotFound } {
+    let (world, id, hero) = region_scene(.Travel, flags)?
+    world.rules.colors.set("WHITE", 0xF0F0F0FF)
+    world.rules.time.round_size = 60
+    world.control.feedback = 0xffff
+    world.areas[0].regions[0].destination = resource("AR0200")
+    let _ = open_area(mut world, "ar0200")
+    world.areas[1].flags = 1
+    (world, id, hero)
+}
+
+priv fn select(mut world: World, id: ActorId, selected: u16 = 1) { let _ = world.modify_actor(id) { mut a => a.motion.selected = selected } }
+
+test "T591 who goes through an exit" {
+    provide { std.sys.Host, gemrb.res.Live(gemrb.res.Manager.new()), std.Log.Null, Orderly(true), Effects.Off, GuiRules.Off, Creatures.Files } {
+        for (flags, selected, friend_x, goes) in [
+            // nobody through a closed exit, one alone, all who are selected, and the whole party
+            (256u32, true, 500i32, [false, false, false]), (0, false, 500, [true, false, false]), (0, true, 500, [true, true, false]),
+            (0, true, 1000, [false, false, false]), (4, false, 500, [true, true, true]),
+        ] {
+            let (world, id, hero) = exit_scene(flags)?
+            let friend = put_member(mut world, id.area, at(friend_x, 420))?
+            let other = put_member(mut world, id.area, at(500, 420))?
+            if selected {
+                select(mut world, hero)
+                select(mut world, friend)
+            }
+            world.game.core.ticks = 10
+            world.use_exit(id, hero)
+            let expected: Vec<ActorId> = []
+            if goes[2] { expected.push(other) }
+            if goes[1] { expected.push(friend) }
+            if goes[0] { expected.push(hero) }
+            assert Told.taken() == leaving(expected)
+            assert world.take_events().is_empty()
+        }
+    }
+}
+
+test "T591 an exit waits for the whole party" {
+    provide { std.sys.Host, gemrb.res.Live(gemrb.res.Manager.new()), std.Log.Null, Orderly(true), Effects.Off, GuiRules.Off, Creatures.Files } {
+        let (world, id, hero) = exit_scene(4 | 2)?
+        put_member(mut world, id.area, at(1000, 420))?
+        let _ = world.modify_actor(hero) { mut a => a.motion.state = .Moving }
+        // the message comes again only after a round
+        for (tick, tells) in [(0u32, false), (1, true), (2, false), (61, false), (62, true), (122, false), (123, true)] {
+            world.game.core.ticks = tick
+            world.use_exit(id, hero)
+            let expected: Vec<WorldEvent> = if tells { [.Message(Message { text: .Constant(gemrb.ie.HCStrings.WholeParty), color: 0xF0F0F0FF })] } else { [] }
+            assert world.take_events() == expected
+        }
+        assert world.areas[0].regions[0].flags == 4 | 2
+        // everyone stands, also while the message waits
+        let _ = world.modify_actor(hero) { mut a => a.motion.state = .NoMovement }
+        world.use_exit(id, hero)
+        assert world.areas[0].regions[0].flags == 4 && world.take_events().is_empty()
+        // without the option of the player there is no message, but the round starts
+        world.control.feedback = 0
+        world.game.core.ticks = 500
+        world.use_exit(id, hero)
+        assert world.take_events().is_empty() && world.areas[0].last_go_closer == 560
+        assert Told.taken().is_empty()
+    }
+}
+
+test "T591 an exit with a script" {
+    provide { std.sys.Host, gemrb.res.Live(gemrb.res.Manager.new()), std.Log.Null, Orderly(true), Effects.Off, GuiRules.Off, Creatures.Files } {
+        for (destination, script, flags) in [("", "EXIT", 0u32), ("AR0200", "EXIT", 0), ("", "", 0), ("", "EXIT", 256)] {
+            let (world, id, hero) = exit_scene(flags)?
+            world.areas[0].regions[0].destination = resource(destination)
+            world.areas[0].regions[0].core.scripts[0] = resource(script)
+            world.use_exit(id, hero)
+            let expected: Vec<str> = []
+            if flags == 0 && !destination.is_empty() { expected = leaving([hero]) }
+            if flags == 0 && destination.is_empty() && !script.is_empty() {
+                expected = ["script 0 4c(${id_text(hero.id)},0)", "${id_text(id.id)} of the script"]
+            }
+            assert Told.taken() == expected
+            assert world.areas[0].regions[0].core.triggers.is_empty()
+        }
+    }
+}
+
+test "T591 places beside an entrance" {
+    provide { std.sys.Host, gemrb.res.Live(gemrb.res.Manager.new()), std.Log.Null, Orderly(true), Effects.Off, GuiRules.Off, Creatures.Files } {
+        let (world, id, hero) = exit_scene()?
+        world.areas[0].regions[0].entrance = variable("Gate")
+        // W is 4 and E is 12
+        for (face, x) in [(0u16, 632i32), (3, 632), (4, 600), (5, 568), (8, 568), (11, 568), (12, 600), (13, 632), (15, 632)] {
+            world.areas[1].entrances = [gemrb.formats.AreaEntrance { name: variable("Other") }, .{ name: variable("Gate"), position: at(600, 500), face }]
+            world.use_exit(id, hero)
+            assert Told.taken() == leaving([hero], "$x.500", face.to_i32())
+            // the entrance is better than a side
+            world.move_to_new_area(id.area, resource("AR0200"), variable("Gate"), 1, .Active, .Some(hero))
+            assert Told.taken() == leaving([hero], "$x.500", face.to_i32())
+        }
+    }
+}
+
+test "T591 sides of an area without the entrance" {
+    provide { std.sys.Host, gemrb.res.Live(gemrb.res.Manager.new()), std.Log.Null, Orderly(true), Effects.Off, GuiRules.Off, Creatures.Files } {
+        let (world, id, hero) = exit_scene()?
+        for (direction, place) in [
+            (1u32, "640.64"), (2, "1280.480"), (4, "640.896"), (8, "0.480"), (16, "640.480"), (0, "1280.960"), (32, "1280.960"),
+            // the first one of several
+            (31, "640.64"), (30, "1280.480"), (28, "640.896"), (24, "0.480"),
+        ] {
+            for entrance in ["", "Nowhere"] {
+                world.move_to_new_area(id.area, resource("AR0200"), variable(entrance), direction, .Active, .Some(hero))
+                assert Told.taken() == leaving([hero], place)
+            }
+        }
+    }
+}
+
+test "T591 who travels with the party" {
+    provide { std.sys.Host, gemrb.res.Live(gemrb.res.Manager.new()), std.Log.Null, Orderly(true), Effects.Off, GuiRules.Off, Creatures.Files } {
+        let (world, id, hero) = exit_scene()?
+        let friend = put_member(mut world, id.area, at(500, 420))?
+        // members in another area stay there
+        let absent = put_member(mut world, id.area, at(500, 420))?
+        world.move_actor(absent, .Some(AreaId { id: world.areas[1].core.id }))?
+        let npcs: Vec<ActorId> = []
+        for allegiance in [29u32, 30, 29] {
+            let npc = put_walker(mut world, id.area, .Rabbit, at(600, 420))?
+            set_modified(mut world, npc, gemrb.ie.IE_EA, allegiance)
+            npcs.push(npc)
+        }
+        world.game.npcs = npcs.clone()
+        world.move_actor(npcs[2], .Some(AreaId { id: world.areas[1].core.id }))?
+        for who in [friend, absent, npcs[1], npcs[2]] { select(mut world, who) }
+        // this one cannot be selected
+        select(mut world, npcs[0], 0x80)
+        let everyone = [friend, hero, npcs[0]]
+        // the allegiance does not count for those who are selected
+        let chosen = [friend, npcs[1]]
+        for (travel, is_whole) in [(Travel.GoCloser, true), (.Whole, true), (.Selected, false), (.MoveSelected, false)] {
+            world.move_to_new_area(id.area, resource("AR0200"), variable(""), 0, travel, .None)
+            assert Told.taken() == (if is_whole { leaving(everyone) } else { leaving(chosen) })
+        }
+        world.move_to_new_area(id.area, resource("AR0200"), variable(""), 0, .Active, .Some(hero))
+        assert Told.taken() == leaving([hero])
+    }
+}
+
+test "T591 an order to travel replaces the others" {
+    provide { std.sys.Host, gemrb.res.Live(gemrb.res.Manager.new()), std.Log.Null, Effects.Off, GuiRules.Off, Creatures.Files } {
+        for understands in [true, false] {
+            let (world, id, hero) = exit_scene()?
+            for (exit, name) in [(id.id, "Region"), (1u32, "")] {
+                let _ = world.modify_actor(hero) { mut a =>
+                    a.core.current.action = .Some(Action { id: WAIT, text0: "old" })
+                    a.core.actions = [Action { id: WAIT, text0: "old" }]
+                    a.core.wait = 5
+                    a.core.flags |= IF_USEEXIT
+                    a.last_exit = exit
+                    a.used_exit = variable("Old")
+                    a.last_area = resource("OLD")
+                    a.motion.destination = at(900, 900)
+                }
+                provide { Orderly(understands) } {
+                    world.use_exit(id, hero)
+                    assert Told.taken() == (if understands { leaving([hero]) } else { [] })
+                }
+                let who = world.actor(hero).get()?
+                assert who.core.current.action.is_none() && who.core.actions.is_empty() && who.motion.destination == at(420, 420)
+                assert who.core.flags & IF_USEEXIT == 0 && who.last_exit == 0
+                assert who.last_area == resource("ar0100") && who.used_exit == variable(name)
+            }
+        }
+    }
+}
+
+test "T591 the world map and the automatic save of a journey" {
+    provide { std.sys.Host, gemrb.res.Live(gemrb.res.Manager.new()), std.Log.Null, Orderly(true), Effects.Off, GuiRules.Off, Creatures.Files } {
+        let (world, id, hero) = exit_scene()?
+        select(mut world, hero)
+        world.game.current_area = resource("AR0100")
+        // the map with the current area counts, and there the nearest area with a smaller number
+        let near = row_of_areas(["AR0100", "AR0190"], 0)
+        near.data.areas[1].area = resource("AR0300")
+        world.maps = [row_of_areas(["AR0200"], 0), near]
+        for (travel, name, flags, map_area, saves) in [
+            (Travel.Whole, "AR0200", 0u32, "AR0190", true), (.GoCloser, "AR0200", 0, "AR0190", true), (.Whole, "AR0200", 1, "AR0190", false),
+            (.MoveSelected, "AR0200", 0, "OLD", false), (.Active, "AR0200", 0, "OLD", false),
+            // an area that does not exist, and one that is on no map
+            (.Whole, "AR0195", 0, "AR0190", false), (.Whole, "AR9000", 0, "OLD", false),
+        ] {
+            world.game.world_map_area = resource("OLD")
+            world.areas[1].flags = flags
+            world.move_to_new_area(id.area, resource(name), variable(""), 0, travel, .Some(hero))
+            assert world.game.world_map_area == resource(map_area)
+            assert world.take_events() == (if saves { [WorldEvent.Autosave] } else { [] })
+            // the save comes before anybody leaves
+            let orders = if name == "AR0200" { leaving([hero]) } else { [] }
+            assert Told.taken() == (if saves { ["saved ${order}" for order in orders] } else { orders })
+        }
+    }
+}
+
+test "T591 a journey loads the area" {
+    provide { std.sys.Host } {
+        gemrb.testkit.world.with_demo_game() { mut _world, files =>
+            provide { gemrb.res.Live(files), std.Log.Null, Orderly(true), Effects.Off, GuiRules.Off, Creatures.Files } {
+                let world = new_world(591)
+                let area = demo_area(mut world, "ar0100")?
+                let hero = put_member(mut world, area, at(600, 900))?
+                world.move_to_new_area(area, resource("ar0110"), variable(""), 16, .Active, .Some(hero))
+                let index = world.areas.find_index { a => a.name == resource("ar0110") }.get()?
+                let size = world.areas[index].map_size
+                assert Told.taken() == ["${id_text(hero.id)} LeaveArea(\"ar0110\",[${size.w / 2}.${size.h / 2}],-1)"]
+                // only the order brings the actor and the player there
+                assert world.game.current == .Some(area) && world.actor(hero).get()?.core.area == .Some(area)
+            }
+        }?
+    }
+}
+
+test "T588 who leaves a trap" {
+    for (index, place, stays) in [(0u32, at(405, 405), true), (0, at(435, 435), false), (1, at(405, 405), false), (2, at(405, 405), false)] {
+        let (world, id, hero) = region_scene(.Trap)?
+        // a triangle that covers half of the box, and a region without an outline
+        let half = gemrb.geom.Polygon.new([at(400, 400), at(440, 400), at(400, 440)])?
+        world.areas[0].regions[0].trap.outline = .Some(half)
+        world.add_region(id.area, variable("Box"))?
+        world.areas[0].regions[1].core.box = gemrb.geom.Region.new(400, 400, 40, 40)
+        world.move_to(hero, place)
+        let _ = world.modify_actor(hero) { mut a =>
+            a.in_trap = index + 1
+            a.core.flags |= IF_INTRAP
+        }
+        world.clear_trap(hero, index)
+        let who = world.actor(hero).get()?
+        assert who.in_trap == (if stays { index + 1 } else { 0 }) && (who.core.flags & IF_INTRAP != 0) == stays
+    }
+}
+
+test "T584 triggers for the numbers of spells" {
+    let (world, id, hero) = region_scene(.Trap)?
+    let friend = put_member(mut world, id.area, at(420, 420))?
+    for (spell, trigger) in [(1000u32, 0xa6u16), (1999, 0xa6), (2000, 0x91), (2999, 0x91), (3000, 0xa7), (4000, 0xa7)] {
+        for who in [hero, friend] { world.clear_triggers(.Actor(who)) }
+        world.see_spell_cast(.Actor(hero), spell)
+        // only the one who casts it notices
+        assert world.actor(hero).get()?.core.triggers == [TriggerEntry { id: trigger, parameter1: hero.id, parameter2: spell }]
+        assert world.actor(friend).get()?.core.triggers.is_empty()
+        world.see_spell_cast(.Region(id), spell)
+        assert world.areas[0].regions[0].core.triggers.is_empty()
+    }
+}
+
+/// Which of the listeners have exactly this trigger. Their triggers are cleared.
+priv fn heard(mut world: World, listeners: [ActorId], entry: TriggerEntry) -> Vec<bool> fails { NotFound } {
+    let found: Vec<bool> = []
+    for id in listeners {
+        found.push(world.actor(id).get()?.core.triggers == [entry])
+        world.clear_triggers(.Actor(id))
+    }
+    found
+}
+
+test "T584 how far a shout goes" {
+    let hearing = gemrb.ie.GFFlags.BETTER_OF_HEARING
+    // a foot is 16 pixels wide: 28 feet, one and a half times the sight of 15 feet without the rest, and the sight of PST
+    for (feature, feet) in [(gemrb.ie.GFFlags.REVERSE_DOOR, 28i32), (hearing, 22), (gemrb.ie.GFFlags.PST_STATE_FLAGS, 34)] {
+        let (world, id, hero) = region_scene(.Trap, 0, .Some(feature))?
+        set_modified(mut world, hero, gemrb.ie.IE_VISUALRANGE, 15)
+        let listeners: Vec<ActorId> = []
+        // a foot is only 12 pixels high
+        for place in [at(420 + 16 * feet, 420), at(421 + 16 * feet, 420), at(420, 420 + 14 * feet)] {
+            listeners.push(put_walker(mut world, id.area, .Rabbit, place)?)
+        }
+        // the dead hear too
+        set_modified(mut world, listeners[0], gemrb.ie.IE_STATE_ID, gemrb.ie.STATE_DEAD)
+        let other = open_area(mut world, "ar0200")
+        listeners.push(put_walker(mut world, other, .Rabbit, at(420, 420))?)
+        for who in listeners { world.clear_triggers(.Actor(who)) }
+        world.clear_triggers(.Actor(hero))
+        for (everywhere, expected) in [(false, [true, false, false, false]), (true, [true, true, true, false])] {
+            world.shout(hero, 7, everywhere)
+            assert heard(mut world, listeners, TriggerEntry { id: 0x2f, parameter1: hero.id, parameter2: 7 })? == expected
+            assert world.actor(hero).get()?.core.triggers.is_empty()
+        }
+    }
+}
+
+test "T584 a shout and a call for help" {
+    let (world, id, hero) = region_scene(.Trap)?
+    let friend = put_member(mut world, id.area, at(420, 420))?
+    for (number, trigger, parameter) in [(7i32, 0x2fu16, 7u32), (-1, 0x2f, 0xFFFFFFFF), (0, 3, 0)] {
+        let _ = world.modify_actor(friend) { mut a => a.core.last = LastObjects {} }
+        world.clear_triggers(.Actor(friend))
+        world.shout(hero, number, false)
+        let who = world.actor(friend).get()?
+        assert who.core.triggers == [TriggerEntry { id: trigger, parameter1: hero.id, parameter2: parameter }]
+        assert who.core.last.heard == (if number == 0 { 0 } else { hero.id }) && who.core.last.help == (if number == 0 { hero.id } else { 0 })
+        assert world.actor(hero).get()?.core.last.heard == 0 && world.actor(hero).get()?.core.last.help == 0
+    }
+}
+
+test "T591 exits and travellers that are gone" {
+    provide { std.sys.Host, gemrb.res.Live(gemrb.res.Manager.new()), std.Log.Null, Orderly(true), Effects.Off, GuiRules.Off, Creatures.Files } {
+        let (world, id, hero) = exit_scene()?
+        let ghost = world.add_actor()
+        assert world.remove_actor(ghost)
+        world.clear_triggers(.Actor(hero))
+        world.use_exit(RegionId { area: id.area, id: 1 }, hero)
+        world.use_exit(id, ghost)
+        for who in [Option<ActorId>.None, .Some(ghost)] { world.move_to_new_area(id.area, resource("AR0200"), variable(""), 0, .Active, who) }
+        world.clear_trap(ghost, 0)
+        world.see_spell_cast(.Actor(ghost), 2000)
+        world.shout(ghost, 1, true)
+        assert Told.taken().is_empty() && world.take_events().is_empty() && world.actor(hero).get()?.core.triggers.is_empty()
+    }
+}
+
+/// `orders` with the actors by their place in the list, and without the mark for the save.
+priv fn named_orders(orders: [str], actors: [ActorId]) -> Vec<str> {
+    let named: Vec<str> = []
+    for order in orders {
+        let text = order.replace("saved ", "")
+        for i in 0..actors.len() {
+            let name = "${id_text(actors[i].id)} "
+            if text.starts_with(name) {
+                named.push("$i ${text[name.len()..]}")
+                break
+            }
+        }
+    }
+    named
+}
+
+/// Inputs as in Journeys of WorldVectors5.h.
+priv fn assert_journeys(files: gemrb.res.Manager, game: str, seed: u64) needs { std.sys.Fs, std.test.Asserts } fails {
+    AreaError
+    NotFound
+    std.Malformed
+    std.sys.IoError
+    gemrb.formats.BadFormat
+} {
+    provide { gemrb.res.Live(files), std.Log.Null, Creatures.Files, Noted, Orderly(true) } {
+        let world = vector_world(1)?
+        let area = world.game.current.get()?
+        let other = demo_area(mut world, "ar0110")?
+        world.game.current = .Some(area)
+        world.game.current_area = resource("ar0100")
+        world.maps = [LiveWorldMap.new(map.clone()) for map in gemrb.formats.read_world_maps(gemrb.streams.Reader.new(std.sys.Fs.read("demo/override/worldmap.wmp")?))?]
+        let actors: Vec<ActorId> = []
+        for i in 0i32..3 { actors.push(add_member(mut world, area, at(560 + 40 * i, 900))?) }
+        for i in 3i32..6 { actors.push(put_creature(mut world, area, .Rabbit, at(560 + 40 * i, 900))?) }
+        for i in 3u64..5 { let _ = world.add_npc(actors[i]) }
+        let id = world.add_region(area, variable("Exit"))?
+        world.modify_region(id) { mut exit =>
+            exit.kind = .Travel
+            exit.core.box = gemrb.geom.Region.new(570, 870, 60, 60)
+            exit.core.position = at(600, 900)
+        }
+        let index = world.find_area(other).get()?
+        world.areas[index].entrances.push(.{ name: variable("Gate"), position: at(600, 500) })
+        world.areas[index].entrances.push(.{ name: variable("Side"), position: at(800, 700) })
+        let gate = world.areas[index].entrances.len() - 2
+        let names = ["AR0110", "AR0110", "AR0100", "NOWHERE", ""]
+        let entrances = ["", "Gate", "Side", "Nowhere"]
+        let ways = [Travel.CannotMove, .Active, .GoCloser, .Whole, .Selected, .MoveSelected]
+        let inputs = gemrb.testkit.Inputs.new(seed)
+        let v = gemrb.testkit.Vectors.new(60)
+        let _ = (world.take_events(), Told.taken())
+        for n in 0i32..400 {
+            let kind = inputs.pick(0, 9)
+            let place = inputs.pick(0, 5)
+            let who = actors[place.to_u64()]
+            match kind {
+                0 | 1 | 2 | 3 => world.use_exit(id, who)
+                4 | 5 => {
+                    let to = resource(names[inputs.pick(0, 3).to_u64()])
+                    let entrance = variable(entrances[inputs.pick(0, 3).to_u64()])
+                    let direction = inputs.pick(0, 63).to_u32()
+                    world.move_to_new_area(area, to, entrance, direction, ways[inputs.pick(0, 5).to_u64()], .Some(who))
+                }
+                6 => {
+                    world.set_position(who, at(600 + inputs.pick(-600, 600), 900), false)
+                    let selected = inputs.pick(0, 1).to_u16()
+                    let allegiance = [gemrb.ie.EA_PC, gemrb.ie.EA_FAMILIAR, gemrb.ie.EA_GOODBUTBLUE, gemrb.ie.EA_ENEMY][inputs.pick(0, 3).to_u64()]
+                    let state = inputs.pick(0, 5)
+                    let used = inputs.pick(0, 1) != 0
+                    let _ = world.modify_actor(who) { mut a =>
+                        a.motion.selected = selected
+                        set_both(mut a, gemrb.ie.IE_EA, allegiance)
+                        set_both(mut a, gemrb.ie.IE_STATE_ID, if state == 0 { gemrb.ie.STATE_DEAD } else if state == 1 { gemrb.ie.STATE_STUNNED } else { 0 })
+                        if used {
+                            a.core.flags |= IF_USEEXIT
+                            a.last_exit = id.id
+                        }
+                    }
+                }
+                7 => {
+                    let flags = inputs.pick(0, 0x7ff).to_u32()
+                    let to = resource(names[inputs.pick(0, 4).to_u64()])
+                    let entrance = variable(entrances[inputs.pick(0, 3).to_u64()])
+                    world.modify_region(id) { mut exit =>
+                        exit.flags = flags
+                        exit.destination = to
+                        exit.entrance = entrance
+                    }
+                }
+                8 => {
+                    world.areas[index].flags = inputs.pick(0, 3).to_u32()
+                    world.areas[index].entrances[gate].face = inputs.pick(0, 15).to_u16()
+                    world.areas[index].entrances[gate + 1].face = inputs.pick(0, 15).to_u16()
+                    world.game.core.ticks += inputs.pick(0, 100).to_u32()
+                }
+                _ => {
+                    world.rng = gemrb.rng.Rng.new(n.to_u64())
+                    world.move_between_areas(who, resource(if inputs.pick(0, 1) != 0 { "AR0110" } else { "AR0100" }), at(600, 900), .None)?
+                    let _ = world.take_events()
+                }
+            }
+            let parts: Vec<str> = []
+            for event in world.take_events() {
+                match event {
+                    .Autosave => parts.push("autosave"),
+                    .Message(message) => parts.push(message_text(message)),
+                    // of the areas, which are not the events of a journey
+                    _ => std.test.fail_msg("$game, step $n: an event that is no part of a journey"),
+                }
+            }
+            for order in move named_orders(Told.taken(), actors) { parts.push(order) }
+            let exit = world.region(id).get()?
+            let a = world.actor(who).get()?
+            let due = world.areas[world.find_area(area).get()?].last_go_closer
+            let events = if parts.is_empty() { "" } else { " | ${std.text.join(parts, "; ")}" }
+            v.line("$n $kind $place flags ${hex_text(exit.flags)} due $due map ${res_text(world.game.world_map_area)} left ${res_text(a.last_area)}/${var_text(a.used_exit)}$events")
+        }
+        v.assert_equal("world.txt", "journeys in $game")?
+    }
+}
+
+test "T591 journeys of the demo" {
+    provide { std.sys.Host } { gemrb.testkit.world.with_demo_game() { mut _world, files => assert_journeys(files, "demo", 5910)? }? }
+}
+
+test "T591 journeys of the games" {
+    provide { std.sys.Host, std.Log.Null } { for (game, seed) in [("bg2", 5911u64), ("pst", 5912u64), ("iwd2", 5913u64)] { assert_journeys(game_files(game)?, game, seed)? } }
+}
+
+/// Inputs as in Shouts of WorldVectors5.h.
+test "T584 shouts at many places" {
+    provide { std.sys.Host, std.Log.Null } {
+        for (game, seed) in [("bg1", 5840u64), ("bg2", 5841u64), ("pst", 5842u64)] {
+            provide { gemrb.res.Live(game_files(game)?), Creatures.Files, Noted } {
+                let world = vector_world(1)?
+                let area = world.game.current.get()?
+                let actors: Vec<ActorId> = []
+                for i in 0i32..10 { actors.push(if i < 2 { add_member(mut world, area, at(900, 600))? } else { put_creature(mut world, area, .Rabbit, at(900, 600))? }) }
+                let inputs = gemrb.testkit.Inputs.new(seed)
+                let v = gemrb.testkit.Vectors.new(60)
+                for n in 0i32..200 {
+                    for id in actors {
+                        let _ = world.modify_actor(id) { mut a =>
+                            a.core.triggers.clear()
+                            a.core.last.heard = 0
+                            a.core.last.help = 0
+                        }
+                    }
+                    let moved = actors[inputs.pick(0, 9).to_u64()]
+                    let x = inputs.pick(0, 1500)
+                    world.set_position(moved, at(100 + x, 100 + inputs.pick(0, 1000)), false)
+                    let member = inputs.pick(0, 1)
+                    let who = actors[member.to_u64()]
+                    let sight = inputs.pick(5, 30)
+                    let _ = world.modify_actor(who) { mut a => set_both(mut a, gemrb.ie.IE_VISUALRANGE, sight.to_u32()) }
+                    let number = inputs.pick(-1, 2)
+                    let everywhere = inputs.pick(0, 4) == 0
+                    world.shout(who, number, everywhere)
+                    let heard: Vec<str> = []
+                    for i in 0..actors.len() {
+                        let one = world.actor(actors[i]).get()?
+                        for entry in one.core.triggers {
+                            let last = if number != 0 { one.core.last.heard } else { one.core.last.help }
+                            heard.push("$i:${hex_text(entry.id.to_u32())}/${entry.parameter2}${if entry.parameter1 == who.id && last == who.id { "+" } else { "" }}")
+                        }
+                    }
+                    let place = point_text(world.actor(who).get()?.core.position)
+                    v.line("$n $member $place $sight $number ${bit(everywhere)} ${list_or_dash(heard)}")
+                }
+                v.assert_equal("world.txt", "shouts in $game")?
+            }
+        }
+    }
+}

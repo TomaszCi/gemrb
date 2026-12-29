@@ -1,0 +1,830 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace gemrb.world
+
+/// The number that C++ prints for a stat.
+fn signed(value: u32) -> i32 { if value >= 0x80000000 { (value.to_i64() - 0x100000000).to_i32() } else { value.to_i32() } }
+
+/// Changed() of WorldVectors.h: what differs in the second list, "stat:value".
+fn changed_text(before: [u32], after: [u32]) -> str {
+    let parts: Vec<str> = []
+    for i in 0..after.len() { if before[i] != after[i] { parts.push("$i:${signed(after[i])}") } }
+    if parts.is_empty() { "=" } else { std.text.join(parts, ",") }
+}
+
+/// GetShortName and GetLongName of C++, whose test engine has "$number" as the text of each number.
+fn shown_name(own: str, reference: u32) -> str { if own != "" { own.clone() } else if reference == NO_TEXT { "" } else { "$$$reference" } }
+
+priv fn spells_text(spellbook: Spellbook) -> str {
+    let text = ""
+    for kind in 0..spellbook.books.len() {
+        for level in 0..spellbook.books[kind].len() {
+            let entry = spellbook.books[kind][level]
+            if entry.known.is_empty() && entry.page.spells.is_empty() && entry.page.slots == 0 { continue }
+            text.push(" $kind/$level:${entry.known.len()}/${entry.page.spells.len()}/${entry.page.slots}")
+            for spell in entry.known { text.push(",${res_text(spell.name)}") }
+        }
+    }
+    if text == "" { " -" } else { text }
+}
+
+/// EffectsLine() of WorldVectors.h.
+fn effects_text(list: EffectList) -> str {
+    list_or_dash([
+        "${e.effect.opcode}(${signed(e.effect.parameter1)},${signed(e.effect.parameter2)})t${e.effect.timing}d${e.effect.duration}r${res_text(e.effect.resource)}s${res_text(e.effect.source_name)}i${e.effect.slot}x${e.effect.dice_thrown}d${e.effect.dice_sides}"
+        for e in list.effects
+    ])
+}
+
+/// CreatureLines of WorldVectors.h.
+priv fn creature_lines(mut world: World, name: str, id: ActorId) -> Vec<str> needs { Notes, Effects, GuiRules, std.Log, gemrb.res.Resources } fails { NotFound } {
+    let lines: Vec<str> = []
+    let zero: Vec<u32> = Vec.filled(256, 0)
+    {
+        let a = world.actor(id).get()?
+        lines.push("$name base ${changed_text(zero, a.base)}")
+        let counters = ""
+        for count in a.death_counters { counters.push("$count.") }
+        let names = "${signed(a.short_name_ref)}/${signed(a.long_name_ref)}/${shown_name(a.short_name, a.short_name_ref)}/${shown_name(a.long_name, a.long_name_ref)}/${var_text(a.core.name)}"
+        lines.push("$name names $names scripts None,None,None,None,None,None,None,None portraits ${res_text(a.small_portrait)} ${res_text(a.large_portrait)} dialog ${res_text(a.core.dialog)} counters $counters level ${world.xp_level(a, false)} size ${a.motion.circle_size} speed ${a.figure.walk_scale}")
+        lines.push("$name items ${inventory_text(a.inventory)}")
+        lines.push("$name spells${spells_text(a.spellbook)}")
+        lines.push("$name effects ${effects_text(a.effects)}")
+    }
+    let _ = world.modify_actor(id) { mut a =>
+        a.core.scripts = [resource(""); 8]
+        a.effects = EffectList {}
+    }
+    world.refresh_effects(id)
+    let a = world.actor(id).get()?
+    let modified = "$name modified ${changed_text(a.base, a.modified)} hit points ${signed(a.base[gemrb.ie.IE_HITPOINTS.to_u64()])}"
+    lines.push("$modified${game_events_text(mut world)}")
+    lines
+}
+
+/// The bytes of gemrb/tests/resources/formats/<kind>/<game>.<kind>.
+fn format_file(kind: str, game: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.read("gemrb/tests/resources/formats/$kind/$game.$kind")?
+}
+
+/// All lines, one by one: they are in clear in the file, so a difference shows itself, and a section with other lines fails.
+priv fn assert_creatures(got: [str], game: str) needs { std.sys.Fs, std.test.Asserts } fails { std.sys.IoError, std.Malformed, NotFound } {
+    let want = gemrb.testkit.section_lines("world.txt", "creatures of $game")?
+    assert want.len() == (if game == "demo" { 18 } else { 12 }) && got.len() == want.len()
+    for i in 0..want.len() {
+        // fistweap.2da names 00FIST, but the process that wrote the vectors had looked for the table before there was one and kept FIST
+        let line = if game == "iwd2" { got[i].replace(" 10=00FIST*", " 10=FIST*") } else { got[i].clone() }
+        if line != want[i] { std.test.fail_msg("creatures of $game, line ${i + 1}\n got $line\nC++ ${want[i]}") }
+    }
+}
+
+test "T598 creatures of the demo" {
+    provide { std.sys.Host } {
+        gemrb.testkit.world.with_demo_game() { mut _world, files =>
+            provide { gemrb.res.Live(files), std.Log.Null, Creatures.Files, Noted } {
+                let world = vector_world(598)?
+                let _ = Notes.written()
+                let area = world.game.current.get()?
+                let lines: Vec<str> = []
+                for name in ["protagon", "rabbit", "riddler"] {
+                    let id = Creatures.create(mut world, resource(name)).get()?
+                    world.enter_area(id, area)
+                    lines.append_cloned(creature_lines(mut world, name, id)?)
+                }
+                assert_creatures(lines, "demo")?
+            }
+        }?
+    }
+}
+
+/// A color from the first number of randcolr.2da on is one of the colors of its column, or of the first one if none has that number.
+/// C++ passes over the first column of the table, so 200 is a color like any other.
+/// The process that wrote the vectors had looked for the table before there was one, so C++ kept the numbers of the file there. This
+/// looks at the random colors and puts the numbers of the file back.
+fn check_random_colors(mut world: World, id: ActorId, colors: [u8]) needs { std.test.Asserts } {
+    for i in 0..std.num.min(colors.len(), 7) {
+        if colors[i] <= 200 { continue }
+        let place = gemrb.ie.IE_COLORS.to_u64() + i
+        let choices = if colors[i] <= 203 { RANDOM_COLORS[colors[i].to_u64() - 201] } else { RANDOM_COLORS[0] }
+        let now = if world.actor(id) is .Some(a) { a.base[place] } else { 0 }
+        assert now == (now & 0xff) * 0x01010101 && choices.any({ choice => choice.to_u32() == now & 0xff })
+        let _ = world.modify_actor(id) { mut a =>
+            a.base[place] = colors[i].to_u32() * 0x01010101
+            a.modified[place] = a.base[place]
+        }
+    }
+}
+
+/// The columns 201 to 203 of gemrb/tests/resources/world/randcolr.2da.
+const RANDOM_COLORS: [[u8; 5]; 3] = [[18, 25, 32, 39, 46], [29, 36, 43, 50, 57], [40, 47, 54, 1, 8]]
+
+test "T598 creatures and characters of all games" {
+    provide { std.sys.Host, std.Log.Null } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        std.sys.Fs.write("${t.path()}/00fist.itm", std.sys.Fs.read("demo/override/fist.itm")?)?
+        for game in ["bg1", "bg2", "iwd", "iwd2", "pst"] {
+            provide { gemrb.res.Live(game_files(game, t.path())?), Creatures.Files, Noted } {
+                let world = vector_world(598)?
+                let _ = Notes.written()
+                let data = gemrb.formats.read_creature(gemrb.streams.Reader.new(format_file("cre", game)?))?
+                let creature = world.load_actor(data)
+                if game != "pst" { check_random_colors(mut world, creature, data.colors) }
+                let lines = creature_lines(mut world, "cre", creature)?
+                let sheet = gemrb.formats.read_character(gemrb.streams.Reader.new(format_file("chr", game)?))?
+                let character = world.load_character(sheet)
+                if game != "pst" { check_random_colors(mut world, character, sheet.creature.colors) }
+                lines.append_cloned(creature_lines(mut world, "chr", character)?)
+                assert_creatures(lines, game)?
+            }
+        }
+    }
+}
+
+/// How many numbers something draws.
+priv fn draws_of_call(mut world: World, f: |mut World| -> ()) -> u64 {
+    let before = world.rng.clone()
+    f(mut world)
+    draws(mut before, world.rng)
+}
+
+/// C++ makes a creature without values out of a file that is cut off, and here it is a broken one, as with all other files (gemrb.formats).
+/// Without a file and with another signature C++ has no creature either (GameData::GetCreature, CREImporter::Import).
+test "T598 creatures without a whole file" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let whole = std.sys.Fs.read("demo/override/rabbit.cre")?
+        let names: Vec<str> = ["nobody"]
+        for length in [0u64, 3, 8, 100, 0x2d3, 0x2d4, whole.len() - 1] {
+            names.push("cut$length")
+            std.sys.Fs.write("${t.path()}/cut$length.cre", whole.slice(0, length))?
+        }
+        let other = whole.clone()
+        other[7] = '7'
+        std.sys.Fs.write("${t.path()}/other.cre", other)?
+        names.push("other")
+        let files = provide { std.Log.Null } { game_files("demo", t.path())? }
+        for name in names {
+            provide { std.sys.Stdio.Capture, gemrb.log.Stdout(.Error) } {
+                provide { gemrb.res.Live(files), Creatures.Files, Effects.Off, GuiRules.Off } {
+                    let world = new_world(598)
+                    let area = world.load_area(resource("ar0110"))?
+                    let _ = (world.take_events(), std.sys.Stdio.Capture.stdout_text()?)
+                    let logged = std.sys.Stdio.Capture.stdout_text()?.len()
+                    let (next, drawn) = (world.next_id, world.rng.clone())
+                    if Creatures.create(mut world, resource(name)).is_some() { std.test.fail_msg("$name gave a creature") }
+                    // no number is taken and nothing is drawn, so nobody was made and thrown away
+                    assert world.next_id == next && draws(mut drawn, world.rng) == 0 && world.take_events().is_empty()
+                    assert world.areas.len() == 1 && world.area(area).get()?.actors.is_empty() && world.game.npcs.is_empty() && world.game.party.is_empty()
+                    let text = std.sys.Stdio.Capture.stdout_text()?[logged..].clone()
+                    if !std.text.ascii_lower_str(text).contains(name) { std.test.fail_msg("no word about $name in the log: $text") }
+                    // the next one is made as if nothing had happened
+                    let id = Creatures.create(mut world, resource("rabbit")).get()?
+                    assert id.id == next + 1 && world.actor(id).get()?.core.area.is_none()
+                }
+            }
+        }
+    }
+}
+
+/// AREImporter::GetActor leaves such a creature out and goes on with the next one. An area can have a creature inside of its own file.
+test "T598 creatures of an area without a file" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { gemrb.res.Live(game_files("bg2")?), Creatures.Files, Effects.Off, GuiRules.Off } {
+            let world = new_world(598)
+            let inside = gemrb.formats.read_creature(gemrb.streams.Reader.new(std.sys.Fs.read("demo/override/riddler.cre")?))?
+            let data = gemrb.formats.Area { wed: resource("AR0100"), kind: 1, songs: Vec.filled(10, 0) }
+            for (x, name) in [(300i32, "rabbit"), (400, "nobody"), (500, "protagon"), (600, "nobody")] {
+                data.actors.push(gemrb.formats.AreaActor { position: at(x, 900), destination: at(x, 900), creature_name: resource(name), schedule: 0xFFFFFFFF })
+            }
+            // the creature inside of the area counts, and not the name
+            data.actors[3].creature = .Some(inside)
+            let next = world.next_id
+            let area = world.build_area(resource("AR0100"), data, true)?
+            let seen: Vec<str> = []
+            for id in world.area(area).get()?.actors {
+                let who = world.actor(id).get()?
+                seen.push("${id.id - next} ${var_text(who.core.name)}@${point_text(who.core.position)}")
+            }
+            // the area has the first number
+            assert seen == ["2 -@300,900", "3 PROTAGON@500,900", "4 RIDDLER@600,900"]
+        }
+    }
+}
+
+/// The avatar of an animation is the last row whose number is not above its lower 16 bits (CharAnimations::CharAnimations). Below the first row, which is 300,
+/// there is none (D835), and SetAnimationID stops before it sets anything. The rows of avatars.2da are in no order after d000.
+/// The rate is that of moverate.2da, else the number of pictures of the walk, else 9.
+test "T598 animations that are not in the table" {
+    provide { std.sys.Host } {
+        gemrb.testkit.world.with_demo_game() { mut _world, files =>
+            provide { gemrb.res.Live(files), std.Log.Null, Creatures.Files, Effects.Off, GuiRules.Off } {
+                let data = gemrb.formats.read_creature(gemrb.streams.Reader.new(std.sys.Fs.read("demo/override/rabbit.cre")?))?
+                // id, size, IE_DONOTJUMP, rate, speed, draws for the pictures of the walk
+                for (animation, size, jump, rate, speed, more) in [
+                    (0xd000u32, 1i32, 0u32, 5u32, 300i32, 0u64), (0x10, 0, 0, 0, 0, 0), (0x2ff, 0, 0, 0, 0, 0), (0x300, 0, 3, 9, 166, 0),
+                    (0xfff, 0, 3, 9, 166, 0), (0x1000, 3, 0, 9, 166, 0), (0x8fff, 3, 0, 9, 166, 0), (0x9100, 8, 0, 10, 150, 1), (0xcfff, 2, 0, 10, 150, 1),
+                    (0xffff, 1, 0, 11, 136, 1), (0x2ffff, 1, 0, 11, 136, 1), (0x1d000, 1, 0, 11, 136, 1), (0x10010, 0, 0, 0, 0, 0),
+                ] {
+                    let world = vector_world(598)?
+                    let area = world.game.current.get()?
+                    let made = data.clone()
+                    made.animation = animation
+                    let made_with = draws_of_call(mut world) { mut w => let _ = w.load_actor(made) }
+                    let id = ActorId { id: world.next_id }
+                    let who = world.actor(id).get()?
+                    let got = (who.motion.circle_size, who.base[gemrb.ie.IE_DONOTJUMP.to_u64()], who.base[gemrb.ie.IE_MOVEMENTRATE.to_u64()], who.figure.walk_scale)
+                    if got != (size, jump, rate, speed) { std.test.fail_msg("${hex_text(animation)}: got $got") }
+                    // the rest of the creature is there
+                    assert who.base[gemrb.ie.IE_ANIMATION_ID.to_u64()] == animation && who.base[gemrb.ie.IE_HITPOINTS.to_u64()] == 2 && who.modified == who.base
+                    // the time of a comment and five saving throws
+                    if made_with != 6 + more { std.test.fail_msg("${hex_text(animation)}: $made_with draws") }
+                    // UpdateFog passes over who has no avatar
+                    let _ = world.modify_actor(id) { mut a => set_both(mut a, gemrb.ie.IE_EXPLORE, 1) }
+                    world.enter_area(id, area)
+                    world.set_position(id, at(600, 900), false)
+                    world.update_fog(area)
+                    assert world.area(area).get()?.is_visible(at(600, 900)) == (rate != 0)
+                }
+            }
+        }?
+    }
+}
+
+/// Animation::Animation starts at a random frame, and RAND(0, 0) draws nothing, so the number of pictures counts and not the equipped slot of the file.
+/// Actor::SetMap ends with SetEquippedSlot, for a weapon and for the fist. Its AddSlotEffects refreshes a new creature, whose reaction to its animation makes
+/// the pictures of the walk (SetAnimationID), if moverate.2da does not know the animation, as it does for the rabbit. Then UpdateWeaponAnimation makes those
+/// of the stance: while they stand, the man has 38 and the rabbit has 1.
+test "T598 the draw for the pictures when a creature first enters an area" {
+    provide { std.sys.Host, std.Log.Null } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        // the pictures of the other one
+        std.sys.Fs.write("${t.path()}/rabbG17.bam", std.sys.Fs.read("demo/override/CHMB1G17.BAM")?)?
+        std.sys.Fs.write("${t.path()}/CHMB1G17.bam", std.sys.Fs.read("demo/override/rabbG17.bam")?)?
+        for swapped in [false, true] {
+            let files = if swapped { game_files("demo", t.path())? } else { game_files("demo")? }
+            provide { gemrb.res.Live(files), Creatures.Files, Effects.Off, GuiRules.Off } {
+                let (man, rabbit) = if swapped { (1u64, 1u64) } else { (2u64, 0u64) }
+                for (name, wanted) in [("protagon", man), ("riddler", man), ("rabbit", rabbit)] {
+                    for equipped in [0i32, 1, 1000] {
+                        let world = new_world(598)
+                        let area = world.load_area(resource("ar0110"))?
+                        let other = world.load_area(resource("ar0100"))?
+                        let id = Creatures.create(mut world, resource(name)).get()?
+                        let _ = world.modify_actor(id) { mut a => a.inventory.equipped = equipped.to_i16() }
+                        let drawn = draws_of_call(mut world) { mut w => w.enter_area(id, area) }
+                        if drawn != wanted { std.test.fail_msg("$name with $equipped drew $drawn, C++ draws $wanted") }
+                        // only the first area counts (IF_GOTAREA)
+                        world.move_actor(id, .None)?
+                        assert draws_of_call(mut world) { mut w => w.enter_area(id, other) } == 0
+                    }
+                }
+                // 0: no pictures of the stance, 1: no avatar, 2: no fist, 3: a fist without a file, for which AddSlotEffects and UpdateWeaponAnimation do nothing
+                for case in 0u64..4 {
+                    let world = new_world(598)
+                    let area = world.load_area(resource("ar0110"))?
+                    for name in ["protagon", "rabbit"] {
+                        let data = gemrb.formats.read_creature(gemrb.streams.Reader.new(std.sys.Fs.read("demo/override/$name.cre")?))?
+                        if case == 0 { data.state |= gemrb.ie.STATE_DEAD }
+                        if case == 1 { data.animation = 0x10 }
+                        let id = world.load_actor(data)
+                        // the slot of the fist by the vectors of T598
+                        let fist = 10u64
+                        assert world.actor(id).get()?.inventory.slots[fist].is_some()
+                        let _ = world.modify_actor(id) { mut a =>
+                            if case == 2 { a.inventory.slots[fist] = .None }
+                            if case == 3 { a.inventory.slots[fist] = .Some(InventoryItem { item: gemrb.formats.CarriedItem { name: resource("nofist") } }) }
+                        }
+                        let drawn = draws_of_call(mut world) { mut w => w.enter_area(id, area) }
+                        let wanted: u64 = if case == 0 && name == "protagon" { 1 } else { 0 }
+                        if drawn != wanted { std.test.fail_msg("$name in case $case drew $drawn, C++ draws $wanted") }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The creature of a file of the demo.
+fn demo_creature(name: str) -> gemrb.formats.Creature needs { std.sys.Fs } fails { std.sys.IoError, gemrb.formats.BadFormat } {
+    gemrb.formats.read_creature(gemrb.streams.Reader.new(std.sys.Fs.read("demo/override/$name.cre")?))?
+}
+
+/// A creature with the pictures CHMB1 of a man and this item in the first weapon slot, 9 in the file. Without a name he has only his fists.
+priv fn armed_man(item: str) -> gemrb.formats.Creature needs { std.sys.Fs } fails { std.sys.IoError, gemrb.formats.BadFormat } {
+    let items: Vec<(u64, str, [u16; 3], u32)> = if item.is_empty() { [] } else { [(9, item.clone(), [0u16; 3], 0u32)] }
+    let data = creature_with(items)?
+    data.animation = 0x6000
+    data.equipped = if item.is_empty() { 1000 } else { 0 }
+    data
+}
+
+/// UpdateWeaponAnimation (Inventory.cpp:1934-1984) and SetUsedWeapon (Actor.cpp:10082-10095): the chances of the three attacks are those of the first ability
+/// for melee, else 100, 0 and 0. An item for two hands has the stance g13 (AddVHRSuffix), and only a member refreshes the paper doll (EF_UPDATEANIM, 16).
+test "T598 the weapon that a creature shows in its first area" {
+    provide { std.sys.Host, std.Log.Null } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        // the stance begins with the cycle 9 or 27, which are empty in the pictures of the demo
+        let pictures = bam_file(std.sys.Fs.read("demo/override/carot.bam")?, Vec.filled<Vec<u16>>(36, [0u16, 1]))
+        for name in ["CHMB1G1", "CHMB1G13"] { std.sys.Fs.write("${t.path()}/$name.bam", pictures)? }
+        provide { gemrb.res.Live(game_files("bg2", t.path())?), Creatures.Files, Effects.Off, GuiRules.Off } {
+            // wdart, wbow and wwand have chances too, but no ability for melee
+            for (item, moves, file) in [
+                ("wdagger", [34u16, 33, 33], "CHMB1G1"), ("wtwohan", [34, 33, 33], "CHMB1G13"), ("", [20, 20, 60], "CHMB1G1"), ("wdart", [100, 0, 0], "CHMB1G1"),
+                ("wwand", [100, 0, 0], "CHMB1G1"),
+            ] {
+                for is_member in [false, true] {
+                    let world = vector_world(598)?
+                    let id = world.load_actor(armed_man(item)?)
+                    let _ = world.modify_actor(id) { mut a => if is_member { a.party_slot = 1 } }
+                    let _ = world.take_events()
+                    world.enter_area(id, world.game.current.get()?)
+                    let got = world.actor(id).get()?.motion.attack_moves
+                    if got != moves { std.test.fail_msg("'$item': the chances are ${got[0]} ${got[1]} ${got[2]}, C++ has ${moves[0]} ${moves[1]} ${moves[2]}") }
+                    assert world.take_events().any({ event => event == .Refresh(16) }) == is_member
+                    // IE_ANI_READY
+                    let shown = body_file(mut world, id, 7)?
+                    if shown != file { std.test.fail_msg("'$item': $shown, C++ has $file") }
+                }
+            }
+        }
+    }
+}
+
+/// EquipItem leaves only if the number and the header are the same already (Inventory.cpp:993, 949 for the fists), and the new header is 0. With another one
+/// in the file, SetEquippedSlot runs there and again for Actor::SetMap (Actor.cpp:5159-5160), and each time the pictures of the stance start at a random frame.
+test "T598 the draws for a creature that has chosen another ability" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { gemrb.res.Live(game_files("bg2")?), Creatures.Files, Effects.Off, GuiRules.Off } {
+            let wrong: Vec<str> = []
+            for (item, equipped) in [("wdagger", 0i16), ("", 1000)] {
+                for (header, wanted) in [(0u16, 2u64), (1, 3)] {
+                    let world = vector_world(598)?
+                    let area = world.game.current.get()?
+                    let data = armed_man(item)?
+                    data.equipped_ability = header
+                    let id = world.load_actor(data)
+                    let drawn = draws_of_call(mut world) { mut w => w.enter_area(id, area) }
+                    let inventory = world.actor(id).get()?.inventory
+                    if (drawn, inventory.equipped, inventory.equipped_header) != (wanted, equipped, 0) {
+                        wrong.push("'$item' with header $header: $drawn draws, number ${inventory.equipped}, header ${inventory.equipped_header}, C++ has $wanted draws, number $equipped, header 0")
+                    }
+                }
+            }
+            if !wrong.is_empty() { std.test.fail_msg(std.text.join(wrong, "\n")) }
+        }
+    }
+}
+
+/// GetEquippedSlot of IWD2 names the first set for a number from 4 on (Inventory.cpp:1302-1304). EquipItem then finds the number 0 in place of the one that the
+/// actor has (993), so SetEquippedSlot runs there and again for Actor::SetMap (Actor.cpp:5159-5160). The walk draws nothing, as moverate.2da has 0x6000.
+test "T598 the draws for a creature with a set of weapons that is not there" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { gemrb.res.Live(game_files("iwd2")?), Creatures.Files, Effects.Off, GuiRules.Off } {
+            let wrong: Vec<str> = []
+            for (number, wanted) in [(0i16, 1u64), (4, 2), (5, 2)] {
+                let world = vector_world(598)?
+                let area = world.game.current.get()?
+                let melee = world.rules.slots.find_index({ slot => slot.effects == 4 }).get()?
+                // the file has an item there, which would go before all weapons
+                let magic = world.rules.slots.find_index({ slot => slot.effects == 3 }).get()?
+                let data = gemrb.formats.read_creature(gemrb.streams.Reader.new(std.sys.Fs.read("gemrb/tests/resources/formats/cre/iwd2.cre")?))?
+                data.effects = []
+                data.animation = 0x6000
+                let id = world.load_actor(data)
+                let _ = world.modify_actor(id) { mut a =>
+                    a.inventory.equipped = number
+                    a.inventory.equipped_header = 0
+                    for i in 0u64..8 { a.inventory.slots[melee + i] = .None }
+                    a.inventory.slots[magic] = .None
+                    a.inventory.slots[melee] = .Some(InventoryItem { item: gemrb.formats.CarriedItem { name: resource("wdagger") } })
+                }
+                let drawn = draws_of_call(mut world) { mut w => w.enter_area(id, area) }
+                let equipped = world.actor(id).get()?.inventory.equipped
+                if (drawn, equipped) != (wanted, 0) { wrong.push("IWD2, number $number: $drawn draws, number $equipped, C++ has $wanted draws, number 0") }
+            }
+            if !wrong.is_empty() { std.test.fail_msg(std.text.join(wrong, "\n")) }
+        }
+    }
+}
+
+/// Actor::InitStatsOnLoad: the dead lie (IE_ANI_TWITCH), then come those who sleep (IE_ANI_SLEEP), and only then those of two pieces, who come out of the
+/// ground (IE_ANI_EMERGE) and wait until they are there. All others stand (IE_ANI_AWAKE).
+test "T598 stances of creatures that were loaded" {
+    provide { std.sys.Host, std.Log.Null } {
+        // 0x3000 is MAKH, whose type is 17 (IE_ANI_TWO_PIECE), and 0x10 has no avatar
+        provide { gemrb.res.Live(game_files("bg2")?), Creatures.Files, Effects.Off, GuiRules.Off } {
+            let (dead, asleep) = (gemrb.ie.STATE_DEAD, gemrb.ie.STATE_SLEEP)
+            for (animation, state, stance, wait) in [
+                (0xc800u32, 0u32, 1u8, 0u64), (0xc800, asleep, 16, 0), (0xc800, dead, 9, 0), (0xc800, dead | asleep, 9, 0),
+                (0x3000, 0, 14, 15), (0x3000, asleep, 16, 0), (0x3000, dead, 9, 0), (0x3fff, 0, 14, 15), (0x10, 0, 1, 0),
+            ] {
+                let world = new_world(598)
+                let data = demo_creature("rabbit")?
+                data.animation = animation
+                data.state = state
+                let id = world.load_actor(data)
+                let who = world.actor(id).get()?
+                let got = (who.motion.stance, who.core.wait)
+                if got != (stance, wait) { std.test.fail_msg("${hex_text(animation)} with state $state: got $got, C++ has ${(stance, wait)}") }
+                // Deactivate
+                assert (who.core.flags & IF_REALLYDIED != 0) == (state & dead != 0)
+                if state & dead != 0 { assert who.core.flags & (IF_ACTIVE | IF_IDLE) == 0 }
+            }
+        }
+    }
+}
+
+priv fn put_number(mut bytes: Vec<u8>, at: u64, size: u64, value: u32) {
+    for i in 0..size { bytes[at + i] = ((value >> (8 * i.to_u32())) & 0xff).to_u8() }
+}
+
+/// An ability of an item: its type, if it has an effect, its charges, what comes after the last one (CHG_*) and its flags.
+@derive(Copy)
+struct TestAbility { kind: u32 = 3, has_effect: bool = true, charges: u32 = 0, depletion: u32 = 0, flags: u32 = 0 }
+
+/// An ITM file of version 1 with a weight of 3, which nobody knows without lore.
+priv fn item_file(flags: u32, stack: u32, abilities: [TestAbility]) -> Vec<u8> {
+    let (header, size, effect): (u64, u64, u64) = (0x72, 56, 48)
+    let bytes: Vec<u8> = Vec.filled(header + abilities.len() * size + effect, 0)
+    let signature = std.bytes.of_str("ITM V1  ")
+    for i in 0..signature.len() { bytes[i] = signature[i] }
+    put_number(mut bytes, 0x18, 4, flags)
+    put_number(mut bytes, 0x38, 2, stack)
+    put_number(mut bytes, 0x42, 2, 10)
+    put_number(mut bytes, 0x4c, 4, 3)
+    put_number(mut bytes, 0x64, 4, header.to_u32())
+    put_number(mut bytes, 0x68, 2, abilities.len().to_u32())
+    put_number(mut bytes, 0x6a, 4, (header + abilities.len() * size).to_u32())
+    for i in 0..abilities.len() {
+        let at = header + i * size
+        put_number(mut bytes, at, 1, abilities[i].kind)
+        put_number(mut bytes, at + 0x1e, 2, if abilities[i].has_effect { 1 } else { 0 })
+        put_number(mut bytes, at + 0x22, 2, abilities[i].charges)
+        put_number(mut bytes, at + 0x24, 2, abilities[i].depletion)
+        put_number(mut bytes, at + 0x26, 4, abilities[i].flags)
+    }
+    bytes
+}
+
+/// A creature with these items: slot of the file, name, usages, flags.
+priv fn creature_with(items: [(u64, str, [u16; 3], u32)]) -> gemrb.formats.Creature needs { std.sys.Fs } fails { std.sys.IoError, gemrb.formats.BadFormat } {
+    let data = demo_creature("rabbit")?
+    data.slots = Vec.filled(38, 0xffff)
+    data.items = []
+    for (slot, name, usages, flags) in items {
+        data.slots[slot] = data.items.len().to_u16()
+        data.items.push(gemrb.formats.CarriedItem { name: resource(name), usages: usages.to_vec(), flags })
+    }
+    data
+}
+
+/// SanitizeItem: three flags of the file have a place of their own, all of them also come 8 bits higher, what is not critical can be destroyed, and
+/// CalculateWeight adds that it cannot be dropped, as no file here has IE_ITEM_MOVABLE.
+test "T598 flags of the items of a creature" {
+    provide { std.sys.Host, std.Log.Null } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        // the flags of the file, and those of the item: NO_DISPEL, NOT_OFFHAND, ADAMANTINE, IE_ITEM_TOGGLE_CRITS, which has no place, and CRITICAL
+        let cases = [(0u32, 0x28u32), (0x1000000, 0x1000028), (0x4000, 0x2400028), (0x8000, 0x4800028), (0x2000000, 0x28), (1, 0x108)]
+        for i in 0..cases.len() { std.sys.Fs.write("${t.path()}/flags$i.itm", item_file(cases[i].0, 0, []))? }
+        provide { gemrb.res.Live(game_files("bg2", t.path())?), Creatures.Files, Effects.Off, GuiRules.Off } {
+            let world = new_world(598)
+            // the slots 18 to 23 of the file are 15 to 20 (slottype.2da)
+            let id = world.load_actor(creature_with([(18 + i, "flags$i", [0u16; 3], 0u32) for i in 0..cases.len()])?)
+            let who = world.actor(id).get()?
+            for i in 0..cases.len() {
+                let entry = who.inventory.slots[15 + i].clone().get()?
+                if entry.item.flags != cases[i].1 { std.test.fail_msg("${hex_text(cases[i].0)}: got ${hex_text(entry.item.flags)}, C++ has ${hex_text(cases[i].1)}") }
+                assert entry.weight == 3 && entry.max_stack == 0
+            }
+        }
+    }
+}
+
+/// ITMImporter: a stack of 1 is none.
+test "T598 items that come one by one" {
+    provide { std.sys.Host, std.Log.Null } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        for stack in [1u32, 2] { std.sys.Fs.write("${t.path()}/stack$stack.itm", item_file(0, stack, []))? }
+        provide { gemrb.res.Live(game_files("bg2", t.path())?), Creatures.Files, Effects.Off, GuiRules.Off } {
+            let world = new_world(598)
+            let id = world.load_actor(creature_with([(18u64, "stack1", [4u16, 0, 0], 0u32), (19, "stack2", [4, 0, 0], 0), (20, "stack2", [0, 0, 0], 0)])?)
+            let slots = world.actor(id).get()?.inventory.slots.clone()
+            let (alone, several, one) = (slots[15].clone().get()?, slots[16].clone().get()?, slots[17].clone().get()?)
+            assert several.max_stack == 2 && several.item.usages == [4, 0, 0] && several.item.flags == 0xa8 && one.item.usages == [1, 0, 0]
+            // SanitizeCharges: nothing to use up without an ability
+            assert alone.max_stack == 0 && alone.item.usages == [0, 0, 0] && alone.item.flags == 0x28
+        }
+    }
+}
+
+/// SanitizeCharges
+test "T598 charges of the items of a creature" {
+    provide { std.sys.Host, std.Log.Null } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let wand = TestAbility { charges: 5, depletion: 1 }
+        let files: Vec<Vec<TestAbility>> = [
+            // it vanishes after the last charge, it recharges, it has no charges
+            [wand, TestAbility { flags: 0x800, ..wand }, TestAbility {}],
+            // nothing happens after the last charge, only the sound stays away, and it is back tomorrow
+            [TestAbility { charges: 5 }, TestAbility { charges: 5, depletion: 2 }, TestAbility { charges: 5, depletion: 3 }],
+            // no magic, no effect
+            [TestAbility { kind: 1, ..wand }, TestAbility { has_effect: false, ..wand }],
+        ]
+        for i in 0..files.len() { std.sys.Fs.write("${t.path()}/wand$i.itm", item_file(0, 0, files[i]))? }
+        provide { gemrb.res.Live(game_files("bg2", t.path())?), Creatures.Files, Effects.Off, GuiRules.Off } {
+            for (file, before, after) in [
+                (0u64, [0u16, 0, 0], [5u16, 0, 0]), (0, [2, 3, 7], [2, 3, 1]), (0, [9, 9, 1], [9, 9, 1]), (1, [0, 0, 0], [0, 5, 0]), (1, [2, 3, 4], [2, 3, 4]),
+                (2, [2, 3, 4], [0, 0, 0]), (2, [0, 0, 0], [0, 0, 0]),
+            ] {
+                let world = new_world(598)
+                let id = world.load_actor(creature_with([(18u64, "wand$file", before, 0u32)])?)
+                let got = world.actor(id).get()?.inventory.slots[15].clone().get()?.item.usages
+                if got != after.to_vec() { std.test.fail_msg("wand$file with ${before.to_vec()}: got ${got}, C++ has ${after.to_vec()}") }
+            }
+        }
+    }
+}
+
+/// Each SetSlotItem calls CalculateWeight, and an item that has its weight already is not new (IE_INV_ITEM_ACQUIRED). So only the last one can stay new, if no
+/// fist comes behind it. Here the last slot of the file is the one of the fist, and SetupFist leaves a fist that is there.
+test "T598 only the last item of a creature is new" {
+    provide { std.sys.Host, std.Log.Null } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        std.sys.Fs.write("${t.path()}/thing.itm", item_file(0, 0, []))?
+        let lines = std.text.from_utf8_slice(std.sys.Fs.read("gemrb/unhardcoded/bg2/slottype.2da")?) ?? ""
+        for has_fist in [true, false] {
+            // the last row
+            std.sys.Fs.write("${t.path()}/slottype.2da", std.bytes.of_str(if has_fist { lines.replace("\n34  ", "\n10  ") } else { lines }))?
+            provide { gemrb.res.Live(game_files("bg2", t.path())?), Creatures.Files, Effects.Off, GuiRules.Off } {
+                let world = new_world(598)
+                assert world.rules.slots[38].slot == (if has_fist { 10 } else { 34 })
+                let id = world.load_actor(creature_with([(18u64, "thing", [0u16; 3], 0x10u32), (19, "thing", [0u16; 3], 0x10), (37, "fist", [0u16; 3], 0x10)])?)
+                let who = world.actor(id).get()?
+                let new = [slot.to_u32() for slot in 0..who.inventory.slots.len() if who.inventory.slots[slot] is .Some(entry) && entry.item.flags & 0x10 != 0]
+                let wanted: Vec<u32> = if has_fist { [10] } else { [] }
+                assert new == wanted
+                assert who.inventory.slots[10].clone().get()?.item.name == resource("fist")
+            }
+        }
+    }
+}
+
+/// QuerySlot gives 0 for what slottype.2da does not have, and SetSlotItem replaces what is there.
+test "T598 items without a slot" {
+    provide { std.sys.Host, std.Log.Null } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        for name in ["thing", "other"] { std.sys.Fs.write("${t.path()}/$name.itm", item_file(0, 0, []))? }
+        // 20 rows, so also the weapons, whose slots start at 35, have none
+        let lines = std.text.split(std.text.from_utf8_slice(std.sys.Fs.read("gemrb/unhardcoded/bg2/slottype.2da")?) ?? "", "\n")
+        std.sys.Fs.write("${t.path()}/slottype.2da", std.bytes.of_str(std.text.join(lines[..23].to_vec(), "\n")))?
+        provide { gemrb.res.Live(game_files("bg2", t.path())?), Creatures.Files, Effects.Off, GuiRules.Off } {
+            for (place, wanted) in [(6u64, 0u64), (9, 0), (18, 15), (19, 0), (37, 0)] {
+                let world = new_world(598)
+                assert world.rules.slots.len() == 20
+                let items = [(place, "thing", [0u16; 3], 0u32)].to_vec()
+                // the later one takes the slot of the amulet
+                if place > 19 { items.insert(0, (6, "other", [0u16; 3], 0))? }
+                let id = world.load_actor(creature_with(items)?)
+                let slots = world.actor(id).get()?.inventory.slots.clone()
+                let filled = [i for i in 0..slots.len() if slots[i].is_some() && i != 10]
+                if filled != [wanted] { std.test.fail_msg("slot $place of the file: got $filled, C++ has $wanted") }
+                assert slots[wanted].clone().get()?.item.name == resource("thing")
+            }
+        }
+    }
+}
+
+/// PagesLine of WorldVectors6.h: each page of the wizard spells with known spells, memorized ones, slots and slots with bonus.
+priv fn pages_text(book: [SpellLevel]) -> str {
+    let text = ""
+    for level in 0..book.len() {
+        text.push(" $level known")
+        for spell in book[level].known { text.push(" ${res_text(spell.name)}") }
+        text.push(" memorized")
+        for spell in book[level].page.spells { text.push(" ${res_text(spell.name)}") }
+        text.push(" slots ${book[level].page.slots}/${book[level].page.slots_with_bonus}")
+    }
+    text
+}
+
+/// GetSpellMemorization gives the same page again: its slots are those of the later one, its memorized spells come behind the others, and a known spell is
+/// there once. A debug build of C++ wants the first page to have no slots.
+test "T598 a page of spells that comes twice" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { gemrb.res.Live(game_files("bg2")?), Creatures.Files, Effects.Off, GuiRules.Off } {
+            let world = new_world(598)
+            let data = demo_creature("rabbit")?
+            data.known_spells = [gemrb.formats.KnownSpell { name: resource(name), level, kind: 1 } for (name, level) in [("ONE", 1u16), ("TWO", 2), ("THREE", 1)]]
+            let spells = [gemrb.formats.MemorizedSpell { name: resource(name), flags: 1 } for name in ["ONE", "THREE", "ONE"]]
+            data.spell_pages = [
+                gemrb.formats.SpellPage { level: 1, kind: 1, spells: spells[..2].to_vec() },
+                gemrb.formats.SpellPage { level: 1, slots: 2, slots_with_bonus: 5, kind: 1, spells: spells[2..].to_vec() },
+            ]
+            let book = world.actor(world.load_actor(data)).get()?.spellbook.books[1].clone()
+            let page = book[1].clone()
+            assert [res_text(spell.name) for spell in page.known] == [res_text(resource("THREE")), res_text(resource("ONE"))]
+            assert [res_text(spell.name) for spell in page.page.spells] == [res_text(spell.name) for spell in spells]
+            assert page.page.slots == 2 && page.page.slots_with_bonus == 2
+            assert_part(["twice =${pages_text(book)}"], "pages of spells", 0, 1)?
+        }
+    }
+}
+
+/// ReadSpellbook: a memorized spell belongs to the first page that names it ("Duplicate memorized spell").
+test "T598 a memorized spell in two pages" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { gemrb.res.Live(game_files("bg2")?), Creatures.Files, Effects.Off, GuiRules.Off } {
+            let world = new_world(598)
+            let data = demo_creature("rabbit")?
+            let spells = [gemrb.formats.MemorizedSpell { name: resource(name), flags: 1 } for name in ["ONE", "TWO", "THREE"]]
+            data.known_spells = []
+            data.spell_pages = [
+                gemrb.formats.SpellPage { level: 0, slots: 2, kind: 1, spells: spells[..2].to_vec() },
+                gemrb.formats.SpellPage { level: 1, slots: 1, kind: 1, spells: spells[2..].to_vec() },
+            ]
+            let bytes = gemrb.formats.write_creature(data)
+            // the second page starts at the second spell and not at the third
+            let pages = bytes[0x2a8].to_u64() + bytes[0x2a9].to_u64() * 256
+            assert bytes[pages + 16 + 8] == 2
+            bytes[pages + 16 + 8] = 1
+            let book = world.actor(world.load_actor(gemrb.formats.read_creature(gemrb.streams.Reader.new(bytes))?)).get()?.spellbook.books[1].clone()
+            assert [res_text(spell.name) for spell in book[0].page.spells] == [res_text(resource("ONE")), res_text(resource("TWO"))]
+            assert book[1].page.slots == 1 && book[1].page.spells.is_empty()
+            assert_part(["shared =${pages_text(book)}"], "pages of spells", 1, 0)?
+        }
+    }
+}
+
+/// AddSpellMemorization: a page above the level 16, or of a book that the game does not have, is left out, and the pages after it are read.
+/// Only the Icewind Dale games have the book of songs (3).
+test "T598 pages of spells without a place" {
+    provide { std.sys.Host, std.Log.Null } {
+        for (game, wanted) in [("bg2", "0/16 1/0 2/16"), ("pst", "0/16 1/0 2/16"), ("how", "0/16 1/0 2/16 3/0")] {
+            provide { gemrb.res.Live(game_files(game)?), Creatures.Files, Effects.Off, GuiRules.Off } {
+                let world = new_world(598)
+                let data = demo_creature("rabbit")?
+                data.known_spells = []
+                data.spell_pages = [
+                    gemrb.formats.SpellPage { level, slots: 1, kind, spells: [gemrb.formats.MemorizedSpell { name: resource("one"), flags: 1 }] }
+                    for (kind, level) in [(0u16, 16u16), (0, 17), (1, 65535), (3, 0), (4, 0), (10, 0), (11, 0), (65535, 0), (2, 16), (1, 0)]
+                ]
+                let books = world.actor(world.load_actor(data)).get()?.spellbook.books.clone()
+                let pages: Vec<str> = []
+                for kind in 0..books.len() {
+                    assert books[kind].len() <= 17
+                    for level in 0..books[kind].len() { if books[kind][level].page.slots != 0 { pages.push("$kind/$level") } }
+                }
+                let got = std.text.join(pages, " ")
+                if got != wanted { std.test.fail_msg("$game: got $got, C++ has $wanted") }
+            }
+        }
+    }
+}
+
+/// CREImporter::GetActor: with HAS_EE_EFFECTS the last letter of the small portrait becomes an S and nothing is filled in. Without it a missing portrait
+/// is NONE, but not in IWD2.
+test "T598 portraits of creatures" {
+    provide { std.sys.Host, std.Log.Null } {
+        let lines: Vec<str> = []
+        for (game, is_iwd2, small, large, new_small, new_large) in [
+            ("bg2ee", false, "NAMEM", "NAMEL", "NAMES", "NAMEL"), ("bg2ee", false, "ABCDEFGM", "", "ABCDEFGS", ""), ("bg2ee", false, "M", "M", "S", "M"),
+            ("bg2ee", false, "", "", "", ""), ("bg2ee", false, "NONE", "NONE", "NONE", "NONE"), ("bg2", false, "NAMEM", "NAMEL", "NAMEM", "NAMEL"),
+            ("bg2", false, "", "NAMEL", "NONE", "NAMEL"), ("bg2", false, "NAMEM", "", "NAMEM", "NONE"), ("iwd2", true, "", "", "", ""),
+        ] {
+            provide { gemrb.res.Live(game_files(game)?), Creatures.Files, Effects.Off, GuiRules.Off } {
+                let world = new_world(598)
+                let data = if is_iwd2 { gemrb.formats.read_creature(gemrb.streams.Reader.new(format_file("cre", "iwd2")?))? } else { demo_creature("rabbit")? }
+                data.small_portrait = gemrb.strings.ResRef.new(small)
+                data.large_portrait = gemrb.strings.ResRef.new(large)
+                let who = world.actor(world.load_actor(data)).get()?
+                let got = (who.small_portrait, who.large_portrait)
+                if got != (gemrb.strings.ResRef.new(new_small), gemrb.strings.ResRef.new(new_large)) {
+                    std.test.fail_msg("$small and $large in $game: got ${res_text(got.0)} and ${res_text(got.1)}, C++ has $new_small and $new_large")
+                }
+                let inputs = "${res_text(gemrb.strings.ResRef.new(small))} ${res_text(gemrb.strings.ResRef.new(large))}"
+                lines.push("$game $inputs = ${res_text(got.0)} ${res_text(got.1)}")
+            }
+        }
+        let others: Vec<str> = []
+        // C++ replaces the last byte and not the last letter: one of two bytes in UTF-8, and one in the encoding of the game
+        let names: Vec<(Vec<u8>, Vec<u8>)> = [([0x41, 0x42, 0xc3, 0xa9], [0x41, 0x42, 0xc3, 0x53]), ([0x41, 0x42, 0xe9], [0x41, 0x42, 0x53])]
+        provide { gemrb.res.Live(game_files("bg2ee")?), Creatures.Files, Effects.Off, GuiRules.Off } {
+            for (small, wanted) in names {
+                let world = new_world(598)
+                let data = demo_creature("rabbit")?
+                data.small_portrait = gemrb.strings.ResRef.from_bytes(small)
+                data.large_portrait = gemrb.strings.ResRef.new("")
+                let who = world.actor(world.load_actor(data)).get()?
+                let got = who.small_portrait.to_bytes()
+                if got != wanted { std.test.fail_msg("$small: got $got, C++ has $wanted") }
+                others.push("bg2ee ${name_text(small)} - = ${res_text(who.small_portrait)} ${res_text(who.large_portrait)}")
+            }
+        }
+        // the vectors have these two behind the other names of that game
+        assert_part(lines[..5], "portraits", 0, 6)?
+        assert_part(others, "portraits", 5, 4)?
+        assert_part(lines[5..], "portraits", 7, 0)?
+    }
+}
+
+/// SetupColor reads the columns from the last one to the second one, and a later number replaces an equal one, so the first of them counts. A number without a
+/// column gets a color of the lowest one. With a single color RAND draws nothing.
+test "T598 columns with the same number in randcolr.2da" {
+    provide { std.sys.Host, std.Log.Null } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        std.sys.Fs.write("${t.path()}/randcolr.2da", std.bytes.of_str("2DA V1.0\n0\n 1 2 3 4 5\nA 200 205 203 205 203\n1 1 11 12 13 14\n"))?
+        provide { gemrb.res.Live(game_files("bg2", t.path())?), Creatures.Files, Effects.Off, GuiRules.Off } {
+            let world = new_world(598)
+            let data = demo_creature("rabbit")?
+            data.colors = [205, 203, 204, 255, 202, 200, 7]
+            let who = world.actor(world.load_actor(data)).get()?
+            let first = gemrb.ie.IE_COLORS.to_u64()
+            let got = [who.base[first + i] & 0xff for i in 0u64..7]
+            if got != [11, 12, 12, 12, 202, 200, 7] { std.test.fail_msg("got $got") }
+        }
+    }
+}
+
+/// Names for some of the 9 buttons.
+priv fn button_names(prefix: str, used: [u64]) -> Vec<gemrb.strings.ResRef> {
+    [if used.any({ u => u == i }) { resource("$prefix$i") } else { gemrb.strings.ResRef.new("") } for i in 0u64..9]
+}
+
+/// ReadChrHeader: the buttons of IWD2 show an innate ability (0xff) or a song (0xfe) in the place of a spell, and a song wins. SetName trims the name, and
+/// without one the texts of the creature stay.
+test "T598 buttons and name of an exported character" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { gemrb.res.Live(game_files("iwd2")?), Creatures.Files, Effects.Off, GuiRules.Off } {
+            let sheet = gemrb.formats.read_character(gemrb.streams.Reader.new(format_file("chr", "iwd2")?))?
+            sheet.quick.spells = button_names("spell", [0, 1, 2, 3, 8])
+            sheet.quick.spell_kinds = [1, 2, 3, 4, 5, 6, 7, 8, 9]
+            sheet.quick.innates = button_names("innate", [1, 3, 4, 7])
+            sheet.quick.songs = button_names("song", [2, 3, 5, 7])
+            for (name, wanted) in [("  Bob Ross ", "Bob Ross"), ("\tBob", "Bob"), ("", "")] {
+                let world = new_world(598)
+                sheet.name = gemrb.strings.VarName.from_field(std.bytes.of_str(name))
+                let who = world.actor(world.load_character(sheet)).get()?
+                if who.short_name != wanted || who.long_name != wanted { std.test.fail_msg("'$name' became '${who.short_name}' and '${who.long_name}'") }
+                let personal = who.personal.clone().get()?
+                let quick = personal.quick.clone()
+                let shown = [res_text(spell) for spell in quick.spells]
+                let expected = [
+                    if text == "" { res_text(gemrb.strings.ResRef.new("")) } else { res_text(resource(text)) }
+                    for text in ["spell0", "innate1", "song2", "song3", "innate4", "song5", "", "song7", "spell8"]
+                ]
+                assert shown == expected && quick.spell_kinds == [1, 0xff, 0xfe, 0xfe, 0xff, 0xfe, 7, 0xfe, 9]
+            }
+        }
+    }
+}
+
+/// CREImporter::GetEffect reads the effects of a creature with EFFImporter, so they change as those of a file do. The save flags, the levels, the opcodes
+/// and the places of version 2 are as in the sections "effects" of formats.txt. The places of version 1 are read from C++ (GetEffectV1).
+test "T598 effects of a creature change as those of a file" {
+    provide { std.sys.Host, std.Log.Null } {
+        for (game, flags) in [("bg2", [0u32, 1, 0x800000, 0x800000, 0x800011]), ("bgee", [0u32, 1, 0x800000, 0x2000000, 0x2000011])] {
+            provide { gemrb.res.Live(game_files(game)?), Creatures.Files, Effects.Off, GuiRules.Off } {
+                let world = new_world(598)
+                let data = demo_creature("rabbit")?
+                let file = gemrb.formats.Effect { source: gemrb.geom.Point.new(3, 4), position: gemrb.geom.Point.new(5, 6), min_level: 7, max_level: 8 }
+                data.effects = []
+                let wanted: Vec<str> = []
+                for version in [gemrb.formats.EffectVersion.V1, gemrb.formats.EffectVersion.V2] {
+                    let places = if version == .V1 { "-1,-1 -1,-1" } else { "3,4 5,6" }
+                    let saves = [0u32, 1, 0x800000, 0x2000000, 0x2000011]
+                    for i in 0..saves.len() {
+                        data.effects.push(gemrb.formats.Effect { version, opcode: 1, save_type: saves[i], ..file })
+                        wanted.push("$version 1 ${flags[i]} 7-8 $places")
+                    }
+                    for (thrown, sides) in [(5u32, 0u32), (0, 6), (5, 6)] {
+                        data.effects.push(gemrb.formats.Effect { version, opcode: 1, dice_thrown: thrown, dice_sides: sides, ..file })
+                        wanted.push("$version 1 0 ${if version == .V1 { "$sides-$thrown" } else { "7-8" }} $places")
+                    }
+                    for (old, new) in [(395u32, 395u32), (396, 0x76), (397, 397), (398, 0x79), (458, 0x24), (459, 0x25), (511, 0xc0)] {
+                        data.effects.push(gemrb.formats.Effect { version, opcode: old, ..file })
+                        wanted.push("$version ${if version == .V1 { old } else { new }} 0 7-8 $places")
+                    }
+                }
+                let who = world.actor(world.load_actor(data)).get()?
+                let got = [
+                    "${e.version} ${e.opcode} ${e.save_type} ${e.min_level}-${e.max_level} ${e.source.x},${e.source.y} ${e.position.x},${e.position.y}"
+                    for e in [live.effect.clone() for live in who.effects.effects]
+                ]
+                assert got.len() == wanted.len()
+                for i in 0..got.len() { if got[i] != wanted[i] { std.test.fail_msg("$game: effect $i is '${got[i]}' instead of '${wanted[i]}'") } }
+            }
+        }
+    }
+}

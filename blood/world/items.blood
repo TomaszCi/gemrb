@@ -1,0 +1,587 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+/// Questions to items: what they can do, and who can use them.
+namespace gemrb.world
+
+/// SLOT_*: the bits of a type of items that this file asks for.
+const ARMOR_BIT: u32 = 2
+const SHIELD_BIT: u32 = 4
+const WEAPON_BIT: u32 = 0x100
+/// All items fit there.
+const BACKPACK_BIT: u32 = 0x8000
+
+/// Types of items that Use Magic Device is for.
+const SCROLL_KIND: u16 = 11
+const WAND_KIND: u16 = 35
+
+/// IE_ITEM_PULSATING
+const GLOWS: u32 = 0x1000
+
+/// FX_TARGET_SELF and FX_TARGET_PRESET
+const ON_WEARER: u32 = 1
+const ON_TARGET: u32 = 2
+
+/// Effects that always take the target of the ability (EFFECT_PRESET_TARGET).
+const TARGETING_EFFECTS: [str; 2] = ["Sequencer:Activate", "SummonCreature2"]
+
+/// Kinds of a creature for the effects against them, by the number of their IDS file.
+const RACE_FILE: u32 = 4
+const ALIGNMENT_FILE: u32 = 8
+
+/// Proficiencies of proftype.2da that are none: -2 is the bare hand, and -1 no weapon.
+const HAND_PROFICIENCY: u8 = 254
+const NO_PROFICIENCY: u8 = 255
+
+/// PROFS_MASK and STYLE_STAR_MAX
+const STARS_MASK: u32 = 7
+const MOST_STARS: u32 = 3
+
+/// A field of itemuse.2da for the number of the row.
+const ROW_NUMBER: u32 = 0xff
+
+/// What a type of items is. Those that are no weapon have the critical hits of an ordinary one, and those that are no armor or shield
+/// have no failure and no penalty.
+@derive(Copy, Eq, Show)
+pub struct ItemKind {
+    /// Bits SLOT_*
+    pub slots: u32 = 0
+    pub critical_range: i32 = 20
+    pub critical_multiplier: i32 = 2
+    /// Of spells, in steps of 5 %.
+    pub failure: i32 = 0
+    pub skill_penalty: i32 = 0
+}
+
+/// What makes the projectile of an ability.
+@derive(Copy, Eq, Show)
+pub struct ItemProjectile {
+    pub number: u32 = 0
+    pub range: u32 = 0
+    /// The kind of the ability, ITEM_AT_*
+    pub form: u8 = 0
+}
+
+/// An effect that does damage. `text` is one of `gemrb.ie.HCStrings`, the kind of damage.
+@derive(Copy, Eq, Show)
+pub struct DamageDetail {
+    pub text: u32 = 0
+    pub dice_thrown: u32 = 0
+    pub dice_sides: u32 = 0
+    pub bonus: i32 = 0
+    pub chance: i32 = 0
+}
+
+/// What a button for an item shows.
+pub struct SlotItem {
+    pub name: gemrb.strings.ResRef = gemrb.strings.ResRef.new("")
+    pub slot: u64 = 0
+    pub ability_number: u64 = 0
+    pub charges: u16 = 0
+    pub tooltip: u32 = 0
+    pub ability: gemrb.formats.ItemAbility = gemrb.formats.ItemAbility {}
+}
+
+/// A row of itemuse.2da: which items the values of a stat forbid.
+struct UseRule {
+    stat: u32
+    /// The bits are about kits, and not about classes, races and alignments.
+    of_kits: bool
+    /// By the value of the stat, or for kits by the row in kitlist.2da.
+    bits: Map<u32, u32>
+    /// For all other values.
+    other: u32
+}
+
+/// What the tables say about items. Tables with a row for each item stay as they are.
+pub struct ItemRules {
+    /// itemtype.2da and itemdata.2da
+    kinds: Vec<ItemKind> = []
+    /// proftype.2da: the proficiency of a type, for items that have none of their own.
+    proficiencies: Vec<u8> = []
+    /// zzweaps.2da: the alignment or the race for the third letter of a name.
+    foes: Map<u8, u32> = Map.new()
+    uses: Vec<UseRule> = []
+    tooltips: Option<gemrb.formats.Table> = .None
+    exclusions: Option<gemrb.formats.Table> = .None
+    dialogs: Option<gemrb.formats.Table> = .None
+    /// itemabil.2da: the items of IWD2 whose level and abilities count.
+    demanding: Option<gemrb.formats.Table> = .None
+    /// dmginfo.2da: the kind of the damage, and its text.
+    damage_texts: Vec<(u32, u32)> = []
+    caster_level: i32 = 0
+    /// The lists of random treasure by their names (RtRows). Without any, an item without a file stays as it is.
+    treasure: Map<gemrb.strings.ResRef, TreasureList> = Map.new()
+    /// GoldResRef
+    gold: gemrb.strings.ResRef = gemrb.strings.ResRef.new("")
+}
+
+/// ItemList: an item, its number behind a star, gold, or the name of another list.
+struct TreasureList {
+    entries: Vec<gemrb.strings.ResRef>
+    /// Two dice draw from it, so those in the middle come more often.
+    has_two_dice: bool
+}
+
+/// How often one treasure can lead to another.
+const MOST_DRAWS: i32 = 10
+
+fn ItemRules.load(mut tables: gemrb.formats.Tables) -> ItemRules needs { std.Log, gemrb.res.Resources } {
+    let items = ItemRules { caster_level: tables.misc_rule("ITEM_CASTERLEVEL") }
+    if tables.load("itemtype") is .Some(table) { items.kinds = [kind_of(table, row) for row in 0..table.row_count()] }
+    if tables.load("itemdata", true) is .Some(table) { items.read_kind_data(table) }
+    if tables.load("proftype", true) is .Some(table) {
+        items.proficiencies = [(to_bits(table.int(row, 0)) & 0xff).to_u8() for row in 0..table.row_count()]
+    }
+    if tables.load("zzweaps") is .Some(table) { items.foes = foes_of(table) }
+    if gemrb.formats.load_symbols("stats") is .Some(stats) {
+        for entry in tables.item_uses(stats) { items.uses.push(use_rule(mut tables, entry)) }
+    }
+    items.tooltips = table_copy(mut tables, "tooltip")
+    items.exclusions = table_copy(mut tables, "itemexcl")
+    items.dialogs = table_copy(mut tables, "itemdial")
+    items.demanding = table_copy(mut tables, "itemabil")
+    items.read_treasure(mut tables, false)
+    if tables.load("dmginfo") is .Some(table) {
+        items.damage_texts = [(number_at(table.field(row, 2), 16), std.num.min(table.uint(row, 0), 0xffff)) for row in 0..table.row_count()]
+    }
+    items
+}
+
+/// ReadRandomItems: the tables of random treasure, which are others in the hardest mode of IWD2. `load` takes the usual ones.
+pub fn World.load_treasure(mut world: World, nightmare: bool) needs { std.Log, gemrb.res.Resources } { world.rules.items.read_treasure(mut world.tables, nightmare) }
+
+priv fn table_copy(mut tables: gemrb.formats.Tables, name: str, silent: bool = true) -> Option<gemrb.formats.Table> needs { std.Log, gemrb.res.Resources } {
+    if tables.load(name, silent) is .Some(table) { .Some(table.to_owned()) } else { .None }
+}
+
+priv fn ItemRules.read_treasure(mut items: ItemRules, mut tables: gemrb.formats.Tables, nightmare: bool) needs { std.Log, gemrb.res.Resources } {
+    items.treasure = Map.new()
+    let .Some(table) = table_copy(mut tables, "randitem") else { return }
+    // the hardest mode has a column of its own, if there is one
+    let column: u64 = if nightmare && table.column_count() > 1 { 1 } else { 0 }
+    items.gold = gemrb.strings.ResRef.new(table.field(0, 0))
+    if table.field(0, 0).starts_with("*") { return }
+    let count = std.num.clamp(gemrb.formats.parse_decimal(table.field(1, column)), 0, 5).to_u64()
+    // without a number the name of the only table is there
+    if count == 0 { items.read_lists(mut tables, table.field(1, column), "") }
+    // from the last one on, as only the first list with a name counts
+    for i in 0..count { items.read_lists(mut tables, table.field(count + 1 - i, column), table.row_name(count + 1 - i)) }
+}
+
+/// ReadItemTable: the lists have the names of their rows, or `prefix` and a number.
+priv fn ItemRules.read_lists(mut items: ItemRules, mut tables: gemrb.formats.Tables, name: str, prefix: str) needs { std.Log, gemrb.res.Resources } {
+    let .Some(table) = tables.load(name_of(gemrb.strings.ResRef.new(name))) else { return }
+    let is_two = gemrb.formats.parse_decimal(table.column_name(0)) == 2
+    for row in 0..table.row_count() {
+        let number = (row + 1) % 100
+        let list = gemrb.strings.ResRef.new(if prefix.is_empty() { table.row_name(row).to_owned() } else { "$prefix${number / 10}${number % 10}" })
+        let entries = [gemrb.strings.ResRef.new(table.field(row, i)) for i in 0..table.field_count(row)]
+        if entries.is_empty() || items.treasure.contains(list) { continue }
+        let has_two_dice = is_two && entries.len() % 2 == 1
+        items.treasure.insert(list, TreasureList { entries, has_two_dice })
+    }
+}
+
+priv fn TreasureList.draw(list: TreasureList, mut rng: gemrb.rng.Rng) -> gemrb.strings.ResRef {
+    let count = list.entries.len().to_i32()
+    let index = if list.has_two_dice { draw_from(mut rng, (count + 1) / 2) + draw_from(mut rng, (count + 1) / 2) - 2 } else { draw_from(mut rng, count) - 1 }
+    list.entries[index.to_u64()]
+}
+
+/// From 1 to `most`.
+fn draw_from(mut rng: gemrb.rng.Rng, most: i32) -> i32 { (rng.between(1, most.to_i64()) ?? 1).to_i32() }
+
+/// UpgradeRandomItem: the list for treasure of the next level, as RT_X_M after RT_X_L. The last level and unknown ones stay.
+priv fn better_list(name: str) -> gemrb.strings.ResRef {
+    let last = name.len() - 1
+    let level = match name[last..] { "l" | "L" => "m", "m" | "M" => "r", "r" | "R" => "v", other => other }
+    gemrb.strings.ResRef.new("${name[..last]}$level")
+}
+
+/// ResolveRandomItem: what random treasure and random gold become. False if nothing comes of it, but `item` can have changed all the same.
+fn World.resolve_treasure(world: World, mut item: gemrb.formats.CarriedItem, mut rng: gemrb.rng.Rng, mut files: ItemFiles) -> bool needs { gemrb.res.Resources } {
+    let treasure = world.rules.items.treasure
+    if treasure.is_empty() { return true }
+    for _ in 0..MOST_DRAWS {
+        let .Some(list) = treasure.get_view(item.name) else {
+            let .Some(file) = files.get(world, item.name) else { return false }
+            // IWD2 has files that are no items
+            return file.name != NO_TEXT || file.identified_name != NO_TEXT || file.kind != 0 || !file.abilities.is_empty()
+        }
+        let drawn = list.draw(mut rng)
+        let name = name_of(item.name)
+        if drawn == gemrb.strings.ResRef.new("UP") && name.len() > 2 && name.byte(name.len() - 2) == '_' {
+            // C++ ends without the list
+            let .Some(better) = treasure.get_view(better_list(name)) else { return false }
+            drawn = better.draw(mut rng)
+        }
+
+        // a number behind a star is the size of a stack, and one alone is gold
+        let parts = name_of(drawn).split("*")
+        let is_stack = parts.len() > 1 && !parts[1].is_empty()
+        let number = std.num.clamp(gemrb.formats.parse_decimal(parts[if is_stack { 1 } else { 0 }]), 0, 0xffff)
+        if !is_stack && std.bytes.of_str(parts[0]).all({ byte => byte >= '0' && byte <= '9' }) {
+            item.name = world.rules.items.gold
+            item.usages[0] = number.to_u16()
+            continue
+        }
+        item.name = gemrb.strings.ResRef.new(parts[0])
+        // and also for a stack of nothing
+        if item.name == gemrb.strings.ResRef.new("no_drop") || (is_stack && number == 0) { return false }
+        // the charges stay
+        if is_stack { item.usages[0] = draw_from(mut rng, number).to_u16() }
+    }
+    false
+}
+
+priv fn kind_of(table: gemrb.formats.Table, row: u64) -> ItemKind {
+    let slots = BACKPACK_BIT
+    for column in 0..std.num.min(table.column_count(), 32) { if table.int(row, column) != 0 { slots |= 1u32 << column.to_u32() } }
+    ItemKind { slots }
+}
+
+/// Only IWD2 has this table.
+priv fn ItemRules.read_kind_data(mut items: ItemRules, table: gemrb.formats.Table) {
+    for row in 0..table.row_count() {
+        let number = table.uint(row, 0).to_u64()
+        if number >= items.kinds.len() { continue }
+        let slots = items.kinds[number].slots
+        let kind = ItemKind { slots }
+        if slots & WEAPON_BIT != 0 {
+            kind.critical_range = table.int(row, 2)
+            kind.critical_multiplier = table.int(row, 3)
+        }
+        if slots & (ARMOR_BIT | SHIELD_BIT) != 0 {
+            kind.failure = table.int(row, 1)
+            kind.skill_penalty = table.int(row, 4)
+        }
+        items.kinds[number] = kind
+    }
+}
+
+/// A field is a number, or the name of a race.
+priv fn foes_of(table: gemrb.formats.Table) -> Map<u8, u32> needs { gemrb.res.Resources } {
+    let foes: Map<u8, u32> = Map.new()
+    let .Some(races) = gemrb.formats.load_symbols("race") else { return foes }
+    for row in 0..table.row_count() {
+        let name = table.row_name(row)
+        if name.is_empty() { continue }
+        let value = gemrb.formats.parse_decimal(table.field(row, 0))
+        if value == 0 { value = races.value(table.field(row, 0)) ?? -1 }
+        // C++ keeps a byte
+        foes.insert(std.text.ascii_upper(name.byte(0)), to_bits(value) & 0xff)
+    }
+    foes
+}
+
+/// All answers of ResolveTableValue for a row of itemuse.2da.
+priv fn use_rule(mut tables: gemrb.formats.Tables, entry: gemrb.formats.ItemUse) -> UseRule needs { std.Log, gemrb.res.Resources } {
+    let rule = UseRule { stat: entry.stat, of_kits: entry.which == 1, bits: Map.new(), other: 0 }
+    let .Some(table) = table_copy(mut tables, name_of(entry.table), false) else { return rule }
+    let column = entry.vcol.to_u64()
+    if entry.mcol == ROW_NUMBER || entry.stat == gemrb.ie.IE_KIT {
+        for row in 0..table.row_count() { rule.bits.insert(row.to_u32(), table.uint(row, column)) }
+        rule.other = table.uint(std.u64.MAX, column)
+        return rule
+    }
+    // the numbers of classes and races are in tables of their own, with the same names of rows
+    let split = if entry.table == gemrb.strings.ResRef.new("classes") {
+        "clastext"
+    } else if entry.table == gemrb.strings.ResRef.new("racetext") {
+        "racedata"
+    } else {
+        ""
+    }
+    let .Some(values) = table_copy(mut tables, if split == "" { name_of(entry.table) } else { split }) else { return rule }
+    for row in 0..values.row_count() {
+        let value = values.uint(row, entry.mcol.to_u64())
+        // the first row of a number counts, and text is none
+        if values.find_int(entry.mcol.to_u64(), value.to_i64(), 0) != .Some(row) { continue }
+        let place = if split == "" { row } else { table.row_index(values.row_name(row)) ?? std.u64.MAX }
+        rule.bits.insert(value, table.uint(place, column))
+    }
+    rule
+}
+
+// types and tables
+
+pub fn Rules.item_kind(rules: Rules, kind: u32) -> ItemKind { rules.items.kinds.get_cloned(kind.to_u64()) ?? ItemKind {} }
+
+/// CheckItemType
+pub fn Rules.fits(rules: Rules, kind: u32, slots: u32) -> bool { rules.item_kind(kind).slots & slots != 0 }
+
+/// The number in the row of an item. A game without the table has `without` for all.
+priv fn number_of_item(table: Option<gemrb.formats.Table>, name: gemrb.strings.ResRef, column: u64, without: u32) -> u32 {
+    let .Some(rows) = table else { return without }
+    rows.uint(rows.row_index(name_of(name)) ?? std.u64.MAX, column)
+}
+
+pub fn Rules.tooltip(rules: Rules, name: gemrb.strings.ResRef, ability: u64) -> u32 { number_of_item(rules.items.tooltips, name, ability, NO_TEXT) }
+
+pub fn Rules.exclusion(rules: Rules, name: gemrb.strings.ResRef) -> u32 { number_of_item(rules.items.exclusions, name, 0, 0) }
+
+// items
+
+/// The item of a file by the rules of the game.
+pub fn World.load_item(world: World, name: gemrb.strings.ResRef) -> Option<gemrb.formats.Item> needs { gemrb.res.Resources } {
+    let rules = world.rules
+    let .Some(item) = find_item(name, rules.has(gemrb.ie.GFFlags.MELEEHEADER_USESPROJECTILE), rules.has(gemrb.ie.GFFlags.HAS_EE_EFFECTS)) else { return .None }
+    if item.proficiency == 0 { item.proficiency = rules.items.proficiencies.get_cloned(item.kind.to_u64()) ?? 0 }
+    // PST has the dialog in the file
+    if item.version != .V11 {
+        item.dialog_name = number_of_item(rules.items.dialogs, name, 0, NO_TEXT)
+        if rules.items.dialogs is .Some(table) {
+            let dialog = table.field(table.row_index(name_of(name)) ?? std.u64.MAX, 1)
+            if is_filled(dialog) { item.dialog = gemrb.strings.ResRef.new(dialog) }
+        }
+        rules.add_bonus_of_name(mut item, name)
+    }
+    .Some(item)
+}
+
+/// AddZZFeatures: ZZ, a digit for an alignment or a letter for a race, and the size of the bonus against them.
+priv fn Rules.add_bonus_of_name(rules: Rules, mut item: gemrb.formats.Item, name: gemrb.strings.ResRef) {
+    let text = name_of(name)
+    if !has_prefix(text, "ZZ") { return }
+    let letter: u8 = if text.len() > 2 { std.text.ascii_upper(text.byte(2)) } else { 0 }
+    // 5 is the first one above 0
+    let number = if text.len() > 3 { gemrb.formats.parse_decimal(text[text.floor_char_boundary(3)..]) } else { 0 }
+    let bonus = if number < 5 { number - 5 } else { number - 4 }
+    for effect in ["ToHitVsCreature", "DamageVsCreature"] {
+        let .Some(opcode) = rules.opcode(effect) else { continue }
+        item.effects.push(gemrb.formats.Effect {
+            opcode, target: ON_WEARER, parameter1: rules.items.foes.get_cloned(letter) ?? 0, parameter2: if letter <= '9' { ALIGNMENT_FILE } else { RACE_FILE },
+            parameter3: to_bits(bonus), timing: WHILE_EQUIPPED, probability_max: 100, position: gemrb.geom.Point.new(-1, -1),
+        })
+    }
+}
+
+/// What GetProjectile asks the item.
+pub fn item_projectile(item: gemrb.formats.Item, which: i32) -> Option<ItemProjectile> {
+    let .Some(number) = item.ability_number(which) else { return .None }
+    let ability = item.abilities[number]
+    .Some(ItemProjectile { number: ability.projectile.to_u32(), range: ability.range.to_u32(), form: ability.kind })
+}
+
+// effects
+
+/// GetEffectBlock: `which` is .None for what the item does while it is worn. Effects on the wearer go to `Effects.apply`.
+pub fn World.item_effects(
+    mut world: World, id: ActorId, name: gemrb.strings.ResRef, item: gemrb.formats.Item, which: Option<u64>, slot: i32, projectile: u32, at: gemrb.geom.Point,
+) -> EffectList needs { std.Log, gemrb.res.Resources, Effects } {
+    let source_flags: u32 = 0
+    if which is .Some(number) {
+        if number >= item.abilities.len() { return EffectList {} }
+        source_flags = item.abilities[number].recharge_flags
+    }
+    let effects = if which is .Some(number) { item.abilities[number].effects } else { item.effects }
+    let targeting = [world.rules.opcode(effect) for effect in TARGETING_EFFECTS]
+    let caster_level = to_bits(world.rules.items.caster_level)
+    // those on the wearer go together, so that they share one random number
+    let (own, others) = (EffectList {}, EffectList {})
+    for entry in effects {
+        let effect = entry.clone()
+        effect.slot = slot
+        effect.caster_level = caster_level
+        effect.source_flags = source_flags
+        effect.source_type = 1
+        effect.source_name = name
+        if targeting.contains(.Some(effect.opcode)) { effect.target = ON_TARGET }
+        if effect.target == ON_WEARER {
+            effect.projectile = 0
+            effect.position = at
+            own.add(LiveEffect { effect, caster: id.id })
+        } else {
+            effect.projectile = projectile
+            others.add(LiveEffect { effect, caster: id.id })
+        }
+    }
+    if !own.effects.is_empty() && world.actor(id).is_some() { Effects.apply(mut world, own, id, .Some(.Actor(id)), gemrb.geom.Point.new(-1, -1)) }
+    if which.is_none() && item.wield_color != 0xffff && item.flags & GLOWS != 0 {
+        if world.glow_effect(item.wield_color.to_u32()) is .Some(glow) {
+            glow.effect.slot = slot
+            glow.effect.projectile = projectile
+            others.add(glow)
+        }
+    }
+    others
+}
+
+/// BuildGlowEffect
+pub fn World.glow_effect(world: World, number: u32) -> Option<LiveEffect> needs { std.Log, gemrb.res.Resources } {
+    let .Some(opcode) = world.rules.opcode("Color:PulseRGB") else { return .None }
+    let rows = Gradients.load().long
+    if rows.is_empty() { return .None }
+    let color = gradient(rows, (number & 0xff).to_u8())[16]
+    .Some(LiveEffect { effect: gemrb.formats.Effect {
+        opcode, target: ON_WEARER, parameter1: (color.r.to_u32() << 16) | (color.g.to_u32() << 8) | color.b.to_u32(),
+        // the speed of the pulse
+        parameter2: 128 << 16, timing: WHILE_EQUIPPED, probability_max: 100, position: gemrb.geom.Point.new(-1, -1),
+    } })
+}
+
+/// GetDamageOpcodesDetails
+pub fn World.damage_details(world: World, item: gemrb.formats.Item, which: i32) -> Vec<DamageDetail> needs { std.Log } {
+    let details: Vec<DamageDetail> = []
+    let .Some(number) = item.ability_number(which) else { return details }
+    let .Some(opcode) = world.rules.opcode("Damage") else { return details }
+    for effect in item.abilities[number].effects {
+        if effect.opcode != opcode { continue }
+        let kind = effect.parameter2 >> 16
+        let .Some(row) = world.rules.items.damage_texts.find_index { entry => entry.0 == kind } else {
+            gemrb.log.error("Combat", "Unhandled damagetype: $kind")
+            continue
+        }
+        details.push(DamageDetail {
+            text: world.rules.items.damage_texts[row].1, dice_thrown: effect.dice_thrown, dice_sides: effect.dice_sides, bonus: signed_of(effect.parameter1),
+            chance: effect.probability_max.to_i32() - effect.probability_min.to_i32(),
+        })
+    }
+    details
+}
+
+// who can use an item
+
+/// The effect that permits or forbids an item (Usability:ItemUsability).
+priv fn World.change_of_use(world: World, actor: Actor, name: gemrb.strings.ResRef) -> Option<gemrb.formats.Effect> {
+    let .Some(opcode) = world.rules.opcode("Usability:ItemUsability") else { return .None }
+    let .Some(place) = actor.effects.find_opcode_from(opcode, name) else { return .None }
+    .Some(actor.effects.effects[place].effect.clone())
+}
+
+/// Unusable: the number of the text that tells why, one of `gemrb.ie.HCStrings`.
+pub fn World.why_unusable(world: World, id: ActorId, name: gemrb.strings.ResRef, item: gemrb.formats.Item) -> Option<u32> {
+    let forbidden: Option<u32> = .Some(gemrb.ie.HCStrings.CantUseItem)
+    let .Some(actor) = world.actor(id) else { return forbidden }
+    let change = world.change_of_use(actor, name)
+    if change is .Some(effect) { if effect.parameter3 == 1 { return forbidden } }
+    if change.is_none() && actor.stat(gemrb.ie.IE_CANUSEANYITEM) == 0 && world.check_usability(id, item).is_some() { return forbidden }
+    // IWD2 lists the items whose level and abilities count, but its table lacks a line, so that its first item is not found
+    if world.rules.has(gemrb.ie.GFFlags.RULES_3ED) && name != gemrb.strings.ResRef.new("00ax2h94") {
+        let .Some(table) = world.rules.items.demanding else { return .None }
+        let .Some(row) = table.row_index(name_of(name)) else { return .None }
+        if table.int(row, 0) == 0 { return .None }
+    }
+    if item.min_level.to_u32() > world.xp_level(actor, true) { return forbidden }
+    if !world.rules.has(gemrb.ie.GFFlags.CHECK_ABILITIES) { return .None }
+    let strength = actor.stat(gemrb.ie.IE_STR)
+    if item.min_strength == 18 && strength == 18 && item.min_strength_bonus.to_u32() > actor.stat(gemrb.ie.IE_STREXTRA) { return forbidden }
+    for (stat, least) in [
+        (gemrb.ie.IE_STR, item.min_strength), (gemrb.ie.IE_INT, item.min_intelligence), (gemrb.ie.IE_DEX, item.min_dexterity), (gemrb.ie.IE_WIS, item.min_wisdom),
+        (gemrb.ie.IE_CON, item.min_constitution), (gemrb.ie.IE_CHR, item.min_charisma),
+    ] { if least.to_u32() > actor.stat(stat) { return forbidden } }
+    .None
+}
+
+/// CheckUsability: only class, kit, race and alignment.
+pub fn World.check_usability(world: World, id: ActorId, item: gemrb.formats.Item) -> Option<u32> {
+    let forbidden: Option<u32> = .Some(gemrb.ie.HCStrings.CantUseItem)
+    let .Some(actor) = world.actor(id) else { return forbidden }
+    let forbidden_kits: u32 = 0
+    for part in item.kits { forbidden_kits = (forbidden_kits << 8) | part.to_u32() }
+    let is_iwd2 = actor.version == .Iwd2
+    // kits of classes that cannot use the item
+    let ignored: u32 = 0
+    for rule in world.rules.items.uses {
+        let forbids = if rule.of_kits { forbidden_kits } else { item.usability }
+        let value = actor.stat(rule.stat)
+        if is_iwd2 && rule.stat == gemrb.ie.IE_KIT {
+            // the stat has the bits themselves
+            if value & ~ignored & forbids != 0 { return forbidden }
+            continue
+        }
+        if is_iwd2 && rule.stat == gemrb.ie.IE_CLASS {
+            // whoever has learned to use magic devices has to try it
+            if (item.kind == WAND_KIND || item.kind == SCROLL_KIND) && world.skill_of(actor, gemrb.ie.IE_MAGICDEVICE) > 0 { continue }
+            // one class that can use it is enough
+            if world.class_mask(actor) & ~forbids == 0 { return forbidden }
+            ignored = world.kits_of_barred(actor, forbids)
+            continue
+        }
+        if rule.stat == gemrb.ie.IE_KIT {
+            if world.is_kit_inactive(actor) { continue }
+            value = world.kit_row(actor)
+        } else if rule.stat == gemrb.ie.IE_CLASS {
+            value = world.active_class(actor)
+        }
+        if (rule.bits.get_cloned(value) ?? rule.other) & forbids != 0 { return forbidden }
+    }
+    .None
+}
+
+/// The kits of those classes of an actor of IWD2 that these bits forbid.
+priv fn World.kits_of_barred(world: World, actor: Actor, forbids: u32) -> u32 {
+    let kits: u32 = 0
+    for i in 0..CLASS_MASKS {
+        let class = world.rules.levels.ids[i]
+        if actor.stat(LEVEL_SLOTS[i]) == 0 || forbids & (1u32 << (class.wrapping_sub(1) & 31)) == 0 { continue }
+        for kit in world.rules.kits { if kit.class == class { kits |= kit.id } }
+    }
+    kits
+}
+
+/// GetKitIndex: the row in kitlist.2da, or 0 without a kit.
+priv fn World.kit_row(world: World, actor: Actor) -> u32 {
+    let kit = actor.stat(gemrb.ie.IE_KIT)
+    if kit & KIT_MASK == KIT_BASE { return 0 }
+    if world.kit_place(kit, world.active_class(actor)) is .Some(place) { world.rules.kits[place].row } else { 0 }
+}
+
+/// Disabled: the text of the effect that forbids the item or its type.
+pub fn World.disabled_text(world: World, id: ActorId, name: gemrb.strings.ResRef, kind: u32) -> Option<u32> {
+    let .Some(actor) = world.actor(id) else { return .None }
+    let effects = actor.effects
+    let place: Option<u64> = .None
+    if world.rules.opcode("CantUseItem") is .Some(opcode) { place = effects.find_resource(opcode, name) }
+    if place.is_none() { if world.rules.opcode("CantUseItemType") is .Some(opcode) { place = effects.find_parameter2(opcode, kind) } }
+    let text = NO_TEXT
+    if place is .Some(i) {
+        text = effects.effects[i].effect.parameter1
+    } else if world.change_of_use(actor, name) is .Some(effect) {
+        if effect.parameter3 == 1 { text = effect.is_variable.to_u32() }
+    }
+    if text == NO_TEXT { .None } else { .Some(text) }
+}
+
+/// GetProficiency
+pub fn World.proficiency(world: World, id: ActorId, kind: u8) -> i32 {
+    if kind == HAND_PROFICIENCY { return 1 }
+    if kind == NO_PROFICIENCY { return 0 }
+    let .Some(actor) = world.actor(id) else { return 0 }
+    let (first, last) = (gemrb.ie.IE_PROFICIENCYBASTARDSWORD, gemrb.ie.IE_EXTRAPROFICIENCY20)
+    // the types of BG1 count from 0 on, and those of BG2 are the stats. The better one counts
+    let (old, new) = (first + kind.to_u32(), kind.to_u32())
+    signed_of(std.num.max(if old <= last { actor.stat(old) } else { 0 }, if new >= first && new <= last { actor.stat(new) } else { 0 }))
+}
+
+/// GetStars
+pub fn World.stars(world: World, id: ActorId, stat: u32) -> i32 {
+    let .Some(actor) = world.actor(id) else { return 0 }
+    std.num.min((actor.modified.get_cloned(stat.to_u64()) ?? 0) & STARS_MASK, MOST_STARS).to_i32()
+}
+
+/// GetItemSlotInfo: the ability `ability` of the item in the slot `which`, or without `ability` what the quick item `which` (from 0 on) is set to.
+pub fn World.slot_item(world: World, id: ActorId, which: u64, ability: Option<u64>) -> Option<SlotItem> needs { std.Log, gemrb.res.Resources } {
+    let .Some(actor) = world.actor(id) else { return .None }
+    let (slot, number) = (which, ability ?? 0)
+    if ability.is_none() {
+        // only characters of the player have quick items
+        let .Some(personal) = actor.personal else { return .None }
+        let chosen = personal.quick.item_abilities.get_cloned(which) ?? NO_QUICK_SLOT
+        if chosen == NO_QUICK_SLOT { return .None }
+        slot = (personal.quick.items.get_cloned(which) ?? NO_QUICK_SLOT).to_u64()
+        number = chosen.to_u64()
+    }
+    let .Some(.Some(carried)) = actor.inventory.slots.get_cloned(slot) else { return .None }
+    let name = carried.item.name
+    let .Some(item) = world.load_item(name) else {
+        gemrb.log.warning("Actor", "Invalid quick slot item: ${name_of(name)}!")
+        return .None
+    }
+    let .Some(found) = item.abilities.get_cloned(number) else { return .None }
+    .Some(SlotItem {
+        name, slot, ability_number: number, charges: carried.item.usages.get_cloned(number) ?? 0, tooltip: world.rules.tooltip(name, number), ability: found,
+    })
+}

@@ -1,0 +1,811 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace gemrb.world
+
+const WAIT: u16 = 63
+const SMALL_WAIT: u16 = 83
+const MOVE_TO_POINT: u16 = 23
+// numbers of these tests
+const AT_ONCE: u16 = 200
+const FOREVER: u16 = 201
+const FADE: u16 = 202
+const REST: u16 = 203
+const INSTANT: u16 = 204
+const DIALOG_INSTANT: u16 = 205
+const TELLS_LEVEL: u16 = 206
+const OF_DIALOG: u16 = 207
+const SETS_OFF: u16 = 208
+
+/// By the numbers of C++.
+const ALL_KEPT: [KeptActions; 5] = [.None, .Overrides, .DialogOverrides, .Uninterruptible, .Projectile]
+
+priv service Told { fn taken() -> Vec<str> }
+
+/// Actions that end at once, block, wait, move or start a fade. Scripts end as their names say.
+priv layer Orders: Scripts, Told {
+    let told: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
+    fn run(mut world: World, who: ScriptableRef, slot: u64, continuing: bool) -> ScriptResult {
+        let name = if world.core(who) is .Some(c) { c.scripts[slot].to_str() ?? "?" } else { "?" }
+        told.with { mut t => t.push("$slot $name $continuing") }
+        match name {
+            "GOES" => .Continues,
+            "ENDS" => .Ended,
+            "STOPS" => .Stopped,
+            _ => .Unmatched,
+        }
+    }
+    fn execute(mut world: World, who: ScriptableRef, action: Action) {
+        told.with { mut t => t.push("${action.id} ${action.int0}") }
+        let ends = true
+        match action.id {
+            WAIT | SMALL_WAIT => {
+                let ticks = if action.id == WAIT { action.int0 * 15 } else { action.int0 }
+                let _ = world.modify_core(who) { mut c =>
+                    c.current.state = if c.current.state == 0 { ticks } else { c.current.state - 1 }
+                    ends = c.current.state == 0
+                }
+            }
+            MOVE_TO_POINT => if who is .Actor(id) {
+                let there = if world.actor(id) is .Some(a) { a.is_in_move() && a.motion.destination == action.point } else { false }
+                if !there { world.walk_to(id, action.point, action.int0.to_u32()) }
+                ends = if world.actor(id) is .Some(a) { !a.is_in_move() } else { true }
+                if ends { world.clear_path(id) }
+            }
+            FOREVER | OF_DIALOG => ends = false,
+            SETS_OFF => if who is .Actor(id) { world.walk_to(id, action.point) }
+            FADE => start_fade(mut world, action.int0.to_u64()),
+            REST => { let _ = world.modify_core(who) { mut c => c.wait = 3 } }
+            _ => {}
+        }
+        if ends { world.release_action(who) }
+    }
+    fn compile(_text: str) -> Option<Action> { .None }
+    fn check(mut _world: World, _who: ScriptableRef, _trigger: Trigger) -> bool { false }
+    fn taken() -> Vec<str> { told.with { mut t => std.mem.take(mut t) } }
+}
+
+/// Stage 5 has the real fades.
+priv fn start_fade(mut world: World, ticks: u64) {
+    world.game.timer.to_black_counter = ticks
+    world.game.timer.to_black_max = ticks
+}
+
+/// Rules of a game that has only this key in its gemrb.ini.
+fn rules_where(key: str = "") -> Rules needs { std.Log, std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let t = std.r#test.TempDir.with_prefix("gemrb")?
+    defer std.r#test.TempDir.close_quiet(move t)
+    std.sys.Fs.write("${t.path()}/gemrb.ini", std.bytes.of_str("[resources]\n$key = 1\n"))?
+    let files = gemrb.res.Manager.new()
+    files.add("rules", gemrb.res.Source.cached(t.path())?)
+    let rules = provide { gemrb.res.Live(files) } {
+        let tables = gemrb.formats.Tables.new()
+        Rules.load(mut tables)
+    }
+    rules.action_flags = Vec.filled(400, 0)
+    rules.action_flags[INSTANT.to_u64()] = AF_SCR_INSTANT
+    rules.action_flags[DIALOG_INSTANT.to_u64()] = AF_DLG_INSTANT
+    rules.action_flags[TELLS_LEVEL.to_u64()] = AF_SCRIPTLEVEL
+    rules.action_flags[OF_DIALOG.to_u64()] = AF_IWD2_OVERRIDE
+    rules
+}
+
+/// An actor in an area without a map.
+fn world_with_actor(move rules: Rules) -> (World, ActorId) fails { NotFound } {
+    let world = World.new(rules, 582)
+    let area = world.add_area(resource("ar0100"))
+    let id = world.add_actor()
+    world.move_actor(id, .Some(area))?
+    assert world.modify_core(.Actor(id)) { mut c => c.triggers.clear() }
+    (world, id)
+}
+
+priv fn order(id: u16, int0: i32 = 0, override: bool = false) -> Action {
+    Action { id, int0, flags: if override { ACF_OVERRIDE } else { 0 } }
+}
+
+/// QueueOf of WorldVectors.h: the running action in brackets, then the others.
+priv fn queue_text(world: World, who: ScriptableRef) -> str {
+    let .Some(c) = world.core(who) else { return "gone" }
+    let parts: Vec<str> = []
+    if c.current.action is .Some(running) { parts.push("[${running.id}]") }
+    for action in c.actions { parts.push("${action.id}") }
+    list_or_dash(parts, ",")
+}
+
+/// Triggers of WorldVectors.h.
+fn triggers_text(world: World, who: ScriptableRef, base: u32 = 10000) -> str {
+    let .Some(c) = world.core(who) else { return "gone" }
+    list_or_dash(["${hex_text(t.id.to_u32())}(${number_text(t.parameter1, base)},${t.parameter2})" for t in c.triggers], ",")
+}
+
+/// IdOrNumber of WorldVectors.h.
+fn number_text(number: u32, base: u32 = 10000) -> str { if number > 10000 { id_text(number, base) } else { "$number" } }
+
+/// GameWorld of WorldVectors.h.
+fn explored_demo(seed: u64) -> (World, AreaId) needs { Creatures, GuiRules, Effects, std.Log, gemrb.res.Resources } fails { AreaError, NotFound } {
+    let world = new_world(seed)
+    let area = demo_area(mut world, "ar0100")?
+    world.areas[0].fill_explored(true)
+    // C++ forces an update with the trigger that each new object has
+    for entry in mut world.areas {
+        entry.core.flags |= IF_FORCEUPDATE
+        for door in mut entry.doors { door.core.flags |= IF_FORCEUPDATE }
+        for box in mut entry.containers { box.core.flags |= IF_FORCEUPDATE }
+        for part in mut entry.regions { part.core.flags |= IF_FORCEUPDATE }
+    }
+    (world, area)
+}
+
+fn put_walker(mut world: World, area: AreaId, kind: Creature, place: gemrb.geom.Point) -> ActorId fails { NotFound } {
+    let id = put_stand_in(mut world, area, kind, place)?
+    let _ = world.modify_actor(id) { mut a =>
+        a.core.flags |= IF_INITIALIZED | IF_GOTAREA | IF_FORCEUPDATE
+        a.core.flags &= ~IF_USEDSAVE
+        let rate: u32 = if kind == .Protagon { 10 } else { 5 }
+        a.base[gemrb.ie.IE_MOVEMENTRATE.to_u64()] = rate
+        a.modified[gemrb.ie.IE_MOVEMENTRATE.to_u64()] = rate
+        a.figure.walk_scale = (1500 / rate).to_i32()
+    }
+    id
+}
+
+/// How many numbers came from the seed since `before`, which goes on to now.
+fn draws(mut before: gemrb.rng.Rng, now: gemrb.rng.Rng) -> u64 {
+    let after = now.clone()
+    let wanted = after.next()
+    for count in 0u64..10000 {
+        let old = before.clone()
+        if before.next() == wanted {
+            before = old
+            return count
+        }
+    }
+    10000
+}
+
+test "T582 queues of actions" {
+    provide { std.sys.Host, Orders } {
+        gemrb.testkit.world.with_demo_game() { mut _world, files =>
+            provide { gemrb.res.Live(files), std.Log.Null, Effects.Off, GuiRules.Off, Creatures.Files } {
+                let (world, area) = explored_demo(1)?
+                let id = put_walker(mut world, area, .Protagon, at(600, 900))?
+                let actor: ScriptableRef = .Actor(id)
+                let box_id = world.areas[0].containers[0].core.id
+                let box: ScriptableRef = .Container(ContainerId { area, id: box_id })
+                world.rng = gemrb.rng.Rng.new(582)
+                let before = world.rng.clone()
+                let v = gemrb.testkit.Vectors.new(60)
+                let inputs = gemrb.testkit.Inputs.new(582)
+                for n in 0..400 {
+                    let of_box = inputs.pick(0, 3) == 0
+                    let who = if of_box { box } else { actor }
+                    let kind = inputs.pick(0, 9)
+                    if kind < 5 {
+                        let action_id = [WAIT, SMALL_WAIT, MOVE_TO_POINT, WAIT][inputs.pick(0, 3).to_u64()]
+                        if of_box && action_id == MOVE_TO_POINT { action_id = WAIT }
+                        let action = order(action_id, inputs.pick(0, 3))
+                        let x = inputs.pick(-60, 60)
+                        let y = inputs.pick(-60, 60)
+                        action.point = at(600 + x, 900 + y)
+                        if inputs.pick(0, 1) != 0 { action.flags |= ACF_OVERRIDE }
+                        if kind == 4 { world.add_action_in_front(who, action) } else { world.add_action(who, action.clone()) }
+                    } else if kind < 7 {
+                        let kept = ALL_KEPT[inputs.pick(0, 4).to_u64()]
+                        // D831: C++ keeps all actions behind the first one of an override, so they go back into the queue
+                        let behind: Vec<Action> = []
+                        if kept == .Overrides {
+                            let .Some(c) = world.core(who) else { fail NotFound {} }
+                            for action in c.actions { if !behind.is_empty() || action.flags & ACF_OVERRIDE != 0 { behind.push(action.clone()) } }
+                        }
+                        if kind == 5 { world.clear_actions(who, kept) } else { world.stop(who, kept) }
+                        if kept == .Overrides { assert world.modify_core(who) { mut c => c.actions = behind.clone() } }
+                    } else if kind == 7 {
+                        assert world.modify_core(who) { mut c => c.current.interruptible = !c.current.interruptible }
+                    } else if kind == 8 {
+                        assert world.modify_core(who) { mut c => c.flags ^= IF_NOINT }
+                    } else {
+                        start_fade(mut world, inputs.pick(1, 10).to_u64())
+                    }
+                    for _ in 0..inputs.pick(1, 4) {
+                        world.game.time += 1
+                        world.game.core.ticks += 1
+                        world.process_actions(actor)
+                        world.process_actions(box)
+                        world.advance_actor(id, world.game.core.ticks)
+                        if world.game.timer.to_black_counter > 0 { world.game.timer.to_black_counter -= 1 }
+                    }
+                    let text = ""
+                    for object in [actor, box] {
+                        let .Some(c) = world.core(object) else { fail NotFound {} }
+                        text.push(" ${queue_text(world, object)} ${c.current.state} ${c.current.ticks} ${c.wait} ${bit(c.current.interruptible)} ${hex_text(c.flags)} ${point_text(c.position)}")
+                    }
+                    v.line("$n ${id_text(if of_box { box_id } else { id.id })} $kind$text draws ${draws(mut before, world.rng)}")
+                }
+                v.assert_equal("world.txt", "queues of actions")?
+            }
+        }?
+    }
+}
+
+test "T582 clearing the queue" {
+    provide { std.sys.Host, std.Log.Null, Orders } {
+        let (world, id) = world_with_actor(rules_where()?)?
+        let who: ScriptableRef = .Actor(id)
+        // D831: C++ keeps all actions behind the first one of an override
+        let lines: Vec<str> = []
+        for own in 0u16..3 {
+            for i in 0u16..3 { world.add_action(who, order(WAIT + i, 1, i == own)) }
+            lines.push("before ${queue_text(world, who)}")
+            world.clear_actions(who, .Overrides)
+            lines.push("after ${queue_text(world, who)}")
+            world.clear_actions(who)
+        }
+        assert lines == ["before 63,64,65", "after 63", "before 63,64,65", "after 64", "before 63,64,65", "after 65"]
+        assert gemrb.testkit.section_lines("known_differences_world.txt", "clearing actions but not those of others (D831)")? == [
+            "before 63,64,65", "after 63,64,65", "before 63,64,65", "after 64,65", "before 63,64,65", "after 65",
+        ]
+        // the same loop with the flag of the kind of action
+        for own in 0u64..3 {
+            for i in 0u64..3 { world.add_action(who, order(if i == own { OF_DIALOG } else { AT_ONCE }, 0, true)) }
+            world.clear_actions(who, .DialogOverrides)
+            assert queue_text(world, who) == "207"
+            world.clear_actions(who)
+        }
+        for kept in [KeptActions.None, .Uninterruptible, .Projectile] {
+            for action in [OF_DIALOG, AT_ONCE] { world.add_action(who, order(action, 0, true)) }
+            world.clear_actions(who, kept)
+            assert queue_text(world, who) == "-"
+        }
+
+        // the running action: what it is, what may keep it, and if it is kept
+        for (running, override, interruptible, flags, kept, stays) in [
+            (FOREVER, true, true, 0u32, KeptActions.Overrides, true), (FOREVER, false, true, 0u32, .Overrides, false),
+            (OF_DIALOG, false, true, 0u32, .DialogOverrides, true), (FOREVER, true, true, 0u32, .DialogOverrides, false),
+            (FOREVER, false, false, 0u32, .Uninterruptible, true), (FOREVER, false, true, IF_NOINT, .Uninterruptible, true),
+            (FOREVER, false, true, 0u32, .Uninterruptible, false), (FOREVER, true, false, IF_NOINT, .None, false),
+            (FOREVER, true, false, IF_NOINT, .Projectile, false),
+        ] {
+            world.add_action(who, order(running, 0, override))
+            world.process_actions(who)
+            world.add_action(who, order(AT_ONCE))
+            assert world.modify_actor(id) { mut a =>
+                a.core.current.interruptible = interruptible
+                a.core.flags |= flags
+                a.core.wait = 9
+                a.core.last.target = 7
+                a.core.last.target_persistent = 7
+                a.core.last.target_position = at(7, 7)
+                a.core.last.spell_target = 7
+                a.attack_projectile = .Some(Projectile {})
+            }
+            world.clear_actions(who, kept)
+            assert queue_text(world, who) == (if stays { "[$running]" } else { "-" })
+            let .Some(a) = world.actor(id) else { fail NotFound {} }
+            // what belongs to the action stays with it
+            let left: u32 = if stays { 7 } else { 0 }
+            assert a.core.wait == (if stays { 9 } else { 0 }) && a.core.last.target == left && a.core.last.spell_target == left
+            assert a.core.last.target_position == (if stays { at(7, 7) } else { at(-1, -1) }) && a.core.last.target_persistent == 7
+            assert a.attack_projectile.is_some() == (stays || kept == .Projectile)
+            assert a.core.flags & IF_NOINT == (if stays { flags } else { 0 })
+            world.clear_actions(who)
+        }
+
+        // all others cannot be interrupted afterwards
+        let area: ScriptableRef = .Area(AreaId { id: world.areas[0].core.id })
+        assert world.modify_core(area) { mut c => c.flags = 0 }
+        world.clear_actions(area)
+        assert world.areas[0].core.flags == IF_NOINT
+
+        // in PST an action that clears the queue only ends itself
+        for (key, left) in [("PSTStateFlags", "200"), ("StartActive", "-")] {
+            let (pst, actor) = world_with_actor(rules_where(key)?)?
+            assert pst.modify_core(.Actor(actor)) { mut c =>
+                c.current.action = .Some(order(133))
+                c.actions = [order(AT_ONCE)]
+            }
+            pst.clear_actions(.Actor(actor))
+            assert queue_text(pst, .Actor(actor)) == left
+        }
+    }
+}
+
+test "T582 actions of one tick" {
+    provide { std.sys.Host, std.Log.Null, Orders } {
+        let (world, id) = world_with_actor(rules_where()?)?
+        let who: ScriptableRef = .Actor(id)
+        // all that end at once, up to the one that blocks
+        for action in [order(AT_ONCE, 1), order(AT_ONCE, 2), order(FOREVER, 3), order(AT_ONCE, 4)] { world.add_action(who, action.clone()) }
+        world.add_action_in_front(who, order(AT_ONCE, 5))
+        assert Told.taken() == []
+        for ticks in 0u32..3 {
+            world.process_actions(who)
+            let .Some(c) = world.core(who) else { fail NotFound {} }
+            assert queue_text(world, who) == "[201],200" && c.current.ticks == ticks
+        }
+        assert Told.taken() == ["200 5", "200 1", "200 2", "201 3", "201 3", "201 3"]
+        world.clear_actions(who)
+
+        // the wait of an action holds back the next one, not the clock
+        for action in [order(REST), order(AT_ONCE)] { world.add_action(who, action.clone()) }
+        let calls: Vec<u64> = []
+        for _ in 0..4 {
+            world.process_actions(who)
+            calls.push(Told.taken().len())
+        }
+        assert calls == [1, 0, 0, 1]
+
+        // only one action for each tick of a fade
+        for action in [order(FADE, 9), order(AT_ONCE), order(AT_ONCE)] { world.add_action(who, action.clone()) }
+        for left in ["200,200", "200", "-"] {
+            world.process_actions(who)
+            assert queue_text(world, who) == left
+        }
+        world.game.timer.to_black_counter = 0
+        world.game.timer.from_black_max = 5
+        for _ in 0..2 { world.add_action(who, order(AT_ONCE)) }
+        world.process_actions(who)
+        assert queue_text(world, who) == "200"
+    }
+}
+
+test "T582 the queue waits for a walk whose action has ended" {
+    provide { std.sys.Host, std.Log.Null, Orders } {
+        let world = World.new(rules_where()?, 582)
+        let area = open_area(mut world)
+        let id = put_walker(mut world, area, .Protagon, at(400, 400))?
+        let who: ScriptableRef = .Actor(id)
+        let start = order(SETS_OFF)
+        start.point = at(500, 400)
+        for action in [start, order(AT_ONCE)] { world.add_action(who, action.clone()) }
+        world.process_actions(who)
+        assert world.actor(id) is .Some(a) && a.is_in_move()
+        assert Told.taken() == ["208 0"] && queue_text(world, who) == "200"
+    }
+}
+
+test "T582 instant actions" {
+    provide { std.sys.Host, std.Log.Null, Orders } {
+        for key in ["StartActive", "3EdRules"] {
+            let (world, id) = world_with_actor(rules_where(key)?)?
+            let who: ScriptableRef = .Actor(id)
+            assert world.modify_core(who) { mut c =>
+                c.flags = IF_IDLE
+                c.script_level = 3
+            }
+            world.add_action_in_front(who, order(AT_ONCE))
+            assert world.core(who) is .Some(c) && c.flags == IF_IDLE | IF_ACTIVE
+            world.clear_actions(who)
+            world.add_action(who, order(INSTANT, 1))
+            assert Told.taken() == ["204 1"] && queue_text(world, who) == "-"
+            assert world.core(who) is .Some(d) && d.flags == (if world.rules.has(gemrb.ie.GFFlags.START_ACTIVE) { IF_ACTIVE } else { IF_IDLE | IF_ACTIVE })
+
+            // others run first, but in IWD2 not those that come from an override
+            world.add_action(who, order(AT_ONCE))
+            world.add_action(who, order(INSTANT))
+            assert Told.taken() == [] && queue_text(world, who) == "200,204"
+            world.clear_actions(who)
+            world.add_action(who, Action { id: AT_ONCE, objects: [.Some(ObjectSelector {}), .None, .None] })
+            world.add_action(who, order(INSTANT))
+            assert queue_text(world, who) == (if world.rules.has(gemrb.ie.GFFlags.RULES_3ED) { "200" } else { "200,204" })
+            world.clear_actions(who)
+            world.add_action(who, order(FOREVER))
+            world.process_actions(who)
+            world.add_action(who, order(INSTANT))
+            assert queue_text(world, who) == "[201],204"
+            world.clear_actions(who)
+
+            // dialogs have their own
+            world.add_action(who, order(DIALOG_INSTANT))
+            assert queue_text(world, who) == "205"
+            world.clear_actions(who)
+            world.control.dialog_flags = DF_IN_DIALOG
+            let _ = Told.taken()
+            world.add_action(who, order(DIALOG_INSTANT))
+            world.add_action(who, order(INSTANT))
+            assert Told.taken() == ["205 0"] && queue_text(world, who) == "204"
+            world.control.dialog_flags = 0
+            world.clear_actions(who)
+
+            // without an area nothing is instant
+            world.move_actor(id, .None)?
+            world.add_action(who, order(INSTANT))
+            world.add_action(who, order(TELLS_LEVEL, 9))
+            assert queue_text(world, who) == "204,206"
+            assert world.core(who) is .Some(e) && e.actions[1].int0 == 3
+        }
+    }
+}
+
+/// All ticks of WorldVectors.h, without or with START_ACTIVE.
+priv fn script_ticks(files: gemrb.res.Manager, start_active: bool) needs { GuiRules, Effects, std.sys.Env, std.sys.Fs, std.Log, std.test.Asserts, Scripts } fails {
+    std.sys.IoError
+    std.Malformed
+    AreaError
+    NotFound
+} {
+    let (world, area) = provide { gemrb.res.Live(files), Creatures.Files } { explored_demo(1)? }
+    world.rules = rules_where(if start_active { "StartActive" } else { "" })?
+    world.control.viewport = gemrb.geom.Region.new(0, 0, 800, 600)
+    // C++ also tells a door that it was closed when it loads the area, with nobody as the one who did it.
+    world.areas[0].doors[0].core.triggers.push(TriggerEntry { id: 0x9e })
+    let actors: Vec<ActorId> = []
+    for i in 0..10 {
+        let far = i == 4 || i == 5
+        let id = put_walker(mut world, area, .Protagon, if far { at(1300, 900) } else { at(200 + 30 * i.to_i32(), 300) })?
+        actors.push(id)
+        let allegiance = if i == 2 { gemrb.ie.EA_ENEMY } else if i >= 3 && i <= 5 { gemrb.ie.EA_NEUTRAL } else { gemrb.ie.EA_PC }
+        assert world.modify_actor(id) { mut a =>
+            a.modified[gemrb.ie.IE_EA.to_u64()] = allegiance
+            if i == 5 { a.modified[gemrb.ie.IE_MC_FLAGS.to_u64()] = gemrb.ie.MC_IGNORE_INHIBIT_AI }
+            if i == 6 { a.modified[gemrb.ie.IE_STATE_ID.to_u64()] = gemrb.ie.STATE_CHARMED }
+            if i == 7 { a.core.flags |= IF_REALLYDIED | IF_JUSTDIED }
+        }
+    }
+    let map = world.areas[0]
+    let objects: Vec<(ScriptableRef, i32)> = [
+        (.Area(area), 6), (.Door(DoorId { area, id: map.doors[0].core.id }), 4), (.Container(ContainerId { area, id: map.containers[0].core.id }), 5),
+        (.Region(RegionId { area, id: map.regions[0].core.id }), 2),
+    ]
+    for id in actors { objects.push((.Actor(id), 0)) }
+    let v = gemrb.testkit.Vectors.new(100)
+    v.line("view ${region_text(world.control.viewport)}")
+    for (who, kind) in objects {
+        let .Some(c) = world.core(who) else { fail NotFound {} }
+        v.line("object ${object_text(who, c.id)} type $kind flags ${hex_text(c.flags)} ticks ${c.ticks} triggers ${triggers_text(world, who)}")
+    }
+    world.rng = gemrb.rng.Rng.new(583)
+    let before = world.rng.clone()
+    for tick in 0..64 {
+        if tick == 20 { assert world.modify_core(.Actor(actors[9])) { mut c => c.flags |= IF_FORCEUPDATE } }
+        if tick == 30 { world.add_trigger(.Actor(actors[0]), TriggerEntry { id: 0x2f, parameter1: actors[1].id, parameter2: 3 }) }
+        if tick % 5 == 0 { world.add_action(.Actor(actors[8]), order(WAIT, 1)) }
+        for (who, _) in objects {
+            let .Some(old) = world.core(who) else { fail NotFound {} }
+            let counters = (old.script_ticks, old.idle_ticks, old.trigger_countdown)
+            world.update_scriptable(who)
+            let .Some(c) = world.core(who) else { fail NotFound {} }
+            if counters != (c.script_ticks, c.idle_ticks, c.trigger_countdown) {
+                v.line("$tick ${object_text(who, c.id)} ${c.ticks} ${c.script_ticks} ${c.idle_ticks} ${c.trigger_countdown} ${c.triggers.len()} ${hex_text(c.flags)}")
+            }
+        }
+        world.game.time += 1
+        v.line("$tick draws ${draws(mut before, world.rng)}")
+    }
+    v.assert_equal("world.txt", if start_active { "ticks of scripts with START_ACTIVE" } else { "ticks of scripts" })?
+}
+
+priv fn object_text(who: ScriptableRef, id: u32) -> str { if who is .Area(_) { "map" } else { id_text(id) } }
+
+test "T583 ticks of scripts" {
+    provide { std.sys.Host, Orders } {
+        gemrb.testkit.world.with_demo_game() { mut _world, files =>
+            provide { std.Log.Null, Effects.Off, GuiRules.Off } { for start_active in [false, true] { script_ticks(files, start_active)? } }
+        }?
+    }
+}
+
+/// Goes on to the next tick at which the object may run its scripts, and tells which ones ran.
+priv fn next_run(mut world: World, who: ScriptableRef) -> Vec<str> needs { Scripts, Told } {
+    let _ = world.modify_core(who) { mut c => c.ticks = 16 + c.id % 16 - 1 }
+    let _ = Told.taken()
+    world.update_scriptable(who)
+    // actions have no "true" or "false"
+    [text.clone() for text in Told.taken() if text.ends_with("e")]
+}
+
+test "T583 which scripts of an object run" {
+    provide { std.sys.Host, std.Log.Null, Orders } {
+        for (names, party, runs, level, triggers) in [
+            (",NONE,GOES,GOES,ENDS,NEVER", false, "1 NONE false,2 GOES false,3 GOES true,4 ENDS true", 4i32, 0u64),
+            ("NONE,,NONE", false, "0 NONE false,2 NONE false", 8i32, 1u64),
+            // a script that stops the others without a change leaves the triggers
+            ("NONE,STOPS,NEVER", false, "0 NONE false,1 STOPS false", 1i32, 1u64),
+            ("GOES,STOPS,NEVER", false, "0 GOES false,1 STOPS true", 1i32, 0u64),
+            // of a party without AI only the first one runs
+            ("GOES,NEVER", true, "0 GOES false", 1i32, 0u64),
+        ] {
+            let (world, id) = world_with_actor(rules_where()?)?
+            world.add_trigger(.Actor(id), TriggerEntry { id: 1 })
+            let list = names.split(",")
+            assert world.modify_actor(id) { mut a =>
+                for i in 0..list.len() { a.core.scripts[i] = resource(list[i]) }
+                if party { a.party_slot = 1 }
+            }
+            assert std.text.join(next_run(mut world, .Actor(id)), ",") == runs
+            let .Some(c) = world.core(.Actor(id)) else { fail NotFound {} }
+            assert c.script_level == level && c.triggers.len() == triggers
+            world.game.control_status = CS_PARTY_AI
+            if party { assert next_run(mut world, .Actor(id)) == ["0 GOES false", "1 NEVER true"] }
+        }
+    }
+}
+
+@derive(Copy, Eq, Show)
+enum Hindrance {
+    Nothing, Cutscene, NoInterrupt, NoInterruptBusy, Uninterruptible, Override, Hold, Summon, Unselectable, UnselectableButRuns, AfterDialog, Talks, OthersTalk, TalksButRuns
+}
+
+test "T583 what keeps scripts from running" {
+    provide { std.sys.Host, std.Log.Null, Orders } {
+        for old in [false, true] {
+            // for an actor, for the area and for a trap, the last two also with CUTSCENE_AREASCRIPTS
+            for (hindrance, actor_runs, area_runs, trap_runs) in [
+                (Hindrance.Nothing, true, true, true), (.Cutscene, false, old, old), (.NoInterrupt, true, true, true), (.NoInterruptBusy, false, false, false),
+                (.Uninterruptible, false, false, false), (.Override, false, false, false), (.Hold, false, true, true), (.Summon, false, true, true),
+                (.Unselectable, false, false, false), (.UnselectableButRuns, true, true, true), (.AfterDialog, true, old, true), (.Talks, false, false, false),
+                (.OthersTalk, true, true, true), (.TalksButRuns, true, false, false),
+            ] {
+                let (world, id) = world_with_actor(rules_where(if old { "CutsceneAreascripts" } else { "" })?)?
+                let area = AreaId { id: world.areas[0].core.id }
+                let trap = world.add_region(area, variable("trap"))?
+                for (who, runs) in [(ScriptableRef.Actor(id), actor_runs), (.Area(area), area_runs), (.Region(trap), trap_runs)] {
+                    let .Some(found) = world.core(who) else { fail NotFound {} }
+                    let number = found.id
+                    assert world.modify_core(who) { mut c =>
+                        c.scripts[0] = resource("NONE")
+                        c.flags = IF_FORCEUPDATE
+                        match hindrance {
+                            .NoInterrupt => c.flags |= IF_NOINT,
+                            .NoInterruptBusy => {
+                                c.flags |= IF_NOINT
+                                c.actions.push(order(FOREVER))
+                            }
+                            .Uninterruptible => {
+                                c.current.action = .Some(order(FOREVER))
+                                c.current.interruptible = false
+                            }
+                            .Override => c.current.action = .Some(order(FOREVER, 0, true)),
+                            .Unselectable => c.unselectable_ticks = 5,
+                            .UnselectableButRuns => {
+                                c.unselectable_ticks = 5
+                                c.unselectable_kind = 1
+                            }
+                            _ => {}
+                        }
+                    }
+                    assert world.modify_actor(id) { mut a =>
+                        if hindrance == .Hold { a.modified[gemrb.ie.IE_CASTERHOLD.to_u64()] = 1 }
+                        if hindrance == .Summon { a.modified[gemrb.ie.IE_SUMMONDISABLE.to_u64()] = 1 }
+                        if hindrance == .TalksButRuns { a.modified[gemrb.ie.IE_IGNOREDIALOGPAUSE.to_u64()] = 1 }
+                    }
+                    if hindrance == .Cutscene { world.control.screen_flags = SCREEN_CUTSCENE }
+                    if hindrance == .AfterDialog { world.control.dialog_flags = DF_POSTPONE_SCRIPTS }
+                    if hindrance == .Talks || hindrance == .OthersTalk || hindrance == .TalksButRuns {
+                        world.control.dialog_flags = DF_IN_DIALOG
+                        world.control.talking = [if hindrance == .OthersTalk { 1 } else { number }]
+                    }
+                    if next_run(mut world, who).is_empty() == runs { std.test.fail_msg("$hindrance $who ${if old { "CutsceneAreascripts" } else { "" }}") }
+                }
+            }
+        }
+        // only traps, not other regions, go on in a cutscene
+        let (world, _) = world_with_actor(rules_where("CutsceneAreascripts")?)?
+        let info = world.add_region(AreaId { id: world.areas[0].core.id }, variable("info"))?
+        world.areas[0].regions[0].kind = .Info
+        assert world.modify_core(.Region(info)) { mut c => c.scripts[0] = resource("NONE") }
+        assert next_run(mut world, .Region(info)).len() == 1
+        world.control.screen_flags = SCREEN_CUTSCENE
+        assert next_run(mut world, .Region(info)) == []
+    }
+}
+
+test "T583 seen, charmed, busy and dead actors" {
+    provide { std.sys.Host, Orders } {
+        gemrb.testkit.world.with_demo_game() { mut _world, files =>
+            provide { gemrb.res.Live(files), std.Log.Null, Effects.Off, GuiRules.Off, Creatures.Files } {
+                // The actors of the vectors were never drawn, so their box is empty and nobody sees them.
+                let view = gemrb.geom.Region.new(0, 0, 800, 600)
+                let seen = gemrb.geom.Region.new(290, 280, 20, 40)
+                let unseen = gemrb.geom.Region.new(1290, 880, 20, 40)
+                for (allegiance, box, explored, forced, start_active, runs) in [
+                    (gemrb.ie.EA_NEUTRAL, seen, true, false, false, true), (gemrb.ie.EA_NEUTRAL, unseen, true, false, false, false),
+                    (gemrb.ie.EA_NEUTRAL, seen, false, false, false, false), (gemrb.ie.EA_NEUTRAL, unseen, false, true, false, true),
+                    (gemrb.ie.EA_NEUTRAL, unseen, false, false, true, true), (gemrb.ie.EA_ENEMY, unseen, false, false, false, true),
+                    (gemrb.ie.EA_CONTROLLABLE, unseen, false, false, false, true),
+                ] {
+                    let (world, area) = explored_demo(583)?
+                    world.rules = rules_where(if start_active { "StartActive" } else { "" })?
+                    world.control.viewport = view
+                    world.areas[0].fill_explored(explored)
+                    let id = put_creature(mut world, area, .Protagon, at(300, 300))?
+                    assert world.modify_actor(id) { mut a =>
+                        a.core.scripts[0] = resource("NONE")
+                        a.figure.bounds = box
+                        a.modified[gemrb.ie.IE_EA.to_u64()] = allegiance
+                        if forced { a.modified[gemrb.ie.IE_ENABLEOFFSCREENAI.to_u64()] = 1 }
+                    }
+                    if next_run(mut world, .Actor(id)).is_empty() == runs { std.test.fail_msg("allegiance $allegiance ${region_text(box)} explored $explored forced $forced $start_active") }
+                }
+
+                // Who is busy runs at each 17th chance, but at each one in view.
+                for (place, explored, charmed, busy, pause) in [
+                    (at(300, 300), true, false, true, 0i32), (at(300, 300), false, false, true, 16i32), (at(1300, 900), true, false, true, 16i32),
+                    (at(1300, 900), true, false, false, 0i32), (at(300, 300), true, true, false, 5i32),
+                ] {
+                    let (world, area) = explored_demo(583)?
+                    world.control.viewport = view
+                    world.areas[0].fill_explored(explored)
+                    let id = put_creature(mut world, area, .Protagon, place)?
+                    assert world.modify_actor(id) { mut a =>
+                        a.core.scripts[0] = resource("NONE")
+                        a.core.triggers.clear()
+                        a.core.flags &= ~IF_FORCEUPDATE
+                        a.figure.bounds = gemrb.geom.Region.new(place.x - 10, place.y - 20, 20, 40)
+                        if charmed { a.modified[gemrb.ie.IE_STATE_ID.to_u64()] = gemrb.ie.STATE_CHARMED }
+                        if busy { a.core.current.action = .Some(order(FOREVER)) }
+                    }
+                    for _ in 0..2 {
+                        let waited = 0i32
+                        while next_run(mut world, .Actor(id)).is_empty() && waited < 40 { waited += 1 }
+                        if waited != pause { std.test.fail_msg("${point_text(place)} explored $explored charmed $charmed busy $busy: waited $waited, not $pause") }
+                    }
+                }
+
+                let (world, area) = explored_demo(583)?
+                let id = put_creature(mut world, area, .Protagon, at(300, 300))?
+                assert world.modify_core(.Actor(id)) { mut c =>
+                    c.scripts[0] = resource("NONE")
+                    c.flags |= IF_REALLYDIED | IF_JUSTDIED
+                }
+                assert next_run(mut world, .Actor(id)).len() == 1 && next_run(mut world, .Actor(id)).is_empty()
+            }
+        }?
+    }
+}
+
+test "T583 counters of a tick" {
+    provide { std.sys.Host, std.Log.Null, Orders } {
+        for slot in 0u8..2 {
+            let (world, id) = world_with_actor(rules_where()?)?
+            assert world.modify_actor(id) { mut a =>
+                a.party_slot = slot
+                a.core.aura_ticks = 1
+                a.core.unselectable_ticks = 2
+                a.core.unselectable_kind = 1
+                a.core.spell.interrupted = true
+            }
+            world.update_scriptable(.Actor(id))
+            assert world.core(.Actor(id)) is .Some(c) && c.ticks == 1 && c.adjusted_ticks == 1 && c.aura_ticks == 0 && !c.spell.interrupted
+            assert world.core(.Actor(id)) is .Some(d) && d.unselectable_ticks == 1 && d.unselectable_kind == 1 && world.game.selected == []
+            world.update_scriptable(.Actor(id))
+            assert world.core(.Actor(id)) is .Some(e) && e.aura_ticks == 0 && e.unselectable_ticks == 0 && e.unselectable_kind == 0
+            // members of the party are selected again
+            assert world.game.selected == (if slot == 0 { [] } else { [id] })
+            assert world.take_events() == (if slot == 0 { [] } else { [.Refresh(EF_PORTRAIT)] })
+        }
+    }
+}
+
+test "T583 who cannot be selected is not selected again" {
+    provide { std.sys.Host, std.Log.Null, Orders } {
+        for (stat, value, flags, is_selected) in [
+            (gemrb.ie.IE_HELD, 0u32, 0u32, true), (gemrb.ie.IE_HELD, 1, 0, false), (gemrb.ie.IE_STATE_ID, gemrb.ie.STATE_DEAD, 0, false),
+            (gemrb.ie.IE_HELD, 0, IF_REALLYDIED, false),
+        ] {
+            let (world, id) = world_with_actor(rules_where()?)?
+            assert world.modify_actor(id) { mut a =>
+                a.party_slot = 1
+                a.core.unselectable_ticks = 1
+                a.core.flags |= flags
+                a.modified[stat.to_u64()] = value
+            }
+            world.update_scriptable(.Actor(id))
+            assert world.game.selected == (if is_selected { [id] } else { [] })
+            assert world.actor(id) is .Some(a) && (a.motion.selected == 1) == is_selected
+            assert world.take_events() == [.Refresh(EF_PORTRAIT)]
+        }
+    }
+}
+
+test "T584 a trigger only for some of those who are near" {
+    let world = World.new(Rules.new(), 584)
+    let area = open_area(mut world)
+    let id = put_walker(mut world, area, .Protagon, at(400, 400))?
+    let enemy = put_walker(mut world, area, .Protagon, at(440, 400))?
+    let rabbit = put_walker(mut world, area, .Rabbit, at(400, 440))?
+    assert world.modify_actor(enemy) { mut a => a.modified[gemrb.ie.IE_EA.to_u64()] = gemrb.ie.EA_ENEMY }
+    let all = [ScriptableRef.Actor(id), .Actor(enemy), .Actor(rabbit), .Area(area)]
+    for (flags, wanted) in [
+        (0u32, [true, true, true, true]), (GA_NO_ENEMY, [true, false, true, true]), (GA_NO_ALLY, [false, true, true, true]),
+        (GA_NO_NEUTRAL | GA_NO_ENEMY, [true, false, false, true]),
+    ] {
+        for who in all { world.clear_triggers(who) }
+        world.send_trigger_to_all(.Actor(id), TriggerEntry { id: 0x2f, parameter1: id.id }, flags)
+        assert [world.matches_trigger(who, 0x2f, id.id) for who in all] == wanted
+    }
+}
+
+test "T584 triggers and timers" {
+    provide { std.sys.Host } {
+        gemrb.testkit.world.with_demo_game() { mut _world, files =>
+            provide { gemrb.res.Live(files), std.Log.Null, Effects.Off, GuiRules.Off, Creatures.Files } {
+                let (world, area) = explored_demo(584)?
+                let id = put_walker(mut world, area, .Protagon, at(600, 900))?
+                let near = put_walker(mut world, area, .Rabbit, at(620, 910))?
+                let far = put_walker(mut world, area, .Rabbit, at(1500, 100))?
+                let who: ScriptableRef = .Actor(id)
+                let v = gemrb.testkit.Vectors.new(60)
+                let inputs = gemrb.testkit.Inputs.new(584)
+                for n in 0..400 {
+                    let kind = inputs.pick(0, 7)
+                    match kind {
+                        0 | 1 => {
+                            let trigger = inputs.pick(1, 12).to_u16()
+                            let number = inputs.pick(0, 3).to_u32()
+                            let second = inputs.pick(0, 2).to_u32()
+                            let flags = inputs.pick(0, 3).to_u32()
+                            world.add_trigger(who, TriggerEntry { id: trigger, parameter1: if number == 3 { near.id } else { number }, parameter2: second, flags })
+                        }
+                        2 => world.clear_triggers(who),
+                        3 => world.send_trigger_to_all(who, TriggerEntry { id: 0x2f, parameter1: id.id }),
+                        4 => {
+                            let timer = inputs.pick(0, 3).to_u32()
+                            world.start_timer(who, timer, inputs.pick(0, 5).to_u32())
+                        }
+                        5 | 6 => world.game.time += inputs.pick(0, 40).to_u32(),
+                        _ => {
+                            let bits = inputs.pick(0, 0xffff).to_u32()
+                            let operation = inputs.pick(0, 4)
+                            assert world.modify_core(who) { mut c =>
+                                c.flags = match operation {
+                                    0 => bits,
+                                    1 => c.flags & bits,
+                                    2 => c.flags | bits,
+                                    3 => c.flags ^ bits,
+                                    _ => c.flags & ~bits,
+                                }
+                            }
+                        }
+                    }
+                    let .Some(c) = world.core(who) else { fail NotFound {} }
+                    let timers: Vec<str> = []
+                    for timer in 0u32..4 { if c.timers.get_cloned(timer) is .Some(end) { timers.push("$timer:$end") } }
+                    let counts = ""
+                    for other in [ScriptableRef.Actor(near), .Actor(far), .Area(area)] { if world.core(other) is .Some(o) { counts.push(" ${o.triggers.len()}") } }
+                    let trigger = inputs.pick(1, 12).to_u16()
+                    let number = inputs.pick(0, 3).to_u32()
+                    let flags = inputs.pick(0, 3).to_u32()
+                    let timer = inputs.pick(0, 3).to_u32()
+                    let first = if world.matching_trigger(who, trigger, flags) is .Some(t) { number_text(t.parameter1) } else { "-" }
+                    let before = "$n $kind ${triggers_text(world, who)}$counts ${list_or_dash(timers, ",")}"
+                    let matches = "${bit(world.matches_trigger(who, trigger))} ${bit(world.matches_trigger(who, trigger, number))} $first"
+                    let active = bit(world.timer_active(who, timer))
+                    let expired = bit(world.timer_expired(who, timer))
+                    let .Some(d) = world.core(who) else { fail NotFound {} }
+                    v.line("$before | $matches $active $expired ${if d.last.trigger == 0 { "-" } else { id_text(d.last.trigger) }} ${hex_text(d.flags)}")
+                }
+                v.assert_equal("world.txt", "triggers and timers")?
+            }
+        }?
+    }
+}
+
+// The demo has no svtriobj.ids, so the vectors never set the last trigger.
+test "T584 the object of the last trigger" {
+    provide { std.sys.Host, std.Log.Null } {
+        let rules = rules_where()?
+        rules.trigger_flags = Vec.filled(400, 0)
+        rules.trigger_flags[0x2f] = 2 // TF_SAVED
+        rules.trigger_flags[0x30] = 0xfffd
+        let (world, id) = world_with_actor(rules)?
+        for (trigger, number, last) in [(0x30u16, 5u32, 0u32), (0x2f, 777, 777), (0x30, 6, 777), (0x2f, 0, 0)] {
+            // nobody has the number 777, and still it is kept
+            world.add_trigger(.Actor(id), TriggerEntry { id: trigger, parameter1: number })
+            assert world.core(.Actor(id)) is .Some(c) && c.last.trigger == last
+        }
+    }
+}
+
+test "T584 the end of a timer" {
+    let (world, id) = world_with_actor(Rules.new())?
+    let who: ScriptableRef = .Actor(id)
+    world.start_timer(who, 7, 2)
+    assert !world.timer_active(who, 8) && !world.timer_expired(who, 8)
+    world.game.time = 29
+    assert world.timer_active(who, 7) && !world.timer_expired(who, 7)
+    // expired in its last tick, which is told once
+    world.game.time = 30
+    assert !world.timer_active(who, 7) && world.timer_expired(who, 7) && !world.timer_expired(who, 7)
+}

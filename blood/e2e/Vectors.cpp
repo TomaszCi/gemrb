@@ -2019,11 +2019,13 @@ static void KnownTables()
 #include "FormatVectors.h"
 #include "HostVectors.h"
 #include "MovieVectors.h"
+#include "WorldVectors.h"
 
 int main(int argc, char** argv)
 {
-	if (argc != 2) {
-		fprintf(stderr, "usage: %s <output directory>\n", argv[0]);
+	const std::string part = argc == 3 ? argv[2] : "";
+	if (argc < 2 || argc > 3 || (argc == 3 && part != "world" && part != "others")) {
+		fprintf(stderr, "usage: %s <output directory> [world|others]\n", argv[0]);
 		return 1;
 	}
 	outDir = argv[1];
@@ -2031,6 +2033,16 @@ int main(int argc, char** argv)
 	setenv("SDL_VIDEODRIVER", "dummy", 1);
 	setenv("SDL_RENDER_DRIVER", "software", 1);
 	setlocale(LC_ALL, "C.utf8");
+	// before the others, as they leave an engine behind that has lost its files
+	if (part != "others") {
+		InChild([] {
+			slotsWait = true;
+			LiveGameTest::SetUpTestSuite();
+			actor = gamedata->GetCreature(ResRef("protagon"));
+			WorldVectors();
+		});
+	}
+	if (part == "world") _Exit(0);
 	Random();
 	GeometryVectors();
 	{

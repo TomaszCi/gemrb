@@ -1,0 +1,612 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+/// The animations of scripts and spells, from VVC and BAM files.
+namespace gemrb.world
+
+pub const P_NOTINITED: i32 = -1
+pub const P_ONSET: i32 = 0
+pub const P_HOLD: i32 = 1
+pub const P_RELEASE: i32 = 2
+
+// bits of `transparency`
+pub const IE_VVC_TRANSPARENT: u32 = 2
+pub const IE_VVC_BLENDED: u32 = 8
+pub const IE_VVC_MIRRORX: u32 = 0x10
+pub const IE_VVC_MIRRORY: u32 = 0x20
+pub const IE_VVC_NOCOVER_2: u32 = 0x400
+pub const IE_VVC_NO_TIMESTOP: u32 = 0x800
+pub const IE_VVC_NO_SEPIA: u32 = 0x1000
+pub const IE_VVC_TINT: u32 = 0x30000
+pub const IE_VVC_GREYSCALE: u32 = 0x80000
+pub const IE_VVC_SEPIA: u32 = 0x2000000
+
+// bits of `sequence_flags`
+pub const IE_VVC_LOOP: u32 = 1
+pub const IE_VVC_LIGHTSPOT: u32 = 2
+pub const IE_VVC_HEIGHT: u32 = 4
+pub const IE_VVC_BAM: u32 = 8
+pub const IE_VVC_NOCOVER: u32 = 0x40
+const IE_VVC_FREEZE: u32 = 0x80000000
+
+/// Of `orientation_flags`.
+const IE_VVC_FACE_FIXED: u32 = 8
+
+// BlitFlags, as in gemrb.host
+const BLIT_HALFTRANS: u32 = 2
+const BLIT_BLENDED: u32 = 8
+const BLIT_ONE_MINUS_DST: u32 = 0x80
+const BLIT_COLOR_MOD: u32 = 0x1000
+const BLIT_ALPHA_MOD: u32 = 0x2000
+const BLIT_MIRROR_X: u32 = 0x10000
+const BLIT_MIRROR_Y: u32 = 0x20000
+const BLIT_GREY: u32 = 0x80000
+const BLIT_SEPIA: u32 = 0x2000000
+const BLIT_STENCIL_MASK: u32 = 0x39800000
+
+const DEFAULT_RATE: u32 = 15
+const NO_END: u32 = 0xffffffff
+const DIRECTIONS: u64 = 16
+
+/// Of the offsets and the light of a VVC file. A box spans at most 5 of them, so it stays within i32.
+const MAX_LENGTH: i32 = 0x10000000
+
+/// The first of the 12 colors that a gradient replaces.
+const GRADIENT_START: u64 = 4
+const GRADIENT_SIZE: u64 = 12
+
+/// The round sprite of CreateLight.
+@derive(Copy, Eq, Show)
+pub struct CellLight { pub size: gemrb.geom.Size, pub intensity: u8 }
+
+/// The time in ms, the game time, IsFreezed and IsTimestopActive.
+@derive(Copy)
+pub struct CellClock {
+    /// Never goes back.
+    pub now: u64
+    pub time: u32
+    pub frozen: bool = false
+    pub time_stopped: bool = false
+}
+
+pub enum CellPicture { Frame(gemrb.image.Frame), Light(CellLight) }
+
+/// Something to draw. `flags` are BlitFlags, and without a palette the picture has its own.
+pub struct CellPart {
+    pub picture: CellPicture
+    pub image: gemrb.strings.ResRef
+    pub palette: Option<gemrb.image.Palette>
+    pub place: gemrb.geom.Point
+    pub flags: u32
+    pub tint: gemrb.image.Color
+}
+
+/// The 0, 1 and 2 of `gettwin`: `Second` is the second part of a pair, and `Pair` also makes a pair of two cycles.
+@derive(Copy, Eq, Show)
+pub enum BamCycles { All, Second, Pair }
+
+pub struct ScriptedAnimation {
+    /// What was asked for.
+    pub name: gemrb.strings.ResRef = gemrb.strings.ResRef.new("")
+    /// The BAM file.
+    pub image: gemrb.strings.ResRef = gemrb.strings.ResRef.new("")
+    priv pictures: Vec<gemrb.image.Animation> = []
+    /// Positions in `pictures` by phase and direction.
+    priv places: [Option<u64>; 48] = [.None; 48]
+    /// Instead of the one of the pictures.
+    pub palette: Option<gemrb.image.Palette> = .None
+    priv image_palette: Option<gemrb.image.Palette> = .None
+    /// By phase.
+    pub sounds: [gemrb.strings.ResRef; 3] = [gemrb.strings.ResRef.new(""); 3]
+    pub tint: gemrb.image.Color = gemrb.image.Color { r: 255, g: 255, b: 255, a: 255 }
+    pub fade: i32 = 0
+    pub transparency: u32 = 0
+    pub sequence_flags: u32 = 0
+    pub position: gemrb.geom.Point = gemrb.geom.Point.new(0, 0)
+    pub x_offset: i32 = 0
+    pub y_offset: i32 = 0
+    pub z_offset: i32 = 0
+    /// From the first shown step on.
+    pub light: Option<CellLight> = .None
+    priv planned_light: CellLight = CellLight { size: gemrb.geom.Size { w: 0, h: 0 }, intensity: 0 }
+    /// Frames per second.
+    pub frame_rate: u32 = DEFAULT_RATE
+    pub orientations: u32 = 0
+    pub orientation: gemrb.geom.Orientation = .S
+    pub orientation_flags: u32 = 0
+    /// A length, and from the first shown step on the game time of the end. 0xffffffff has no end.
+    pub duration: u32 = NO_END
+    pub delay: u32 = 0
+    pub phase: i32 = P_NOTINITED
+    pub sound_phase: i32 = P_NOTINITED
+    /// None or one: the second part of a pair, which is drawn first.
+    pub twin: Vec<ScriptedAnimation> = []
+    pub active: bool = true
+    pub effect_owned: bool = false
+    pub just_created: bool = true
+    priv start: u64 = 0
+    /// The number of the last sound, 0 for none.
+    priv sound: u32 = 0
+    priv sound_place: gemrb.geom.Point = gemrb.geom.Point.new(0, 0)
+}
+
+/// GetScriptedAnimation. A VVC file goes before a BAM file. `pair`: two cycles are the parts of a pair.
+pub fn World.load_scripted_animation(mut world: World, name: gemrb.strings.ResRef, pair: bool) -> Option<ScriptedAnimation> needs {
+    std.Log
+    gemrb.res.Resources
+} {
+    if name.is_empty() { return .None }
+    let found = gemrb.res.Resources.find(name_of(name), gemrb.res.ResType.Vvc.format(), true)
+    if move found is .Some(file) {
+        defer gemrb.res.Resource.close(move file)
+        let cell = world.read_vvc(file.reader())
+        cell.name = name
+        return .Some(cell)
+    }
+    let .Some(bam) = load_bam(name) else { return .None }
+    .Some(world.animate_bam(name, bam, if pair { .Pair } else { .All }))
+}
+
+/// `silent`: a missing file is not logged, but a damaged one is.
+fn load_bam(name: gemrb.strings.ResRef, silent: bool = false) -> Option<gemrb.image.Bam> needs { std.Log, gemrb.res.Resources } {
+    if name.is_empty() { return .None }
+    let found = gemrb.res.Resources.find(name_of(name), gemrb.res.ResType.Bam.format(), silent)
+    let .Some(file) = move found else { return .None }
+    defer gemrb.res.Resource.close(move file)
+    if (try gemrb.image.decode_bam(file.reader())) is .Ok(bam) { return .Some(bam) }
+    gemrb.log.error("World", "Cannot decode the animation ${file.name()}")
+    .None
+}
+
+/// A damaged file gives an animation without a phase, which ends at once.
+pub fn World.read_vvc(mut world: World, reader: gemrb.streams.Reader) -> ScriptedAnimation needs { std.Log, gemrb.res.Resources } {
+    let (cell, cycles) = parse_vvc(reader) catch {
+        gemrb.streams.OutOfBounds { .. } => {
+            gemrb.log.error("World", "Not a valid VVC file")
+            return ScriptedAnimation {}
+        }
+    }
+    if cell.sequence_flags & IE_VVC_BAM != 0 {
+        let .Some(bam) = load_bam(cell.image) else {
+            gemrb.log.error("World", "Cannot load the animation ${name_of(cell.image)}")
+            return cell
+        }
+        for direction in 0..DIRECTIONS {
+            for phase in 0u64..3 {
+                if cycles[phase] < 0 { continue }
+                let cycle = cell.vvc_cycle(bam, cycles[phase], direction)
+                let .Some(picture) = bam.cycle(cycle, cell.frame_rate.to_f32(), mut world.rng) else { continue }
+                picture.set_frame(0)
+                picture.mirror(cell.transparency & BLIT_MIRROR_X != 0, cell.transparency & BLIT_MIRROR_Y != 0)
+                picture.pausable = true
+                picture.once = phase != 1 || cell.sequence_flags & IE_VVC_LOOP == 0
+                cell.add_picture(phase * DIRECTIONS + direction, move picture)
+            }
+        }
+        cell.take_palette(bam)
+    }
+    cell.set_phase(P_ONSET, mut world.events)
+    world.translucent_shadows = (world.control.options.get_cloned("Translucent Shadows") ?? 0) != 0
+    cell
+}
+
+/// The animation without its pictures, and the cycles of its phases, negative for none.
+priv fn parse_vvc(reader: gemrb.streams.Reader) -> (ScriptedAnimation, [i32; 3]) fails { gemrb.streams.OutOfBounds } {
+    let r = reader
+    if !r.read(8)?.eq(b"VVC V1.0") { fail gemrb.streams.OutOfBounds {} }
+    let cell = ScriptedAnimation { image: gemrb.strings.ResRef.from_bytes(r.read(8)?) }
+    r.skip(8)?
+    cell.transparency = r.read_u32()?
+    r.skip(4)?
+    cell.sequence_flags = r.read_u32()?
+    r.skip(4)?
+    cell.x_offset = limited(r.read_i32()?)
+    cell.y_offset = limited(r.read_i32()?)
+    r.skip(4)?
+    let rate = r.read_u32()?
+    cell.frame_rate = if rate == 0 { DEFAULT_RATE } else { std.num.min(rate, 30) }
+    cell.orientations = r.read_u32()?
+    cell.orientation = gemrb.geom.Orientation.from_index(r.read_i32()?)
+    cell.orientation_flags = r.read_u32()?
+    r.skip(8)?
+    cell.z_offset = limited(r.read_i32()?)
+    let size = gemrb.geom.Size { w: limited(r.read_i32()?), h: limited(r.read_i32()?) }
+    cell.planned_light = CellLight { size, intensity: r.read_u32()?.to_u8() }
+    cell.duration = r.read_u32()?
+    r.skip(8)?
+    // the numbers of the cycles start at 1, and 0 is none
+    let onset = r.read_i32()?.wrapping_sub(1)
+    let hold = r.read_i32()?.wrapping_sub(1)
+    r.skip(8)?
+    cell.sounds[0] = gemrb.strings.ResRef.from_bytes(r.read(8)?)
+    cell.sounds[1] = gemrb.strings.ResRef.from_bytes(r.read(8)?)
+    r.skip(8)?
+    let release = r.read_i32()?.wrapping_sub(1)
+    cell.sounds[2] = gemrb.strings.ResRef.from_bytes(r.read(8)?)
+
+    if hold < 0 && release < 0 {
+        hold = std.num.max(onset, 0)
+        onset = -1
+    } else if release >= 0 {
+        // some files count from 0, such as SPBLDTOP.VVC of BG2
+        let missing = -std.num.min(std.num.min(onset, hold), 0).to_i64()
+        onset = (onset.to_i64() + missing).to_i32()
+        hold = (hold.to_i64() + missing).to_i32()
+        release = (release.to_i64() + missing).to_i32()
+    }
+    if cell.sounds[1].is_empty() && cell.sounds[2].is_empty() && cell.sequence_flags & IE_VVC_LOOP != 0 {
+        cell.sounds[1] = cell.sounds[0]
+        cell.sounds[0] = gemrb.strings.ResRef.new("")
+    }
+    (cell, [onset, hold, release])
+}
+
+/// Damaged files have lengths that would overflow in places and boxes.
+priv fn limited(length: i32) -> i32 { std.num.clamp(length, -MAX_LENGTH, MAX_LENGTH) }
+
+/// The cycle of PrepareAnimation. With 5 or 9 directions the number of the phase does not matter.
+priv fn ScriptedAnimation.vvc_cycle(cell: ScriptedAnimation, bam: gemrb.image.Bam, cycle: i32, direction: u64) -> u64 {
+    let facing = gemrb.geom.Orientation.from_index(direction.to_i32())
+    if cell.orientations == 16 || cell.orientation_flags & IE_VVC_FACE_FIXED != 0 {
+        if bam.cycle_count() > direction { return direction }
+    } else if cell.orientations == 5 {
+        return facing.cycle_of_five().to_u64()
+    } else if cell.orientations == 9 {
+        return facing.cycle_of_nine().to_u64()
+    }
+    // C++ keeps 16 bits
+    cycle.to_u16().to_u64()
+}
+
+/// LoadAnimationFactory: the number of cycles in the file tells what they are.
+pub fn World.animate_bam(mut world: World, name: gemrb.strings.ResRef, bam: gemrb.image.Bam, cycles: BamCycles) -> ScriptedAnimation needs {
+    std.Log
+    gemrb.res.Resources
+} {
+    let filled: u64 = 0
+    // some files have empty cycles, such as FIREL.BAM of IWD
+    while bam.cycle_size(filled) > 0 { filled += 1 }
+    if filled >= 16 { filled = 1 }
+    let is_pair = cycles == .Second || filled == 4 || filled == 6 || (cycles == .Pair && filled == 2)
+    // the phases, or the directions of the seven eyes of IWD2
+    let count = if is_pair {
+        // C++ writes behind its table if there are more
+        std.num.min(filled / 2, 3)
+    } else {
+        match filled { 2 | 3 | 8 => filled, 10 => 2, 15 => 3, _ => 1 }
+    }
+    let faces: u64 = if is_pair { 0 } else { match filled { 5 | 10 | 15 => 5, 9 => 9, _ => 0 } }
+
+    let cell = ScriptedAnimation { name, image: name, orientations: faces.to_u32(), sequence_flags: IE_VVC_BAM | IE_VVC_LOOP }
+    let rate = animation_rates(mut world.tables).get_cloned(name) ?? gemrb.image.DEFAULT_FPS
+    for i in 0..(if faces > 0 { count * DIRECTIONS } else { count }) {
+        let direction = i % DIRECTIONS
+        let facing = gemrb.geom.Orientation.from_index(direction.to_i32())
+        let (cycle, place) = if is_pair {
+            (2 * i + (if cycles == .Second { 1 } else { 0 }), i * DIRECTIONS)
+        } else if faces > 0 {
+            ((if faces == 5 { facing.cycle_of_five() } else { facing.cycle_of_nine() }).to_u64() + faces * (i / DIRECTIONS), i)
+        } else {
+            (i, if filled == 8 { i } else { i * DIRECTIONS })
+        }
+        let .Some(picture) = bam.cycle(cycle, rate, mut world.rng) else { continue }
+        picture.set_frame(0)
+        if faces > 0 && direction >= faces { picture.mirror(true, false) }
+        picture.pausable = true
+        cell.add_picture(place, move picture)
+    }
+    for onset in 0..DIRECTIONS {
+        let hold = onset + DIRECTIONS
+        if cell.places[hold].is_none() {
+            cell.places[hold] = cell.places[onset]
+            cell.places[onset] = .None
+        }
+        // these two play only once
+        for place in [onset, hold + DIRECTIONS] { if cell.places[place] is .Some(index) { cell.pictures[index].once = true } }
+    }
+    cell.take_palette(bam)
+    // the second part starts with the first one
+    if cycles == .Second { return cell }
+    if is_pair { cell.twin.push(world.animate_bam(name, bam, .Second)) }
+    cell.set_phase(P_ONSET, mut world.events)
+    cell
+}
+
+priv fn ScriptedAnimation.add_picture(mut cell: ScriptedAnimation, place: u64, move picture: gemrb.image.Animation) {
+    cell.places[place] = .Some(cell.pictures.len())
+    cell.pictures.push(move picture)
+}
+
+/// Keeps the palette of a picture that has a frame at its start. It is the same for all.
+priv fn ScriptedAnimation.take_palette(mut cell: ScriptedAnimation, bam: gemrb.image.Bam) {
+    for picture in cell.pictures {
+        let .Some(frame) = picture.frame(0) else { continue }
+        if bam.frame_at(frame.sprite.to_u64()) is .Some(sprite) && sprite.palette() is .Some(palette) { cell.image_palette = .Some(palette.to_owned()) }
+        return
+    }
+}
+
+/// UpdateDrawingState. True at the end.
+pub fn ScriptedAnimation.update(
+    mut cell: ScriptedAnimation, orientation: gemrb.geom.Orientation, clock: CellClock, mut sounds: PlayingSounds, mut events: Vec<WorldEvent>,
+) -> bool needs { std.Log } {
+    if cell.orientation_flags & IE_VVC_FACE_FIXED == 0 { cell.set_orientation(orientation) }
+    for twin in mut cell.twin { let _ = twin.update(orientation, clock, mut sounds, mut events) }
+    if cell.advance(clock, mut events) { return true }
+    if !cell.just_created { cell.update_sound(mut sounds, mut events) }
+    false
+}
+
+/// UpdatePhase. True at the end.
+priv fn ScriptedAnimation.advance(mut cell: ScriptedAnimation, clock: CellClock, mut events: Vec<WorldEvent>) -> bool needs { std.Log } {
+    if cell.just_created {
+        if cell.phase == P_NOTINITED {
+            gemrb.log.error("World", "The animation ${name_of(cell.name)} is not complete")
+            return true
+        }
+        if cell.wait(clock.now) { return false }
+        if cell.sequence_flags & IE_VVC_LIGHTSPOT != 0 { cell.light = .Some(cell.planned_light) }
+        if cell.duration != NO_END { cell.duration = cell.duration.wrapping_add(clock.time) }
+        cell.just_created = false
+    }
+
+    // its effect has ended
+    if cell.effect_owned && cell.sequence_flags & IE_VVC_LOOP != 0 && cell.duration == NO_END && !cell.active { cell.play_once() }
+
+    while cell.phase <= P_RELEASE {
+        let place = cell.phase.to_u64() * DIRECTIONS + cell.orientation.index().to_u64()
+        if cell.places[place] is .Some(index) {
+            if clock.time_stopped { return false }
+            let has_frame = cell.pictures[index].next_frame(clock.now, clock.frozen).is_some()
+            let is_over = cell.phase == P_HOLD && clock.time > cell.duration
+            if !is_over {
+                if cell.sequence_flags & IE_VVC_FREEZE != 0 || (has_frame && !cell.pictures[index].end_reached) { return false }
+                // the ice dagger fades after its last frame
+                if has_frame && cell.fade != 0 && cell.tint.a != 0 && cell.phase == P_HOLD {
+                    let alpha = cell.tint.a.to_i64()
+                    if alpha <= cell.fade.to_i64() { return true }
+                    cell.tint.a = (alpha - cell.fade.to_i64()).to_u8()
+                    return false
+                }
+            }
+        }
+        cell.next_phase(mut events)
+    }
+    true
+}
+
+/// True while the delay lasts, whose unit is a frame. That is always so in the first step.
+priv fn ScriptedAnimation.wait(mut cell: ScriptedAnimation, now: u64) -> bool {
+    if cell.start == 0 { cell.start = now }
+    let rate = cell.frame_rate.to_u64()
+    let elapsed = now - cell.start
+    let steps: u64 = 0
+    if elapsed >= 1000 / rate {
+        steps = elapsed * rate / 1000
+        cell.start += steps * 1000 / rate
+    }
+    if cell.delay.to_u64() >= steps {
+        cell.delay -= steps.to_u32()
+        return true
+    }
+    cell.delay = 0
+    false
+}
+
+/// IncrementPhase
+priv fn ScriptedAnimation.next_phase(mut cell: ScriptedAnimation, mut events: Vec<WorldEvent>) {
+    if cell.phase == P_HOLD && cell.sound != 0 && cell.sequence_flags & IE_VVC_LOOP != 0 {
+        events.push(.ChangeSound(SoundChange { number: cell.sound, order: .EndLoop }))
+    }
+    cell.phase += 1
+}
+
+priv fn ScriptedAnimation.update_sound(mut cell: ScriptedAnimation, mut sounds: PlayingSounds, mut events: Vec<WorldEvent>) {
+    if cell.delay > 0 || cell.sound_phase > P_RELEASE { return }
+    let place = cell.position.add(gemrb.geom.Point.new(cell.x_offset, cell.y_offset))
+    if cell.sound == 0 || !sounds.playing.contains(cell.sound) {
+        while cell.sound_phase <= P_RELEASE && cell.sounds[cell.sound_phase.to_u64()].is_empty() { cell.sound_phase += 1 }
+        if cell.sound_phase > P_RELEASE { return }
+        sounds.last += 1
+        cell.sound = sounds.last
+        let loops = cell.sound_phase == P_HOLD && cell.sequence_flags & IE_VVC_LOOP != 0
+        let name = cell.sounds[cell.sound_phase.to_u64()]
+        events.push(.Sound(Sound { name, preset: .Spatial, channel: "HITS", place: .Some(place), loops, number: cell.sound }))
+        cell.sound_phase += 1
+    } else if cell.sound_place != place {
+        events.push(.ChangeSound(SoundChange { number: cell.sound, order: .Move(place) }))
+        cell.sound_place = place
+    }
+}
+
+/// Also the destructor of C++: who drops an animation calls this, or its sound goes on.
+pub fn ScriptedAnimation.stop_sound(mut cell: ScriptedAnimation, mut events: Vec<WorldEvent>) {
+    if cell.sound != 0 {
+        events.push(.ChangeSound(SoundChange { number: cell.sound, order: .Stop }))
+        cell.sound = 0
+    }
+    for twin in mut cell.twin { twin.stop_sound(mut events) }
+}
+
+/// Other phases only stop the sound.
+pub fn ScriptedAnimation.set_phase(mut cell: ScriptedAnimation, phase: i32, mut events: Vec<WorldEvent>) {
+    if phase >= P_ONSET && phase <= P_RELEASE {
+        cell.phase = phase
+        cell.sound_phase = phase
+    }
+    cell.stop_sound(mut events)
+    let now = cell.phase
+    for twin in mut cell.twin { twin.set_phase(now, mut events) }
+}
+
+/// Not for the second part of a pair.
+pub fn ScriptedAnimation.set_sound(mut cell: ScriptedAnimation, phase: i32, sound: gemrb.strings.ResRef) {
+    if phase >= P_ONSET && phase <= P_RELEASE { cell.sounds[phase.to_u64()] = sound }
+}
+
+pub fn ScriptedAnimation.play_once(mut cell: ScriptedAnimation) {
+    cell.sequence_flags &= ~IE_VVC_LOOP
+    for picture in mut cell.pictures { picture.once = true }
+    for twin in mut cell.twin { twin.play_once() }
+}
+
+/// SetFullPalette. A missing one takes the palette away.
+pub fn ScriptedAnimation.set_full_palette(mut cell: ScriptedAnimation, name: gemrb.strings.ResRef) needs { std.Log, gemrb.res.Resources } {
+    cell.palette = gemrb.image.load_palette(name_of(name))
+    for twin in mut cell.twin { twin.palette = cell.palette.clone() }
+}
+
+/// The palette with the first 7 letters of the name and this number.
+pub fn ScriptedAnimation.set_numbered_palette(mut cell: ScriptedAnimation, number: i32) needs { std.Log, gemrb.res.Resources } {
+    let letters = cell.name.to_bytes()
+    let start = gemrb.strings.ResRef.from_bytes(letters[..std.num.min(letters.len(), 7)])
+    cell.set_full_palette(gemrb.strings.ResRef.new("${name_of(start)}$number"))
+}
+
+/// SetPalette. `colors` are the first 12 of a row of pal16.
+pub fn ScriptedAnimation.set_gradient(mut cell: ScriptedAnimation, colors: [gemrb.image.Color], translucent_shadows: bool, start: u64 = GRADIENT_START) {
+    let .Some(palette) = cell.own_palette(translucent_shadows) else { return }
+    palette.copy_colors(start, colors[..GRADIENT_SIZE])
+    cell.palette = .Some(palette)
+    for twin in mut cell.twin { twin.set_gradient(colors, translucent_shadows, start) }
+}
+
+pub fn ScriptedAnimation.alter_palette(mut cell: ScriptedAnimation, change: ColorMod, translucent_shadows: bool) {
+    let .Some(palette) = cell.own_palette(translucent_shadows) else { return }
+    cell.palette = .Some(changed_palette(palette, change))
+    for twin in mut cell.twin { twin.alter_palette(change, translucent_shadows) }
+}
+
+/// GetPaletteCopy: a copy of the own palette, or else of the one of the pictures.
+priv fn ScriptedAnimation.own_palette(cell: ScriptedAnimation, translucent_shadows: bool) -> Option<gemrb.image.Palette> {
+    if cell.palette.is_some() { return cell.palette.clone() }
+    let .Some(palette) = cell.image_palette.clone() else { return .None }
+    palette.set_translucent_shadow(translucent_shadows)
+    .Some(palette)
+}
+
+priv fn ScriptedAnimation.picture(cell: ScriptedAnimation, phase: i32, direction: u64) -> Option<view gemrb.image.Animation> {
+    if phase < P_ONSET || phase > P_RELEASE { return .None }
+    if cell.places[phase.to_u64() * DIRECTIONS + direction] is .Some(index) { .Some(cell.pictures[index]) } else { .None }
+}
+
+/// The picture of the phase and direction now.
+pub fn ScriptedAnimation.shown(cell: ScriptedAnimation) -> Option<view gemrb.image.Animation> { cell.picture(cell.phase, cell.orientation.index().to_u64()) }
+
+/// Of the hold phase in the first direction, whatever is shown.
+pub fn ScriptedAnimation.current_frame(cell: ScriptedAnimation) -> u64 {
+    if cell.picture(P_HOLD, 0) is .Some(picture) { picture.frame_index() } else { 0 }
+}
+
+/// Of the hold phase in the first direction, whatever is shown.
+pub fn ScriptedAnimation.sequence_duration(cell: ScriptedAnimation, multiplier: u32) -> u32 {
+    if cell.picture(P_HOLD, 0) is .Some(picture) { picture.frame_count().to_u32().wrapping_mul(multiplier) / cell.frame_rate } else { 0 }
+}
+
+pub fn ScriptedAnimation.set_delay(mut cell: ScriptedAnimation, delay: u32) {
+    cell.delay = delay
+    for twin in mut cell.twin { twin.delay = delay }
+}
+
+/// Only for an animation without an end of its own.
+pub fn ScriptedAnimation.set_default_duration(mut cell: ScriptedAnimation, duration: u32) {
+    if cell.sequence_flags & (IE_VVC_LOOP | IE_VVC_FREEZE) == 0 { return }
+    if cell.duration == NO_END { cell.duration = duration }
+    for twin in mut cell.twin { twin.duration = cell.duration }
+}
+
+pub fn ScriptedAnimation.set_orientation(mut cell: ScriptedAnimation, orientation: gemrb.geom.Orientation) {
+    cell.orientation = if cell.orientations > 1 { orientation } else { .S }
+    for twin in mut cell.twin { twin.orientation = cell.orientation }
+}
+
+pub fn ScriptedAnimation.set_position(mut cell: ScriptedAnimation, position: gemrb.geom.Point) {
+    cell.position = position
+    for twin in mut cell.twin { twin.position = position }
+}
+
+pub fn ScriptedAnimation.set_effect_owned(mut cell: ScriptedAnimation, owned: bool) {
+    cell.effect_owned = owned
+    for twin in mut cell.twin { twin.effect_owned = owned }
+}
+
+pub fn ScriptedAnimation.set_blend(mut cell: ScriptedAnimation) {
+    cell.transparency |= IE_VVC_BLENDED
+    for twin in mut cell.twin { twin.set_blend() }
+}
+
+/// After the last frame the alpha falls from `initial` by `speed` in each step (PST).
+pub fn ScriptedAnimation.set_fade(mut cell: ScriptedAnimation, initial: u8, speed: i32) {
+    cell.tint = gemrb.image.Color { r: 255, g: 255, b: 255, a: initial }
+    cell.fade = speed
+    // C++ means the modulation of colors, but in this field the bit is IE_VVC_NO_SEPIA
+    cell.transparency |= BLIT_COLOR_MOD
+}
+
+/// The second part of a pair, which then lies below.
+pub fn ScriptedAnimation.detach_twin(mut cell: ScriptedAnimation) -> Option<ScriptedAnimation> {
+    let twin = cell.twin.pop() catch { NotFound { .. } => return .None }
+    twin.z_offset = std.num.min(twin.z_offset, -1)
+    .Some(twin)
+}
+
+/// Where the origin of the picture is in the area.
+pub fn ScriptedAnimation.place(cell: ScriptedAnimation, height: i32) -> gemrb.geom.Point {
+    let up = if cell.sequence_flags & IE_VVC_HEIGHT != 0 { height } else { 0 }
+    cell.position.add(gemrb.geom.Point.new(cell.x_offset, cell.y_offset)).sub(gemrb.geom.Point.new(0, cell.z_offset)).sub(gemrb.geom.Point.new(0, up))
+}
+
+/// The box around the position, all frames that are shown now, and the light. The flag for the height does not count.
+pub fn ScriptedAnimation.drawing_region(cell: ScriptedAnimation) -> gemrb.geom.Region {
+    let box = if cell.twin.is_empty() { gemrb.geom.Region.new(cell.position.x, cell.position.y, 0, 0) } else { cell.twin[0].drawing_region() }
+    let place = cell.position.add(gemrb.geom.Point.new(cell.x_offset, cell.y_offset)).sub(gemrb.geom.Point.new(0, cell.z_offset))
+    if cell.shown() is .Some(picture) {
+        let start = place.add(picture.area.origin())
+        box.expand_to_region(gemrb.geom.Region.new(start.x, start.y, picture.area.w, picture.area.h))
+    }
+    if cell.light is .Some(light) {
+        let start = place.sub(gemrb.geom.Point.new(light.size.w / 2, light.size.h / 2))
+        box.expand_to_region(gemrb.geom.Region.new(start.x, start.y, light.size.w, light.size.h))
+    }
+    box
+}
+
+/// What to draw, with places in the viewport, in this order. `flags` are BlitFlags, and `tint` has the global one already.
+pub fn ScriptedAnimation.draw(cell: ScriptedAnimation, viewport: gemrb.geom.Region, tint: gemrb.image.Color, height: i32, flags: u32) -> Vec<CellPart> {
+    let parts: Vec<CellPart> = if cell.twin.is_empty() { [] } else { cell.twin[0].draw(viewport, tint, height, flags) }
+    if cell.just_created { return parts }
+    let blit = cell.blit_flags(flags)
+    let color = if blit & BLIT_COLOR_MOD != 0 { tinted(cell.tint, tint) } else { tint }
+    let place = cell.place(height).sub(viewport.origin())
+    if cell.shown() is .Some(picture) && picture.current_frame() is .Some(frame) {
+        parts.push(CellPart { picture: .Frame(frame), image: cell.image, palette: cell.palette.clone(), place, flags: blit, tint: color })
+    }
+    if cell.light is .Some(light) { parts.push(CellPart { picture: .Light(light), image: cell.image, palette: .None, place, flags: blit, tint: color }) }
+    parts
+}
+
+priv fn ScriptedAnimation.blit_flags(cell: ScriptedAnimation, given: u32) -> u32 {
+    let own = cell.transparency
+    let flags = given | BLIT_BLENDED
+    if own & IE_VVC_TRANSPARENT != 0 { flags |= BLIT_HALFTRANS }
+    if own & IE_VVC_SEPIA != 0 { flags |= BLIT_SEPIA }
+    if own & IE_VVC_NO_SEPIA != 0 { flags &= ~BLIT_SEPIA }
+    if own & IE_VVC_TINT != 0 { flags |= BLIT_COLOR_MOD | BLIT_ALPHA_MOD }
+    if own & IE_VVC_BLENDED != 0 { flags |= BLIT_ONE_MINUS_DST }
+    if own & IE_VVC_NO_TIMESTOP != 0 { flags &= ~BLIT_GREY } else if own & IE_VVC_GREYSCALE != 0 { flags |= BLIT_GREY }
+    if cell.sequence_flags & IE_VVC_NOCOVER != 0 || own & IE_VVC_NOCOVER_2 != 0 { flags &= ~BLIT_STENCIL_MASK }
+    // from N to SSE, and from WNW to ENE
+    let direction = cell.orientation.index()
+    if own & IE_VVC_MIRRORX != 0 && direction >= 8 { flags |= BLIT_MIRROR_X }
+    if own & IE_VVC_MIRRORY != 0 && direction >= 5 && direction < 12 { flags |= BLIT_MIRROR_Y }
+    flags
+}
+
+/// ShaderTint, which keeps the alpha of the second color.
+priv fn tinted(tint: gemrb.image.Color, color: gemrb.image.Color) -> gemrb.image.Color {
+    gemrb.image.Color {
+        r: (tint.r.to_u32() * color.r.to_u32() >> 8).to_u8(), g: (tint.g.to_u32() * color.g.to_u32() >> 8).to_u8(),
+        b: (tint.b.to_u32() * color.b.to_u32() >> 8).to_u8(), a: color.a,
+    }
+}

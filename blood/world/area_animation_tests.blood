@@ -1,0 +1,191 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace gemrb.world
+
+fn animation_named(name: str, image: str, place: gemrb.geom.Point, flags: u32, height: i16 = 0) -> LiveAnimation {
+    LiveAnimation {
+        data: gemrb.formats.AreaAnimation { name: variable(name), image: resource(image), position: place, flags, height, schedule: 0xFFFFFFFF }
+        original_flags: flags
+    }
+}
+
+test "T580 animations of an area" {
+    provide { std.sys.Host } {
+        gemrb.testkit.world.with_demo_game() { mut _world, files =>
+            provide { gemrb.res.Live(files), std.Log.Null, Effects.Off, GuiRules.Off, Creatures.Files } {
+                let world = new_world(1)
+                let area = demo_area(mut world, "ar0100")?
+                world.areas[0].animations.clear()
+                world.areas[0].fill_explored(true)
+                world.areas[0].visible = Vec.filled(world.areas[0].visible.len(), 0xff)
+                world.rng = gemrb.rng.Rng.new(580)
+                let lines = gemrb.testkit.Vectors.new(80)
+                let inputs = gemrb.testkit.Inputs.new(580)
+                for n in 0..60 {
+                    let x = inputs.pick(0, 900)
+                    let y = inputs.pick(0, 900)
+                    let flags = inputs.pick(0, 0x1fff).to_u32() & ~0x400u32
+                    let a = animation_named("$n", "rabbG11", at(x, y), flags)
+                    a.data.sequence = inputs.pick(0, 3).to_u16()
+                    a.data.frame = inputs.pick(0, 50).to_u16()
+                    a.data.start_chance = (inputs.pick(0, 2) * 50).to_u8()
+                    a.data.height = inputs.pick(-50, 100).to_i16()
+                    a.data.start_range = inputs.pick(0, 4).to_u16()
+                    a.data.skipped_cycles = inputs.pick(0, 2).to_u8()
+                    let low = inputs.pick(0, 0xffff).to_u32()
+                    a.data.schedule = low | (inputs.pick(0, 0xffff).to_u32() << 16)
+                    world.add_animation(area, move a)
+                }
+                for a in world.areas[0].animations {
+                    let frame = if a.parts.len() == 0 { "-1" } else { "${a.parts[0].frame_index()}" }
+                    lines.line("animation ${var_text(a.data.name)} ${point_text(a.data.position)} ${hex_text(a.data.flags)} ${a.height()} parts ${a.parts.len()} frame $frame")
+                }
+                lines.line("draws ${draws_since(world.rng, 580)}")
+                let now: u64 = 3600000
+                for step in 0..48 {
+                    world.advance_animations(area, now, false)
+                    for index in world.shown_animations(area) {
+                        let a = world.areas[0].animations[index]
+                        let frames = list_or_dash(["${part.frame_index()}" for part in a.parts], ",")
+                        lines.line("$step ${var_text(a.data.name)} $frames ${a.height()} ${region_text(a.drawing_region())}")
+                    }
+                    world.game.time += world.rules.time.hour_size / 2
+                    now += 330
+                }
+                lines.line("draws 0")
+                lines.assert_equal("world.txt", "animations over a day")?
+            }
+        }?
+    }
+}
+
+/// The raw numbers that were drawn, up to 10000.
+priv fn draws_since(rng: gemrb.rng.Rng, seed: u64) -> u64 {
+    let wanted = rng.clone()
+    let next = [wanted.next(), wanted.next()]
+    let other = gemrb.rng.Rng.new(seed)
+    let before = other.next()
+    for count in 0u64..10000 {
+        let after = other.next()
+        if before == next[0] && after == next[1] { return count }
+        before = after
+    }
+    10000
+}
+
+test "T580 when an animation shows" {
+    provide { std.sys.Host } {
+        gemrb.testkit.world.with_demo_game() { mut _world, files =>
+            provide { gemrb.res.Live(files), std.Log.Null, Effects.Off, GuiRules.Off, Creatures.Files } {
+                let world = new_world(1)
+                let area = demo_area(mut world, "ar0100")?
+                world.areas[0].animations.clear()
+                // in the order of their heights, a new one behind those that are lower, and before the others
+                for (name, flags, height) in [("low", 1u32, 5i16), ("high", 1, 9), ("same", 1, 9), ("ground", 1 | 256, 50), ("off", 0, 7), ("seen", 1 | 128, 20)] {
+                    world.add_animation(area, animation_named(name, "carot", at(200, 200), flags, height))
+                }
+                assert [var_text(a.data.name) for a in world.areas[0].animations] == ["ground", "low", "off", "same", "high", "seen"]
+                assert [a.height() for a in world.areas[0].animations] == [-9999, 5, 7, 9, 9, 20]
+                // nothing is explored
+                assert world.shown_animations(area).is_empty()
+                world.areas[0].fill_explored(true)
+                assert world.shown_animations(area) == [0, 1, 3, 4]
+                world.areas[0].visible = Vec.filled(world.areas[0].visible.len(), 0xff)
+                assert world.shown_animations(area) == [0, 1, 3, 4, 5]
+
+                // hour 0 lasts from half an hour after midnight to half past one
+                world.areas[0].animations[1].data.schedule = 1
+                for (time, shown) in [(2250u32, true), (6749, true), (6750, false), (54000, false)] {
+                    world.game.time = time
+                    assert world.shown_animations(area).contains(1) == shown
+                }
+                // the first half hour of a game wraps around in 32 bits, and counts as hour 4
+                world.game.time = 0
+                assert !world.shown_animations(area).contains(1)
+                world.areas[0].animations[1].data.schedule = 1 << 4
+                assert world.shown_animations(area).contains(1)
+                // an unknown picture has no parts, and is only a point
+                world.add_animation(area, animation_named("none", "nothere", at(7, 8), 1, 99))
+                let last = world.areas[0].animations[6]
+                assert last.parts.len() == 0 && last.drawing_region() == gemrb.geom.Region.new(7, 8, 0, 0)
+            }
+        }?
+    }
+}
+
+/// By hand from AreaAnimation::Update: 330 ms are 5 frames, the first synchronous animation leads the others.
+test "T580 animations that run" {
+    provide { std.sys.Host } {
+        gemrb.testkit.world.with_demo_game() { mut _world, files =>
+            provide { gemrb.res.Live(files), std.Log.Null, Effects.Off, GuiRules.Off, Creatures.Files } {
+                let world = new_world(1)
+                let area = demo_area(mut world, "ar0100")?
+                world.areas[0].animations.clear()
+                world.areas[0].fill_explored(true)
+                for (name, flags, frame, height) in [("alone", 1u32, 3u16, 1i16), ("leads", 1 | 16, 1, 2), ("follows", 1 | 16, 4, 3), ("once", 1 | 8, 9, 4), ("off", 0, 2, 5), ("all", 1 | 16 | 512, 7, 6)] {
+                    let a = animation_named(name, "rabbG11", at(200, 200), flags, height)
+                    a.data.frame = frame
+                    world.add_animation(area, move a)
+                }
+                let count = world.areas[0].animations[0].parts[0].frame_count()
+                let now: u64 = 3600000
+                world.advance_animations(area, now, false)
+                assert first_frames(world) == [3, 1, 1, 9, 2, 1]
+                world.advance_animations(area, now + 330, true)
+                assert first_frames(world) == [3, 1, 1, 9, 2, 1]
+                // the clock of a paused animation goes on from here
+                world.advance_animations(area, now + 660, false)
+                world.advance_animations(area, now + 990, false)
+                assert first_frames(world) == [8, 6, 6, count - 1, 2, 6]
+                let all = world.areas[0].animations[5].parts
+                assert all.len() == 9 && [part.frame_index() for part in all] == [6 % part.frame_count() for part in all]
+            }
+        }?
+    }
+}
+
+priv fn first_frames(world: World) -> Vec<u64> { [a.parts[0].frame_index() for a in world.areas[0].animations] }
+
+/// AnimationFactory has the rate, and AreaAnimation::InitAnimation takes its cycles.
+test "T580 rates of animfps.2da for animations of an area" {
+    provide { std.sys.Host, std.Log.Null } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        std.sys.Fs.write("${t.path()}/animfps.2da", std.bytes.of_str("2DA V1.0\n15\n FPS\nRABBG11 5\n"))?
+        let files = game_files("bg2", t.path())?
+        provide { gemrb.res.Live(files), Effects.Off, GuiRules.Off, Creatures.Files } {
+            let world = new_world(1)
+            let area = demo_area(mut world, "ar0100")?
+            world.areas[0].animations.clear()
+            world.areas[0].fill_explored(true)
+            // the second one is not in the table
+            for (image, height) in [("rabbG11", 1i16), ("carot", 2)] { world.add_animation(area, animation_named(image, image, at(200, 200), 1, height)) }
+            assert [a.parts[0].fps for a in world.areas[0].animations] == [5.0, 15.0]
+            // 200 ms for a frame
+            for (now, frame) in [(3600000u64, 0u64), (3600199, 0), (3600200, 1), (3600400, 2)] {
+                world.advance_animations(area, now, false)
+                assert first_frames(world)[0] == frame
+            }
+        }
+    }
+}
+
+test "T580 the log of an animation without a file" {
+    provide { std.sys.Host } {
+        gemrb.testkit.world.with_demo_game() { mut _world, files =>
+            provide { gemrb.res.Live(files), std.Log.Null, Effects.Off, GuiRules.Off, Creatures.Files } {
+                let world = new_world(1)
+                let area = demo_area(mut world, "ar0100")?
+                provide { std.sys.Stdio.Capture, gemrb.log.Stdout(.Error), gemrb.res.Live(files) } {
+                    world.add_animation(area, animation_named("there", "rabbG11", at(7, 8), 1))
+                    assert std.sys.Stdio.Capture.stdout_text()? == ""
+                    world.add_animation(area, animation_named("none", "nothere", at(7, 8), 1))
+                    let log = std.sys.Stdio.Capture.stdout_text()?
+                    assert log.contains("ERROR]: ") && log.contains("nothere")
+                }
+            }
+        }?
+    }
+}

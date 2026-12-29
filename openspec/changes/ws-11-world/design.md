@@ -1,0 +1,1191 @@
+## Code changes
+
+- `blood/world/`: the package `gemrb.world`, one file per area as listed under "Stages", each with its `_tests.blood`. It depends on `gemrb.collections`,
+  `gemrb.formats`, `gemrb.geom`, `gemrb.ie`, `gemrb.image`, `gemrb.log`, `gemrb.res`, `gemrb.rng`, `gemrb.streams` and `gemrb.strings`, not on `gemrb.audio` and `gemrb.host`.
+- `blood/testkit-world/`: the package `gemrb.testkit.world` with `with_demo_game`. It depends on `gemrb.world`, and `gemrb.world` has it in `test_deps`.
+  Blood 0.0.23 accepts this cycle through `test_deps` (probed with two packages).
+- `blood/testkit/testkit.blood`: the placeholder `with_demo_game` and its test go away.
+- `blood/e2e/WorldVectors.h`: the vectors of this workstream. `Vectors.cpp` only includes it before `main` and calls it there.
+- `blood/e2e/core_tests.py`, new: runs `Test_gemrb_core` in 4 parts, see "How to run". Its function that makes a folder for one engine is also used by `vectors_e2e.py`.
+- `blood/e2e/vectors_e2e.py`: names the new scenarios, and starts each `blood_vectors` in a folder of its own. `gemrb/tests/resources/foundations/`: `world.txt`, `world_ticks.txt`, `known_differences_world.txt`.
+- `blood/AGENTS.md`: a section "World" with the replacements, the interfaces for later workstreams and the differences. `migration/blood/ws-11-world.md`,
+  `01-strategy.md` (owner of the actors) and `02-test-parity.md` (`with_demo_game`): the deviations.
+
+No file of the C++ engine changes.
+
+## Data model (11a)
+
+```
+World
+ ├─ rules: Rules            tables and feature flags of the game, read only after loading
+ ├─ tables: Tables          the cache of gemrb.formats
+ ├─ rng: Rng                one generator, as the order of draws has to be that of C++
+ ├─ next_id: u32            10000 at first, raised before each use
+ ├─ game: Game              party and NPCs as Vec<ActorId>, variables, journal, time, own ScriptCore
+ ├─ areas: Vec<Area>        doors, containers, regions, animations, projectiles, particles; actors as Vec<ActorId>
+ ├─ actors: Arena<Actor>    all live actors
+ ├─ paths: Paths            waiting requests and results
+ ├─ control: Control        what the later workstreams set: viewport, dialog and cutscene flags, options
+ └─ events: Vec<WorldEvent>
+```
+
+- **Ids** are `struct { id: u32 }` with one type per kind: `ActorId`, `AreaId`. A door, container or region has its area too: `DoorId { area, id }`. The number is the global
+  id of C++ and unique over all kinds. `Arena<T>` maps ids to slots. A slot is used again, an id never. Overflow is an error, as in C++.
+- **`ScriptableRef`** is `Actor(ActorId)`, `Door(DoorId)`, `Container(ContainerId)`, `Region(RegionId)`, `Area(AreaId)` or `Game`. `World.find(id: u32) -> Option<ScriptableRef>`
+  replaces `GetScriptableByGlobalID`. Scripts and effects store the bare number, as saved games do.
+- **Gone objects:** `World.actor(id)` and the other lookups give an `Option`. References are never cleared, and nobody may keep a view across a call that takes `mut World`.
+  Actors marked for removal during a tick leave the arena where C++ deletes them.
+- **`ScriptCore`** is embedded in all scriptables: names of the 8 scripts, queue of `Action`, current action with its state and ticks, triggers, timers, wait, flags `IF_*`,
+  locals, last objects, dialog, spell being cast, text over the head, position and box. `Action` and `Trigger` are plain data, with the fields of the C++ classes and
+  `ObjectSelector` as numbers and a name. WS-13 parses into them.
+- **`Actor`** has `ScriptCore`, `Motion` (of `Movable`), base and modified stats as `Vec<u32>` of 256, `Inventory`, `Spellbook`, `EffectList`, `ArmorClass`, `ToHit`,
+  `PersonalStats`, the animation state and names. Stage 1 declares all fields. A later stage adds fields only to the struct in its own file.
+- **Borrowing:** a function that needs one object takes it as `mut` with `Rules`. One that needs the object and the world takes `mut World` and an id. Where both are needed at
+  once, take the object out with `std.mem.take` or `replace` and put it back; code called meanwhile sees it missing, so such a section must not call a service.
+
+## Interfaces to later workstreams
+
+| Interface | Operations | Used for | Taken by |
+|---|---|---|---|
+| service `Effects`, layer `Effects.Off` | `apply_all(mut world, actor)`, `apply(mut world, effects, target, caster, at)`, `clean_up(mut world, actor)` | `ApplyAllEffects`, `core->ApplyEffect`, `ApplyEffectQueue`, `Cleanup`, dispelling | WS-12 |
+| service `Scripts`, layer `Scripts.Off` | `run(mut world, who, slot, continuing) -> ScriptResult`, `execute(mut world, who, action)`, `compile(text) -> Option<Action>`, `check(mut world, who, trigger) -> bool` | `GameScript::Update`, `ExecuteAction`, `GenerateAction`, triggers of stores | WS-13 |
+| service `GuiRules`, layer `GuiRules.Off` | `can_level_up(world, actor) -> bool`, `apply_feats(mut world, actor)` | `LUCommon.CanLevelUp` and `ApplyFeats`, whose result the world needs at once | WS-15 |
+| list `World.events` of `WorldEvent` | `Message` (text or reference, color, speaker, tokens), `Sound` (name, preset, channel, place), `StopSound`, `Song`, `Refresh` (flags `EF_*`), `Window` (death, reform, load screen, clock, maze), `Pause`, `Fade`, `Viewport`, `Ambients`, `Movie` | `displaymsg`, audio, `SetEventFlag`, `RunFunction` without a result, `GameControl` | WS-10, WS-15, WS-16 |
+| data `World.control` | viewport, flags of the dialog, cutscene, frozen scripts, options of the player, difficulty | questions to `GameControl`, the dictionary and `core->HasFeedback` | WS-16 sets it |
+| draw lists | `Area.draw_list(viewport) -> Vec<DrawItem>` with kind, id, box, tint, flags and covering walls; `Actor.draw_parts`, `Projectile.draw_parts`, `Particles.points` | everything named `Draw*` | WS-16 draws it |
+| data `EffectList` | `add`, `remove_*`, `find_*`, `bonus_*`, `sum_damage_reduction`, `is_immune_to_weapon` | questions and removal that need no opcode | WS-12 extends it |
+
+`Off` layers: effects are neither applied nor removed, an action ends at once, no script or trigger is true, nobody can level up. The numbers of opcodes that C++ finds by
+name (`EffectRef`) come from `effects.ids` when the rules load, so created effects have their opcode without WS-12. A missing name gives no effect.
+
+## Boundaries
+
+Everything of the files named in `migration/blood/ws-11-world.md` is ported in the stage given, except for the rows marked "out".
+
+| C++ | Here | Out, and who takes it |
+|---|---|---|
+| `Map`: tile maps, search map, height, light, `MapNote`, `Entrance`, `Spawn`, `RestHeader`, tracking, fog, queues, all lookups, containers, projectiles, animations | stages 3, 4, 5, 12, 13 | |
+| `Map::DrawMap` and all `Draw*`, `RedrawScreenStencil`, `SetDrawingStencil*`, `DrawDebugOverlay` | order, boxes, covering walls (`SelectObject`, `WallsIntersectingRegion`), stage 3 | pixels, stencils, debug overlay: WS-16. `DrawPortal` creates its animation in the tick, so it is here |
+| `Map::PlayAreaSong`, `SetupAmbients`, `MapReverb.*` | choice of the song and list of ambients as events; the reverb exists as `gemrb.audio.reverb_of` | playing: WS-16 |
+| `Map::MoveToNewArea`, `UseExit`, `ClearTrap`, `SeeSpellCast`, `Shout` | stage 5, as stage 4 did not need them | the action that travel gives to an actor runs with WS-13 |
+| `Map::UpdateEffects` | the call at its place in the tick | `apply_all`: WS-12 |
+| `TileMap.*`, `TileOverlay.*`, `Tile.h` | objects, sizes, overlays, tiles of doors, stage 3 | `DrawOverlays`: WS-16 |
+| `TileProps.*`, `OccupancyBitmap.h`, `PathFinder.*`, `PathFinderRequest.h` | stage 2 | |
+| `BucketPriorityQueue.h` | exists as `gemrb.collections.CellQueue` | |
+| `PathFinderScheduler.*` | `Paths` with the modes `Immediate` and `Queued`, stage 2 | threads, snapshots, locks and back-off: not ported (see "Paths") |
+| `AreaAnimation.*` | stage 3 | `Draw`: WS-16 |
+| `Scriptable.*`: queue, triggers, timers, ticking | stage 4 | `SetScript`, `ExecuteScript`, `AddAction(string)` reach `Scripts`; the contents: WS-13. `GetDialog` gives a name; dialogs: WS-13 |
+| `Scriptable.*`: `CanCast`, `CastSpell*`, `SpellCast`, `CreateProjectile`, `ModifyProjectile`, wild surges, `SpellcraftCheck` | stage 12 | applying the effects: WS-12 |
+| `Selectable`, `Movable`, `Highlightable`, `Door`, `Container`, `InfoPoint`, `TileObject`, `OverHeadText` | stage 4; `SetCursor` as data | `DrawCircle`, `DrawOutline`, `Container::Draw`, text over heads: WS-16 |
+| `Actor`: stats, all `pcf_*`, `InitActorTables`, `UpdateActorConfig`, `Refresh*`, `NewStat`, `NewBase`, levels, `CreateDerivedStats*`, `ApplyKit`, `ApplyClab*`, `ApplyFeats` | stage 6 | the effects of abilities are listed; applying them: WS-12. `LUCommon`: WS-15 |
+| `Actor`: `GetToHit`, `GetDefense`, `GetSavingThrow`, `InitRound`, `PerformAttack`, damage formulas, `CombatInfo.*`, `Damage`, `Die`, `CheckOnDeath`, `Resurrect` | stage 7 | the opcode "Damage" that calls `Damage` after a hit: WS-12 |
+| `Actor`: modal states, hiding, `Turn`, `TryUsingMagicDevice`, skills, `Panic`, `OverrideActions`, `LearnSpell`, experience, verbal constants, sounds, stances, `UpdateActorState`, quick slots and rows of buttons, `PCStatStruct.*` | stage 8 | texts of actions reach `Scripts.compile`: WS-13. Row of buttons on the screen: WS-15 |
+| `Actor::Draw`, `DrawActorSprite`, `CopyPortrait` | boxes, tint and parts, stage 11 | pixels: WS-16. Portraits load with `gemrb.image`: WS-10, WS-15 |
+| `Actor::UseItem`, `UseItemPoint`, `ChargeItem`, `Unusable`, `Disabled`, `GetItemSlotInfo` | stage 9; those that make a projectile in stage 12 | |
+| `Inventory.*`, `Item.*`, `ItemMgr.*`, `Store.*` | stage 9; readers exist in `gemrb.formats` | `BuildGlowEffect` gives an effect: WS-12 applies it |
+| `Spell.*`, `Spellbook.*` | stage 10 | blocks of effects are lists: WS-12 applies them |
+| `Game.*`: party, selection, areas, time, rest, weather, journal, experience, variables, banter | stage 5 | `DrawWeather`, `ApplyGlobalTint` as pixels: WS-16. `SendHotKey` adds a trigger here; the key comes from WS-16 |
+| `Game::ConsolidateParty` | the slots, stage 5 | refreshing the effects: stage 6. Modal spells: stage 8 |
+| `Game::DelMap`, unloading areas with `MAX_MAPS_LOADED` | `World.remove_area`, stage 1, and `exit_spawns`, stage 5 | when an area goes, and the familiar who comes to the protagonist: WS-14, as an area that is dropped without the archive loses its changes |
+| `Game::PartyMemberDied`, `ReactToDeath` | stage 7 | |
+| `Game::ResetPartyCommentTimes` | stage 8 | |
+| `Game::SetMasterArea`, `SetFamiliar`, saved and plane locations | public fields: `Game.master_areas`, `familiars`, `places`, `plane_places` | |
+| `Game`: saved areas (`saveGameAREExtractor`), state for a save, `CheckForReplacementActor` (`npclevel.2da`), which `PlacePersistents` calls | the `World` loads from `SavedGame` and `Area` values | writing and the archive: WS-14 |
+| `GlobalTimer.*` | stage 5, with the time as a parameter and the limits of the viewport from the size of the area | `UpdateProjectiles`: stage 12. Color of the fade on the screen, and the length of a tick by "Maximum Frame Rate": WS-16 |
+| `Calendar.*`, `WorldMap.*`, `IniSpawn.*` | stage 5; the parser of spawns exists as `SpawnFile` | icons and background of the map: WS-10 |
+| `CharAnimations.*`, `PolymorphCache.h`, `ScriptedAnimation.*` | stage 11 | `GetPaperdollImage` gives its two sprites here; showing them: WS-15 |
+| `Projectile.*`, `ProjectileServer.*`, `Particles.*` | stage 12 | `Draw*`: WS-16. Applying the effects: WS-12 |
+| `Light.*` | exists as `gemrb.host.light` | |
+| all `dump()` | not ported, the vectors have their own lines | the console: WS-10 |
+
+## Paths
+
+`Paths` holds at most one waiting request for each actor. `Immediate` answers inside of the call. `Queued` answers when the tick ends, highest priority first, then the
+oldest. A request for a removed actor or area is dropped, and the actor falls back to `NoMovement`. A request older than 60 ticks expires, as in C++. Searches use the live
+search map between two ticks, where nothing changes it, so snapshots are not needed. A task pool can be added behind `Paths` later. The benchmark of T572 tells if it is needed.
+
+## Loading
+
+`load_world(rules, SavedGame)` makes the game and party, `World.load_area(name)` an area from ARE, WED, search map, height map and light map. `with_demo_game(body)` in
+`gemrb.testkit.world` sets the search order of `Interface` with the paths of `demo/tester.cfg`: `gemrb/override/demo` and `shared`, the override folders of `demo/`, its data,
+`chitin.key`, then `gemrb/unhardcoded/demo` and `shared`. Folders that do not exist are left out. It provides `Resources`, the `Off` layers and a log,
+reads `gem-demo.gam` and calls the body with `mut World`. It opens neither SDL nor OpenAL. It takes the directory as a second function `with_game(path, body)` for T622.
+Loading the game once for each test is the first choice. If it takes more than 200 ms, keep the read files, not the world.
+
+Tests that are named after C++ run on the same maps. `drawn_maps_tests.blood` is the port of `SearchMapBuilder.h` and of `TestGameMap.h`.
+An expected failure is a test with the name of C++ including `DISABLED_`, which asserts that the last wanted condition is false.
+
+## Comparison with C++
+
+All sections are written in `WorldVectors.h` before its first compile. They take random input from the shared `Inputs`, print one line per case, and use hashes per 100 lines.
+Every game runs in a process of its own with `InChild` and `UseGame`. Private members are read with the access templates of `FormatVectors.h`.
+
+| Sections of `world.txt` | Scenarios |
+|---|---|
+| questions to `EffectQueue`; features, time and tables per game | T565, T566 |
+| paths, adjusted positions, lines and run away on random maps and demo areas | T572 |
+| demo areas and fixtures after loading, fog, lookups, draw order, animations over a day | T576 to T581 |
+| queue, ticks, triggers; doors, containers, regions; texts | T582 to T584, T587 to T589 |
+| party, rest, calendar, journal, experience, world map, spawns | T591, T593 to T597 |
+| base and modified stats, reactions, combat formulas, rounds, damage, skills, levels, sounds | T598 to T606 |
+| inventory, items, stores, spell books, spells: random steps with the state after each | T607 to T611 |
+| avatars, palettes, scripted animations | T613 to T615 |
+| projectiles, explosions, casting, particles | T616 to T620 |
+
+`world_ticks.txt` has one line per actor and tick for the walks of T586 and the demo areas of T627 and T628.
+
+**Time.** C++ takes milliseconds from a steady clock. `WorldVectors.h` defines `clock_gettime` in the program, which returns a counter that the vectors advance by 33 ms per frame.
+`Trace::Clock` cannot be used, as `Trace::NextFrame` is not exported.
+
+**Isolation.** Scripts are removed from all scriptables and the lists of effects are cleared before a comparison, as their results need WS-12 and WS-13. Where a rule asks the
+list (T600 to T603), the vectors put effects into it that are not applied.
+
+| Differential trace | Now | Why |
+|---|---|---|
+| walks, attacks, projectiles, doors, travel, rest and time in the demo areas with direct orders | yes, T586, T627, T628 | needs no script and no opcode. The creatures of the demo game have no effects of their own |
+| replay of recorded input with `GEMRB_TRACE_FILE` | no | input becomes actions through `GameControl` (WS-16) and `GameScript` (WS-13). The scripts of `ar0100` and the rabbits also draw random numbers |
+| hash of the effects (`fx=`) in the trace | no | hits, items and spells apply opcodes (WS-12) |
+| stats of a party that wears magic items | no | the same. The list of the effects to add is compared instead (T607) |
+| areas of the games that are sold | no | their files are not in the repository. The tables of all games are used |
+
+## Stages
+
+Stages run in this order. Those in one row may run at the same time, as they do not share files. `world.blood` and `package.blood` belong to stage 1: later stages hand a needed
+change of them to the orchestrator, who applies it between two stages. Tests are next to each file.
+
+| Order | Stage | Files in `blood/world/` | After |
+|---|---|---|---|
+| 1 | 0 vectors | `blood/e2e/WorldVectors.h`, `Vectors.cpp`, `vectors_e2e.py`, `core_tests.py`, the three text files | – |
+| 1 | 1 model (11a) | `package.blood`, `world.blood`, `ids`, `scriptable_core`, `actor`, `game_state`, `area`, `events`, `services`, `effects`, `rules` | – |
+| 2 | 2 paths (11c) | `search_map`, `lines`, `path_finder`, `paths`, `drawn_maps_tests` | 1 |
+| 2 | 3 areas (11b) | `area_loader`, `area_queries`, `fog`, `area_animation`, `draw_list`, `blood/testkit-world/`, `blood/testkit/` | 1; T574, T575 and T578 also 2 |
+| 3 | 4 scriptables (11d) | `scripting`, `movement`, `door`, `container`, `region`, `lock`, `overhead` | 2, 3 |
+| 3 | 5 game (11g) | `game`, `party`, `rest`, `timer`, `calendar`, `journal`, `world_map`, `spawns` | 2, 3 |
+| 4 | 6 stats (11e) | `actor_loader`, `stats`, `stat_changes`, `levels` | 4, 5 |
+| 4 | 9 items (11f) | `inventory`, `items`, `stores` | 4, 5 |
+| 4 | 10 spells (11f) | `spells`, `spellbook` | 4, 5 |
+| 4 | 11 animations (11h) | `avatars`, `character_animation`, `colors`, `scripted_animation`, `actor_drawing` | 4, 5 |
+| 5 | 7 combat (11e) | `combat`, `attack`, `damage`, `death` | 6, 9 |
+| 5 | 8 state (11e) | `modal`, `skills`, `learning`, `speech`, `stance`, `personal_stats` | 6, 9, 10, 11 |
+| 6 | 12 projectiles (11i) | `projectile`, `projectile_server`, `explosion`, `casting`, `item_use`, `particles` | 7, 8 |
+| 7 | 13 tick | `tick`, `tick_tests`, `vector_sections_tests` | 12 |
+
+Some scenarios need a later stage. The test coder writes them in the stage given here: contents of containers in T588 with 9, creatures of T585, T590, T591 and T597 with 6,
+attacks in T628 with 13, the locked door of T563 with 4,
+the demo ticks of T564 and the tick of T561 with 13. Until then the tasks of the earlier stage list them as open, not as passed. T621 without the actors of `ar0100` is ready with 3, and with them after 6.
+
+Each stage ends with a commit. A file with a name that is missing makes Blood refuse the tests of the whole workspace, also those of other packages (seen in stage 1). So stages
+that run at the same time each work in a copy of the tracked files outside of the repository, and only the orchestrator brings their files back, one stage after the other, each
+with green checks in the repository before the next one. Stage 0 has no Blood code and needs no copy.
+
+## Risks
+
+- **Size:** about 47,000 lines of C++ in 13 stages. If the work stops early, each finished stage is of use, and `tasks.md` tells what is missing.
+- **Order of random draws:** one missing draw changes everything behind it. So each section of the vectors has its own seed and prints the number of draws.
+- **State in `static` variables of C++:** tables and flags are loaded once per process. `InChild` separates the games, as in WS-06.
+- **C++ functions that need a window or the GUI scripts:** `LiveGameFixture.h` avoids some of them. A section that crashes for this reason is replaced by its parts, and the
+  report of the stage names what is not compared.
+- **The interposed clock** is not tried yet. If it does not reach the libraries, the vectors that depend on frames are taken with fixed frame numbers instead.
+- **Speed:** taking objects out and putting them back must not copy them. T629 measures memory, and the benchmark of T572 the time of a search.
+- **No files of the sold games:** rules that only their data reaches are compared with fixtures and random values.
+
+## How to run
+
+The baseline in `build/blood-check/cpp` is built. The C++ side compiles again only when `WorldVectors.h` changes, collected to once per round. Never run two C++ builds at the
+same time, as the machine has 8 cores and 14 GB:
+
+```sh
+cmake --build build/blood-check/cpp --target blood_vectors
+```
+
+While working, run only the tests of the stage: `blood test blood/world/<file>.blood`. At the end of each stage, after `blood check` has filled the store, these do not depend on
+each other and run at the same time:
+
+```sh
+blood check
+blood lint & blood test --guard &
+python3 blood/e2e/vectors_e2e.py build/blood-check/cpp/gemrb/blood_vectors &   # if the vectors changed, and at the end of a round
+wait
+```
+
+At the end of a round, the C++ tests join them in the same way, as two more jobs:
+
+```sh
+xvfb-run -a python3 blood/e2e/core_tests.py build/blood-check/cpp &                                  # Test_gemrb_core in 4 parts, about 7 s
+xvfb-run -a ctest --test-dir build/blood-check/cpp -E Test_gemrb_core --output-on-failure -j4 &   # the other 7 programs
+```
+
+- Check the exit status of each job (`wait <pid>`), not only that of the last one.
+- `vectors_e2e.py` runs twice, the second time under load, and takes 2 to 4 minutes. Beside all Blood tests it slows `gemrb.formats` T190 and T198 beyond their limit of 60 s, so run `blood/formats` before or after it.
+- **One cache folder per engine.** The engine deletes the contents of `CachePath` when it starts and ends. Engines that run at the same time and share it crash, which was seen in
+  1 of 5 runs. The core tests and `blood_vectors` both read `../../tester.cfg`, so today they share one. `Test_trace` has its own already.
+- `core_tests.py <build>` makes a temporary folder for each part. In it, `tester.cfg` is that of the build plus `CachePath` and `SavePath` inside of the part. The part runs in
+  `x/core`, with the link `x/core/tests` to `gemrb/core/tests` of the build, and with `GTEST_TOTAL_SHARDS=4` and its `GTEST_SHARD_INDEX`. All parts share the display of one `xvfb-run`.
+- It fails if a part does not exit with 0, or if the parts together did not run 248 tests. On this machine 240 pass and 8 are skipped, as the saved games are not there.
+  A round that adds or removes C++ tests changes the number.
+- The script is work of the test coder in stage 0, and is run once with a part that is made to fail and once with a wrong total, to show that it notices both.
+- `blood/check.sh full` runs once, before the branch is reported.
+- A script that measures or checks something takes about a minute, unless a reliable result needs longer. So T629 is a test of its own and not part of each run while working.
+
+## Settled by the tests
+
+### Stage 1
+
+The tests in `blood/world/{world,events,services,effects,rules}_tests.blood` compile only with these names. Everything is `pub` in `gemrb.world`.
+
+**Ids** (`Copy`, `Eq`, `Show`): `ActorId { id: u32 }`, `AreaId { id: u32 }`, `DoorId`, `ContainerId` and `RegionId { area: AreaId, id: u32 }`, and `ScriptableRef` as above.
+
+**`World`**, with the fields `game: Game` and those of the data model. `Self` is left out here:
+
+| Function | Result |
+|---|---|
+| `World.new(move rules: Rules, seed: u64) -> World` | has a game with the id 10001 |
+| `add_area(mut, name: ResRef) -> AreaId`, `add_actor(mut) -> ActorId` | an empty object. The actor is in no area |
+| `add_door`, `add_container`, `add_region` `(mut, area: AreaId, name: VarName) -> DoorId, ContainerId, RegionId fails { NotFound }` | a failure takes no id |
+| `move_actor(mut, actor: ActorId, area: Option<AreaId>) fails { NotFound }` | leaves the old area, and is the last one in the new area |
+| `remove_actor(mut, id: ActorId) -> bool` | also leaves its area, `game.party` and `game.npcs`. False if it is gone already |
+| `remove_area(mut, id: AreaId) -> bool` | actors with a `party_slot` or `IF_FROMGAME` stay, with `core.area` as `.None`. All others go |
+| `actor`, `area`, `door`, `container`, `region` `(id) -> Option<view T>` | |
+| `core(who: ScriptableRef) -> Option<view ScriptCore>`, `find(id: u32) -> Option<ScriptableRef>` | 0 is nobody |
+| `modify_actor(mut, id: ActorId, f: \|mut Actor\| -> ()) -> bool` | false, without a call of `f`, if the actor is gone |
+| `report(mut, move event: WorldEvent)`, `take_events(mut) -> Vec<WorldEvent>` | |
+
+**Objects**
+
+- `ScriptCore`: `id: u32`, `name: VarName`, `area: Option<AreaId>`, `flags: u32`, `position: Point`, `triggers: Vec<TriggerEntry>`, `last: LastObjects`.
+- `TriggerEntry { id: u16, parameter1: u32, parameter2: u32, flags: u32 }` (`Eq`, `Show`). `LastObjects`: `attacker`, `followed`, `target`, `spell_on_me`, all `u32`.
+- A new object has the trigger 0x36 (`trigger_oncreation`), and 0xffffffff as `spell_on_me`. Its flags are `IF_ACTIVE | IF_VISIBLE | IF_NOINT`, those of an actor
+  `IF_VISIBLE | IF_USEDSAVE`, and `IF_ACTIVE` with the feature `START_ACTIVE`. The constants `IF_*` are `u32` with the names of C++.
+- `Actor`: `core`, `base` and `modified: Vec<u32>`, `party_slot: u8` (`InParty`), `effects: EffectList`. `Door`, `Container`, `Region`: `core`.
+- `Area`: `core`, `name: ResRef`, `actors: Vec<ActorId>`, `doors`, `containers`, `regions`, each with `len()`. `Game`: `core`, `party` and `npcs: Vec<ActorId>`.
+
+- The name of an area is also its `core.name`, as `AREImporter` sets it.
+- `add_actor` draws no random numbers and leaves `IF_USEDSAVE` set, as after the constructor of `Scriptable`. The constructor of `Actor` then draws the time of the next comment
+  (0 to 350) and five saving throws, which clears the flag, and fills the hated races 2 to 8 with 0xff. Stage 6 does this in `actor_loader`, directly after `add_actor` and before
+  anything else draws. No other code of the engine calls `add_actor`.
+
+**Events** (`Eq`), in `WorldEvent`:
+
+- `Message(Message { text: MessageText, color: u32 = .., speaker: Option<ScriptableRef> = .None, tokens: Vec<Token> = [] })`. `MessageText` is `Reference(u32)` or `Text(str)`,
+  and `Token` is `{ name: str, value: str }`.
+- `Sound(Sound { name: ResRef, preset: SoundPreset, channel: str, place: Option<Point> = .None })`. `SoundPreset` has `Spatial` and the other presets of C++. The channel is its name in
+  `sndchann.2da`, which `gemrb.audio.Channel.named` takes, so the world does not depend on the package for audio.
+- `Refresh(u32)` with the bits `EF_*`. The tests do not use the other events of the table above yet.
+
+**Services**, each with a layer `Off`:
+
+- `Effects`: `apply_all(mut world: World, actor: ActorId)`, `clean_up` with the same parameters, and
+  `apply(mut world: World, effects: EffectList, target: ActorId, caster: Option<ScriptableRef>, at: Point)`.
+- `ScriptResult` (`Copy`, `Eq`, `Show`) is what `GameScript::Update` returns together with its `continuing` and `done`: `Unmatched` (no block, 0 0 0), `Continues` (1 1 0), `Ended` (1 0 1), and
+  `Stopped` (0 0 1, the same block still matches or the action cannot be interrupted). `continuing` is true if the script before it gave `Continues`; `Off` hands it on.
+- `Scripts`: `run(mut world: World, who: ScriptableRef, slot: u64, continuing: bool) -> ScriptResult`, `execute(mut world: World, who: ScriptableRef, action: Action)`, `compile(text: str) -> Option<Action>`,
+  `check(mut world: World, who: ScriptableRef, trigger: Trigger) -> bool`.
+- `GuiRules`: `can_level_up(world: World, actor: ActorId) -> bool`, `apply_feats(mut world: World, actor: ActorId)`.
+- `Action` and `Trigger` have `id: u16` and defaults for all fields.
+
+**`EffectList { effects: Vec<LiveEffect> }`**, `EffectList {}` is empty. `LiveEffect {}` has `effect: gemrb.formats.Effect` and, with defaults, what C++ has only in memory
+(caster, random value, level of the spell, second delay). Parameters are the `u32` of the file. A position in `effects` is `Option<u64>`.
+
+| Function | C++ |
+|---|---|
+| `add(mut, move LiveEffect)`, `add_first(mut, move LiveEffect)` | `AddEffect` |
+| `find_opcode(opcode)`, `find_parameter2(opcode, parameter2)`, `find_parameters(opcode, parameter1, parameter2)`, `find_resource(opcode, ResRef)`, `find_power(opcode, power)`, `find_source(ResRef)`, `find_opcode_from(opcode, ResRef)`, all `-> Option<u64>` | `HasEffect..`: `HasOpcode`, `WithParam`, `WithParamPair` (0 is any first parameter), `WithResource`, `WithPower` (or a higher one), `HasSource`, `WithSource` |
+| `bonus_for_parameter2(opcode, parameter2) -> i32`, `max_parameter1(opcode, positive: bool) -> i32` | `BonusForParam2`, `MaxParam1` |
+| `sum_damage_reduction(opcode, enchantment: u32) -> Option<DamageReduction { remaining: i32, total: i32 }>` | `SumDamageReduction`, whose -1 is `.None` |
+| `is_immune_to_weapon(opcode, enchantment: i32, kind: u32) -> bool`, `has_dispellable() -> bool` | `WeaponImmunity`, `HasAnyDispellableEffect` |
+| `lower_parameter1(mut, opcode, amount: u32) -> bool` | `DecreaseParam1OfEffect` |
+| `lower_parameter3(mut, opcode, amount: u32, parameter2) -> u32` | `DecreaseParam3OfEffect`, gives what is left of the amount |
+| `remove_opcode(opcode)`, `remove_resource(opcode, ResRef)`, `remove_parameter1(opcode, u32)`, `remove_parameter2(opcode, u32)`, `remove_source(ResRef)`, `remove_source_with_timing(ResRef, timing: u8)`, `remove_projectile(u32)` | `RemoveAllEffects..` |
+| `remove_equipping(mut, slot: Option<i32>) -> bool` | `RemoveEquippingEffects`, `.None` is every slot |
+
+Removing sets the timing to 11 and leaves the effect in the list, as in C++.
+
+**`Rules`**
+
+- `Rules.new() -> Rules` has no tables, `Rules.load(mut tables: gemrb.formats.Tables) -> Rules needs { std.Log, gemrb.res.Resources }` reads those of the game.
+- `has(flag: u32) -> bool` takes a `GFFlags.*`, and is false for an unknown one. `opcode(name: str) -> Option<u32>` is from `effects.ids`.
+- `time: TimeRules` (`Eq`, `Show`): `round_seconds`, `turn_seconds`, `round_size`, `rounds_per_turn`, `attack_round_size`, `hour_seconds`, `hour_size`, `day_seconds`, `day_size`,
+  `fade_reset`, `fade_default`, `start`, all `u32`.
+- `slots: Vec<SlotRules>` (`Eq`): `slot`, `kind`, `id`, `tooltip`, `effects`, `flags` as `u32`, `background: ResRef`. 100 as `effects` marks an alias.
+- `classes: Vec<ClassRules>`, one for each row of `clskills.2da`: `name: str`, `abilities: ResRef`, and as `i32` `turn_level_offset`, `book_type`, `casting_stat`, `spell_type`,
+  `no_proficiency_penalty`. `class_masks: Vec<u32>` has 13 entries with a bit for each class.
+- `kits: Vec<KitRules>`: `class`, `row`, `id` as `u32`, `abilities: ResRef`, `name: str`. `races: Vec<RaceRules>` (`Eq`): `id: i32`, `name: str`, `favored_class: i32`.
+- `skill_stats` (`skillsta.2da`) and `skill_dexterity` (`skilldex.2da`), both `Vec<Vec<i32>>`. A row of the second one begins with the number that is its name.
+- Without a table, its list is empty, all times are 0 and `fade_default` is 20. C++ stops there for most tables, so these are the values that its fields have before loading.
+
+**Lines of `world.txt`**
+
+Everything comes from `Inputs` and `Vectors` with 20 lines at first. A `ResRef` that is empty is `-`. Numbers are decimal, and those of effects unsigned unless noted.
+
+- **List of effects.** `pick` in this order: the length 0 to 8, then for each effect opcode 1 to 3, power 0 to 3, parameter 1 -2 to 3, parameters 2, 3 and 4 0 to 2, timing 0 to 13,
+  resistance 0 to 3, resource 0 to 2, source 0 to 2, projectile 0 to 2, slot -1 to 2. The timing is an entry of 0 to 12 and 0x1000, a name one of nothing, `SPWI101` and `SPWI102`.
+- **`[effect questions]`:** `Inputs` 565, 2000 times a list, then opcode 1 to 3, parameter 1 -2 to 3, parameter 2 0 to 2, name 0 to 2, power 0 to 3, enchantment 0 to 3, kind of weapon 0 to 3.
+  The line has the number from 0, the positions from `find_opcode`, `find_parameter2`, `find_parameters`, `find_resource`, `find_power`, `find_source` and `find_opcode_from` (-1 is none),
+  `bonus_for_parameter2`, the positive and the negative `max_parameter1`, the remaining and the total reduction (`-1 0` without one), the immunity and `has_dispellable` as 0 or 1.
+- **`[effect changes]`:** `Inputs` 5650, 500 times a list, then opcode, parameter 1, parameter 2 and name as before, slot -1 to 2, projectile 0 to 2, timing 0 to 15, amount 0 to 3.
+  11 lines for each list, each from a fresh copy: number, change, answer, and `timing:parameter1:parameter3` of each effect. The changes 0 to 10 are `remove_opcode`, `remove_resource`,
+  `remove_parameter1`, `remove_parameter2`, `remove_source`, `remove_source_with_timing`, `remove_equipping` with the slot and with every slot, `remove_projectile`, `lower_parameter1` and
+  `lower_parameter3`. The answer is 0 or 1 for a `bool`, the number for the last one, and `-` for no result.
+- **Rules**, one section per game and part, for the games bg1, bg2, bg2ee, bgee, how, iwd, iwd2, pst, iwdee and pstee with the folders of `UseGame`. A part without lines has no section:
+  - `[<game> features]`: number of the flag, 0 or 1. `[<game> time]`: one line with the fields in the order above.
+  - `[<game> slots]`: row, `slot`, `kind`, `id`, `tooltip`, `effects`, `flags`, `background`.
+  - `[<game> classes]`: `name`, `abilities`, `turn_level_offset`, `book_type`, `casting_stat`, `spell_type`, `no_proficiency_penalty`. `[<game> class masks]`: number, mask.
+  - `[<game> kits]`: `class`, `row`, `id`, `abilities`, `name`. `[<game> races]`: `id`, `favored_class`, `name`. `[<game> skills]`: the rows of `skill_stats`.
+
+**Dependencies** of `blood/world/package.blood` for these tests: `gemrb.formats`, `gemrb.geom`, `gemrb.ie`, `gemrb.res`, `gemrb.strings`, for tests `gemrb.testkit`, and `test_caps: [.Process, .Stdio]`.
+
+### Stage 2
+
+The tests in `blood/world/{drawn_maps,search_map,lines,path_finder,paths}_tests.blood` compile only with these names. Everything is `pub` in `gemrb.world`. `Point`, `Tile`, `Size`
+and `Orientation` are those of `gemrb.geom`, `Rng` is that of `gemrb.rng`. A `Point` is in pixels, a `Tile` in tiles of 16 by 12 pixels. Flags are `u8`.
+
+**`search_map.blood`**
+
+- `PathMapFlags.*: u8` as in C++: `IMPASSABLE` 0, `PASSABLE` 1, `TRAVEL` 2, `NO_SEE` 4, `SIDEWALL` 8, `DOOR_OPAQUE` 16, `DOOR_IMPASSABLE` 32, `PC` 64, `NPC` 128, and the masks
+  `ACTOR` (`PC | NPC`), `DOOR` (both of doors) and `AREAMASK` (the lower 4 bits). `UNMARKED` is `IMPASSABLE`.
+- `BUMPABLE_ACTOR: u8` 1 and `SOLID_ACTOR: u8` 15: what an actor adds to each cell of `Traversability`.
+
+| Function | C++ |
+|---|---|
+| `Terrain.new(size: Size) -> Terrain` | `MakeEmpty`: all four lists are filled with 0, so all tiles are impassable |
+| `flags(tile) -> u8`, `set_flags(mut, tile, flags: u8)` | `QuerySearchMap`, `SetTileProp`: the bits as they are stored. Outside of the map 0, and nothing is set |
+| `material_at(tile) -> u8`, `height_at(tile) -> u8`, `light_at(tile) -> u8` | `QueryTileProp`. Outside of the map 0, 128 and 0 |
+| `elevation_at(tile) -> i32` | `QueryElevation`: -7 to 7 |
+| `paint(mut, center: Tile, circle_size: i32, mark: u8)` | `PaintSearchMap` with a size: the radius is the size - 1, only on `PASSABLE` or `TRAVEL`, and replaces the bits of actors. The mark is `PC`, `NPC` or 0 |
+| `blocked(tile) -> u8`, `blocked_around(tile, circle_size: i32) -> u8` | `GetBlockedTile`, `GetBlockedInRadiusTile` with `stopOnImpassable` |
+| `clear_mark(mut, leaving: MarkedActor, others: [MarkedActor])` | `ClearSearchMapFor`: clears one actor and paints its neighbours again. `others` may have the leaving actor in it. The caller leaves out those that do not block |
+
+- `MarkedActor { actor: ActorId, position: Point, tile: Tile, circle_size: i32, is_pc: bool }` (`Copy`).
+- `Traversability { size: Size, cells: Vec<u8> }`: `new(size: Size)`, `add(mut, position: Point, circle_size: i32, bumpable: bool)` (`ComputeActorFootprint`, with the far edge from
+  size 2 on), `at(tile) -> u8`. Sums wrap as in C++. It is filled anew for a search and is no cache.
+
+**`lines.blood`**
+
+| Function | C++ |
+|---|---|
+| `TileWalk.between(from: Point, to: Point)`, `TileWalk.between_tiles(from: Tile, to: Tile)`, `next(mut) -> Option<Tile>` | `GridRayCast`, without the first tile |
+| `Terrain.can_see(from: Point, to: Point) -> bool`, `can_see_tile(from: Tile, to: Tile) -> bool` | `IsVisibleLOS` |
+| `Terrain.can_walk(from: Point, to: Point, actors_block: bool, circle_size: i32) -> bool` | `IsWalkableTo` |
+| `Terrain.blocked_on_line(from: Point, to: Point, stop: bool, circle_size: i32) -> u8`, `blocked_on_tile_line(from: Tile, to: Tile, stop: bool, circle_size: i32) -> u8` | `GetBlockedInLine`, `GetBlockedInLineTile`. Size 0 looks at single tiles |
+| `is_line_walkable(flags: u8, actors_block: bool) -> bool` | `IsLineWalkable` |
+
+**`path_finder.blood`**
+
+- `PF_SIGHT` 1, `PF_BACKAWAY` 2 and `PF_ACTORS_ARE_BLOCKING` 4, all `u32`. `AtWall { Stop, Pass, Rebound }` is `GL_NORMAL`, `GL_PASS` and `GL_REBOUND`.
+- `PathFinder.new()` has only the buffers of the search, which one search leaves to the next. It knows neither the world nor an area.
+- `find_path(mut finder, terrain: Terrain, actors: Traversability, from: Point, to: Point, mut rng: Rng, options: PathOptions) -> Vec<PathNode>`, empty without a path, with
+  `PathOptions { circle_size: i32 = 1, bumpable: bool = true, min_distance: u32 = 0, flags: u32 = PF_SIGHT }`. `bumpable` is that of the mover, whose own cells do not block it.
+- It draws random numbers only if the goal is blocked and no place in the direction of the start is free. The limit of 15 seconds of C++ is not ported.
+
+| Function on `Terrain` | C++ |
+|---|---|
+| `adjust_position(goal: Tile, mut rng: Rng, radius: Size = 0 by 0, circle_size: Option<i32> = .None) -> Tile` | `AdjustPosition`, `.None` is its size -1. The last two are labels of a trailing `AdjustOptions` |
+| `adjust_position_x(goal: Tile, radius: Size, circle_size: Option<i32>) -> Option<Tile>`, `adjust_position_y` | `AdjustPositionX`, `AdjustPositionY`, whose false is `.None` |
+| `adjust_position_directed(goal: Point, direction: Orientation, radius: i32, min_distance: u32, mut rng: Rng) -> Point` | `AdjustPositionDirected` |
+| `run_away_point(from: Point, threat: Point, length: i32, speed: i32, circle_size: i32, step_time: i32, mut rng: Rng) -> Option<Point>` | `CalculateRunAwayPoint` |
+| `random_walk_point(from: Point, circle_size: i32, radius: i32, speed: i32, step_time: i32, mut rng: Rng) -> Option<PathNode>` | `CalculateRandomWalkPoint` |
+| `line_path(from: Point, to: Point, speed: i32, orientation: Orientation, at_wall: AtWall) -> Vec<PathNode>` | `CalculateLinePath` |
+| `line_end(from: Point, steps: i32, orientation: Orientation) -> PathNode` | `CalculateLineEnd` |
+
+`step_time` is `gamedata->GetStepTime()`, 566 without the key `StepTime`.
+
+**`paths.blood`**
+
+| Function on `World` | Behaviour |
+|---|---|
+| `request_path(mut, request: PathRequest) -> u16` | gives the number of the request, which it sets itself, or 0 if the actor or the area is gone. The caller sets `tick`. Replaces a request or a result of the same actor. Sets `motion.request` and `motion.state = .FindPathScheduled`. `Immediate` also searches |
+| `cancel_path(mut, actor: ActorId)` | drops the request or the result |
+| `search_paths(mut, tick: u32)` | the end of a tick: drops requests of gone actors and areas, answers those of 60 ticks and more with no nodes, and searches for all others, highest priority first, then the oldest |
+| `take_path(mut, actor: ActorId) -> Option<FoundPath>` | the result, once, and sets `motion.request` to 0. What it does to the actor is stage 4 |
+
+- `FoundPath { request: PathRequest, nodes: Vec<PathNode> }`. Results wait in `world.paths.found` in the order of their search.
+- Where a request goes without a result, `motion.request` becomes 0, and the state `.Moving` if the actor still has a path, else `.NoMovement`, as in `Movable::DoStep`.
+- The search takes the mark of the actor off the search map and paints it again, if the actor marks the map at all. With `may_ignore_actors`, a search without a result runs again without
+  `PF_ACTORS_ARE_BLOCKING`. Actors that are dead, removed or not scheduled do not count, and those that `GA_ONLY_BUMPABLE` refuses are solid.
+  Who kills or removes an actor also takes its mark off the search map, the search does not.
+
+**Changes of the files of stage 1**, for the orchestrator: `Paths` in `world.blood` gets `pub found: Vec<FoundPath> = []` and `pub finder: PathFinder = PathFinder.new()`.
+`package.blood` gets the dependency `gemrb.collections`, and for tests `gemrb.image` and `gemrb.streams`, both with `caps: [.Env, .Fs]`.
+
+**For later stages**, in `drawn_maps_tests.blood`: `draw_map(rows: [str], painted: bool = true) -> DrawnMap fails { BadDrawing }`, `drawn_actors(map, bumpable: bool = true) -> Traversability`,
+`tile_at(x, y)`, `nav(x, y)` for the middle of a tile, `Search.path(..)`, and `difference`, `path_difference`, `crossed_wall` and `path_flaw`, which give `.None` if all is well.
+`TestGameMap.h` needs live actors, so stage 4 ports it to the same file.
+
+### Stage 3
+
+The tests in `blood/world/{area_loader,area_queries,fog,area_animation,draw_list}_tests.blood` and `blood/testkit-world/` compile only with these names and those of stage 2.
+Everything is `pub` in `gemrb.world` unless noted. `needs {files}` stands for `needs { std.Log, gemrb.res.Resources }`. `Point`, `Region`, `Size`, `Tile` are those of `gemrb.geom`.
+
+**`area_loader.blood`**
+
+| Function | Behaviour |
+|---|---|
+| `World.load_area(mut, name: ResRef) -> AreaId needs {files} fails { AreaError }` | reads the ARE file, or gives the area that is loaded already. Night only for areas with flag 0x40, as in C++, which looks at the flags and not at the type |
+| `World.build_area(mut, name: ResRef, move data: gemrb.formats.Area, day: bool) -> AreaId needs {files} fails { AreaError }` | the same from data |
+| `World.place_door(mut, door: DoorId, open: bool)` | `SetDoorOpen` without sound and triggers |
+
+- `AreaError { file: str }` names what is missing: `ar0100.are`, `ar0100.wed`, or `ar0100sr`, `ar0100lm`, `ar0100ln`, `ar0100ht` without an extension, in any case. No area is added and no id is used.
+- `door.open` is `IsOpen`. In PST it is the opposite of bit 0 of `door.flags`, which chooses outline, walls and blocked cells.
+- `area.master` comes from `game.master_areas` (`mastarea.2da`), which the caller has filled.
+- `closed_index` of a door without an entry in the WED file is 0. C++ leaves it uninitialised.
+- `*` in `defsound.2da` is no sound. The sound of a region is kept only if the WAV file exists. Its place is the use point only with flag 0x400 (`USEPOINT_400`), else 0x200 (`USEPOINT_200`).
+- IWD2 difficulty: 2 if the average level of the party reaches the low byte, else 1. The second byte never counts, as in C++. C++ divides by zero without a party, here the level is 0.
+
+**`fog.blood` and `area_queries.blood`**
+
+- `World.explore(mut, area: AreaId, tile: Tile, range: i32, by_sight: bool) -> bool` (`ExploreMapChunk`), `World.explore_tile(mut, area, p: Point, only_explored: bool) -> bool`, `World.update_fog(mut, area)`.
+- `Area.size() -> Size` in pixels, `fill_explored(mut, explored: bool)`, `is_explored(p)`, `is_visible(p) -> bool`, `search_at(p) -> u8` (`GetBlocked`), `height_at(p) -> i32`,
+  `light_at(p) -> gemrb.image.Color`, `cursor_at(p) -> i32`, `edge_at(p) -> Option<Edge>` with `Edge { North, West, South, East }`, `is_behind_wall(p, box: Region) -> bool`,
+  `note_at(p, radius: u32) -> Option<view AreaNote>`, `add_note(mut, move note: gemrb.formats.AreaNote)`.
+- With `asking: Option<ActorId> = .None` last: `World.actor_at(area, p, flags: u32, asking) -> Option<ActorId>`, `actor_near(area, p, flags, radius: u32, asking) -> Option<ActorId>`,
+  `actors_near(area, p, flags, radius, asking) -> Vec<ActorId>`, `object_at(area, p, flags, asking) -> Option<ScriptableRef>`.
+- `World.actors_in(area, box: Region, flags) -> Vec<ActorId>`, `unkept_actors(area) -> Vec<ActorId>`, and with `Option<ActorId>`: `last_actor_named(area, name: VarName, flags)`,
+  `actor_named(area, name: VarName)`, `actor_of_resource(area, name: ResRef)`. `is_enemy_near(area, p)`, `is_enemy_seen(area) -> bool`.
+- `World.objects_near(area, p, radius: u32) -> Vec<ScriptableRef>` (`GetScriptablesInRect`), `object_with_dialog(area, dialog: ResRef) -> Option<ScriptableRef>`.
+- `World.door_at(area, p)`, `door_named(area, name: VarName)`, `door_opened_from(area, p) -> Option<DoorId>`.
+- `World.container_at(area, p, kind: Option<u16> = .None)`, `container_placed_at(area, p, kind: Option<u16> = .None) -> Option<ContainerId>`, `region_at(area, p, skip_silent: bool) -> Option<RegionId>`.
+- `World.light_level(area, p) -> u32`, `World.terrain_sound(mut, area, group: ResRef, p) -> ResRef needs {files}`.
+- A gone area gives `.None` or an empty list. An hour of a schedule is that of the time minus half an hour as `u32`, so the first half hour of a game wraps around as in C++.
+- Constants: `GA_DEFAULT`, `GA_TALK`, `GA_ATTACK`, `GA_SPELL`, `GA_DEFEND`, `GA_PICK`, `GA_ACTION`, `GA_NO_DEAD`, `GA_NO_ALLY`, `GA_NO_NEUTRAL`, `GA_NO_SELF`, `GA_NO_LOS`, all `u32`,
+  `IE_CONTAINER_PILE: u16`, `TRAP_SILENT: u32`.
+
+**`area_animation.blood` and `draw_list.blood`**
+
+- `LiveAnimation.height() -> i32`, `drawing_region() -> Region`.
+- `World.add_animation(mut, area, move animation: LiveAnimation) needs {files}` makes the parts and keeps the order of heights.
+- `World.shown_animations(area) -> Vec<u64>` gives positions in `area.animations`. `World.advance_animations(mut, area, now: u64, frozen: bool) needs { std.Log }` takes the time in ms.
+- `World.draw_list(area, viewport: Region) -> Vec<DrawItem>`. `DrawItem` has `object`, `covering: Vec<u64>` (walls in front) and `covered: Vec<u64>` (walls behind), positions in `area.walls`.
+  `object` is an `Eq` and `Show` enum: `Actor(ActorId)`, `Pile(ContainerId)`, `Animation(u64)`, `Projectile(u64)`, `Particles(u64)`, `Scripted(u64)`. The list only reads the world.
+
+**`gemrb.testkit.world`**, in `blood/testkit-world/demo_game.blood`
+
+- `with_demo_game(body: |mut World, gemrb.res.Manager| -> () fails E)` and `with_game(path: str, body)`, both `needs { std.sys.Env, std.sys.Fs } fails { MissingFile, std.sys.IoError, E }`.
+- `MissingFile { file: str }` is `chitin.key`, then `gem-demo.gam`. A type of a closure cannot name `needs`, so the body gets the files and provides `gemrb.res.Live(files)` itself.
+- The world has the ids of C++ (the game is 10001, `ar0100` is 10002) and the time 36000: the file has 2400 seconds.
+
+**Changes of the files of stage 1 and of other packages**, for the orchestrator:
+
+- `area.blood`: `Area.wall_groups: Vec<Vec<u64>>`, `LiveAnimation.parts: Vec<gemrb.image.Animation>`, `Trap.launch: Point`, the palette of the light map in `Terrain` or `Area`.
+  `Door.open_walls` and `closed_walls` have to be positions in `area.walls`, since a door switches the walls of the area.
+- `blood/geom/polygon.blood`: `Wall.baseline() -> (Point, Point)`, the right end first.
+- `blood/testkit/testkit.blood`: `with_demo_game` and `DemoGameUnavailable` go (T8).
+- `blood/world/package.blood`: the dependencies `gemrb.collections`, `gemrb.image` and `gemrb.streams`, the last two with `caps: [.Env, .Fs]`, the test dependency `gemrb.testkit.world` with the same `caps`,
+  and `test_caps: [.Process, .Stdio]`.
+
+### Stage 4, movement
+
+**`movement.blood`**, methods of `World` unless said otherwise. All do nothing for an actor that is gone.
+
+- `Actor.is_in_move() -> bool` (moving or waiting for a path), `Actor.is_walking() -> bool` (the stance is walk or run).
+- `walk_to(mut, id: ActorId, goal: Point, flags: u32 = 0, min_distance: u32 = 0)`, `add_waypoint(mut, id, goal: Point)`,
+  `run_away_from(mut, id, threat: Point, length: i32, back_away: bool = false)`, `random_walk(mut, id, can_stop: bool, run: bool) needs { Scripts }`,
+  `move_line(mut, id, steps: i32, orientation: Orientation)`, `clear_path(mut, id, reset_destination: bool = true)`.
+- `set_position(mut, id, p: Point, jump: bool = true)`, `move_to(mut, id, p)`, `clear_mark_of(mut, id)`, `mark_actor(mut, id)`, `set_stance(mut, id, stance: u8)`.
+- `accept_path(mut, id, found: FoundPath)` gives the actor the answer to its request (`OnPathCalculated`).
+- `advance_actor(mut, id, tick: u32)` is the movement of one frame: the backoff and the new path after it, or else a step.
+
+The tests also use `World.update_scriptable(mut, who: ScriptableRef) needs { Scripts }` and `release_action(mut, who)` of the scripting part of this stage.
+
+**Changes of files of earlier stages**
+
+- `paths.blood`: `World.traversability(area: AreaId) -> Traversability` becomes public, with unchanged behaviour. `Actor.blocks_search_map` and `Actor.marked` lose `priv`.
+- `area_queries.blood`: `Actor.is_over` becomes public, `World.is_target` and `Actor.distance_from` lose `priv`, all with unchanged behaviour.
+  New: `World.is_valid_target(id, flags: u32, asking: Option<ActorId> = .None) -> bool` (`ValidTarget`).
+- `rules.blood`: `Rules.step_time: i32 = 566` (`GetStepTime` of the demo).
+- `services.blood`: `Scripts.Off.execute` releases the current action.
+
+**The frame of a queued answer.** T573 stays: a request is searched at the end of its own tick, and the actor takes the path in the next one. This is C++ with worker threads, the
+default: they search between two ticks, and `DrainCompletedPathsEarly` (`Game.cpp:1611`) hands the path over at the head of the next one. Only C++ without threads searches a tick
+later, so the generator runs the search of a worker after each tick. The search clears the mark of the actor at the place where it stood when it asked, so `PathRequest` keeps that
+place, and the rest of its newer mark stays an obstacle. It works on a copy, so the mark in the area does not change. An immediate search clears and paints it there. The tests leave the new
+field of `PathRequest` out: it has a default, and `request_path` fills it.
+
+**What the implementation has to know**
+
+- A step marks the actor as PC if it is in the party or at most `EA_FAMILIAR`. Every other mark asks for at most `EA_CHARMED`.
+- The speed is set in each tick: 1500 divided by the movement rate. Nobody moves in an area without a member of the party. Actors move from top to bottom.
+- `walk_to` draws 5 numbers for the next bored comment (10 without `Bored Timeout`), even if the walk is refused afterwards. `run_away_point` of stage 2 agrees with C++.
+- An immediate search answers inside of `walk_to`, so the actor steps in the same tick.
+- Two paths are equal if points, orientations and the current step are equal. The marks of waypoints do not count.
+- A crowd is pushed only if there is no way around it. This is why `BumpTest.DISABLED_ABumpableCrowdIsPushedAsideAndComesBack` is an expected failure.
+
+**The walks of T586** follow `Walks` of `blood/e2e/WorldVectors.h` and read `walks immediate` and `walks queued` of `world_ticks.txt`: the first 200 lines and a hash for each 100 lines.
+Until later stages do it, the test draws what else draws in C++: 6 numbers for loading a rabbit and 9 for a protagon, one for each footstep of a walking protagon,
+and one for each run of the script `dplayer3` of a protagon outside of the party. It also writes the `spell detect` of the first tick.
+
+### Stage 4, objects
+
+The tests in `blood/world/scripting_tests.blood` compile only with these names, those of stages 1 to 3 and `World.advance_actor`, `walk_to`, `clear_path` and `Actor.is_in_move` of the movement.
+
+**`scripting.blood`**, all on `World` and `pub`
+
+| Function | C++ |
+|---|---|
+| `modify_core(mut, who, f: \|mut ScriptCore\| -> ()) -> bool` | none. False, without a call, if the object is gone |
+| `update_scriptable(mut, who) needs { Scripts }` | `Update` with `TickScripting` and `ExecuteScript` |
+| `add_action(mut, who, move action: Action) needs { Scripts }` | `AddAction`. An instant action runs inside of the call |
+| `add_action_in_front(mut, who, move action: Action)` | `AddActionInFront` |
+| `process_actions(mut, who) needs { Scripts }` | `ProcessActions` |
+| `release_action(mut, who)` | `ReleaseCurrentAction` |
+| `clear_actions(mut, who, kept: KeptActions = .None)` | `ClearActions`, except D831 |
+| `stop(mut, who, kept: KeptActions = .None)` | `Stop`, which also ends the walk of an actor |
+| `add_trigger(mut, who, entry: TriggerEntry)` | `AddTrigger` with `SetLastTrigger` |
+| `clear_triggers(mut, who)` | `ClearTriggers` |
+| `matches_trigger(who, id: u16, parameter: u32 = 0) -> bool` | `MatchTrigger`, 0 is any parameter |
+| `matching_trigger(who, id: u16, without_flags: u32 = 0) -> Option<TriggerEntry>` | `GetMatchingTrigger` |
+| `send_trigger_to_all(mut, who, entry: TriggerEntry, more_flags: u32 = 0)` | `SendTriggerToAll` |
+| `start_timer(mut, who, id: u32, seconds: u32)` | `StartTimer` |
+| `timer_active(who, id: u32) -> bool` | `TimerActive` |
+| `timer_expired(mut, who, id: u32) -> bool` | `TimerExpired`, which removes the timer |
+
+- `KeptActions { None, Overrides, DialogOverrides, Uninterruptible, Projectile }` are the flags 0 to 4 of `ClearActions`, `Copy`, `Eq` and `Show`.
+- D831: `Overrides` and `DialogOverrides` keep the marked actions of the queue wherever they stand, and remove all others. `Uninterruptible` always empties the queue, also in C++.
+- `Scripts.execute` releases the action if it is done. `process_actions` goes on until an action stays, waits, starts a fade or a walk.
+- `figure.bounds` is the region in the area where the actor was drawn, as in the draw list. While it is empty, nobody sees the actor, and a neutral one without START_ACTIVE runs no scripts.
+- Constants, all `u32`: `ACF_OVERRIDE` 1, `AF_SCRIPTLEVEL` 64, `AF_DLG_INSTANT` 4096, `AF_SCR_INSTANT` 8192, `AF_IWD2_OVERRIDE` 16384, `TF_SAVED` 2 (4 is `TF_ADDED`), `DF_IN_DIALOG` 1, `DF_POSTPONE_SCRIPTS` 256,
+  `SCREEN_CUTSCENE` 4, `CS_PARTY_AI` 1, `EF_PORTRAIT` 4.
+- Not tested here: `OverrideActions`, `IdleActions` and `nextBored` (stage 8), `SetCircleSize` after an actor can be selected again (stage 6), Edwin, who runs scripts while he cannot be selected.
+
+**Changes of the files of earlier stages, for the orchestrator**
+
+- `rules.blood`: `Rules.action_flags: Vec<u32>` and `Rules.trigger_flags: Vec<u32>`, by number, `pub`. Too short a list means no flags.
+- `world.blood`: `Control.talking: Vec<u32>`, the numbers of those who talk in the dialog.
+- `services.blood`: `Scripts.Off.execute` releases the action, else `process_actions` would never get past it.
+- `area_loader.blood`: C++ gives a loaded door the trigger of `SetDoorOpen` with the object 0: 0x9e for a closed door without a trap.
+
+**`lock.blood`, `door.blood`, `container.blood`, `region.blood` and `overhead.blood`**, methods of `World` unless said otherwise. All do nothing for an object or an actor that is gone.
+
+| Function | C++ |
+|---|---|
+| `trap_of(who: ScriptableRef) -> Option<view Trapped>` | the fields of `Highlightable` |
+| `trigger_trap(mut, who, by: u32) -> bool` | `TriggerTrap`, for regions the one of `InfoPoint` |
+| `sees_trap(who, all: bool = false) -> bool` | `VisibleTrap` |
+| `set_trap_detected(mut, who, detected: u16)` | `SetTrapDetected` |
+| `detect_trap(mut, who, skill: i32, id: ActorId)`, `disarm_trap(mut, who, id: ActorId)` | `DetectTrap`, `TryDisarm` |
+| `Door.is_visible() -> bool`, `Door.tile_index() -> i32`, `Door.nearest_point(p: Point) -> Point` | `Visible`, `ToggleTiles`, `GetClosestApproach` |
+| `door_cursor(id, mode: TargetMode, last: i32) -> i32` | `Door::GetCursor` |
+| `set_door_open(mut, id, open: bool, sound: bool, opener: u32 = 0, triggers: bool = true)` | `SetDoorOpen` |
+| `set_door_locked(mut, id, locked: bool, sound: bool)` | `SetDoorLocked` |
+| `use_door(mut, id, actor) -> bool` | `ToggleDoor` for an actor who is near enough. False if the door is locked |
+| `unlock_door(mut, id, actor) -> bool`, `pick_door_lock(mut, id, actor)`, `bash_door(mut, id, actor)` | `TryUnlock`, `TryPickLock`, `TryBashLock` |
+| `detect_secret_door(mut, id, skill: i32, actor)`, `jump_actors(mut, area, jump: bool)` | `TryDetectSecret`, `Map::JumpActors` |
+| `container_cursor(id, mode, last: i32) -> i32`, `set_container_locked(mut, id, locked: bool)` | `Container::GetCursor`, `SetContainerLocked` |
+| `unlock_container(mut, id, actor) -> bool`, `pick_container_lock(mut, id, actor)`, `bash_container(mut, id, actor)` | as for doors |
+| `add_to_container(mut, id, move item: InventoryItem) needs { Resources }` | `Container::AddItem` |
+| `take_from_container(mut, id, slot: u64, count: u32) -> Option<InventoryItem> needs { Resources }` | `Container::RemoveItem`, 0 is the whole stack |
+| `pile_at(mut, area, p) -> Option<ContainerId>`, `drop_item(mut, area, p, move item) needs { Resources }` | `GetPile`, `AddItemToLocation` |
+| `clean_piles(mut, area) -> u64`, `gather_piles(mut, area, p) needs { Resources }` | `ConsolidateContainers`, `MoveVisibleGroundPiles` |
+| `region_cursor(id, mode) -> i32`, `check_travel(id, actor) -> Travel`, `enter_region(mut, id, actor) -> bool` | `InfoPoint::GetCursor`, `CheckTravel`, `Entered` |
+| `is_everyone_near(area, p, flags: u32) -> bool`, `is_everyone_stopped() -> bool` | `EveryoneNearPoint`, `EveryoneStopped` |
+| `operating_distance() -> u32` | `MAX_OPERATING_DISTANCE`, 120 in PST and else 40 |
+| `set_head_text(mut, who, text: str, shown: bool = true, append: bool = true, color: u32 = BLACK)` | `OverHeadText::SetText` |
+| `show_head_text(mut, who, shown: bool, index: u64 = 0) -> bool`, `fix_head_text(mut, who, p, index: u64 = 0)` | `Display`, `FixPos` |
+| `head_height(who) -> i32`, `draw_head_texts(mut, who) -> Vec<HeadPrint>` | `GetHeightOffset`, `Draw`, once for each picture |
+
+- `TargetMode { None, Talk, Attack, Cast, Defend, Pick }`, `Travel { CannotMove, Active, GoCloser, Whole, Selected, MoveSelected }` (`CT_*`), both `Copy`, `Eq` and `Show`.
+  `HeadPrint { box: Region, color: u32, text: str, has_background: bool }`.
+- Constants, `u32`: `ENP_CAN_MOVE` 1, `ENP_ONLY_SELECTED` 2, `ENP_FAMILIARS` 4, `CONT_LOCKED` 1, `DOOR_LOCKED` 2, `DOOR_BROKEN` 16, `DOOR_FOUND` 256, `DOOR_KEY` 1024, `DOOR_SLIDE` 2048, `DOOR_LOCKEDINFOTEXT` 0x8000.
+- `WorldEvent.DefaultSound(DefaultSound { index: u32, channel: str, place: Option<Point> = .None })` is a line of `defsound.2da`, and `MessageText.Constant(u32)` one of `HCStrings`.
+- `Message.over_head: Option<ScriptableRef>`: with ONSCREEN_TEXT, a message belongs over this head. The world has no texts, so the one who shows the events finds the text and calls `set_head_text`.
+  `speaker` is then the one whose version of the text PST takes. A `Reference` of a lock also plays the sound of its text.
+- The caller does what belongs to the action or the windows: walking to the door, `SetModal`, `SetWait(1)`, releasing the action, `ResetTargetMode`, the pause for a trap (`AUTOPAUSE::TRAP`),
+  and closing the window of a container whose pile is gone.
+- T563: C++ says nothing about the key. The events are the message about the lock and the failed sound, and with the key the sounds of the lock and of the door and the refresh.
+- The number of a roll to bash a lock has no sign in C++, so a sum below 0 breaks each lock but those of 100. This stays, with a test.
+- D842: `Map::JumpActors` (`Map.cpp:1984`) moves an actor and leaves `SMPos` behind, so until the actor moves again C++ paints its mark on the old tile when a neighbour leaves,
+  and finds it there. Blood uses the new tile. As in C++, the push itself only takes the mark off. "T587 doors of the games" keeps the old tiles itself (`OldTiles` in `door_tests.blood`) for the comparison.
+- For later stages: experience for locks and traps (8, `share_experience`), the contents that an area file gives to containers, keys in bags and filling up stacks when piles come together (9).
+  Removing the key from an actor does not update its weight and IE_ENCUMBRANCE yet (9). Turning an actor does not play the sound of its armor yet (8, `SetOrientation`).
+- Left out of `Movable.cpp` and `Scriptable.cpp`, for the stage in brackets: `HandleAnkhegStance` with its wait of 15 ticks (11, which knows the type of the animation), `ModalStateCheck` in a step (8),
+  the sound of casting that ends with the stance CONJURE (12, in `set_stance`), `GetNextFace` (8, `Actor.cpp:8440`; 12, `Projectile.cpp:1950`), `GetMostLikelyPosition` (WS-13, `GSUtils.cpp`),
+  and the target of the dialog that `ClearActions` clears with the action 70 (WS-13).
+
+**Changes of files of earlier stages, for these objects**
+
+- `rules.blood`: `Rules.colors`, `Rules.strength`, `Rules.extra_strength` and `Rules.strength_bonus(column: u64, strength: i32, extra: i32) -> i32` (`GetStrengthBonus`). `blood/formats/rules.blood`: `Colors.new()`.
+- `movement.blood`: `World.draw` and `Actor.is_with_party` lose `priv`, with unchanged behaviour.
+
+### Stage 5
+
+The tests in `blood/world/{game,party,rest,timer,calendar,journal,world_map,spawns,travel}_tests.blood` compile only with these names and those of stages 2 to 4.
+Everything is `pub` in `gemrb.world`, functions are methods of `World`, and `needs {files}` stands for `needs { std.Log, gemrb.res.Resources }`.
+
+**`game.blood`**
+
+- `load_game_tables(mut) needs {files}`: `mastarea`, and the movies of `restmov`, as the constructor of `Game`.
+- `update_game(mut) needs {files, Creatures, Effects, GuiRules, Scripts}` is the part of `Game::UpdateScripts` that counts the combat down and starts the songs. The song starts again every `Rules.time.round_size`
+  ticks while no music plays. Whether music plays is a flag that is false until WS-13 fills it.
+- `set_control_status(mut, bits: u32, op: i32) -> bool` (`op` is `BitOp`, false for an unknown one), `set_expansion(mut, value: u32) needs {files}` (0 brings the party to the start of the expansion),
+  `random_encounter(mut, base: ResRef) -> Option<ResRef> needs {files}`, `.None` where C++ gives false.
+- The song -1 of a subarea loads the last master area. If that has no song either, the area stays silent: each further song of it is `SONG_OF_MASTER`, a line that no list has, so the music ends.
+
+**`party.blood`**
+
+- `party_count(alive: bool) -> u64`, `party_member(index: u64, alive: bool) -> Option<ActorId>`, `living_members() -> Vec<ActorId>`, `member_in_slot(slot: i32) -> Option<ActorId>`, `total_party_level(alive: bool) -> u32`.
+- `join_party(mut, id: ActorId, flags: u32) -> Option<u64> needs {files}`, `leave_party(mut, id) -> Option<u64>`, `.None` where C++ gives a negative number. `swap_members(mut, first: i32, second: i32)`.
+- `select_actor(mut, id, select: bool, flags: u32) -> bool`, `select_all(mut, select: bool, flags: u32)`, `select_single(mut, slot: i32) -> bool`, `party_overflows() -> bool`.
+- `add_npc(mut, id) -> Option<u64> needs {files}` gives `.None` for a member, and with RULES_3ED for everybody who is not an NPC yet, as C++ with `SaveAsOriginal`, its default.
+- `consolidate_party(mut)` closes the gaps between the slots. Where C++ never ends, as two members have the same slot, it stops.
+- `place_persistents(mut, area: AreaId)`: `load_area` calls it at its end, after the members of the party have entered in the same way. It takes the NPCs who are in no area and whose `area_name` is this one.
+- `move_party(mut, area: ResRef, to: Point, orientation: Option<Orientation>) needs {files} fails { AreaError }` is `MovePCs`. It also marks the area on all world maps as seen and visited.
+- Constants, `u32`: `JP_JOIN` 1, `JP_INITPOS` 2, `JP_SELECT` 4, `JP_OVERRIDE` 8, `SELECT_NORMAL` 0, `SELECT_REPLACE` 1, `SELECT_QUIET` 2, `DF_FREEZE_SCRIPTS` 8, `DF_IN_CONTAINER` 32.
+- `leave_party` of an actor whose quick weapons are not set yet sets them and refreshes the action bar (8). `join_party` with `JP_JOIN` does so each time.
+- A loud selection of the only selected actor draws as `PlaySelectionSound`: 1 to 100, which must be at most 20 (`Selection Sounds Frequency` of the demo), and then, for a member only, 1 to 100 for the rare voice.
+- C++ can list an actor twice in `selected`. The vectors have such lines, so it stays.
+
+**`timer.blood`**
+
+- `update_timer(mut, now: u64) -> bool needs {files, Creatures, Effects, GuiRules, Scripts}`: the time in ms is a parameter, and true means that the scripts run. `fade_to_black(mut, ticks: u64, factor: u16 = 1)`,
+  `fade_from_black(mut, ticks: u64, factor: u16 = 1)`, `step_fade(mut, count: u64)`, `shake_screen(mut, by: Point, ticks: i32)`, `GlobalTimer.is_fading() -> bool`, `GlobalTimer.is_viewport_moving() -> bool`.
+
+**`calendar.blood`**
+
+- `Calendar.new(table: gemrb.formats.Table) -> Calendar`, `Calendar.load() -> Calendar needs {files}`, which is empty without `months.2da`, `Calendar.day_of(day: i32) -> i32`, `Calendar.date_of(day: i32) -> Option<CalendarDate>`.
+- `CalendarDate { day: i32, month: i32, name: u32 }`, `Eq` and `Show`. An empty calendar has the day 0 and no date.
+
+**`journal.blood`**
+
+- `add_journal_entry(mut, text: u32, section: u8, group: u8, feedback: Option<u32> = .None) -> bool needs {files}`, `delete_journal_entry(mut, text: Option<u32>)` (`.None` deletes all), `delete_journal_group(mut, group: u8)`.
+- `next_chapter(mut)`, `set_reputation(mut, value: u32, minimum: u32) needs {files}`, `add_gold(mut, amount: i32) needs {files}`, `share_experience(mut, amount: i32, flags: u32) needs {files, GuiRules}`.
+- `SX_DIVIDE` 1, `SX_CR` 2, `SX_COMBAT` 4. The messages are `MessageText.Constant` with the token `ENTRY` or `VALUE`. The real colors are checked by hand, since the vectors only have the red fallback.
+
+**`world_map.blood`**
+
+- `LiveWorldMap` has at least `data: gemrb.formats.WorldMap`, `reached_by: Vec<Option<u64>>` (the link into each area). `LiveWorldMap.new(move data)`, `distance_to(name: ResRef) -> Option<u32>`, `nearest_area(name) -> Option<u64>`.
+- With `map: u64`, the position in `World.maps`: `map_area_named(map, name) -> Option<u64>`, `map_area_status(map, area: u64) -> u32`, `change_map_area(mut, map, name, bits: u32, op: i32)` (`op` is `BitOp`),
+  `measure_map(mut, map, from: ResRef, side: Option<Edge>) -> bool needs {files}` (`CalculateDistances`, false where C++ gives -1), `map_link(map, from: ResRef, to: ResRef) -> Option<u64>`,
+  `travel_map(mut, map, to: ResRef) -> Option<MapTravel>` (`GetEncounterLink`), `add_encounter_area(mut, map, name: ResRef, link: u64)`, `remove_encounter_area(mut, map)`.
+- `MapTravel { link: u64, encounter: bool }`, `Eq` and `Show`. `WMP_ENTRY_VISIBLE` 1, `WMP_ENTRY_ADJACENT` 2, `WMP_ENTRY_ACCESSIBLE` 4, `WMP_ENTRY_VISITED` 8, `u32`.
+- D833: C++ takes the first area that has the link for the one the way came from, and areas can share links. Here `measure_map` keeps the area for each link. That alone is not enough: the length of a way wraps around at 2^32,
+  so an area can be reached from itself. The way back therefore also ends before an area that it has seen.
+
+**`rest.blood`**
+
+- `rest_refusal(checks: u32) -> Option<MessageText>` (`CanPartyRest`, `.None` allows it), `rest_party(mut, checks: u32, dream: Option<u32>, hit_points: i32) -> bool needs {files, Creatures, Effects, GuiRules}` (true for a cutscene).
+- `advance_time(mut, ticks: u32, tiring: bool = true) needs {files, Creatures, Effects, GuiRules}`, `is_day() -> bool`, `stop_time(mut, who: Option<ActorId>, end: u32)`, `is_time_stopped_for(id: ActorId) -> bool`,
+  `start_weather(mut, conditional: bool, weather: u16)`, `remaining_time_stop() -> u32`, `is_time_stopped() -> bool`.
+- "Heal Party on Rest" counts the modified hit points, as C++. If an effect keeps them below the maximum, C++ rests forever. Here the first repeated rest that heals nobody is the last one.
+- A recovery rate of 0 in `intoxcon.2da` removes no intoxication. C++ divides by zero.
+- `REST_AREA` 1, `REST_SCATTERED` 2, `REST_IN_CONTROL` 4, `REST_ENEMIES` 8, `u32`.
+- The message after a rest has the token `HOUR`. C++ also fills `DURATION`, from a string, so the one who shows the message does that.
+- The creature that `rest_party` makes to see whether its file exists takes its id and its random numbers, but never enters an area.
+
+**`spawns.blood`**
+
+- `trigger_spawn(mut, area: AreaId, index: u64) needs {files, Creatures}`, `update_spawns(mut, area)`.
+- `spawn_creature(mut, area, place: Point, name: ResRef, mut limits: Option<SpawnLimits>, options: SpawnOptions) -> Option<ActorId> needs {files, Creatures}` gives the last creature of a group.
+  `SpawnLimits { difficulty: i32, count: u32 }` is `Copy`, `SpawnOptions { radius: Size = 0 by 0, walk_distance: u16 = 0 }`.
+- `enter_spawns(mut, area, move data: gemrb.formats.SpawnFile) needs {files, Creatures} fails { AreaError }`, `check_spawns(mut, area)`, `exit_spawns(mut, area)`, both `needs {files, Creatures}`,
+  `respawn_nameless(mut, area) needs {files, Creatures} fails { AreaError }`.
+- An entry without any `spec` counts no creatures, so its `spec_qty` never stops it, as in C++.
+
+**`travel.blood`**, from `Map.cpp`, without vectors
+
+- `use_exit(mut, id: RegionId, actor: ActorId) needs {files, Scripts}` (`UseExit`) for an actor for whom `enter_region` was true. It needs `run_scripts` of `scripting.blood` without `priv`.
+- `move_to_new_area(mut, from: AreaId, to: ResRef, entrance: VarName, direction: u32, travel: Travel, actor: Option<ActorId>) needs {files, Scripts}` (`MoveToNewArea`). `direction` has the bits `ADIRF_*`.
+  `GoCloser` and `Whole` take the party and the NPCs below EA_GOODCUTOFF, `Selected` and `MoveSelected` all who are selected, and the others only `actor`. Each gets the text `LeaveArea("..",[x.y],face)` through `Scripts.compile`,
+  after `UseExit(0)` and `stop` (`MovementCommand`), the last member first. A text that does not compile still stops the actor.
+- For the whole party, `Game.world_map_area` becomes the nearest area on the map that has the current area, also if the target does not exist. Then `WorldEvent.Autosave` comes, except for a target with AF_NOSAVE (1).
+  C++ saves inside of the call, before anybody leaves. The event also comes before the orders, but whoever reads it later finds a world in which they have run.
+- `clear_trap(mut, id: ActorId, in_trap: u32)`: the position of the region from 0, so `update_actor_state` passes `Actor.in_trap - 1`. `see_spell_cast(mut, who: ScriptableRef, spell: u32)`, `shout(mut, id: ActorId, number: i32, everywhere: bool)`.
+- The message for the whole party has no `over_head`: games with ONSCREEN_TEXT show it in the middle of the screen (`SetDisplayText`).
+
+**Changes of files of earlier stages, for the orchestrator**
+
+- `services.blood`: `pub service Creatures { fn create(mut world: World, name: ResRef) -> Option<ActorId> }` with the layer `Creatures.Off`. The actor is in no area. `.None` if there is no such file.
+  Stage 6 has the layer that reads files. Until then `Noted` in `game_tests.blood` makes the three creatures of the demo by hand, with the random numbers that C++ takes for them.
+- `world.blood`: `World.maps: Vec<LiveWorldMap>`. `remove_actor` and `move_actor` take the mark of the actor off the search map of the area that it leaves, as `Map::RemoveActor`.
+- `area.blood`: `Area.spawn_file: Option<LiveSpawnFile>`, a type of `spawns.blood` with the times of the last spawns.
+- `events.blood`: `WorldEvent.DefaultSound(DefaultSound { index, channel, place })` and `MessageText.Constant(u32)`, both from stage 4, and the tests of this stage use them. The vectors have no channel:
+  "T593 sounds of the weather" checks it, `AREA_AMB` (`SFXChannel::MainAmbient`) without a place. New: `WorldEvent.Autosave`, see `travel.blood`.
+- `game_state.blood`: two counters for the songs, private to the package.
+- `movement.blood` of stage 4: `set_position` needs a `radius: Size` for the creatures of a rest (20 by 20). C++ looks at a single tile there, not at the circle of the actor.
+
+**Settled by the implementation of stage 5**
+
+- `World.map_in_use` is the world map used last, which stays if no map has the area. `World.change_area_map(mut, area, day) -> bool` in `area_loader.blood` is `Map::ChangeMap`.
+- `select_actor`, `select_all`, `leave_party` and `swap_members` need `{files}` too, as they read tables. "Selection Sounds Frequency" is 0 without an option, and `with_demo_game` reads it from `gem-demo.ini`.
+- `move_actor` and `remove_actor` also end the walk and its waiting request, as `Map::RemoveActor`.
+- `WorldEvent.Autosave` comes before the orders to travel. C++ saves inside of the call, so WS-14 has to know that the orders may have run when it reads the event.
+- `GLOBAL::x` in a spawn file works here and not in C++, which is D39 of `blood/AGENTS.md`.
+- For later stages: `LoadIniSpawn` in `load_area` with the creatures of areas, which needs `Creatures` (6), and which gives each area of a game with SPAWN_INI at least `SpawnFile.empty`, or the nameless one does not come back;
+  experience for locks and traps, which needs `GuiRules` and `Resources` in the functions of `lock.blood` (8);
+  the calls of `update_spawns`, `check_spawns` and `exit_spawns`, and `HasWeather` and `GetWeather` with the part of `DrawWeather` that draws no pixels (13). Other gaps have a comment `shortcut:` with their stage.
+
+### Stage 6
+
+The tests in `blood/world/{stat_changes,stats,levels}_tests.blood` compile only with these names and those of the loader.
+Everything is `pub` in `gemrb.world`, functions are methods of `World`, `{files}` stands for `std.Log, gemrb.res.Resources` and `{all}` for `{files}, Effects, GuiRules`.
+
+**`services.blood`**
+
+- `Effects` has a new function `undo_spell(mut world: World, spell: ResRef, target: ActorId)`, which does nothing in `Effects.Off`. `EffectQueue::RemoveAllEffects(ResRef)` does two things: it removes the effects of the spell
+  from the list, which stage 6 does itself, and it applies the permanent changes of the first ability (timing 1, opcodes with `EFFECT_SPECIAL_UNDO`) backwards, with 0xffffffff - parameter 1. The second is `undo_spell`, for WS-12.
+- The vectors have that second part: the harness only wrote down `ApplySpell`, but the undoing ran. In `[refreshing in how]` a druid who loses levels from 15 on takes back `FATIIMM.SPL`, whose opcode 93 sets the base fatigue to -1.
+  The layer `Undoing` in `stats_tests.blood` does this for opcode 93 only, the only one in the files of class tables that can be undone. It goes when WS-12 has the opcodes.
+
+**`stat_changes.blood`**
+
+- `enum StatChange { Add, Set, Percent, Multiply, Divide, Modulo, And, Or, BitAnd, BitOr, Not }`.
+- `change_base(mut, id: ActorId, stat: u32, value: u32) -> bool needs {all}` (`SetBase`), `change_base_only(mut, id, stat, value) -> bool` (`SetBaseNoPCF`), `change_stat(mut, id, stat, value, react: bool) -> bool needs {all}` (`SetStat`).
+  False for a stat from 256 on and for an actor who is not there.
+- `adjust_base(mut, id, stat, value, kind: StatChange) -> i32 needs {all}` (`NewBase`), `adjust_stat` with the same parameters (`NewStat`). Both give the change, and 0 for a stat or an actor that is not there.
+  All sums and products wrap at 32 bits. `Divide` and `Modulo` by 0 change nothing.
+- The highest armor class is 20 with REVERSE_TOHIT and 199 without, whatever RULES_3ED says.
+- An ability of 0 or less kills with DEATH_ON_ZERO_STAT, unless the actor has the effect `MinimumBaseStats` with parameter 2 = 1. Otherwise the modified ability becomes 1.
+- `luckbon.2da` is read by the number of the row, not by its name.
+- A creature cries out if 3 * old > maximum and 3 * new < maximum, products of 32 bits that are compared with a sign.
+- Low morale draws one number from 1 to 3 for the kind of panic, unless the current action has ACF_OVERRIDE, the game is in a cutscene or a dialog, both `state_override_flag` and `state_override_time` are set, or the old value was 0.
+  A panic ends, with all actions, if the morale rises over `IE_MORALEBREAK` in this very change, or if that stat is 0. The panic itself and its state are stage 8, and the tests only look at whether a number is drawn.
+
+**`levels.blood`**
+
+- `active_class(actor: Actor) -> u32`, `class_mask(actor) -> u32`, `is_dual_classed(actor) -> bool`, `is_dual_inactive(actor) -> bool`, `class_level(actor, index: u64) -> u32` (the index is `ISFIGHTER` and so on, 0 from 13 on),
+  `xp_level(actor, modified: bool) -> u32`, all without `mut`.
+- `apply_kit(mut, id, remove: bool, class: u32, levels: i32) -> bool needs {files}, Effects`.
+- The class mask of a class without a number in `classes.2da` has the highest bit, since C++ shifts by -1.
+- An innate ability or a song that is learned brings its own slot. The slot stays when the ability is taken away. Only IWD2 looks whether the ability is known already.
+- `GetFavoredPenalties` puts another class with the level of the favoured one at the end of the sorted list. The test keeps this.
+- A psionic spell is learned as a wizard spell. A song has a book only in IWD2 and with IWD_MAP_DIMENSIONS, elsewhere it is not learned.
+- `FA_` and `FS_` learn a spell and forget it at once, which leaves a slot for innate abilities or for songs, and then apply it.
+- Each class of IWD2 has its own limit of experience (D848).
+- The nameless one (`IE_SPECIFIC` 2 with PST_STATE_FLAGS) takes the places of his levels from another row of the classes than his class says.
+
+**`stats.blood`**
+
+- `create_derived_stats(mut, id) needs {files}`, `refresh_effects(mut, id) needs {all}`, `number_of_attacks(mut, id) -> i32 needs {files}`, `calculate_speed(mut, id) -> i32 needs {files}`. `consolidate_party(mut) needs {all}` now refreshes all members.
+- `number_of_attacks` of IWD2 also sets the attack bonus and its step. In the lines of the vectors the attack comes after that call.
+- `GetHpAdjustment` and `RefreshHP` compare the hit points that are left without a sign, so only a sum of exactly 0 is lifted to 1. Negative ones stay.
+- `SetupFist`: a new item goes into the slot, and a table without a name for the class empties it (`KillSlot`). Both weigh again and send `Refresh(EF_ACTION)` for a selected actor.
+  In a game with random treasure an item that does not exist changes nothing. The row is `IE_SPECIFIC` in pst and the class elsewhere (`FistStat`).
+- Each refresh replaces the bonuses of the armor class for dexterity and wisdom, in all games: `SetDexterityBonus` and `SetWisdomBonus` have `mod` 1 if it is not given (`CombatInfo.h:38`). What an effect gave before does not count.
+- `number_of_attacks` of IWD2: a monk with a weapon has the attack bonus of a thief and steps of 5. `State:Diseased` with parameter 2 of 10 and 13 takes 2 each, also below 0.
+- Other rules without vectors that the tests have: the feats Blind Fight and Strong Back, `luck.2da` with a column of values, the luck by difficulty, icons that go off unless an effect shows them, the end of a charm by an attack,
+  the mark of processed triggers, `step_start` of an actor who cannot move, and the delay of the complaint about fatigue by the length of a round.
+- Hard mode changes the base stats once, and not for members of the party. The new levels count in `IE_CLASSLEVELSUM` only after the next `create_derived_stats`.
+
+**`actor_loader.blood` and the loading of areas**
+
+- `load_actor(mut, data: gemrb.formats.Creature) -> ActorId needs {files}`, `load_character(mut, data: gemrb.formats.Character) -> ActorId needs {files}`, and the layer `Creatures.Files`.
+- A file that is missing, cut off or wrongly signed gives `.None`. It takes no id, draws nothing and is logged by name. An area leaves that creature out and goes on with the next one.
+- `load_area` and the functions of `spawns.blood` need `Creatures`, `Effects` and `GuiRules` too. `enter_area`, `join_party` and `leave_party` need `{all}`.
+- The avatar is the last row, by number, that is not above the lower 16 bits of the id. Below the first row there is none (D835): circle size, `IE_DONOTJUMP` and speed are 0, and the actor explores nothing.
+- The movement rate comes from `moverate.2da` by the full id, else from the number of walk pictures, else it is 9.
+- The first entry into an area has up to two draws: the walk pictures, made in the first refresh unless `moverate.2da` has the animation, and the stance pictures, made again by `SetUsedWeapon`.
+  Pictures of one frame draw nothing. The equipped slot does not matter. Later entries draw nothing.
+- `load_area` adds the members without settling them, then the NPCs, then all settle in from the last to the first (`InitActors`). With SPAWN_INI it then looks around and enters the spawn file, which is
+  `SpawnFile.empty` if the area has none.
+- A stack size of 1 counts as 0. A memorized spell that two pages name belongs to the first one.
+- `World.control.difficulty` starts at 3, as `Difficulty Level` in `defaults.ini`.
+- Left out of T598: the three random items of pst (`ResolveRandomItem`, stage 9) and the fist of iwd2, whose table the generator had not loaded. Left out of T597: the event `effects off` of the nameless one (stage 9).
+
+**What belongs to later stages**
+
+- No section and no field of `[changes of stats in ...]` and `[refreshing in ...]` is left out. Slots with a bonus, circle size, speed and stance come from rules of `Actor` that stage 6 has.
+- Stage 6 has only the part of `KillSlot` that empties the slot. Taking off an item with its effects, armor and weapons in `refresh_effects` are stage 9.
+- Learning and forgetting is only what the class tables need. The other rules of the books are stage 10.
+
+**Expected values from reading C++, for the next build of the vectors**
+
+- `hard mode`: bg2 and iwd2, an enemy, a controllable one, a member, and both flags. Fields: base stats, attack.
+- `kits`: `ApplyKit` with more, equal and fewer levels, for one class, several and two in turn. Fields: known spells, memorized spells, slots, the spells that were applied and taken back.
+- `nameless one`: `IE_SPECIFIC` 2 and three levels in pst. Fields: all class levels, active class, average level.
+- `experience`: `AddExperience` in iwd2 by race, subrace, sex and mix of classes, and in bg2 at the limit of a class while the old class sleeps. Field: experience.
+- `fists`: `SetupFist` with a new item, with an empty name and with an item that does not exist, selected or not, and by `IE_SPECIFIC` in pst. Fields: slot, weight, events.
+- `morale`: changes of `IE_MORALE` around `IE_MORALEBREAK` with and without a panic, an order, a cutscene and the override of the game. Fields: state, actions, number of draws.
+- `zero stats`: each ability at 0 in bg2ee with and without `MinimumBaseStats`, and in iwd. Fields: ability, flags.
+- `armor bonuses`: `RefreshEffects` in iwd2 and bg2 after an effect gave another bonus, which has to be replaced. Fields: bonus, total.
+- `first area`: `SetMap` in iwd2 for each equipped number and an item in one slot of the weapon sets, also numbers above 3. Field: the equipped number after it.
+- `area actors`: `AREImporter::GetActor` in iwd2 and pst with each flag, the margin of the difficulty, the troll of ar6104 and a dead one whose body goes. Fields: flags, allegiance, `IF_CLEANUP`.
+- `skill table`: `GetSkill` in iwd2 with a short row in `skillsta.2da`. Field: skill. Also with a name that is no stat, which counts as a stat of 0.
+- `attacks`: `GetNumberOfAttacks` in iwd2 for a monk with and without a weapon, alone and with another class, and with both diseases. Fields: number, attack bonus, step.
+- `charm`: `RefreshEffects` after an attack, by allegiance of both and kind of the effect. Fields: allegiance, effects, flags of the triggers.
+- `books`: `GA_`, `FA_` and `FS_` for spells of all kinds in bg2, how and iwd2. Fields: known spells, memorized spells, slots.
+- `icons`: drink, fatigue and an effect `Icon:Display`. Field: portrait icons.
+- `bonus luck`: `luck.2da` with a column of values, at each difficulty. Field: luck.
+- `experience limit`: each class of iwd2, to confirm D848. Field: experience.
+- `hurt`: hit points from above to below a third, also with values from 2^30 on. Field: messages.
+- `speed`: `CalculateSpeed` in pst with an avatar that has a walk scale, walking and running, at each factor of encumbrance. Field: speed. For stage 11.
+- `luck`: a change of the wisdom in pst with a `luckbon.2da` whose rows have other names. Field: luck.
+**After the merge with stage 11**
+
+- `set_animation` makes `drawing.animation` with its colors, equipment and a locked palette, clears `parts` and `shadow`, and calls `update_circle`. The movement rate comes from the number of real walk pictures, and an actor without `drawing.animation` explores nothing.
+- `World.animation_files` is new: every change of a stat can reach `SetAnimationID`, which needs the pictures. The first animation loads them. Drawing takes its files as a parameter, so WS-16 should hand it this field, or both keep the pictures.
+- `calculate_speed` with RESDATA_INI uses the walk and run scale of the avatar. The repository has no `resdata.ini`, so in the vectors all scales and speeds of pst are 0.
+- Open: the pulse of the circle and the speed per tick (stage 8), two weapons, ranged weapons, their colors and effects of equipment (stage 9), overlays and the seven eyes (stage 12).
+
+### Stage 9
+
+Names that the slices share. Everything is `pub` in `gemrb.world`, functions are methods of `World`, `{files}` is `std.Log, gemrb.res.Resources` and `{all}` is `{files}, Effects, GuiRules`. Test coders may add names, and write them here.
+
+**`services.blood`**: `Effects` has two new functions, which do nothing in `Effects.Off`:
+
+- `add_equipping(mut world: World, effects: EffectList, target: ActorId)` is `AddAllEffects` within `Actor::AddEffects`. The caller refreshes the actor afterwards, also without any effect.
+- `remove_equipping(mut world: World, target: ActorId, slot: i32) -> bool` is `RemoveEquippingEffects`. True makes the caller refresh the actor.
+
+**`items.blood`** (slice 1), only questions, on `gemrb.formats.Item` where they need no world:
+
+- `Item.weapon_ability(ranged: bool) -> Option<u64>`, `Item.equipment_ability(count: u64) -> Option<u64>`, `Item.ability_number(which: i32) -> Option<u64>` (-1 the melee one, -2 the ranged one), `Item.damage_potential(ranged: bool) -> i32` (-1 for none),
+  `Item.casting_distance(which: i32) -> u32`, `Item.name_text(identified: bool) -> u32`, `Item.description_text(identified: bool) -> u32`, `Item.use_charge(mut usages: Vec<u16>, which: i32, expend: bool) -> u16`.
+- `item_effects(mut, id: ActorId, name: ResRef, item: Item, which: Option<u64>, slot: i32, projectile: u32) -> EffectList needs {files}, Effects` (`GetEffectBlock`, `None` for wearing). Effects on the wearer go to `Effects.apply` at once.
+- `item_projectile` gives the number, range and form that stage 12 makes a projectile of. `glow_effect(gradient) -> Option<LiveEffect>`, `damage_details(item, which) -> Vec<DamageDetail>`.
+- `why_unusable(id, name: ResRef, item: Item) -> Option<u32> needs {files}` (`Unusable`, the number of the text), `check_usability` (`CheckUsability`), `disabled_text(id, name, kind) -> Option<u32>`, `proficiency(id, kind: u8) -> i32`, `stars(id, kind) -> i32`.
+- `Rules.items: ItemRules` has the masks of the types (`itemtype`), multipliers and ranges of critical hits, exclusions, usability tables and lists of random treasure. `Rules.fits(kind: u32, slots: u32) -> bool` is `CheckItemType`.
+- `find_item` is there already. It loses its `shortcut:`, as the option of melee projectiles comes from the rules.
+
+**`inventory.blood`** (slice 2):
+
+- `enum ItemPlace { Slot(u64), Worn, Backpack }` (a slot, `SLOT_AUTOEQUIP`, `SLOT_ONLYINVENTORY`), `enum AddResult { Added, Partial(InventoryItem), Refused(InventoryItem) }`. Whoever adds an item always gets back what found no room, so nothing is lost.
+- `add_item(mut, id, item: InventoryItem, place: ItemPlace, kinds: u32 = 0xffffffff, ranged: bool = false) -> AddResult`, `take_item(mut, id, slot: u64, count: u32) -> Option<InventoryItem>`, `equip_item(mut, id, slot) -> bool`,
+  `unequip_item(mut, id, slot, uncurse: bool) -> bool`, `equip_best_weapon(mut, id, flags: u32) -> bool`, `set_equipped(mut, id, number: i16, header: u16, without_effects: bool = false) -> bool`, `break_item(mut, id, slot)`,
+  `drop_slot(mut, id, slot: Option<u64>, flags: u32, at: Point) -> bool`, `drop_items(mut, id, name, flags, at) -> bool`, `destroy_items(mut, id, name, flags, count: u32) -> u32`, `enforce_usability(mut, id)`, `check_expiry(mut, id, hour: u32)`, all `needs {all}`.
+- `charge_items(mut, id, hours: u32)`, `deplete_items(mut, id, weapons: bool)`, `resolve_expiry(mut, id, hour)`, `count_items(id, name, stacks: bool, bags: bool) -> u32`, `find_stealable(mut, id) -> Option<u64>`, `why_cant_equip(id, slot, two_handed: bool, ranged: bool) -> Option<u32>`,
+  `used_weapon(id, left: bool) -> (Option<InventoryItem>, i32)`, `is_dual_wielding(id) -> bool`, `equipment_exclusion(id, slot: Option<u64>) -> u32`, `equipment_list(id, first: u64, count: u64)`, `averts_critical(id) -> bool`, `cache_weapons(mut, id)` (`CacheAllWeaponInfo`), all `needs {files}`.
+- `new_item(mut, name, charges: [i32; 3], expiry: u16 = 0) -> Option<InventoryItem> needs {files}` (`CreateItemCore`, with `ResolveRandomItem`).
+- `is_slot_blocked(id, slot) -> bool`, `launcher(id) -> u64` and `launcher_for(id, kinds: u32) -> u64 needs {files}` (the slot of the bow, or of the fist), `copy_inventory(mut, from, to) needs {all}` (`CopyFrom`).
+  `equipment_list` gives `(Vec<WornAbility>, bool)`, with `WornAbility { name, slot, number, charges }`, and the bool says that there are more. `WeaponInfo.ability: Option<u64>` is `extHeader`.
+- C++ rules that the tests keep: the last slot for quivers and the last one for weapons do not count when a ranged weapon is chosen, a thrown dagger has the range of its first ability, the flag 8 drops nothing, and dropping only gold answers false.
+- The piles of containers keep their functions in `container.blood`. Both use one `merge` of stacks.
+
+**`stores.blood`** (slice 3):
+
+- `struct Shop { store: gemrb.formats.Store, weights: Vec<i32>, purchased: Vec<u32>, triggers: Vec<Option<Trigger>>, has_triggers: bool, owner: u32 }`. The lists have one entry for each item, and a weight is -1 until it is known.
+  `World.shops: Map<ResRef, Shop>` holds those that are open or changed, which is `gamedata`'s cache of stores with bags as well.
+  A trigger from a file has the id 0 and the number of its text in `int0`. `supply` keeps that number too.
+- `load_shop(mut, name) -> bool needs {files}`. `add_to_shop`, `remove_from_shop` and `take_from_bag` open the store themselves, and the others that take the name of a store need it open.
+- `Shop.accepts(world, kind: u32, flags: u32, from_party: bool) -> u32` (`SHOP_*`), `real_stock(mut, name) -> u64` and `shop_item(mut, name, index: u64, by_trigger: bool) -> Option<u64>`, both `needs Scripts`.
+  `Scripts.check` gets the one selected member, or `.Game` without one.
+- `recharge(name, mut item)` and `identify(name, mut item)`, both `needs {files}`.
+- `add_to_shop(mut, name, item) -> bool needs {files}, Scripts`: false without a store, and the caller keeps the item. `remove_from_shop(mut, name, item, count) -> bool needs {files}`: the count 0 takes all.
+- `buy_from_shop(mut, id, name, index, count, steal: bool) -> Option<AddResult> needs {all}`: `.None` if there is nothing to buy. An entry whose last piece was bought is gone, otherwise `purchased[index]` says how many are left.
+  The caller limits the count, as C++ gives one piece more than the stock if more are asked for.
+- `count_in_bag(bag, name) -> u32` and `bag_has(bag, name) -> bool` do not keep a bag that is not open. `take_from_bag(mut, bag, name, count) -> Option<InventoryItem> needs {files}`.
+
+**Equipment in the world** (slice 4):
+
+- `World.read_item(mut, data, hour) -> Option<InventoryItem> needs {files}` is `ReadItem` with `ResolveRandomItem`; `.None` if nothing comes of it. Creatures and containers of areas load their items with it.
+  `World.load_treasure(mut, nightmare: bool) needs {files}` is `ReadRandomItems`; `ItemRules.load` takes the usual tables.
+- `leave_party(mut, id, return_critical: bool = false)`: the first member gets the critical items in games with SELLABLE_CRITS_NO_CONV. `refresh_actor(mut, id, hours)` is `Actor::Rest`, and charges items.
+- Fields of treasure tables are cut to 8 characters: `WSCROLL*10` is `WSCROLL` and keeps its charges. `*` is gold with the number 0. `UP` in a row of an unknown tier draws again from the same row.
+  A container is weighed after each item, so only the last one stays marked as new.
+- `respawn_nameless` calls `Effects.remove_equipping(id, -1)` if the area changes.
+- D895: a missing row, a list that does not exist, or a stack of 0, gives no item. D896: the fists fight. D897: only critical items go to the first member, and nothing happens if nobody is left. D898: the hand counts as empty.
+
+**Boundaries of the stage**
+
+- `UseItem` and `UseItemPoint` always make a projectile, so they are stage 12 (`item_use.blood`). Stage 9 has everything they ask before: `charge_item(mut, id, slot, which: i32, silent: bool, expend: bool) needs {all}`, `item_projectile`, `slot_item(id, which, header) -> Option<SlotItem>`.
+- `TryUsingMagicDevice`, `RequiresUMD` and quick items are stage 8. `MoveItemCore` is here for `leave_party`. The other script actions with items are WS-13.
+- D836: the item that cannot be worn goes to the backpack, or else to the ground.
+- `Effect.normalize` gives effects of version 1 no place and no source (-1,-1), and creatures use it as well. Who reads EFF files or the effects of area traps later has to call it.
+  Actors hold the changed effects, so WS-14 has to turn the save flags back when it saves, as `PutEffectV2` does.
+
+### Stage 11, scripted animations
+
+The tests in `blood/world/scripted_animation_tests.blood` (T615) compile only with these names and those of the earlier stages.
+Everything is `pub` in `gemrb.world`, and `needs {files}` stands for `needs { std.Log, gemrb.res.Resources }`. `ColorMod` and `changed_palette` come from `colors.blood` of the character animations.
+
+**`scripted_animation.blood`**
+
+- `ScriptedAnimation` is a `ScriptedAnimation` of C++, with its pictures in 3 phases times 16 directions. The fields that the tests use:
+  `name: ResRef` (what was asked for), `image: ResRef` (the BAM file), `palette: Option<Palette>`, `sounds: [ResRef; 3]`, `tint: Color`, `fade: i32`, `transparency: u32`, `sequence_flags: u32`, `position: Point`,
+  `x_offset`, `y_offset`, `z_offset: i32`, `light: Option<CellLight>` (from the first shown step on), `frame_rate: u32`, `orientations: u32`, `orientation: Orientation`, `orientation_flags: u32`,
+  `duration: u32` (0xffffffff has no end), `delay: u32`, `phase: i32`, `sound_phase: i32`, `twin: Vec<ScriptedAnimation>` (none or one, since `Box` cannot be changed in place), `active: bool`, `effect_owned: bool`, `just_created: bool`.
+  A test clones one.
+- `CellLight { size: Size, intensity: u8 }`, `Copy`, `Eq` and `Show`.
+- `World.load_scripted_animation(mut, name: ResRef, pair: bool) -> Option<ScriptedAnimation> needs {files}` is `GetScriptedAnimation`: a VVC file, or else a BAM file. `.None` without a file, with an empty name and with a damaged BAM file.
+  `World.read_vvc(mut, reader: Reader) -> ScriptedAnimation needs {files}`, `World.animate_bam(mut, name: ResRef, bam: Bam, cycles: BamCycles) -> ScriptedAnimation needs {files}` with `BamCycles { All, Second, Pair }`, the 0, 1 and 2 of `gettwin`.
+- `update(mut, orientation: Orientation, clock: CellClock, mut sounds: PlayingSounds, mut events: Vec<WorldEvent>) -> bool needs { std.Log }` is `UpdateDrawingState`, true at the end.
+  `CellClock { now: u64, time: u32, frozen: bool = false, time_stopped: bool = false }`, `Copy`: the time in ms, the game time, `IsFreezed` and `IsTimestopActive`.
+- `set_phase(mut, phase: i32, mut events)`, `stop_sound(mut, mut events)`. `stop_sound` is also the destructor of C++: who drops an animation calls it, or its sound goes on.
+- `set_sound(mut, phase: i32, sound: ResRef)` (not for the twin, and other phases do nothing), `play_once(mut)`, `set_delay(mut, u32)`, `set_default_duration(mut, u32)`, `set_orientation(mut, Orientation)`, `set_blend(mut)`,
+  `set_position(mut, Point)`, `set_effect_owned(mut, bool)`, `set_fade(mut, initial: u8, speed: i32)`, `detach_twin(mut) -> Option<ScriptedAnimation>`.
+- `set_full_palette(mut, name: ResRef) needs {files}`, `set_numbered_palette(mut, number: i32) needs {files}`, `set_gradient(mut, colors: [Color], translucent_shadows: bool, start: u64 = 4)` (at least 12 colors, of `pal16`),
+  `alter_palette(mut, change: ColorMod, translucent_shadows: bool)`.
+- `current_frame() -> u64` and `sequence_duration(multiplier: u32) -> u32` are those of the hold phase in the direction 0, whatever it shows. `shown() -> Option<view Animation>` is the picture of the phase and direction now.
+- `place(height: i32) -> Point` in the area, `drawing_region() -> Region`, and
+  `draw(viewport: Region, tint: Color, height: i32, flags: u32) -> Vec<CellPart>`, those of the twin first. `flags` has the values of `BlitFlags` in `gemrb.host`, on which this package does not depend.
+  `CellPart { picture: CellPicture, image: ResRef, palette: Option<Palette>, place: Point, flags: u32, tint: Color }`, `CellPicture { Frame(gemrb.image.Frame), Light(CellLight) }`. A light has no palette.
+- Constants. `i32`: `P_NOTINITED` -1, `P_ONSET` 0, `P_HOLD` 1, `P_RELEASE` 2. `u32`, of `transparency`: `IE_VVC_TRANSPARENT` 2, `IE_VVC_BLENDED` 8, `IE_VVC_MIRRORX` 0x10, `IE_VVC_MIRRORY` 0x20, `IE_VVC_NOCOVER_2` 0x400,
+  `IE_VVC_NO_TIMESTOP` 0x800, `IE_VVC_NO_SEPIA` 0x1000, `IE_VVC_TINT` 0x30000, `IE_VVC_GREYSCALE` 0x80000, `IE_VVC_SEPIA` 0x2000000. Of `sequence_flags`: `IE_VVC_LOOP` 1, `IE_VVC_LIGHTSPOT` 2, `IE_VVC_HEIGHT` 4, `IE_VVC_BAM` 8,
+  `IE_VVC_NOCOVER` 0x40. The name `FOREVER` is taken by a test.
+
+Oddities of C++ that stay:
+
+- The bits 0x10000 and 0x20000 of `transparency` mean a tint, and they also mirror the frames of a VVC file when it is loaded. The bits that mean mirroring do so only when it is drawn, by the direction, so `drawing_region` does not know of it.
+- `set_fade` sets the bit 0x1000, which is the color modulation of `BlitFlags` but here means no sepia. So a fade changes the alpha of `tint` and ends the animation, but is never seen: a tint takes its alpha from the parameter.
+- With 5 or 9 directions, a VVC file takes the cycle by the direction alone and ignores the numbers of its phases. It is not mirrored for the other half, unlike a BAM file.
+- A cycle without frames is one that is missing. The first empty cycle of a BAM file ends the count. A missing frame ends the phase, also in a loop.
+- Each existing cycle draws a random number when it is loaded, 16 for each phase of a VVC file, and starts at frame 0 anyway. A cycle with one frame draws none.
+- The first `update` never shows anything, even without a delay. The delay goes on while the game is frozen, the frames do not. When a spell stops the time, the frames of that time are skipped afterwards.
+- `duration` is a length until the first shown step, which adds the game time, also to the one of `set_default_duration`.
+- The place of a sound ignores `z_offset`. The first step in which a sound plays always moves it.
+- "Translucent Shadows" counts from the first VVC file on whose picture exists. It is a static variable in C++, here `World.translucent_shadows`. The vectors have it on.
+- The second part of a pair starts only through its parent. A twin that has ended does not end the parent.
+
+Differences from C++:
+
+- D870: a palette from a file is shared by all who use it, so `AlterPalette` and `SetPalette` change it for the others too, and twice for a pair. Here each animation has its own. No code calls them after `SetFullPalette` today.
+- D871: `Draw` and `DrawingRegion` read outside of the table in the phase -1 or 3, which a twin reaches when it ends first. Here there is no picture then, only the light and the point.
+- D872: `SetPalette` and `AlterPalette` crash for a picture without a palette (BAM V2). Here nothing changes.
+- D873: a frame that is missing crashes `Draw`. Here it has no part.
+- D874: a VVC file that is cut off gives undefined values. Here it is refused like one with a wrong signature. Offsets and sizes of the light near the ends of `i32` are limited, where C++ overflows. C++ counts very negative numbers of phases up one by one, here the result is computed.
+- D958: `BMPImporter` reads 256 colors for 8 bits and ignores that the file ends before, so the others are memory that nobody wrote. Here they are opaque black. A generator that uses a palette of a BMP needs a file with all colors.
+
+**Changes in files of earlier stages**
+
+- `events.blood`: `Sound` gets `loops: bool = false` and `number: u32 = 0`, and `WorldEvent` gets `ChangeSound(SoundChange)`. `SoundChange { number: u32, order: SoundOrder }`, `SoundOrder { Move(Point), EndLoop, Stop }`, both `Copy`, `Eq` and `Show`.
+  `PlayingSounds { last: u32 = 0, playing: Vec<u32> = [] }` stands for the handles: a sound that may change later gets the next number, and the host (WS-13) keeps the numbers of those that play in `playing`.
+  Without a host nothing plays, as in the vectors, where each step goes on to the next sound.
+- `world.blood`: `World.sounds: PlayingSounds`, `World.translucent_shadows: bool = false`.
+
+**For stage 12 and later**
+
+- `DrawnObject.Scripted` needs `place(0)` and `drawing_region()` for the walls. An area keeps its animations sorted by `position.y`, a new one before those with the same or a higher one, and calls `update` with their own direction.
+- `VEFObject` (`.vef` files and their 2DA form) is in none of the tables of this design. `Map.vvcCells` and projectiles hold them, not `ScriptedAnimation`.
+- `PolymorphCache` gets no struct here. Only `fx_polymorph` uses it (WS-12), which can declare the small one it needs beside itself.
+
+### Stage 11, characters
+
+The tests in `blood/world/avatars_tests.blood`, `character_animation_tests.blood` and `colors_tests.blood` (T612 to T614) compile only with these names and those of the earlier stages.
+Everything is `pub` in `gemrb.world`, and `needs {files}` stands for `needs { std.Log, gemrb.res.Resources }`. The drawn actors (T650 to T652) use the same names and have a section of their own.
+
+**`avatars.blood`**
+
+- `Avatar`, `Copy`, is a row of avatars.2da (`AvatarStruct`): `id: u32`, `prefixes: [ResRef; 4]`, `kind: u8` (the `IE_ANI_*` of CharAnimations.h), `circle_size: u8`, `size: u8` (a letter, 0 for `*`), `palette: ResRef`, `blood_color: i8`, `flags: u32`,
+  `walk_scale: u32`, `run_scale: u32`, `bestiary: i32`, `walk_sound: ResRef`, `walk_sound_count: u8`, `stances: [u8; 19]`, `shadow: ResRef`. All but the first two have the defaults of C++: 0, empty names, -1 for `bestiary`, and each stance for itself.
+- `load_avatars(mut tables: Tables, resdata: Option<Ini>) -> Vec<Avatar> needs {files}` reads avatars.2da and, if they exist, bloodclr.2da, walksnd.2da, stances.2da, shadows.2da, wingbuff.2da and the sections of `resdata`. The result is sorted by `id`.
+- `Rules.avatar(rules, animation: u32) -> Option<Avatar>` is the lookup in the constructor of `CharAnimations`: the last row whose number is not above `animation`.
+
+**`colors.blood`**
+
+- `ColorChange { None, Add, Tint, Brighten }`, `Copy`, `Eq` and `Show`, and `ColorMod`, `Copy`, are `RGBModifier`: `kind: ColorChange = .None`, `color: Color` (no default), `speed: i32 = 0`, `phase: i32 = 0`, `locked: bool = false`.
+- `Gradients { short: Vec<Vec<Color>> = [], long: Vec<Vec<Color>> = [] }` holds the rows of 16 and of 32 colors. `Gradients.load() needs {files}` takes them from the images `Palette16` and `Palette32` of gemrb.ini.
+  `gradient(rows: [Vec<Color>], index: u8) -> view Vec<Color>` is `GetPalette16` and `GetPalette32`.
+- `doll_palette(gradients: Gradients, colors: [u32; 7], part: u32) -> Palette` is `SetupPaperdollColours`. Without gradients all colors are clear.
+- `changed_palette(palette: Palette, change: ColorMod) -> Palette` is `SetupGlobalRGBModification`. `changed_parts(palette: Palette, changes: [ColorMod]) -> Palette` is `SetupRGBModification`, with the 8 changes of one part.
+
+**`character_animation.blood`**
+
+- `AnimationFiles` has a default for each field, `gradients: Gradients` is `pub`, and it keeps the files that were read. `AnimationFiles.load(mut tables: Tables) -> AnimationFiles needs {files}` reads the gradients and animfps.2da.
+  `bam(mut, name: ResRef, silent: bool = true) -> Option<view Bam> needs {files}`.
+- `CharacterPart { file: ResRef, cycle: u8, animation: gemrb.image.Animation }`.
+- `MissingStance` is the failure of a stance that the kind does not have.
+- `CharacterAnimation` is `CharAnimations`. The fields that the tests use: `avatar: Avatar`, `stance: u8`, `next_stance: u8`, `auto_switch: bool`, `sets: Vec<Vec<Option<CharacterPart>>>`, `palettes: Vec<Option<Palette>>` and `changed_palettes: Vec<Option<Palette>>`
+  (`PartPalettes` and `ModPartPalettes`: 0 to 4 body, 5 weapon, 6 second hand, 7 helmet), `changed: [bool; 8]`, `change_of_all: ColorMod`, `changes: [ColorMod; 64]`, `last_change: u64`, `locked: bool`.
+  For drawing there is also `shadow_palette: Option<Palette>`.
+- `CharacterAnimation.new(rules: Rules, id: u32, armor: u8) -> Option<CharacterAnimation> needs { std.Log }`. `.None` and an error in the log if no row fits.
+- `set_armor(mut, armor: u8)`, `set_ranged_type(mut, kind: u8)`, `set_weapon_type(mut, kind: u8) needs { gemrb.res.Resources }`, `set_weapon(mut, name: str)`, `set_offhand(mut, name: str)`, `set_helmet(mut, name: str)`.
+- `animation(mut, stance: u8, orientation: Orientation, mut files: AnimationFiles, mut rng: Rng) -> Option<u64> needs {files} fails { MissingStance }` is `GetAnimation`. The answer is a position in `sets`, whose parts are `.None` without a file.
+  `shadow(mut, stance, orientation, mut files, mut rng) -> Option<u64> needs {files}` is `GetShadowAnimation`, with the picture in the first of its parts. A position holds until the first `animation` after one of the `set_*` functions above changed the files.
+- `part_count() -> u64` is `GetTotalPartCount`. `order(orientation: Orientation) -> Vec<u64>` is `GetZOrder`, empty if the parts are drawn as they come. `part_palette(part: u64) -> Option<view Palette>` is `GetPartPalette`.
+- `set_colors(mut, colors: [u32; 7], mut files) needs {files}`, `lock_palette(mut, colors: [u32; 7], mut files, mut rng) needs {files}`, `end_color_changes(mut)` (`CheckColorMod`), `pulse(mut, now: u64, mut files) needs {files}` (`PulseRGBModifiers`, in ms).
+- `change_color(mut, place: u32, kind: ColorChange, speed: i32, color: Color, phase: i32)` is `Actor::SetColorMod`.
+
+The tests take the numbers of the stances from the constants of `movement.blood` and need these new ones, all `u8`: `DAMAGED` 4, `SHOOTING` 8, `HIDING` 15 and `PST_STARTING` 18, and `WALKING`, which exists already. `CASTING`, `EMERGING` and `SITTING_UP` are new too.
+Constants of `character_animation.blood` that the drawn actors use: `KIND_ONE_FILE`, `KIND_TWO_PIECE`, `KIND_TWENTY_TWO`.
+
+Oddities of C++ that stay:
+
+- Rows of avatars.2da with the same number, which `how` has, keep the order of the file, and the last one is found. Tables that name a number (stances, shadows, wingbuff) change only the first one, and tables with ranges change all. The sort has to be stable.
+- The sections of resdata.ini count the rows of the file, not the sorted ones.
+- A file that is found draws a random number when its cycle has more than one frame, and starts at frame 0 anyway. So every new picture draws, one that is known does not.
+  The generator of the vectors loads the game first, which takes one number. The test of T613 takes it before the first avatar.
+- Turning the head draws a number for the choice between two cycles (kind 0) or two files (PST). PST draws it for every picture, also when there is no choice.
+- Two weapons of a kind 6 whose file for the slash is missing count as one hand. Only that file is asked for.
+- The first four colors and the eight from 0xa8 on do not change with the changes of a part. A change of all colors leaves only the first two.
+- Brightening in pulses adds the old red where it multiplies the old green and blue.
+- The phase 0 locks a change of all colors. For one part it sets no lock, but it passes one, and it makes `end_color_changes` end the change.
+- A new stance takes the palette of the picture that it shows (some giants), except for ankhegs. Equipment keeps the palette of its first picture until it changes.
+- `lock_palette` does nothing for PST. With a lock, colors still come through. Changes do not, except for avatars whose palette comes from a file.
+
+Differences from C++:
+
+- D860: a stance that the kind of animation lacks, a stance above 18 and an unknown kind end the program. Here `animation` fails with `MissingStance`, the shadow is missing, and the animation can go on with other stances.
+- D861: equipment in true color (BAM V2) has no palette, which crashes C++. Here it is drawn without one.
+- D862: without avatars.2da the program ends. Here there is an error in the log, and no avatars.
+- D863: a body or equipment whose first picture is missing crashes `GetAnimation`. Here the part has no picture.
+- D867: "ready" that `stances.2da` maps to turning the head never ends or crashes for PST without these files. Here it takes the file for "ready".
+- D868: an armor above 3 counts as 3, and a weapon type above 2 (except 100) changes nothing. C++ reads outside of its tables. The vectors show the armor only.
+- D869: a kind of four parts with a name of 8 letters has its digit written behind the end of the name. Here the digit is dropped.
+- D832 and D835 are settled here: a body in true color is mirrored like the others, and a number below the first row has no avatar.
+
+**Changes in files of earlier stages**
+
+- `rules.blood`: `Rules.avatars: Vec<Avatar> = []`. `Rules.load` fills it with `load_avatars`, and reads resdata.ini only with `GFFlags.RESDATA_INI`.
+- `gemrb.formats`, `table.blood`: `Table.row_uint(table, row: u64) -> u32`, the name of a row as a number, 0 for other text, beside `Table.uint`.
+
+**Time of the tests**
+
+The tests "T613 files of all animations of <game>" have `@tag("slow")`: all eight take 16 s, but one of them takes 50 s with `--guard`, more than half of it for the texts that the test builds. See `blood/AGENTS.md`.
+
+### Stage 11, drawn actors
+
+The tests in `blood/world/actor_drawing_tests.blood` (T650 to T652) compile only with these names, those of the characters and of the scripted animations, and those of the earlier stages.
+Everything is `pub` in `gemrb.world` unless it says "package", and `needs {files}` stands for `needs { std.Log, gemrb.res.Resources }`.
+
+**`actor_drawing.blood`**
+
+- `ActorDrawing`, the field `drawing` of `Actor`: `animation: Option<CharacterAnimation>`, `scripted: Vec<ScriptedAnimation>` (sorted by `y_offset`), `parts: Vec<StancePart>` and `shadow: Vec<StancePart>` (`currentStance`, from behind to the front),
+  `body: Region` (the box without mirror images, blur and scripted animations). `figure.bounds` is the whole box, `drawingRegion` of C++.
+- `StancePart { set: u64, part: u64, palette: Option<Palette> }` is a place in `CharacterAnimation.sets`. `parts[0]` leads the others: stages 7 and 8 ask it whether the stance has ended.
+- `Actor.add_scripted_animation(mut, move cell: ScriptedAnimation)` is `AddVVCell`: at the place of the actor, after those with the same `y_offset`.
+- `World.update_drawing(mut, id: ActorId, now: u64, mut files: AnimationFiles) -> bool needs {files}` is `UpdateDrawingState`: the scripted animations, `AdvanceAnimations`, and the boxes. False without pictures, and then the boxes stay.
+- `World.draw_actor(id: ActorId, viewport: Region, base_tint: Color, tint: Color, flags: u32) -> Vec<ActorPart>` is `Draw`. `base_tint` is the light at the place, `tint` has the global tint too, and `flags` has the values of `BlitFlags`.
+  `ActorPart { Picture(CellPart), Circle(Point), Reticle(Point) }`. All places are relative to the viewport. The circle takes its size and color from `motion`.
+- `World.shows_circle(id: ActorId) -> bool`, `World.shows_reticle(id: ActorId) -> bool`, `World.has_body_heat(id: ActorId) -> bool`: `ShouldDrawCircle`, `ShouldDrawReticle`, `HasBodyHeat`.
+- `World.update_circle(mut, id: ActorId)` is `SetCircleSize`. It sets `circle_size`, `circle_factor`, `selected_color` and `hovered_color` of `motion`, and needs only the avatar. The colors are RGBA. The number of the circle's picture follows from the color (WS-16).
+- `World.play_walk_sound(mut, id: ActorId, now: u64) needs {files}` is `PlayWalkSound`. It reports a `Sound` with `actor`.
+- `paper_doll(name: ResRef, colors: Option<[u32; 7]>, part: u32, translucent_shadows: bool, mut files: AnimationFiles) -> Option<PaperDoll> needs {files}` is `GetPaperdollImage`, with `PaperDoll { first: Sprite, second: Sprite }`. `part` is that of `doll_palette`.
+- Package: `Actor.is_underground() -> bool`, and `World.hide_or_emerge(mut, id: ActorId, emerge: bool)`, which is `HandleAnkhegStance`.
+- `SetColorMod` of an actor is `CharacterAnimation.change_color`. T650 tests it.
+
+Order of the parts: scripted animations with `y_offset` below 0, the circle or the reticle, mirror images behind, blur behind (directions 12 to 3), shadow, body, blur in front (directions 4 to 11), mirror images in front, the other scripted animations.
+
+Oddities of C++ that stay:
+
+- `draw_actor` without pictures of the stance still gives the circle and the scripted animations behind the actor, not those in front. In the game this does not happen, see "For later stages".
+- The spell trap and the bounce overlays (rows 2 and 24 of overlay.2da) stand still with `IE_DISABLEOVERLAY`, and are drawn and in the box all the same.
+- An overlay that belongs under the actor has a `z_offset` of -1, but the order is by `y_offset`. So it is drawn in front.
+- `IE_TRANSLUCENT` counts by its lowest byte: 256 is opaque. Blur replaces it with 160, and an invisible actor who is not on the side of the party with 255.
+- The ground lifts the body and its copies, not the circle and the scripted animations.
+- Infravision tints the body and the copies in front of it, not those behind it.
+- The reticle does not ask for the size of the circle, and the target of the dialog has one after the dialog too, until there is another target.
+- A target of the dialog has a circle in a cutscene, but not below the ground.
+- One draw for the sound of a step comes before it is known whether there is a sound. A name of 8 letters gets no suffix.
+- Those who hold still for a while skip frames afterwards, since `LastFrame` changes the start of the animation.
+- `ClearPath` lets an ankheg emerge only with `reset_destination`, and only from a path that is not empty. A longer path does not make it hide again.
+
+Differences from C++:
+
+- D864: more than 8 mirror images read outside of a table. Here there are at most 8.
+- D865: a paper doll without two different frames, or in true color (BAM V2), crashes C++. Here there is none without two frames, and none in true color with colors.
+- D866: an actor without an animation crashes `HandleAnkhegStance`, `ShouldDrawCircle`, `HasBodyHeat` and `IsInvisibleTo`. Here he does not go below the ground, and is warm.
+
+**Changes in files of earlier stages**
+
+- `actor.blood`: `Actor` gets `drawing: ActorDrawing = ActorDrawing {}`.
+- `world.blood`: `Control` gets `dialog_target: u32 = 0`, the `targetID` of the dialog. WS-16 sets it.
+- `events.blood`: `Sound` gets `actor: Option<ActorId> = .None`, for the sounds of steps.
+- `movement.blood`: `clear_path` with `reset_destination` calls `hide_or_emerge(id, true)` before the path goes. `accept_walk` for a new walk, and the answer to `RunAway`, call `hide_or_emerge(id, false)` after the path has come.
+- `area_queries.blood`: `is_hidden_from` hides an actor below the ground from everybody, after the exceptions of `RULES_3ED`.
+- `draw_list_tests.blood`: T581 now has the animations of its actors, and compares the walls around actors too. No line of its vectors is cut any more.
+
+**For later stages**
+
+- Stage 6 creates `drawing.animation` in `SetAnimationID`, where it also clears `parts` and `shadow`, and calls `update_circle`.
+- C++ also clears `currentStance` in `SetUsedShield`, `SetUsedHelmet`, `UnEquipItem` and for a change of armor in `EquipItem` (stage 9), but not in `pcf_armorlevel` (6), which keeps the old pictures until the next update.
+  Without `parts`, `UpdateActorState` (8) sets the stance awake or goes on to the next one. `SetUsedWeapon` calls `AdvanceAnimations` at once, so stage 9 makes `advance_stance` visible in the package.
+- An actor is drawn only if its last `update_drawing` was true, as `Map::DrawMap` does. Who draws keeps that answer.
+- `CharacterAnimation` has a copy of the colors where C++ has a pointer to the stats, so whoever changes a color stat calls `set_colors` (6).
+- Stage 8 calls `play_walk_sound` from the updates of actors: with the option "Footsteps", in the stance `WALKING`, and outside of dialogs and pauses.
+- WS-13 and WS-16: the caller of `draw_actor` gives the stencil for walls, the gray of a stopped time and the tints. Who plays a `Sound` with an `actor` sets `timers.next_walk_sound` of that actor to its end.
+- `AnimationFiles` is a parameter. It belongs next to the world in whoever owns the pictures.
+- `is_hidden_from` has only the flags that the drawing and the lookups use. Attacks and spells also ask for `STATE_INVIS2` (flags 3 and 7 of `IsInvisibleTo`): stages 7 and 12 add them. The lines of T651 show the order of the checks, not this state.
+- The missing stance of `AddPSTSuffix` has no debug message here.
+- `area_animation.blood` of stage 3 takes the rate of an animation from animfps.2da now, as C++. Before, it always had the default.
+
+### Stage 10
+
+Two slices, whose tests are written at the same time: **books** (`spellbook.blood`, T610, T670, T671) and **spells** (`spells.blood`, T611, T672, T673).
+The C++ generators are `blood/e2e/WorldVectorsBooks.h` and `blood/e2e/WorldVectorsSpells.h`, included by `WorldVectors.h` like those of stages 5 and 6.
+
+**Fixed before the tests**
+
+- `spells.blood` has `struct LoadedSpell { name: ResRef, data: gemrb.formats.Spell, casting_sound: i32 }` and `World.spell(mut, name: ResRef) -> Option<view LoadedSpell> needs {files}`. The spell is normalized, and kept in
+  `World.spells`, as `gamedata->GetSpell` does. A view ends with the next call, as with `Tables.load`. A file that is missing or broken gives `.None`.
+- `spells.blood` has `World.book_of_spell(mut, name: ResRef, level: u16, classes: u32, kit: u32) -> (u64, u16) needs {files}`: `CREImporter::FindSpellType`, the book and the level in it.
+- A book, a level and a place in it replace the pointers of C++ to known and memorized spells.
+- The list for the action bar is made when it is asked for. Only a list of chosen spells (`SetCustomSpellInfo`) is kept, until the book changes.
+- `spellbook.blood` takes over what stages 5 and 6 wrote for their needs: `World.learn` and `forget_spell` in `levels.blood`, `Spellbook.charge` in `rest.blood`, `ClearBonus` and the bonus slots in `stats.blood`. They call the new functions.
+- `RA_` in the class tables removes spells by their number.
+- `EffectList.remove_equipping` stays without the book. A function of the world calls it and takes away the memorized spells (`RemoveBonusMemorizations`), and `spawns.blood` uses that one.
+
+**`spells.blood`**
+
+All `World` functions with a name need `{files}`. A `view` of `World.spell` borrows the whole world, so take what is needed from it first.
+
+| Function | C++ |
+|---|---|
+| `World.spell(mut, name) -> Option<view LoadedSpell>` | `GameData::GetSpell` and what `SPLImporter` adds |
+| `LoadedSpell.ability_index(level: i32) -> Option<u64>`, `LoadedSpell.ability(index: u64) -> Option<view SpellAbility>` | `GetHeaderIndexFromLevel`, `GetExtHeader` |
+| `World.spell_effects(mut, name, ability: Option<u64>, level: i32, caster: Option<ScriptableRef>, at: Point, projectile: u32) -> SpellEffects` | `GetEffectBlock`; `.None` is -1, the effects of the spell itself |
+| `World.is_damage_spell(mut, name) -> bool`, `World.is_taming_spell(mut, name) -> bool` | `ContainsDamageOpcode`, `ContainsTamingOpcode` |
+| `World.visual_range(who: ScriptableRef) -> u32`, `World.casting_distance(mut, name, caster: ScriptableRef) -> u32` | `GetVisualRange`, `GetCastingDistance` |
+| `World.base_caster_level(actor, kind: u16, strict: bool) -> i32`, `World.any_caster_level(actor) -> i32` | `GetBaseCasterLevel`, `GetAnyActiveCasterLevel` |
+| `World.caster_level(mut, id, kind: u16) -> i32` | `GetCasterLevel` with `GetWildMod` and `CastingLevelBonus` |
+| `World.casting_time(mut, name, caster: ScriptableRef, level: i32) -> u32` | the time in `SpellCast` for this level. It never rolls: `SpellCast` asks `World.caster_level` once and uses that level for the time and the effects of the spell itself |
+| `World.casting_glow(mut, name, caster: ActorId, ticks: u32, sex: u32) -> Option<LiveEffect>` | `AddCastingGlow`; the sound is an event |
+| `World.check_special_spell(mut, name, id) -> i32`, `World.is_silenced(actor) -> bool` | `CheckSpecialSpell`, `CheckSilenced` |
+| `World.book_of_spell(mut, name, level: u16, classes: u32, kit: u32) -> (u64, u16)` | `FindSpellType` |
+
+- `SpellEffects { projectile: EffectList, caster: EffectList }`: C++ applies the second list in `GetEffectBlock`. Here the caller hands it to `Effects.apply`. It is empty without a caster.
+- `Sound` has a new field `facing: Option<Orientation>`. The glow is a `.SpatialVoice` on the channel CASTING at the place of the caster, with his direction (`PlayDirectional`). WS-13 plays it with `Settings.for_casting`.
+- `World.spell` sets what the importer of C++ sets and `Spell.normalize` does not: the target of `splspec.2da` (64 gives 3, 32 gives 4), and for each effect the name of the spell, `source_type` 2 and both types.
+  An effect from a file has no place, which C++ prints as -1,-1. An effect for the caster has the place that was asked for.
+- D956: `SpellDurationModifier` with parameter 2 of 2 counts for songs (kind 5). `GetEffectBlock` compares the kind with the number of a book, so in C++ it counts for psionic spells (kind 3).
+- D951: `ability_index` counts a level below 0 as 0. It is `.None` only for a spell without abilities, whose cast takes no time.
+- D957: a school whose stat in `splfocus.2da` is 0 or above 255 has no bonus. C++ reads such a stat behind the end of the list.
+- C++ keeps these oddities, and so do the tests:
+  - A wild mage rolls when his level is asked for, also for a distance, and also with the rules of IWD2. While the modifier is not 0, the next questions leave it out. So `SpellCast` must not ask twice, and level 0 is an answer like any other.
+  - Nobody hears the voice of a cast of up to 1 tick, and BG2 has only the background sound up to 3 ticks.
+- The token LEVELDIF goes with the message. C++ sets it also without one.
+
+**For T619 (stage 12)**
+
+- C++ asks for the level of a wild mage more than once for each cast. `SpellCast` asks at the start and sets the modifier back to 0 at its end (`Scriptable.cpp:1402`), and `CastSpellEnd` and `CastSpellPointEnd` ask again for the projectile if no level was given (`:956`, `:1036`).
+  So the projectile can have another level than the time and the effects of the spell itself, and there is one more random draw. Stage 12 follows this, or gives it a D number.
+
+- The text `pro -` in the lines of `[spells in ...]` is fixed in the test, as C++ finds no file for these projectiles. `[other casts]` compares the numbers of the projectiles.
+- The lines `time` of `[spells in ...]` are compared completely, but `draws 176` (11 for each of 16 casts) and `flags 8` (EF_ACTION) are fixed texts in the test, as they belong to the cast.
+- A cast sets `wild_magic_modifier` back to 0. A caster with `IE_AVATARREMOVAL` has no glow, and the sex of an illusion is that of its master (`GetCGGender`).
+- The projectile takes `SpellEffects.projectile`, its range is `casting_distance`, and its form that of the ability.
+
+**`spellbook.blood`**
+
+A `kind` is the number of a book. `Option` arguments are filters, and `.None` means all. No function crashes for a book, level or index that is not there. {files} is `std.Log, gemrb.res.Resources`.
+
+- `struct BookRules { count: u64, innate: u64 }` (Copy) from `Rules.books()`: `NUM_BOOK_TYPES` and the book that memorizes without a limit. It is a copy, as a change of an actor cannot ask the world.
+- `struct SpellPlace { book, level, index: u64 }`: `CREMemorizedSpell*` or `CREKnownSpell*`. `enum MemorizedState { Any, Used, Usable }`: the flags 0, 1 and 2 of `UnmemorizeSpell`.
+- `struct SpellEntry`: `SpellExtHeader`. `slot` is `.None` for a chosen spell (-1 in C++). `Spellbook.chosen: Vec<SpellEntry>` is the list of `SetCustomSpellInfo`, and empty without one, as in C++.
+- `Spellbook.level_count(kind)`: `GetSpellLevelCount`. `known_count(kind?, level?)`: `GetKnownSpellsCount`, `GetTotalKnownSpellsCount`.
+- `Spellbook.memorized_count(kind?, level?, usable_only)`: `GetMemorizedSpellsCount(type, real)`, `(type, level, real)` and `GetTotalMemorizedSpellsCount`.
+- `Spellbook.count_spell(name, kind?, usable_only)`: `CountSpells`, where the flag of C++ is the opposite, and `GetMemorizedSpellsCount(name, type, real)`.
+- `Spellbook.slots(kind, level, with_bonus)`: `GetMemorizableSpellsCount`. `set_slots(rules, kind, level, count)` and `add_slots(rules, kind, level, count)`: `SetMemorizableSpellsCount` without and with `bonus`; they make the levels up to this one.
+- `Spellbook.add_ability_slots(kind, bonuses)`: `BonusSpells` with the answer of `Tables.bonus_spells`. `clear_bonus_slots()`: `ClearBonus`.
+- `Spellbook.knows(name, kind?, level?)` and `knows_number(rules, number)`: `KnowSpell`.
+- `Spellbook.has_spell(name)`, `has_number(rules, number)`, `cast(name)`, `cast_number(rules, number)`: `HaveSpell` without and with `HS_DEPLETE`.
+- `Spellbook.memorize(rules, KnownSpell, usable) -> bool`: `MemorizeSpell`.
+- `Spellbook.unmemorize(name, state)` and `use_up(name, state)`: `UnmemorizeSpell` by name without and with `deplete`. `unmemorize_at(place)`: by pointer. `use_up_highest(kind)`: `DepleteSpell(type)`.
+- `Spellbook.find_used(without, level?) -> Option<SpellPlace>`: `FindUnchargedSpell`. `without` is a mask of books. The level counts from 0, but from 1 in C++, where 0 means all.
+- `Spellbook.recharge_at(place)` and `recharge(name, kind)`: `ChargeSpell`. `recharge_all()`: `ChargeAllSpells`. `fill_from_known(rules, kind)`: `CreateSorcererMemory`.
+- `Spellbook.forget(name, keep_memorized)`, `forget_at(place)` and `forget_number(rules, number)`: `RemoveSpell`.
+- `World.learn_spell(id, name, memorize, classes, kit, level?) -> u32 needs {files}`: `LearnSpell`.
+- `World.copy_spellbook(from, to) needs {files}`: `CopyFrom`.
+- `World.spell_list(id, kinds) -> Vec<SpellEntry> needs {files}`: `GetSpellInfo`, `GetSpellInfoSize` and `FindSpellInfo`. `kinds` is a mask of books, and 0 means all.
+- `World.choose_spells(id, names, without, kinds) needs {files}`: `SetCustomSpellInfo`.
+- `World.remove_equipping_effects(id, slot?) -> bool`: `RemoveEquippingEffects` with `RemoveBonusMemorizations`. A level whose slots with bonus are not above its own slots loses nothing: an item can only take back what it gave. This covers a level without slots, a bonus of 0 or below, and level 17, where the opcodes give nothing.
+  For each other level of the two books it starts with the slots with bonus, without what `add_bonus_spells` gave to this level for the ability, as that comes after all effects.
+  Then it undoes the effects that end now, from the last to the first, and adds the bonus for the ability again.
+  An effect with a mask of levels takes parameter 1, a signed number, away. One that doubles the slots halves what is there, rounded down: parameter 2 = 0 for the levels below parameter 1, 0x200 for the level parameter 1 - 1 (D902), and a mask with parameter 1 = 0.
+  The level keeps the first `max(slots, result)` memorized spells (D907). If the result is not below the slots with bonus, nothing goes.
+  A book that needs no memorizing (its bit in `sorcerer`) has each known spell once for each slot, so there the level keeps the first `max(slots, result)` copies of each spell, in the same order. The slots themselves stay until the next refresh, as in C++.
+  For example, 2 own slots, doubled to 4, and 2 for wisdom are 6. If the doubling ends, (6 - 2) / 2 + 2 = 4 spells stay.
+  Three known limits. If a doubling ends and a later effect of another item stays, the half is too small by a part of that effect, so a spell that has a slot can go.
+  If the item that ends also changes the ability, the bonus of the changed ability is added back. If the item raised it, a few spells too many stay until the slots are counted again. If the item lowered it, a spell that has a slot can go.
+  Outside of IWD2 a book can know a spell twice. The copies are counted by name, so a book without memorizing keeps only one set of them until the next rest.
+- For WS-12, two defects of the opcodes that must not be copied. `fx_bonus_priest_spells` with 0x200 adds parameter 1, although its comment says that it doubles.
+  `fx_bonus_wizard_spells` with 0x200 has no `return`, so it doubles the level and also adds parameter 1 to the tenth level, as 0x200 is bit 9 of the mask. The end of the effect here expects that one level is doubled and nothing else.
+- For WS-12: `begin_actor` puts the books into a creature from a file after its items, so that the bonus for the ability counts once (D959). An effect of an item that teaches a spell in that refresh (0xab, or a changed level)
+  would lose it, as the books of the file replace it. C++ keeps it. Nothing does this before WS-12, which has to join both.
+- In IWD2 only the books 8 and 9 bring a slot with a known spell (D906), and `learn_spell` asks whether a spell is known with the level that `book_of_spell` gave (D908).
+- A number of a spell from -1 to -999 is looked for in the books of the numbers below 1000. The number in a name is what `atoi` reads behind the first 4 bytes, whatever the other bytes are.
+- `World.texts: Option<Vec<str>>` in `world.blood`, by number: the names by which BG2 sorts known spells, in descending order, and a new one after equal ones. Without texts all names are equal.
+  C++ compares what the game shows, in the units of UTF-16: decoded, with the tags replaced, without the line feed at the end, and empty if the kind of the text has no bit 0, or for the number 0. WS-16 makes the texts like this, so the world needs no `Iconv`.
+  The tests of WS-11 give the decoded texts and compare their order with that of C++. The decoding, the tags, the line feed and the bit of the kind are to be tested in WS-16.
+- The list of C++ keeps the old entries in some cases (D901), two lines of "spell books in iwd2" among them. T610 names these two and adds the old entry to them.
+
+**What belongs to other stages**
+
+- `Actor::LearnSpell` with its messages, experience and checks: stage 8. Here is `Spellbook::LearnSpell`.
+- The projectile itself, with the damage that C++ adds to projectile 108: stage 12. Here are its number, range, form and effects.
+- Casting: stage 12. Here is the time of a cast, with `IE_MENTALSPEED` and the effect that limits it, and the sound and effect of the glow.

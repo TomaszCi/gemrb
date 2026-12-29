@@ -1,0 +1,182 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace gemrb.world
+
+priv fn var(text: str) -> gemrb.strings.VarName { gemrb.strings.VarName.new(text) }
+
+priv fn res(text: str) -> gemrb.strings.ResRef { gemrb.strings.ResRef.new(text) }
+
+test "T560 ids of new objects" {
+    let world = World.new(Rules.new(), 560)
+    let area = world.add_area(res("ar0100"))
+    let door = world.add_door(area, var("Door"))?
+    let container = world.add_container(area, var("Chest"))?
+    let entry = world.add_region(area, var("Trap"))?
+    let first = world.add_actor()
+    let second = world.add_actor()
+    assert world.game.core.id == 10001
+    assert [area.id, door.id, container.id, entry.id, first.id, second.id] == [10002, 10003, 10004, 10005, 10006, 10007]
+    assert door.area == area && container.area == area && entry.area == area
+
+    let refs: Vec<ScriptableRef> = [.Game, .Area(area), .Door(door), .Container(container), .Region(entry), .Actor(first), .Actor(second)]
+    let names = ["", "ar0100", "Door", "Chest", "Trap", "", ""]
+    for i in 0..refs.len() {
+        let id = 10001 + i.to_u32()
+        assert world.find(id) == .Some(refs[i])
+        let .Some(core) = world.core(refs[i]) else { fail NotFound {} }
+        assert core.id == id && core.name == var(names[i])
+    }
+    assert world.find(0) == .None && world.find(10000) == .None && world.find(10008) == .None
+
+    let .Some(found) = world.area(area) else { fail NotFound {} }
+    assert found.name == res("AR0100")
+    assert found.doors.len() == 1 && found.containers.len() == 1 && found.regions.len() == 1
+}
+
+test "T560 a new object begins as in the constructor of Scriptable" {
+    let world = World.new(Rules.new(), 560)
+    let area = world.add_area(res("ar0100"))
+    let door = world.add_door(area, var("Door"))?
+    let actor = world.add_actor()
+    for (who, flags) in [
+        (ScriptableRef.Game, IF_ACTIVE | IF_VISIBLE | IF_NOINT), (.Area(area), IF_ACTIVE | IF_VISIBLE | IF_NOINT),
+        (.Door(door), IF_ACTIVE | IF_VISIBLE | IF_NOINT), (.Actor(actor), IF_VISIBLE | IF_USEDSAVE),
+    ] {
+        let .Some(core) = world.core(who) else { fail NotFound {} }
+        assert core.flags == flags
+        // trigger_oncreation
+        assert core.triggers == [TriggerEntry { id: 0x36, parameter1: 0, parameter2: 0, flags: 0 }]
+        assert core.last.target == 0 && core.last.spell_on_me == 0xFFFFFFFF
+    }
+    let .Some(found) = world.actor(actor) else { fail NotFound {} }
+    assert found.base.len() == 256 && found.modified.len() == 256 && found.party_slot == 0 && found.core.area == .None
+}
+
+/// The actor that others know, two others and the door of their area.
+priv struct Crowd { world: World, area: AreaId, door: DoorId, known: ActorId, others: [ActorId; 2] }
+
+priv fn crowd() -> Crowd fails { NotFound } {
+    let world = World.new(Rules.new(), 561)
+    let area = world.add_area(res("ar0100"))
+    let door = world.add_door(area, var("Door"))?
+    let known = world.add_actor()
+    let others = [world.add_actor(), world.add_actor()]
+    for id in [known, others[0], others[1]] { world.move_actor(id, .Some(area))? }
+    for id in others {
+        assert world.modify_actor(id) { mut a =>
+            a.core.last.followed = known.id
+            a.core.last.target = known.id
+            a.core.last.attacker = known.id
+        }
+    }
+    Crowd { world, area, door, known, others }
+}
+
+test "T561 a removed actor" {
+    let c = crowd()?
+    let .Some(before) = c.world.area(c.area) else { fail NotFound {} }
+    assert before.actors == [c.known, c.others[0], c.others[1]]
+
+    assert c.world.remove_actor(c.known)
+    assert !c.world.remove_actor(c.known)
+    assert c.world.actor(c.known).is_none() && c.world.find(c.known.id) == .None && c.world.core(.Actor(c.known)).is_none()
+    assert !c.world.modify_actor(c.known) { mut a => a.party_slot = 1 }
+    let .Some(after) = c.world.area(c.area) else { fail NotFound {} }
+    assert after.actors == [c.others[0], c.others[1]]
+
+    // these take the places of the one that is gone, but not its number
+    let newest = c.known
+    for _ in 0..5 {
+        let next = c.world.add_actor()
+        assert next.id > newest.id && next.id > c.others[1].id
+        newest = next
+        c.world.move_actor(next, .Some(c.area))?
+        assert c.world.actor(c.known).is_none() && c.world.find(c.known.id) == .None
+        for id in c.others {
+            let .Some(other) = c.world.actor(id) else { fail NotFound {} }
+            assert other.core.id == id.id
+            for stored in [other.core.last.followed, other.core.last.target, other.core.last.attacker] {
+                assert stored == c.known.id && c.world.find(stored) == .None
+            }
+        }
+        assert c.world.remove_actor(next)
+    }
+}
+
+test "T561 a removed member of the party" {
+    let c = crowd()?
+    c.world.game.party = [c.others[0], c.known]
+    c.world.game.npcs = [c.others[1]]
+    assert c.world.remove_actor(c.known) && c.world.remove_actor(c.others[1])
+    assert c.world.game.party == [c.others[0]] && c.world.game.npcs == []
+}
+
+test "T561 a removed area" {
+    let c = crowd()?
+    let other = c.world.add_area(res("ar0110"))
+    let far = c.world.add_actor()
+    c.world.move_actor(far, .Some(other))?
+    let known = c.known.id
+    assert c.world.modify_actor(far) { mut a => a.core.last.target = known }
+
+    assert c.world.remove_area(c.area)
+    assert !c.world.remove_area(c.area)
+    assert c.world.area(c.area).is_none() && c.world.door(c.door).is_none() && c.world.actor(c.known).is_none()
+    for id in [c.area.id, c.door.id, c.known.id, c.others[0].id, c.others[1].id] { assert c.world.find(id) == .None }
+    assert c.world.core(.Area(c.area)).is_none() && c.world.core(.Door(c.door)).is_none()
+
+    // nothing can be put into it, and a failure takes no number
+    let refused = try { c.world.add_door(c.area, var("Door"))?; false } catch { NotFound { .. } => true }
+    let stayed = try { c.world.move_actor(far, .Some(c.area))?; false } catch { NotFound { .. } => true }
+    assert refused && stayed
+    let .Some(rest) = c.world.area(other) else { fail NotFound {} }
+    assert rest.actors == [far]
+    assert c.world.add_area(res("ar0100")).id == far.id + 1
+    assert c.world.find(c.area.id) == .None
+}
+
+test "T562 actors without an area" {
+    let world = World.new(Rules.new(), 562)
+    let area = world.add_area(res("ar0100"))
+    let member = world.add_actor()
+    let npc = world.add_actor()
+    let creature = world.add_actor()
+    for id in [creature, member, npc] { world.move_actor(id, .Some(area))? }
+    assert world.modify_actor(member) { mut a =>
+        a.party_slot = 1
+        a.base[gemrb.ie.IE_HITPOINTS.to_u64()] = 17
+        a.modified[gemrb.ie.IE_HITPOINTS.to_u64()] = 21
+        a.core.name = var("Hero")
+        a.core.position = gemrb.geom.Point.new(300, 400)
+    }
+    // a character who can join is kept by a flag
+    assert world.modify_actor(npc) { mut a => a.core.flags |= IF_FROMGAME }
+    world.game.party.push(member)
+    world.game.npcs.push(npc)
+    let .Some(inside) = world.actor(member) else { fail NotFound {} }
+    assert inside.core.area == .Some(area)
+
+    assert world.remove_area(area)
+    assert world.actor(creature).is_none() && world.find(creature.id) == .None
+    let .Some(kept) = world.actor(npc) else { fail NotFound {} }
+    assert kept.core.area == .None
+    let .Some(hero) = world.actor(member) else { fail NotFound {} }
+    assert hero.core.area == .None && hero.core.id == member.id && hero.party_slot == 1
+    assert hero.base[gemrb.ie.IE_HITPOINTS.to_u64()] == 17 && hero.modified[gemrb.ie.IE_HITPOINTS.to_u64()] == 21
+    assert hero.core.name == var("Hero") && hero.core.position == gemrb.geom.Point.new(300, 400)
+    assert world.game.party == [member] && world.game.npcs == [npc]
+
+    // and can enter another one
+    let next = world.add_area(res("ar0110"))
+    let last = world.add_area(res("ar0120"))
+    world.move_actor(member, .Some(next))?
+    world.move_actor(member, .Some(last))?
+    let .Some(left) = world.area(next) else { fail NotFound {} }
+    let .Some(entered) = world.area(last) else { fail NotFound {} }
+    assert left.actors.is_empty() && entered.actors == [member]
+    world.move_actor(member, .None)?
+    let .Some(empty) = world.area(last) else { fail NotFound {} }
+    assert empty.actors.is_empty()
+}

@@ -1,0 +1,1460 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace gemrb.world
+
+// The tests "as C++" compare with the vectors of the generator in WorldVectors.h. The other expected values come from reading Actor.cpp, Movable.cpp and CharAnimations.cpp.
+
+// the avatars of these tests, one for each way to arrange parts that matters here
+const PLAIN: u32 = 1
+const ANKHEG: u32 = 2
+const DRESSED: u32 = 3
+const HOLED: u32 = 4
+const COLD: u32 = 5
+const NO_FILES: u32 = 6
+
+const DUSK: gemrb.image.Color = gemrb.image.Color { r: 10, g: 20, b: 30, a: 255 }
+
+/// Files in memory: those of the scripted animations, and pictures of the avatars with 100 equal cycles. The numbers are those of FRAMES.
+priv fn actor_files() -> gemrb.res.Manager needs { std.sys.Fs } fails { std.sys.IoError } {
+    let files = made_files()?
+    let carot = provide { std.sys.SystemFs } { std.sys.Fs.read("demo/override/carot.bam")? }
+    std.sys.Fs.make_dir_all("actors")?
+    for (name, frames) in [
+        ("BODY", [0u16, 1, 2].to_vec()), ("HOLE", [HOLE, 0].to_vec()), ("ANKHG1", [0u16, 1, 2].to_vec()), ("ANKHG2", [0u16, 1, 2].to_vec()),
+        ("ANKHDG1", [1u16, 2].to_vec()), ("ANKHDG2", [1u16, 2].to_vec()), ("OLDG1", [0u16, 1, 2].to_vec()), ("WPLS1G1", [1u16, 2].to_vec()),
+        ("WPLH1G1", [2u16].to_vec()), ("SHADG1", [1u16, 0].to_vec()),
+        ("ANKHG1E", [0u16, 1, 2].to_vec()), ("ANKHG2E", [0u16, 1, 2].to_vec()), ("ANKHDG1E", [1u16, 2].to_vec()), ("ANKHDG2E", [1u16, 2].to_vec()),
+        ("OLDG1E", [0u16, 1, 2].to_vec()), ("WPLS1G1E", [1u16, 2].to_vec()), ("WPLH1G1E", [2u16].to_vec()), ("SHADG1E", [1u16, 0].to_vec()),
+        ("ANKFG1", [HOLE, 0].to_vec()), ("ANKFDG1", [1u16, 2].to_vec()), ("WPLS2G1", [HOLE, 0].to_vec()),
+    ] { std.sys.Fs.write("actors/$name.bam", bam_file(carot, Vec.filled<Vec<u16>>(100, frames.clone())))? }
+    for (name, frames) in [
+        ("DOLL", [1u16, 1, 0, 2].to_vec()), ("SAME", [1u16, 1].to_vec()), ("GAP", [HOLE, 1, HOLE, 0].to_vec()), ("NOTHING", Vec.new<u16>()),
+    ] { std.sys.Fs.write("actors/$name.bam", bam_file(carot, [frames.clone(), [0u16, 1].to_vec()]))? }
+    // two frames of BAM V2, which have no palette
+    let real = gemrb.streams.Writer.new()
+    real.push_name(b"BAM V2  ", 8)
+    for number in [2u32, 1, 0, 32, 56, 60, 0x40004, 0, 0, 0x50005, 0, 0, 2] { real.push_u32(number) }
+    std.sys.Fs.write("actors/REAL.bam", real.into_vec())?
+    let overlays = "2DA V1.0\n*\nVVC UNDER FLAGS\n"
+    for row in 0..32 { overlays.push("R$row ${if row == 2 { "ONE" } else if row == 24 { "TWO" } else { "LONG" }} 0 0\n") }
+    std.sys.Fs.write("actors/overlay.2da", std.bytes.of_str(overlays))?
+    std.sys.Fs.write("actors/terrain.2da", std.bytes.of_str("2DA V1.0\n*\n0 1 2 3 4 5 6 7 8 9 a b c d e f\nSOUND * FS_DIRT EIGHTLET STONE\n"))?
+    std.sys.Fs.write("actors/effects.ids", std.bytes.of_str("IDS V1.0\n77 AnimationOverrideData\n"))?
+    files.add("actors", gemrb.res.Source.directory("actors")?)
+    files
+}
+
+priv fn four(name: str) -> [gemrb.strings.ResRef; 4] { [resource(name); 4] }
+
+priv struct Scene { world: World, who: ActorId, area: AreaId, files: AnimationFiles, now: u64 }
+
+/// Someone without a circle at 600,500, which is 500,450 in VIEW, in an open area at noon. Nothing is advanced yet.
+priv fn scene(avatar: u32) -> Scene needs { std.Log } fails { NotFound } {
+    let world = World.new(Rules.new(), 650)
+    world.rules.avatars = [
+        Avatar { id: PLAIN, prefixes: four("BODY"), kind: KIND_ONE_FILE, circle_size: 2 }
+        Avatar { id: ANKHEG, prefixes: four("ANKH"), kind: KIND_TWO_PIECE, circle_size: 3 }
+        Avatar { id: DRESSED, prefixes: four("OLD"), kind: KIND_TWENTY_TWO, circle_size: 2, size: 'L', shadow: resource("SHAD") }
+        Avatar { id: HOLED, prefixes: four("HOLE"), kind: KIND_ONE_FILE, circle_size: 2 }
+        Avatar { id: COLD, prefixes: four("BODY"), kind: KIND_ONE_FILE, circle_size: 2, flags: 1 }
+        Avatar { id: NO_FILES, prefixes: four("GONE"), kind: KIND_ONE_FILE, circle_size: 2 }
+    ]
+    world.game.time = 12 * 4500
+    let area = open_area(mut world)
+    world.game.current = .Some(area)
+    // level ground
+    world.areas[0].terrain.height = Vec.filled(6400, 128)
+    let who = put_stand_in(mut world, area, .Protagon, at(600, 500))?
+    let animation = CharacterAnimation.new(world.rules, avatar, 0).get()?
+    if avatar == DRESSED {
+        animation.set_weapon("S1")
+        animation.set_helmet("H1")
+    }
+    let _ = world.modify_actor(who) { mut a =>
+        a.drawing.animation = .Some(animation.clone())
+        a.motion.stance = AWAKE
+    }
+    let s = Scene { world, who, area, files: AnimationFiles {}, now: 1000000 }
+    s.set(gemrb.ie.IE_NOCIRCLE, 1)
+    s
+}
+
+priv fn Scene.set(mut s: Scene, stat: u32, value: u32) { let _ = s.world.modify_actor(s.who) { mut a => a.modified[stat.to_u64()] = value } }
+
+priv fn Scene.face(mut s: Scene, orientation: gemrb.geom.Orientation) {
+    let _ = s.world.modify_actor(s.who) { mut a =>
+        a.motion.orientation = orientation
+        a.motion.new_orientation = orientation
+    }
+}
+
+/// Each step shows the next frame, except the first one.
+priv fn Scene.step(mut s: Scene, count: u64 = 1) -> bool needs { std.Log, gemrb.res.Resources } {
+    let is_shown = false
+    for _ in 0..count {
+        s.now += STEP_MS
+        is_shown = s.world.update_drawing(s.who, s.now, mut s.files)
+    }
+    is_shown
+}
+
+priv fn Scene.add(mut s: Scene, name: str, y_offset: i32) needs { std.Log, gemrb.res.Resources } fails { NotFound } {
+    let cell = loaded(mut s.world, name)?
+    cell.y_offset = y_offset
+    let _ = s.world.modify_actor(s.who) { mut a => a.add_scripted_animation(cell.clone()) }
+}
+
+priv fn Scene.parts(s: Scene, flags: u32 = DRAW_BLENDED) -> Vec<ActorPart> { s.world.draw_actor(s.who, VIEW, DAYLIGHT, DUSK, flags) }
+
+priv fn part_text(part: ActorPart) -> str {
+    match part {
+        .Circle(p) => "circle@${point_text(p)}",
+        .Reticle(p) => "reticle@${point_text(p)}",
+        .Picture(picture) => {
+            let number = if picture.picture is .Frame(frame) { "${frame.sprite}" } else { "light" }
+            "${name_of(picture.image).lower()}:$number@${point_text(picture.place)}"
+        }
+    }
+}
+
+priv fn Scene.drawn(s: Scene) -> str { list_or_dash([part_text(part) for part in s.parts()]) }
+
+/// The flags and the tint of the pictures of one file.
+priv fn Scene.style(s: Scene, file: str, flags: u32 = DRAW_BLENDED) -> str {
+    let found: Vec<str> = []
+    for part in s.parts(flags) {
+        if part is .Picture(picture) {
+            let c = picture.tint
+            if picture.image == resource(file) { found.push("${hex_text(picture.flags)} ${c.r},${c.g},${c.b},${c.a}") }
+        }
+    }
+    list_or_dash(found, "; ")
+}
+
+priv fn Scene.box(s: Scene) -> str fails { NotFound } { region_text(s.world.actor(s.who).get()?.figure.bounds) }
+
+priv fn Scene.body(s: Scene) -> str fails { NotFound } { region_text(s.world.actor(s.who).get()?.drawing.body) }
+
+/// The dressed one in the second picture to the south, where the second frame of the body leads: weapon 1 % 2, helmet 1 % 1.
+priv fn south(p: str) -> str { "oldg1:1@$p wplh1g1:2@$p wpls1g1:2@$p" }
+
+/// In the third picture to the north. The weapon comes first and leads.
+priv fn north(p: str) -> str { "wpls1g1:1@$p oldg1:0@$p wplh1g1:2@$p" }
+
+test "T650 order of the parts of a drawn actor" {
+    provide { std.sys.MemFs, std.Log.Null } {
+        let files = actor_files()?
+        provide { gemrb.res.Live(files) } {
+            let s = scene(DRESSED)?
+            s.set(gemrb.ie.IE_MIRRORIMAGES, 8)
+            s.set(gemrb.ie.IE_MOVEMENTRATE, 9)
+            s.set(gemrb.ie.IE_STATE_ID, gemrb.ie.STATE_BLUR)
+            s.set(gemrb.ie.IE_NOCIRCLE, 0)
+            // by the offset, and those with the same one in the order in which they came
+            for (name, y) in [("SLOW", 3i32), ("LONG", 0), ("TWO", -1), ("ONE", -5), ("THREE", -1), ("CYCLES01", 0)] { s.add(name, y)? }
+            assert s.step(2)
+            let behind = "one:0@500,445 two:0@500,449 three:0@500,449 circle@500,450"
+            let images_behind = "${south("500,420")} ${south("479,429")} ${south("521,429")} ${south("470,450")}"
+            let images_before = "${south("530,450")} ${south("479,471")} ${south("521,471")} ${south("500,480")}"
+            let before = "long:0@500,450 cycles01:0@500,450 slow:0@500,453"
+            // 10 * 9 / 20 for each copy, which are behind the actor who comes nearer
+            let blur = "${south("500,438")} ${south("500,442")} ${south("500,446")}"
+            assert s.drawn() == "$behind $images_behind $blur shadg1:0@500,450 ${south("500,450")} $images_before $before"
+
+            // to the north the copies are in front
+            let away = scene(DRESSED)?
+            away.face(.N)
+            away.set(gemrb.ie.IE_MIRRORIMAGES, 1)
+            away.set(gemrb.ie.IE_MOVEMENTRATE, 9)
+            away.set(gemrb.ie.IE_STATE_ID, gemrb.ie.STATE_BLUR)
+            assert away.step(3)
+            assert away.drawn() == "${north("470,450")} shadg1:1@500,450 ${north("500,450")} ${north("500,454")} ${north("500,458")} ${north("500,462")}"
+
+            // without pictures of the stance, only what is behind, and the circle
+            assert s.world.modify_actor(s.who) { mut a => a.drawing.parts.clear() }
+            assert s.drawn() == behind
+        }
+    }
+}
+
+test "T650 number of mirror images" {
+    provide { std.sys.MemFs, std.Log.Null } {
+        let files = actor_files()?
+        provide { gemrb.res.Live(files) } {
+            // the box of the first frame is 597,491 10x12, and C++ reads outside of its table for more than 8 (D864)
+            for (count, places, box) in [
+                (0u32, "500,450", "597,491 10x12"), (1, "470,450 500,450", "567,491 40x12"), (2, "470,450 500,450 530,450", "567,491 70x12"),
+                (3, "500,420 470,450 500,450 530,450", "567,461 70x42"), (4, "500,420 470,450 500,450 530,450 500,480", "567,461 70x72"),
+                (5, "500,420 479,429 470,450 500,450 530,450 500,480", "567,461 70x72"),
+                (8, "500,420 479,429 521,429 470,450 500,450 530,450 479,471 521,471 500,480", "567,461 70x72"),
+                (9, "500,420 479,429 521,429 470,450 500,450 530,450 479,471 521,471 500,480", "567,461 70x72"),
+            ] {
+                let s = scene(PLAIN)?
+                s.set(gemrb.ie.IE_MIRRORIMAGES, count)
+                assert s.step()
+                assert s.drawn() == std.text.join(["body:0@$p" for p in places.split(" ")], " ")
+                assert s.box()? == box && s.body()? == "597,491 10x12"
+            }
+        }
+    }
+}
+
+/// GetBlocked at the place of the image, 600,470 for the one in the north, moved by the height of the ground.
+test "T650 mirror images in walls" {
+    provide { std.sys.MemFs, std.Log.Null } {
+        let files = actor_files()?
+        provide { gemrb.res.Live(files) } {
+            for (flags, shown) in [
+                (0u8, false), (PathMapFlags.SIDEWALL, false), (PathMapFlags.NO_SEE, false), (PathMapFlags.PASSABLE, true), (PathMapFlags.PC, true),
+                (PathMapFlags.PASSABLE | PathMapFlags.NPC, true), (PathMapFlags.PASSABLE | PathMapFlags.DOOR_IMPASSABLE, false), (PathMapFlags.TRAVEL, true),
+            ] {
+                let s = scene(PLAIN)?
+                s.set(gemrb.ie.IE_MIRRORIMAGES, 4)
+                // behind 600,470, and in front 600,530
+                for row in [39u64, 44] { s.world.areas[0].terrain.search[row * 80 + 37] = flags }
+                assert s.step()
+                let wanted = "body:0@470,450 body:0@500,450 body:0@530,450"
+                assert s.drawn() == if shown { "body:0@500,420 $wanted body:0@500,480" } else { wanted }
+                // the box does not care
+                assert s.box()? == "567,461 70x72"
+            }
+            let s = scene(PLAIN)?
+            s.set(gemrb.ie.IE_MIRRORIMAGES, 3)
+            s.world.areas[0].terrain.height = Vec.filled(6400, 255)
+            s.world.areas[0].terrain.search[39 * 80 + 37] = 0
+            assert s.step()
+            assert s.drawn() == "body:0@500,413 body:0@470,443 body:0@500,443 body:0@530,443"
+            s.world.areas[0].terrain.search[38 * 80 + 37] = 0
+            assert s.drawn() == "body:0@470,443 body:0@500,443 body:0@530,443"
+        }
+    }
+}
+
+/// The steps are rounded towards 0. The copies are behind those who face from east-south-east over south to west-south-west.
+test "T650 copies of a blurred actor" {
+    provide { std.sys.MemFs, std.Log.Null } {
+        let files = actor_files()?
+        provide { gemrb.res.Live(files) } {
+            for (direction, rate, places, box) in [
+                (0i32, 9u32, "500,438 500,442 500,446 500,450", "597,479 10x24"), (3, 9, "512,447 508,448 504,449 500,450", "597,488 22x15"),
+                (4, 9, "500,450 504,450 508,450 512,450", "597,491 22x12"), (11, 9, "500,450 496,451 492,452 488,453", "585,491 22x15"),
+                (12, 9, "488,450 492,450 496,450 500,450", "585,491 22x12"), (15, 20, "488,423 492,432 496,441 500,450", "585,464 22x39"),
+                (8, 0, "500,450 500,450 500,450 500,450", "597,491 10x12"),
+            ] {
+                let s = scene(PLAIN)?
+                s.face(gemrb.geom.Orientation.from_index(direction))
+                s.set(gemrb.ie.IE_MOVEMENTRATE, rate)
+                s.set(gemrb.ie.IE_STATE_ID, gemrb.ie.STATE_BLUR)
+                assert s.step()
+                assert s.drawn() == std.text.join(["body:0@$p" for p in places.split(" ")], " ")
+                assert s.box()? == box && s.body()? == "597,491 10x12"
+                assert s.style("BODY").split("; ").len() == 4 && s.style("BODY").starts_with("3008 10,20,30,95; ")
+                s.set(gemrb.ie.IE_STATE_ID, 0)
+                assert s.drawn() == "body:0@500,450"
+            }
+        }
+    }
+}
+
+test "T650 boxes of a drawn actor" {
+    provide { std.sys.MemFs, std.Log.Null } {
+        let files = actor_files()?
+        provide { gemrb.res.Live(files) } {
+            // the second frame covers 602,496 6x5, and the place itself stays inside
+            let s = scene(PLAIN)?
+            assert s.box()? == "0,0 0x0"
+            assert s.step(2) && s.box()? == "600,496 8x5"
+            // body, helmet 599,499 2x2, weapon 602,496 6x5 and shadow 602,496 6x5
+            let dressed = scene(DRESSED)?
+            assert dressed.step() && dressed.box()? == "597,491 11x12"
+            // body 602,496 6x5, helmet and weapon 599,499 2x2, shadow 597,491 10x12
+            assert dressed.step() && dressed.box()? == "597,491 11x12"
+            // a frame that cannot be read has neither box nor part
+            let holed = scene(HOLED)?
+            assert holed.step() && holed.box()? == "600,500 0x0" && holed.drawn() == "-"
+            assert holed.step() && holed.box()? == "597,491 10x12" && holed.drawn() == "hole:0@500,450"
+
+            // the ground lifts the body, but not the animations and the circle
+            for (height, box, place) in [(255u8, "597,484 10x12", "500,443"), (0, "597,498 10x12", "500,457")] {
+                let hill = scene(PLAIN)?
+                hill.set(gemrb.ie.IE_NOCIRCLE, 0)
+                hill.world.areas[0].terrain.height = Vec.filled(6400, height)
+                assert hill.step() && hill.box()? == box && hill.body()? == box
+                assert hill.drawn() == "circle@500,450 body:0@$place"
+            }
+
+            // an animation that has not started is the point of its actor, then ONE covers 597,491 11x12 from its place
+            let cells = scene(PLAIN)?
+            cells.add("ONE", 40)?
+            assert cells.step() && cells.box()? == "597,491 10x12"
+            assert cells.step() && cells.box()? == "597,496 11x47" && cells.body()? == "600,496 8x5"
+            // with this flag it is higher by the height of the body, which is 2 in the next step
+            assert cells.world.modify_actor(cells.who) { mut a => a.drawing.scripted[0].sequence_flags |= IE_VVC_HEIGHT }
+            assert cells.step() && cells.body()? == "599,499 2x2" && cells.box()? == "597,498 11x43"
+            assert cells.drawn() == "body:2@500,450 one:1@500,488"
+            // also behind the actor, whose body is 5 high
+            let behind = scene(PLAIN)?
+            behind.add("ONE", -5)?
+            assert behind.world.modify_actor(behind.who) { mut a => a.drawing.scripted[0].sequence_flags |= IE_VVC_HEIGHT }
+            assert behind.step(2) && behind.drawn() == "one:0@500,440 body:1@500,450"
+        }
+    }
+}
+
+/// Without the places.
+priv fn frames_text(s: Scene) -> str { std.text.join([word[..word.find("@") ?? 0].clone() for word in s.drawn().split(" ")], " ") }
+
+test "T650 frames of the parts" {
+    provide { std.sys.MemFs, std.Log.Null } {
+        let files = actor_files()?
+        provide { gemrb.res.Live(files) } {
+            let s = scene(DRESSED)?
+            let got: Vec<str> = []
+            for _ in 0..4 {
+                assert s.step()
+                got.push(frames_text(s))
+            }
+            assert got[0] == "shadg1:1 oldg1:0 wplh1g1:2 wpls1g1:1" && got[1] == "shadg1:0 oldg1:1 wplh1g1:2 wpls1g1:2"
+            assert got[2] == "shadg1:1 oldg1:2 wplh1g1:2 wpls1g1:1" && got[3] == "shadg1:0 oldg1:0 wplh1g1:2 wpls1g1:1"
+
+            // all keep their frame while the scripts are frozen, and those who cannot move
+            s.world.control.dialog_flags = DF_FREEZE_SCRIPTS
+            assert s.step(3) && frames_text(s) == got[3]
+            s.world.control.dialog_flags = 0
+            // the first step only ends the pause
+            let last = "shadg1:1 oldg1:1 wplh1g1:2 wpls1g1:2"
+            assert s.step(2) && frames_text(s) == last
+            s.set(gemrb.ie.IE_HELD, 1)
+            assert s.step(3) && frames_text(s) == last
+
+            // a time that somebody else has stopped holds them too, but not the one who has stopped it
+            for own in [false, true] {
+                let stopped = scene(PLAIN)?
+                let other = put_stand_in(mut stopped.world, stopped.area, .Protagon, at(100, 100))?
+                assert stopped.step(2)
+                let end = stopped.world.game.time + 100
+                stopped.world.stop_time(.Some(if own { stopped.who } else { other }), end)
+                assert stopped.step() && stopped.drawn() == if own { "body:2@500,450" } else { "body:1@500,450" }
+            }
+
+            // a turn goes on by one direction, but not in the tick of a step
+            let turning = scene(DRESSED)?
+            turning.world.game.core.ticks = 9
+            for (stepped, order) in [(9u32, [1u64, 0, 3]), (8, [0, 3, 1])] {
+                assert turning.world.modify_actor(turning.who) { mut a =>
+                    a.motion.orientation = gemrb.geom.Orientation.from_index(4)
+                    a.motion.new_orientation = gemrb.geom.Orientation.from_index(2)
+                    a.motion.step_start = stepped
+                }
+                assert turning.step()
+                let a = turning.world.actor(turning.who).get()?
+                assert [part.part for part in a.drawing.parts] == order.to_vec() && a.motion.orientation.index() == 4
+            }
+
+            // nothing to show
+            let gone = scene(NO_FILES)?
+            assert !gone.step() && gone.drawn() == "-" && gone.box()? == "0,0 0x0"
+            let bare = scene(PLAIN)?
+            assert bare.step() && bare.world.modify_actor(bare.who) { mut a => a.drawing.animation = .None }
+            assert !bare.step() && !bare.world.update_drawing(ActorId { id: 5 }, 0, mut bare.files)
+            // the box stays
+            assert bare.box()? == "597,491 10x12"
+        }
+    }
+}
+
+test "T650 flags and tint of a drawn actor" {
+    provide { std.sys.MemFs, std.Log.Null } {
+        let files = actor_files()?
+        provide { gemrb.res.Live(files) } {
+            let invisible = gemrb.ie.STATE_INVISIBLE
+            let blur = gemrb.ie.STATE_BLUR
+            for (allegiance, state, translucent, pst, alpha) in [
+                (gemrb.ie.EA_PC, 0u32, 0u32, false, 255u8), (2, 0, 100, false, 155), (2, 0, 254, false, 1), (2, 0, 255, false, 0),
+                // C++ takes the lowest byte
+                (2, 0, 256, false, 255), (2, 0, 0x1ff, false, 0),
+                (2, invisible, 0, false, 255), (30, invisible, 0, false, 255), (31, invisible, 0, false, 0), (255, invisible | blur, 0, false, 0),
+                (2, blur, 0, false, 95), (2, blur, 100, false, 95), (2, blur, 200, false, 95), (255, blur, 0, false, 95),
+                (255, invisible, 0, true, 255), (255, gemrb.ie.STATE_PST_INVIS, 0, true, 0), (255, gemrb.ie.STATE_PST_INVIS, 0, false, 255),
+            ] {
+                let s = scene(PLAIN)?
+                if pst { set_feature(mut s.world, gemrb.ie.GFFlags.PST_STATE_FLAGS, true) }
+                s.add("ONE", 0)?
+                assert s.step(2)
+                s.set(gemrb.ie.IE_EA, allegiance)
+                s.set(gemrb.ie.IE_STATE_ID, state)
+                s.set(gemrb.ie.IE_TRANSLUCENT, translucent)
+                let want = if alpha == 255 { "1008 10,20,30,255" } else { "3008 10,20,30,$alpha" }
+                let count: u64 = if alpha == 0 { 0 } else if state & blur != 0 { 4 } else { 1 }
+                assert s.style("BODY") == list_or_dash(Vec.filled(count, want), "; ")
+                // the animations have the light without the global tint, and stay
+                assert s.style("ONE") == "8 128,64,255,77"
+            }
+
+            // of the given flags, animations take only the stencil, which does not dither, and ALPHA_MOD
+            let (alpha, red, green) = (DRAW_STENCILS[0], DRAW_STENCILS[1], DRAW_STENCILS[2])
+            let (dither, blue) = (DRAW_STENCILS[3], DRAW_STENCILS[4])
+            for (given, own) in [
+                (DRAW_BLENDED | DRAW_GREY | DRAW_SEPIA | DRAW_HALFTRANS, 0u32), (DRAW_ALPHA_MOD | DRAW_COLOR_MOD, DRAW_ALPHA_MOD), (alpha, alpha), (red | green, red | green),
+                (dither | red, blue | red), (dither | alpha, blue), (dither | blue, blue), (dither | green | DRAW_GREY, blue | green),
+            ] {
+                let s = scene(DRESSED)?
+                s.add("ONE", -1)?
+                s.add("TWO", 1)?
+                assert s.step(2)
+                for name in ["ONE", "TWO"] { assert s.style(name, given) == "${hex_text(own | DRAW_BLENDED)} 128,64,255,77" }
+                for name in ["OLDG1", "WPLS1G1", "SHADG1"] { assert s.style(name, given) == "${hex_text(given | DRAW_COLOR_MOD)} 10,20,30,255" }
+                // half transparent
+                assert s.world.modify_actor(s.who) { mut a => a.appearance_flags = 2 }
+                assert s.style("ONE", given) == "${hex_text(own | DRAW_BLENDED)} 128,64,255,77"
+                for name in ["OLDG1", "SHADG1"] { assert s.style(name, given) == "${hex_text(given | DRAW_COLOR_MOD | DRAW_HALFTRANS)} 10,20,30,255" }
+                assert s.world.modify_actor(s.who) { mut a => a.appearance_flags = 0xfffffffd }
+                assert s.style("OLDG1", given) == "${hex_text(given | DRAW_COLOR_MOD)} 10,20,30,255"
+            }
+
+            // a sanctuary does not hide an enemy, unlike invisibility
+            let holy = scene(PLAIN)?
+            holy.set(gemrb.ie.IE_EA, 255)
+            holy.set(gemrb.ie.IE_NOCIRCLE, 0)
+            holy.world.control.options.insert("GUI Feedback Level", 9)
+            assert holy.world.modify_actor(holy.who) { mut a => a.spell_states = [1u32 << 20] }
+            assert holy.step() && holy.drawn() == "circle@500,450 body:0@500,450" && holy.style("BODY") == "1008 10,20,30,255"
+
+            // stoneskin and the like have their own colors
+            let locked = scene(PLAIN)?
+            assert locked.step()
+            locked.set(gemrb.ie.IE_TRANSLUCENT, 100)
+            assert locked.world.modify_actor(locked.who) { mut a =>
+                let taken = std.mem.take(mut a.drawing.animation)
+                let .Some(animation) = move taken else { return }
+                animation.locked = true
+                a.drawing.animation = .Some(animation)
+            }
+            assert locked.style("BODY") == "8 10,20,30,155"
+        }
+    }
+}
+
+priv fn Scene.palettes(s: Scene) -> str {
+    let found: Vec<str> = []
+    for part in s.parts() {
+        if part is .Picture(picture) { found.push(if picture.palette is .Some(p) { "${p.color(1).a}" } else { "own" }) }
+    }
+    list_or_dash(found)
+}
+
+test "T650 palettes of a drawn actor" {
+    provide { std.sys.MemFs, std.Log.Null } {
+        let files = actor_files()?
+        provide { gemrb.res.Live(files) } {
+            let s = scene(DRESSED)?
+            assert s.step()
+            // shadow, body, helmet and weapon have a palette, whose shadow follows the option
+            assert s.palettes() == "255 255 255 255"
+            s.world.control.options.insert("Translucent Shadows", 1)
+            assert s.palettes() == "128 128 128 128"
+            let a = s.world.actor(s.who).get()?
+            if a.drawing.animation is .Some(animation) {
+                for entry in a.drawing.parts {
+                    if animation.part_palette(entry.part) is .Some(p) { assert entry.palette is .Some(q) && q.color(4) == p.color(4) } else { assert false }
+                }
+            } else { assert false }
+            // the second piece of an ankheg, which comes first, has that of its file
+            let ankheg = scene(ANKHEG)?
+            ankheg.world.control.options.insert("Translucent Shadows", 1)
+            assert ankheg.step() && ankheg.drawn() == "ankhdg1:1@500,450 ankhg1:0@500,450" && ankheg.palettes() == "own 128"
+        }
+    }
+}
+
+/// PulseRGBModifiers at the start of AdvanceAnimations. T614 has the colors of each step.
+test "T650 colors of a drawn actor pulse" {
+    provide { std.sys.MemFs, std.Log.Null } {
+        let files = actor_files()?
+        provide { gemrb.res.Live(files) } {
+            let s = scene(DRESSED)?
+            s.files.gradients.short = [Vec.filled<gemrb.image.Color>(16, rgba(row, 2, 3, 255)) for row in [10u8, 20, 30, 40]]
+            assert s.step()
+            // without the colors of the creature there are no changes
+            let colored = s.world.actor(s.who).get()?.drawing.animation.clone().get()?
+            colored.set_colors([0x03020100, 0x00010203, 0, 0, 0, 0, 0], mut s.files)
+            s.change_animation({ mut a => a = colored.clone() })
+            assert s.step()
+            let own = s.world.actor(s.who).get()?.drawing.parts[0].palette.clone()
+            // the pulse ends after the phase 2 * 3
+            s.change_animation({ mut a => a.change_color(0xff, .Add, 3, DUSK, 1) })
+            let changed: u64 = 0
+            for _ in 0..8 {
+                let want = s.world.actor(s.who).get()?.drawing.animation.clone().get()?
+                want.pulse(s.now + STEP_MS, mut s.files)
+                assert s.step()
+                let drawing = s.world.actor(s.who).get()?.drawing
+                assert drawing.animation.get()?.last_change == want.last_change
+                for entry in drawing.parts { assert entry.palette == .Some(want.part_palette(entry.part).get()?.to_owned()) }
+                if drawing.parts[0].palette != own { changed += 1 }
+            }
+            // a phase lasts 40 ms and a step 67 ms, so the phases are 3, 5 and 6, and 6 looks like 0
+            assert changed == 2
+        }
+    }
+}
+
+priv fn Scene.change_animation(mut s: Scene, change: (mut CharacterAnimation) -> ()) {
+    let _ = s.world.modify_actor(s.who) { mut a =>
+        let taken = std.mem.take(mut a.drawing.animation)
+        let .Some(animation) = move taken else { return }
+        change(mut animation)
+        a.drawing.animation = .Some(animation)
+    }
+}
+
+/// The file, the frame and the end of the first part, which the stances of an actor ask for.
+priv fn Scene.first_part(s: Scene) -> str fails { NotFound } {
+    let drawing = s.world.actor(s.who).get()?.drawing
+    let entry = drawing.parts[0].clone()
+    let sets = drawing.animation.get()?.sets
+    if entry.set >= sets.len() { return "none" }
+    if sets[entry.set][entry.part] is .Some(part) {
+        "${name_of(part.file).lower()} ${part.animation.frame_index()} ${part.animation.frame_count()} ${part.animation.end_reached}"
+    } else { "none" }
+}
+
+/// DropAnims does not touch currentStance: SetArmourLevel and SetWeaponRef leave the old pictures until the next AdvanceAnimations.
+test "T650 pictures stay until the next update when equipment changes" {
+    provide { std.sys.MemFs, std.Log.Null } {
+        let files = actor_files()?
+        provide { gemrb.res.Live(files) } {
+            for kind in 0..3 {
+                let s = scene(DRESSED)?
+                assert s.step(2)
+                let before = s.drawn()
+                let first = s.first_part()?
+                assert before == "shadg1:0@500,450 ${south("500,450")}" && first == "oldg1 1 3 false"
+                s.change_animation({ mut a => if kind == 0 { a.set_weapon("S1") } else if kind == 1 { a.set_armor(1) } else { a.set_helmet("") } })
+                assert s.first_part()? == first
+                assert s.drawn() == before
+                // the new pictures start again, the shadow goes on
+                assert s.step()
+                assert s.drawn() == "shadg1:1@500,450 oldg1:0@500,450${if kind == 2 { "" } else { " wplh1g1:2@500,450" }} wpls1g1:1@500,450"
+            }
+        }
+    }
+}
+
+/// Read from C++ (SetUsedWeapon in Actor.cpp): it asks for the new pictures at once, so they begin then and not at the next update.
+test "T650 pictures with another weapon begin at once" {
+    provide { std.sys.MemFs, std.Log.Null } {
+        let files = actor_files()?
+        provide { gemrb.res.Live(files) } {
+            let s = scene(DRESSED)?
+            assert s.step(2)
+            s.world.use_weapon(s.who, "S1", [0, 0, 0], 0)
+            assert s.first_part()? == "oldg1 0 3 false"
+            assert s.step() && s.first_part()? == "oldg1 1 3 false"
+        }
+    }
+}
+
+test "T650 actors who give no parts" {
+    provide { std.sys.MemFs, std.Log.Null } {
+        let files = actor_files()?
+        provide { gemrb.res.Live(files) } {
+            let s = scene(PLAIN)?
+            s.set(gemrb.ie.IE_NOCIRCLE, 0)
+            s.add("ONE", -1)?
+            assert s.step(2)
+            let all = "one:0@500,449 circle@500,450 body:1@500,450"
+            assert s.drawn() == all
+            // the box is 597,490 11x12
+            assert s.box()? == "597,490 11x12"
+            for (x, y, w, h, shown) in [
+                (597i32, 490i32, 1i32, 1i32, true), (607, 501, 5, 5, true), (608, 490, 9, 9, false), (597, 502, 9, 9, false), (588, 490, 9, 9, false), (588, 490, 10, 9, true),
+                (597, 480, 9, 10, false), (597, 480, 9, 11, true),
+            ] {
+                assert s.world.draw_actor(s.who, gemrb.geom.Region.new(x, y, w, h), DAYLIGHT, DUSK, 0).is_empty() != shown
+            }
+
+            assert s.world.modify_actor(s.who) { mut a => a.core.flags &= ~IF_VISIBLE }
+            assert s.drawn() == "-"
+            assert s.world.modify_actor(s.who) { mut a => a.core.flags |= IF_VISIBLE }
+            s.set(gemrb.ie.IE_AVATARREMOVAL, 1)
+            assert s.drawn() == "-"
+            s.set(gemrb.ie.IE_AVATARREMOVAL, 0)
+            // who has died elsewhere
+            for (name, shown) in [("ar0200", false), ("AR0100", true), ("", true)] {
+                assert s.world.modify_actor(s.who) { mut a => a.dead_area = resource(name) }
+                assert s.drawn() == if shown { all } else { "-" }
+            }
+            assert s.world.draw_actor(ActorId { id: 5 }, VIEW, DAYLIGHT, DUSK, 0).is_empty()
+            s.world.move_actor(s.who, .None)?
+            assert s.drawn() == "-"
+        }
+    }
+}
+
+test "T650 infravision" {
+    provide { std.sys.MemFs, std.Log.Null } {
+        let files = actor_files()?
+        provide { gemrb.res.Live(files) } {
+            // the kind and the flags of the area, the hour, whether the party sees warmth, and the avatar
+            for (kind, flags, hour, sees, avatar, is_red) in [
+                (1u16, 0u32, 23u32, true, PLAIN, true), (1, 0, 23, false, PLAIN, false), (0, 0, 23, true, PLAIN, false), (0xfffe, 0, 23, true, PLAIN, false),
+                (1, 8, 23, true, PLAIN, false), (1, 7, 23, true, PLAIN, true), (1, 0, 5, true, PLAIN, true), (1, 0, 6, true, PLAIN, false),
+                (1, 0, 20, true, PLAIN, false), (1, 0, 21, true, PLAIN, true), (1, 0, 23, true, COLD, false),
+            ] {
+                let s = scene(avatar)?
+                s.world.areas[0].kind = kind
+                s.world.areas[0].flags = flags
+                s.world.game.time = hour * 4500
+                s.world.game.has_infravision = sees
+                assert s.step()
+                assert s.style("BODY") == "1008 ${if is_red { "255,120,120" } else { "10,20,30" }},255"
+            }
+            // only the actor and what is in front of it, with the alpha of the others
+            for third in [false, true] {
+                let color = if third { "255,255,255" } else { "255,120,120" }
+                for direction in [0i32, 8] {
+                    let s = scene(DRESSED)?
+                    if third { set_feature(mut s.world, gemrb.ie.GFFlags.RULES_3ED, true) }
+                    s.world.areas[0].kind = 1
+                    s.world.game.time = 0
+                    s.world.game.has_infravision = true
+                    s.face(gemrb.geom.Orientation.from_index(direction))
+                    s.set(gemrb.ie.IE_MIRRORIMAGES, 2)
+                    s.set(gemrb.ie.IE_STATE_ID, gemrb.ie.STATE_BLUR)
+                    s.add("ONE", 1)?
+                    assert s.step(2)
+                    let cool = "3008 10,20,30,95"
+                    let warm = "3008 $color,95"
+                    assert s.style("SHADG1") == cool && s.style("ONE") == "8 128,64,255,77"
+                    // an image, three copies, the actor, an image
+                    let cool_count = if direction == 0 { 4u64 } else { 1 }
+                    assert s.style("OLDG1") == std.text.join([if i < cool_count { cool.clone() } else { warm.clone() } for i in 0u64..6], "; ")
+                }
+            }
+        }
+    }
+}
+
+test "T650 body heat" {
+    provide { std.sys.MemFs, std.Log.Null } {
+        let files = actor_files()?
+        provide { gemrb.res.Live(files) } {
+            for (state, warm) in [(0u32, true), (gemrb.ie.STATE_DEAD, false), (gemrb.ie.STATE_FROZEN, false), (gemrb.ie.STATE_PETRIFIED, false), (gemrb.ie.STATE_BLUR, true)] {
+                let s = scene(PLAIN)?
+                s.set(gemrb.ie.IE_STATE_ID, state)
+                assert s.world.has_body_heat(s.who) == warm
+            }
+            assert !scene(COLD)?.world.has_body_heat(ActorId { id: 5 })
+            // other flags of the avatar do not matter, here AV_BUFFET_IMMUNITY
+            let bird = scene(PLAIN)?
+            bird.world.rules.avatars[0].flags = 0x1000
+            let animation = CharacterAnimation.new(bird.world.rules, PLAIN, 0).get()?
+            assert bird.world.modify_actor(bird.who) { mut a => a.drawing.animation = .Some(animation.clone()) }
+            assert bird.world.has_body_heat(bird.who)
+            // the effect comes before all else, but only with the parameter 1
+            for (avatar, value, kind, warm) in [(COLD, 1u32, 1u32, true), (COLD, 1, 2, false), (PLAIN, 0, 1, false), (PLAIN, 0, 2, true)] {
+                let s = scene(avatar)?
+                s.world.rules.effect_names = gemrb.formats.load_symbols("effects")
+                if warm && avatar == COLD { s.set(gemrb.ie.IE_STATE_ID, gemrb.ie.STATE_DEAD) }
+                assert s.world.modify_actor(s.who) { mut a => a.effects.add(LiveEffect { effect: gemrb.formats.Effect { opcode: 77, parameter1: value, parameter2: kind } }) }
+                assert s.world.has_body_heat(s.who) == warm
+            }
+        }
+    }
+}
+
+test "T650 scripted animations of an actor" {
+    provide { std.sys.MemFs, std.Log.Null } {
+        let files = actor_files()?
+        provide { gemrb.res.Live(files) } {
+            // they follow the actor, except for IE_VVC_STATIC
+            let s = scene(PLAIN)?
+            // with a picture for each direction
+            for name in ["CYCLES09", "CYCLES09"] { s.add(name, 0)? }
+            assert s.world.actor(s.who).get()?.drawing.scripted[1].position == at(600, 500)
+            assert s.step(2)
+            assert s.world.modify_actor(s.who) { mut a =>
+                a.drawing.scripted[0].sequence_flags |= 0x40000000
+                a.core.position = at(610, 520)
+                a.motion.orientation = .E
+                a.motion.new_orientation = .N
+            }
+            assert s.step()
+            let moved_on = s.world.actor(s.who).get()?.drawing.scripted
+            assert moved_on[0].position == at(600, 500) && moved_on[1].position == at(610, 520)
+            for cell in moved_on { assert cell.orientation == .E && cell.shown().is_some() }
+
+            // spell traps and the bounce of BG2 stand still if their overlays are off
+            let still = scene(PLAIN)?
+            for name in ["ONE", "TWO", "LONG"] { still.add(name, 0)? }
+            assert still.step(2)
+            still.set(gemrb.ie.IE_DISABLEOVERLAY, 1)
+            assert still.world.modify_actor(still.who) { mut a => a.core.position = at(610, 520) }
+            // longer than ONE and TWO last
+            assert still.step(5)
+            assert still.drawn() == "body:0@510,470 one:0@500,450 two:0@500,450 long:0@510,470"
+            still.set(gemrb.ie.IE_DISABLEOVERLAY, 0)
+            assert still.step() && still.drawn() == "body:1@510,470 one:0@510,470 two:1@510,470 long:0@510,470"
+
+            // one that ends goes, and its sound with it, and the next one is not left out
+            let ending = scene(PLAIN)?
+            for name in ["LONG", "SLOW", "LONGNAME"] { ending.add(name, 0)? }
+            assert ending.world.modify_actor(ending.who) { mut a => for i in 0u64..2 { a.drawing.scripted[i].set_sound(P_HOLD, resource("HOLD")) } }
+            // the sounds start in the second step, and the host says that they play
+            assert ending.step(2)
+            ending.world.sounds.playing = [1, 2]
+            assert ending.step()
+            let _ = ending.world.take_events()
+            assert ending.world.modify_actor(ending.who) { mut a =>
+                a.core.position = at(610, 520)
+                a.drawing.scripted[0].phase = P_RELEASE + 1
+            }
+            assert ending.step()
+            assert [name_of(cell.name) for cell in ending.world.actor(ending.who).get()?.drawing.scripted] == ["SLOW", "LONGNAME"]
+            assert [cell.position for cell in ending.world.actor(ending.who).get()?.drawing.scripted] == [at(610, 520), at(610, 520)]
+            // the sound of the next one goes on, at the new place
+            assert ending.world.take_events() == [
+                .ChangeSound(SoundChange { number: 1, order: .Stop }), .ChangeSound(SoundChange { number: 2, order: .Move(at(610, 520)) }),
+            ]
+
+            // the second part of a pair goes with the first one, and so does its sound
+            let pair = scene(PLAIN)?
+            pair.add("PAIR", 0)?
+            assert pair.world.modify_actor(pair.who) { mut a => a.drawing.scripted[0].twin[0].set_sound(P_ONSET, resource("ONSET")) }
+            assert pair.step(2)
+            pair.world.sounds.playing = [1]
+            assert pair.step()
+            let _ = pair.world.take_events()
+            assert pair.world.modify_actor(pair.who) { mut a => a.drawing.scripted[0].phase = P_RELEASE + 1 }
+            assert pair.step() && pair.world.actor(pair.who).get()?.drawing.scripted.is_empty()
+            assert pair.world.take_events() == [.ChangeSound(SoundChange { number: 1, order: .Stop })]
+
+            // one that is not active goes to its release
+            let passive = scene(PLAIN)?
+            passive.add("THREE", 0)?
+            assert passive.step(2)
+            assert passive.world.modify_actor(passive.who) { mut a => a.drawing.scripted[0].active = false }
+            assert passive.step()
+            assert passive.world.actor(passive.who).get()?.drawing.scripted[0].phase == P_RELEASE
+
+            // the time that stands still holds them, also those of the one who stopped it, and frozen scripts too
+            for frozen in [false, true] {
+                let held = scene(PLAIN)?
+                held.add("ONE", 0)?
+                assert held.step(2)
+                let before = held.world.actor(held.who).get()?.drawing.scripted[0].current_frame()
+                if frozen { held.world.control.dialog_flags = DF_FREEZE_SCRIPTS } else { held.world.stop_time(.Some(held.who), held.world.game.time + 100) }
+                assert held.step(2) && held.world.actor(held.who).get()?.drawing.scripted[0].current_frame() == before
+            }
+
+            // without an animation of the actor they go on, but the box stays
+            let lone = scene(NO_FILES)?
+            lone.add("ONE", 0)?
+            assert !lone.step(2) && !lone.world.actor(lone.who).get()?.drawing.scripted[0].just_created && lone.box()? == "0,0 0x0"
+        }
+    }
+}
+
+/// ShouldDrawCircle, a condition at a time, with the lowest level of feedback that shows a circle.
+test "T650 circle of an actor" {
+    provide { std.sys.MemFs, std.Log.Null } {
+        let files = actor_files()?
+        provide { gemrb.res.Live(files) } {
+            for (allegiance, hovered, selected, targeted, sections, needed) in [
+                (gemrb.ie.EA_ENEMY, true, true, true, false, 1i32), (2, true, false, false, false, 1), (255, false, true, true, false, 2), (2, false, true, false, false, 2),
+                (2, false, false, false, false, 3), (6, false, false, true, false, 3), (7, false, false, false, false, 5), (7, false, false, true, true, 6),
+                (200, false, false, true, false, 4), (200, false, false, true, true, 4), (199, false, false, true, false, 5), (199, false, false, false, true, 6),
+                (200, false, false, false, false, 5), (200, false, false, false, true, 5), (128, false, false, false, true, 6),
+            ] {
+                let s = scene(PLAIN)?
+                s.set(gemrb.ie.IE_NOCIRCLE, 0)
+                s.set(gemrb.ie.IE_EA, allegiance)
+                if sections { set_feature(mut s.world, gemrb.ie.GFFlags.JOURNAL_HAS_SECTIONS, true) }
+                assert s.world.modify_actor(s.who) { mut a =>
+                    a.motion.hovered = hovered
+                    a.motion.selected = if selected { 1 } else { 0 }
+                }
+                if targeted {
+                    let member = put_stand_in(mut s.world, s.area, .Protagon, at(100, 100))?
+                    s.world.game.party.push(member)
+                    let target = s.who.id
+                    assert s.world.modify_actor(member) { mut a => a.core.last.target = target }
+                }
+                // the default is 4
+                assert s.world.shows_circle(s.who) == (needed <= 4)
+                for level in 0i32..8 {
+                    s.world.control.options.insert("GUI Feedback Level", level)
+                    assert s.world.shows_circle(s.who) == (level >= needed)
+                }
+                // all in a pause, and the one who is talked to in a dialog
+                s.world.control.options.insert("GUI Feedback Level", 0)
+                s.world.control.dialog_flags = DF_FREEZE_SCRIPTS
+                assert s.world.shows_circle(s.who)
+                s.world.control.dialog_flags = DF_IN_DIALOG
+                assert !s.world.shows_circle(s.who)
+                s.world.control.dialog_target = s.who.id
+                assert s.world.shows_circle(s.who)
+                s.world.control.dialog_flags = 0
+                assert !s.world.shows_circle(s.who)
+                // in a cutscene nobody but that one
+                s.world.control.dialog_flags = DF_FREEZE_SCRIPTS
+                s.world.control.screen_flags = SCREEN_CUTSCENE
+                assert s.world.shows_circle(s.who)
+                s.world.control.dialog_target = 0
+                assert !s.world.shows_circle(s.who)
+            }
+
+            // these have none, not even in a dialog
+            for (stat, value, flags, allegiance, shown) in [
+                (gemrb.ie.IE_NOCIRCLE, 1u32, 0u32, 2u32, false), (gemrb.ie.IE_STATE_ID, gemrb.ie.STATE_DEAD, 0, 2, false), (gemrb.ie.IE_NOCIRCLE, 0, IF_REALLYDIED, 2, false),
+                (gemrb.ie.IE_STATE_ID, gemrb.ie.STATE_INVISIBLE, 0, 31, false), (gemrb.ie.IE_STATE_ID, gemrb.ie.STATE_INVISIBLE, 0, 30, true), (gemrb.ie.IE_NOCIRCLE, 0, 0, 255, true),
+            ] {
+                let s = scene(PLAIN)?
+                s.set(gemrb.ie.IE_NOCIRCLE, 0)
+                s.set(gemrb.ie.IE_EA, allegiance)
+                s.set(stat, value)
+                assert s.world.modify_actor(s.who) { mut a => a.core.flags |= flags }
+                s.world.control.dialog_flags = DF_IN_DIALOG | DF_FREEZE_SCRIPTS
+                s.world.control.dialog_target = s.who.id
+                assert s.world.shows_circle(s.who) == shown
+            }
+
+            // the kind of the circle: a target of the party or of the dialog has a reticle, which does not ask for the size
+            for (size, talked, targeted, want) in [
+                (2i32, false, false, "circle@500,450 "), (0, false, false, ""), (-1, false, false, ""), (2, true, false, "reticle@500,450 "), (2, false, true, "reticle@500,450 "),
+                (0, false, true, "reticle@500,450 "),
+            ] {
+                let s = scene(PLAIN)?
+                s.set(gemrb.ie.IE_NOCIRCLE, 0)
+                assert s.world.modify_actor(s.who) { mut a => a.motion.circle_size = size }
+                if talked { s.world.control.dialog_target = s.who.id }
+                if targeted {
+                    s.world.game.party.push(s.who)
+                    assert s.world.modify_actor(s.who) { mut a => a.core.last.spell_target = a.core.id }
+                }
+                assert s.step() && s.drawn() == "${want}body:0@500,450"
+            }
+        }
+    }
+}
+
+test "T650 mark at the goal of an actor" {
+    provide { std.sys.MemFs, std.Log.Null } {
+        let files = actor_files()?
+        provide { gemrb.res.Live(files) } {
+            for (allegiance, flags, goal, circle, shown) in [
+                (2u32, 0u32, at(700, 500), true, true), (15, 0, at(700, 500), true, true), (16, 0, at(700, 500), true, false), (2, IF_NORETICLE, at(700, 500), true, false),
+                (2, 0, at(600, 500), true, false), (2, 0, at(700, 500), false, false),
+            ] {
+                let s = scene(PLAIN)?
+                s.set(gemrb.ie.IE_NOCIRCLE, if circle { 0 } else { 1 })
+                s.set(gemrb.ie.IE_EA, allegiance)
+                s.world.control.options.insert("GUI Feedback Level", 9)
+                assert s.world.modify_actor(s.who) { mut a =>
+                    a.core.flags |= flags
+                    a.motion.destination = goal
+                }
+                assert s.world.shows_reticle(s.who) == shown
+            }
+            assert !scene(PLAIN)?.world.shows_reticle(ActorId { id: 5 })
+        }
+    }
+}
+
+/// SetCircleSize and SetCircle.
+test "T650 size and colors of a circle" {
+    provide { std.sys.MemFs, std.Log.Null } {
+        let files = actor_files()?
+        provide { gemrb.res.Live(files) } {
+            let (green, red, cyan, yellow) = (0x00ff00ffu32, 0xff0000ffu32, 0x00ffffffu32, 0xffff00ffu32)
+            let (white, magenta) = (0xffffffffu32, 0xff00ffffu32)
+            let panic = gemrb.ie.STATE_PANIC
+            let berserk = gemrb.ie.STATE_BERSERK
+            // allegiance, state, IE_CHECKFORBERSERK, ticks in which nobody can select him, dialog, ms of his talk
+            for (allegiance, state, checked, ticks, in_dialog, talk, color) in [
+                (2u32, 0u32, 0u32, 0u32, false, 0u64, green), (3, 0, 0, 0, false, 0, green), (4, 0, 0, 0, false, 0, green), (5, 0, 0, 0, false, 0, green), (6, 0, 0, 0, false, 0, green),
+                (30, 0, 0, 0, false, 0, green), (201, 0, 0, 0, false, 0, green), (200, 0, 0, 0, false, 0, yellow), (255, 0, 0, 0, false, 0, red), (28, 0, 0, 0, false, 0, red),
+                (254, 0, 0, 0, false, 0, red), (128, 0, 0, 0, false, 0, cyan), (15, 0, 0, 0, false, 0, cyan), (0, 0, 0, 0, false, 0, cyan),
+                (2, panic, 0, 0, false, 0, yellow), (2, berserk, 0, 0, false, 0, green), (2, berserk, 1, 0, false, 0, yellow), (2, 0, 1, 0, false, 0, green),
+                (2, 0, 0, 0, true, 0, white), (2, 0, 0, 0, false, 125, white), (2, panic, 0, 0, true, 125, yellow), (2, panic, 0, 3, true, 125, magenta),
+            ] {
+                let s = scene(ANKHEG)?
+                s.set(gemrb.ie.IE_EA, allegiance)
+                s.set(gemrb.ie.IE_STATE_ID, state)
+                s.set(gemrb.ie.IE_CHECKFORBERSERK, checked)
+                assert s.world.modify_actor(s.who) { mut a =>
+                    a.core.unselectable_ticks = ticks
+                    a.timers.talk_sound_left = talk
+                }
+                s.world.control.dialog_target = s.who.id
+                if in_dialog { s.world.control.dialog_flags = DF_IN_DIALOG }
+                s.world.update_circle(s.who)
+                let motion = s.world.actor(s.who).get()?.motion
+                assert motion.circle_size == 3 && motion.selected_color == color
+                // half of each color, and the whole alpha
+                assert motion.hovered_color == (color & 0x7f7f7f00) | 0xff
+                // at 125 ms the sine is 1
+                let factor: f32 = if color == white && talk != 0 { 1.2 } else { 1.0 }
+                assert std.f32.abs(motion.circle_factor - factor) < 0.0001
+            }
+            // the circle shrinks after 375 ms, and stays without an animation
+            let s = scene(PLAIN)?
+            assert s.world.modify_actor(s.who) { mut a => a.timers.talk_sound_left = 375 }
+            s.world.update_circle(s.who)
+            assert std.f32.abs(s.world.actor(s.who).get()?.motion.circle_factor - 1.0) < 0.0001
+            assert s.world.modify_actor(s.who) { mut a =>
+                a.drawing.animation = .None
+                a.motion.circle_size = 7
+            }
+            s.world.update_circle(s.who)
+            assert s.world.actor(s.who).get()?.motion.circle_size == 7
+        }
+    }
+}
+
+/// SetColorMod. The bits 4 and 5 of the place are the part.
+test "T650 changes of the colors of an actor" {
+    provide { std.sys.MemFs, std.Log.Null } {
+        let files = actor_files()?
+        provide { gemrb.res.Live(files) } {
+            let s = scene(PLAIN)?
+            let a = CharacterAnimation.new(s.world.rules, PLAIN, 0).get()?
+            for (place, index) in [(0u32, 0u64), (5, 5), (0x10, 8), (0x23, 19), (0x37, 31)] {
+                a.change_color(place, .Tint, 9, DUSK, 2)
+                assert a.changes[index].kind == .Tint && a.changes[index].speed == 9 && a.changes[index].phase == 2 && a.changes[index].color == DUSK
+            }
+            for place in [8u32, 0x40, 0x100, 0xfe] { a.change_color(place, .Add, 1, DUSK, 1) }
+            assert !a.changes[..].any({ c => c.kind == .Add }) && a.change_of_all.kind == .None
+            // a negative phase goes on from the old one, if that is not behind the end
+            for (speed, old, want) in [(5i32, 10i32, 10i32), (5, 11, 0), (0, 1, 0)] {
+                a.changes[0].phase = old
+                a.change_color(0, .Add, speed, DUSK, -1)
+                assert a.changes[0].phase == want
+                a.change_of_all = ColorMod { color: DUSK, phase: old }
+                a.change_color(0xff, .Add, speed, DUSK, -1)
+                assert a.change_of_all.phase == want && !a.change_of_all.locked
+            }
+            // one without a phase keeps the others out, but not the next one without
+            a.change_color(0xff, .Brighten, 3, DUSK, 0)
+            a.change_color(0xff, .Tint, 4, DUSK, 1)
+            assert a.change_of_all.locked && a.change_of_all.kind == .Brighten && a.change_of_all.speed == 3
+            a.change_color(0xff, .Tint, 4, DUSK, 0)
+            assert a.change_of_all.kind == .Tint && a.change_of_all.locked
+        }
+    }
+}
+
+priv fn Scene.sound_text(mut s: Scene) -> str {
+    let texts: Vec<str> = []
+    for event in s.world.take_events() {
+        if event is .Sound(sound) {
+            let place = if sound.place is .Some(p) { point_text(p) } else { "-" }
+            texts.push("${name_of(sound.name)} ${sound.channel} $place ${sound.actor == .Some(s.who)} ${sound.preset == .Spatial}")
+        } else { texts.push("other") }
+    }
+    list_or_dash(texts, "; ")
+}
+
+test "T650 sounds of steps" {
+    provide { std.sys.MemFs, std.Log.Null } {
+        let files = actor_files()?
+        provide { gemrb.res.Live(files) } {
+            // the sound of the avatar, how many, the material of the ground, SOUNDFOLDERS, and the sounds without and with a suffix
+            for (name, count, material, folders, first, second) in [
+                ("STEP", 2u8, 0u8, false, "STEP", "STEPa"), ("STEP", 2, 1, false, "STEP", "STEPa"), ("SOUND", 2, 1, false, "FS_DIRT", "FS_DIRTa"),
+                ("SOUND", 2, 1, true, "FS_DIRT1", "FS_DIRT2"), ("SOUND", 2, 3, true, "STONE", "STONEa"), ("SOUND", 2, 2, false, "EIGHTLET", "EIGHTLET"),
+                ("SOUND", 2, 0, false, "", ""), ("*", 2, 1, false, "", ""), ("", 2, 1, false, "", ""), ("fs_x", 2, 0, true, "fs_x1", "fs_x2"), ("FSX", 2, 0, true, "FSX", "FSXa"),
+            ] {
+                let seen: Vec<str> = []
+                for in_party in [false, true] {
+                    let s = scene(PLAIN)?
+                    if folders { set_feature(mut s.world, gemrb.ie.GFFlags.SOUNDFOLDERS, true) }
+                    s.world.areas[0].terrain.material = Vec.filled(6400, 9)
+                    s.world.areas[0].terrain.material[41 * 80 + 37] = material
+                    s.world.rules.avatars[0].walk_sound = resource(name)
+                    s.world.rules.avatars[0].walk_sound_count = count
+                    let animation = CharacterAnimation.new(s.world.rules, PLAIN, 0).get()?
+                    assert s.world.modify_actor(s.who) { mut a =>
+                        a.drawing.animation = .Some(animation.clone())
+                        a.party_slot = if in_party { 1 } else { 0 }
+                    }
+                    for _ in 0..12 {
+                        // one number for each sound, also if nothing is heard in the end
+                        let rng = s.world.rng.clone()
+                        let choice = rng.between(1, count.to_i64()) ?? 0
+                        s.world.play_walk_sound(s.who, 5000)
+                        assert s.world.rng.next() == rng.next()
+                        let sound = if choice == 1 { first } else { second }
+                        let channel = if in_party { "WALKINGC" } else { "WALKINGM" }
+                        assert s.sound_text() == if sound == "" { "-" } else { "$sound $channel 600,500 true true" }
+                        if !seen.contains(sound) { seen.push(sound.clone()) }
+                    }
+                }
+                assert seen.len() == if first == second { 1 } else { 2 }
+            }
+
+            // nothing, and no number, while the last one plays, without sounds, and without an animation
+            for (next, count, has_animation, heard) in [(5001u32, 2u8, true, false), (5000, 2, true, true), (0, 0, true, false), (0, 2, false, false)] {
+                let s = scene(PLAIN)?
+                s.world.rules.avatars[0].walk_sound = resource("STEP")
+                s.world.rules.avatars[0].walk_sound_count = count
+                let animation = CharacterAnimation.new(s.world.rules, PLAIN, 0).get()?
+                assert s.world.modify_actor(s.who) { mut a =>
+                    a.drawing.animation = if has_animation { .Some(animation.clone()) } else { .None }
+                    a.timers.next_walk_sound = next
+                }
+                let rng = s.world.rng.clone()
+                s.world.play_walk_sound(s.who, 5000)
+                assert (s.sound_text() != "-") == heard && (s.world.rng.next() == rng.next()) != heard
+                assert s.world.actor(s.who).get()?.timers.next_walk_sound == next
+            }
+        }
+    }
+}
+
+priv fn Scene.answer(mut s: Scene, kind: PathKind, points: [gemrb.geom.Point]) {
+    let request = PathRequest { id: 1, actor: s.who, area: s.area, kind, source: at(600, 500), destination: at(700, 500) }
+    s.world.accept_path(s.who, FoundPath { request, nodes: [PathNode { point, orientation: .E } for point in points] })
+}
+
+priv fn Scene.stance(s: Scene) -> str fails { NotFound } {
+    let a = s.world.actor(s.who).get()?
+    "${a.motion.stance} ${a.core.wait}"
+}
+
+const HIDES: str = "15 15"
+const EMERGES: str = "14 15"
+
+test "T651 ankhegs hide before a walk and emerge after it" {
+    provide { std.sys.MemFs, std.Log.Null } {
+        let files = actor_files()?
+        provide { gemrb.res.Live(files) } {
+            for kind in [PathKind.WalkTo, .WalkToFromNewPath, .RunAway] {
+                let s = scene(ANKHEG)?
+                s.answer(kind, [at(650, 500), at(700, 500)])
+                assert s.stance()? == HIDES && s.world.actor(s.who).get()?.motion.path.nodes.len() == 2
+                // the wait does not start again
+                assert s.world.modify_actor(s.who) { mut a => a.core.wait = 4 }
+                s.answer(.RunAway, [at(660, 500)])
+                assert s.stance()? == "15 4"
+                // walking, then the end of the walk
+                assert s.world.modify_actor(s.who) { mut a => a.motion.stance = WALKING }
+                s.world.clear_path(s.who)
+                assert s.stance()? == EMERGES && s.world.actor(s.who).get()?.motion.path.nodes.is_empty()
+                // nobody emerges twice, as there is no path
+                assert s.world.modify_actor(s.who) { mut a =>
+                    a.core.wait = 0
+                    a.motion.stance = AWAKE
+                }
+                s.world.clear_path(s.who)
+                assert s.stance()? == "1 0"
+            }
+
+            // no way, more way, the same way, and a change of the way
+            let s = scene(ANKHEG)?
+            s.answer(.WalkTo, [])
+            s.answer(.RunAway, [])
+            assert s.stance()? == "1 0"
+            s.answer(.AddWaypoint, [at(650, 500)])
+            assert s.stance()? == "1 0"
+            s.answer(.WalkTo, [at(650, 500)])
+            assert s.stance()? == "1 0"
+            s.world.clear_path(s.who, false)
+            assert s.stance()? == "1 0"
+            s.answer(.WalkTo, [at(650, 500)])
+            assert s.stance()? == HIDES
+
+            // the dead only wait
+            let dead = scene(ANKHEG)?
+            assert dead.world.modify_actor(dead.who) { mut a =>
+                a.motion.stance = LYING
+                a.core.flags |= IF_REALLYDIED
+            }
+            dead.answer(.WalkTo, [at(650, 500)])
+            assert dead.stance()? == "9 15"
+
+            // all others walk at once, also those without an animation
+            for avatar in [PLAIN, DRESSED] {
+                let other = scene(avatar)?
+                other.answer(.WalkTo, [at(650, 500)])
+                assert other.stance()? == "1 0"
+                assert other.world.modify_actor(other.who) { mut a => a.motion.stance = WALKING }
+                other.world.clear_path(other.who)
+                assert other.stance()? == "1 0"
+            }
+            let bare = scene(ANKHEG)?
+            assert bare.world.modify_actor(bare.who) { mut a => a.drawing.animation = .None }
+            bare.answer(.WalkTo, [at(650, 500)])
+            assert bare.stance()? == "1 0"
+            // D866: C++ crashes in all of these
+            bare.set(gemrb.ie.IE_NOCIRCLE, 0)
+            assert bare.world.modify_actor(bare.who) { mut a => a.motion.stance = WALKING }
+            assert bare.world.shows_circle(bare.who) && bare.world.has_body_heat(bare.who) && bare.world.is_valid_target(bare.who, GA_NO_HIDDEN)
+        }
+    }
+}
+
+test "T651 ankhegs below the ground" {
+    provide { std.sys.MemFs, std.Log.Null } {
+        let files = actor_files()?
+        provide { gemrb.res.Live(files) } {
+            // only while it walks, and only an animation of two pieces
+            for (avatar, stance, hidden) in [
+                (ANKHEG, WALKING, true), (ANKHEG, AWAKE, false), (ANKHEG, HIDING, false), (ANKHEG, EMERGING, false), (PLAIN, WALKING, false), (DRESSED, WALKING, false),
+            ] {
+                let s = scene(avatar)?
+                s.set(gemrb.ie.IE_NOCIRCLE, 0)
+                assert s.world.modify_actor(s.who) { mut a =>
+                    a.motion.stance = stance
+                    a.motion.destination = at(700, 500)
+                }
+                assert s.world.shows_circle(s.who) != hidden && s.world.shows_reticle(s.who) != hidden
+                // not even the one who is talked to, in a pause
+                s.world.control.dialog_flags = DF_IN_DIALOG | DF_FREEZE_SCRIPTS
+                s.world.control.dialog_target = s.who.id
+                assert s.world.shows_circle(s.who) != hidden
+                s.world.control.dialog_flags = 0
+
+                // nobody sees it, not even who sees the invisible
+                let watcher = put_stand_in(mut s.world, s.area, .Protagon, at(620, 500))?
+                assert s.world.modify_actor(watcher) { mut a => a.modified[gemrb.ie.IE_SEEINVISIBLE.to_u64()] = 1 }
+                assert s.world.is_valid_target(s.who, GA_NO_HIDDEN, .Some(watcher)) != hidden && s.world.is_valid_target(s.who, GA_NO_HIDDEN) != hidden
+                // except in IWD2: in a dialog, or if the party has seen it
+                s.world.control.dialog_flags = DF_IN_DIALOG
+                assert s.world.is_valid_target(s.who, GA_NO_HIDDEN) != hidden
+                set_feature(mut s.world, gemrb.ie.GFFlags.RULES_3ED, true)
+                assert s.world.is_valid_target(s.who, GA_NO_HIDDEN)
+                s.world.control.dialog_flags = 0
+                assert s.world.is_valid_target(s.who, GA_NO_HIDDEN) != hidden
+            }
+            // its pictures are drawn all the same: the file of the walk has the mound of earth
+            let s = scene(ANKHEG)?
+            assert s.world.modify_actor(s.who) { mut a => a.motion.stance = WALKING }
+            assert s.step() && s.drawn() == "ankhdg2:1@500,450 ankhg2:0@500,450"
+        }
+    }
+}
+
+priv fn doll_text(doll: Option<PaperDoll>) -> str {
+    let .Some(found) = doll else { return "none" }
+    "${region_text(found.first.bounds)} ${region_text(found.second.bounds)}"
+}
+
+test "T652 pictures of a paper doll" {
+    provide { std.sys.MemFs, std.Log.Null } {
+        let files = actor_files()?
+        provide { gemrb.res.Live(files) } {
+            let rows = [Vec.filled<gemrb.image.Color>(16, rgba(row, 2, 3, 255)) for row in [10u8, 20, 30, 40]]
+            let known = AnimationFiles { gradients: Gradients { short: rows } }
+            let colors: [u32; 7] = [0x03020100, 0x00010203, 0, 0, 0, 0, 0]
+            // the first two different frames of the cycle 0, the second one 80 pixels lower. D865: C++ crashes without two of them, and for GAP.
+            for (name, want) in [
+                ("DOLL", "-2,4 6x5 3,-71 10x12"), ("GAP", "-2,4 6x5 3,-71 10x12"), ("SAME", "none"), ("NOTHING", "none"), ("HOLE", "none"), ("NOWHERE", "none"), ("", "none"),
+                ("NEWKIND", "none"),
+            ] {
+                assert doll_text(paper_doll(resource(name), .None, 0, false, mut known)) == want
+                assert doll_text(paper_doll(resource(name), .Some(colors), 0, false, mut known)) == want
+            }
+
+            // without colors both keep their own palette
+            let bam = known.bam(resource("DOLL")).get()?
+            let own = bam.frame_at(0).get()?.palette().get()?.to_owned()
+            let plain = paper_doll(resource("DOLL"), .None, 0, true, mut known).get()?
+            assert plain.first.palette() == .Some(own) && plain.second.palette() == .Some(own)
+
+            // the byte of the part says which row it is
+            for (part, first, second) in [(0u32, 10u8, 40u8), (1, 20, 30), (2, 30, 20), (3, 40, 10)] {
+                for shadows in [false, true] {
+                    let doll = paper_doll(resource("DOLL"), .Some(colors), part, shadows, mut known).get()?
+                    for sprite in [doll.first.clone(), doll.second.clone()] {
+                        let palette = sprite.palette().get()?
+                        assert palette.color(4) == rgba(first, 2, 3, 255) && palette.color(16) == rgba(second, 2, 3, 255)
+                        assert palette.color(1) == rgba(0, 0, 0, if shadows { 128 } else { 255 })
+                    }
+                }
+            }
+            // the file itself does not change
+            assert known.bam(resource("DOLL")).get()?.frame_at(0).get()?.palette() == .Some(own)
+            assert region_text(known.bam(resource("DOLL")).get()?.frame_at(0).get()?.bounds) == "3,9 10x12"
+
+            // true color has no palette to change, where C++ crashes, also without colors (D865)
+            assert paper_doll(resource("REAL"), .None, 0, false, mut known).is_some()
+            assert paper_doll(resource("REAL"), .Some(colors), 0, false, mut known).is_none()
+        }
+    }
+}
+
+// the inputs of these are described in WorldVectors.h
+
+/// "a of b" of WorldVectors.h.
+priv fn chance(mut inputs: gemrb.testkit.Inputs, a: i32, b: i32) -> bool { inputs.pick(0, b - 1) < a }
+
+priv fn picked(mut inputs: gemrb.testkit.Inputs, values: [u32]) -> u32 { values[inputs.pick(0, values.len().to_i32() - 1).to_u64()] }
+
+priv fn picked_byte(mut inputs: gemrb.testkit.Inputs) -> u8 { inputs.pick(0, 255).to_u8() }
+
+/// The picture with all that BlitGameSpriteWithPalette gets.
+priv fn blit_text(part: ActorPart) -> str {
+    let text = part_text(part)
+    let .Picture(picture) = part else { return text }
+    let alpha = if picture.palette is .Some(palette) { "${palette.color(1).a}" } else { "own" }
+    "$text/${hex_text(picture.flags)}/${std.text.fmt_hex_u64(picture.tint.packed().to_u64(), 8)}/$alpha"
+}
+
+/// A member of the party at 1000,900, who may have a target.
+priv fn Scene.add_member(mut s: Scene, target: u32) fails { NotFound } {
+    let member = put_stand_in(mut s.world, s.area, .Protagon, at(1000, 900))?
+    s.world.game.party.push(member)
+    let _ = s.world.modify_actor(member) { mut a => a.core.last.target = target }
+}
+
+priv fn drawn_scene(mut inputs: gemrb.testkit.Inputs, now: u64) -> Scene needs { std.Log } fails { NotFound } {
+    let s = scene(picked(mut inputs, [PLAIN, ANKHEG, DRESSED, COLD]))?
+    s.now = now
+    let stance = picked(mut inputs, [1, 4, 5, 6, 7, 9, 10, 14]).to_u8()
+    s.face(gemrb.geom.Orientation.from_index(inputs.pick(0, 15)))
+    s.set(gemrb.ie.IE_MIRRORIMAGES, inputs.pick(0, 8).to_u32())
+    s.set(gemrb.ie.IE_MOVEMENTRATE, inputs.pick(0, 20).to_u32())
+    let state = if chance(mut inputs, 1, 3) { gemrb.ie.STATE_BLUR } else { 0 }
+    if chance(mut inputs, 1, 4) { state |= gemrb.ie.STATE_INVISIBLE }
+    if chance(mut inputs, 1, 8) { state |= gemrb.ie.STATE_FROZEN }
+    if chance(mut inputs, 1, 10) { state |= gemrb.ie.STATE_DEAD }
+    s.set(gemrb.ie.IE_STATE_ID, state)
+    s.set(gemrb.ie.IE_TRANSLUCENT, if chance(mut inputs, 1, 4) { inputs.pick(0, 300).to_u32() } else { 0 })
+    s.set(gemrb.ie.IE_EA, picked(mut inputs, [2, 30, 31, 128, 255]))
+    s.set(gemrb.ie.IE_NOCIRCLE, bit(chance(mut inputs, 1, 2)))
+    s.set(gemrb.ie.IE_HELD, bit(chance(mut inputs, 1, 10)))
+    let who = s.who.id
+    s.add_member(if chance(mut inputs, 1, 4) { who } else { 0 })?
+    let appearance: u32 = if chance(mut inputs, 1, 4) { 2 } else { 0 }
+    let is_locked = chance(mut inputs, 1, 8)
+    let _ = s.world.modify_actor(s.who) { mut a =>
+        a.motion.stance = stance
+        a.appearance_flags = appearance
+        let taken = a.drawing.animation.take()
+        if move taken is .Some(found) {
+            let animation = move found
+            animation.locked = is_locked
+            a.drawing.animation = .Some(move animation)
+        }
+    }
+    s.world.control.options.insert("GUI Feedback Level", 6)
+    s.world.control.options.insert("Translucent Shadows", if chance(mut inputs, 1, 2) { 1 } else { 0 })
+    s.world.areas[0].terrain.search = Vec.filled(6400, PathMapFlags.PASSABLE)
+    if chance(mut inputs, 1, 4) { s.world.areas[0].terrain.height[41 * 80 + 37] = picked_byte(mut inputs) }
+    for _ in 0..inputs.pick(0, 6) {
+        let x = inputs.pick(34, 40).to_u64()
+        let y = inputs.pick(38, 44).to_u64()
+        s.world.areas[0].terrain.search[y * 80 + x] = picked(mut inputs, [0, 1, 2, 4, 8, 33, 64, 129]).to_u8()
+    }
+    s.world.areas[0].kind = inputs.pick(0, 1).to_u16()
+    s.world.areas[0].flags = if chance(mut inputs, 1, 4) { 8 } else { 0 }
+    s.world.game.time = inputs.pick(0, 23).to_u32() * 4500
+    s.world.game.has_infravision = chance(mut inputs, 3, 4)
+    set_feature(mut s.world, gemrb.ie.GFFlags.RULES_3ED, chance(mut inputs, 1, 2))
+    s
+}
+
+test "T650 drawn actors as C++" {
+    provide { std.sys.MemFs, std.Log.Null } {
+        let files = actor_files()?
+        provide { gemrb.res.Live(files) } {
+            let inputs = gemrb.testkit.Inputs.new(650)
+            let lines = gemrb.testkit.Vectors.new()
+            let now: u64 = 3600000
+            for n in 0i32..150 {
+                let s = drawn_scene(mut inputs, now)?
+                let flags = picked(mut inputs, [8, 0x11000008, 0x800000, 0x2080008, 2])
+                for _ in 0..inputs.pick(0, 3) {
+                    let cell = loaded(mut s.world, ["ONE", "TWO", "THREE", "PAIR", "LONG"][inputs.pick(0, 4).to_u64()])?
+                    cell.x_offset = inputs.pick(-9, 9)
+                    cell.y_offset = inputs.pick(-6, 6)
+                    cell.z_offset = inputs.pick(0, 9)
+                    for flag in [IE_VVC_HEIGHT, IE_VVC_NOCOVER] { if chance(mut inputs, 1, 4) { cell.sequence_flags |= flag } }
+                    for flag in [2u32, 8, 0x800, 0x1000, 0x80000, 0x2000000, 0x30000] { if chance(mut inputs, 1, 5) { cell.transparency |= flag } }
+                    let (r, g, b, a) = (picked_byte(mut inputs), picked_byte(mut inputs), picked_byte(mut inputs), picked_byte(mut inputs))
+                    cell.tint = rgba(r, g, b, a)
+                    assert s.world.modify_actor(s.who) { mut a => a.add_scripted_animation(cell.clone()) }
+                }
+                for step in 0i32..5 {
+                    let is_shown = s.step()
+                    let parts = std.text.join([" ${blit_text(part)}" for part in s.parts(flags)], "")
+                    lines.line("$n $step ${bit(is_shown)} ${s.body()?} ${s.box()?}$parts")
+                }
+                now = s.now
+            }
+            provide { std.sys.SystemFs } { lines.assert_equal("world.txt", "drawn actors")? }
+        }
+    }
+}
+
+test "T650 circles of actors as C++" {
+    provide { std.sys.MemFs, std.Log.Null } {
+        let files = actor_files()?
+        provide { gemrb.res.Live(files) } {
+            let inputs = gemrb.testkit.Inputs.new(6500)
+            let lines = gemrb.testkit.Vectors.new()
+            for n in 0i32..400 {
+                let s = scene(picked(mut inputs, [PLAIN, ANKHEG, COLD]))?
+                let who = s.who.id
+                let stance = if chance(mut inputs, 1, 2) { WALKING } else { AWAKE }
+                s.set(gemrb.ie.IE_NOCIRCLE, bit(chance(mut inputs, 1, 10)))
+                s.set(gemrb.ie.IE_STATE_ID, picked(mut inputs, [0, 0x10, 0x40, 0x80, 0x800, 0x20000000]))
+                let actor_flags = if chance(mut inputs, 1, 10) { IF_REALLYDIED } else { 0 }
+                s.set(gemrb.ie.IE_EA, picked(mut inputs, [2, 4, 6, 7, 30, 31, 128, 199, 200, 255]))
+                s.world.control.screen_flags = if chance(mut inputs, 1, 4) { SCREEN_CUTSCENE } else { 0 }
+                s.world.control.dialog_target = if chance(mut inputs, 1, 3) { who } else { 0 }
+                s.world.control.dialog_flags = if chance(mut inputs, 1, 3) { DF_IN_DIALOG } else { 0 }
+                if chance(mut inputs, 1, 5) { s.world.control.dialog_flags |= DF_FREEZE_SCRIPTS }
+                let is_hovered = chance(mut inputs, 1, 4)
+                let selected = bit(chance(mut inputs, 1, 4))
+                s.add_member(if chance(mut inputs, 1, 4) { who } else { 0 })?
+                s.world.control.options.insert("GUI Feedback Level", inputs.pick(0, 7))
+                set_feature(mut s.world, gemrb.ie.GFFlags.JOURNAL_HAS_SECTIONS, chance(mut inputs, 1, 2))
+                if chance(mut inputs, 1, 4) { actor_flags |= IF_NORETICLE }
+                let goal = if chance(mut inputs, 1, 2) { at(700, 500) } else { at(600, 500) }
+                assert s.world.modify_actor(s.who) { mut a =>
+                    a.motion.stance = stance
+                    a.core.flags |= actor_flags
+                    a.motion.hovered = is_hovered
+                    a.motion.selected = selected.to_u16()
+                    a.motion.destination = goal
+                }
+                lines.line("$n ${bit(s.world.shows_circle(s.who))} ${bit(s.world.shows_reticle(s.who))} ${bit(s.world.has_body_heat(s.who))}")
+            }
+            provide { std.sys.SystemFs } { lines.assert_equal("world.txt", "circles of actors")? }
+        }
+    }
+}
+
+/// AnswerPath of WorldVectors.h.
+priv fn Scene.answer_one(mut s: Scene, kind: PathKind, is_found: bool, goal: gemrb.geom.Point) {
+    let request = PathRequest { id: 1, actor: s.who, area: s.area, kind, source: at(600, 500), destination: goal }
+    s.world.accept_path(s.who, FoundPath { request, nodes: if is_found { [PathNode { point: goal, orientation: .E }] } else { [] } })
+}
+
+priv fn Scene.stance_and_movement(s: Scene) -> str fails { NotFound } {
+    let movement: i32 = match s.world.actor(s.who).get()?.motion.state { .NoMovement => 0, .FindPathScheduled => 1, .PathSearchFailed => 2, .Moving => 3 }
+    "${s.stance()?} $movement"
+}
+
+/// IsInvisibleTo with the flags 0 to 3. Blood only asks with the default flags, so the state for a flag stands for the flag: INVISIBLE for 1, and for 2 the same if INVIS2 is there.
+priv fn Scene.hidden_bits(mut s: Scene, state: u32, asking: ActorId) -> u32 {
+    let answers: u32 = 0
+    for flags in 0u32..4 {
+        let is_seen_by = (flags & 1 != 0 && state & gemrb.ie.STATE_INVISIBLE != 0) || (flags & 2 != 0 && state & gemrb.ie.STATE_INVIS2 != 0)
+        s.set(gemrb.ie.IE_STATE_ID, if is_seen_by { gemrb.ie.STATE_INVISIBLE } else { 0 })
+        if !s.world.is_valid_target(s.who, GA_NO_HIDDEN, .Some(asking)) { answers |= 1 << flags }
+    }
+    answers
+}
+
+test "T651 ankhegs as C++" {
+    provide { std.sys.MemFs, std.Log.Null } {
+        let files = actor_files()?
+        provide { gemrb.res.Live(files) } {
+            let lines = gemrb.testkit.Vectors.new()
+            for (avatar, id) in [(0i32, PLAIN), (1, ANKHEG)] {
+                let s = scene(id)?
+                for (number, kind) in [(0i32, PathKind.WalkTo), (1, .WalkToFromNewPath), (2, .AddWaypoint), (3, .RunAway)] {
+                    for stance in [1u8, 5, 7, 9, 10, 14, 15] {
+                        for n in 0u32..8 {
+                            s.world.clear_path(s.who, false)
+                            if n & 4 != 0 { s.answer_one(.WalkTo, true, at(800, 500)) }
+                            assert s.world.modify_actor(s.who) { mut a =>
+                                a.motion.stance = stance
+                                a.core.wait = 0
+                            }
+                            s.answer_one(kind, n & 2 != 0, at(700, 500))
+                            let after = s.stance_and_movement()?
+                            s.world.clear_path(s.who, n & 1 != 0)
+                            lines.line("$avatar $number $stance ${n >> 2} ${(n >> 1) & 1} ${n & 1}: $after, ${s.stance_and_movement()?}")
+                        }
+                    }
+                }
+            }
+            for (avatar, id) in [(0i32, PLAIN), (1, ANKHEG)] {
+                for stance in [AWAKE, WALKING] {
+                    for state in [0u32, gemrb.ie.STATE_INVISIBLE, gemrb.ie.STATE_INVIS2] {
+                        for is_iwd2 in [false, true] {
+                            let s = scene(id)?
+                            let checker = put_stand_in(mut s.world, s.area, .Protagon, at(1000, 900))?
+                            if is_iwd2 { set_feature(mut s.world, gemrb.ie.GFFlags.RULES_3ED, true) }
+                            assert s.world.modify_actor(s.who) { mut a => a.motion.stance = stance }
+                            let text = "$avatar $stance ${hex_text(state)} ${bit(is_iwd2)}"
+                            for n in 0u32..8 {
+                                s.set(gemrb.ie.IE_MC_FLAGS, if n & 4 != 0 { gemrb.ie.MC_SEENPARTY } else { 0 })
+                                s.world.control.dialog_flags = if n & 2 != 0 { DF_IN_DIALOG } else { 0 }
+                                assert s.world.modify_actor(checker) { mut a => a.modified[gemrb.ie.IE_SEEINVISIBLE.to_u64()] = n & 1 }
+                                text.push(" ${s.hidden_bits(state, checker)}")
+                            }
+                            lines.line(text)
+                        }
+                    }
+                }
+            }
+            provide { std.sys.SystemFs } { lines.assert_equal("world.txt", "ankhegs")? }
+        }
+    }
+}
+
+test "T652 paper dolls as C++" {
+    provide { std.sys.MemFs, std.Log.Null } {
+        let files = actor_files()?
+        let carot = provide { std.sys.SystemFs } { std.sys.Fs.read("demo/override/carot.bam")? }
+        provide { gemrb.res.Live(files) } {
+            // the demo has no other gradients
+            let known = AnimationFiles { gradients: Gradients { short: gradient_rows("pal16", 16) } }
+            let inputs = gemrb.testkit.Inputs.new(652)
+            let lines = gemrb.testkit.Vectors.new()
+            for n in 0i32..60 {
+                let name = "DOLL${if n < 10 { "0" } else { "" }}$n"
+                let cycle = [0u16 for _ in 0..inputs.pick(2, 6)]
+                for i in 0..cycle.len() { cycle[i] = inputs.pick(0, 2).to_u16() }
+                std.sys.Fs.write("actors/$name.bam", bam_file(carot, [cycle.clone(), [0u16, 1].to_vec()]))?
+                let colors: [u32; 7] = [0; 7]
+                for i in 0u64..7 { for byte in 0u32..4 { colors[i] |= inputs.pick(0, 255).to_u32() << (8 * byte) } }
+                let is_plain = inputs.pick(0, 3) == 0
+                let part = inputs.pick(0, 4).to_u32()
+                let shadows = inputs.pick(0, 1) == 1
+                let doll = paper_doll(resource(name), if is_plain { .None } else { .Some(colors) }, part, shadows, mut known)
+                let .Some(found) = doll else {
+                    lines.line("$n same")
+                    continue
+                }
+                let text = "$n ${if is_plain { "-" } else { "$part" }} ${bit(shadows)}"
+                for sprite in [found.first.clone(), found.second.clone()] {
+                    let palette = sprite.palette().get()?
+                    text.push(" ${region_text(sprite.bounds)} ${palette_hash(palette)}")
+                }
+                lines.line(text)
+            }
+            provide { std.sys.SystemFs } { lines.assert_equal("world.txt", "paper dolls")? }
+        }
+    }
+}
+
+test "T650 parts whose first picture is missing" {
+    provide { std.sys.MemFs, std.Log.Null } {
+        let files = actor_files()?
+        provide { gemrb.res.Live(files) } {
+            // D863: C++ crashes. Here the other parts are drawn, and all of them once the pictures are there.
+            for (avatar, prefix, weapon, first, second) in [
+                (HOLED, "HOLE", "", "-", "hole:0@500,450"),
+                (ANKHEG, "ANKF", "", "ankfdg1:1@500,450", "ankfdg1:2@500,450 ankfg1:0@500,450"),
+                (DRESSED, "OLD", "S2", "shadg1:1@500,450 oldg1:0@500,450", "shadg1:0@500,450 oldg1:1@500,450 wpls2g1:0@500,450"),
+            ] {
+                let s = scene(avatar)?
+                for i in 0..s.world.rules.avatars.len() { if s.world.rules.avatars[i].id == avatar { s.world.rules.avatars[i].prefixes = four(prefix) } }
+                let animation = CharacterAnimation.new(s.world.rules, avatar, 0).get()?
+                animation.set_weapon(weapon)
+                assert s.world.modify_actor(s.who) { mut a => a.drawing.animation = .Some(animation.clone()) }
+                assert s.step() && s.drawn() == first
+                assert s.step() && s.drawn() == second
+            }
+        }
+    }
+}

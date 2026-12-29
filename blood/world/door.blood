@@ -1,0 +1,234 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+/// Doors: Door of C++, and what ToggleDoor does with one.
+namespace gemrb.world
+
+pub const DOOR_LOCKED: u32 = 2
+pub const DOOR_BROKEN: u32 = 16
+/// A secret door that was found.
+pub const DOOR_FOUND: u32 = 256
+/// The key is used up.
+pub const DOOR_KEY: u32 = 1024
+/// Closes also where someone stands.
+pub const DOOR_SLIDE: u32 = 2048
+pub const DOOR_LOCKEDINFOTEXT: u32 = 0x8000
+
+// lines of HCStrings
+const DOOR_IS_LOCKED: u32 = 2
+const DOOR_NOT_PICKABLE: u32 = 67
+const DOOR_BASH_DONE: u32 = 88
+const DOOR_BASH_FAILED: u32 = 89
+
+// rows of defsound.2da (DS_*)
+const OPEN_FAILED_SOUND: u32 = 7
+const CLOSE_FAILED_SOUND: u32 = 8
+
+// triggers (trigger_*)
+const OPENED: u16 = 0x52
+const CLOSED: u16 = 0x53
+const HARMLESS_OPENED: u16 = 0x9d
+const HARMLESS_CLOSED: u16 = 0x9e
+const FAILED_TO_OPEN: u16 = 0xaf
+const SECRET_DOOR_DETECTED: u16 = 0x100
+
+/// Bits of IE_DONOTJUMP: birds and those with ALWAYS_FITS stay where they are. The last one marks those who stand in the way of a door.
+const STAYS: u32 = 3
+const IN_THE_WAY: u32 = 4
+
+/// What the player wants to do with the next click. The numbers are those of C++.
+@derive(Copy, Eq, Show)
+pub enum TargetMode { None, Talk, Attack, Cast, Defend, Pick }
+
+fn World.modify_door(mut world: World, id: DoorId, f: |mut Door| -> ()) {
+    let .Some(index) = world.find_area(id.area) else { return }
+    let .Some(place) = world.areas[index].doors.find_index { door => door.core.id == id.id } else { return }
+    f(mut world.areas[index].doors[place])
+}
+
+/// Visible: not hidden, and not secret unless someone has found it.
+pub fn Door.is_visible(door: Door) -> bool { door.flags & DOOR_HIDDEN == 0 && door.flags & (DOOR_SECRET | DOOR_FOUND) != DOOR_SECRET }
+
+/// Which of their two pictures the tiles of the door show.
+pub fn Door.tile_index(door: Door) -> i32 { if door.open == (door.closed_index == 0) { 1 } else { 0 } }
+
+/// GetClosestApproach: from where someone at `p` uses the door.
+pub fn Door.nearest_point(door: Door, p: gemrb.geom.Point) -> gemrb.geom.Point {
+    let (first, second) = (door.open_points[0], door.open_points[1])
+    if gemrb.geom.distance(first, p) > gemrb.geom.distance(second, p) { second } else { first }
+}
+
+/// GetCursor. `last` is the one that shows now.
+pub fn World.door_cursor(world: World, id: DoorId, mode: TargetMode, last: i32) -> i32 {
+    let .Some(door) = world.door(id) else { return last }
+    if !door.is_visible() {
+        if mode != .None { return last | gemrb.ie.IE_CURSOR_GRAY.to_i32() }
+        // the one of the ground does not give the door away
+        return if world.area(id.area) is .Some(area) { area.cursor_at(door.core.position) } else { last }
+    }
+    if mode != .Pick { return door.trap.cursor.to_i32() }
+    if world.sees_trap(.Door(id)) { return gemrb.ie.IE_CURSOR_TRAP.to_i32() }
+    let cursor = if door.flags & DOOR_LOCKED != 0 { gemrb.ie.IE_CURSOR_LOCK } else { gemrb.ie.IE_CURSOR_STEALTH | gemrb.ie.IE_CURSOR_GRAY }
+    cursor.to_i32()
+}
+
+// opening and closing
+
+/// Without a name, nothing plays.
+priv fn World.play_at_door(mut world: World, id: DoorId, name: gemrb.strings.ResRef) {
+    let .Some(door) = world.door(id) else { return }
+    if name.is_empty() { return }
+    world.report(.Sound(Sound { name, preset: .Spatial, channel: "ACTIONS", place: .Some(door.open_points[0]) }))
+}
+
+/// BlockedOpen: marks those who stand where the door will be, and tells whether there are any.
+priv fn World.mark_those_in_the_way(mut world: World, id: DoorId, open: bool) -> bool {
+    let .Some(door) = world.door(id) else { return false }
+    let cells = if open { door.open_cells.clone() } else { door.closed_cells.clone() }
+    let is_blocked = false
+    for cell in cells {
+        let tile = gemrb.geom.Tile { x: cell.x, y: cell.y }
+        let .Some(area) = world.area(id.area) else { return false }
+        if area.terrain.flags(tile) & PathMapFlags.ACTOR == 0 { continue }
+        let origin = tile.origin()
+        for who in world.actors_in(id.area, gemrb.geom.Region.new(origin.x, origin.y, 16, 12), GA_NO_DEAD | GA_NO_UNSCHEDULED) {
+            let _ = world.modify_actor(who) { mut a =>
+                if a.base[gemrb.ie.IE_DONOTJUMP.to_u64()] == 0 {
+                    a.set_do_not_jump(IN_THE_WAY)
+                    is_blocked = true
+                }
+            }
+        }
+    }
+    is_blocked
+}
+
+/// SetBase of IE_DONOTJUMP, which nothing else changes.
+priv fn Actor.set_do_not_jump(mut actor: Actor, bits: u32) {
+    actor.base[gemrb.ie.IE_DONOTJUMP.to_u64()] = bits
+    actor.modified[gemrb.ie.IE_DONOTJUMP.to_u64()] = bits
+}
+
+/// JumpActors: takes the marks of those in the way of a door off, and with `jump` moves them to a free place.
+pub fn World.jump_actors(mut world: World, area: AreaId, jump: bool) {
+    let .Some(index) = world.find_area(area) else { return }
+    for id in world.areas[index].actors.clone() {
+        let .Some(actor) = world.actor(id) else { continue }
+        let bits = actor.stat(gemrb.ie.IE_DONOTJUMP)
+        let place = actor.core.position
+        if bits & IN_THE_WAY == 0 { continue }
+        if jump && bits & STAYS == 0 {
+            world.clear_mark_of(id)
+            place = world.areas[index].terrain.adjust_position(place.to_tile(), mut world.rng).center()
+        }
+        let _ = world.modify_actor(id) { mut a =>
+            if jump && bits & STAYS == 0 {
+                a.core.position = place
+                a.motion.old_position = place
+                a.motion.bumped = false
+            }
+            a.set_do_not_jump(0)
+        }
+    }
+}
+
+/// SetDoorLocked
+pub fn World.set_door_locked(mut world: World, id: DoorId, locked: bool, sound: bool) {
+    let .Some(door) = world.door(id) else { return }
+    if (door.flags & DOOR_LOCKED != 0) == locked { return }
+    let name = if locked { door.lock_sound } else { door.unlock_sound }
+    world.modify_door(id) { mut d => d.flags ^= DOOR_LOCKED }
+    // Dead Nations of PST needs this
+    if locked && world.rules.has(gemrb.ie.GFFlags.REVERSE_DOOR) { world.set_door_open(id, false, sound) }
+    if sound { world.play_at_door(id, name) }
+}
+
+/// SetDoorOpen. Without `sound`, as scripts do it, nobody is asked to step aside. `opener` is the number of the one who did it.
+pub fn World.set_door_open(mut world: World, id: DoorId, open: bool, sound: bool, opener: u32 = 0, triggers: bool = true) {
+    if sound {
+        let is_blocked = world.mark_those_in_the_way(id, open)
+        let .Some(door) = world.door(id) else { return }
+        let stays = is_blocked && !open && door.flags & DOOR_SLIDE == 0
+        world.jump_actors(id.area, !stays)
+        if stays { return }
+    }
+    let .Some(door) = world.door(id) else { return }
+    let is_trapped = door.trap.trapped != 0
+    // not while the area loads
+    let is_live = door.core.ticks > 0
+    let name = if open { door.open_sound } else { door.close_sound }
+    if triggers {
+        let trigger = match (open, is_trapped) {
+            (true, true) => OPENED,
+            (true, false) => HARMLESS_OPENED,
+            (false, true) => CLOSED,
+            (false, false) => HARMLESS_CLOSED,
+        }
+        world.add_trigger(.Door(id), TriggerEntry { id: trigger, parameter1: opener })
+    }
+    let unlocks = !world.rules.has(gemrb.ie.GFFlags.REVERSE_DOOR) && !world.rules.has(gemrb.ie.GFFlags.RULES_3ED)
+    if open && is_live && unlocks { world.set_door_locked(id, false, sound) }
+    if sound { world.play_at_door(id, name) }
+    world.place_door(id, open)
+}
+
+/// ToggleDoor for an actor who stands near enough: false if the door is locked. Walking there and waiting are for the action.
+pub fn World.use_door(mut world: World, id: DoorId, actor: ActorId) -> bool needs { std.Log, gemrb.res.Resources, Effects, GuiRules } {
+    let .Some(door) = world.door(id) else { return false }
+    let .Some(who) = world.actor(actor) else { return false }
+    let place = door.nearest_point(who.core.position)
+    let is_open = door.open
+    let own_text = if door.flags & DOOR_LOCKEDINFOTEXT != 0 { door.locked_text } else { NO_TEXT }
+    world.face(actor, place)
+    if world.unlock_door(id, actor) {
+        world.set_door_open(id, !is_open, true, actor.id)
+        return true
+    }
+    if own_text == NO_TEXT {
+        world.tell_about(.Door(id), actor, DOOR_IS_LOCKED, FT_MISC)
+    } else {
+        world.report(.Message(Message { text: .Reference(own_text), color: world.rules.colors.get("LIGHT_GREY") }))
+    }
+    world.add_trigger(.Door(id), TriggerEntry { id: FAILED_TO_OPEN, parameter1: actor.id })
+    world.default_sound(if is_open { CLOSE_FAILED_SOUND } else { OPEN_FAILED_SOUND }, "ACTIONS", .Some(place))
+    false
+}
+
+// locks and secrets
+
+/// TryUnlock: true if the door is not locked or the actor has the key. The door stays as it is.
+pub fn World.unlock_door(mut world: World, id: DoorId, actor: ActorId) -> bool needs { std.Log, gemrb.res.Resources, Effects, GuiRules } {
+    let .Some(door) = world.door(id) else { return false }
+    if door.flags & DOOR_LOCKED == 0 { return true }
+    world.has_key(.Door(id), actor, door.flags & DOOR_KEY != 0 && !world.rules.has(gemrb.ie.GFFlags.REVERSE_DOOR))
+}
+
+/// What picking and bashing go by: C++ hands them only 16 bits.
+priv fn Door.short_difficulty(door: Door) -> i32 { (door.lock_difficulty & 0xffff).to_i32() }
+
+/// TryPickLock
+pub fn World.pick_door_lock(mut world: World, id: DoorId, actor: ActorId) {
+    let .Some(door) = world.door(id) else { return }
+    if world.picks_lock(.Door(id), actor, door.short_difficulty(), door.locked_text, DOOR_NOT_PICKABLE) { world.set_door_locked(id, false, true) }
+}
+
+/// TryBashLock
+pub fn World.bash_door(mut world: World, id: DoorId, actor: ActorId) {
+    let .Some(door) = world.door(id) else { return }
+    if !world.breaks_lock(.Door(id), actor, door.short_difficulty(), DOOR_BASH_FAILED) { return }
+    world.tell_about(.Actor(actor), actor, DOOR_BASH_DONE, FT_ANY, "GOT_XP")
+    world.set_door_locked(id, false, true)
+    world.modify_door(id) { mut d => d.flags |= DOOR_BROKEN }
+}
+
+/// TryDetectSecret
+pub fn World.detect_secret_door(mut world: World, id: DoorId, skill: i32, actor: ActorId) {
+    let .Some(door) = world.door(id) else { return }
+    if door.flags & DOOR_SECRET == 0 || door.is_visible() || skill <= door.discovery.to_i32() { return }
+    world.modify_door(id) { mut d => d.flags |= DOOR_FOUND }
+    world.default_sound(FOUND_SOUND)
+    let is_enhanced = world.rules.has(gemrb.ie.GFFlags.HAS_EE_EFFECTS)
+    let entry = if is_enhanced { TriggerEntry { id: SECRET_DOOR_DETECTED, parameter1: id.id } } else { TriggerEntry { id: DETECTED, parameter1: actor.id } }
+    world.add_trigger(.Door(id), entry)
+}

@@ -18,6 +18,20 @@ const USE_DEXTERITY: u32 = 16
 const MELEE: u8 = 1
 const BOW: u8 = 4
 const RANGED: u8 = 2
+const MAGIC: u8 = 3
+
+/// Where an ability is used (ITEM_LOC_*).
+const WEAPON_LOCATION: u8 = 1
+const EQUIPMENT_LOCATION: u8 = 3
+
+/// CHG_NONE
+const NOT_DEPLETED: u16 = 0
+
+/// How many numbers of charges a carried item has.
+const CHARGE_COUNTERS: i32 = 3
+
+/// Numbers of texts from here on are negative in C++.
+const FIRST_MISSING_TEXT: u32 = 0x80000000
 
 /// The projectile that nobody sees, for the effects of melee weapons.
 const INVISIBLE_PROJECTILE: u16 = 78
@@ -231,4 +245,75 @@ pub fn ItemAbility.ammunition(v: ItemAbility) -> u32 {
     if v.kind == BOW { return BOLT }
     if v.kind == RANGED && v.projectile_type > 0 && v.projectile_type <= 32 { return 1u32 << (v.projectile_type.to_u32() - 1) }
     0
+}
+
+// questions
+
+/// GetWeaponHeaderNumber: the first ability of a weapon in the hand, or of one that shoots or is thrown.
+pub fn Item.weapon_ability(item: Item, ranged: bool) -> Option<u64> {
+    item.abilities.find_index { a => a.location == WEAPON_LOCATION && (if ranged { a.kind == RANGED || a.kind == BOW } else { a.kind == MELEE }) }
+}
+
+/// GetEquipmentHeaderNumber: the ability after `count` others.
+pub fn Item.equipment_ability(item: Item, count: u64) -> Option<u64> {
+    let left = count
+    for i in 0..item.abilities.len() {
+        if item.abilities[i].location != EQUIPMENT_LOCATION || item.abilities[i].kind != MAGIC { continue }
+        if left == 0 { return .Some(i) }
+        left -= 1
+    }
+    .None
+}
+
+/// The place of an ability. -2 is the first one of a ranged weapon, and other numbers below 0 are that of a melee weapon.
+pub fn Item.ability_number(item: Item, which: i32) -> Option<u64> {
+    if which < 0 { return item.weapon_ability(which == -2) }
+    if which.to_u64() < item.abilities.len() { .Some(which.to_u64()) } else { .None }
+}
+
+/// GetDamagePotential: the average, or -1.
+pub fn Item.damage_potential(item: Item, ranged: bool) -> i32 {
+    let .Some(number) = item.weapon_ability(ranged) else { return -1 }
+    let ability = item.abilities[number]
+    // the highest numbers of a file give exactly the highest i32
+    (ability.dice_thrown.to_i64() * (ability.dice_sides.to_i64() + 1) / 2 + ability.damage_bonus.to_i64()).to_i32()
+}
+
+/// GetCastingDistance
+pub fn Item.casting_distance(item: Item, which: i32) -> u32 needs { std.Log } {
+    let .Some(number) = item.ability_number(which) else {
+        gemrb.log.error("Item", "Cannot retrieve item header!!! required header: $which, maximum: ${item.abilities.len()}")
+        return 0
+    }
+    item.abilities[number].range.to_u32()
+}
+
+/// The other text stands for one that is missing.
+priv fn text_for(plain: u32, identified: u32, is_identified: bool) -> u32 {
+    let (first, second) = if is_identified { (identified, plain) } else { (plain, identified) }
+    if first < FIRST_MISSING_TEXT { first } else { second }
+}
+
+/// GetItemName
+pub fn Item.name_text(item: Item, identified: bool) -> u32 { text_for(item.name, item.identified_name, identified) }
+
+/// GetItemDesc
+pub fn Item.description_text(item: Item, identified: bool) -> u32 { text_for(item.description, item.identified_description, identified) }
+
+/// UseCharge: what happens to the item (CHG_*).
+pub fn Item.use_charge(item: Item, mut usages: Vec<u16>, which: i32, expend: bool) -> u16 {
+    let .Some(number) = item.ability_number(which) else { return NOT_DEPLETED }
+    let ability = item.abilities[number]
+    // a stack counts its items in the first number
+    let counter = if which < 0 || which >= CHARGE_COUNTERS || item.max_stack != 0 { 0 } else { which.to_u64() }
+    // what began without charges is not used up
+    if ability.charges == 0 || counter >= usages.len() { return NOT_DEPLETED }
+    let left = usages[counter].to_i32()
+    if expend {
+        left -= 1
+        // an item for the day can be used without charges (D899)
+        if left >= 0 { usages[counter] = left.to_u16() }
+    }
+    if left > 0 { return NOT_DEPLETED }
+    ability.charge_depletion
 }

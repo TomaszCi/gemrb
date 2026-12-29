@@ -1,0 +1,1317 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+/// What a creature carries and wears: Inventory of C++, with ChargeItem of Actor.
+namespace gemrb.world
+
+// kinds of slots by their effects (SLOT_EFFECT_*), beside those of party.blood
+const WORN_SLOT: u32 = 1
+const MISSILE_SLOT: u32 = 5
+const LEFT_SLOT: u32 = 6
+const HEAD_SLOT: u32 = 7
+
+// what fits into a slot (SLOT_*)
+const HOLDS_WEAPONS: u32 = 256
+const HOLDS_ITEMS: u32 = 2048
+const HOLDS_ALL: u32 = 32768
+
+// bits of items (IE_INV_ITEM_*)
+const UNSTEALABLE: u32 = 2
+const CURSED: u32 = 0x1000
+const IS_BOW: u32 = 0x8000
+const NOT_IN_LEFT_HAND: u32 = 0x2000000
+
+/// IE_ITEM_TOGGLE_CRITS of the file
+const TOGGLES_CRITICALS: u32 = 0x2000000
+
+// bits of abilities (IE_ITEM_*)
+const USES_STRENGTH: u32 = 1
+const IS_BREAKABLE: u32 = 2
+const USES_STRENGTH_DAMAGE: u32 = 4
+const USES_STRENGTH_HIT: u32 = 8
+const USES_DEXTERITY: u32 = 16
+const BYPASSES_ARMOR: u32 = 0x10000
+const IS_KEEN: u32 = 0x20000
+const BACKSTABS: u32 = 0x1000000
+
+// bits of a weapon in the hand (WEAPON_*). Bypassing armor and being keen have those of the ability
+const HAND_MELEE: u32 = 1
+const HAND_RANGED: u32 = 2
+const HAND_LEFT: u32 = 16
+const HAND_STRENGTH: u32 = 32
+const HAND_STRENGTH_DAMAGE: u32 = 64
+const HAND_STRENGTH_HIT: u32 = 128
+const HAND_FINESSE: u32 = 256
+const HAND_BREAKABLE: u32 = 0x40000
+
+/// The bit of thieves in `Item.usability`.
+const NOT_FOR_THIEVES: u32 = 0x400000
+
+/// ITEM_LOC_EQUIPMENT
+const WORN_PLACE: u8 = 3
+
+// who has the ability of an item (IDReq)
+const FOR_IDENTIFIED: u8 = 1
+const FOR_UNKNOWN: u8 = 2
+
+// what happens to an item without charges (CHG_*)
+const GOES_WITH_SOUND: u16 = 1
+const GOES_SILENTLY: u16 = 2
+
+// flags of `equip_best_weapon` (EQUIP_*)
+const BEST_MELEE: u32 = 1
+const BEST_RANGED: u32 = 2
+const BEST_FORCE: u32 = 4
+
+/// The hours of an item that ends begin here, and what is below are days.
+const FIRST_HOUR: u32 = 255
+
+const NO_COLOR: u16 = 0xffff
+const NO_STANCE: u8 = 0xff
+
+/// Verbal::InventoryFull
+const INVENTORY_FULL_SOUND: u64 = 68
+
+/// The largest stack, and how many stacks of gold somebody can drop at once.
+const MOST_PIECES: u32 = 0xffff
+const MOST_GOLD_STACKS: u64 = 16
+
+/// A slot, SLOT_AUTOEQUIP or SLOT_ONLYINVENTORY.
+@derive(Copy, Eq, Show)
+pub enum ItemPlace { Slot(u64), Worn, Backpack }
+
+/// What found no room comes back.
+pub enum AddResult { Added, Partial(InventoryItem), Refused(InventoryItem) }
+
+/// An ability of something that is worn (ItemExtHeader). `charges` is 0xffff if it never runs out.
+@derive(Copy, Eq)
+pub struct WornAbility {
+    pub name: gemrb.strings.ResRef
+    pub slot: u64
+    pub number: u64
+    pub charges: u16
+}
+
+/// The files that an operation has read, so that it reads none of them twice.
+struct ItemFiles { priv read: Map<gemrb.strings.ResRef, gemrb.formats.Item> = Map.new() }
+
+fn ItemFiles.get(mut files: ItemFiles, world: World, name: gemrb.strings.ResRef) -> Option<view gemrb.formats.Item> needs { gemrb.res.Resources } {
+    if !files.read.contains(name) { if world.load_item(name) is .Some(file) { files.read.insert(name, file) } }
+    files.read.get_view(name)
+}
+
+/// GetItemPointer
+priv fn ItemFiles.at(mut files: ItemFiles, world: World, id: ActorId, slot: u64) -> Option<view gemrb.formats.Item> needs { gemrb.res.Resources } {
+    let .Some(entry) = world.carried(id, slot) else { return .None }
+    files.get(world, entry.item.name)
+}
+
+/// CheckItemType for a weapon.
+priv fn ItemFiles.is_weapon(mut files: ItemFiles, world: World, name: gemrb.strings.ResRef) -> bool needs { gemrb.res.Resources } {
+    if files.get(world, name) is .Some(file) { world.rules.fits(file.kind.to_u32(), HOLDS_WEAPONS) } else { false }
+}
+
+// slots. A number below 0 becomes a slot that no inventory has
+
+fn Rules.slot_effects(rules: Rules, slot: u64) -> u32 { if rules.slots.get_view(slot) is .Some(rule) { rule.effects } else { 0 } }
+
+priv fn Rules.last_slot(rules: Rules, effects: u32) -> u64 {
+    let last = NO_QUICK_SLOT.to_u64()
+    for i in 0..rules.slots.len() { if rules.slots[i].effects == effects { last = i } }
+    last
+}
+
+/// InBackpack
+priv fn Rules.is_backpack(rules: Rules, slot: u64) -> bool {
+    if rules.slots.get_view(slot) is .Some(rule) { rule.kind & HOLDS_ITEMS != 0 && rule.kind & HOLDS_ALL != 0 } else { false }
+}
+
+priv fn Rules.is_weapon_slot(rules: Rules, slot: u64) -> bool { slot >= rules.first_slot(MELEE_SLOT).to_u64() && slot <= rules.last_slot(MELEE_SLOT) }
+
+/// The number that an equipped item in this slot has.
+priv fn Rules.number_of(rules: Rules, slot: u64) -> i16 { (slot.to_i32() - rules.first_slot(MELEE_SLOT).to_i32()).to_i16() }
+
+/// GetWeaponSlot
+priv fn Rules.weapon_slot(rules: Rules, number: i16) -> i32 {
+    let is_set = rules.has(gemrb.ie.GFFlags.HAS_WEAPON_SETS) && number >= 0 && number < QUICK_WEAPONS.to_i16()
+    rules.first_slot(MELEE_SLOT).to_i32() + number.to_i32() * (if is_set { 2 } else { 1 })
+}
+
+/// GetWeaponQuickSlot
+fn Rules.quick_number(rules: Rules, slot: u64) -> i16 {
+    let number = rules.number_of(slot)
+    if rules.has(gemrb.ie.GFFlags.HAS_WEAPON_SETS) && number >= 0 && number < 2 * QUICK_WEAPONS.to_i16() { number / 2 } else { number }
+}
+
+/// GetShieldSlot, or -1.
+priv fn Rules.shield_slot(rules: Rules, equipped: i16) -> i32 {
+    if rules.has(gemrb.ie.GFFlags.HAS_WEAPON_SETS) {
+        let number = if equipped == NO_EQUIPPED { 0i16 } else { equipped }
+        return if number >= 0 && number < QUICK_WEAPONS.to_i16() { rules.weapon_slot(number) + 1 } else { -1 }
+    }
+    if rules.slots.find_index({ slot => slot.effects == LEFT_SLOT }) is .Some(slot) { slot.to_i32() } else { -1 }
+}
+
+/// The slot of the armor is the first one for worn items in the table, which is not sorted by the slots.
+priv fn Rules.armor_slot(rules: Rules) -> u64 {
+    for row in rules.slots { if rules.slot_effects(row.slot.to_u64()) == WORN_SLOT { return row.slot.to_u64() } }
+    NO_QUICK_SLOT.to_u64()
+}
+
+fn World.carried(world: World, id: ActorId, slot: u64) -> Option<view InventoryItem> {
+    let .Some(actor) = world.actor(id) else { return .None }
+    let .Some(entry) = actor.inventory.slots.get_view(slot) else { return .None }
+    if entry is .Some(item) { .Some(item) } else { .None }
+}
+
+/// Nothing for an empty slot.
+priv fn World.change_carried(mut world: World, id: ActorId, slot: u64, change: |mut InventoryItem| -> ()) {
+    let _ = world.modify_actor(id) { mut a =>
+        if slot < a.inventory.slots.len() {
+            let taken = a.inventory.slots[slot].take()
+            if move taken is .Some(found) {
+                let item = move found
+                change(mut item)
+                a.inventory.slots[slot] = .Some(move item)
+            }
+        }
+    }
+}
+
+priv fn World.slot_count(world: World, id: ActorId) -> u64 { if world.actor(id) is .Some(a) { a.inventory.slots.len() } else { 0 } }
+
+priv fn World.equipped_number(world: World, id: ActorId) -> i16 { if world.actor(id) is .Some(a) { a.inventory.equipped } else { NO_EQUIPPED } }
+
+/// GetEquippedSlot
+priv fn World.equipped_place(world: World, id: ActorId) -> u64 { world.rules.equipped_slot(world.equipped_number(id)).to_u64() }
+
+/// MagicSlotEquipped
+priv fn World.has_magic_weapon(world: World, id: ActorId) -> bool { world.carried(id, world.rules.first_slot(MAGIC_SLOT).to_u64()).is_some() }
+
+// bows and arrows
+
+/// Needs ammunition from another slot.
+priv fn needs_ammunition(ability: gemrb.formats.ItemAbility) -> bool { ability.kind == BOW_ABILITY || (ability.kind == PROJECTILE_ABILITY && ability.charges == 0) }
+
+/// FindRangedProjectile: the number of the first ammunition of these kinds.
+priv fn World.find_ammunition(world: World, id: ActorId, kinds: u32, mut files: ItemFiles) -> i16 needs { gemrb.res.Resources } {
+    for slot in world.rules.first_slot(MISSILE_SLOT).to_u64()..=world.rules.last_slot(MISSILE_SLOT) {
+        let .Some(file) = files.at(world, id, slot) else { continue }
+        if file.abilities.get_view(0) is .Some(ability) { if ability.ammunition() & kinds != 0 { return world.rules.number_of(slot) } }
+    }
+    NO_EQUIPPED
+}
+
+/// FindTypedRangedWeapon
+priv fn World.find_launcher(world: World, id: ActorId, kinds: u32, mut files: ItemFiles) -> u64 needs { gemrb.res.Resources } {
+    let fist = world.rules.first_slot(FIST_SLOT).to_u64()
+    if kinds == 0 { return fist }
+    for slot in world.rules.first_slot(MELEE_SLOT).to_u64()..=world.rules.last_slot(MELEE_SLOT) {
+        let .Some(file) = files.at(world, id, slot) else { continue }
+        let .Some(number) = file.weapon_ability(true) else { continue }
+        let ability = file.abilities[number]
+        if needs_ammunition(ability) && ability.ammunition() & kinds != 0 { return slot }
+    }
+    fist
+}
+
+/// FindSlotRangedWeapon: for the ammunition in this slot.
+priv fn World.launcher_of(world: World, id: ActorId, slot: u64, mut files: ItemFiles) -> u64 needs { gemrb.res.Resources } {
+    if slot >= world.rules.first_slot(MELEE_SLOT).to_u64() { return world.rules.first_slot(FIST_SLOT).to_u64() }
+    let kinds = if files.at(world, id, slot) is .Some(file) { file.ranged_kinds() } else { 0 }
+    world.find_launcher(id, kinds, mut files)
+}
+
+/// The kinds of ammunition that the item is or needs.
+priv fn gemrb.formats.Item.ranged_kinds(item: gemrb.formats.Item) -> u32 { if item.weapon_ability(true) is .Some(number) { item.abilities[number].ammunition() } else { 0 } }
+
+/// If the actor has the bow for this ability of the ammunition in the slot.
+fn World.has_launcher(world: World, id: ActorId, slot: u64, number: u64, mut files: ItemFiles) -> bool needs { gemrb.res.Resources } {
+    let .Some(file) = files.at(world, id, slot) else { return false }
+    let .Some(ability) = file.abilities.get_view(number) else { return false }
+    world.find_launcher(id, ability.ammunition(), mut files) != world.rules.first_slot(FIST_SLOT).to_u64()
+}
+
+/// FindRangedWeapon: the slot of the bow for the arrow that is equipped, or the one of the fist.
+pub fn World.launcher(world: World, id: ActorId) -> u64 needs { gemrb.res.Resources } {
+    let files = ItemFiles {}
+    world.launcher_of(id, world.equipped_place(id), mut files)
+}
+
+/// FindTypedRangedWeapon: the slot of the bow for these kinds of ammunition, or the one of the fist.
+pub fn World.launcher_for(world: World, id: ActorId, kinds: u32) -> u64 needs { gemrb.res.Resources } {
+    let files = ItemFiles {}
+    world.find_launcher(id, kinds, mut files)
+}
+
+// hands
+
+/// The slot of GetUsedWeapon.
+priv fn World.used_slot(world: World, id: ActorId, left: bool, mut files: ItemFiles) -> i32 needs { gemrb.res.Resources } {
+    let magic = world.rules.first_slot(MAGIC_SLOT)
+    if world.carried(id, magic.to_u64()) is .Some(entry) { if !entry.item.name.is_empty() { return magic.to_i32() } }
+    if left { return world.rules.shield_slot(world.equipped_number(id)) }
+    let slot = world.equipped_place(id)
+    // as in C++ this is also true for the slot of the helmet
+    if world.rules.slot_effects(slot) & MISSILE_SLOT == MISSILE_SLOT { slot = world.launcher_of(id, slot, mut files) }
+    if world.carried(id, slot).is_some() { slot.to_i32() } else { world.rules.first_slot(FIST_SLOT).to_i32() }
+}
+
+/// GetUsedWeapon, with its slot. A bow and not the arrow.
+pub fn World.used_weapon(world: World, id: ActorId, left: bool) -> (Option<InventoryItem>, i32) needs { gemrb.res.Resources } {
+    let files = ItemFiles {}
+    let slot = world.used_slot(id, left, mut files)
+    (if world.carried(id, slot.to_u64()) is .Some(entry) { .Some(entry.to_owned()) } else { .None }, slot)
+}
+
+priv fn World.has_two_weapons(world: World, id: ActorId, mut files: ItemFiles) -> bool needs { gemrb.res.Resources } {
+    let slot = world.used_slot(id, true, mut files).to_u64()
+    if slot == world.rules.first_slot(FIST_SLOT).to_u64() || slot == world.rules.first_slot(MAGIC_SLOT).to_u64() { return false }
+    if world.carried(id, slot) is .Some(entry) { files.is_weapon(world, entry.item.name) } else { false }
+}
+
+/// The ability of the weapon in the right hand (GetWeapon), which for a bow is that of the arrow.
+fn World.used_ability(world: World, id: ActorId) -> Option<gemrb.formats.ItemAbility> needs { gemrb.res.Resources } {
+    let .Some(actor) = world.actor(id) else { return .None }
+    let .Some(number) = actor.weapons[0].ability else { return .None }
+    let files = ItemFiles {}
+    let .Some(file) = files.at(world, id, actor.weapons[0].slot.to_u64()) else { return .None }
+    file.abilities.get_cloned(number)
+}
+
+/// GetArmorFailure: of the armor and of the shield, only in IWD2.
+fn World.armor_failure(world: World, id: ActorId) -> (i32, i32) needs { gemrb.res.Resources } {
+    if !world.rules.has(gemrb.ie.GFFlags.RULES_3ED) { return (0, 0) }
+    let files = ItemFiles {}
+    let armor = if files.at(world, id, world.rules.armor_slot()) is .Some(file) { world.rules.item_kind(file.kind.to_u32()).failure } else { 0 }
+    let shield = world.rules.shield_slot(world.equipped_number(id))
+    // as in C++ the penalty of the shield stands for its failure
+    let penalty = if shield < 0 { 0 } else if files.at(world, id, shield.to_u64()) is .Some(file) { world.rules.item_kind(file.kind.to_u32()).skill_penalty } else { 0 }
+    (armor, penalty)
+}
+
+/// IsDualWielding
+pub fn World.is_dual_wielding(world: World, id: ActorId) -> bool needs { gemrb.res.Resources } {
+    let files = ItemFiles {}
+    world.has_two_weapons(id, mut files)
+}
+
+/// IsSlotBlocked
+pub fn World.is_slot_blocked(world: World, id: ActorId, slot: u64) -> bool {
+    if !world.rules.is_weapon_slot(slot) { return false }
+    let other = if world.rules.has(gemrb.ie.GFFlags.HAS_WEAPON_SETS) { slot + 1 } else { world.rules.shield_slot(NO_EQUIPPED).to_u64() }
+    world.carried(id, other).is_some()
+}
+
+/// WhyCantEquip: the number of the text.
+pub fn World.why_cant_equip(world: World, id: ActorId, slot: u64, two_handed: bool, ranged: bool) -> Option<u32> {
+    let has_sets = world.rules.has(gemrb.ie.GFFlags.HAS_WEAPON_SETS)
+    let first = world.rules.first_slot(MELEE_SLOT).to_u64()
+    // each weapon of a set has the slot of the other hand behind it
+    let is_left = if has_sets { slot > first && slot <= world.rules.last_slot(MELEE_SLOT) + 1 && (slot - first) % 2 == 1 } else { slot.to_i32() == world.rules.shield_slot(NO_EQUIPPED) }
+    if !is_left && !world.rules.is_weapon_slot(slot) { return .None }
+    if world.has_magic_weapon(id) { return .Some(gemrb.ie.HCStrings.MagicWeapon) }
+    if is_left {
+        // CanUseShieldSlot
+        if has_sets { if world.carried(id, slot - 1) is .Some(main) { if main.item.flags & NEEDS_TWO_HANDS != 0 { return .Some(gemrb.ie.HCStrings.TwohandedUsed) } } }
+        if world.carried(id, slot) is .Some(entry) {
+            if entry.item.flags & (NEEDS_TWO_HANDS | NOT_IN_LEFT_HAND) != 0 { return .Some(gemrb.ie.HCStrings.TwohandedUsed) }
+            if ranged { return .Some(gemrb.ie.HCStrings.NoRangedOffhand) }
+        }
+        return if two_handed { .Some(gemrb.ie.HCStrings.NotInOffhand) } else { .None }
+    }
+    if two_handed && world.is_slot_blocked(id, slot) { .Some(gemrb.ie.HCStrings.OffhandUsed) } else { .None }
+}
+
+/// CacheAllWeaponInfo
+pub fn World.cache_weapons(mut world: World, id: ActorId) needs { std.Log, gemrb.res.Resources } {
+    let files = ItemFiles {}
+    world.cache_hands(id, mut files)
+}
+
+priv fn World.cache_hands(mut world: World, id: ActorId, mut files: ItemFiles) needs { std.Log, gemrb.res.Resources } {
+    let has_two = world.has_two_weapons(id, mut files)
+    let right = world.weapon_info(id, false, mut files)
+    let left: Option<WeaponInfo> = if has_two { .Some(world.weapon_info(id, true, mut files)) } else { .None }
+    let _ = world.modify_actor(id) { mut a =>
+        a.weapons[0] = right
+        if left is .Some(info) { a.weapons[1] = info } else {
+            a.weapons[1].ability = .None
+            a.weapons[1].flags = 0
+        }
+    }
+}
+
+/// CacheWeaponInfo. What cannot hit has no `ability`, and may keep old values.
+priv fn World.weapon_info(world: World, id: ActorId, left: bool, mut files: ItemFiles) -> WeaponInfo needs { std.Log, gemrb.res.Resources } {
+    let .Some(actor) = world.actor(id) else { return WeaponInfo {} }
+    let w = actor.weapons[if left { 1u64 } else { 0 }]
+    let slot = world.equipped_place(id)
+    let is_ranged = world.rules.slot_effects(slot) & MISSILE_SLOT == MISSILE_SLOT
+    if !is_ranged { slot = world.used_slot(id, left, mut files).to_u64() }
+    w.slot = slot.to_i32()
+    w.ability = .None
+    w.flags = 0
+    let .Some(weapon) = world.carried(id, slot) else { return w }
+    let .Some(file) = files.get(world, weapon.item.name) else {
+        gemrb.log.warning("Actor", "Missing or invalid weapon item: ${name_of(weapon.item.name)}!")
+        return w
+    }
+    w.item_flags = weapon.item.flags
+    let kind = world.rules.item_kind(file.kind.to_u32())
+    w.critical_multiplier = kind.critical_multiplier
+    w.critical_range = kind.critical_range
+
+    let number: u64 = 0
+    if file.abilities.len() > 1 {
+        if actor.personal is .Some(personal) { number = ability_for(personal.quick, slot.to_u16()).to_u64() } else if actor.inventory.equipped_header.to_u64() < file.abilities.len() {
+            number = actor.inventory.equipped_header.to_u64()
+        }
+    }
+    let .Some(hit) = file.abilities.get_view(number) else { return w }
+    let (bits, is_for_weapons) = (hit.recharge_flags, hit.location == WEAPON_PLACE)
+    w.enchantment = file.enchantment
+    if is_ranged || hit.kind == PROJECTILE_ABILITY {
+        w.flags = HAND_RANGED
+        w.backstabbing = bits & BACKSTABS != 0
+        // the range is that of the bow, and something to throw is its own bow. C++ ends without one
+        let .Some(launcher) = world.carried(id, world.used_slot(id, false, mut files).to_u64()) else { return w }
+        let .Some(bow) = files.get(world, launcher.item.name) else { return w }
+        let .Some(shot) = bow.abilities.get_view(0) else { return w }
+        let is_other = launcher.item.name != weapon.item.name
+        w.range = shot.range.to_u32() + 1
+        w.launcher_damage = if is_other { shot.damage_bonus.to_i32() } else { 0 }
+        w.launcher_to_hit = if is_other { shot.thac0_bonus.to_i32() } else { 0 }
+        w.item_type = bow.kind.to_u32()
+        w.proficiency = bow.proficiency
+        w.enchantment = std.num.max(w.enchantment, bow.enchantment)
+        if shot.recharge_flags & IS_KEEN != 0 { w.critical_range -= 1 }
+    } else {
+        w.flags = if left { HAND_MELEE | HAND_LEFT } else { HAND_MELEE }
+        w.item_type = file.kind.to_u32()
+        w.proficiency = file.proficiency
+        w.launcher_damage = 0
+        w.launcher_to_hit = 0
+        // the files of IWD2 do not say who can use the item
+        w.backstabbing = file.usability & NOT_FOR_THIEVES == 0 || bits & BACKSTABS != 0 || world.rules.has(gemrb.ie.GFFlags.HAS_WEAPON_SETS)
+        w.range = hit.range.to_u32() + 1
+    }
+    for (bit, flag) in [
+        (USES_STRENGTH, HAND_STRENGTH), (USES_STRENGTH_DAMAGE, HAND_STRENGTH_DAMAGE), (USES_STRENGTH_HIT, HAND_STRENGTH_HIT), (USES_DEXTERITY, HAND_FINESSE),
+        (IS_BREAKABLE, HAND_BREAKABLE), (IS_KEEN, IS_KEEN), (BYPASSES_ARMOR, BYPASSES_ARMOR),
+    ] { if bits & bit != 0 { w.flags |= flag } }
+    if bits & IS_KEEN != 0 { w.critical_range -= 1 }
+    if is_for_weapons { w.ability = .Some(number) }
+    w
+}
+
+// the figure
+
+/// The new equipment shows with the next picture.
+priv fn World.show_equipment(mut world: World, id: ActorId) {
+    let in_party = false
+    let _ = world.modify_actor(id) { mut a =>
+        a.clear_stance()
+        in_party = a.party_slot != 0
+    }
+    if in_party { world.report(.Refresh(EF_UPDATEANIM)) }
+}
+
+/// ClearCurrentStanceAnims
+priv fn Actor.clear_stance(mut a: Actor) {
+    a.drawing.parts.clear()
+    a.drawing.shadow.clear()
+}
+
+/// SetUsedHelmet
+priv fn World.use_helmet(mut world: World, id: ActorId, letters: str) {
+    let has_animation = false
+    let _ = world.modify_actor(id) { mut a =>
+        a.figure.helmet = letters.clone()
+        a.modify_animation() { mut animation =>
+            animation.set_helmet(letters)
+            has_animation = true
+        }
+    }
+    if has_animation { world.show_equipment(id) }
+}
+
+/// UpdateShieldAnimation, with SetUsedShield. `.None` takes the shield away. False if nothing changes.
+priv fn World.use_shield(mut world: World, id: ActorId, name: Option<gemrb.strings.ResRef>, mut files: ItemFiles) -> bool needs { gemrb.res.Resources } {
+    let (letters, kind) = ("", 0u8)
+    if name is .Some(shield) {
+        if files.get(world, shield) is .Some(file) { letters = letters_of(file) }
+        if !letters.is_empty() && !letters.starts_with(" ") && files.is_weapon(world, shield) { kind = TWO_WEAPONS }
+    }
+    let .Some(actor) = world.actor(id) else { return false }
+    let is_same = if actor.drawing.animation is .Some(animation) { animation.weapon_type == kind } else { true }
+    if is_same && actor.figure.shield == letters { return false }
+    let has_animation = false
+    let _ = world.modify_actor(id) { mut a =>
+        a.figure.shield = letters.clone()
+        a.modify_animation() { mut animation =>
+            animation.set_offhand(letters)
+            animation.set_weapon_type(kind)
+            has_animation = true
+        }
+    }
+    if has_animation { world.show_equipment(id) }
+    true
+}
+
+/// UpdateWeaponAnimation, with the end of SetUsedWeapon.
+priv fn World.show_hands(mut world: World, id: ActorId, mut files: ItemFiles) needs { std.Log, gemrb.res.Resources } {
+    let slot = world.equipped_place(id)
+    if world.rules.slot_effects(slot) == MISSILE_SLOT { slot = world.launcher_of(id, slot, mut files) }
+    let has_two = false
+    let shield = world.rules.shield_slot(world.equipped_number(id))
+    if shield > 0 { if world.carried(id, shield.to_u64()) is .Some(entry) { has_two = files.is_weapon(world, entry.item.name) } }
+    let .Some(entry) = world.carried(id, slot) else { return }
+    let flags = entry.item.flags
+    let .Some(file) = files.get(world, entry.item.name) else { return }
+    world.show_weapon(id, file, flags, has_two)
+
+    let .Some(actor) = world.actor(id) else { return }
+    if actor.drawing.animation.is_none() { return }
+    let w = actor.weapons[0]
+    let (stance, kinds) = (ATTACKING, 0u32)
+    if w.ability is .Some(number) {
+        if files.at(world, id, w.slot.to_u64()) is .Some(hitting) && hitting.abilities.get_view(number) is .Some(ability) {
+            kinds = ability.ammunition()
+            if ability.kind == PROJECTILE_ABILITY && kinds == 0 {
+                stance = SLASHING
+            } else if w.flags & HAND_RANGED != 0 {
+                // no ammunition yet
+                if kinds == 0 { return }
+                stance = SHOOTING
+            }
+        }
+    }
+    let _ = world.modify_actor(id) { mut a =>
+        a.figure.attack_stance = stance
+        if stance == SHOOTING {
+            a.modify_animation() { mut animation =>
+                animation.set_ranged_type((kinds - 1).to_u8())
+                // the pictures of bows are those of one hand
+                animation.set_weapon_type(0)
+            }
+        }
+    }
+}
+
+// effects
+
+/// AddSlotEffects
+priv fn World.add_slot_effects(mut world: World, id: ActorId, slot: u64, mut files: ItemFiles) needs { std.Log, gemrb.res.Resources, Effects, GuiRules } {
+    let .Some(file) = files.at(world, id, slot) else {
+        gemrb.log.error("Inventory", "Invalid item equipped...")
+        return
+    }
+    let .Some(actor) = world.actor(id) else { return }
+    let .Some(entry) = world.carried(id, slot) else { return }
+    let (name, position, in_party) = (entry.item.name, actor.core.position, actor.party_slot != 0)
+    let excluded = world.rules.exclusion(name)
+    let _ = world.modify_actor(id) { mut a => a.inventory.excluded |= excluded }
+    if file.wield_color != NO_COLOR { let _ = world.change_base(id, gemrb.ie.IE_COLORS, file.wield_color.to_u32()) }
+    let effects = world.item_effects(id, name, file, .None, slot.to_i32(), 0, position)
+    Effects.add_equipping(mut world, effects, id)
+    // the item can have changed the actor itself, so this is needed without effects too
+    world.refresh_effects(id)
+    if in_party { world.report(.Refresh(EF_UPDATEANIM)) }
+}
+
+/// RemoveSlotEffects
+priv fn World.remove_slot_effects(mut world: World, id: ActorId, slot: u64) needs { std.Log, gemrb.res.Resources, Effects, GuiRules } {
+    if !Effects.remove_equipping(mut world, id, slot.to_i32()) { return }
+    world.refresh_effects(id)
+    if world.actor(id) is .Some(actor) { if actor.party_slot != 0 { world.report(.Refresh(EF_UPDATEANIM)) } }
+}
+
+// equipping
+
+/// SetEquippedSlot
+pub fn World.set_equipped(mut world: World, id: ActorId, number: i16, header: u16, without_effects: bool = false) -> bool needs {
+    std.Log, gemrb.res.Resources, Effects, GuiRules
+} {
+    let files = ItemFiles {}
+    world.wield(id, number, header, without_effects, mut files)
+}
+
+priv fn World.set_equipped_number(mut world: World, id: ActorId, number: i16) { let _ = world.modify_actor(id) { mut a => a.inventory.equipped = number } }
+
+priv fn World.wield(mut world: World, id: ActorId, number: i16, header: u16, without_effects: bool, mut files: ItemFiles) -> bool needs {
+    std.Log, gemrb.res.Resources, Effects, GuiRules
+} {
+    let magic = world.rules.number_of(world.rules.first_slot(MAGIC_SLOT).to_u64())
+    let is_refused = world.has_magic_weapon(id) && number != magic
+    let slot = world.rules.weapon_slot(number)
+    let is_known = slot >= 0 && slot.to_u64() <= world.slot_count(id)
+    let _ = world.modify_actor(id) { mut a => a.inventory.equipped_header = if is_refused || is_known { header } else { 0 } }
+    if is_refused {
+        world.set_equipped_number(id, magic)
+        world.cache_hands(id, mut files)
+        world.show_hands(id, mut files)
+        return false
+    }
+
+    if world.equipped_number(id) != NO_EQUIPPED {
+        let old = world.equipped_place(id)
+        world.remove_slot_effects(id, old)
+        if world.rules.slot_effects(old) == MISSILE_SLOT {
+            let bow = world.launcher_of(id, old, mut files)
+            if bow != world.rules.first_slot(FIST_SLOT).to_u64() { world.remove_slot_effects(id, bow) }
+        }
+    }
+
+    if !is_known || number == NO_EQUIPPED || world.carried(id, slot.to_u64()).is_none() {
+        world.set_equipped_number(id, NO_EQUIPPED)
+        world.add_slot_effects(id, world.rules.first_slot(FIST_SLOT).to_u64(), mut files)
+    } else {
+        world.set_equipped_number(id, number)
+        let effects = world.rules.slot_effects(slot.to_u64())
+        if effects != 0 {
+            world.change_carried(id, slot.to_u64()) { mut item => item.item.flags |= EQUIPPED }
+            if !without_effects {
+                world.add_slot_effects(id, slot.to_u64(), mut files)
+                if effects == MISSILE_SLOT { world.add_slot_effects(id, world.launcher_of(id, slot.to_u64(), mut files), mut files) }
+            }
+        }
+    }
+    world.cache_hands(id, mut files)
+    world.show_hands(id, mut files)
+    true
+}
+
+/// EquipItem
+pub fn World.equip_item(mut world: World, id: ActorId, slot: u64) -> bool needs { std.Log, gemrb.res.Resources, Effects, GuiRules } {
+    let files = ItemFiles {}
+    world.equip(id, slot, mut files)
+}
+
+priv fn World.equip(mut world: World, id: ActorId, slot: u64, mut files: ItemFiles) -> bool needs { std.Log, gemrb.res.Resources, Effects, GuiRules } {
+    let .Some(actor) = world.actor(id) else { return false }
+    let .Some(entry) = world.carried(id, slot) else { return false }
+    let name = entry.item.name
+    let has_fist = actor.inventory.equipped == NO_EQUIPPED && actor.inventory.equipped_header == 0
+    let helmet = actor.figure.helmet.clone()
+    let .Some(file) = files.get(world, name) else {
+        gemrb.log.error("Inventory", "Invalid item Equipped: ${name_of(name)} Slot: $slot")
+        return false
+    }
+    let effects = world.rules.slot_effects(slot)
+    let is_changed = true
+    match effects {
+        FIST_SLOT => return !has_fist && world.wield(id, NO_EQUIPPED, 0, false, mut files),
+        MELEE_SLOT => return world.equip_weapon_slot(id, slot, mut files),
+        MISSILE_SLOT => {
+            if !world.equip_ammunition(id, slot, mut files) { return false }
+            // `wield` has added the effects
+            if !world.rules.has(gemrb.ie.GFFlags.HAS_WEAPON_SETS) { return true }
+        }
+        LEFT_SLOT => {
+            is_changed = world.use_shield(id, .Some(name), mut files)
+            if is_changed { world.cache_hands(id, mut files) }
+        }
+        HEAD_SLOT => {
+            let letters = letters_of(file)
+            is_changed = letters != helmet
+            if is_changed { world.use_helmet(id, letters) }
+        }
+        WORN_SLOT => is_changed = world.put_on(id, name, mut files),
+        _ => {}
+    }
+    // as in C++ they come once more for what is worn already
+    if effects != 0 { world.add_slot_effects(id, slot, mut files) }
+    is_changed
+}
+
+/// The number of the armor in the letters of the item, from 0 (none) to 3 (heavy).
+priv fn armor_level(file: gemrb.formats.Item) -> Option<u32> {
+    let letters = letters_of(file)
+    if letters.is_empty() || letters.byte(0) < '1' || letters.byte(0) > '4' { .None } else { .Some((letters.byte(0) - '1').to_u32()) }
+}
+
+/// EquipItem for armor and other worn things.
+priv fn World.put_on(mut world: World, id: ActorId, name: gemrb.strings.ResRef, mut files: ItemFiles) -> bool needs { std.Log, gemrb.res.Resources, Effects, GuiRules } {
+    let .Some(file) = files.get(world, name) else { return false }
+    if armor_level(file) is .Some(level) {
+        if world.actor(id) is .Some(actor) { if actor.base[gemrb.ie.IE_ARMOR_TYPE.to_u64()] == level { return false } }
+        let _ = world.change_base(id, gemrb.ie.IE_ARMOR_TYPE, level)
+        let _ = world.modify_actor(id) { mut a => a.clear_stance() }
+        return true
+    }
+    let letters = letters_of(file)
+    // rings, boots and other things without a picture leave the shield alone
+    letters.is_empty() || letters.starts_with(" ") || world.use_shield(id, .Some(name), mut files)
+}
+
+/// EquipItem for a weapon. A bow takes the arrows.
+priv fn World.equip_weapon_slot(mut world: World, id: ActorId, slot: u64, mut files: ItemFiles) -> bool needs { std.Log, gemrb.res.Resources, Effects, GuiRules } {
+    let .Some(actor) = world.actor(id) else { return false }
+    let header = if actor.personal is .Some(personal) { ability_for(personal.quick, slot.to_u16()) } else { 0 }
+    let (old_number, old_header, has_ability) = (actor.inventory.equipped, actor.inventory.equipped_header, actor.weapons[0].ability.is_some())
+    let .Some(file) = files.at(world, id, slot) else { return false }
+    let .Some(ability) = file.abilities.get_view(header.to_u64()) else { return false }
+    let is_bow = ability.kind == BOW_ABILITY
+    let kinds = if needs_ammunition(ability) { ability.ammunition() } else { 0 }
+    let quick = world.rules.quick_number(slot)
+    let number = if kinds != 0 { world.find_ammunition(id, kinds, mut files) } else { NO_EQUIPPED }
+    let is_ammunition = number != NO_EQUIPPED
+    if !is_bow && !is_ammunition { number = quick }
+    if number == old_number && header == old_header {
+        if !has_ability { world.cache_hands(id, mut files) }
+        return false
+    }
+    if number != NO_EQUIPPED {
+        let shown = if is_ammunition { world.rules.first_slot(MELEE_SLOT).to_i32() + number.to_i32() } else { world.rules.weapon_slot(number) }
+        world.set_quick_weapon(id, quick.to_u64(), shown.to_u16())
+    }
+    let _ = world.wield(id, number, header, false, mut files)
+    true
+}
+
+/// EquipItem for ammunition. False without its bow, and if it is equipped already.
+priv fn World.equip_ammunition(mut world: World, id: ActorId, slot: u64, mut files: ItemFiles) -> bool needs { std.Log, gemrb.res.Resources, Effects, GuiRules } {
+    let .Some(file) = files.at(world, id, slot) else { return false }
+    let .Some(header) = file.weapon_ability(true) else { return false }
+    let bow = world.find_launcher(id, file.ranged_kinds(), mut files)
+    let number = world.rules.number_of(slot)
+    let .Some(actor) = world.actor(id) else { return false }
+    if bow == world.rules.first_slot(FIST_SLOT).to_u64() || (actor.inventory.equipped == number && actor.inventory.equipped_header.to_u64() == header) { return false }
+    if world.rules.has(gemrb.ie.GFFlags.HAS_WEAPON_SETS) {
+        // new ammunition does not change the weapon of IWD2
+        world.change_carried(id, slot) { mut item => item.item.flags |= EQUIPPED }
+    } else {
+        let _ = world.wield(id, number, header.to_u16(), false, mut files)
+        world.set_quick_weapon(id, world.rules.number_of(bow).to_u64(), slot.to_u16())
+    }
+    true
+}
+
+/// UnEquipItem
+pub fn World.unequip_item(mut world: World, id: ActorId, slot: u64, uncurse: bool) -> bool {
+    let .Some(entry) = world.carried(id, slot) else { return false }
+    if entry.item.flags & world.rules.kept_items() != 0 { return false }
+    if !uncurse && entry.item.flags & CURSED != 0 && world.rules.slot_effects(slot) != 0 { return false }
+    world.change_carried(id, slot) { mut item => item.item.flags &= ~EQUIPPED }
+    world.modify_actor(id) { mut a => a.clear_stance() }
+}
+
+/// EquipBestWeapon. `flags` are 1 melee, 2 ranged and 4 force.
+pub fn World.equip_best_weapon(mut world: World, id: ActorId, flags: u32) -> bool needs { std.Log, gemrb.res.Resources, Effects, GuiRules } {
+    let files = ItemFiles {}
+    world.equip_best_with(id, flags, mut files)
+}
+
+fn World.equip_best_with(mut world: World, id: ActorId, flags: u32, mut files: ItemFiles) -> bool needs { std.Log, gemrb.res.Resources, Effects, GuiRules } {
+    let rules = world.rules
+    let magic = rules.number_of(rules.first_slot(MAGIC_SLOT).to_u64())
+    if world.equipped_number(id) == magic && flags & BEST_FORCE == 0 { return false }
+    let fist = rules.first_slot(FIST_SLOT).to_u64()
+    let (best, damage) = (fist, -1i32)
+    let (first, last) = (rules.first_slot(MELEE_SLOT).to_u64(), rules.last_slot(MELEE_SLOT))
+    if flags & BEST_RANGED != 0 {
+        // CanEquipRanged, which leaves out the last slot of both kinds
+        let (first_missile, last_missile) = (rules.first_slot(MISSILE_SLOT).to_u64(), rules.last_slot(MISSILE_SLOT))
+        for slot in 0..world.slot_count(id) {
+            if !(slot >= first_missile && slot < last_missile) && !(slot >= first && slot < last) { continue }
+            let .Some(file) = files.at(world, id, slot) else { continue }
+            if world.has_flag(id, slot, CURSED) {
+                best = fist
+                break
+            }
+            let potential = file.damage_potential(true)
+            if potential > damage {
+                best = slot
+                damage = potential
+            }
+        }
+        if best == fist && flags & BEST_MELEE == 0 { return false }
+    }
+    if flags & BEST_MELEE != 0 {
+        for slot in first..=last {
+            let .Some(file) = files.at(world, id, slot) else { continue }
+            if world.has_flag(id, slot, CURSED) { return false }
+            if world.has_flag(id, slot, IS_BOW) { continue }
+            let potential = file.damage_potential(false)
+            if potential > damage {
+                best = slot
+                damage = potential
+            }
+        }
+    }
+    world.equip(id, best, mut files)
+}
+
+priv fn World.has_flag(world: World, id: ActorId, slot: u64, flag: u32) -> bool { if world.carried(id, slot) is .Some(entry) { entry.item.flags & flag != 0 } else { false } }
+
+// adding and taking
+
+/// SetSlotItem
+priv fn World.set_slot(mut world: World, id: ActorId, slot: u64, move item: InventoryItem, mut files: ItemFiles) needs { gemrb.res.Resources } {
+    let new = Option.Some(move item)
+    let _ = world.modify_actor(id) { mut a => if slot < a.inventory.slots.len() { std.mem.swap(mut a.inventory.slots[slot], mut new) } }
+    world.weigh_with(id, mut files)
+    world.refresh_buttons(id)
+}
+
+/// A selected actor has new buttons.
+priv fn World.refresh_buttons(mut world: World, id: ActorId) { if world.actor(id) is .Some(actor) { if actor.motion.selected == 1 { world.report(.Refresh(EF_ACTION)) } } }
+
+/// AddSlotItem
+pub fn World.add_item(mut world: World, id: ActorId, move item: InventoryItem, place: ItemPlace, kinds: u32 = 0xffffffff, ranged: bool = false) -> AddResult needs {
+    std.Log, gemrb.res.Resources, Effects, GuiRules
+} {
+    let files = ItemFiles {}
+    world.add(id, move item, place, kinds, ranged, mut files)
+}
+
+priv fn World.add(mut world: World, id: ActorId, move item: InventoryItem, place: ItemPlace, kinds: u32, ranged: bool, mut files: ItemFiles) -> AddResult needs {
+    std.Log, gemrb.res.Resources, Effects, GuiRules
+} {
+    if place is .Slot(slot) { return world.add_to_slot(id, move item, slot, ranged, mut files) }
+    let magic = world.rules.first_slot(MAGIC_SLOT).to_u64()
+    let left = move item
+    let is_partial = false
+    for slot in 0..world.slot_count(id) {
+        let kind = if world.rules.slots.get_view(slot) is .Some(rule) { rule.kind } else { 0 }
+        if slot == magic || world.rules.is_backpack(slot) == (place == .Worn) || kind & kinds == 0 || world.is_disabled(id, slot) { continue }
+        match move world.add_to_slot(id, move left, slot, false, mut files) {
+            .Added => return .Added,
+            .Partial(rest) => {
+                left = rest
+                is_partial = true
+            }
+            .Refused(rest) => left = rest,
+        }
+    }
+    if is_partial { .Partial(move left) } else { .Refused(move left) }
+}
+
+/// A weapon slot that this actor does not have.
+priv fn World.is_disabled(world: World, id: ActorId, slot: u64) -> bool {
+    // GetQuickSlot gives the slot of a magic weapon while there is one
+    if !world.rules.is_weapon_slot(slot) || world.has_magic_weapon(id) { return false }
+    let .Some(actor) = world.actor(id) else { return false }
+    let number = slot - world.rules.first_slot(MELEE_SLOT).to_u64()
+    if actor.personal is .Some(personal) { (personal.quick.weapons.get(number) ?? NO_QUICK_SLOT) == NO_QUICK_SLOT } else { false }
+}
+
+priv fn World.add_to_slot(mut world: World, id: ActorId, move item: InventoryItem, slot: u64, ranged: bool, mut files: ItemFiles) -> AddResult needs {
+    std.Log, gemrb.res.Resources, Effects, GuiRules
+} {
+    if slot >= world.slot_count(id) || world.why_cant_equip(id, slot, item.item.flags & NEEDS_TWO_HANDS != 0, ranged).is_some() { return .Refused(move item) }
+    let left = move item
+    if world.carried(id, slot).is_none() {
+        left.item.flags |= ACQUIRED
+        world.set_slot(id, slot, move left, mut files)
+        let _ = world.equip(id, slot, mut files)
+        return .Added
+    }
+    // MergeItems
+    let is_merged = false
+    world.change_carried(id, slot) { mut target => is_merged = target.merge(mut left) }
+    if !is_merged { return .Refused(move left) }
+    let _ = world.equip(id, slot, mut files)
+    world.weigh_with(id, mut files)
+    if left.count() == 0 { .Added } else { .Partial(move left) }
+}
+
+/// RemoveItem: 0 takes all of a stack.
+pub fn World.take_item(mut world: World, id: ActorId, slot: u64, count: u32) -> Option<InventoryItem> needs { std.Log, gemrb.res.Resources, Effects, GuiRules } {
+    let files = ItemFiles {}
+    world.take(id, slot, count, mut files)
+}
+
+priv fn World.take(mut world: World, id: ActorId, slot: u64, count: u32, mut files: ItemFiles) -> Option<InventoryItem> needs { std.Log, gemrb.res.Resources, Effects, GuiRules } {
+    let .Some(entry) = world.carried(id, slot) else { return .None }
+    let all = entry.count().to_u32()
+    if count == 0 || count >= all || entry.item.flags & STACKED == 0 { return world.clear_slot(id, slot, mut files) }
+    let part = entry.to_owned()
+    part.item.usages[0] = count.to_u16()
+    world.change_carried(id, slot) { mut rest => rest.item.usages[0] = (all - count).to_u16() }
+    world.weigh_with(id, mut files)
+    .Some(move part)
+}
+
+/// KillSlot: the item that was there, and what comes into the hand in its place.
+priv fn World.clear_slot(mut world: World, id: ActorId, slot: u64, mut files: ItemFiles) -> Option<InventoryItem> needs { std.Log, gemrb.res.Resources, Effects, GuiRules } {
+    let removed: Option<InventoryItem> = .None
+    let _ = world.modify_actor(id) { mut a => if slot < a.inventory.slots.len() { removed = a.inventory.slots[slot].take() } }
+    if removed is .Some(entry) {
+        let name = entry.item.name
+        world.refresh_buttons(id)
+        world.weigh_with(id, mut files)
+        if world.rules.slot_effects(slot) == 0 || world.take_off(id, slot, name, mut files) { world.cache_hands(id, mut files) }
+    } else {
+        world.cache_hands(id, mut files)
+    }
+    move removed
+}
+
+/// The part of KillSlot for what was worn. True if the weapons have to be looked at again.
+priv fn World.take_off(mut world: World, id: ActorId, slot: u64, name: gemrb.strings.ResRef, mut files: ItemFiles) -> bool needs { std.Log, gemrb.res.Resources, Effects, GuiRules } {
+    world.remove_slot_effects(id, slot)
+    // C++ ends if the item has no file
+    let kinds: Option<u32> = .None
+    let level: Option<u32> = .None
+    if files.get(world, name) is .Some(file) {
+        if file.weapon_ability(true).is_some() { kinds = .Some(file.ranged_kinds()) }
+        level = armor_level(file)
+    }
+    let excluded = world.rules.exclusion(name)
+    let _ = world.modify_actor(id) { mut a => a.inventory.excluded &= ~excluded }
+    let number = world.equipped_number(id)
+    let was_equipped = world.equipped_place(id) == slot
+    let is_current = false
+    match world.rules.slot_effects(slot) {
+        LEFT_SLOT => { let _ = world.use_shield(id, .None, mut files) }
+        MISSILE_SLOT => {
+            if was_equipped && number < 0 {
+                world.remove_slot_effects(id, world.find_launcher(id, kinds ?? 0, mut files))
+                is_current = world.reload(id, kinds ?? 0, mut files)
+            }
+            world.show_hands(id, mut files)
+        }
+        MAGIC_SLOT | MELEE_SLOT => {
+            if was_equipped && slot == world.rules.first_slot(MAGIC_SLOT).to_u64() { return !world.equip_best_with(id, BEST_MELEE | BEST_RANGED | BEST_FORCE, mut files) }
+            if was_equipped {
+                let _ = world.wield(id, NO_EQUIPPED, 0, false, mut files)
+                is_current = true
+            } else if number < 0 && kinds is .Some(ammunition) {
+                // a bow went while arrows are equipped. Another bow can take them
+                let has_bow = world.find_launcher(id, ammunition, mut files) != world.rules.first_slot(FIST_SLOT).to_u64()
+                is_current = if has_bow { world.reload(id, ammunition, mut files) } else { world.equip_best_with(id, BEST_MELEE, mut files) }
+            }
+            world.show_hands(id, mut files)
+        }
+        HEAD_SLOT => {
+            world.use_helmet(id, "")
+            return false
+        }
+        WORN_SLOT => {
+            let own = if world.actor(id) is .Some(actor) { actor.base[gemrb.ie.IE_ARMOR_TYPE.to_u64()] } else { 0 }
+            if level == .Some(own) { let _ = world.change_base(id, gemrb.ie.IE_ARMOR_TYPE, 0) }
+            return false
+        }
+        _ => {}
+    }
+    !is_current
+}
+
+/// Equips other ammunition of these kinds, or else a weapon for melee.
+priv fn World.reload(mut world: World, id: ActorId, kinds: u32, mut files: ItemFiles) -> bool needs { std.Log, gemrb.res.Resources, Effects, GuiRules } {
+    let number = world.find_ammunition(id, kinds, mut files)
+    if number == NO_EQUIPPED { world.equip_best_with(id, BEST_MELEE, mut files) } else { world.equip(id, world.rules.weapon_slot(number).to_u64(), mut files) }
+}
+
+/// BreakItemSlot
+pub fn World.break_item(mut world: World, id: ActorId, slot: u64) needs { std.Log, gemrb.res.Resources, Effects, GuiRules } {
+    let files = ItemFiles {}
+    world.break_slot(id, slot, mut files)
+}
+
+priv fn World.break_slot(mut world: World, id: ActorId, slot: u64, mut files: ItemFiles) needs { std.Log, gemrb.res.Resources, Effects, GuiRules } {
+    let .Some(actor) = world.actor(id) else { return }
+    let is_ranged = actor.weapons[if actor.used_left_hand { 1u64 } else { 0 }].flags & HAND_RANGED != 0
+    let .Some(file) = files.at(world, id, slot) else { return }
+    let new = file.replacement
+    // a magic weapon goes, PST has the name of a sound there, and nothing is left of an axe that was thrown
+    if new.is_empty() || is_ranged || slot == world.rules.first_slot(MAGIC_SLOT).to_u64() || world.rules.has(gemrb.ie.GFFlags.HAS_PICK_SOUND) {
+        let _ = world.clear_slot(id, slot, mut files)
+    } else if world.make_new(new, [0, 0, 0], 0, mut files) is .Some(item) {
+        world.set_slot(id, slot, item, mut files)
+    }
+    let is_current = match world.rules.slot_effects(slot) {
+        MELEE_SLOT => world.equip_best_with(id, BEST_MELEE, mut files),
+        MISSILE_SLOT => world.equip_best_with(id, BEST_MELEE | BEST_RANGED, mut files),
+        _ => false,
+    }
+    if !is_current { world.cache_hands(id, mut files) }
+}
+
+// dropping and destroying
+
+/// The bits of an item that has to have `flags`. One that cannot be dropped never has them, also not with its own bit.
+priv fn World.can_drop(world: World, id: ActorId, slot: u64, flags: u32) -> bool {
+    if slot == world.rules.first_slot(FIST_SLOT).to_u64() || slot == world.rules.first_slot(MAGIC_SLOT).to_u64() { return false }
+    if world.carried(id, slot) is .Some(entry) { (flags ^ UNDROPPABLE) & entry.item.flags == flags } else { false }
+}
+
+/// The area of an actor, if it is there.
+priv fn World.area_of(world: World, id: ActorId) -> Option<AreaId> {
+    let .Some(actor) = world.actor(id) else { return .None }
+    let .Some(area) = actor.core.area else { return .None }
+    if world.area(area).is_some() { .Some(area) } else { .None }
+}
+
+/// DropItemAtLocation with a slot, or with the first one that can be dropped.
+pub fn World.drop_slot(mut world: World, id: ActorId, slot: Option<u64>, flags: u32, at: gemrb.geom.Point) -> bool needs {
+    std.Log, gemrb.res.Resources, Effects, GuiRules
+} {
+    let .Some(area) = world.area_of(id) else { return false }
+    let files = ItemFiles {}
+    for place in 0..world.slot_count(id) {
+        if slot is .Some(one) { if place != one { continue } }
+        if !world.can_drop(id, place, flags) { continue }
+        if world.clear_slot(id, place, mut files) is .Some(item) { world.drop_item(area, at, item) }
+        return true
+    }
+    false
+}
+
+/// DropItemAtLocation with a name. An empty one drops all, with the gold.
+pub fn World.drop_items(mut world: World, id: ActorId, name: gemrb.strings.ResRef, flags: u32, at: gemrb.geom.Point) -> bool needs {
+    std.Log, gemrb.res.Resources, Effects, GuiRules
+} {
+    let .Some(area) = world.area_of(id) else { return false }
+    let files = ItemFiles {}
+    let is_dropped = false
+    for slot in 0..world.slot_count(id) {
+        if !world.can_drop(id, slot, flags) { continue }
+        if world.carried(id, slot) is .Some(entry) { if !name.is_empty() && entry.item.name != name { continue } }
+        if world.clear_slot(id, slot, mut files) is .Some(item) {
+            item.item.flags &= ~EQUIPPED
+            world.drop_item(area, at, item)
+        }
+        if !name.is_empty() { return true }
+        is_dropped = true
+    }
+    if name.is_empty() { world.drop_gold(id, area, at, mut files) }
+    is_dropped
+}
+
+/// The gold that finds no room stays with the actor.
+priv fn World.drop_gold(mut world: World, id: ActorId, area: AreaId, at: gemrb.geom.Point, mut files: ItemFiles) needs { std.Log, gemrb.res.Resources } {
+    let gold = if world.actor(id) is .Some(actor) { actor.base[gemrb.ie.IE_GOLD.to_u64()] } else { 0 }
+    if gold == 0 { return }
+    let name = if world.tables.load("randitem") is .Some(table) { gemrb.strings.ResRef.new(table.field(0, 0)) } else { return }
+    for _ in 0..MOST_GOLD_STACKS {
+        if gold == 0 { break }
+        let part = std.num.min(gold, MOST_PIECES)
+        let .Some(stack) = world.make_new(name, [part.to_i32(), 0, 0], 0, mut files) else { break }
+        world.drop_item(area, at, stack)
+        gold -= part
+    }
+    let _ = world.modify_actor(id) { mut a => a.base[gemrb.ie.IE_GOLD.to_u64()] = gold }
+}
+
+/// If all of the item finds room in the backpack, as `add` looks for it.
+priv fn World.has_room(world: World, id: ActorId, item: InventoryItem) -> bool {
+    let left = item.clone()
+    for slot in 0..world.slot_count(id) {
+        if !world.rules.is_backpack(slot) { continue }
+        let .Some(entry) = world.carried(id, slot) else { return true }
+        let stack = entry.to_owned()
+        if stack.merge(mut left) && left.count() == 0 { return true }
+    }
+    false
+}
+
+/// Moves an item to the backpack of `to`, or without room to the ground: true for the backpack. `.None` if there is neither, and then nothing at all changes.
+priv fn World.move_to_backpack(mut world: World, from: ActorId, slot: u64, to: ActorId, mut files: ItemFiles) -> Option<bool> needs {
+    std.Log, gemrb.res.Resources, Effects, GuiRules
+} {
+    let .Some(owner) = world.actor(to) else { return .None }
+    let at = owner.core.position
+    let ground = world.area_of(to)
+    let .Some(entry) = world.carried(from, slot) else { return .None }
+    // this comes first, as nobody can put back the effects of what was taken off
+    if ground.is_none() && !world.has_room(to, entry) { return .None }
+    let .Some(item) = world.clear_slot(from, slot, mut files) else { return .None }
+    match move world.add(to, item, .Backpack, 0xffffffff, false, mut files) {
+        .Added => .Some(true),
+        .Partial(rest) | .Refused(rest) => {
+            if ground is .Some(area) { world.drop_item(area, at, rest) }
+            .Some(false)
+        }
+    }
+}
+
+/// The end of LeaveParty, with MoveItemCore: also what cannot be dropped, and what finds no room falls to the ground.
+fn World.give_critical_items(mut world: World, from: ActorId, to: ActorId) needs { std.Log, gemrb.res.Resources, Effects, GuiRules } {
+    let files = ItemFiles {}
+    let fist = world.rules.first_slot(FIST_SLOT).to_u64()
+    for slot in 0..world.slot_count(from) {
+        // the files of fists also have the flag
+        if slot == fist || !world.has_flag(from, slot, CRITICAL) { continue }
+        let .Some(is_kept) = world.move_to_backpack(from, slot, to, mut files) else { continue }
+        if !is_kept { let _ = world.speak(to, INVENTORY_FULL_SOUND, 1) }
+        let text = if is_kept { gemrb.ie.HCStrings.GotItem } else { gemrb.ie.HCStrings.InventoryFullItemDrop }
+        if world.control.feedback & FT_ANY != 0 { world.report(.Message(Message { text: .Constant(text), color: world.rules.colors.get("XPCHANGE") })) }
+    }
+}
+
+/// DestroyItem: how many are gone. An empty name stands for all items, and the count 0 for no limit.
+pub fn World.destroy_items(mut world: World, id: ActorId, name: gemrb.strings.ResRef, flags: u32, count: u32) -> u32 needs {
+    std.Log, gemrb.res.Resources, Effects, GuiRules
+} {
+    let files = ItemFiles {}
+    let gone: u32 = 0
+    let slot = world.slot_count(id)
+    while slot > 0 {
+        slot -= 1
+        if slot == world.rules.first_slot(FIST_SLOT).to_u64() { continue }
+        let .Some(entry) = world.carried(id, slot) else { continue }
+        if entry.item.flags & flags != flags || (!name.is_empty() && entry.item.name != name) { continue }
+        let pieces: u32 = 1
+        let part: u32 = 0
+        if entry.item.flags & STACKED != 0 {
+            pieces = entry.count().to_u32()
+            if count != 0 && pieces + gone > count {
+                pieces = count - gone
+                part = pieces
+            }
+        }
+        let _ = world.take(id, slot, part, mut files)
+        gone += pieces
+        if count != 0 && gone >= count { break }
+    }
+    let in_party = if world.actor(id) is .Some(actor) { actor.party_slot != 0 } else { false }
+    // shortcut: no message in games with ONSCREEN_TEXT, until WS-16 can show it in the middle of the screen
+    if gone != 0 && in_party && world.control.feedback & FT_ANY != 0 && !world.rules.has(gemrb.ie.GFFlags.ONSCREEN_TEXT) {
+        world.report(.Message(Message { text: .Constant(gemrb.ie.HCStrings.LostItem), color: world.rules.colors.get("XPCHANGE") }))
+    }
+    gone
+}
+
+/// EnforceUsability
+pub fn World.enforce_usability(mut world: World, id: ActorId) needs { std.Log, gemrb.res.Resources, Effects, GuiRules } {
+    let files = ItemFiles {}
+    for slot in 0..world.slot_count(id) {
+        if world.rules.is_backpack(slot) { continue }
+        let .Some(entry) = world.carried(id, slot) else { continue }
+        let name = entry.item.name
+        let .Some(file) = files.get(world, name) else { continue }
+        if world.why_unusable(id, name, file).is_none() { continue }
+        let .Some(is_kept) = world.move_to_backpack(id, slot, id, mut files) else { continue }
+        let text = if is_kept { gemrb.ie.HCStrings.UnusableDroppedBag } else { gemrb.ie.HCStrings.UnusableDroppedGround }
+        world.report(.Message(Message { text: .Constant(text), color: world.rules.colors.get("WHITE"), over_head: .Some(.Actor(id)) }))
+    }
+}
+
+// time and charges
+
+/// CheckExpiry
+pub fn World.check_expiry(mut world: World, id: ActorId, hour: u32) needs { std.Log, gemrb.res.Resources, Effects, GuiRules } {
+    let files = ItemFiles {}
+    for slot in 0..world.slot_count(id) {
+        let .Some(entry) = world.carried(id, slot) else { continue }
+        if entry.item.expired != 0 && entry.item.expired.to_u32() <= hour.saturating_add(FIRST_HOUR) { world.break_slot(id, slot, mut files) }
+    }
+}
+
+/// ResolveItemExpiry
+pub fn World.resolve_expiry(mut world: World, id: ActorId, hour: u32) {
+    for slot in 0..world.slot_count(id) { world.change_carried(id, slot) { mut entry => entry.item.expired = end_of(entry.item.expired, hour) } }
+}
+
+/// ChargeAllItems: 0 hours fill them up.
+pub fn World.charge_items(mut world: World, id: ActorId, hours: u32) needs { gemrb.res.Resources } {
+    let files = ItemFiles {}
+    for slot in 0..world.slot_count(id) {
+        let .Some(entry) = world.carried(id, slot) else { continue }
+        let usages = entry.item.usages.clone()
+        let .Some(file) = files.get(world, entry.item.name) else { continue }
+        for i in 0..std.num.min(usages.len(), file.abilities.len()) {
+            if file.abilities[i].recharge_flags & RECHARGES == 0 { continue }
+            let most = file.abilities[i].charges.to_u32()
+            let more = if hours != 0 { std.num.min(most, hours) } else { most }
+            usages[i] = std.num.min(usages[i].to_u32() + more, most).to_u16()
+        }
+        world.change_carried(id, slot) { mut item => item.item.usages = usages.clone() }
+    }
+}
+
+/// DepleteItem: only magical items that can be destroyed, and weapons if they are wanted.
+pub fn World.deplete_items(mut world: World, id: ActorId, weapons: bool) needs { gemrb.res.Resources } {
+    let files = ItemFiles {}
+    for slot in 0..world.slot_count(id) {
+        let .Some(entry) = world.carried(id, slot) else { continue }
+        if entry.item.flags & (CRITICAL | MAGICAL | DESTRUCTIBLE) != MAGICAL | DESTRUCTIBLE { continue }
+        let name = entry.item.name
+        if !weapons && (files.get(world, name).is_none() || files.is_weapon(world, name)) { continue }
+        world.change_carried(id, slot) { mut item => for usage in mut item.item.usages { usage = 0 } }
+    }
+}
+
+/// ChargeItem: `which` is the number of the ability, or -1 or -2 as in `Item.ability_number`.
+pub fn World.charge_item(mut world: World, id: ActorId, slot: u64, which: i32, silent: bool, expend: bool) needs {
+    std.Log, gemrb.res.Resources, Effects, GuiRules
+} {
+    let files = ItemFiles {}
+    let .Some(actor) = world.actor(id) else { return }
+    let attack = actor.figure.attack_stance
+    let .Some(entry) = world.carried(id, slot) else { return }
+    let (name, usages) = (entry.item.name, entry.item.usages.clone())
+    let .Some(file) = files.get(world, name) else {
+        gemrb.log.warning("Actor", "Invalid quick slot item: ${name_of(name)}!")
+        return
+    }
+    world.refresh_buttons(id)
+    if !silent {
+        let stance = world.tables.item_animation(name_of(name))
+        if stance == 0 { stance = attack }
+        if stance != NO_STANCE {
+            world.set_stance(id, stance)
+            // only once
+            let _ = world.modify_actor(id) { mut a =>
+                a.modify_animation() { mut animation =>
+                    animation.next_stance = READY
+                    animation.auto_switch = true
+                }
+            }
+        }
+    }
+    let end = file.use_charge(mut usages, which, expend)
+    world.change_carried(id, slot) { mut item => item.item.usages = usages.clone() }
+    if end != GOES_WITH_SOUND && end != GOES_SILENTLY { return }
+    if end == GOES_WITH_SOUND && !silent { world.default_sound(gemrb.ie.DS_ITEM_GONE, "GUI") }
+    world.break_slot(id, slot, mut files)
+}
+
+// questions
+
+/// CountItems: `bags` also counts what is in the bags.
+pub fn World.count_items(world: World, id: ActorId, name: gemrb.strings.ResRef, stacks: bool, bags: bool) -> u32 needs { std.Log, gemrb.res.Resources } {
+    let count: u32 = 0
+    let files = ItemFiles {}
+    for slot in 0..world.slot_count(id) {
+        let .Some(entry) = world.carried(id, slot) else { continue }
+        if !name.is_empty() && entry.item.name != name {
+            if !bags { continue }
+            // a bag has the name of its store
+            let .Some(file) = files.get(world, entry.item.name) else { continue }
+            if world.rules.fits(file.kind.to_u32(), BAG_BIT) { count = count.saturating_add(world.count_in_bag(entry.item.name, name)) }
+            continue
+        }
+        if stacks && entry.item.flags & STACKED != 0 {
+            count = count.saturating_add(entry.count().to_u32())
+        } else if !name.is_empty() || slot != world.rules.first_slot(FIST_SLOT).to_u64() {
+            count = count.saturating_add(1)
+        }
+    }
+    count
+}
+
+/// The names of the bags and of their stores, from the last slot on.
+fn World.bags_of(world: World, id: ActorId) -> Vec<gemrb.strings.ResRef> needs { gemrb.res.Resources } {
+    let bags: Vec<gemrb.strings.ResRef> = []
+    let files = ItemFiles {}
+    for slot in 0..world.slot_count(id) {
+        let .Some(entry) = world.carried(id, slot) else { continue }
+        if files.get(world, entry.item.name) is .Some(file) { if world.rules.fits(file.kind.to_u32(), BAG_BIT) { bags.push(entry.item.name) } }
+    }
+    bags.reverse()
+    bags
+}
+
+/// FindStealableItem: begins anywhere, and goes up or down.
+pub fn World.find_stealable(mut world: World, id: ActorId) -> Option<u64> {
+    let count = world.slot_count(id)
+    if count == 0 { return .None }
+    let start = world.draw(1, count.to_i32()).to_u64() - 1
+    let number = world.equipped_number(id)
+    let hands = [world.rules.equipped_slot(number), world.rules.shield_slot(number)]
+    for i in 0..count {
+        let slot = (count - 1 + start + (if start % 2 == 1 { i } else { count - i })) % count
+        let .Some(entry) = world.carried(id, slot) else { continue }
+        let .Some(rule) = world.rules.slots.get_view(slot) else { continue }
+        if rule.flags & 1 == 0 || rule.slot.to_i32() == hands[0] || rule.slot.to_i32() == hands[1] { continue }
+        if entry.item.flags & (UNSTEALABLE | MOVABLE | EQUIPPED) == MOVABLE { return .Some(slot) }
+    }
+    .None
+}
+
+/// GetEquipExclusion: with a slot as if its item was gone.
+pub fn World.equipment_exclusion(world: World, id: ActorId, slot: Option<u64>) -> u32 {
+    let .Some(actor) = world.actor(id) else { return 0 }
+    let excluded = actor.inventory.excluded
+    if slot is .Some(place) { if world.carried(id, place) is .Some(entry) { return excluded & ~world.rules.exclusion(entry.item.name) } }
+    excluded
+}
+
+/// GetEquipmentInfo: `count` abilities after the `first` ones, and if there are more.
+pub fn World.equipment_list(world: World, id: ActorId, first: u64, count: u64) -> (Vec<WornAbility>, bool) needs { gemrb.res.Resources } {
+    let files = ItemFiles {}
+    let list: Vec<WornAbility> = []
+    let skipped: u64 = 0
+    for slot in 0..world.slot_count(id) {
+        if world.rules.slot_effects(slot) == 0 { continue }
+        let .Some(entry) = world.carried(id, slot) else { continue }
+        let .Some(file) = files.get(world, entry.item.name) else { continue }
+        let hidden = if entry.item.flags & IDENTIFIED != 0 { FOR_UNKNOWN } else { FOR_IDENTIFIED }
+        for number in 0..file.abilities.len() {
+            let ability = file.abilities[number]
+            if ability.location != WORN_PLACE || ability.id_required == hidden { continue }
+            if skipped < first {
+                skipped += 1
+                continue
+            }
+            if list.len() == count { return (move list, true) }
+            let charges = if ability.charges == 0 { 0xffff } else { entry.item.usages.get_cloned(number) ?? entry.count() }
+            list.push(WornAbility { name: entry.item.name, slot, number, charges })
+        }
+    }
+    (move list, false)
+}
+
+/// ProvidesCriticalAversion: a helmet does, unless its file has the bit that turns this around. For other worn items it is the other way.
+pub fn World.averts_critical(world: World, id: ActorId) -> bool needs { gemrb.res.Resources } {
+    let files = ItemFiles {}
+    let (head, armor) = (world.rules.last_slot(HEAD_SLOT), world.rules.armor_slot())
+    for slot in 0..world.slot_count(id) {
+        if world.rules.is_backpack(slot) || (slot != head && slot != armor && !world.has_flag(id, slot, EQUIPPED)) { continue }
+        let .Some(file) = files.at(world, id, slot) else { continue }
+        if (file.flags & TOGGLES_CRITICALS != 0) != (slot == head) { return true }
+    }
+    false
+}
+
+// new items
+
+/// CreateItemCore: the charge -1 takes those of the file.
+pub fn World.new_item(mut world: World, name: gemrb.strings.ResRef, charges: [i32; 3], expiry: u16 = 0) -> Option<InventoryItem> needs { gemrb.res.Resources } {
+    let files = ItemFiles {}
+    world.make_new(name, charges, expiry, mut files)
+}
+
+priv fn World.make_new(mut world: World, name: gemrb.strings.ResRef, charges: [i32; 3], expiry: u16, mut files: ItemFiles) -> Option<InventoryItem> needs {
+    gemrb.res.Resources
+} {
+    let item = gemrb.formats.CarriedItem { name, usages: [0, 0, 0] }
+    let rng = world.rng.clone()
+    let is_there = world.resolve_treasure(mut item, mut rng, mut files)
+    world.rng = rng
+    if !is_there { return .None }
+    let found = files.get(world, item.name)
+    item.usages = [
+        if charges[0] == -1 { if found is .Some(file) && file.abilities.get_view(i) is .Some(ability) { ability.charges } else { 0 } } else { charges[i].to_u16() } for i in 0u64..3
+    ]
+    let made = world.sanitize_item(item, found)
+    made.item.expired = expiry
+    .Some(move made)
+}
+
+/// CopyFrom: the copies cannot be dropped, and take the place of all that was there.
+pub fn World.copy_inventory(mut world: World, from: ActorId, to: ActorId) needs { std.Log, gemrb.res.Resources, Effects, GuiRules } {
+    let .Some(source) = world.actor(from) else { return }
+    if from == to { return }
+    let slots = source.inventory.slots.clone()
+    let (number, header) = (source.inventory.equipped, source.inventory.equipped_header)
+    let count = slots.len()
+    let _ = world.modify_actor(to) { mut a => a.inventory.slots = Vec.filled(count, .None) }
+    let files = ItemFiles {}
+    for slot in 0..count {
+        if slots[slot].clone() is .Some(item) {
+            item.item.flags |= UNDROPPABLE
+            let _ = world.add_to_slot(to, item, slot, false, mut files)
+        }
+    }
+    let _ = world.modify_actor(to) { mut a =>
+        a.inventory.equipped = number
+        a.inventory.equipped_header = header
+    }
+    world.weigh_with(to, mut files)
+}

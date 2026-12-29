@@ -1,0 +1,366 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace gemrb.world
+
+/// All steps of WorldVectors.h with six regions.
+priv fn region_steps(mut world: World, area: AreaId, game: str, seed: u64) needs { std.Log, Creatures, gemrb.res.Resources, GuiRules, Effects, std.sys.Fs, std.test.Asserts } fails {
+    std.sys.IoError
+    std.Malformed
+    NotFound
+} {
+    world.rules.colors = gemrb.formats.Colors.new()
+    world.control.feedback = 0xffff
+    let base = world.next_id + 1 - (if game == "demo" { 15 } else { 12 })
+    let inputs = gemrb.testkit.Inputs.new(seed)
+    let regions: Vec<RegionId> = []
+    let first = world.areas[0].regions.len()
+    for i in 0..6 {
+        let x = 400 + 80 * i.to_i32()
+        let id = world.add_region(area, variable("region$i"))?
+        let place = first + regions.len()
+        world.areas[0].regions[place].kind = region_kind(inputs.pick(0, 2))
+        world.areas[0].regions[place].trap.outline = box_outline(x, 900, 60, 60)
+        world.areas[0].regions[place].core.box = gemrb.geom.Region.new(x, 900, 60, 60)
+        world.areas[0].regions[place].core.position = at(x + 30, 930)
+        world.areas[0].regions[place].use_point = at(x + 30, 1030)
+        world.areas[0].regions[place].talk_position = at(x + 30, 1030)
+        world.areas[0].regions[place].trap.launch = at(x + 30, 1030)
+        world.areas[0].regions[place].flags = inputs.pick(0, 0x3fff).to_u32()
+        draw_trap(mut inputs, mut world.areas[0].regions[place].trap, mut world.areas[0].regions[place].core)
+        regions.push(id)
+    }
+    let actors = three_actors(mut world, area, game)?
+    for id in actors { draw_skills(mut inputs, mut world, id) }
+    let _ = world.take_events()
+    world.rng = gemrb.rng.Rng.new(seed)
+    let before = world.rng.clone()
+    let v = gemrb.testkit.Vectors.new(60)
+    for n in 0..400 {
+        let number = inputs.pick(0, 5).to_u64()
+        let place = first + number
+        let id = regions[number]
+        let who = actors[inputs.pick(0, 2).to_u64()]
+        let kind = inputs.pick(0, 7)
+        let answer = false
+        match kind {
+            0 | 1 | 2 | 3 | 4 => {
+                let p = if kind == 4 { world.areas[0].regions[place].use_point } else { world.areas[0].regions[place].core.position }
+                let x = inputs.pick(-40, 40)
+                world.set_position(who, at(p.x + x, p.y + inputs.pick(-40, 40)), false)
+                answer = world.enter_region(id, who)
+            }
+            5 => world.detect_trap(.Region(id), inputs.pick(0, 256), who),
+            6 => world.disarm_trap(.Region(id), who),
+            _ => {
+                world.areas[0].regions[place].flags = inputs.pick(0, 0x3fff).to_u32()
+                draw_trap(mut inputs, mut world.areas[0].regions[place].trap, mut world.areas[0].regions[place].core)
+                let selected = inputs.pick(0, 1).to_u16()
+                let _ = world.modify_actor(who) { mut a => a.motion.selected = selected }
+            }
+        }
+        let cursors = ["${world.region_cursor(id, mode)}" for mode in MODES]
+        let .Some(entry) = world.region(id) else { fail NotFound {} }
+        let .Some(actor) = world.actor(who) else { fail NotFound {} }
+        let state = "${hex_text(entry.flags)} ${entry.trap.trapped},${entry.trap.detected} ${travel_code(world.check_travel(id, who))} ${std.text.join(cursors, ",")}"
+        let marked = if actor.core.last.marked == 0 { "-" } else { id_text(actor.core.last.marked, base) }
+        let seen = "${hex_text(actor.core.flags & IF_INTRAP)} $marked ${triggers_text(world, .Region(id), base)}"
+        let start = "$n ${id_text(id.id, base)} ${region_code(entry.kind)} ${id_text(who.id, base)} $kind ${bit(answer)}"
+        let drawn = draws(mut before, world.rng)
+        v.line("$start $state $seen draws $drawn${events_text(mut world, game)}")
+        world.clear_triggers(.Region(id))
+    }
+    v.assert_equal("world.txt", "regions in $game")?
+}
+
+priv fn region_kind(code: i32) -> RegionKind { if code == 0 { .Trap } else if code == 1 { .Info } else { .Travel } }
+
+/// ST_* of C++: a trap is 1, a region with a text 2 and one for travel 3.
+priv fn region_code(kind: RegionKind) -> i32 {
+    match kind { .Trap => 1, .Info => 2, .Travel => 3 }
+}
+
+/// CT_* of C++.
+priv fn travel_code(travel: Travel) -> i32 {
+    match travel { .CannotMove => 0, .Active => 1, .GoCloser => 2, .Whole => 3, .Selected => 4, .MoveSelected => 5 }
+}
+
+test "T588 regions of the games" {
+    provide { std.sys.Host } {
+        gemrb.testkit.world.with_demo_game() { mut _world, files =>
+            provide { gemrb.res.Live(files), std.Log.Null, Effects.Off, GuiRules.Off, Creatures.Files } {
+                let (world, area) = game_world("demo")?
+                region_steps(mut world, area, "demo", 5883)?
+            }
+        }?
+        provide { std.Log.Null } {
+            for (game, seed) in [("bg2", 5884u64), ("pst", 5885), ("iwd2", 5886)] {
+                let files = game_files(game)?
+                provide { gemrb.res.Live(files), Effects.Off, GuiRules.Off, Creatures.Files } {
+                    let (world, area) = game_world(game)?
+                    region_steps(mut world, area, game, seed)?
+                }
+            }
+        }
+    }
+}
+
+/// A region of 40 by 40 at 400,400 without an outline, with a member of the party in it. Its other places are far away.
+priv fn region_scene(kind: RegionKind, flags: u32 = 0, feature: Option<u32> = .None) -> (World, RegionId, ActorId) fails { NotFound } {
+    let world = World.new(Rules.new(), 588)
+    if feature is .Some(key) { set_feature(mut world, key, true) }
+    let area = open_area(mut world)
+    let id = world.add_region(area, variable("Region"))?
+    world.areas[0].regions[0].kind = kind
+    world.areas[0].regions[0].flags = flags
+    world.areas[0].regions[0].core.box = gemrb.geom.Region.new(400, 400, 40, 40)
+    for p in [0u64, 1, 2] {
+        let far = at(900, 100 + 200 * p.to_i32())
+        if p == 0 { world.areas[0].regions[0].use_point = far }
+        if p == 1 { world.areas[0].regions[0].talk_position = far }
+        if p == 2 { world.areas[0].regions[0].trap.launch = far }
+    }
+    let hero = put_member(mut world, area, at(420, 420))?
+    world.clear_triggers(.Region(id))
+    let _ = world.take_events()
+    (world, id, hero)
+}
+
+priv fn taken_triggers(mut world: World, id: RegionId) -> Vec<(u16, u32)> {
+    let found = [(t.id, t.parameter1) for t in world.areas[0].regions[0].core.triggers]
+    world.clear_triggers(.Region(id))
+    found
+}
+
+priv fn last_marked(world: World, id: ActorId) -> u32 { if world.actor(id) is .Some(a) { a.core.last.marked } else { 0 } }
+
+test "T588 a trap goes off once unless it resets" {
+    for (flags, name, feature, stays) in [
+        (0u32, "Trap", Option<u32>.None, false), (2, "Trap", .None, true),
+        // the lava of ar1401 of BG2
+        (0, "muck", .None, true), (0, "muck", .Some(gemrb.ie.GFFlags.RULES_3ED), false),
+    ] {
+        let (world, id, hero) = region_scene(.Trap, flags, feature)?
+        world.areas[0].regions[0].core.name = variable(name)
+        world.areas[0].regions[0].core.scripts[0] = resource("TRAP")
+        world.areas[0].regions[0].trap.trapped = 1
+        assert world.enter_region(id, hero) && last_marked(world, hero) == id.id
+        let expected: Vec<(u16, u32)> = if flags == 2 { [(0x55u16, id.id)] } else { [] }
+        expected.push((0x4c, hero.id))
+        expected.push((0x87, hero.id))
+        assert taken_triggers(mut world, id) == expected
+        assert (world.areas[0].regions[0].trap.trapped != 0) == stays
+    }
+}
+
+test "T588 who sets off a trap" {
+    let (world, id, hero) = region_scene(.Trap)?
+    let rabbit = put_walker(mut world, id.area, .Rabbit, at(420, 420))?
+    // without a trap it only tells its script
+    assert world.enter_region(id, hero) && taken_triggers(mut world, id) == [(0x9fu16, hero.id)]
+    assert !world.enter_region(id, rabbit) && taken_triggers(mut world, id).is_empty() && last_marked(world, rabbit) == 0
+    // TRAP_NPC is for all, not only for the others
+    world.areas[0].regions[0].flags = 64
+    assert world.enter_region(id, rabbit) && world.enter_region(id, hero)
+    world.areas[0].regions[0].flags = 0
+    let _ = world.modify_actor(rabbit) { mut a => a.modified[gemrb.ie.IE_EA.to_u64()] = gemrb.ie.EA_FAMILIAR }
+    assert world.enter_region(id, rabbit)
+    let _ = taken_triggers(mut world, id)
+
+    let _ = world.modify_actor(hero) { mut a => a.core.last.marked = 0 }
+    let _ = world.modify_actor(hero) { mut a => a.disarming = id.id }
+    assert !world.enter_region(id, hero)
+    world.areas[0].regions[0].kind = .Info
+    assert world.enter_region(id, hero)
+    let _ = world.modify_actor(hero) { mut a =>
+        a.core.last.marked = 0
+        a.core.flags |= IF_INTRAP
+    }
+    assert !world.enter_region(id, hero)
+    world.areas[0].regions[0].kind = .Trap
+    let _ = world.modify_actor(hero) { mut a =>
+        a.disarming = 0
+        a.core.flags &= ~IF_INTRAP
+    }
+    world.areas[0].regions[0].flags = 256
+    assert !world.enter_region(id, hero) && taken_triggers(mut world, id).is_empty() && last_marked(world, hero) == 0
+}
+
+test "T588 places from where a region is entered" {
+    // the protagon is 16 pixels wide around its place, so 40 pixels end at 56
+    for (kind, feature, flag, place, enters) in [
+        (RegionKind.Trap, gemrb.ie.GFFlags.USEPOINT_400, 0x400u32, at(900, 146), true), (.Trap, gemrb.ie.GFFlags.USEPOINT_400, 0x200, at(900, 146), false),
+        (.Trap, gemrb.ie.GFFlags.USEPOINT_200, 0x200, at(900, 146), true), (.Trap, gemrb.ie.GFFlags.USEPOINT_200, 0x400, at(900, 146), false),
+        (.Trap, gemrb.ie.GFFlags.REVERSE_DOOR, 0x600, at(900, 146), false), (.Trap, gemrb.ie.GFFlags.USEPOINT_400, 0x400, at(900, 170), false),
+        (.Trap, gemrb.ie.GFFlags.USEPOINT_400, 0x400, at(900, 346), false), (.Travel, gemrb.ie.GFFlags.REVERSE_DOOR, 0, at(900, 346), true),
+        (.Travel, gemrb.ie.GFFlags.REVERSE_DOOR, 0, at(900, 546), true), (.Travel, gemrb.ie.GFFlags.REVERSE_DOOR, 0, at(900, 146), false),
+        // the reach of PST is three times as long
+        (.Travel, gemrb.ie.GFFlags.AREA_OVERRIDE, 0, at(900, 435), true), (.Travel, gemrb.ie.GFFlags.AREA_OVERRIDE, 0, at(900, 700), false),
+    ] {
+        let (world, id, hero) = region_scene(kind, flag, .Some(feature))?
+        world.move_to(hero, place)
+        assert world.enter_region(id, hero) == enters
+    }
+}
+
+test "T588 the box of an outline is enough only for travel" {
+    for (kind, enters) in [(RegionKind.Travel, true), (.Info, false), (.Trap, false)] {
+        let (world, id, hero) = region_scene(kind)?
+        // a triangle that covers half of the box
+        let half = gemrb.geom.Polygon.new([at(400, 400), at(440, 400), at(400, 440)])?
+        world.areas[0].regions[0].trap.outline = .Some(half)
+        world.move_to(hero, at(435, 435))
+        assert world.enter_region(id, hero) == enters
+        world.move_to(hero, at(405, 405))
+        assert world.enter_region(id, hero)
+    }
+}
+
+test "T588 a trap that cannot be disarmed goes off" {
+    for (kind, triggers) in [(RegionKind.Trap, 3u64), (.Travel, 1)] {
+        let (world, id, hero) = region_scene(kind, 8)?
+        world.control.feedback = 0xffff
+        world.areas[0].regions[0].core.scripts[0] = resource("TRAP")
+        world.areas[0].regions[0].trap.trapped = 1
+        world.areas[0].regions[0].trap.detected = 1
+        world.areas[0].regions[0].trap.removal = 100
+        set_skills(mut world, hero, 0, 0, 10)
+        world.disarm_trap(.Region(id), hero)
+        // C++ asks a region for its own kind of trap, and one for travel does nothing
+        let found = taken_triggers(mut world, id)
+        assert found[0] == (0x5fu16, hero.id) && found.len() == triggers
+    }
+}
+
+test "T588 cursors over regions" {
+    let gray = (gemrb.ie.IE_CURSOR_STEALTH | gemrb.ie.IE_CURSOR_GRAY).to_i32()
+    for (kind, plain, picking) in [(RegionKind.Trap, 4i32, 38i32), (.Info, 22, gray), (.Travel, 22, gray)] {
+        let (world, id, _) = region_scene(kind, 8)?
+        world.areas[0].regions[0].trap.cursor = 22
+        world.areas[0].regions[0].trap.trapped = 1
+        world.areas[0].regions[0].trap.detected = 1
+        world.areas[0].regions[0].core.scripts[0] = resource("TRAP")
+        assert world.region_cursor(id, .None) == plain && world.region_cursor(id, .Attack) == plain
+        assert world.region_cursor(id, .Pick) == picking
+        // without the bit that it can be found, or gone
+        for flags in [0u32, 8 | 256] {
+            world.areas[0].regions[0].flags = flags
+            assert world.region_cursor(id, .Pick) == gray && !world.sees_trap(.Region(id), true)
+        }
+    }
+}
+
+test "T588 who can travel" {
+    let (world, id, hero) = region_scene(.Travel)?
+    let friend = put_member(mut world, id.area, at(500, 420))?
+    let rabbit = put_walker(mut world, id.area, .Rabbit, at(420, 420))?
+    let _ = world.modify_actor(hero) { mut a => a.motion.selected = 1 }
+    assert world.check_travel(id, hero) == .MoveSelected && world.check_travel(id, friend) == .Active && world.check_travel(id, rabbit) == .Active
+    let _ = world.modify_actor(friend) { mut a => a.motion.selected = 1 }
+    assert world.check_travel(id, hero) == .MoveSelected
+    world.move_to(friend, at(1000, 420))
+    assert world.check_travel(id, hero) == .Selected
+    // who cannot be selected does not count
+    let _ = world.modify_actor(hero) { mut a => a.motion.selected = 0x80 }
+    assert world.check_travel(id, hero) == .Active
+
+    world.areas[0].regions[0].flags = 4
+    assert world.check_travel(id, hero) == .GoCloser && world.check_travel(id, rabbit) == .Active
+    world.move_to(friend, at(500, 420))
+    assert world.check_travel(id, hero) == .Whole
+    // a familiar has to be near too
+    let pet = put_walker(mut world, id.area, .Rabbit, at(500, 420))?
+    set_modified(mut world, pet, gemrb.ie.IE_EA, gemrb.ie.EA_FAMILIAR)
+    let _ = world.modify_actor(pet) { mut a => a.base[gemrb.ie.IE_EA.to_u64()] = gemrb.ie.EA_FAMILIAR }
+    world.game.npcs.push(pet)
+    assert world.check_travel(id, hero) == .Whole
+    world.move_to(pet, at(1000, 420))
+    assert world.check_travel(id, hero) == .GoCloser
+    world.game.npcs.clear()
+    world.areas[0].regions[0].flags = 4 | 256
+    assert world.check_travel(id, hero) == .CannotMove
+
+    // only the party, except in IWD2, where the bit has another meaning
+    world.areas[0].regions[0].flags = 512
+    assert world.check_travel(id, rabbit) == .CannotMove && world.check_travel(id, friend) == .MoveSelected
+    set_feature(mut world, gemrb.ie.GFFlags.USEPOINT_200, true)
+    assert world.check_travel(id, rabbit) == .Active
+    // PST asks nobody
+    set_feature(mut world, gemrb.ie.GFFlags.TEAM_MOVEMENT, true)
+    world.areas[0].regions[0].flags = 0
+    world.move_to(friend, at(1200, 900))
+    assert world.check_travel(id, hero) == .Whole && world.check_travel(id, rabbit) == .Active
+}
+
+priv fn set_modified(mut world: World, who: ActorId, stat: u32, value: u32) {
+    let _ = world.modify_actor(who) { mut a => a.modified[stat.to_u64()] = value }
+}
+
+test "T588 whether everyone is near" {
+    let (world, id, hero) = region_scene(.Travel)?
+    let area = id.area
+    let p = at(420, 420)
+    let friend = put_member(mut world, area, at(420, 420))?
+    let pet = put_walker(mut world, area, .Rabbit, at(1000, 420))?
+    world.game.npcs.push(pet)
+    for (x, near) in [(820i32, true), (821, false)] {
+        world.move_to(friend, at(x, 420))
+        assert world.is_everyone_near(area, p, 0) == near
+    }
+    let _ = world.modify_actor(friend) { mut a => a.motion.selected = 1 }
+    assert !world.is_everyone_near(area, p, ENP_ONLY_SELECTED)
+    let _ = world.modify_actor(friend) { mut a => a.motion.selected = 0 }
+    assert world.is_everyone_near(area, p, ENP_ONLY_SELECTED)
+    set_modified(mut world, friend, gemrb.ie.IE_STATE_ID, gemrb.ie.STATE_DEAD)
+    assert world.is_everyone_near(area, p, ENP_CAN_MOVE)
+
+    world.move_to(friend, p)
+    for (stat, value) in [(gemrb.ie.IE_STATE_ID, 0x20u32), (gemrb.ie.IE_EA, gemrb.ie.EA_GOODCUTOFF + 1)] {
+        set_modified(mut world, friend, gemrb.ie.IE_STATE_ID, 0)
+        set_modified(mut world, friend, stat, value)
+        assert world.is_everyone_near(area, p, 0) && !world.is_everyone_near(area, p, ENP_CAN_MOVE)
+        set_modified(mut world, friend, gemrb.ie.IE_EA, 2)
+    }
+    set_modified(mut world, friend, gemrb.ie.IE_STATE_ID, 0)
+    set_modified(mut world, friend, gemrb.ie.IE_EA, 2)
+
+    // a familiar is one by its own allegiance, not by the one of a spell
+    set_modified(mut world, pet, gemrb.ie.IE_EA, gemrb.ie.EA_FAMILIAR)
+    assert world.is_everyone_near(area, p, ENP_FAMILIARS)
+    let _ = world.modify_actor(pet) { mut a => a.base[gemrb.ie.IE_EA.to_u64()] = gemrb.ie.EA_FAMILIAR }
+    assert world.is_everyone_near(area, p, 0) && !world.is_everyone_near(area, p, ENP_FAMILIARS)
+    // one in a bag is in no area
+    world.move_actor(pet, .None)?
+    assert world.is_everyone_near(area, p, ENP_FAMILIARS)
+
+    let other = world.add_area(resource("ar0200"))
+    assert !world.is_everyone_near(other, p, 0)
+    assert last_marked(world, hero) == 0
+}
+
+test "T588 whether everyone stands" {
+    let (world, id, hero) = region_scene(.Travel)?
+    let rabbit = put_walker(mut world, id.area, .Rabbit, at(600, 420))?
+    let _ = world.modify_actor(rabbit) { mut a => a.motion.state = .Moving }
+    assert world.is_everyone_stopped()
+    for state in [MovementState.Moving, .FindPathScheduled] {
+        let _ = world.modify_actor(hero) { mut a => a.motion.state = state }
+        assert !world.is_everyone_stopped()
+    }
+    let _ = world.modify_actor(hero) { mut a => a.motion.state = .NoMovement }
+    assert world.is_everyone_stopped()
+}
+
+test "T588 regions and actors that are gone" {
+    let (world, id, hero) = region_scene(.Trap)?
+    let ghost = world.add_actor()
+    assert world.remove_actor(ghost)
+    for (entry, who) in [(RegionId { area: id.area, id: 1 }, hero), (RegionId { area: AreaId { id: 1 }, id: id.id }, hero), (id, ghost)] {
+        assert !world.enter_region(entry, who) && world.check_travel(entry, who) == .CannotMove
+        world.detect_trap(.Region(entry), 256, who)
+        world.disarm_trap(.Region(entry), who)
+    }
+    assert world.region_cursor(RegionId { area: id.area, id: 1 }, .None) == gemrb.ie.IE_CURSOR_INVALID
+    assert taken_triggers(mut world, id).is_empty() && world.take_events().is_empty()
+}

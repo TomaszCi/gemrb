@@ -1,0 +1,520 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace gemrb.world
+
+const STAT_VALUES: [u32; 10] = [0, 1, 0xFFFFFFFF, 3, 25, 26, 101, 200, 256, 70000]
+
+/// What stage 7 adds when an actor dies: the trigger `Die`, the message and the five effects that cure him. Stage 6 has the marks of the
+/// death on the actor himself: flags, stance and IE_GENERAL. Only the lines of who died get these texts, which are those of the deaths in
+/// the vectors of `Damage`.
+const DEATH_TRIGGER: str = ",25(0,0)"
+
+priv fn death_events_text(id: ActorId) -> str {
+    let who = id_text(id.id)
+    let cures = ["effect on $who by $who $cure" for cure in [
+        "11(0,0)t1d0r-s-i0x0d0", "162(0,0)t1d0r-s-i0x0d0", "270(0,100)t1d0r-s-i0x0d0", "46(0,0)t1d0r-s-i0x0d0", "240(0,37)t1d0r-s-i0x0d0",
+    ]]
+    " | markup [color=5593ACFF]$$1 - [/color][p][color=FF0000FF]$$H135[/color][/p]; ${std.text.join(cures, "; ")}"
+}
+
+/// StatChanges of WorldVectors.h: each stat in each way, always with a new protagon.
+priv fn stat_lines(game: str) -> gemrb.testkit.Vectors needs { Creatures, Notes, Effects, GuiRules, std.Log, gemrb.res.Resources } fails { AreaError, NotFound } {
+    let world = vector_world(1)?
+    let area = world.game.current.get()?
+    let _ = game_events_text(mut world)
+    world.rng = gemrb.rng.Rng.new(599)
+    let before = world.rng.clone()
+    let lines = gemrb.testkit.Vectors.new(60)
+    for stat in 0u32..256 {
+        if game == "pst" && stat == gemrb.ie.IE_ANIMATION_ID { continue }
+        let i = stat.to_u64()
+        for way in 0..10 {
+            let id = put_creature(mut world, area, .Protagon, at(600, 900))?
+            let (base, modified) = {
+                let a = world.actor(id).get()?
+                (a.base.clone(), a.modified.clone())
+            }
+            let _ = game_events_text(mut world)
+            let text = ""
+            for value in STAT_VALUES {
+                let kind = [StatChange.Add, StatChange.Set, StatChange.Percent][(way + 2) % 3]
+                let answer = match way {
+                    0 => bit(world.change_base(id, stat, value)).to_i32(),
+                    1 => bit(world.change_base_only(id, stat, value)).to_i32(),
+                    2 | 3 => bit(world.change_stat(id, stat, value, way == 2)).to_i32(),
+                    4 | 5 | 6 => world.adjust_base(id, stat, value, kind),
+                    _ => world.adjust_stat(id, stat, value, kind),
+                }
+                let a = world.actor(id).get()?
+                text.push(" $answer/${signed(a.base[i])}/${signed(a.modified[i])}")
+            }
+            let end = {
+                let a = world.actor(id).get()?
+                let (others, others_modified) = (a.base.clone(), a.modified.clone())
+                others[i] = base[i]
+                others_modified[i] = modified[i]
+                let triggers = core_triggers_text(a.core)
+                if a.core.flags & IF_JUSTDIED != 0 { triggers.push(DEATH_TRIGGER) }
+                "others ${changed_text(base, others)} ${changed_text(modified, others_modified)} flags ${hex_text(a.core.flags)} stance ${a.motion.stance} speed ${a.figure.walk_scale} $triggers"
+            }
+            let is_dead = if world.actor(id) is .Some(a) { a.core.flags & IF_JUSTDIED != 0 } else { false }
+            let drawn = draws(mut before, world.rng)
+            lines.line("$stat $way$text $end draws $drawn${if is_dead { death_events_text(id) } else { "" }}${game_events_text(mut world)}")
+            let _ = world.remove_actor(id)
+        }
+    }
+    lines
+}
+
+/// The three games are tests of their own, as each runs for some seconds.
+priv fn check_stats(game: str) needs { std.Log, std.sys.Fs, std.test.Asserts } fails { AreaError, NotFound, std.Malformed, std.sys.IoError } {
+    provide { gemrb.res.Live(game_files(game)?), Creatures.Files, Noted } {
+        let lines = stat_lines(game)?
+        lines.assert_equal("world.txt", "changes of stats in $game")?
+    }
+}
+
+test "T599 changes of stats in BG2" { provide { std.sys.Host, std.Log.Null } { check_stats("bg2")? } }
+test "T599 changes of stats in IWD2" { provide { std.sys.Host, std.Log.Null } { check_stats("iwd2")? } }
+test "T599 changes of stats in Planescape" { provide { std.sys.Host, std.Log.Null } { check_stats("pst")? } }
+
+/// NewBase and NewStat for the kinds that the vectors leave out. The base is 12 and effects add 8.
+test "T599 all kinds of change" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { gemrb.res.Live(game_files("bg2")?), Creatures.Files, Effects.Off, GuiRules.Off } {
+            let world = vector_world(1)?
+            let area = world.game.current.get()?
+            let id = put_creature(mut world, area, .Protagon, at(600, 900))?
+            // a stat without a limit and without anything that follows
+            let stat = gemrb.ie.IE_MC_FLAGS
+            // kind, value, the new base, and the new value if only that changes
+            let cases: [(StatChange, u32, u32, u32); 13] = [
+                (.Add, 5, 17, 25), (.Set, 5, 5, 5), (.Percent, 50, 6, 6), (.Multiply, 5, 60, 60), (.Divide, 5, 2, 2), (.Divide, 0, 12, 20),
+                (.Modulo, 5, 2, 2), (.Modulo, 0, 12, 20), (.And, 5, 1, 1), (.Or, 0, 1, 1), (.BitAnd, 5, 4, 4), (.BitOr, 5, 13, 13), (.Not, 5, 0, 0),
+            ]
+            for (kind, value, base, modified) in cases {
+                let _ = world.modify_actor(id) { mut a =>
+                    a.base[stat.to_u64()] = 12
+                    a.modified[stat.to_u64()] = 20
+                }
+                let change = world.adjust_stat(id, stat, value, kind)
+                let got = "$change ${world.actor(id).get()?.base[stat.to_u64()]} ${stat_of(world, id, stat)}"
+                if got != "${modified.to_i32() - 20} 12 $modified" { std.test.fail_msg("$kind $value of the value: $got") }
+                let _ = world.modify_actor(id) { mut a => a.modified[stat.to_u64()] = 20 }
+                let base_change = world.adjust_base(id, stat, value, kind)
+                let both = "$base_change ${world.actor(id).get()?.base[stat.to_u64()]} ${stat_of(world, id, stat)}"
+                if both != "${base.to_i32() - 12} $base ${base + 8}" { std.test.fail_msg("$kind $value of the base: $both") }
+            }
+        }
+    }
+}
+
+priv fn stat_of(world: World, id: ActorId, stat: u32) -> u32 { if world.actor(id) is .Some(a) { a.modified[stat.to_u64()] } else { 0 } }
+
+test "T599 stats and actors that are not there" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { gemrb.res.Live(game_files("bg2")?), Creatures.Files, Effects.Off, GuiRules.Off } {
+            let world = vector_world(1)?
+            let area = world.game.current.get()?
+            let id = put_creature(mut world, area, .Protagon, at(600, 900))?
+            let base = world.actor(id).get()?.base.clone()
+            let nobody = ActorId { id: 1 }
+            assert !world.change_base(id, 256, 1) && !world.change_base_only(id, 256, 1) && !world.change_stat(id, 256, 1, true)
+            assert world.adjust_base(id, 256, 1, .Set) == 0 && world.adjust_stat(id, 256, 1, .Set) == 0
+            assert !world.change_base(nobody, 1, 1) && !world.change_base_only(nobody, 1, 1) && !world.change_stat(nobody, 1, 1, true)
+            assert world.adjust_base(nobody, 1, 1, .Set) == 0 && world.adjust_stat(nobody, 1, 1, .Set) == 0
+            assert world.actor(id).get()?.base == base
+        }
+    }
+}
+
+/// pcf_hitpoint, which waits until the bonus of the constitution is in the hit points.
+test "T599 limits of the hit points" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { gemrb.res.Live(game_files("bg2")?), Creatures.Files, Effects.Off, GuiRules.Off } {
+            // at first, value, lowest value, what becomes of it, dead
+            for (waits, value, lowest, want, dead) in [
+                (true, 50u32, 0u32, 50u32, false), (true, 0, 0, 0, false), (false, 50, 0, 20, false), (false, 7, 0, 7, false), (false, 2, 5, 5, false),
+                (false, 0, 5, 5, false), (false, 0, 0, 0, true),
+            ] {
+                let world = vector_world(1)?
+                let area = world.game.current.get()?
+                let id = put_creature(mut world, area, .Protagon, at(600, 900))?
+                let _ = world.modify_actor(id) { mut a =>
+                    set_both(mut a, gemrb.ie.IE_MAXHITPOINTS, 20)
+                    set_both(mut a, gemrb.ie.IE_HITPOINTS, 15)
+                    set_both(mut a, gemrb.ie.IE_MINHITPOINTS, lowest)
+                    if !waits { a.timers.check_hit_points = 0 }
+                }
+                assert world.change_base(id, gemrb.ie.IE_HITPOINTS, value)
+                let a = world.actor(id).get()?
+                let got = "${a.base[gemrb.ie.IE_HITPOINTS.to_u64()]} ${a.stat(gemrb.ie.IE_HITPOINTS)} ${a.core.flags & IF_REALLYDIED != 0}"
+                if got != "$want $want $dead" { std.test.fail_msg("waits $waits, $value, at least $lowest: $got") }
+            }
+        }
+    }
+}
+
+/// pcf_minhitpoint, pcf_gold, pcf_ea and pcf_state of a member of the party.
+test "T599 changes of a member" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { gemrb.res.Live(game_files("bg2")?), Creatures.Files, Effects.Off, GuiRules.Off } {
+            let world = vector_world(1)?
+            let area = world.game.current.get()?
+            let id = add_member(mut world, area, at(600, 900))?
+            let _ = world.take_events()
+            // the gold goes to the party
+            let gold = world.game.gold
+            assert world.change_base(id, gemrb.ie.IE_GOLD, 50)
+            assert world.game.gold == gold + 50 && world.actor(id).get()?.base[gemrb.ie.IE_GOLD.to_u64()] == 0
+            let _ = world.take_events()
+            // a portrait shows the state
+            assert world.change_base(id, gemrb.ie.IE_STATE_ID, gemrb.ie.STATE_SLEEP)
+            assert world.take_events() == [.Refresh(EF_PORTRAIT)]
+            // a higher minimum lifts the hit points
+            let _ = world.modify_actor(id) { mut a =>
+                a.timers.check_hit_points = 0
+                set_both(mut a, gemrb.ie.IE_MAXHITPOINTS, 20)
+                set_both(mut a, gemrb.ie.IE_HITPOINTS, 5)
+            }
+            assert world.change_base(id, gemrb.ie.IE_MINHITPOINTS, 9)
+            assert stat_of(world, id, gemrb.ie.IE_HITPOINTS) == 9
+            // an enemy cannot stay selected
+            let _ = world.modify_actor(id) { mut a => set_both(mut a, gemrb.ie.IE_STATE_ID, 0) }
+            assert world.select_actor(id, true, SELECT_NORMAL) && world.game.selected == [id]
+            assert world.change_base(id, gemrb.ie.IE_EA, gemrb.ie.EA_ALLY) && world.game.selected == [id]
+            assert world.change_base(id, gemrb.ie.IE_EA, gemrb.ie.EA_ENEMY) && world.game.selected.is_empty()
+        }
+    }
+}
+
+/// ShouldModifyMorale: only then the base is at most 20.
+test "T599 who has morale" {
+    provide { std.sys.Host, std.Log.Null } {
+        let lines: Vec<str> = []
+        // game, hard mode, allegiance, special flags, whether the morale is limited
+        for (game, hard, allegiance, driven, limited) in [
+            ("bg2", false, gemrb.ie.EA_PC, false, true), ("bg2", false, gemrb.ie.EA_ENEMY, true, true), ("bg2", true, gemrb.ie.EA_PC, false, true),
+            ("bg2", true, gemrb.ie.EA_PC, true, false), ("bg2", true, gemrb.ie.EA_ENEMY, false, false),
+            ("pst", false, gemrb.ie.EA_PC, false, false), ("pst", false, gemrb.ie.EA_ENEMY, false, true),
+        ] {
+            provide { gemrb.res.Live(game_files(game)?), Creatures.Files, Effects.Off, GuiRules.Off } {
+                let world = vector_world(1)?
+                let area = world.game.current.get()?
+                let id = put_creature(mut world, area, .Protagon, at(600, 900))?
+                world.game.hard_mode = hard
+                let _ = world.modify_actor(id) { mut a =>
+                    set_both(mut a, gemrb.ie.IE_EA, allegiance)
+                    set_both(mut a, gemrb.ie.IE_SPECFLAGS, if driven { gemrb.ie.SPECF_DRIVEN } else { 0 })
+                    set_both(mut a, gemrb.ie.IE_MORALE, 10)
+                }
+                assert world.change_base(id, gemrb.ie.IE_MORALE, 24)
+                let a = world.actor(id).get()?
+                let got = "${a.base[gemrb.ie.IE_MORALE.to_u64()]} ${a.stat(gemrb.ie.IE_MORALE)}"
+                if got != "${if limited { 20u32 } else { 24 }} 24" { std.test.fail_msg("$game, hard $hard, allegiance $allegiance, driven $driven: $got") }
+                lines.push("$game ${bit(hard)} $allegiance ${bit(driven)} = $got")
+            }
+        }
+        assert_lines(lines, "who has morale", [])?
+    }
+}
+
+// rules that `[changes of stats in ...]` do not reach, each kind with a section of its own
+
+/// Sums and products have 32 bits, also inside of a percentage.
+test "T599 changes beyond 32 bits" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { gemrb.res.Live(game_files("bg2")?), Creatures.Files, Effects.Off, GuiRules.Off } {
+            let world = vector_world(1)?
+            let id = put_creature(mut world, world.game.current.get()?, .Protagon, at(600, 900))?
+            let stat = gemrb.ie.IE_MC_FLAGS
+            let lines: Vec<str> = []
+            // the numbers of the ways are MOD_ADDITIVE, MOD_MULTIPLICATIVE and MOD_PERCENT
+            for (kind, way, value, want) in [
+                (StatChange.Add, 0u32, 0xC0000000u32, 0x20000000u32), (.Multiply, 3, 5, 0xE0000000), (.Percent, 2, 50, 0xC0000000 / 100),
+            ] {
+                let _ = world.modify_actor(id) { mut a => set_both(mut a, stat, 0x60000000) }
+                let change = world.adjust_stat(id, stat, value, kind)
+                let modified = stat_of(world, id, stat)
+                assert change == signed(want.wrapping_sub(0x60000000)) && modified == want
+                let _ = world.modify_actor(id) { mut a => set_both(mut a, stat, 0x60000000) }
+                let base_change = world.adjust_base(id, stat, value, kind)
+                let after = stat_of(world, id, stat)
+                assert base_change == signed(want.wrapping_sub(0x60000000)) && after == want
+                lines.push("$way ${hex_text(value)} = $change ${hex_text(modified)} $base_change ${hex_text(after)}")
+            }
+            assert_part(lines, "large changes", 0, 2)?
+        }
+    }
+}
+
+/// The highest armor class is that of the games where a low one is better, not that of the third edition.
+test "T599 the highest armor class" {
+    provide { std.sys.Host, std.Log.Null } {
+        let lines: Vec<str> = []
+        for (game, is_low_better, want) in [("bg2", true, 20u32), ("bg2", false, 199), ("iwd2", false, 199), ("iwd2", true, 20)] {
+            provide { gemrb.res.Live(game_files(game)?), Creatures.Files, Effects.Off, GuiRules.Off } {
+                let world = vector_world(1)?
+                let id = put_creature(mut world, world.game.current.get()?, .Protagon, at(600, 900))?
+                // the vectors have the games as they are
+                let is_usual = world.rules.has(gemrb.ie.GFFlags.REVERSE_TOHIT) == is_low_better
+                world.rules.features[gemrb.ie.GFFlags.REVERSE_TOHIT.to_u64()] = is_low_better
+                assert world.change_base(id, gemrb.ie.IE_ARMORCLASS, 500)
+                let got = world.actor(id).get()?.base[gemrb.ie.IE_ARMORCLASS.to_u64()]
+                assert got == want
+                if is_usual { lines.push("$game armor = $got") }
+            }
+        }
+        assert_part(lines, "large changes", 3, 0)?
+    }
+}
+
+/// pcf_stat: an ability at 0 kills in BG, unless the effect MinimumBaseStats has the second parameter 1. Elsewhere the ability stays at 1.
+/// Second parameter of the effect, value, what the ability becomes, dead; and the lines of the section before and after those of this game.
+priv fn check_zero(game: str, cases: [(Option<u32>, u32, u32, bool)], before: u64, after: u64) needs { std.Log, std.sys.Fs, std.test.Asserts } fails {
+    AreaError
+    NotFound
+    std.Malformed
+    std.sys.IoError
+} {
+    let lines: Vec<str> = []
+    provide { gemrb.res.Live(game_files(game)?), Creatures.Files, Effects.Off, GuiRules.Off } {
+        let world = vector_world(1)?
+        for (parameter, value, want, dead) in cases {
+            for stat in [gemrb.ie.IE_STR, gemrb.ie.IE_INT, gemrb.ie.IE_WIS, gemrb.ie.IE_DEX, gemrb.ie.IE_CON, gemrb.ie.IE_CHR] {
+                {
+                    let id = put_creature(mut world, world.game.current.get()?, .Protagon, at(600, 900))?
+                    let _ = world.modify_actor(id) { mut a => set_both(mut a, stat, 10) }
+                    if parameter is .Some(parameter2) {
+                        let opcode = world.rules.opcode("MinimumBaseStats").get()?
+                        let effect = gemrb.formats.Effect { opcode, parameter2, timing: 1 }
+                        let _ = world.modify_actor(id) { mut a => a.effects.effects.push(LiveEffect { effect: effect.clone() }) }
+                    }
+                    assert world.change_stat(id, stat, value, true)
+                    let is_dead = world.actor(id).get()?.core.flags & IF_REALLYDIED != 0
+                    let got = "${stat_of(world, id, stat)} $is_dead"
+                    if got != "$want $dead" { std.test.fail_msg("$game, effect $parameter, stat $stat at $value: $got") }
+                    let effect = if parameter is .Some(parameter2) { "$parameter2" } else { "-1" }
+                    lines.push("$game $effect ${signed(value)} $stat = ${signed(stat_of(world, id, stat))} ${bit(is_dead)}")
+                    let _ = world.remove_actor(id)
+                }
+            }
+        }
+    }
+    assert_part(lines, "zero stats", before, after)?
+}
+
+test "T599 abilities at zero in BG2" {
+    provide { std.sys.Host, std.Log.Null } {
+        check_zero("bg2ee", [(.None, 0, 0, true), (.Some(1), 0, 1, false), (.Some(0), 0, 0, true), (.Some(1), 0xFFFFFFFE, 1, false), (.None, 1, 1, false)], 0, 6)?
+    }
+}
+
+test "T599 abilities at zero in Icewind Dale" { provide { std.sys.Host, std.Log.Null } { check_zero("iwd", [(.None, 0, 1, false)], 30, 0)? } }
+
+/// pcf_stat_wis takes the row by its place in luckbon.2da, whatever its name is.
+test "T599 luck by wisdom" {
+    provide { std.sys.Host, std.Log.Null } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        std.sys.Fs.write("${t.path()}/luckbon.2da", std.bytes.of_str("2DA V1.0\n0\n BONUS\n9 0\n8 1\n7 2\n6 5\n5 7\n"))?
+        // the vectors are from PST
+        let lines: Vec<str> = []
+        for game in ["bg2", "pst"] {
+            provide { gemrb.res.Live(game_files(game, t.path())?), Creatures.Files, Effects.Off, GuiRules.Off } {
+                let world = vector_world(1)?
+                let id = put_creature(mut world, world.game.current.get()?, .Protagon, at(600, 900))?
+                // the old and the new wisdom, and the change of luck; there is no row 5 or 20
+                for (old, new, change) in [(1u32, 3u32, 4i32), (3, 1, -4), (4, 5, -7), (20, 2, 2)] {
+                    let _ = world.modify_actor(id) { mut a =>
+                        set_both(mut a, gemrb.ie.IE_WIS, old)
+                        set_both(mut a, gemrb.ie.IE_LUCK, 3)
+                    }
+                    assert world.change_stat(id, gemrb.ie.IE_WIS, new, true)
+                    let got = signed(stat_of(world, id, gemrb.ie.IE_LUCK))
+                    assert got == 3 + change
+                    if game == "pst" { lines.push("$old $new = $got") }
+                }
+            }
+        }
+        assert_lines(lines, "luck by wisdom", [])?
+    }
+}
+
+/// The rows of the seven colors in the palette of the body, and whether it is locked. The red of each row is its number.
+priv fn colors_text(world: World, id: ActorId) -> str fails { NotFound } {
+    let drawing = world.actor(id).get()?.drawing
+    let .Some(animation) = drawing.animation else { return "no animation" }
+    let .Some(palette) = animation.palettes[0] else { return "no palette, ${animation.locked}" }
+    // SetupPaperdollColours: 12 places for each color, from 4 on
+    "${std.text.join(["${palette.color((4 + 12 * i).to_u8()).r}" for i in 0u64..7], " ")}, ${animation.locked}"
+}
+
+/// The lock of a petrified or frozen creature (Actor.cpp): pcf_state 1103-1117 with the gradients of 1099-1101, the start of RefreshEffects 2747-2752,
+/// pcf_color 1488-1494, SetAnimationID 353-366 and 393-397, SetLockedPalette 2307 and UnlockPalette 2313-2318. SetColors also writes to a locked palette
+/// (CharAnimations.cpp:462), and LockPalette (439-452) does nothing if it is locked already, so a change shows until the next refresh.
+test "T599 the colors of the petrified and the frozen" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { gemrb.res.Live(game_files("bg2")?), Creatures.Files, Effects.Off, GuiRules.Off } {
+            let world = vector_world(1)?
+            let rows = [Vec.filled<gemrb.image.Color>(16, gemrb.image.Color { r: row.to_u8(), g: 0, b: 0, a: 255 }) for row in 0u64..256]
+            world.animation_files = .Some(AnimationFiles { gradients: Gradients { short: rows } })
+            let data = demo_creature("protagon")?
+            // CHMB1, whose pictures the demo has
+            data.animation = 0x6000
+            let id = world.load_actor(data)
+            world.enter_area(id, world.game.current.get()?)
+            let (own, stone) = ("2 4 5 0 3 1 1, false", "93 93 93 93 93 93 93, true")
+            let got = colors_text(world, id)?
+            if got != own { std.test.fail_msg("at the start: $got") }
+            let (state, color, animation) = (gemrb.ie.IE_STATE_ID, gemrb.ie.IE_COLORS + 1, gemrb.ie.IE_ANIMATION_ID)
+            for (stat, value, changed, refreshed) in [
+                (state, gemrb.ie.STATE_PETRIFIED, stone.clone(), stone.clone()),
+                (color, 40u32, "2 40 5 0 3 1 1, true", stone.clone()),
+                (animation, 0x6100, "2 40 5 0 3 1 1, true", stone.clone()),
+                (state, gemrb.ie.STATE_FROZEN, stone, "71 71 71 71 71 71 71, true"),
+                (state, 0, "2 40 5 0 3 1 1, false", "2 40 5 0 3 1 1, false"),
+                (color, 41, "2 41 5 0 3 1 1, false", "2 41 5 0 3 1 1, false"),
+            ] {
+                assert world.change_base(id, stat, value)
+                let after_change = colors_text(world, id)?
+                if after_change != changed { std.test.fail_msg("stat $stat is $value: $after_change, C++ has $changed") }
+                world.refresh_effects(id)
+                let after_refresh = colors_text(world, id)?
+                if after_refresh != refreshed { std.test.fail_msg("stat $stat is $value, after a refresh: $after_refresh, C++ has $refreshed") }
+            }
+        }
+    }
+}
+
+/// The file of the body to the south in this stance.
+fn body_file(mut world: World, id: ActorId, stance: u8) -> str needs { std.Log, gemrb.res.Resources } fails { NotFound, MissingStance } {
+    let taken = world.take_animation(id)
+    let .Some(found) = move taken else { fail NotFound {} }
+    let animation = move found
+    let files = AnimationFiles {}
+    let set = animation.animation(stance, .S, mut files, mut world.rng)?.get()?
+    let name = if animation.sets[set][0] is .Some(part) { name_of(part.file).upper() } else { "none" }
+    world.put_animation(id, move animation)
+    name
+}
+
+/// pcf_armorlevel (Actor.cpp:1496-1502) and SetArmourLevel (CharAnimations.cpp:359-368): the level is the column of avatars.2da, here CHMB1 to CHMC4.
+test "T599 the pictures by the armor" {
+    provide { std.sys.Host, std.Log.Null } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        for name in ["CHMB2G17", "CHMB3G17", "CHMC4G17"] { std.sys.Fs.write("${t.path()}/$name.bam", std.sys.Fs.read("demo/override/CHMB1G17.BAM")?)? }
+        provide { gemrb.res.Live(game_files("bg2", t.path())?), Creatures.Files, Effects.Off, GuiRules.Off } {
+            let world = vector_world(1)?
+            let id = put_creature(mut world, world.game.current.get()?, .Protagon, at(600, 900))?
+            assert world.change_base(id, gemrb.ie.IE_ANIMATION_ID, 0x6000)
+            for (level, wanted) in [(1u32, "CHMB2G17"), (2, "CHMB3G17"), (3, "CHMC4G17"), (0, "CHMB1G17")] {
+                assert world.change_base(id, gemrb.ie.IE_ARMOR_TYPE, level)
+                // IE_ANI_AWAKE
+                let got = body_file(mut world, id, 1)?
+                if got != wanted { std.test.fail_msg("armor $level: $got, C++ has $wanted") }
+            }
+        }
+    }
+}
+
+/// pcf_hitpoint: a creature cries out when it falls below a third, by the products of 32 bits.
+test "T599 a creature that gets hurt" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { gemrb.res.Live(game_files("bg2")?), Creatures.Files, Effects.Off, GuiRules.Off } {
+            let world = vector_world(1)?
+            let id = put_creature(mut world, world.game.current.get()?, .Protagon, at(600, 900))?
+            let lines: Vec<str> = []
+            for (old, new, cries) in [
+                (15u32, 9u32, true), (11, 9, true), (10, 9, false), (11, 10, false), (9, 8, false), (5, 20, false),
+                // three times this is negative, and three times the next one is not
+                (0x30000000, 9, false), (0x60000000, 9, true),
+            ] {
+                let _ = world.modify_actor(id) { mut a =>
+                    a.timers.check_hit_points = 0
+                    a.texts = [NO_TEXT; 100]
+                    // Verbal::Hurt
+                    a.texts[20] = 77
+                    set_both(mut a, gemrb.ie.IE_MAXHITPOINTS, 30)
+                    set_both(mut a, gemrb.ie.IE_HITPOINTS, old)
+                }
+                let _ = world.take_events()
+                assert world.change_base(id, gemrb.ie.IE_HITPOINTS, new)
+                let events = world.take_events()
+                let has_cried = events.any({ event => event is .Message(m) && m.text == .Reference(77) })
+                if has_cried != cries { std.test.fail_msg("from $old to $new: cries $has_cried") }
+                lines.push("${hex_text(old)} $new = ${bit(has_cried)}")
+            }
+            assert_lines(lines, "hurt", [])?
+        }
+    }
+}
+
+/// pcf_morale: low morale draws the kind of panic, but not for somebody who follows an order or in a cutscene.
+test "T599 the start of a panic" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { gemrb.res.Live(game_files("bg2")?), Creatures.Files, Effects.Off, GuiRules.Off } {
+            let lines: Vec<str> = []
+            // what is different, old and new morale, where it breaks, whether a number is drawn
+            for (scene, old, new, limit, draws_number) in [
+                ("", 10u32, 5u32, 5u32, true), ("", 10, 3, 5, true), ("", 10, 6, 5, false), ("", 10, 0, 0, false), ("", 0, 3, 5, false), ("", 3, 4, 5, true),
+                ("panic", 10, 3, 5, false), ("order", 10, 3, 5, false), ("action", 10, 3, 5, true), ("cutscene", 10, 3, 5, false),
+                ("dialog", 10, 3, 5, false), ("override", 10, 3, 5, false), ("override flag", 10, 3, 5, true), ("override time", 10, 3, 5, true),
+            ] {
+                let world = vector_world(1)?
+                let id = put_creature(mut world, world.game.current.get()?, .Protagon, at(600, 900))?
+                let _ = world.modify_actor(id) { mut a =>
+                    set_both(mut a, gemrb.ie.IE_MORALE, old)
+                    set_both(mut a, gemrb.ie.IE_MORALEBREAK, limit)
+                    if scene == "panic" { set_both(mut a, gemrb.ie.IE_STATE_ID, gemrb.ie.STATE_PANIC) }
+                    if scene == "order" || scene == "action" {
+                        a.core.current.action = .Some(Action { id: 63, flags: if scene == "order" { ACF_OVERRIDE } else { 0 } })
+                    }
+                }
+                if scene == "cutscene" { world.control.screen_flags |= SCREEN_CUTSCENE }
+                if scene == "dialog" { world.control.dialog_flags |= DF_IN_DIALOG }
+                if scene == "override" || scene == "override flag" { world.game.state_override_flag = 1 }
+                if scene == "override" || scene == "override time" { world.game.state_override_time = 1 }
+                let before = world.rng.clone()
+                assert world.change_base(id, gemrb.ie.IE_MORALE, new)
+                // the panic itself, with its own numbers, comes with stage 8
+                let drawn = draws(mut before, world.rng) != 0
+                if drawn != draws_number { std.test.fail_msg("$scene, from $old to $new, breaks at $limit: drawn $drawn") }
+                lines.push("${if scene == "" { "-" } else { scene }} $old $new $limit = ${bit(drawn)}")
+            }
+            assert_lines(lines, "the start of a panic", [])?
+        }
+    }
+}
+
+/// The panic ends when the morale rises over its limit, but not one that has another cause.
+test "T599 the end of a panic" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { gemrb.res.Live(game_files("bg2")?), Creatures.Files, Effects.Off, GuiRules.Off } {
+            let lines: Vec<str> = []
+            for (old, new, limit, ends) in [
+                (4u32, 10u32, 5u32, true), (5, 6, 5, true), (6, 7, 5, false), (2, 5, 5, false), (10, 8, 5, false), (10, 3, 5, false), (6, 7, 0, true), (7, 6, 0, false),
+            ] {
+                let world = vector_world(1)?
+                let id = put_creature(mut world, world.game.current.get()?, .Protagon, at(600, 900))?
+                let both = gemrb.ie.STATE_PANIC | gemrb.ie.STATE_BLIND
+                let _ = world.modify_actor(id) { mut a =>
+                    set_both(mut a, gemrb.ie.IE_MORALE, old)
+                    set_both(mut a, gemrb.ie.IE_MORALEBREAK, limit)
+                    set_both(mut a, gemrb.ie.IE_STATE_ID, both)
+                    a.core.actions = [Action { id: 63 }]
+                }
+                assert world.change_base(id, gemrb.ie.IE_MORALE, new)
+                let a = world.actor(id).get()?
+                let got = "${a.base[gemrb.ie.IE_STATE_ID.to_u64()]} ${a.stat(gemrb.ie.IE_STATE_ID)} ${a.core.actions.len()}"
+                let want = if ends { "${gemrb.ie.STATE_BLIND} ${gemrb.ie.STATE_BLIND} 0" } else { "$both $both 1" }
+                if got != want { std.test.fail_msg("from $old to $new, breaks at $limit: $got") }
+                lines.push("$old $new $limit = ${hex_text(a.base[gemrb.ie.IE_STATE_ID.to_u64()])} ${hex_text(a.stat(gemrb.ie.IE_STATE_ID))} ${a.core.actions.len()}")
+            }
+            assert_lines(lines, "the end of a panic", [])?
+        }
+    }
+}

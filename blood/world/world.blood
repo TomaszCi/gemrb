@@ -2,5 +2,266 @@
 //
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-/// World model. Filled by WS-11.
+/// The state of a running game: areas, actors, party and what they report.
 namespace gemrb.world
+
+/// The first object gets the next number.
+const LAST_RESERVED_ID: u32 = 10000
+
+@derive(Copy, Eq, Show)
+pub enum PathMode {
+    /// Answers inside of the call.
+    Immediate
+    /// Answers when the tick ends.
+    Queued
+}
+
+@derive(Copy, Eq, Show)
+pub enum PathPriority { Highest, High, Normal }
+
+@derive(Copy, Eq, Show)
+pub enum PathKind { WalkTo, WalkToFromNewPath, AddWaypoint, RunAway }
+
+/// FindPathRequest of C++.
+@derive(Copy)
+pub struct PathRequest {
+    pub id: u16
+    pub actor: ActorId
+    pub area: AreaId
+    pub kind: PathKind = .WalkTo
+    pub priority: PathPriority = .Normal
+    pub source: gemrb.geom.Point
+    pub destination: gemrb.geom.Point
+    pub min_distance: u32 = 0
+    pub flags: u32 = 0
+    pub may_ignore_actors: bool = false
+    /// Where the actor stood when it asked, which `request_path` sets.
+    pub asked_at: gemrb.geom.Point = gemrb.geom.Point.new(0, 0)
+    /// The tick of the request, after which it expires.
+    pub tick: u32 = 0
+}
+
+pub struct Paths {
+    pub mode: PathMode = .Immediate
+    /// At most one for each actor.
+    pub waiting: Vec<PathRequest> = []
+    /// Results that their actors have not taken, in the order of the search.
+    pub found: Vec<FoundPath> = []
+    pub finder: PathFinder = PathFinder.new()
+    /// The last number that was given. 0 is no request.
+    pub last_id: u16 = 1
+}
+
+/// What the player, the dialogs and the options decide. WS-16 sets it.
+pub struct Control {
+    pub viewport: gemrb.geom.Region = gemrb.geom.Region.new(0, 0, 0, 0)
+    /// Bits `DF_*`: in a dialog, scripts are frozen and so on.
+    pub dialog_flags: u32 = 0
+    /// Bits by the numbers of ScreenFlags.
+    pub screen_flags: u32 = 0
+    pub cutscene_runner: u32 = 0
+    /// The numbers of those who talk in the dialog.
+    pub talking: Vec<u32> = []
+    /// `targetID` of the dialog, which stays when the dialog ends. 0 is nobody.
+    pub dialog_target: u32 = 0
+    pub always_run: bool = false
+    pub difficulty: i32 = 3
+    /// Bits for the kinds of messages that the player wants.
+    pub feedback: u32 = 0
+    /// The other options of the player, by their names in gemrb.cfg and the ini file of the game.
+    pub options: Map<str, i32> = Map.new()
+}
+
+pub struct World {
+    pub rules: Rules
+    pub tables: gemrb.formats.Tables
+    pub rng: gemrb.rng.Rng
+    /// The last number that was given.
+    pub next_id: u32
+    pub game: Game
+    pub areas: Vec<Area>
+    pub maps: Vec<LiveWorldMap> = []
+    /// The one for areas that are on no map.
+    pub map_in_use: u64 = 0
+    pub actors: Arena<Actor>
+    pub paths: Paths
+    pub control: Control
+    pub events: Vec<WorldEvent>
+    /// The stores and bags that are open or were changed.
+    pub shops: Map<gemrb.strings.ResRef, Shop> = Map.new()
+    pub sounds: PlayingSounds = PlayingSounds {}
+    /// Those that were asked for, see `World.spell`.
+    pub spells: Map<gemrb.strings.ResRef, LoadedSpell> = Map.new()
+    /// For the pictures that are made outside of the drawing. The first animation loads them.
+    pub animation_files: Option<AnimationFiles> = .None
+    /// The option for palettes that scripted animations copy, as it was when the last VVC file was loaded.
+    pub translucent_shadows: bool = false
+    /// The texts by their numbers as the game shows them: decoded, with the tags replaced, without the line feed at the end, and empty if the kind has no
+    /// bit for a text. BG2 sorts by them what an actor learns. WS-16 makes them, so the world needs no Iconv, and without them all names are equal.
+    pub texts: Option<Vec<str>> = .None
+}
+
+pub fn World.new(move rules: Rules, seed: u64) -> World {
+    let id = LAST_RESERVED_ID + 1
+    World {
+        rules, tables: gemrb.formats.Tables.new(), rng: gemrb.rng.Rng.new(seed), next_id: id,
+        game: Game { core: ScriptCore.new(id, gemrb.strings.VarName.new(""), .None) },
+        areas: [], actors: Arena.new(), paths: Paths {}, control: Control {}, events: [],
+    }
+}
+
+/// Running out of numbers ends the program, as in C++.
+fn World.take_id(mut world: World) -> u32 {
+    world.next_id += 1
+    world.next_id
+}
+
+pub fn World.add_area(mut world: World, name: gemrb.strings.ResRef) -> AreaId {
+    let area = AreaId { id: world.take_id() }
+    world.areas.push(Area { core: ScriptCore.new(area.id, gemrb.strings.VarName.from_bytes(name.to_bytes()), .Some(area)), name })
+    area
+}
+
+/// An actor in no area.
+pub fn World.add_actor(mut world: World) -> ActorId {
+    let id = world.take_id()
+    world.actors.insert(id, Actor.new(id, world.rules))
+    ActorId { id }
+}
+
+pub fn World.add_door(mut world: World, area: AreaId, name: gemrb.strings.VarName) -> DoorId fails { NotFound } {
+    let index = world.area_index(area)?
+    let id = world.take_id()
+    world.areas[index].doors.push(Door { core: ScriptCore.new(id, name, .Some(area)) })
+    DoorId { area, id }
+}
+
+pub fn World.add_container(mut world: World, area: AreaId, name: gemrb.strings.VarName) -> ContainerId fails { NotFound } {
+    let index = world.area_index(area)?
+    let id = world.take_id()
+    world.areas[index].containers.push(Container { core: ScriptCore.new(id, name, .Some(area)) })
+    ContainerId { area, id }
+}
+
+pub fn World.add_region(mut world: World, area: AreaId, name: gemrb.strings.VarName) -> RegionId fails { NotFound } {
+    let index = world.area_index(area)?
+    let id = world.take_id()
+    world.areas[index].regions.push(Region { core: ScriptCore.new(id, name, .Some(area)) })
+    RegionId { area, id }
+}
+
+/// Leaves the old area and enters the new one as the last actor. A failure changes nothing.
+pub fn World.move_actor(mut world: World, actor: ActorId, area: Option<AreaId>) fails { NotFound } {
+    if !world.actors.contains(actor.id) { fail NotFound {} }
+    let entered: Option<u64> = if area is .Some(id) { .Some(world.area_index(id)?) } else { .None }
+    world.leave_area(actor)
+    let name = gemrb.strings.ResRef.new("")
+    if entered is .Some(index) {
+        world.areas[index].actors.push(actor)
+        name = world.areas[index].name
+    }
+    let _ = world.actors.modify(actor.id) { mut a =>
+        a.core.area = area
+        a.motion.area_name = name
+    }
+}
+
+/// False if the actor is gone already.
+pub fn World.remove_actor(mut world: World, id: ActorId) -> bool {
+    if !world.actors.contains(id.id) { return false }
+    world.leave_area(id)
+    world.game.party.retain { member => member != id }
+    world.game.npcs.retain { npc => npc != id }
+    world.game.selected.retain { member => member != id }
+    world.actors.remove(id.id).is_some()
+}
+
+/// Characters who are or were in the party stay without an area, and all other actors go with it.
+pub fn World.remove_area(mut world: World, id: AreaId) -> bool {
+    let .Some(index) = world.find_area(id) else { return false }
+    let actors = std.mem.take(mut world.areas[index].actors)
+    let _ = world.areas.try_remove(index)
+    for actor in actors {
+        let kept = false
+        let _ = world.actors.modify(actor.id) { mut a =>
+            kept = a.is_kept()
+            // C++ keeps the name of the area, by which the actor comes back
+            a.core.area = .None
+        }
+        if !kept { let _ = world.remove_actor(actor) }
+    }
+    true
+}
+
+pub fn World.actor(world: World, id: ActorId) -> Option<view Actor> { world.actors.get_view(id.id) }
+
+pub fn World.area(world: World, id: AreaId) -> Option<view Area> {
+    let .Some(index) = world.find_area(id) else { return .None }
+    world.areas.get_view(index)
+}
+
+pub fn World.door(world: World, id: DoorId) -> Option<view Door> {
+    let .Some(area) = world.area(id.area) else { return .None }
+    let .Some(index) = area.doors.find_index { door => door.core.id == id.id } else { return .None }
+    area.doors.get_view(index)
+}
+
+pub fn World.container(world: World, id: ContainerId) -> Option<view Container> {
+    let .Some(area) = world.area(id.area) else { return .None }
+    let .Some(index) = area.containers.find_index { container => container.core.id == id.id } else { return .None }
+    area.containers.get_view(index)
+}
+
+pub fn World.region(world: World, id: RegionId) -> Option<view Region> {
+    let .Some(area) = world.area(id.area) else { return .None }
+    let .Some(index) = area.regions.find_index { entry => entry.core.id == id.id } else { return .None }
+    area.regions.get_view(index)
+}
+
+pub fn World.core(world: World, who: ScriptableRef) -> Option<view ScriptCore> {
+    match who {
+        .Actor(id) => { if world.actor(id) is .Some(actor) { return .Some(actor.core) } }
+        .Door(id) => { if world.door(id) is .Some(door) { return .Some(door.core) } }
+        .Container(id) => { if world.container(id) is .Some(container) { return .Some(container.core) } }
+        .Region(id) => { if world.region(id) is .Some(entry) { return .Some(entry.core) } }
+        .Area(id) => { if world.area(id) is .Some(area) { return .Some(area.core) } }
+        .Game => { return .Some(world.game.core) }
+    }
+    .None
+}
+
+/// Who has this number, as scripts, effects and saved games store it. 0 is nobody.
+pub fn World.find(world: World, id: u32) -> Option<ScriptableRef> {
+    if id == 0 { return .None }
+    if world.actors.contains(id) { return .Some(.Actor(ActorId { id })) }
+    if world.game.core.id == id { return .Some(.Game) }
+    for area in world.areas {
+        let area_id = AreaId { id: area.core.id }
+        if area.core.id == id { return .Some(.Area(area_id)) }
+        for entry in area.regions { if entry.core.id == id { return .Some(.Region(RegionId { area: area_id, id })) } }
+        for container in area.containers { if container.core.id == id { return .Some(.Container(ContainerId { area: area_id, id })) } }
+        for door in area.doors { if door.core.id == id { return .Some(.Door(DoorId { area: area_id, id })) } }
+    }
+    .None
+}
+
+/// False, without a call, if the actor is gone.
+pub fn World.modify_actor(mut world: World, id: ActorId, f: |mut Actor| -> ()) -> bool { world.actors.modify(id.id, f) }
+
+pub fn World.report(mut world: World, move event: WorldEvent) { world.events.push(event) }
+
+pub fn World.take_events(mut world: World) -> Vec<WorldEvent> { std.mem.take(mut world.events) }
+
+fn World.find_area(world: World, id: AreaId) -> Option<u64> { world.areas.find_index { area => area.core.id == id.id } }
+
+priv fn World.area_index(world: World, id: AreaId) -> u64 fails { NotFound } { world.find_area(id).get()? }
+
+priv fn World.leave_area(mut world: World, actor: ActorId) {
+    let .Some(found) = world.actor(actor) else { return }
+    let .Some(area) = found.core.area else { return }
+    let .Some(index) = world.find_area(area) else { return }
+    // the path is of this area
+    world.clear_path(actor)
+    world.clear_mark_of(actor)
+    world.areas[index].actors.retain { other => other != actor }
+}

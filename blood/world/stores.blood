@@ -1,0 +1,358 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+/// Stores, inns, temples and bags: Store of C++, with the cache of GameData.
+namespace gemrb.world
+
+// StoreActionFlags of C++. The same bits say what a store allows and what it accepts of an item.
+pub const SHOP_BUY: u32 = 1
+pub const SHOP_SELL: u32 = 2
+pub const SHOP_ID: u32 = 4
+pub const SHOP_STEAL: u32 = 8
+pub const SHOP_FENCE: u32 = 0x1000
+pub const SHOP_RECHARGE: u32 = 0x4000
+pub const SHOP_BUYS_CRITICAL: u32 = 0x8000
+
+/// The first kind of store that is a bag (StoreType). The kind after it is the bag of IWD2.
+const BAG_STORE: u32 = 4
+
+/// `StoreItem.supply` of an item that never runs out.
+const ENDLESS: i32 = -1
+
+/// SLOT_BAG: the bit of the types of items that are bags.
+const BAG_BIT: u32 = 0x2000
+
+/// IE_INV_ITEM_CONVERSABLE
+const CONVERSABLE: u32 = 0x80000
+
+/// A store or a bag. The lists have an entry for each item of the stock.
+pub struct Shop {
+    pub store: gemrb.formats.Store = gemrb.formats.Store {}
+    /// The weight of one piece as its last owner knew it, or -1.
+    pub weights: Vec<i32> = []
+    /// How many pieces the buyer wants and has not got.
+    pub purchased: Vec<u32> = []
+    /// The condition for showing the item. One from the file has the id 0 and the number of its text in `int0`.
+    pub triggers: Vec<Option<Trigger>> = []
+    pub has_triggers: bool = false
+    /// The number of the actor who owns it, or 0.
+    pub owner: u32 = 0
+}
+
+/// GameData::GetStore: opens a store or a bag, if it is not open. False without a file that can be read.
+pub fn World.load_shop(mut world: World, name: gemrb.strings.ResRef) -> bool needs { std.Log, gemrb.res.Resources } {
+    if world.shops.contains(name) { return true }
+    let rng = world.rng.clone()
+    let read = world.read_shop(name, mut rng)
+    world.rng = rng
+    let .Some(shop) = move read else { return false }
+    world.shops.insert(name, shop)
+    true
+}
+
+/// GetStore of the importer: the store as it is in its file.
+priv fn World.read_shop(world: World, name: gemrb.strings.ResRef, mut rng: gemrb.rng.Rng) -> Option<Shop> needs { std.Log, gemrb.res.Resources } {
+    let found = gemrb.res.Resources.find(name_of(name), gemrb.res.ResType.Sto.format(), false)
+    let .Some(resource) = move found else { return .None }
+    defer gemrb.res.Resource.close(move resource)
+    let store = try { gemrb.formats.read_store(resource.reader())? } catch {
+        gemrb.formats.BadFormat { .. } => {
+            gemrb.log.warning("STOImporter", "This file is not a valid STO file: ${name_of(name)}")
+            return .None
+        }
+    }
+    store.normalize()
+    // C++ has a byte and a word for these
+    store.kind &= 0xff
+    store.capacity &= 0xffff
+    let entries = std.mem.take(mut store.items)
+    let shop = Shop { store }
+    let files = ItemFiles {}
+    for entry in move entries {
+        let new = entry.clone()
+        // C++ keeps what comes to nothing, but without SanitizeItem
+        if world.settle_item(mut new.item, mut rng, mut files) { new.item = world.sanitize_item(new.item, files.get(world, new.item.name)).item }
+        // the number of bought pieces has the place of the end
+        new.item.expired = 0
+        if files.get(world, new.item.name) is .Some(file) {
+            // some stores of IWD2 have items that are none
+            if file.identified_name == NO_TEXT { continue }
+            shop.store.identify(file, mut new.item)
+            shop.store.recharge(world.rules, file, mut new.item)
+        }
+        let trigger: Option<Trigger> = if new.supply > 0 { .Some(Trigger { int0: new.supply }) } else { .None }
+        if trigger.is_some() { shop.has_triggers = true }
+        shop.push_entry(new, -1, trigger)
+    }
+    .Some(shop)
+}
+
+priv fn Shop.push_entry(mut shop: Shop, entry: gemrb.formats.StoreItem, weight: i32, trigger: Option<Trigger>) {
+    shop.store.items.push(entry.clone())
+    shop.weights.push(weight)
+    shop.purchased.push(0)
+    shop.triggers.push(trigger.clone())
+}
+
+priv fn Shop.remove_entry(mut shop: Shop, index: u64) {
+    let _ = shop.store.items.try_remove(index)
+    let _ = shop.weights.try_remove(index)
+    let _ = shop.purchased.try_remove(index)
+    let _ = shop.triggers.try_remove(index)
+}
+
+priv fn gemrb.formats.Store.is_bag(store: gemrb.formats.Store) -> bool { store.kind == BAG_STORE || store.kind == BAG_STORE + 1 }
+
+/// AcceptableItemType: what the store does with an item of this kind and with these flags, as `SHOP_*`. `from_party` is false for an item of its stock.
+pub fn Shop.accepts(shop: Shop, world: World, kind: u32, flags: u32, from_party: bool) -> u32 {
+    let allowed = shop.store.flags
+    let answer = if flags & UNDROPPABLE != 0 { 0 } else { SHOP_BUY | SHOP_SELL | SHOP_STEAL }
+    if flags & UNSTEALABLE != 0 { answer &= ~SHOP_STEAL }
+    if flags & IDENTIFIED == 0 { answer |= SHOP_ID }
+    answer &= allowed | ~(SHOP_BUY | SHOP_SELL)
+    if !from_party { return answer }
+    if shop.store.kind < BAG_STORE {
+        let is_critical = flags & CRITICAL != 0
+        if flags & DESTRUCTIBLE == 0 || (is_critical && allowed & SHOP_BUYS_CRITICAL == 0) { answer &= ~SHOP_SELL }
+        // as in C++ this also brings back what the store does not allow
+        if is_critical && flags & CONVERSABLE == 0 && world.rules.has(gemrb.ie.GFFlags.SELLABLE_CRITS_NO_CONV) { answer |= SHOP_SELL }
+        if flags & STOLEN != 0 && allowed & SHOP_FENCE == 0 { answer &= ~SHOP_SELL }
+    }
+    // it can still identify what it does not buy
+    if shop.store.categories.contains(kind) { answer } else { answer & ~SHOP_SELL }
+}
+
+/// IsItemAvailable
+priv fn World.is_shown(mut world: World, name: gemrb.strings.ResRef, index: u64) -> bool needs { Scripts } {
+    let .Some(shop) = world.shops.get_view(name) else { return false }
+    let .Some(.Some(trigger)) = shop.triggers.get_cloned(index) else { return true }
+    let who: ScriptableRef = if world.member_in_slot(world.game.selected_single) is .Some(id) { .Actor(id) } else { .Game }
+    Scripts.check(mut world, who, trigger)
+}
+
+/// The size of the stock, and if some of it can be hidden.
+priv fn World.stock_size(world: World, name: gemrb.strings.ResRef) -> (u64, bool) {
+    if world.shops.get_view(name) is .Some(shop) { (shop.store.items.len(), shop.has_triggers) } else { (0, false) }
+}
+
+/// GetRealStockSize: how many entries the party sees. 0 if the store is not open.
+pub fn World.real_stock(mut world: World, name: gemrb.strings.ResRef) -> u64 needs { Scripts } {
+    let (size, has_triggers) = world.stock_size(name)
+    if !has_triggers { return size }
+    let count: u64 = 0
+    for i in 0..size { if world.is_shown(name, i) { count += 1 } }
+    count
+}
+
+/// GetItem: the place in `store.items` of an entry, with `by_trigger` counted among those that the party sees.
+pub fn World.shop_item(mut world: World, name: gemrb.strings.ResRef, index: u64, by_trigger: bool) -> Option<u64> needs { Scripts } {
+    let (size, has_triggers) = world.stock_size(name)
+    if !has_triggers || !by_trigger { return if index < size { .Some(index) } else { .None } }
+    let left = index
+    for i in 0..size {
+        if !world.is_shown(name, i) { continue }
+        if left == 0 { return .Some(i) }
+        left -= 1
+    }
+    .None
+}
+
+/// RechargeItem
+pub fn World.recharge(world: World, name: gemrb.strings.ResRef, mut item: InventoryItem) needs { gemrb.res.Resources } {
+    let .Some(shop) = world.shops.get_view(name) else { return }
+    if world.load_item(item.item.name) is .Some(file) { shop.store.recharge(world.rules, file, mut item.item) }
+}
+
+priv fn gemrb.formats.Store.recharge(store: gemrb.formats.Store, rules: Rules, file: gemrb.formats.Item, mut item: gemrb.formats.CarriedItem) {
+    // the flag tells a bag to do it, and any other store not to
+    if store.is_bag() != (store.flags & SHOP_RECHARGE != 0) { return }
+    let fills_all = rules.has(gemrb.ie.GFFlags.SHOP_RECHARGE)
+    // D879: the first number of a pile is its size
+    let first: u64 = if file.max_stack != 0 { 1 } else { 0 }
+    for i in first..item.usages.len() {
+        if file.abilities.get_view(i) is .Some(ability) {
+            if (fills_all || ability.recharge_flags & RECHARGES != 0) && item.usages[i] < ability.charges { item.usages[i] = ability.charges }
+        } else {
+            item.usages[i] = 0
+        }
+    }
+}
+
+/// IdentifyItem
+pub fn World.identify(world: World, name: gemrb.strings.ResRef, mut item: InventoryItem) needs { gemrb.res.Resources } {
+    let .Some(shop) = world.shops.get_view(name) else { return }
+    if world.load_item(item.item.name) is .Some(file) { shop.store.identify(file, mut item.item) }
+}
+
+priv fn gemrb.formats.Store.identify(store: gemrb.formats.Store, file: gemrb.formats.Item, mut item: gemrb.formats.CarriedItem) {
+    if !store.is_bag() && file.lore.to_u32() <= store.lore { item.flags |= IDENTIFIED }
+}
+
+/// AddItem, which opens the store. False without a store, and the caller always keeps his item.
+pub fn World.add_to_shop(mut world: World, name: gemrb.strings.ResRef, item: InventoryItem) -> bool needs { std.Log, gemrb.res.Resources, Scripts } {
+    if !world.load_shop(name) { return false }
+    let new = item.clone()
+    world.identify(name, mut new)
+    world.recharge(name, mut new)
+    let pieces = new.count().to_u32()
+    let is_pile = new.max_stack != 0
+    let place = world.entry_for(name, new)
+    let _ = world.shops.modify(name) { mut shop =>
+        if place is .Some(i) {
+            if shop.store.items[i].supply != ENDLESS {
+                let more: u32 = 1
+                if is_pile {
+                    // piles of another size are rounded up, as in BG2
+                    let size = std.num.max(shop.store.items[i].item.usages[0], 1).to_u32()
+                    shop.store.items[i].item.usages[0] = size.to_u16()
+                    more = std.num.max((pieces + size - 1) / size, 1)
+                }
+                shop.store.items[i].stock = shop.store.items[i].stock.saturating_add(more)
+            }
+        } else {
+            let entry = gemrb.formats.StoreItem { item: new.item.clone(), stock: 1 }
+            entry.item.expired = 0
+            if is_pile && pieces > 1 {
+                // single pieces, as in BG2
+                entry.stock = pieces
+                entry.item.usages[0] = 1
+            }
+            shop.push_entry(entry, new.weight, .None)
+        }
+    }
+    true
+}
+
+/// FindItem with an item: the entry that it goes to. Piles and endless ones take any number of charges.
+priv fn World.entry_for(mut world: World, name: gemrb.strings.ResRef, item: InventoryItem) -> Option<u64> needs { Scripts } {
+    for i in 0..world.stock_size(name).0 {
+        if !world.is_shown(name, i) { continue }
+        let .Some(shop) = world.shops.get_view(name) else { return .None }
+        let .Some(entry) = shop.store.items.get_view(i) else { return .None }
+        if entry.item.name == item.item.name && (entry.supply == ENDLESS || item.max_stack != 0 || entry.item.usages == item.item.usages) { return .Some(i) }
+    }
+    .None
+}
+
+/// FindItem with a name, also for what nobody sees.
+priv fn Shop.find_entry(shop: Shop, name: gemrb.strings.ResRef) -> Option<u64> { shop.store.items.find_index({ entry => entry.item.name == name }) }
+
+/// RemoveItemByName, which opens the store. The count 0 takes all. False without a store.
+pub fn World.remove_from_shop(mut world: World, name: gemrb.strings.ResRef, item: gemrb.strings.ResRef, count: u32) -> bool needs { std.Log, gemrb.res.Resources } {
+    if !world.opens(name) { return false }
+    world.shops.modify(name) { mut shop =>
+        if shop.find_entry(item) is .Some(i) {
+            if count != 0 && shop.store.items[i].stock > count { shop.store.items[i].stock -= count } else { shop.remove_entry(i) }
+        }
+    }
+}
+
+/// `load_shop` for scripts, which complain.
+priv fn World.opens(mut world: World, name: gemrb.strings.ResRef) -> bool needs { std.Log, gemrb.res.Resources } {
+    let is_open = world.load_shop(name)
+    if !is_open { gemrb.log.error("GameScript", "Store cannot be opened: ${name_of(name)}") }
+    is_open
+}
+
+/// The entry `index` as an item that somebody can carry.
+priv fn World.piece_of(world: World, shop: Shop, index: u64) -> Option<InventoryItem> needs { gemrb.res.Resources } {
+    let .Some(entry) = shop.store.items.get_view(index) else { return .None }
+    let max_stack = if world.load_item(entry.item.name) is .Some(file) { file.max_stack.to_i32() } else { 0 }
+    let piece = InventoryItem { item: entry.item.clone(), weight: shop.weights.get_cloned(index) ?? -1, max_stack }
+    piece.item.expired = 0
+    .Some(piece)
+}
+
+/// AddStoreItem: `count` pieces of the entry `index` of `store.items` go to the backpack. An entry whose last piece was bought is gone, any other one says in
+/// `purchased` how many pieces are left to buy. `.None` if there is nothing to buy. The store still has what is refused, and has sold the rest of a pile that comes back.
+pub fn World.buy_from_shop(
+    mut world: World, id: ActorId, name: gemrb.strings.ResRef, index: u64, count: u32, steal: bool,
+) -> Option<AddResult> needs { std.Log, gemrb.res.Resources, Effects, GuiRules } {
+    if count == 0 { return .None }
+    let .Some(shop) = world.shops.get_view(name) else { return .None }
+    let .Some(piece) = world.piece_of(shop, index) else { return .None }
+    piece.item.flags &= ~EQUIPPED
+    // PST has steel in the place of stolen
+    if steal && !world.rules.has(gemrb.ie.GFFlags.PST_STATE_FLAGS) { piece.item.flags |= STOLEN }
+    let left = count
+    let result: AddResult = .Added
+    while left > 0 {
+        result = world.add_item(id, piece.clone(), .Backpack)
+        if result is .Refused(_) { break }
+        let is_sold = false
+        let _ = world.shops.modify(name) { mut s =>
+            let is_endless = s.store.items[index].supply == ENDLESS
+            is_sold = is_endless || s.store.items[index].stock > 0
+            if is_sold && !is_endless { s.store.items[index].stock -= 1 }
+        }
+        // as in C++ the piece after the last one is given, but does not count
+        if !is_sold { break }
+        left -= 1
+        if result is .Partial(_) { break }
+    }
+    let _ = world.shops.modify(name) { mut s =>
+        s.purchased[index] = left
+        if left == 0 && s.store.items[index].stock == 0 { s.remove_entry(index) }
+    }
+    .Some(move result)
+}
+
+/// Shows a bag to `look` without keeping it open. False without a bag.
+// shortcut: a bag that is not open is read again each time, so random treasure in it can be another one when it opens, until scripts ask for its items in each round (WS-13)
+priv fn World.look_into(world: World, bag: gemrb.strings.ResRef, look: |Shop| -> ()) -> bool needs { std.Log, gemrb.res.Resources } {
+    if world.shops.get_view(bag) is .Some(open) {
+        look(open)
+        return true
+    }
+    let rng = world.rng.clone()
+    let .Some(shop) = world.read_shop(bag, mut rng) else {
+        gemrb.log.error("GameScript", "Store cannot be opened: ${name_of(bag)}")
+        return false
+    }
+    look(shop)
+    true
+}
+
+/// StoreCountItems. It does not keep a bag that is not open, and neither does `bag_has`.
+pub fn World.count_in_bag(world: World, bag: gemrb.strings.ResRef, name: gemrb.strings.ResRef) -> u32 needs { std.Log, gemrb.res.Resources } {
+    let count: u32 = 0
+    let _ = world.look_into(bag) { shop => for entry in shop.store.items { if entry.item.name == name { count = count.saturating_add(entry.stock) } } }
+    count
+}
+
+/// StoreHasItemCore
+pub fn World.bag_has(world: World, bag: gemrb.strings.ResRef, name: gemrb.strings.ResRef) -> bool needs { std.Log, gemrb.res.Resources } {
+    let has = false
+    let _ = world.look_into(bag) { shop => has = shop.find_entry(name).is_some() }
+    has
+}
+
+/// StoreGetItemCore: `count` pieces of a pile, or one item.
+pub fn World.take_from_bag(
+    mut world: World, bag: gemrb.strings.ResRef, name: gemrb.strings.ResRef, count: u32,
+) -> Option<InventoryItem> needs { std.Log, gemrb.res.Resources } {
+    if !world.opens(bag) { return .None }
+    let .Some(shop) = world.shops.get_view(bag) else { return .None }
+    let .Some(index) = shop.find_entry(name) else { return .None }
+    let .Some(item) = world.piece_of(shop, index) else { return .None }
+    let entry = shop.store.items[index]
+    let is_endless = entry.supply == ENDLESS
+    let is_pile = item.max_stack != 0
+    // the entry can have several piles
+    let all = entry.stock.to_u64() * (if is_pile { std.num.max(item.count(), 1).to_u64() } else { 1 })
+    let wanted: u64 = if is_pile { std.num.clamp(count, 1, MOST_PIECES).to_u64() } else { 1 }
+    let given = if is_endless { wanted } else { std.num.min(wanted, all) }
+    if given == 0 { return .None }
+    if is_pile { item.item.usages[0] = given.to_u16() }
+    if !is_endless {
+        let _ = world.shops.modify(bag) { mut s =>
+            if given == all { s.remove_entry(index) } else {
+                s.store.items[index].stock = std.num.min(all - given, std.u32.MAX.to_u64()).to_u32()
+                // what is left are single pieces
+                if is_pile { s.store.items[index].item.usages[0] = 1 }
+            }
+        }
+    }
+    .Some(item)
+}

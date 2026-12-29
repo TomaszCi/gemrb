@@ -1,0 +1,408 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace gemrb.world
+
+priv fn plain_item(name: str, count: u16 = 1) -> InventoryItem {
+    InventoryItem { item: gemrb.formats.CarriedItem { name: resource(name), usages: [count, 0, 0] } }
+}
+
+priv fn draw_plain_item(mut inputs: gemrb.testkit.Inputs) -> InventoryItem {
+    let name = if inputs.pick(0, 2) == 1 { "FIST" } else { "RUBY" }
+    plain_item(name, inputs.pick(1, 3).to_u16())
+}
+
+fn icon_count(container: Container) -> u64 { [name for name in container.ground_icons if !name.is_empty()].len() }
+
+/// All steps of WorldVectors.h with a chest and the piles.
+priv fn chest_steps(mut world: World, area: AreaId, game: str, seed: u64) needs { std.Log, Creatures, GuiRules, Effects, std.sys.Fs, std.test.Asserts, gemrb.res.Resources } fails {
+    std.sys.IoError
+    std.Malformed
+    NotFound
+} {
+    world.rules.colors = gemrb.formats.Colors.new()
+    world.control.feedback = 0xffff
+    // the pile of the file
+    assert world.areas[0].containers.len() == 1
+    assert [item_text(entry) for entry in world.areas[0].containers[0].inventory.slots] == ["RUBY*1/0/0:2ca1:0:1:5"]
+    let base = world.next_id + 1 - (if game == "demo" { 15 } else { 12 })
+    let inputs = gemrb.testkit.Inputs.new(seed)
+    let chest = world.add_container(area, variable("chest"))?
+    world.areas[0].containers[1].kind = 2
+    world.areas[0].containers[1].trap.outline = box_outline(580, 880, 40, 40)
+    world.areas[0].containers[1].core.box = gemrb.geom.Region.new(580, 880, 40, 40)
+    world.areas[0].containers[1].core.position = at(600, 900)
+    world.areas[0].containers[1].lock_difficulty = [0u16, 40, 80, 100][inputs.pick(0, 3).to_u64()]
+    world.areas[0].containers[1].flags = CONT_LOCKED
+    draw_trap(mut inputs, mut world.areas[0].containers[1].trap, mut world.areas[0].containers[1].core)
+    let actors = three_actors(mut world, area, game)?
+    for id in actors { draw_skills(mut inputs, mut world, id) }
+    let _ = world.take_events()
+    world.rng = gemrb.rng.Rng.new(seed)
+    let before = world.rng.clone()
+    let v = gemrb.testkit.Vectors.new(60)
+    for n in 0..300 {
+        let kind = inputs.pick(0, 9)
+        let who = actors[inputs.pick(0, 2).to_u64()]
+        let answer = "-"
+        match kind {
+            0 | 1 | 2 => {
+                let item = draw_plain_item(mut inputs)
+                let x = inputs.pick(0, 40)
+                world.drop_item(area, at(600 + x, 940 + inputs.pick(0, 40)), item)
+            }
+            3 => {
+                world.add_to_container(chest, draw_plain_item(mut inputs))
+                answer = "2"
+            }
+            4 | 5 => {
+                let place = inputs.pick(0, world.areas[0].containers.len().to_i32() - 1).to_u64()
+                let box = ContainerId { area, id: world.areas[0].containers[place].core.id }
+                let count = world.areas[0].containers[place].inventory.slots.len()
+                if count > 0 {
+                    let slot = inputs.pick(0, count.to_i32() - 1).to_u64()
+                    answer = item_text(world.take_from_container(box, slot, inputs.pick(0, 1).to_u32()))
+                }
+            }
+            6 => world.pick_container_lock(chest, who),
+            7 => world.bash_container(chest, who),
+            8 => {
+                world.detect_trap(.Container(chest), inputs.pick(0, 256), who)
+                world.disarm_trap(.Container(chest), who)
+                let place = (world.areas[0].containers.find_index { box => box.core.id == chest.id }) ?? 0
+                world.areas[0].containers[place].flags |= CONT_LOCKED
+                draw_trap(mut inputs, mut world.areas[0].containers[place].trap, mut world.areas[0].containers[place].core)
+            }
+            _ => {
+                if inputs.pick(0, 3) == 0 { world.gather_piles(area, at(700, 1000)) }
+                answer = "${world.clean_piles(area)}"
+            }
+        }
+        let piles = ""
+        for box in world.areas[0].containers {
+            piles.push("; ${id_text(box.core.id, base)} ${point_text(box.core.position)} ${icon_count(box)}")
+            for entry in box.inventory.slots { piles.push(" ${item_text(entry)}") }
+        }
+        let cursors = ["${world.container_cursor(chest, mode, 7)}" for mode in MODES]
+        let .Some(box) = world.container(chest) else { fail NotFound {} }
+        let state = "${hex_text(box.flags)} ${box.trap.trapped},${box.trap.detected} ${std.text.join(cursors, ",")}"
+        let triggers = triggers_text(world, .Container(chest), base)
+        let drawn = draws(mut before, world.rng)
+        v.line("$n $kind ${id_text(who.id, base)} $answer $state $triggers$piles draws $drawn${events_text(mut world, game)}")
+        world.clear_triggers(.Container(chest))
+    }
+    v.assert_equal("world.txt", "containers in $game")?
+}
+
+test "T588 containers of the games" {
+    provide { std.sys.Host } {
+        gemrb.testkit.world.with_demo_game() { mut _world, files =>
+            provide { gemrb.res.Live(files), std.Log.Null, Effects.Off, GuiRules.Off, Creatures.Files } {
+                let (world, area) = game_world("demo")?
+                chest_steps(mut world, area, "demo", 588)?
+            }
+        }?
+        provide { std.Log.Null } {
+            for (game, seed) in [("bg2", 5880u64), ("pst", 5881), ("iwd2", 5882)] {
+                let files = game_files(game)?
+                provide { gemrb.res.Live(files), Effects.Off, GuiRules.Off, Creatures.Files } {
+                    let (world, area) = game_world(game)?
+                    chest_steps(mut world, area, game, seed)?
+                }
+            }
+        }
+    }
+}
+
+/// A chest at 400,900 in a world without files, with a member of the party.
+priv fn chest_scene(flags: u32, feature: Option<u32> = .None) -> (World, ContainerId, ActorId) fails { NotFound } {
+    let world = World.new(Rules.new(), 588)
+    if feature is .Some(key) { set_feature(mut world, key, true) }
+    world.rules.colors.set("LIGHT_GREY", 0xD7D7BEFF)
+    world.rules.colors.set("GOT_XP", 0xBCEFBCFF)
+    world.control.feedback = 0xffff
+    let area = open_area(mut world)
+    let chest = world.add_container(area, variable("Chest"))?
+    world.areas[0].containers[0].kind = 2
+    world.areas[0].containers[0].flags = flags
+    world.areas[0].containers[0].core.position = at(400, 900)
+    let hero = put_member(mut world, area, at(420, 900))?
+    world.clear_triggers(.Container(chest))
+    let _ = world.take_events()
+    (world, chest, hero)
+}
+
+test "T588 a chest keeps its key" {
+    provide { std.sys.Host, std.Log.Null, Effects.Off, GuiRules.Off } {
+        let files = game_files("bg2")?
+        provide { gemrb.res.Live(files) } {
+            let (world, chest, hero) = chest_scene(CONT_LOCKED)?
+            give_item(mut world, hero, "RUBY")
+            assert !world.unlock_container(chest, hero)
+            world.areas[0].containers[0].trap.key = resource("RUBY")
+            assert world.unlock_container(chest, hero)
+            let .Some(owner) = world.actor(hero) else { fail NotFound {} }
+            assert owner.inventory.slots[0].is_some() && world.areas[0].containers[0].flags == CONT_LOCKED
+            // without the lock nobody asks for a key
+            world.set_container_locked(chest, false)
+            world.areas[0].containers[0].trap.key = resource("FIST")
+            assert world.unlock_container(chest, hero) && world.areas[0].containers[0].flags == 0
+            world.set_container_locked(chest, true)
+            world.set_container_locked(chest, true)
+            assert world.areas[0].containers[0].flags == CONT_LOCKED && world.take_events().is_empty()
+        }
+    }
+}
+
+fn says(move text: MessageText, color: u32, who: ActorId) -> WorldEvent { .Message(Message { text, color, speaker: .Some(.Actor(who)) }) }
+
+test "T588 the texts of the lock of a chest" {
+    let (world, chest, hero) = chest_scene(CONT_LOCKED)?
+    world.areas[0].containers[0].lock_difficulty = 100
+    set_skills(mut world, hero, 200, 0, 10)
+    world.pick_container_lock(chest, hero)
+    assert world.take_events() == [says(.Constant(68), 0xBCEFBCFF, hero)]
+    world.areas[0].containers[0].open_fail = 4711
+    world.pick_container_lock(chest, hero)
+    assert world.take_events() == [says(.Reference(4711), 0xBCEFBCFF, hero)]
+    world.bash_container(chest, hero)
+    assert world.take_events() == [says(.Constant(91), 0xBCEFBCFF, hero)] && world.areas[0].containers[0].flags == CONT_LOCKED
+    // unlike that of a door, this message has the usual color
+    world.areas[0].containers[0].lock_difficulty = 0
+    world.bash_container(chest, hero)
+    assert world.take_events() == [says(.Constant(90), 0xD7D7BEFF, hero)] && world.areas[0].containers[0].flags == 0
+}
+
+priv fn sees(world: World, chest: ContainerId) -> Vec<i32> { [world.container_cursor(chest, mode, 7) for mode in [TargetMode.None, .Attack, .Pick]] }
+
+test "T588 cursors over a chest" {
+    let (world, chest, _) = chest_scene(0)?
+    let gray = (gemrb.ie.IE_CURSOR_STEALTH | gemrb.ie.IE_CURSOR_GRAY).to_i32()
+    assert sees(world, chest) == [2i32, 2, gray]
+    world.areas[0].containers[0].flags = CONT_LOCKED
+    assert sees(world, chest) == [2i32, 2, 26]
+    world.areas[0].containers[0].core.scripts[0] = resource("TRAP")
+    world.areas[0].containers[0].trap.trapped = 1
+    world.areas[0].containers[0].trap.detected = 1
+    // a trap that is as easy as 0 cannot be found
+    assert sees(world, chest) == [2i32, 2, 26]
+    world.areas[0].containers[0].trap.detection = 1
+    assert sees(world, chest) == [2i32, 2, 38]
+    world.areas[0].containers[0].trap.detection = 0
+    set_feature(mut world, gemrb.ie.GFFlags.RULES_3ED, true)
+    assert sees(world, chest) == [2i32, 2, 38]
+    // the bit of BG2 and the one of PST
+    for bit in [32u32, 128] {
+        world.areas[0].containers[0].flags = CONT_LOCKED | bit
+        assert sees(world, chest) == [7i32, 7, 7]
+    }
+}
+
+priv fn chest_triggers(world: World) -> Vec<(u16, u32)> { [(t.id, t.parameter1) for t in world.areas[0].containers[0].core.triggers] }
+
+test "T588 a chest runs its script with and without a trap" {
+    let (world, chest, hero) = chest_scene(0)?
+    assert !world.trigger_trap(.Container(chest), hero.id) && chest_triggers(world).is_empty()
+    world.areas[0].containers[0].core.scripts[0] = resource("TRAP")
+    assert world.trigger_trap(.Container(chest), hero.id) && chest_triggers(world) == [(0x4cu16, hero.id), (0x87, hero.id)]
+    world.clear_triggers(.Container(chest))
+    // its trap stays, unlike that of a door
+    world.areas[0].containers[0].trap.trapped = 1
+    assert world.trigger_trap(.Container(chest), hero.id) && world.areas[0].containers[0].trap.trapped == 1
+    assert chest_triggers(world) == [(0x4cu16, hero.id), (0x87, hero.id)]
+    world.clear_triggers(.Container(chest))
+    world.areas[0].containers[0].flags = 8
+    assert world.trigger_trap(.Container(chest), hero.id) && world.areas[0].containers[0].trap.trapped == 1
+    assert chest_triggers(world) == [(0x55u16, chest.id), (0x4c, hero.id), (0x87, hero.id)]
+}
+
+test "T588 items fall on piles" {
+    provide { std.sys.Host, std.Log.Null } {
+        let files = game_files("bg2")?
+        provide { gemrb.res.Live(files) } {
+            let (world, _, _) = chest_scene(0)?
+            let area = world.areas[0].core.id
+            let map = AreaId { id: area }
+            world.areas[0].containers.clear()
+            world.drop_item(map, at(605, 945), plain_item("RUBY"))
+            // the same tile, then its neighbour
+            world.drop_item(map, at(600, 936), plain_item("FIST"))
+            world.drop_item(map, at(608, 945), plain_item("RUBY"))
+            assert world.areas[0].containers.len() == 2
+            let pile = world.areas[0].containers[0]
+            assert pile.kind == IE_CONTAINER_PILE && pile.core.name == variable("heap_37.78") && pile.core.position == at(600, 942)
+            assert pile.core.box == gemrb.geom.Region.new(592, 936, 16, 12) && pile.trap.outline.is_none()
+            let id = ContainerId { area: map, id: pile.core.id }
+            // it is found again although it is empty
+            let _ = world.take_from_container(id, 0, 0)
+            let _ = world.take_from_container(id, 0, 0)
+            assert world.pile_at(map, at(600, 942)) == .Some(id) && world.areas[0].containers.len() == 2
+            assert world.clean_piles(map) == 1 && world.container(id).is_none()
+        }
+    }
+}
+
+test "T588 pictures of the first three items" {
+    provide { std.sys.Host, std.Log.Null } {
+        let files = game_files("bg2")?
+        provide { gemrb.res.Live(files) } {
+            let (world, chest, _) = chest_scene(0)?
+            let map = chest.area
+            world.add_to_container(chest, plain_item("RUBY"))
+            // only piles lie on the ground
+            assert icon_count(world.areas[0].containers[0]) == 0
+            for _ in 0..4 { world.drop_item(map, at(605, 945), plain_item("RUBY")) }
+            let .Some(pile) = world.pile_at(map, at(605, 945)) else { fail NotFound {} }
+            assert icon_count(world.areas[0].containers[1]) == 3
+            for left in [3u64, 2, 1, 0] {
+                let _ = world.take_from_container(pile, 0, 0)
+                assert icon_count(world.areas[0].containers[1]) == left
+            }
+            // an item without a picture keeps its place
+            world.drop_item(map, at(605, 945), plain_item("FIST"))
+            world.drop_item(map, at(605, 945), plain_item("RUBY"))
+            let .Some(found) = world.container(pile) else { fail NotFound {} }
+            assert found.ground_icons[0].is_empty() && !found.ground_icons[1].is_empty() && found.ground_icons[2].is_empty()
+        }
+    }
+}
+
+test "T588 an item without a file has no picture (D843)" {
+    provide { std.sys.Host, std.Log.Null } {
+        let files = game_files("bg2")?
+        provide { gemrb.res.Live(files) } {
+            let (world, chest, _) = chest_scene(0)?
+            for name in ["RUBY", "RUBY", "NOSUCH"] { world.drop_item(chest.area, at(605, 945), plain_item(name)) }
+            let .Some(pile) = world.pile_at(chest.area, at(605, 945)) else { fail NotFound {} }
+            let lines: Vec<str> = []
+            for taken in [false, true] {
+                if taken { let _ = world.take_from_container(pile, 0, 0) }
+                let .Some(found) = world.container(pile) else { fail NotFound {} }
+                let text = "items"
+                for slot in found.inventory.slots { if slot is .Some(entry) { text.push(" ${res_text(entry.item.name)}") } }
+                text.push(" pictures")
+                for icon in found.ground_icons { text.push(" ${bit(!icon.is_empty())}") }
+                lines.push(text)
+            }
+            assert lines == ["items RUBY RUBY NOSUCH pictures 1 1 0", "items RUBY NOSUCH pictures 1 0 0"]
+            // C++ keeps the picture that the place had before
+            assert gemrb.testkit.section_lines("known_differences_world.txt", "an item without a file on a pile (D843)")? == [
+                lines[0].clone(), "items RUBY NOSUCH pictures 1 1 0",
+            ]
+        }
+    }
+}
+
+test "T588 a part of a stack" {
+    provide { std.sys.Host, std.Log.Null } {
+        let files = game_files("bg2")?
+        provide { gemrb.res.Live(files) } {
+            let (world, chest, _) = chest_scene(0)?
+            let stack = plain_item("RUBY", 5)
+            stack.item.flags = STACKED
+            stack.max_stack = 5
+            world.add_to_container(chest, stack)
+            assert world.areas[0].containers[0].inventory.weight == 5
+            let .Some(part) = world.take_from_container(chest, 0, 2) else { fail NotFound {} }
+            assert part.item.usages[0] == 2 && world.areas[0].containers[0].inventory.weight == 3
+            let .Some(rest) = world.take_from_container(chest, 0, 3) else { fail NotFound {} }
+            assert rest.item.usages[0] == 3 && world.areas[0].containers[0].inventory.slots.is_empty()
+            // what is no stack goes as a whole
+            world.add_to_container(chest, plain_item("RUBY", 5))
+            let .Some(whole) = world.take_from_container(chest, 0, 2) else { fail NotFound {} }
+            assert whole.item.usages[0] == 5
+        }
+    }
+}
+
+// KillSlot of a HEAP only erases the slot
+test "T588 only a part of a stack weighs a container again" {
+    provide { std.sys.Host, std.Log.Null } {
+        let files = game_files("bg2")?
+        provide { gemrb.res.Live(files) } {
+            let (world, chest, _) = chest_scene(0)?
+            let ruby = plain_item("RUBY")
+            ruby.item.flags = ACQUIRED
+            let stack = plain_item("RUBY", 5)
+            stack.item.flags = STACKED
+            stack.max_stack = 5
+            world.add_to_container(chest, stack)
+            world.add_to_container(chest, ruby.clone())
+            assert item_text(world.areas[0].containers[0].inventory.slots[1]) == "RUBY*1/0/0:18:0:1:0"
+            assert world.take_from_container(chest, 0, 2).is_some() && world.areas[0].containers[0].inventory.weight == 4
+            assert item_text(world.areas[0].containers[0].inventory.slots[1]) == "RUBY*1/0/0:8:0:1:0"
+
+            world.add_to_container(chest, ruby)
+            assert world.areas[0].containers[0].inventory.weight == 5
+            assert world.take_from_container(chest, 0, 0).is_some()
+            assert [item_text(entry) for entry in world.areas[0].containers[0].inventory.slots] == ["RUBY*1/0/0:8:0:1:0", "RUBY*1/0/0:18:0:1:0"]
+            assert world.areas[0].containers[0].inventory.weight == 5
+        }
+    }
+}
+
+test "T588 only piles that have been seen come together" {
+    provide { std.sys.Host, std.Log.Null } {
+        let files = game_files("bg2")?
+        provide { gemrb.res.Live(files) } {
+            let (world, chest, _) = chest_scene(0)?
+            let map = chest.area
+            world.add_to_container(chest, plain_item("RUBY"))
+            world.drop_item(map, at(100, 100), plain_item("RUBY"))
+            world.drop_item(map, at(200, 100), plain_item("FIST"))
+            world.drop_item(map, at(900, 800), plain_item("RUBY"))
+            world.areas[0].fill_explored(false)
+            let _ = world.explore_tile(map, at(100, 100), false)
+            let _ = world.explore_tile(map, at(200, 100), false)
+            world.gather_piles(map, at(700, 700))
+            let left = [(point_text(box.core.position), box.inventory.slots.len()) for box in world.areas[0].containers]
+            assert left == [("400,900", 1u64), ("904,798", 1), ("696,702", 2)]
+            let .Some(pile) = world.pile_at(map, at(700, 700)) else { fail NotFound {} }
+            // from the last pile to the first
+            let .Some(found) = world.container(pile) else { fail NotFound {} }
+            assert [item_text(entry) for entry in found.inventory.slots] == ["FIST*1/0/0:8:0:0:0", "RUBY*1/0/0:8:0:1:0"]
+        }
+    }
+}
+
+test "T588 copies of an item come together" {
+    provide { std.sys.Host, std.Log.Null } {
+        for (feature, sorted) in [(false, "RUBY,FIST,RUBY,FIST,RUBY"), (true, "FIST,FIST,RUBY,RUBY,RUBY")] {
+            let files = game_files("bg2")?
+            provide { gemrb.res.Live(files) } {
+                let (world, chest, _) = chest_scene(0)?
+                set_feature(mut world, gemrb.ie.GFFlags.NO_DROP_CAN_MOVE, feature)
+                let map = chest.area
+                for name in ["RUBY", "FIST", "RUBY", "FIST", "RUBY"] { world.drop_item(map, at(700, 700), plain_item(name)) }
+                world.gather_piles(map, at(700, 700))
+                let pile = world.areas[0].containers[1]
+                // an item that cannot be dropped stays where it is
+                assert std.text.join([if entry is .Some(e) { res_text(e.item.name) } else { "-" } for entry in pile.inventory.slots], ",") == sorted
+            }
+        }
+    }
+}
+
+test "T588 containers that are gone" {
+    provide { std.sys.Host, std.Log.Null } {
+        let files = game_files("bg2")?
+        provide { gemrb.res.Live(files), Effects.Off, GuiRules.Off } {
+            let (world, chest, hero) = chest_scene(CONT_LOCKED)?
+            for id in [ContainerId { area: chest.area, id: 1 }, ContainerId { area: AreaId { id: 1 }, id: chest.id }] {
+                world.add_to_container(id, plain_item("RUBY"))
+                assert world.take_from_container(id, 0, 0).is_none() && !world.unlock_container(id, hero)
+                world.pick_container_lock(id, hero)
+                world.bash_container(id, hero)
+                world.set_container_locked(id, false)
+                assert world.container_cursor(id, .None, 7) == 7
+            }
+            assert world.take_from_container(chest, 0, 0).is_none()
+            let nowhere = AreaId { id: 1 }
+            world.drop_item(nowhere, at(1, 1), plain_item("RUBY"))
+            world.gather_piles(nowhere, at(1, 1))
+            assert world.pile_at(nowhere, at(1, 1)).is_none() && world.clean_piles(nowhere) == 0
+            assert world.areas[0].containers.len() == 1 && world.areas[0].containers[0].flags == CONT_LOCKED && world.take_events().is_empty()
+        }
+    }
+}

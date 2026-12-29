@@ -1,0 +1,99 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace gemrb.world
+
+priv service Calls { fn taken() -> Vec<str> }
+
+/// Writes down all calls. `apply_all` and `execute` also change the world, as the real ones do.
+priv layer Recorded: Effects, Scripts, GuiRules, Calls {
+    let calls: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
+    fn apply_all(mut world: World, actor: ActorId) {
+        let known = world.modify_actor(actor) { mut a => a.modified[0] += 1 }
+        calls.with { mut c => c.push("apply_all ${actor.id} $known") }
+    }
+    fn apply(mut _world: World, effects: EffectList, target: ActorId, caster: Option<ScriptableRef>, at: gemrb.geom.Point) {
+        calls.with { mut c => c.push("apply ${effects.effects.len()} ${target.id} $caster ${at.x}.${at.y}") }
+    }
+    fn clean_up(mut _world: World, actor: ActorId) { calls.with { mut c => c.push("clean_up ${actor.id}") } }
+    fn apply_spell(mut _world: World, spell: gemrb.strings.ResRef, target: ActorId, caster: ActorId, level: i32) {
+        calls.with { mut c => c.push("apply_spell ${spell.to_str() ?? "?"} ${target.id} ${caster.id} $level") }
+    }
+    fn add_equipping(mut _world: World, _effects: EffectList, _target: ActorId) {}
+    fn remove_equipping(mut _world: World, _target: ActorId, _slot: i32) -> bool { false }
+    fn undo_spell(mut _world: World, spell: gemrb.strings.ResRef, target: ActorId) {
+        calls.with { mut c => c.push("undo_spell ${spell.to_str() ?? "?"} ${target.id}") }
+    }
+    fn run(mut _world: World, who: ScriptableRef, slot: u64, continuing: bool) -> ScriptResult {
+        calls.with { mut c => c.push("run $who $slot $continuing") }
+        if slot == 7 { .Ended } else { .Stopped }
+    }
+    fn execute(mut world: World, who: ScriptableRef, action: Action) {
+        world.report(.Refresh(action.id.to_u32()))
+        calls.with { mut c => c.push("execute $who ${action.id}") }
+    }
+    fn compile(text: str) -> Option<Action> {
+        calls.with { mut c => c.push("compile $text") }
+        .Some(Action { id: 23 })
+    }
+    fn check(mut _world: World, who: ScriptableRef, trigger: Trigger) -> bool {
+        calls.with { mut c => c.push("check $who ${trigger.id}") }
+        true
+    }
+    fn can_level_up(_world: World, actor: ActorId) -> bool {
+        calls.with { mut c => c.push("can_level_up ${actor.id}") }
+        true
+    }
+    fn apply_feats(mut _world: World, actor: ActorId) { calls.with { mut c => c.push("apply_feats ${actor.id}") } }
+    fn taken() -> Vec<str> { calls.with { mut c => std.mem.take(mut c) } }
+}
+
+/// Calls everything once and gives the answers.
+priv fn call_all(mut world: World, actor: ActorId) -> Vec<bool> needs { Effects, Scripts, GuiRules } {
+    let list = EffectList {}
+    list.add(LiveEffect {})
+    Effects.apply_all(mut world, actor)
+    Effects.apply(mut world, list, actor, .Some(.Game), gemrb.geom.Point.new(3, 4))
+    Effects.clean_up(mut world, actor)
+    let answers: Vec<bool> = [
+        Scripts.run(mut world, .Actor(actor), 0, false) == .Ended, Scripts.run(mut world, .Actor(actor), 7, true) == .Ended,
+    ]
+    let action = Scripts.compile("MoveToPoint([1.2])")
+    answers.push(action.is_some())
+    Scripts.execute(mut world, .Actor(actor), action ?? Action { id: 1 })
+    answers.push(Scripts.check(mut world, .Game, Trigger { id: 0x4A }))
+    answers.push(GuiRules.can_level_up(world, actor))
+    GuiRules.apply_feats(mut world, actor)
+    answers
+}
+
+// The calls of 100 ticks of the demo area follow in stage 13, which has the ticks.
+test "T564 services that are off" {
+    provide { Effects.Off, Scripts.Off, GuiRules.Off } {
+        let world = World.new(Rules.new(), 564)
+        let actor = world.add_actor()
+        assert call_all(mut world, actor) == [false, false, false, false, false]
+        // a script without a matching block hands on what the one before it said
+        assert Scripts.run(mut world, .Actor(actor), 0, false) == .Unmatched && Scripts.run(mut world, .Actor(actor), 0, true) == .Continues
+        let .Some(found) = world.actor(actor) else { fail NotFound {} }
+        assert found.modified[0] == 0 && found.effects.effects.is_empty() && world.take_events().is_empty()
+    }
+}
+
+test "T564 services that record" {
+    provide { Recorded } {
+        let world = World.new(Rules.new(), 564)
+        let actor = world.add_actor()
+        assert call_all(mut world, actor) == [false, true, true, true, true]
+        let who = "${ScriptableRef.Actor(actor)}"
+        let caster = "${Option.Some(ScriptableRef.Game)}"
+        assert Calls.taken() == [
+            "apply_all 10002 true", "apply 1 10002 $caster 3.4", "clean_up 10002", "run $who 0 false", "run $who 7 true", "compile MoveToPoint([1.2])",
+            "execute $who 23", "check ${ScriptableRef.Game} 74", "can_level_up 10002", "apply_feats 10002",
+        ]
+        // what a service changes stays
+        let .Some(found) = world.actor(actor) else { fail NotFound {} }
+        assert found.modified[0] == 1 && world.take_events() == [.Refresh(23)]
+    }
+}

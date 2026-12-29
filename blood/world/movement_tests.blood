@@ -1,0 +1,1364 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace gemrb.world
+
+// The tests with a dot in their names are those of gemrb/tests/core/Test_Movement.cpp.
+
+test "MovementTest.DrawnMapCarriesARealActor" {
+    provide { Scripts.Off } {
+        let live = live_map([
+            "##########",
+            "#........#",
+            "#..2....E#",
+            "#........#",
+            "##########",
+        ])?
+        assert live.actors.len() == 1
+        let id = live.actors[0]
+        let who = live.actor(id)?
+        assert who.modified[gemrb.ie.IE_ANIMATION_ID.to_u64()] == 0xc800 && who.core.area == .Some(live.area)
+        assert who.figure.walk_scale > 0
+        assert who.core.position == live.drawing.actor_position(0)?
+        assert who.party_slot == 1
+
+        live.world.walk_to(id, live.drawing.end_point()?)
+        // the answer comes inside of the call, without a frame
+        assert live.is_in_move(id)?
+        assert live.has_path(id)?
+    }
+}
+
+test "MovementTest.GlyphsDecideSizeAndParty" {
+    let live = live_map([
+            "###################",
+            "#.................#",
+            "#.................#",
+            "#....1......b.....#",
+            "#.................#",
+            "#.................#",
+            "#.................#",
+            "###################",
+        ])?
+    assert live.actors.len() == 2
+    let first = live.actor(live.actors[0])?
+    assert first.motion.circle_size == 1 && first.party_slot == 1
+    let second = live.actor(live.actors[1])?
+    assert second.motion.circle_size == 2 && second.party_slot == 0
+    assert first.core.position == live.drawing.actor_position(0)?
+    assert second.core.position == live.drawing.actor_position(1)?
+    assert live.state_at(live.drawing.actor_position(0)?) > 0
+    assert live.state_at(live.drawing.actor_position(1)?) > 0
+}
+
+test "MovementTest.EveryDrawnSizeHasACreature" {
+    let live = live_map([
+            "###########################",
+            "#.1a.2b.3c.4d.5e.6f.7g.8h.#",
+            "###########################",
+        ])?
+    assert live.actors.len() == 16
+    for i in 0u64..8 {
+        let size = i.to_i32() + 1
+        for index in [i * 2, i * 2 + 1] {
+            assert live.drawing.actor_size(index)? == size
+            assert live.actor(live.actors[index])?.motion.circle_size == size
+        }
+    }
+}
+
+test "MovementTest.WalksToItsDestination" {
+    provide { Scripts.Off } {
+        let live = live_map([
+            "##########",
+            "#........#",
+            "#2......E#",
+            "#........#",
+            "##########",
+        ])?
+        let id = live.actors[0]
+        let goal = live.drawing.end_point()?
+        live.world.walk_to(id, goal)
+        assert live.has_path(id)?
+        let frames = live.walk_until_stopped(id)?
+        assert frames < 200
+        assert frames > 1
+        assert live.place(id)? == goal
+    }
+}
+
+test "MovementTest.StopsShortOfADestinationItDoesNotFitInto" {
+    provide { Scripts.Off } {
+        let live = live_map([
+            "###############",
+            "#.............#",
+            "#.............#",
+            "#...3........E#",
+            "#.............#",
+            "#.............#",
+            "###############",
+        ])?
+        let id = live.actors[0]
+        let start = live.place(id)?
+        let goal = live.drawing.end_point()?
+        assert live.actor(id)?.motion.circle_size == 3
+        // room enough for small actors, but not for this one
+        assert live.terrain()?.blocked_around(goal.to_tile(), 2) & PathMapFlags.PASSABLE != 0
+        assert live.terrain()?.blocked_around(goal.to_tile(), 3) & PathMapFlags.PASSABLE == 0
+
+        live.world.walk_to(id, goal)
+        assert live.has_path(id)?
+        let frames = live.walk_until_stopped(id)?
+        assert frames < 200
+        assert frames > 1
+        assert live.place(id)? != goal
+        assert gemrb.geom.distance(live.place(id)?, goal) < gemrb.geom.distance(start, goal)
+    }
+}
+
+test "MovementTest.LeavesNoStaleFootprintWhereItStarted" {
+    provide { Scripts.Off } {
+        let live = live_map([
+            "##########",
+            "#........#",
+            "#2......E#",
+            "#........#",
+            "##########",
+        ])?
+        let id = live.actors[0]
+        live.world.walk_to(id, live.drawing.end_point()?)
+        assert live.walk_until_stopped(id)? > 1
+        assert live.now()?.difference([
+            "##########",
+            "#......PP#",
+            "#......PP#",
+            "#......PP#",
+            "##########",
+        ]) == .None
+    }
+}
+
+test "MovementTest.WalksAroundABarrierWithoutCrossingIt" {
+    provide { Scripts.Off } {
+        let live = live_map([
+            "###########",
+            "#2...#E...#",
+            "#....#....#",
+            "#....#....#",
+            "#.........#",
+            "###########",
+        ])?
+        let id = live.actors[0]
+        let goal = live.drawing.end_point()?
+        // the barrier lies across the direct line, or this test proves nothing
+        assert live.terrain()?.blocked_on_line(live.place(id)?, goal, false, 0) & (PathMapFlags.SIDEWALL | PathMapFlags.DOOR_IMPASSABLE) != 0
+
+        live.world.walk_to(id, goal)
+        assert live.has_path(id)?
+        let frames = live.walk_until_stopped(id)?
+        assert frames < 200
+        assert frames > 1
+        assert live.place(id)? == goal
+    }
+}
+
+/// find_path never gives a leg into a wall, so the path is made by hand.
+test "MovementTest.StopsAgainstAWallFaceRatherThanWalkingIntoIt" {
+    provide { Scripts.Off } {
+        let live = live_map([
+            "###############",
+            "#.............#",
+            "#....##########",
+            "#1...####...E.#",
+            "#....##########",
+            "#.............#",
+            "###############",
+        ])?
+        let id = live.actors[0]
+        let start = live.place(id)?
+        let goal = live.drawing.end_point()?
+        assert !live.terrain()?.can_walk(start, goal, true, live.actor(id)?.motion.circle_size)
+
+        let request = PathRequest { id: 0, actor: id, area: live.area, source: start, destination: goal }
+        live.world.accept_path(id, FoundPath { request, nodes: [PathNode { point: goal, orientation: gemrb.geom.Orientation.facing(start, goal) }] })
+        assert live.has_path(id)?
+        assert live.is_in_move(id)?
+
+        assert live.walk_until_stopped(id)? < 200
+        assert !live.is_in_move(id)?
+        assert live.place(id)?.x > start.x
+        // on the floor, in front of the wall
+        let under = live.place(id)?.to_tile()
+        assert live.terrain()?.blocked(under) & PathMapFlags.SIDEWALL == 0
+        assert live.terrain()?.blocked(tile_at(under.x + 1, under.y)) & PathMapFlags.SIDEWALL != 0
+    }
+}
+
+/// From each pixel of the tile at the start.
+test "MovementTest.WalksADiagonalThatHugsAStaircaseOfWallFaces" {
+    provide { Scripts.Off } {
+        let live = live_map([
+            "######XX######X............",
+            "#####XX######...........###",
+            "####XX######...........##.#",
+            "###XX######.........E.##...",
+            "##XX######...........##....",
+            "#XX######...........##.....",
+            "XX######...........##......",
+            "X######...........##.......",
+            "######...........##........",
+            "#####...........##.........",
+            "####..........###..........",
+            "##X..........##.........#..",
+            "#X..........##..........##.",
+            "X..........##............##",
+            "XX........##..............#",
+            "X........##................",
+            "X.......##.................",
+            ".......##........###.......",
+            "......##........#XX##......",
+            "....2##........##XXX##.....",
+            "....##........###X#X###....",
+            "....#........####XXX####...",
+            "............####XX#XX####..",
+            "...........###XXX###XX####.",
+            "..........##XXX######XX####",
+        ])?
+        let id = live.actors[0]
+        let home = live.place(id)?
+        let goal = live.drawing.end_point()?
+        let failures: Vec<str> = []
+        for oy in -6i32..6 {
+            for ox in -8i32..8 {
+                let start = gemrb.geom.Point.new(home.x + ox, home.y + oy)
+                live.world.clear_mark_of(id)
+                live.world.clear_path(id)
+                assert live.world.modify_actor(id) { mut a => a.core.position = start }
+
+                live.world.walk_to(id, goal)
+                if !live.has_path(id)? {
+                    failures.push("${show_point(start)}: no path at all")
+                    continue
+                }
+                let frames: u32 = 0
+                while frames < 400 && live.is_in_move(id)? {
+                    live.run_frame()?
+                    frames += 1
+                }
+                let end = live.place(id)?
+                if end != goal { failures.push("${show_point(start)}: stopped at ${show_point(end)} after $frames frames") }
+            }
+        }
+        assert failures == []
+    }
+}
+
+// what the actors do to the numbers of actors on the tiles
+
+const FREE: u8 = 0
+
+test "TraversabilityLiveTest.CacheFollowsTheActorAsItWalks" {
+    provide { Scripts.Off } {
+        let live = live_map([
+            "##########",
+            "#........#",
+            "#2......E#",
+            "#........#",
+            "##########",
+        ])?
+        let id = live.actors[0]
+        let home = live.place(id)?
+        let goal = live.drawing.end_point()?
+        assert live.state_at(home) == BUMPABLE_ACTOR
+        assert live.state_at(goal) == FREE
+
+        live.world.walk_to(id, goal)
+        assert live.is_in_move(id)?
+        assert live.walk_until_stopped(id)? < 200
+        assert live.place(id)? == goal
+        assert live.state_at(home) == FREE
+        assert live.state_at(goal) == BUMPABLE_ACTOR
+    }
+}
+
+test "TraversabilityLiveTest.MovingActorIsMarkedNonTraversable" {
+    provide { Scripts.Off } {
+        let live = live_map([
+            "##########",
+            "#........#",
+            "#2......E#",
+            "#........#",
+            "##########",
+        ])?
+        let id = live.actors[0]
+        assert live.state_at(live.place(id)?) == BUMPABLE_ACTOR
+        live.world.walk_to(id, live.drawing.end_point()?)
+        live.run_frame()?
+        assert live.is_in_move(id)?
+        assert live.state_at(live.place(id)?) >= SOLID_ACTOR
+        live.world.clear_path(id)
+        live.run_frame()?
+        assert live.state_at(live.place(id)?) == BUMPABLE_ACTOR
+    }
+}
+
+test "TraversabilityLiveTest.CacheCountsAndClearsOverlappingActors" {
+    provide { Scripts.Off } {
+        let live = live_map([
+            "#######",
+            "#.....#",
+            "#######",
+        ])?
+        let here = nav(3, 1)
+        let there = nav(5, 1)
+        live.spawn(1, true, here)?
+        let second = live.spawn(1, false, here)?
+        assert live.state_at(here) == 2
+        assert live.world.modify_actor(second) { mut a => a.core.position = there }
+        live.run_frame()?
+        assert live.state_at(here) == BUMPABLE_ACTOR
+        assert live.state_at(there) == BUMPABLE_ACTOR
+    }
+}
+
+test "TraversabilityLiveTest.LiveCachePicksUpAnActorAddedAfterTheCacheSettled" {
+    provide { Scripts.Off } {
+        let live = live_map([
+            "#########",
+            "#1....E.#",
+            "#########",
+        ])?
+        let resident = live.place(live.actors[0])?
+        let summon = live.drawing.end_point()?
+        assert live.state_at(resident) == BUMPABLE_ACTOR
+        assert live.state_at(summon) == FREE
+        live.spawn(1, false, summon)?
+        live.run_frame()?
+        assert live.state_at(summon) == BUMPABLE_ACTOR
+        assert live.state_at(resident) == BUMPABLE_ACTOR
+    }
+}
+
+test "TraversabilityLiveTest.LiveCacheForgetsAnActorRemovedFromTheMap" {
+    provide { Scripts.Off } {
+        let live = live_map([
+            "#########",
+            "#1E.....#",
+            "#########",
+        ])?
+        let resident = live.place(live.actors[0])?
+        let place = live.drawing.end_point()?
+        let guest = live.spawn(1, false, place)?
+        assert live.state_at(place) == BUMPABLE_ACTOR
+        live.world.move_actor(guest, .None)?
+        live.run_frame()?
+        assert live.state_at(place) == FREE
+        assert live.state_at(resident) == BUMPABLE_ACTOR
+    }
+}
+
+/// FindPathOnLive
+fn LiveMap.find_path(live: LiveMap, from: gemrb.geom.Point, to: gemrb.geom.Point, circle_size: i32, flags: u32) -> Vec<PathNode> fails { NotFound } {
+    let search = Search {}
+    search.path(live.now()?, live.world.traversability(live.area), from, to, circle_size: circle_size, flags: flags)
+}
+
+test "TraversabilityLiveTest.LiveCacheRoutesAroundABlockingActor" {
+    provide { Scripts.Off } {
+        let live = live_map([
+            "#############",
+            "#S....b....E#",
+            "#.#########.#",
+            "#...........#",
+            "#############",
+        ])?
+        let from = live.drawing.start_point()?
+        let to = live.drawing.end_point()?
+        let blocker = live.place(live.actors[0])?
+        live.run_frame()?
+        assert live.state_at(blocker) > 0
+
+        let around = live.find_path(from, to, 1, PF_SIGHT | PF_ACTORS_ARE_BLOCKING)?
+        assert !around.is_empty()
+        assert !path_tiles(from, around).contains(blocker.to_tile())
+        // who can be pushed only blocks if actors block
+        let through = live.find_path(from, to, 1, PF_SIGHT)?
+        assert !through.is_empty()
+        assert path_tiles(from, through).contains(blocker.to_tile())
+    }
+}
+
+test "TraversabilityLiveTest.LiveCacheTreatsAMovingActorAsAlwaysBlocking" {
+    provide { Scripts.Off } {
+        let live = live_map([
+            "#############",
+            "#1....2....E#",
+            "#############",
+        ])?
+        let walker = live.actors[0]
+        let blocker = live.actors[1]
+        let to = live.drawing.end_point()?
+        live.world.walk_to(blocker, to)
+        assert live.is_in_move(blocker)?
+        for _ in 0..2 { live.run_frame()? }
+        assert live.actor(blocker)?.is_walking()
+        live.world.walk_to(walker, to)
+        assert !live.is_in_move(walker)?
+    }
+}
+
+test "TraversabilityLiveTest.LiveCacheLetsAnActorIgnoreItsOwnTile" {
+    provide { Scripts.Off } {
+        let live = live_map([
+            "#########",
+            "#...2...#",
+            "#########",
+        ])?
+        let to = nav(7, 1)
+        live.run_frame()?
+        let flags = PF_SIGHT | PF_ACTORS_ARE_BLOCKING
+        assert !live.find_path(nav(4, 1), to, 2, flags)?.is_empty()
+        assert live.find_path(nav(1, 1), to, 2, flags)?.is_empty()
+    }
+}
+
+/// The actor stands on each pixel of its tile in turn, and the answer is always the same.
+fn LiveMap.is_always_over(mut live: LiveMap, id: ActorId, top: gemrb.geom.Point, p: gemrb.geom.Point, wanted: bool) -> bool fails { NotFound } {
+    for oy in 0i32..12 {
+        for ox in 0i32..16 {
+            let _ = live.world.modify_actor(id) { mut a => a.core.position = gemrb.geom.Point.new(top.x + ox, top.y + oy) }
+            if live.actor(id)?.is_over(p) != wanted { return false }
+        }
+    }
+    true
+}
+
+test "TraversabilityLiveTest.IsOverConsistentFromEveryPixelOfItsTiles" {
+    let live = live_map([
+            "XXX",
+            ".1X",
+            "...",
+        ])?
+    let id = live.actors[0]
+    let tile = live.place(id)?.to_tile()
+    let top = tile.origin()
+    for oy in 0i32..12 {
+        for ox in 0i32..16 { assert live.is_always_over(id, top, gemrb.geom.Point.new(top.x + ox, top.y + oy), true)? }
+    }
+    // the 8 points around the tile
+    for oy in 0i32..3 {
+        for ox in 0i32..3 {
+            let p = gemrb.geom.Point.new(top.x + ox * 8 - (if ox == 0 { 1 } else { 0 }), top.y + oy * 6 - (if oy == 0 { 1 } else { 0 }))
+            if p != tile.center() { assert live.is_always_over(id, top, p, false)? }
+        }
+    }
+}
+
+// through a crowd
+
+const HALF_CIRCLES: [[str; 9]; 2] = [[
+    "#############",
+    "#.....E.....#",
+    "#...........#",
+    "#...........#",
+    "#...b.b.b...#",
+    "#...b.2.b...#",
+    "#...........#",
+    "#...........#",
+    "#############",
+], [
+    "#############",
+    "#.....E.....#",
+    "#...........#",
+    "#...........#",
+    "#....aaa....#",
+    "#....a1a....#",
+    "#...........#",
+    "#...........#",
+    "#############",
+]]
+
+struct Bump {
+    live: LiveMap
+    walker: ActorId
+    goal: gemrb.geom.Point
+    crowd: Vec<ActorId> = []
+    home: Vec<gemrb.geom.Point> = []
+    /// Someone of the crowd was away from home while the walker walked.
+    moved: bool = false
+}
+
+/// PcOf and CrowdOf: the walker may push others, and the crowd has this allegiance.
+fn bump_scene(rows: [str], crowd: u64, allegiance: u32) -> Bump needs { std.test.Asserts } fails { BadDrawing, NotFound } {
+    let live = live_map(rows)?
+    let walker: Option<ActorId> = .None
+    let others: Vec<ActorId> = []
+    for id in live.actors.clone() {
+        if live.actor(id)?.party_slot != 0 {
+            walker = .Some(id)
+            continue
+        }
+        live.set_stat(id, gemrb.ie.IE_EA, allegiance)
+        assert live.world.is_valid_target(id, GA_ONLY_BUMPABLE) == (allegiance < gemrb.ie.EA_EVILCUTOFF)
+        others.push(id)
+    }
+    let pc = walker.get()?
+    live.set_stat(pc, gemrb.ie.IE_EA, gemrb.ie.EA_PC)
+    assert live.world.is_valid_target(pc, GA_CAN_BUMP)
+    assert others.len() == crowd
+    let goal = live.drawing.end_point()?
+    let home = [live.place(id)? for id in others]
+    Bump { live, walker: pc, goal, crowd: others, home }
+}
+
+fn Bump.is_home(bump: Bump) -> bool fails { NotFound } {
+    for i in 0..bump.crowd.len() { if bump.live.place(bump.crowd[i])? != bump.home[i] { return false } }
+    true
+}
+
+/// At most 400 frames. True if the walker is at the goal.
+fn Bump.walk(mut bump: Bump) -> bool needs { Scripts, std.test.Asserts } fails { NotFound } {
+    bump.live.world.walk_to(bump.walker, bump.goal)
+    assert bump.live.is_in_move(bump.walker)?
+    let frames: u32 = 0
+    while frames < 400 && bump.live.is_in_move(bump.walker)? {
+        bump.live.run_frame()?
+        if !bump.is_home()? { bump.moved = true }
+        frames += 1
+    }
+    bump.live.place(bump.walker)? == bump.goal
+}
+
+/// At most 400 frames until the crowd is back.
+fn Bump.settles(mut bump: Bump) -> bool needs { Scripts } fails { NotFound } {
+    for _ in 0..400 {
+        bump.live.run_frame()?
+        if bump.is_home()? { return true }
+    }
+    false
+}
+
+test "BumpTest.NoBumpingIfSpaceAvailable" {
+    provide { Scripts.Off } {
+        let bump = bump_scene([
+            "#########",
+            "#1..a..E#",
+            "####.####",
+            "#########",
+        ], 1, gemrb.ie.EA_NEUTRAL)?
+        let arrived = bump.walk()?
+        assert !bump.moved
+        assert arrived
+    }
+}
+
+test "BumpTest.ABumpableCrowdInAChokepointIsBumped" {
+    provide { Scripts.Off } {
+        let bump = bump_scene([
+            "#########",
+            "#1..a..E#",
+            "#########",
+        ], 1, gemrb.ie.EA_NEUTRAL)?
+        let arrived = bump.walk()?
+        assert bump.moved
+        assert arrived
+        assert bump.settles()?
+    }
+}
+
+test "BumpTest.CanBumpSequentialActors" {
+    provide { Scripts.Off } {
+        let bump = bump_scene([
+            "#########",
+            "#1..aa.E#",
+            "#########",
+        ], 2, gemrb.ie.EA_NEUTRAL)?
+        let arrived = bump.walk()?
+        assert bump.moved
+        assert arrived
+        assert bump.settles()?
+    }
+}
+
+test "BumpTest.CantBumpIfNoSpace" {
+    provide { Scripts.Off } {
+        let bump = bump_scene([
+            "#########",
+            "#1..aaaE#",
+            "#########",
+        ], 3, gemrb.ie.EA_NEUTRAL)?
+        let arrived = bump.walk()?
+        assert bump.moved
+        assert !arrived
+    }
+}
+
+/// An expected failure: an actor pushes others only if there is no other way, so the crowd stays where it is.
+test "BumpTest.DISABLED_ABumpableCrowdIsPushedAsideAndComesBack" {
+    provide { Scripts.Off } {
+        for rows in HALF_CIRCLES {
+            let bump = bump_scene(rows, 5, gemrb.ie.EA_NEUTRAL)?
+            assert bump.live.now()?.at(6, 4) & PathMapFlags.ACTOR != 0
+            let arrived = bump.walk()?
+            assert !bump.moved
+            assert arrived
+        }
+    }
+}
+
+test "BumpTest.ASolidCrowdIsWalkedAroundWithoutMoving" {
+    provide { Scripts.Off } {
+        for rows in HALF_CIRCLES {
+            let bump = bump_scene(rows, 5, gemrb.ie.EA_EVILCUTOFF)?
+            assert bump.live.now()?.at(6, 4) & PathMapFlags.ACTOR != 0
+            let size = bump.live.actor(bump.walker)?.motion.circle_size
+            let from = bump.live.place(bump.walker)?
+            assert !bump.live.find_path(from, bump.goal, size, PF_SIGHT | PF_ACTORS_ARE_BLOCKING)?.is_empty()
+            let arrived = bump.walk()?
+            assert !bump.moved
+            assert arrived
+            assert bump.is_home()?
+        }
+    }
+}
+
+// not in Test_Movement.cpp
+
+/// DoStep asks for the party and its familiars, all others for the allegiance.
+test "T586 a charmed actor is marked as an NPC by a step and as a PC by a search" {
+    provide { Scripts.Off } {
+        for (allegiance, in_party, after_step) in [
+            (gemrb.ie.EA_FAMILIAR, false, PathMapFlags.PC), (gemrb.ie.EA_ALLY, false, PathMapFlags.NPC),
+            (gemrb.ie.EA_CHARMED, false, PathMapFlags.NPC), (gemrb.ie.EA_CHARMED, true, PathMapFlags.PC),
+        ] {
+            let live = live_map([
+                "############",
+                "#1........E#",
+                "############",
+                "#.........b#",
+                "############",
+            ])?
+            let id = live.actors[0]
+            live.set_stat(id, gemrb.ie.IE_EA, allegiance)
+            if !in_party {
+                // someone else keeps the area alive
+                assert live.world.modify_actor(live.actors[1]) { mut a => a.party_slot = 1 }
+                assert live.world.modify_actor(id) { mut a => a.party_slot = 0 }
+            }
+            let goal = live.drawing.end_point()?
+            live.world.clear_mark_of(id)
+            live.world.mark_actor(id)
+            assert live.terrain()?.flags(live.place(id)?.to_tile()) & PathMapFlags.ACTOR == PathMapFlags.PC
+
+            live.world.walk_to(id, goal)
+            assert live.place(id)? == nav(1, 1)
+            live.run_frame()?
+            assert live.place(id)? != nav(1, 1)
+            assert live.terrain()?.flags(live.place(id)?.to_tile()) & PathMapFlags.ACTOR == after_step
+
+            // an immediate search clears and paints the mark in the area, a queued one of C++ works on a copy
+            live.world.request_path(PathRequest { id: 0, actor: id, area: live.area, source: live.place(id)?, destination: goal, flags: PF_SIGHT })
+            assert live.terrain()?.flags(live.place(id)?.to_tile()) & PathMapFlags.ACTOR == PathMapFlags.PC
+        }
+    }
+}
+
+/// The actor goes on with its old path while a request waits, so its mark is no longer where it asked.
+test "T586 a queued search only forgets the mark where the actor asked and leaves that of the area" {
+    provide { Scripts.Off } {
+        let live = live_map([
+            "############",
+            "#..........#",
+            "#..........#",
+            "#2........E#",
+            "#..........#",
+            "#.........b#",
+            "############",
+        ], .Queued)?
+        let id = live.actors[0]
+        // a step marks a charmed actor as an NPC, everything else as a PC
+        live.set_stat(id, gemrb.ie.IE_EA, gemrb.ie.EA_CHARMED)
+        assert live.world.modify_actor(live.actors[1]) { mut a => a.party_slot = 1 }
+        assert live.world.modify_actor(id) { mut a => a.party_slot = 0 }
+        live.world.walk_to(id, live.drawing.end_point()?)
+        for _ in 0..4 { live.run_frame()? }
+
+        let asked = live.place(id)?
+        let goal = nav(4, 3)
+        live.world.request_path(PathRequest { id: 0, actor: id, area: live.area, source: asked, destination: goal, flags: PF_SIGHT })
+        live.run_frame()?
+        let here = live.place(id)?
+        assert here.to_tile() != asked.to_tile()
+        assert live.terrain()?.flags(here.to_tile()) & PathMapFlags.ACTOR == PathMapFlags.NPC
+
+        let .Some(found) = live.world.take_path(id) else { fail NotFound {} }
+        let size = live.actor(id)?.motion.circle_size
+        let crowd = live.world.traversability(live.area)
+        let search = Search {}
+        let map = live.now()?
+        map.terrain.paint(asked.to_tile(), size, PathMapFlags.UNMARKED)
+        let in_its_way = search.path(map, crowd, asked, goal, circle_size: size, flags: PF_SIGHT)
+        map.terrain.paint(here.to_tile(), size, PathMapFlags.UNMARKED)
+        let free = search.path(map, crowd, asked, goal, circle_size: size, flags: PF_SIGHT)
+        assert path_line(in_its_way) != path_line(free)
+        assert path_line(found.nodes) == path_line(in_its_way)
+    }
+}
+
+/// The two search maps of a line of the section D830: after ClearSearchMapFor of an immediate and of a queued search.
+priv fn known_marks(name: str) -> (DrawnMap, DrawnMap) needs { std.sys.Fs } fails { BadDrawing, NotFound, std.sys.IoError, std.Malformed } {
+    let lines = gemrb.testkit.section_lines("known_differences_world.txt", "an actor is taken off the search map (D830)")?
+    let start = lines.find_index({ line => line == name }).get()? + 1
+    let first = draw_map(FIELD, false)?
+    // what is right of the lines is a mark that nobody has cleared
+    first.terrain.paint(KNOWN_NEIGHBOURS[(if name.starts_with("above") { 0u64 } else { 1u64 })].to_tile(), 7, PathMapFlags.NPC)
+    let second = DrawnMap { terrain: first.terrain.clone(), ..draw_map(FIELD, false)? }
+    for row in 0u64..29 {
+        let line = lines[start + row].clone()
+        for column in 0u64..25 {
+            let cell = (row + 4) * 40 + column + 8
+            first.terrain.search[cell] = known_cell(line.byte(column))
+            second.terrain.search[cell] = known_cell(line.byte(column + 26))
+        }
+    }
+    (first, second)
+}
+
+priv fn known_cell(glyph: u8) -> u8 { if glyph == 'a' { PathMapFlags.NPC | PathMapFlags.PASSABLE } else { PathMapFlags.PASSABLE } }
+
+/// 40x40 free tiles.
+const FIELD: [str; 40] = [
+    "........................................",
+    "........................................",
+    "........................................",
+    "........................................",
+    "........................................",
+    "........................................",
+    "........................................",
+    "........................................",
+    "........................................",
+    "........................................",
+    "........................................",
+    "........................................",
+    "........................................",
+    "........................................",
+    "........................................",
+    "........................................",
+    "........................................",
+    "........................................",
+    "........................................",
+    "........................................",
+    "........................................",
+    "........................................",
+    "........................................",
+    "........................................",
+    "........................................",
+    "........................................",
+    "........................................",
+    "........................................",
+    "........................................",
+    "........................................",
+    "........................................",
+    "........................................",
+    "........................................",
+    "........................................",
+    "........................................",
+    "........................................",
+    "........................................",
+    "........................................",
+    "........................................",
+    "........................................",
+]
+
+/// 120 pixels above and beside the actor that leaves.
+const KNOWN_NEIGHBOURS: [gemrb.geom.Point; 2] = [gemrb.geom.Point.new(328, 126), gemrb.geom.Point.new(448, 246)]
+
+/// What makes the neighbour of D830 keep its mark or not.
+@derive(Copy, Eq, Show)
+enum Neighbour { Scheduled, Unscheduled, Dead }
+
+/// Blood does in both modes what the immediate search of C++ does, on the left of each line. On the right is the queued one of C++.
+test "T586 a search paints the marks of living and scheduled neighbours within 9 feet again (D830)" {
+    provide { std.sys.Host } {
+        for (name, place, neighbour, goal, differs) in [
+            ("above different", KNOWN_NEIGHBOURS[0], Neighbour.Scheduled, nav(20, 10), true),
+            ("beside equal", KNOWN_NEIGHBOURS[1], Neighbour.Scheduled, nav(24, 14), false),
+            ("beside, not scheduled different", KNOWN_NEIGHBOURS[1], Neighbour.Unscheduled, nav(24, 14), true),
+            // no line of its own, but ClearSearchMapFor leaves out both for the same reason
+            ("beside, not scheduled different", KNOWN_NEIGHBOURS[1], Neighbour.Dead, nav(24, 14), true),
+        ] {
+            let (right, wrong) = known_marks(name)?
+            for mode in [PathMode.Immediate, .Queued] {
+                let live = live_map(FIELD, mode)?
+                let at = gemrb.geom.Point.new(328, 246)
+                let who = live.spawn(7, false, at)?
+                let other = live.spawn(7, false, place)?
+                for id in [who, other] {
+                    live.set_stat(id, gemrb.ie.IE_EA, gemrb.ie.EA_NEUTRAL)
+                    live.world.mark_actor(id)
+                }
+                match neighbour {
+                    .Scheduled => {},
+                    .Unscheduled => { assert live.world.modify_actor(other) { mut a => a.schedule = 0 } },
+                    .Dead => live.set_stat(other, gemrb.ie.IE_STATE_ID, gemrb.ie.STATE_DEAD),
+                }
+                let crowd = live.world.traversability(live.area)
+                let search = Search {}
+                let expected = path_line(search.path(right, crowd, at, goal, circle_size: 7, flags: PF_SIGHT))
+                let other_search = Search {}
+                let of_queued = path_line(other_search.path(wrong, crowd, at, goal, circle_size: 7, flags: PF_SIGHT))
+                assert (expected != of_queued) == differs
+
+                live.world.rng = gemrb.rng.Rng.new(570)
+                live.world.request_path(PathRequest { id: 0, actor: who, area: live.area, source: at, destination: goal, flags: PF_SIGHT })
+                live.world.search_paths(0)
+                let .Some(found) = live.world.take_path(who) else { fail NotFound {} }
+                std.test.assert_eq("$name, $neighbour, ${if mode == .Queued { "queued" } else { "immediate" }}", path_line(found.nodes), expected)
+
+                // and without a search
+                live.world.clear_mark_of(who)
+                assert live.terrain()?.search == right.terrain.search
+            }
+        }
+    }
+}
+
+// A queued search of C++ looks for the neighbours around the end of the path, and does not find this one (D830).
+test "T586 a search for a waypoint paints the marks of the neighbours of the actor again (D830)" {
+    provide { std.sys.Host } {
+        let at = gemrb.geom.Point.new(328, 246)
+        let end = nav(5, 5)
+        let goal = nav(18, 20)
+        let (painted, _) = known_marks("beside equal")?
+        // without the tiles that both marks share
+        let (unpainted, _) = known_marks("beside, not scheduled different")?
+        let known = gemrb.testkit.section_lines("known_differences_world.txt", "a waypoint and a neighbour of the actor (D830)")?
+        assert known.len() == 2
+        for mode in [PathMode.Immediate, .Queued] {
+            let live = live_map(FIELD, mode)?
+            let who = live.spawn(7, false, at)?
+            let other = live.spawn(7, false, KNOWN_NEIGHBOURS[1])?
+            for id in [who, other] {
+                live.set_stat(id, gemrb.ie.IE_EA, gemrb.ie.EA_NEUTRAL)
+                live.world.mark_actor(id)
+            }
+            let crowd = live.world.traversability(live.area)
+            let search = Search {}
+            let expected = path_line(search.path(painted, crowd, end, goal, circle_size: 7, flags: PF_SIGHT))
+            let other_search = Search {}
+            let of_queued = path_line(other_search.path(unpainted, crowd, end, goal, circle_size: 7, flags: PF_SIGHT))
+            assert expected != of_queued
+
+            live.send(who, end)
+            live.world.rng = gemrb.rng.Rng.new(570)
+            live.world.add_waypoint(who, goal)
+            live.world.search_paths(0)
+            if mode == .Queued {
+                let .Some(found) = live.world.take_path(who) else { fail NotFound {} }
+                live.world.accept_path(who, found)
+            }
+            let nodes = live.actor(who)?.motion.path.nodes
+            assert nodes[0].point == end && nodes[0].waypoint
+            std.test.assert_eq(if mode == .Queued { "queued" } else { "immediate" }, path_line(nodes.slice(1, nodes.len())), expected)
+            // the immediate search of C++ finds the same, and its queued one the path without the mark
+            std.test.assert_eq("C++ immediate", known[0], "immediate ${path_line(nodes)}")
+            std.test.assert_eq("C++ queued", known[1], "queued ${path_line(nodes.slice(0, 1))} $of_queued")
+        }
+    }
+}
+
+/// GetFindPathRequestPriority
+test "T586 the party and its familiars search first, then those who fight" {
+    for (allegiance, in_party, enemy, spell_target, aims, panics, priority) in [
+        (gemrb.ie.EA_NEUTRAL, false, 0u32, 0u32, false, false, PathPriority.Normal),
+        (gemrb.ie.EA_ALLY, false, 0, 0, false, false, .Normal),
+        (gemrb.ie.EA_CHARMED, false, 0, 0, false, false, .Normal),
+        (gemrb.ie.EA_FAMILIAR, false, 0, 0, false, false, .Highest),
+        (gemrb.ie.EA_NEUTRAL, true, 0, 0, false, false, .Highest),
+        (gemrb.ie.EA_NEUTRAL, true, 10001, 0, false, false, .Highest),
+        (gemrb.ie.EA_NEUTRAL, false, 10001, 0, false, false, .High),
+        (gemrb.ie.EA_NEUTRAL, false, 0, 10001, false, false, .High),
+        (gemrb.ie.EA_NEUTRAL, false, 0, 0, true, false, .High),
+        (gemrb.ie.EA_NEUTRAL, false, 0, 0, false, true, .High),
+    ] {
+        let live = live_map(["######", "#a..E#", "######"], .Queued)?
+        let id = live.actors[0]
+        live.set_stat(id, gemrb.ie.IE_EA, allegiance)
+        if panics { live.set_stat(id, gemrb.ie.IE_STATE_ID, gemrb.ie.STATE_PANIC) }
+        assert live.world.modify_actor(id) { mut a =>
+            a.party_slot = if in_party { 1 } else { 0 }
+            a.core.last.target = enemy
+            a.core.last.spell_target = spell_target
+            if aims { a.core.last.target_position = nav(4, 1) }
+        }
+        // the fight of the party does not count
+        live.world.game.combat_counter = 150
+        live.world.walk_to(id, live.drawing.end_point()?)
+        assert live.world.paths.waiting.len() == 1
+        assert live.world.paths.waiting[0].priority == priority
+    }
+}
+
+/// SetPosition has the size -1 by default, which is that of a single tile.
+test "T585 a new place needs one free tile, whatever the size is" {
+    let inside = gemrb.geom.Point.new(5 * 16 + 3, 3 * 12 + 2)
+    let blocked = gemrb.geom.Point.new(4 * 16 + 3, 3 * 12 + 2)
+    for size in [0i32, 1, 2, 3, 5, 8] {
+        let live = live_map([
+            "############",
+            "#XXXXXXXXXX#",
+            "#XXXXXXXXXX#",
+            "#XXXX.XXXXX#",
+            "#XXXXXXXXXX#",
+            "#XXXXXXXXXX#",
+            "#..........#",
+            "############",
+        ])?
+        let id = live.spawn(size, false, nav(2, 6))?
+        live.world.set_position(id, inside)
+        assert live.place(id)? == inside
+        // its own mark is not in its way
+        live.world.set_position(id, inside)
+        assert live.place(id)? == inside
+        live.world.set_position(id, blocked)
+        assert live.place(id)? == nav(5, 3)
+
+        live.world.set_position(id, blocked, false)
+        assert live.place(id)? == blocked
+        live.world.set_position(id, inside)
+        live.set_stat(id, gemrb.ie.IE_DONOTJUMP, 1)
+        live.world.set_position(id, blocked)
+        assert live.place(id)? == blocked
+    }
+}
+
+/// AdjustPositionNavmap takes the middle of the tile, also if it finds no other one.
+test "T585 who cannot step aside goes to the middle of its tile" {
+    provide { Scripts.Off } {
+        let live = live_map(["#####", "#1.b#", "#####"])?
+        let walker = live.actors[0]
+        let other = live.actors[1]
+        live.set_stat(other, gemrb.ie.IE_EA, gemrb.ie.EA_NEUTRAL)
+        // the rabbit is neutral in its file, and only those who can be controlled push others aside
+        live.set_stat(walker, gemrb.ie.IE_EA, gemrb.ie.EA_PC)
+        let corner = gemrb.geom.Point.new(3 * 16 + 2, 12 + 2)
+        live.world.set_position(other, corner, false)
+        // the only free tile is that of the other one. The path crosses the blocked ones, as only side walls stop a step
+        let index = live.index()?
+        for x in 1i32..=2 { live.world.areas[index].terrain.set_flags(tile_at(x, 1), PathMapFlags.IMPASSABLE) }
+        assert live.world.modify_actor(walker) { mut a => a.motion.state = .Moving }
+        assert live.world.modify_actor(walker) { mut a =>
+            a.motion.destination = nav(1, 1)
+            a.motion.path = WalkPath { nodes: [PathNode { point: nav(3, 1), orientation: .E }, PathNode { point: nav(1, 1), orientation: .W }] }
+        }
+        for _ in 0..12 { if !live.actor(other)?.motion.bumped { live.run_frame()? } }
+        assert live.actor(other)?.motion.bumped
+        assert live.actor(other)?.motion.old_position == corner
+        assert live.place(other)? == nav(3, 1)
+    }
+}
+
+test "T585 who is held, stopped or cannot move stays" {
+    provide { Scripts.Off } {
+        for (stat, value, stops_time) in [
+            (gemrb.ie.IE_HELD, 1u32, false), (gemrb.ie.IE_CASTERHOLD, 1, false), (gemrb.ie.IE_STATE_ID, 8, false),
+            // STATE_SLEEP is not in STATE_STILL
+            (gemrb.ie.IE_STATE_ID, 1, false), (gemrb.ie.IE_HELD, 0, true),
+        ] {
+            let live = live_map(["############", "#2........E#", "############"])?
+            let id = live.actors[0]
+            live.world.walk_to(id, live.drawing.end_point()?)
+            live.run_frame()?
+            let from = live.place(id)?
+            assert live.is_in_move(id)?
+            live.set_stat(id, stat, value)
+            if stops_time { live.world.game.time_stopper = 7 }
+            for _ in 0..5 { live.run_frame()? }
+            assert live.place(id)? == from && live.is_in_move(id)?
+
+            live.set_stat(id, stat, 0)
+            // the one who stopped the time walks
+            if stops_time { live.world.game.time_stopper = id.id }
+            live.run_frame()?
+            assert live.place(id)? != from
+        }
+    }
+}
+
+/// Gives the actor a path of one node.
+priv fn LiveMap.send(mut live: LiveMap, id: ActorId, goal: gemrb.geom.Point, wanted_distance: u32 = 0) {
+    let _ = live.world.modify_actor(id) { mut a =>
+        a.motion.destination = goal
+        a.motion.path = WalkPath { nodes: [PathNode { point: goal, orientation: .E }] }
+        a.motion.wanted_distance = wanted_distance
+        a.motion.state = .Moving
+        a.core.current.action = .Some(Action { id: 23 })
+    }
+}
+
+test "T585 near its goal an actor gives up only within the distance that was asked for" {
+    for (distance, gives_up) in [(0u32, true), (10, false), (40, true)] {
+        let live = live_map(["..........", "..........", "..2.b.....", "..........", ".........."])?
+        let id = live.actors[0]
+        live.set_stat(live.actors[1], gemrb.ie.IE_EA, gemrb.ie.EA_ENEMY)
+        let goal = gemrb.geom.Point.new(nav(4, 2).x - 4, nav(4, 2).y)
+        live.send(id, goal, distance)
+        let tick: u32 = 0
+        while tick < 40 && live.actor(id)?.motion.backoff == 0 && live.is_in_move(id)? {
+            tick += 1
+            live.world.advance_actor(id, tick)
+        }
+        let left = gemrb.geom.distance(goal, live.place(id)?)
+        assert left > 10 && left <= 32
+        let m = live.actor(id)?.motion
+        assert m.path_abandoned == gives_up && (m.backoff == 0) == gives_up && live.is_in_move(id)? != gives_up
+        // IE_ANI_READY while it waits
+        assert (m.stance == 7) != gives_up
+    }
+}
+
+test "T585 walls stop nobody in a cutscene or a dialog" {
+    for (screen, dialog, stops) in [(0u32, 0u32, true), (SCREEN_CUTSCENE, 0, false), (0, DF_IN_DIALOG, false)] {
+        let live = live_map(["######", "#1.#.#", "######"])?
+        let id = live.actors[0]
+        live.world.control.screen_flags = screen
+        live.world.control.dialog_flags = dialog
+        live.send(id, nav(4, 1))
+        for tick in 1u32..100 { live.world.advance_actor(id, tick) }
+        assert !live.is_in_move(id)? && (live.place(id)? == nav(4, 1)) != stops
+        assert live.place(id)?.x > nav(2, 1).x
+        // an action that tries again would never end
+        assert live.actor(id)?.core.current.action.is_none() == stops
+    }
+}
+
+test "T585 the end of a path shows the reticle again" {
+    for resets in [true, false] {
+        let live = live_map(["######", "#1..E#", "######"])?
+        let id = live.actors[0]
+        live.world.walk_to(id, nav(4, 1), IF_NORETICLE | IF_RUNNING)
+        assert live.actor(id)?.core.flags & IF_NORETICLE != 0
+        live.world.clear_path(id, resets)
+        assert (live.actor(id)?.core.flags & IF_NORETICLE == 0) == resets && live.actor(id)?.core.flags & IF_RUNNING != 0
+        assert (live.actor(id)?.motion.destination == live.place(id)?) == resets
+    }
+}
+
+test "T585 the kinds of an attack" {
+    let live = live_map(["1"])?
+    let id = live.actors[0]
+    // IE_ANI_ATTACK_BACKSLASH, _SLASH and _JAB
+    for (chances, first, second) in [([100u16, 0, 0], 100i64, 100i64), ([0, 100, 0], 0, 100), ([0, 0, 100], 0, 0), ([30, 50, 20], 30, 80)] {
+        assert live.world.modify_actor(id) { mut a => a.motion.attack_moves = chances }
+        for seed in 0u64..40 {
+            live.world.rng = gemrb.rng.Rng.new(seed)
+            let rng = gemrb.rng.Rng.new(seed)
+            let roll = rng.between(0, 99)?
+            live.world.set_stance(id, 0)
+            assert live.actor(id)?.motion.stance == (if roll < first { 12 } else if roll < second { 11 } else { 13 })
+            assert draws(mut rng, live.world.rng) == 0
+        }
+    }
+    // others draw nothing, and a number that is too high is IE_ANI_AWAKE
+    let before = live.world.rng.clone()
+    for (stance, wanted) in [(7u8, 7u8), (18, 18), (19, 1), (255, 1)] {
+        live.world.set_stance(id, stance)
+        assert live.actor(id)?.motion.stance == wanted
+    }
+    assert draws(mut before, live.world.rng) == 0
+}
+
+test "T585 the dead do not stand up" {
+    let live = live_map(["1"])?
+    let id = live.actors[0]
+    // IE_ANI_DIE is 5, and IE_ANI_TWITCH 9
+    for (old, new, flags, wanted) in [
+        (5u8, 1u8, IF_REALLYDIED, 5u8), (9, 1, IF_REALLYDIED, 9), (9, 0, IF_REALLYDIED, 9), (9, 5, IF_REALLYDIED, 9), (5, 9, IF_REALLYDIED, 9),
+        (1, 5, IF_REALLYDIED, 5), (5, 1, 0, 1), (9, 1, 0, 1),
+    ] {
+        assert live.world.modify_actor(id) { mut a =>
+            a.motion.stance = old
+            a.core.flags = flags
+        }
+        live.world.set_stance(id, new)
+        assert live.actor(id)?.motion.stance == wanted
+    }
+}
+
+/// Knows only the action that a random walk asks for.
+priv layer Turning: Scripts {
+    fn run(mut _world: World, _who: ScriptableRef, _slot: u64, _continuing: bool) -> ScriptResult { .Unmatched }
+    fn execute(mut _world: World, _who: ScriptableRef, _action: Action) {}
+    fn compile(text: str) -> Option<Action> { if text == "RandomTurn()" { .Some(Action { id: 300 }) } else { .None } }
+    fn check(mut _world: World, _who: ScriptableRef, _trigger: Trigger) -> bool { false }
+}
+
+/// A protagon in the middle of a field, whose action has these numbers.
+priv fn rambler(seed: u64, int0: i32 = 0) -> LiveMap fails { BadDrawing, NotFound } {
+    let row = ""
+    for _ in 0..40 { row.push(".") }
+    let live = live_map([row.clone() for _ in 0..40], .Immediate, seed)?
+    let id = live.spawn(2, true, nav(20, 20))?
+    let _ = live.world.modify_actor(id) { mut a =>
+        a.core.current.action = .Some(Action { id: 85, int0 })
+        a.core.actions = [Action { id: 63 }]
+        a.motion.home = nav(3, 3)
+    }
+    live
+}
+
+test "T586 a random walk waits where nobody sees it" {
+    provide { Turning } {
+        for seed in 0u64..20 {
+            let live = rambler(seed)?
+            let id = live.actors[0]
+            live.world.control.viewport = gemrb.geom.Region.new(0, 0, 100, 100)
+            let rng = live.world.rng.clone()
+            let wait = rng.between(1, 40)? * 15
+            live.world.random_walk(id, true, false)
+            assert live.actor(id)?.core.wait.to_i64() == wait && !live.is_in_move(id)? && live.actor(id)?.motion.random_walks == 0
+            assert live.actor(id)?.core.current.action.is_some() && live.actor(id)?.core.actions.len() == 1
+            assert draws(mut rng, live.world.rng) == 0
+            // who may not stop walks there too
+            live.world.random_walk(id, false, false)
+            assert live.is_in_move(id)?
+        }
+    }
+}
+
+test "T586 a random walk in view turns around or goes on" {
+    provide { Turning } {
+        let turns: u64 = 0
+        for seed in 0u64..20 {
+            let live = rambler(seed)?
+            let id = live.actors[0]
+            live.world.control.viewport = gemrb.geom.Region.new(0, 0, 640, 480)
+            let rng = live.world.rng.clone()
+            let is_turn = rng.between(0, 1)? != 0
+            live.world.random_walk(id, true, false)
+            let who = live.actor(id)?
+            assert who.is_in_move() != is_turn && who.core.current.action.is_none() == is_turn && who.core.wait == 0
+            if !is_turn { continue }
+            turns += 1
+            // the turn, then the walk again, then what was there before
+            assert [(action.id, action.int0) for action in who.core.actions] == [(300u16, 3i32), (85, 0), (63, 0)]
+            assert who.motion.random_walks == 0
+        }
+        assert turns > 0 && turns < 20
+    }
+}
+
+test "T586 random walks that are counted" {
+    provide { Turning } {
+        for (count, walks) in [(1i32, 1u64), (3, 3), (0, 8)] {
+            let live = rambler(586, count)?
+            let id = live.actors[0]
+            let done: u64 = 0
+            while done < 8 {
+                live.world.random_walk(id, false, false)
+                if !live.is_in_move(id)? { break }
+                done += 1
+                live.world.clear_path(id)
+            }
+            assert done == walks && live.actor(id)?.motion.random_walks.to_u64() == walks
+            assert live.actor(id)?.core.current.action.is_none() == (count != 0)
+        }
+    }
+}
+
+test "T586 the way home after ten random walks" {
+    provide { Turning } {
+        let live = rambler(586)?
+        let id = live.actors[0]
+        for walk in 1i32..=11 {
+            assert live.world.modify_actor(id) { mut a => a.core.flags &= ~IF_RUNNING }
+            live.world.random_walk(id, false, true)
+            let who = live.actor(id)?
+            let goes_home = walk == 11
+            assert who.is_in_move() && (who.motion.destination == nav(3, 3)) == goes_home
+            assert who.motion.random_walks == (if goes_home { 0 } else { walk })
+            // C++ goes home before it looks at the flag
+            assert (who.core.flags & IF_RUNNING == 0) == goes_home
+            live.world.clear_path(id)
+        }
+    }
+}
+
+/// ResetCommentTime
+test "T586 a walk without the option for bored comments also resets the time of the party" {
+    for (timeout, next_bored, rolls, sides, delay) in [
+        (Option<i32>.None, 77i32, 5i32, 1000i64, 1500i64), (.Some(100), 77, 5, 1000, 50), (.Some(0), 0, 10, 500, 150),
+    ] {
+        let live = live_map(["######", "#a..E#", "######"], .Queued)?
+        let id = live.actors[0]
+        if timeout is .Some(ticks) { live.world.control.options.insert("Bored Timeout", ticks) }
+        live.world.game.time = 1000
+        live.world.game.next_bored = 77
+        // who cannot walk does not reset anything
+        assert live.world.modify_actor(id) { mut a => a.figure.walk_scale = 0 }
+        live.world.walk_to(id, live.drawing.end_point()?)
+        assert live.world.game.next_bored == 77
+
+        live.set_speed(id)
+        let rng = live.world.rng.clone()
+        let time = 1000 + delay
+        for _ in 0..rolls { time += rng.between(1, sides)? }
+        live.world.walk_to(id, live.drawing.end_point()?)
+        assert live.world.game.next_bored == next_bored
+        assert live.actor(id)?.timers.next_comment.to_i64() == time
+    }
+}
+
+/// An order while the answer to the last one is on its way, or two frames after it began, is ignored.
+test "T586 orders that come too early" {
+    provide { Scripts.Off } {
+        let live = live_map([
+            "############",
+            "#2........E#",
+            "############",
+        ], .Queued)?
+        let id = live.actors[0]
+        live.world.walk_to(id, nav(9, 1))
+        live.world.walk_to(id, nav(5, 1))
+        assert live.actor(id)?.motion.destination == nav(9, 1)
+        assert live.actor(id)?.motion.state == .FindPathScheduled
+        assert live.world.paths.waiting.len() == 1
+        live.run_frame()?
+        assert live.actor(id)?.motion.state == .FindPathScheduled
+        // the walks tell in which frame the answer comes
+        for _ in 0..3 { if live.actor(id)?.motion.state == .FindPathScheduled { live.run_frame()? } }
+        assert live.actor(id)?.motion.state == .Moving
+        live.world.walk_to(id, nav(5, 1))
+        assert live.actor(id)?.motion.destination == nav(5, 1)
+        live.world.clear_path(id)
+        assert !live.is_in_move(id)? && !live.has_path(id)? && live.world.paths.waiting.is_empty()
+    }
+}
+
+/// RandomNumValue of GameScript::Update: a script that is there costs a random number, whether a block matches or not.
+priv layer DrawingScripts: Scripts {
+    fn run(mut world: World, _who: ScriptableRef, _slot: u64, continuing: bool) -> ScriptResult {
+        let _ = world.rng.next()
+        if continuing { .Continues } else { .Unmatched }
+    }
+    fn execute(mut world: World, who: ScriptableRef, _action: Action) { world.release_action(who) }
+    fn compile(_text: str) -> Option<Action> { .None }
+    fn check(mut _world: World, _who: ScriptableRef, _trigger: Trigger) -> bool { false }
+}
+
+fn state_number(state: MovementState) -> u32 {
+    match state { .NoMovement => 0, .FindPathScheduled => 1, .PathSearchFailed => 2, .Moving => 3 }
+}
+
+fn actor_number(id: ActorId) -> str { "#${id.id - 10000}" }
+
+/// Walks of WorldVectors.h.
+priv fn walks(mode: PathMode) -> gemrb.testkit.Vectors needs { Scripts } fails { BadDrawing, NotFound } {
+    let live = live_map(["."], mode)?
+    // the first map has the first number after the game
+    live.world.next_id = 10001
+    // the start of the game of the demo, until the first frame sets it
+    live.world.game.time = 36000
+    let lines = gemrb.testkit.Vectors.new(200)
+    let inputs = gemrb.testkit.Inputs.new(586)
+    for n in 0u64..8 {
+        let width = inputs.pick(5, 10) * 4
+        let height = inputs.pick(16, 40)
+        let rows: Vec<str> = []
+        for _ in 0..height {
+            let row = ""
+            for _ in 0..width {
+                let kind = inputs.pick(0, 199)
+                row.push(if kind < 10 { "#" } else if kind < 14 { "X" } else if kind < 17 { "D" } else if kind < 19 { "T" } else { "." })
+            }
+            rows.push(row)
+        }
+        live.redraw(rows)?
+        lines.line("map $n ${width}x$height")
+        for row in rows { lines.line(row) }
+        for _ in 0..inputs.pick(3, 12) {
+            let x = inputs.pick(0, width - 1)
+            let y = inputs.pick(0, height - 1)
+            let size = inputs.pick(1, 8)
+            if size > 2 { if inputs.pick(0, 1) != 0 { size = size % 2 + 1 } }
+            let pc = inputs.pick(0, 1)
+            let rate = inputs.pick(3, 12)
+            let fixed: u32 = if inputs.pick(0, 7) == 0 { 2 } else { 0 }
+            let id = live.spawn(size, pc != 0, nav(x, y))?
+            live.set_stat(id, gemrb.ie.IE_MOVEMENTRATE, rate.to_u32())
+            live.set_stat(id, gemrb.ie.IE_DONOTJUMP, fixed)
+            lines.line("actor ${actor_number(id)} size $size pc $pc speed $rate jump $fixed ${show_point(live.place(id)?)}")
+        }
+        live.world.rng = gemrb.rng.Rng.new(586 + n)
+        // what loading the rabbit and the protagon from their files draws in C++
+        for id in live.actors {
+            let draws: i32 = if live.actor(id)?.motion.circle_size == 1 { 6 } else { 9 }
+            for _ in 0..draws { let _ = live.world.rng.next() }
+        }
+        let counted = live.world.rng.clone()
+        for tick in 0..600 {
+            if inputs.pick(0, 11) == 0 {
+                let id = live.actors[inputs.pick(0, live.actors.len().to_i32() - 1).to_u64()]
+                let kind = inputs.pick(0, 7)
+                let x = inputs.pick(0, width * 16 - 1)
+                let place = gemrb.geom.Point.new(x, inputs.pick(0, height * 12 - 1))
+                let number = inputs.pick(0, 40)
+                lines.line("$n $tick order ${actor_number(id)} $kind ${show_point(place)} $number")
+                live.give_order(id, kind, place, number)
+            }
+            // the modal state, which stage 8 brings: a round of traps for the party at the first tick of the engine
+            let found = if n == 0 && tick == 0 { live.searchers()? } else { "" }
+            live.run_frame()?
+            for id in live.actors {
+                let who = live.actor(id)?
+                let m = who.motion
+                lines.line("$n $tick ${actor_number(id)} ${show_point(who.core.position)} ${m.orientation.index()} ${m.stance} ${state_number(m.state)}")
+            }
+            lines.line("$n $tick draws ${count_draws(mut counted, live.world.rng)}$found")
+        }
+    }
+    lines
+}
+
+/// The spell of the modal state on each member of the party, from top to bottom.
+priv fn LiveMap.searchers(live: LiveMap) -> str fails { NotFound } {
+    let party: Vec<(i32, ActorId)> = []
+    for id in live.actors { if live.actor(id)?.party_slot != 0 { party.push((live.place(id)?.y, id)) } }
+    party.sort_by_key { entry => entry.0 }
+    let text = ""
+    for entry in party { text.push("${if text.is_empty() { " | " } else { "; " }}spell detect on ${actor_number(entry.1)} by ${actor_number(entry.1)} level 0") }
+    text
+}
+
+priv fn LiveMap.give_order(mut live: LiveMap, id: ActorId, kind: i32, place: gemrb.geom.Point, number: i32) needs { Scripts } {
+    let turn = gemrb.geom.Orientation.from_index(number % 16)
+    match kind {
+        0 | 1 => live.world.walk_to(id, place),
+        2 => live.world.walk_to(id, place, 0, number.to_u32()),
+        3 => live.world.add_waypoint(id, place),
+        4 => live.world.run_away_from(id, place, number * 3, number % 2 == 0),
+        5 => {
+            let _ = live.world.modify_actor(id) { mut a => a.core.current.action = .Some(Action { id: 85 }) }
+            live.world.random_walk(id, false, number % 2 != 0)
+            let _ = live.world.modify_actor(id) { mut a => a.core.current.action = .None }
+        }
+        6 => live.world.move_line(id, number, turn),
+        // Stop without actions
+        _ => live.world.clear_path(id),
+    }
+}
+
+test "T586 walks with immediate answers" {
+    provide { std.sys.Host, DrawingScripts } {
+        let lines = walks(.Immediate)?
+        lines.assert_equal("world_ticks.txt", "walks immediate")?
+    }
+}
+
+test "T586 walks with answers at the end of the tick" {
+    provide { std.sys.Host, DrawingScripts } {
+        let lines = walks(.Queued)?
+        lines.assert_equal("world_ticks.txt", "walks queued")?
+    }
+}

@@ -1,0 +1,119 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace gemrb.world
+
+// Shared by the tests of doors, containers and regions. The texts and inputs are those of blood/e2e/WorldVectors.h.
+
+/// The area ar0100 in the rules of a game, with all of it explored.
+fn game_world(game: str) -> (World, AreaId) needs { Creatures, GuiRules, Effects, std.Log, gemrb.res.Resources } fails { AreaError, NotFound } {
+    if game == "demo" { return explored_demo(1)? }
+    let world = new_world(1)
+    let area = world.load_area(resource("ar0100"))?
+    leave_empty(mut world, area)
+    world.game.current = .Some(area)
+    for entry in mut world.areas[0].regions { entry.core.scripts = [resource(""); 8] }
+    world.areas[0].fill_explored(true)
+    (world, area)
+}
+
+/// Two protagons of the party and a rabbit who is not in it.
+fn three_actors(mut world: World, area: AreaId, game: str) -> Vec<ActorId> needs { std.Log, Creatures, gemrb.res.Resources, GuiRules, Effects } fails { NotFound } {
+    let actors: Vec<ActorId> = []
+    for i in 0u8..3 {
+        let kind: Creature = if i == 2 { .Rabbit } else { .Protagon }
+        let id = put_creature(mut world, area, kind, at(450 + 50 * i.to_i32(), 1000))?
+        if i < 2 {
+            let _ = world.modify_actor(id) { mut a => a.party_slot = i + 1 }
+            world.game.party.push(id)
+        }
+        actors.push(id)
+    }
+    actors
+}
+
+/// SetSkills of WorldVectors.h
+fn draw_skills(mut inputs: gemrb.testkit.Inputs, mut world: World, id: ActorId) {
+    let locks = (inputs.pick(0, 3) * 50).to_u32()
+    let traps = (inputs.pick(0, 3) * 50).to_u32()
+    let strength = inputs.pick(3, 25).to_u32()
+    set_skills(mut world, id, locks, traps, strength)
+}
+
+fn set_skills(mut world: World, id: ActorId, locks: u32, traps: u32, strength: u32) {
+    let _ = world.modify_actor(id) { mut a =>
+        for (stat, value) in [(gemrb.ie.IE_LOCKPICKING, locks), (gemrb.ie.IE_TRAPS, traps), (gemrb.ie.IE_STR, strength)] {
+            a.base[stat.to_u64()] = value
+            a.modified[stat.to_u64()] = value
+        }
+    }
+}
+
+/// SetTrap of WorldVectors.h
+fn draw_trap(mut inputs: gemrb.testkit.Inputs, mut trap: Trapped, mut core: ScriptCore) {
+    trap.trapped = inputs.pick(0, 1).to_u16()
+    trap.detected = inputs.pick(0, 1).to_u16()
+    trap.detection = inputs.pick(0, 100).to_u16()
+    trap.removal = inputs.pick(0, 100).to_u16()
+    trap.key = resource(if inputs.pick(0, 1) != 0 { "RUBY" } else { "" })
+    core.scripts[0] = resource(if inputs.pick(0, 3) != 0 { "AR0100" } else { "" })
+}
+
+fn give_item(mut world: World, id: ActorId, name: str) {
+    let _ = world.modify_actor(id) { mut a => a.inventory.slots.push(.Some(InventoryItem { item: gemrb.formats.CarriedItem { name: resource(name) } })) }
+}
+
+/// GetSpeakerColor and GetDefaultName of C++: the fifth color of the palette for the major color of the creature, and its name. All games of the vectors have
+/// the palettes of the demo.
+priv fn speaker_text(world: World, id: ActorId) -> (str, str) needs { gemrb.res.Resources, std.test.Asserts } {
+    let .Some(a) = world.actor(id) else { return ("nobody", "nobody") }
+    let found = gemrb.res.Resources.find("pal16", gemrb.res.ResType.Png.format(), true)
+    let .Some(file) = move found else { return ("no palette", "") }
+    defer gemrb.res.Resource.close(move file)
+    let reader = file.reader()
+    let palettes = try { gemrb.image.decode_png(reader.read(reader.size())?)? } catch {
+        gemrb.image.BadImage {} => return ("bad palette", "")
+        gemrb.streams.OutOfBounds {} => return ("short palette", "")
+    }
+    let color = palettes.pixel(at(4, (a.base[gemrb.ie.IE_MAJOR_COLOR.to_u64()] & 0xff).to_i32()))
+    // C++ makes darker ones gray, which none of these is
+    assert color.r.to_u32() + color.g.to_u32() + color.b.to_u32() >= 75
+    let number = (color.r.to_u64() << 24) | (color.g.to_u64() << 16) | (color.b.to_u64() << 8) | 0xff
+    let name = if a.talk_count == 0 { shown_name(a.short_name, a.short_name_ref) } else { shown_name(a.long_name, a.long_name_ref) }
+    (gemrb.testkit.hex64(number)[8..].upper(), name)
+}
+
+priv fn volume(game: str, channel: str) -> u32 { if game == "demo" && channel == "ACTIONS" { 65 } else { 100 } }
+
+/// Events of WorldVectors.h, which are taken: a sound shows the volume of its channel, and the bits to draw again come last.
+fn events_text(mut world: World, game: str) -> str needs { gemrb.res.Resources, std.test.Asserts } {
+    let parts: Vec<str> = []
+    let bits: u32 = 0
+    for event in world.take_events() {
+        match event {
+            .Refresh(more) => bits |= more,
+            .Sound(sound) => {
+                let place = if sound.place is .Some(p) { " at ${point_text(p)},100" } else { "" }
+                parts.push("sound ${sound.name.to_str() ?? "?"} ${volume(game, sound.channel)}$place")
+            }
+            .DefaultSound(sound) => parts.push("default ${sound.index} ${volume(game, sound.channel)}"),
+            // C++ prints nothing for a text over a head
+            .Message(message) => if message.over_head.is_none() {
+                let text = match message.text {
+                    .Constant(number) => "$$H$number",
+                    .Reference(number) => "$$number",
+                    .Text(text) => text.clone(),
+                }
+                let color = gemrb.testkit.hex64(message.color.to_u64())[8..].upper()
+                if message.speaker is .Some(.Actor(id)) {
+                    let (own, name) = speaker_text(world, id)
+                    parts.push("markup [color=$own]$name - [/color][p][color=$color]$text[/color][/p]")
+                } else { parts.push("say $color $text") }
+            }
+            _ => parts.push("another event"),
+        }
+    }
+    if bits != 0 { parts.push("flags ${hex_text(bits)}") }
+    if parts.is_empty() { "" } else { " | ${std.text.join(parts, "; ")}" }
+}
