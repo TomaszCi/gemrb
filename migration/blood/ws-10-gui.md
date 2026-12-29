@@ -1,6 +1,6 @@
 # WS-10 GUI
 
-**Depends on:** WS-09, WS-06 (CHU) · **Unblocks:** 15, 16
+**Depends on:** WS-09, WS-06 (CHU) · **Unblocks:** 15 (its spike comes right after this), 16
 
 ## Scope
 
@@ -20,7 +20,7 @@
 - Immediate-mode style: each frame is drawn from GUI state; GemRB's retained `Window`/`Control` objects become plain data
   (`WindowState`, `ControlState`) owned by `Gui`.
 - Callbacks (`Control::SetAction`, script callbacks) become `Msg` variants:
-  `Msg.Control { window, control, event }`. WS-15 handles them.
+  `Msg.Control { window, control, event }`. WS-15 handles them, first with Python callables, later in Blood.
 - CHU controls: drawn from BAM/MOS sprites at CHU rects.
   Engine-own windows (Console, GemRB options): open, `ui.kit` needs `ui` as the host.
 - Fonts: BAM bitmap fonts drawn by the GemRB text system on a `Surface`;

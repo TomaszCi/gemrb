@@ -3,6 +3,7 @@
 ## Goals
 
 - One Blood workspace that builds the whole engine, with no C++ and no Python.
+  Python GUI scripts on the Blood engine are a temporary stage on the way there.
 - `ui` (Blood's native GPU UI package) was to replace SDL for windows, rendering,
   input and GUI. WS-09 uses SDL2 instead, see [below](#deviation-sdl2-instead-of-ui).
 - Same game data, same save files, same behavior as the C++ engine, measured by
@@ -25,7 +26,8 @@ bridge (`USE_BLOOD`, package `gemrb.cabi`) was deleted. The core shares raw poin
 could not use it, and its code would be thrown away with the C++ tree.
 
 The C++ code is only the reference. It gives the oracle through files: vectors (`blood_vectors`) and traces
-(`GEMRB_TRACE`). FFI from Blood to third-party C libraries, such as SDL2, OpenAL, libvorbis and iconv, is not a bridge.
+(`GEMRB_TRACE`). FFI from Blood to third-party C libraries, such as SDL2, OpenAL, libvorbis, iconv and
+CPython, is not a bridge.
 
 ### Phase A: leaf modules (waves 0–5)
 
@@ -55,11 +57,15 @@ share raw pointers and globals, so they are ported together:
 During phase B the C++ engine stays shippable. Bug fixes in C++ get mirrored to
 Blood (track in each workstream file).
 
-### Phase C: GUI scripts and cleanup (waves 9–10)
+### Phase C: GUI scripts and cleanup (waves 9–11)
 
-Python is gone in Blood (no CPython embedding planned). GUI scripts are ported to
-Blood modules per game (see [WS-15](ws-15-gui-scripts.md)). Then CMake, the
-C++ tree, the plugin system and Python are removed.
+The user decided this order on 2026-12-29 (see [WS-15](ws-15-gui-scripts.md)):
+
+1. The Blood engine embeds CPython and runs the existing GUI scripts unchanged.
+2. The user decides whether the game works well enough.
+3. Only then the GUI scripts are ported to Blood modules per game, and CPython is removed.
+
+Then CMake, the C++ tree, the plugin system and Python are removed.
 
 ## Mapping C++ concepts to Blood
 
@@ -150,7 +156,8 @@ every later workstream uses them.
 | `ui` on Linux needs Clang 19+, Vulkan, `wgpu-native` v29 in `/usr/local`, Wayland/XCB dev packages | Not needed while WS-09 uses SDL2, which has its `dummy` driver for tests |
 | No `dyn`, no generic trait methods | Enums + services, decided per workstream (see table above) |
 | Second-class closures | GUI and engine callbacks become message enums |
-| Python GUI scripts (42k lines) must be rewritten | Port per game, after the Blood GUI API is stable; keep a script-call trace as oracle |
+| Python GUI scripts (42k lines) must be rewritten | Run them unchanged on the Blood engine first, then port per game; keep a script-call trace as oracle |
+| Scripts call the engine while the engine calls them, but Blood allows one mutable owner of `Engine` | Spike right after WS-10, before the API is ported (see [WS-15](ws-15-gui-scripts.md#calls-from-the-engine-to-scripts)) |
 | Actor/Effect/GameScript behavior is large and under-tested | Differential runs against the C++ engine with recorded inputs |
 | Windows support in Blood is experimental | Linux and macOS first; Windows after parity |
 | License: GemRB is GPL-2.0-or-later, Blood and its packages are MIT | Compatible; keep SPDX headers on ported files (REUSE.toml) |

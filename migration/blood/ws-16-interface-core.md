@@ -1,6 +1,6 @@
 # WS-16 Interface, main loop, game controls
 
-**Depends on:** WS-10, WS-11, WS-13 (and 07, 09) · **Unblocks:** 17
+**Depends on:** WS-10, WS-11, WS-13 (and 07, 09) · **Unblocks:** 15a (gate), 17
 
 ## Scope
 
@@ -22,6 +22,8 @@
 - `HandleFlags` (deferred actions: load game, quit, change window) → `Cmds`.
 - `GameControl`: area viewport input (selection, formation, targeting cursors)
   and drawing; uses the `Surface` of WS-09.
+- The loop calls the Python GUI scripts through `gemrb.python` between updates. Some calls have to happen during
+  an update, see [WS-15](ws-15-gui-scripts.md#calls-from-the-engine-to-scripts). Build it together with 15a.
 - Keep command-line flags and `GemRB.cfg` keys compatible.
 
 ## Tests

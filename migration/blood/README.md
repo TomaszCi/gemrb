@@ -6,6 +6,9 @@ for windowing, rendering and input. This deviates from the first plan, which use
 Blood's `ui` package, and [the user approved it](01-strategy.md#deviation-sdl2-instead-of-ui).
 The use of `ui` stays open until it is tested further.
 
+The Blood engine first runs the existing Python GUI scripts unchanged. They are ported to Blood
+once the user accepts the result (see [WS-15](ws-15-gui-scripts.md)).
+
 Toolchain observed on the dev machine: Blood **v0.0.23** (`~/.blood`). Blood is
 pre-alpha with no backward compatibility before 1.0, so the toolchain is pinned
 (see [WS-00](ws-00-bootstrap.md)).
@@ -48,9 +51,10 @@ pre-alpha with no backward compatibility before 1.0, so the toolchain is pinned
 | [12](ws-12-effects.md) | Effect queue and opcodes (FX, IWD, PST) | 11 | 7 |
 | [13](ws-13-gamescript.md) | GameScript (BCS actions/triggers/objects), dialogs | 11, 12 | 8 |
 | [14](ws-14-savegame.md) | Save/load, writers | 06, 11 | 7 |
-| [15](ws-15-gui-scripts.md) | GUI scripting: Python API → Blood, port GUIScripts per game | 10, 11, 13, 14 | 9 |
+| [15a](ws-15-gui-scripts.md#15a-python-on-the-blood-engine) | GUI scripting: the Python scripts, unchanged, on the Blood engine | 10 (spike), 11, 13, 14, 16 (gate) | 9 |
 | [16](ws-16-interface-core.md) | Interface/main loop, GameControl, map controls, config | 10, 11, 13 | 9 |
-| [17](ws-17-platforms-release.md) | Platforms, packaging, tools, C++ removal | all | 10 |
+| [15b](ws-15-gui-scripts.md#15b-port-of-the-scripts-to-blood) | Port GUIScripts to Blood per game, remove Python | 15a and the user's approval | 10 |
+| [17](ws-17-platforms-release.md) | Platforms, packaging, tools, C++ removal | all | 11 |
 
 ## Dependency graph
 
@@ -78,19 +82,21 @@ graph TD
   WS12 --> WS13
   WS06 --> WS14[14 savegame]
   WS11 --> WS14
-  WS10 --> WS15[15 GUI scripts]
-  WS11 --> WS15
-  WS13 --> WS15
-  WS14 --> WS15
+  WS10 --> WS15a[15a Python GUI scripts]
+  WS11 --> WS15a
+  WS13 --> WS15a
+  WS14 --> WS15a
   WS10 --> WS16[16 interface core]
   WS11 --> WS16
   WS13 --> WS16
-  WS15 --> WS17[17 platforms/release]
+  WS16 --> WS15a
+  WS15a -->|user approves| WS15b[15b GUI scripts in Blood]
+  WS15b --> WS17[17 platforms/release]
   WS16 --> WS17
   WS08 --> WS17
 ```
 
-Critical path: 00 → 01 → 02 → 03 → 04/05 → 06 → 11 → 12 → 13 → 15 → 17.
+Critical path: 00 → 01 → 02 → 03 → 04/05 → 06 → 11 → 12 → 13 → 16 → 15a → 15b → 17.
 Wave 1–5 leaves (parsers, decoders) parallelize well. Waves 6–9 are coupled
 through `Interface`/`Game`/`Map` and need tight coordination (see
 [01-strategy.md](01-strategy.md#phase-b-core-flip)).
