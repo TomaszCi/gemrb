@@ -20,7 +20,7 @@ Most of the time goes into the C++ build, so:
 - In a review loop, one role runs `full` per round. The others read its result and run only
   what they need for their own findings.
 - Break code on purpose only where the round changed it. Try mutants of Blood code with
-  `blood test`.
+  `python3 blood/e2e/mutants.py <list>`, at most 40 per round.
 - To show that a test hangs without the fix, use a limit of a few times its normal duration, and
   a few runs.
 
@@ -48,6 +48,7 @@ Most of the time goes into the C++ build, so:
   ```sh
   python3 blood/ie/generate.py --check         # ie.blood is current, without --check it is written
   python3 blood/e2e/test_generate.py
+  python3 blood/e2e/test_mutants.py
   # after `cmake --build build/cpp --target blood_vectors`
   # with --update it writes them; after a change of the SAV writer first write blood.sav, see T116 in vectors_tests.blood
   python3 blood/e2e/vectors_e2e.py build/cpp/gemrb/blood_vectors

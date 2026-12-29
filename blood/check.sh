@@ -96,8 +96,10 @@ if [ "$mode" != full ]; then
 	exit 0
 fi
 
+# Without link-time optimization: with it, linking blood_vectors took 44 to 60 s after each edit.
+# CMake keeps it in the cache of older build folders, so USE_LTO=OFF is not enough.
 cpp_build() {
-	build cpp -DGEMRB_TRACE=ON || return 1
+	build cpp -DGEMRB_TRACE=ON -DUSE_LTO=OFF -DCMAKE_INTERPROCEDURAL_OPTIMIZATION=OFF || return 1
 	cmake --build "$builds/cpp" --target blood_vectors
 }
 
@@ -111,6 +113,7 @@ echo "== C++ build done"
 
 start guard-slow blood test --guard --tag slow --timeout 600
 start test-generate python3 blood/e2e/test_generate.py
+start test-mutants python3 blood/e2e/test_mutants.py
 start vectors python3 blood/e2e/vectors_e2e.py "$builds/cpp/gemrb/blood_vectors"
 finish
 step xvfb-run -a ctest --test-dir "$builds/cpp" --output-on-failure
