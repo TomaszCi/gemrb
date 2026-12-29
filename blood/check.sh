@@ -6,8 +6,8 @@
 # Runs the checks of the Blood migration, see "Checks" in blood/AGENTS.md:
 #   blood/check.sh          Blood only
 #   blood/check.sh full     and everything that needs the C++ build
-# Steps that do not need each other run at the same time. The build, the copies of the
-# checkout and the logs stay in build/blood-check, so only changed files are compiled again.
+# Steps that do not need each other run at the same time, but the tests use all cores. The build
+# and the logs stay in build/blood-check, so only changed files are compiled again.
 
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -19,6 +19,9 @@ case $mode in
 esac
 
 builds=$PWD/build/blood-check
+
+# without it, `blood test` uses half of the cores
+export BLOOD_JOBS=${BLOOD_JOBS:-$(nproc)}
 
 logs=$builds/logs
 rm -rf "$logs"
@@ -58,49 +61,11 @@ finish() { # waits for all that were started, and shows the logs of those that f
 	[ "$failed" = 0 ] || exit 1
 }
 
-# `blood test` locks its checkout, so tests at the same time need a copy each.
-copy() { # copy <name>: the files of the checkout, with the store of the last run
-	local dir=$builds/copies/$1
-	mkdir -p "$dir"
-	git ls-files -coz --exclude-standard | while IFS= read -r -d '' file; do
-		[ ! -e "$file" ] || printf '%s\0' "$file"
-	done > "$dir.files"
-	tar -cf - --null -T "$dir.files" | tar -xf - -C "$dir" || return 1
-	(cd "$dir" && find blood gemrb/tests gemrb/unhardcoded gemrb/override demo -type f -print0) | while IFS= read -r -d '' file; do
-		[ -e "$file" ] || rm -- "$dir/$file"
-	done
-}
-
-in_copy() { # in_copy <name> <command...>
-	cd "$builds/copies/$1" || return 1
-	shift
-	"$@"
-}
-
-guarded_tests() {
-	local want got rest=() world=() part dir
-	want=$(blood test --list 2> /dev/null | grep -oE 'listed=[0-9]+' | tail -n 1 | cut -d= -f2)
-	[ "${want:-0}" -gt 0 ] || { echo "cannot list the tests" >&2; exit 1; }
-	for part in formats slow world1 world2; do start "copy-$part" copy "$part"; done
-	finish
-	# the tests of blood/streams need the real folders, so what is not in a copy runs here
-	for dir in blood/*/; do
-		case $dir in blood/world/ | blood/formats/) continue ;; esac
-		! compgen -G "${dir}*_tests.blood" > /dev/null || rest+=("${dir%/}")
-	done
-	world=(blood/world/*_tests.blood)
+# one run after the other: runs at the same time share the workers, and all but the first get only one
+all_tests() {
 	# with the guard, T190, T193 and T198 of gemrb.formats take 60 to 90 s, and the default limit is 60 s
-	local options=(--guard --skip-tag slow --timeout 180)
-	start tests-world1 in_copy world1 blood test "${world[@]:0:${#world[@]}/2}" "${options[@]}"
-	start tests-world2 in_copy world2 blood test "${world[@]:${#world[@]}/2}" "${options[@]}"
-	start tests-formats in_copy formats blood test blood/formats "${options[@]}"
-	start tests-rest blood test "${rest[@]}" "${options[@]}"
-	start tests-slow in_copy slow blood test --tag slow
-	finish
-	# no test may be in none of the parts
-	got=$(tail -qn 1 "$logs"/tests-*.log | grep -oE 'passed=[0-9]+' | cut -d= -f2 | paste -sd+)
-	echo "== $((got)) of $want tests passed"
-	[ "$((got))" -eq "$want" ] || { echo "FAILED: a test did not run" >&2; exit 1; }
+	step blood test --guard --skip-tag slow --timeout 180
+	step blood test --tag slow
 }
 
 build() { # build <name> <cmake options...>
@@ -127,7 +92,7 @@ if [ "$mode" != blood ] && command -v ccache > /dev/null; then
 fi
 
 if [ "$mode" != full ]; then
-	guarded_tests
+	all_tests
 	exit 0
 fi
 
@@ -136,16 +101,15 @@ cpp_build() {
 	cmake --build "$builds/cpp" --target blood_vectors
 }
 
-# not in the background with `start`, as guarded_tests waits for all that were started
 nice -n 19 bash -c "$(declare -f build cpp_build); builds='$builds'; cpp_build" > "$logs/build.log" 2>&1 &
 building=$!
 trap 'kill "$building" 2> /dev/null || true' EXIT
-guarded_tests
+all_tests
 wait "$building" || { tail -n 40 "$logs/build.log" >&2; echo "FAILED: the C++ build" >&2; exit 1; }
 trap - EXIT
 echo "== C++ build done"
 
-start guard-slow in_copy slow blood test --guard --tag slow --timeout 600
+start guard-slow blood test --guard --tag slow --timeout 600
 start test-generate python3 blood/e2e/test_generate.py
 start vectors python3 blood/e2e/vectors_e2e.py "$builds/cpp/gemrb/blood_vectors"
 finish
