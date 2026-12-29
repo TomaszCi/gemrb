@@ -68,7 +68,7 @@ without undefined behavior, before the rest of 15a is designed.
 2. **Oracle:** the trace of the C++ engine does not record `GemRB.*` calls yet. Add them (function, arguments, result)
    to `GEMRB_TRACE`, and record sessions of `demo` and, where the game files are available, of the other games.
 3. **API for `demo`:** the functions that `demo` and the shared scripts it imports call, until `demo` is playable.
-4. **API for the other games**, in the order bg2, bg1, iwd, iwd2, pst. A function that is not ported yet raises
+4. **API for the other games**, in the order bg1, bg2, iwd, iwd2, pst. The gate needs only bg1. A function that is not ported yet raises
    a Python error with its name, so that gaps are visible.
 
 ### Gate between 15a and 15b
@@ -78,7 +78,7 @@ script is ported.
 
 - `demo`, automated: start, new game, walk, open inventory and map, save, load and quit, without a Python error.
 - `demo`: `RunTests` of `GUIScripts/demo/Tests.py` passes, and the `GemRB.*` call trace equals the one of the C++ engine.
-- BG2, by hand on a machine with the game files: create a character, enter the first area, talk, fight, level up,
+- BG1, by hand on a machine with the game files: create a character, enter the first area, talk, fight, level up,
   trade, rest, save and load.
 - `git diff` shows no change in `gemrb/GUIScripts` since the start of 15a.
 - Known faults are listed, and none of them loses data or blocks progress in the game.
@@ -104,7 +104,7 @@ The other games do not block the gate. Each one has to run with Python before it
 1. `demo` scripts end to end (smallest, testable headless).
 2. Shared scripts by area: start/load/save, options, inventory, records/char
    sheet, spellbooks, journal/map, stores/containers, level-up, char-gen.
-3. Per game: bg2 → bg1 → iwd → iwd2 → pst (pst and iwd2 diverge most).
+3. Per game: bg1 → bg2 → iwd → iwd2 → pst (pst and iwd2 diverge most).
 4. When the last game has switched: delete `gemrb.python` and its CPython dependency. WS-17 deletes `gemrb/GUIScripts`
    with the C++ tree, which needs it until then.
 
