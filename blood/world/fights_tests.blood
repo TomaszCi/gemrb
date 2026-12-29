@@ -1,0 +1,883 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace gemrb.world
+
+// Runs the fights that the sections of blood/e2e/WorldVectorsCombat.h describe. That file explains the words and the steps of their lines, and the functions
+// here have the names of those there. Used by the tests of combat, attacks, damage and death.
+
+/// Like Noted, but each effect is an event with the one who causes it, as in ApplyEffect. Attacks and deaths never apply a whole list (AddAllEffects).
+layer Struck: Effects, GuiRules, Notes {
+    let notes: std.sync.Mutex<Vec<(u64, str, Option<ActorId>)>> = std.sync.Mutex.new([])
+    fn apply_all(mut _world: World, _actor: ActorId) {}
+    fn apply(mut world: World, effects: EffectList, target: ActorId, caster: Option<ScriptableRef>, _at: gemrb.geom.Point) {
+        let by = if caster is .Some(who) { if world.core(who) is .Some(core) { id_text(core.id) } else { "gone" } } else { "-" }
+        for one in effects.effects {
+            let text = effects_text(EffectList { effects: [one.clone()] })
+            notes.with { mut n => n.push((world.events.len(), "effect on ${id_text(target.id)} by $by $text", .Some(target))) }
+        }
+    }
+    fn clean_up(mut _world: World, _actor: ActorId) {}
+    fn apply_spell(mut world: World, spell: gemrb.strings.ResRef, target: ActorId, caster: ActorId, level: i32) {
+        let name = if spell == resource(EMPTY_SPELL) { "*" } else { res_text(spell) }
+        let text = "spell $name on ${id_text(target.id)} by ${id_text(caster.id)} level $level"
+        notes.with { mut n => n.push((world.events.len(), text, .Some(target))) }
+    }
+    fn add_equipping(mut world: World, effects: EffectList, target: ActorId) {
+        if effects.effects.is_empty() { return }
+        notes.with { mut n => n.push((world.events.len(), "effects on ${id_text(target.id)} ${effects_text(effects)}", .Some(target))) }
+    }
+    fn remove_equipping(mut world: World, target: ActorId, slot: i32) -> bool {
+        notes.with { mut n => n.push((world.events.len(), "effects off slot ${to_bits(slot)}", .Some(target))) }
+        false
+    }
+    fn undo_spell(mut _world: World, _spell: gemrb.strings.ResRef, _target: ActorId) {}
+    fn can_level_up(world: World, actor: ActorId) -> bool {
+        let slot = if world.actor(actor) is .Some(a) { a.party_slot } else { 0 }
+        notes.with { mut n => n.push((world.events.len(), "gui LUCommon.CanLevelUp($slot)", .None)) }
+        false
+    }
+    fn apply_feats(mut world: World, actor: ActorId) {
+        notes.with { mut n => n.push((world.events.len(), "gui LUCommon.ApplyFeats(${id_text(actor.id)})", .None)) }
+    }
+    fn written() -> Vec<(u64, str, Option<ActorId>)> { notes.with { mut n => std.mem.take(mut n) } }
+}
+
+/// What the process that wrote the vectors had, and the folders of the games do not: copies of four spells (see WorldVectors in WorldVectors.h), and FIST in all games.
+/// Its first game had no fistweap.2da, and GetFist never looks again.
+const PROCESS_FILES: str = "gemrb/tests/resources/combat/blood"
+
+/// Files without the table `missing`.
+layer Without(manager: view gemrb.res.Manager, missing: str): gemrb.res.Resources needs { std.Log, std.sys.Fs } {
+    fn has(name: str, format: gemrb.res.Format, silent: bool) -> bool { name.lower() != missing && manager.has(name, format, silent) }
+    fn find(name: str, format: gemrb.res.Format, silent: bool) -> Option<gemrb.res.Resource> {
+        if name.lower() == missing { .None } else { manager.find(name, format, silent) }
+    }
+}
+
+/// The folders of CombatFiles before those of the game.
+priv fn fight_files(game: str, folder: str) -> gemrb.res.Manager needs { std.Log, std.sys.Fs } fails { std.sys.IoError } {
+    let combat = "gemrb/tests/resources/combat"
+    game_files(game, if folder == "-" { "" } else { "$combat/$folder" }, combat, PROCESS_FILES)?
+}
+
+/// `vector_world` with the options of defaults.ini that a fight asks for. The engine of the vectors has them in all games.
+priv fn fight_world() -> World needs { Creatures, GuiRules, Effects, std.Log, gemrb.res.Resources } fails { AreaError, NotFound } {
+    let world = vector_world(1)?
+    for (name, value) in [("Auto Pause Center", 1i32), ("Bored Timeout", 0), ("Selection Sounds Frequency", 2)] { world.control.options.insert(name.clone(), value) }
+    world
+}
+
+/// Compares all lines with a section that has only hashes after the first `head` ones, and proves that another end is noticed.
+priv fn check_lines(lines: [str], head: u64, section: str) needs { std.sys.Fs, std.test.Asserts } fails { std.sys.IoError, std.Malformed, NotFound } {
+    let all = gemrb.testkit.Vectors.new(head)
+    for line in lines { all.line(line) }
+    all.assert_equal("world.txt", section)?
+    let last = lines.len() - 1
+    assert last >= head
+    let other = gemrb.testkit.Vectors.new(head)
+    for i in 0..last { other.line(lines[i]) }
+    other.line("${lines[last]} ")
+    assert (other.difference("world.txt", section)? ?? "").contains("C++ has #${lines.len()} ")
+}
+
+/// The lines of a fight that C++ may write over a head, where the vectors do not see them. Tests of their own look at them.
+const OVER_HEADS: [u32; 3] = [gemrb.ie.HCStrings.WeaponIneffective, gemrb.ie.HCStrings.CriticalHit, gemrb.ie.HCStrings.CriticalMiss]
+
+/// Events of WorldVectors.h with the lines, sounds and windows of a fight. A pause shows in the facts of the game, and C++ writes nothing for the viewport and for
+/// a text over a head.
+priv fn fight_events_text(mut world: World) -> str needs { Notes, gemrb.res.Resources, std.test.Asserts } {
+    let notes = Notes.written()
+    let events = world.take_events()
+    let parts: Vec<str> = []
+    let refreshed: u32 = 0
+    let next: u64 = 0
+    for i in 0..events.len() {
+        while next < notes.len() && notes[next].0 <= i {
+            parts.push(notes[next].1.clone())
+            next += 1
+        }
+        match events[i] {
+            .Refresh(bits) => refreshed |= bits,
+            .Pause(_) | .Viewport(_) => {}
+            .Message(message) => if message.over_head.is_none() { parts.push(fight_message_text(world, message)) } else {
+                assert message.text is .Constant(number) && OVER_HEADS.any { known => known == number }
+            }
+            .Sound(sound) => if !sound.name.is_empty() {
+                parts.push("sound ${res_text(sound.name)} 100${if sound.place is .Some(p) { " at ${point_text(p)},0" } else { "" }}")
+            }
+            .Window(.Death) => parts.push("gui GUIWORLD.DeathWindowPlot()"),
+            _ => parts.push(event_text(world, events[i])),
+        }
+    }
+    while next < notes.len() {
+        parts.push(notes[next].1.clone())
+        next += 1
+    }
+    if refreshed != 0 { parts.push("flags ${hex_text(refreshed)}") }
+    parts = with_missing_cures(world, parts)
+    let shown: Vec<str> = []
+    let first: u64 = 0
+    while first < parts.len() {
+        let end = first + 1
+        while end < parts.len() && parts[end] == parts[first] { end += 1 }
+        shown.push(if end - first > 1 { "${parts[first]} *${end - first}" } else { parts[first].clone() })
+        first = end
+    }
+    if shown.is_empty() { "" } else { " | ${std.text.join(shown, "; ")}" }
+}
+
+/// Two of the cures of a death are not in effects.ids of each game. C++ applies them without an opcode there, and here there is nothing to apply.
+priv fn with_missing_cures(world: World, events: [str]) -> Vec<str> {
+    let parts: Vec<str> = []
+    for event in events {
+        parts.push(event.clone())
+        if !event.starts_with("effect on #") { continue }
+        for (cure, next) in [(" 162(0,0)t1d0r-s-i0x0d0", "Cure:CasterHold"), (" 46(0,0)t1d0r-s-i0x0d0", "Icon:Remove")] {
+            if event.ends_with(cure) && world.rules.opcode(next).is_none() { parts.push(event.replace(cure, " none")) }
+        }
+    }
+    parts
+}
+
+priv fn token_of(message: Message, name: str) -> Option<str> {
+    for token in message.tokens { if token.name == name { return .Some(token.value.clone()) } }
+    .None
+}
+
+/// The token VALUE is a number behind the text. A roll for an attack has the tokens ROLL and BONUS and in RESULT the number of the text for a hit or a miss.
+/// The vectors do not show other tokens.
+priv fn fight_message_text(world: World, message: Message) -> str needs { gemrb.res.Resources, std.test.Asserts } {
+    let text = match message.text {
+        .Constant(number) => "$$H$number",
+        .Reference(number) => "$$$number",
+        .Text(text) => text.clone(),
+    }
+    let red = "[color=FF0000FF]"
+    let value = token_of(message, "VALUE")
+    let .Some(.Actor(id)) = message.speaker else {
+        if value is .Some(number) { return "markup [p]$red$text: $number[/color][/p]" }
+        return "say ff0000ff $text"
+    }
+    if value is .Some(number) { text.push(" $number") }
+    if token_of(message, "ROLL") is .Some(rolled) {
+        let roll = number_of(rolled)
+        let bonus = number_of(token_of(message, "BONUS") ?? "0")
+        text.push(" $roll ${if bonus < 0 { "-" } else { "+" }} ${bonus.abs()} = ${roll + bonus} : $$H${token_of(message, "RESULT") ?? "?"}")
+    }
+    let (color, name) = speaker_text(world, id)
+    "markup [color=$color]$name - [/color][p]$red$text[/color][/p]"
+}
+
+/// The actors of a fight by their letters.
+struct Fight {
+    game: str
+    people: Map<str, ActorId>
+    effect: Option<LiveEffect> = .None
+}
+
+priv fn person_of(fight: Fight, letter: str) -> ActorId fails { NotFound } { fight.people.get(letter)? }
+
+/// PersonOf for "-", which is nobody.
+priv fn other_person(fight: Fight, letter: str) -> Option<ActorId> fails { NotFound } { if letter == "-" { .None } else { .Some(person_of(fight, letter)?) } }
+
+priv fn field_number(fields: [str], i: u64, otherwise: i64 = 0) -> i64 {
+    if i >= fields.len() || fields[i].is_empty() { return otherwise }
+    let is_negative = fields[i].starts_with("-")
+    let digits = if is_negative { fields[i][1..].clone() } else { fields[i].clone() }
+    let number = (if digits.starts_with("0x") { number_at(digits[2..], 16) } else { number_at(digits, 10) }).to_i64()
+    if is_negative { 0 - number } else { number }
+}
+
+/// The bits of a number, as in a conversion of C++.
+priv fn field_bits(fields: [str], i: u64, otherwise: i64 = 0) -> u32 { (field_number(fields, i, otherwise) & 0xFFFFFFFF).to_u32() }
+
+priv fn field_int(fields: [str], i: u64) -> i32 { signed_of(field_bits(fields, i)) }
+
+priv fn field_name(fields: [str], i: u64) -> gemrb.strings.ResRef { resource(if i >= fields.len() || fields[i] == "-" { "" } else { fields[i] }) }
+
+/// The words before and after the first `mark`.
+priv fn halves(text: str, mark: str) -> (str, str) {
+    let parts = text.split(mark)
+    let rest: Vec<str> = [parts[i].clone() for i in 1..parts.len()]
+    (parts[0].clone(), std.text.join(rest, mark))
+}
+
+/// ActorField
+priv fn set_actor_field(mut world: World, fight: Fight, id: ActorId, name: str, value: str) fails { NotFound } {
+    let parts = value.split(",")
+    let first = field_bits(parts, 0)
+    match name {
+        "target" | "hitter" => {
+            let other = if other_person(fight, value)? is .Some(found) { found.id } else { 0 }
+            let _ = world.modify_actor(id) { mut a => if name == "target" { a.core.last.target = other } else { a.core.last.hitter = other } }
+        }
+        "cast" => {
+            let at_whom = if other_person(fight, parts[0])? is .Some(other) { other.id } else { 0 }
+            let spell = resource(parts[1])
+            let _ = world.modify_actor(id) { mut a =>
+                a.core.last.spell_target = at_whom
+                a.core.spell.name = spell
+            }
+        }
+        "turn" => {
+            let (left, all) = (field_int(parts, 0), field_int(parts, 1))
+            let _ = world.modify_actor(id) { mut a =>
+                a.attacks_left = left
+                a.attacks_per_round = all
+            }
+        }
+        "killvar" => { let _ = world.modify_actor(id) { mut a => a.kill_var = variable(value) } }
+        "incvar" => { let _ = world.modify_actor(id) { mut a => a.kill_counter = variable(value) } }
+        "setvar" => { let _ = world.modify_actor(id) { mut a => a.sets_death_var = first.to_u8() } }
+        "count" => { let _ = world.modify_actor(id) { mut a => a.counts_kill = first.to_u8() } }
+        "appear" => { let _ = world.modify_actor(id) { mut a => a.appearance_flags = first } }
+        "counters" => for i in 0u64..4 {
+            let count = field_int(parts, i).to_i8()
+            let _ = world.modify_actor(id) { mut a => a.death_counters[i] = count }
+        }
+        "says" => for i in 0u32..field_bits(parts, 1) {
+            let _ = world.modify_actor(id) { mut a => a.texts[(first + i).to_u64()] = 7001 + i }
+        }
+        "backstab" => { let _ = world.modify_actor(id) { mut a => a.backstab_spell = resource(value) } }
+        "damaged" => { let _ = world.modify_actor(id) { mut a => a.last_damage_type = first.to_i32() } }
+        "flags" => { let _ = world.modify_actor(id) { mut a => a.core.flags |= first } }
+        "noflags" => { let _ = world.modify_actor(id) { mut a => a.core.flags &= ~first } }
+        "talks" => world.control.talking.push(id.id),
+        // AddAction of Wait(5)
+        "action" => {
+            let wakes = world.rules.has(gemrb.ie.GFFlags.START_ACTIVE)
+            let _ = world.modify_actor(id) { mut a =>
+                a.core.flags |= IF_ACTIVE
+                if wakes { a.core.flags &= ~IF_IDLE }
+                a.core.actions.push(Action { id: 63, int0: 5 })
+            }
+        }
+        "stance" => world.set_stance(id, first.to_u8()),
+        "slot" => { let _ = world.modify_actor(id) { mut a => a.party_slot = first.to_u8() } }
+        "area" => world.move_actor(id, .None)?,
+        "modal" => {
+            let kinds: [Modal; 6] = [.None, .BattleSong, .DetectTraps, .Stealth, .TurnUndead, .ShamanDance]
+            let _ = world.modify_actor(id) { mut a => a.modal.kind = kinds[first.to_u64()] }
+        }
+        _ => fail NotFound {},
+    }
+}
+
+/// GameField
+priv fn set_game_field(mut world: World, name: str, value: str) {
+    let number = field_bits([value.clone()], 0)
+    match name {
+        "Reputation" => world.game.reputation = number,
+        "HOF" => world.game.hard_mode = number != 0,
+        "Protagonist" => world.game.protagonist = [ProtagonistMode.No, .Yes, .Team][number.to_u64()],
+        "Dialog" => world.control.dialog_flags |= DF_IN_DIALOG,
+        "Unseen" => for i in 0..world.areas.len() { world.areas[i].visible = Vec.filled(world.areas[i].visible.len(), 0u8) }
+        "Feedback" => world.control.feedback = number,
+        _ => {
+            if name == "Difficulty_Level" { world.control.difficulty = number.to_i32() }
+            world.control.options.insert(name.replace("_", " "), number.to_i32())
+        }
+    }
+}
+
+/// FightWord
+priv fn take_word(mut world: World, mut fight: Fight, word: str) needs { Creatures, Notes, Effects, GuiRules, std.Log, gemrb.res.Resources } fails { NotFound } {
+    let (before, value) = halves(word, "=")
+    if word.starts_with(":") {
+        set_game_field(mut world, before[1..].clone(), value)
+        return
+    }
+    let area = world.game.current.get()?
+    if word.starts_with("e=") {
+        let parts = value.split(",")
+        let caster: u32 = 0
+        if parts.len() > 6 {
+            if parts[6] == "door" {
+                let map = world.area(area).get()?
+                caster = map.doors.get_view(0).get()?.core.id
+            } else if other_person(fight, parts[6])? is .Some(other) { caster = other.id }
+        }
+        fight.effect = .Some(LiveEffect {
+            effect: gemrb.formats.Effect {
+                opcode: field_bits(parts, 0), primary_type: field_bits(parts, 1), source_name: field_name(parts, 2), save_bonus: field_bits(parts, 4),
+                resistance: field_bits(parts, 5),
+            },
+            spell_level: field_bits(parts, 3), caster,
+        })
+        return
+    }
+    let letter = word[0..1].clone()
+    let kind = word[1..2].clone()
+    if kind == "." && (letter == "g" || letter == "l" || letter == "k") {
+        let name = variable(before[2..])
+        let number = field_bits([value], 0)
+        match letter {
+            "g" => world.game.core.locals.insert(name, number),
+            "k" => world.game.kill_vars.insert(name, number),
+            _ => world.areas[world.find_area(area).get()?].core.locals.insert(name, number),
+        }
+        return
+    }
+    let rest = word[2..].clone()
+    if kind == "+" {
+        let parts = rest.split(",")
+        let place = at(field_int(parts, 0), field_int(parts, 1))
+        let id = if parts.len() > 2 { add_member(mut world, area, place)? } else { put_creature(mut world, area, .Protagon, place)? }
+        if parts.len() < 3 { put_stats(mut world, id, [(gemrb.ie.IE_EA, if letter == "a" { gemrb.ie.EA_PC } else { gemrb.ie.EA_ENEMY })]) }
+        fight.people.insert(letter, id)
+        return
+    }
+    let id = person_of(fight, letter)?
+    match kind {
+        "." => {
+            let only_now = rest.contains("~")
+            let (stat, number) = halves(rest, if only_now { "~" } else { "=" })
+            let i = number_at(stat, 10).to_u64()
+            let bits = field_bits([number], 0)
+            let _ = world.modify_actor(id) { mut a =>
+                if !only_now { a.base[i] = bits }
+                a.modified[i] = bits
+            }
+        }
+        "!" => {
+            let parts = rest.split(",")
+            let effect = gemrb.formats.Effect {
+                opcode: world.rules.opcode(parts[0]).get()?, parameter1: field_bits(parts, 1), parameter2: field_bits(parts, 2), parameter3: field_bits(parts, 3),
+                parameter4: field_bits(parts, 4), is_variable: field_bits(parts, 5).to_u16(), power: field_bits(parts, 6), resource: field_name(parts, 7),
+                source_name: field_name(parts, 8), timing: field_bits(parts, 9, 1).to_u16(),
+            }
+            let _ = world.modify_actor(id) { mut a => a.effects.add(LiveEffect { effect: effect.clone() }) }
+        }
+        "#" => {
+            let state = number_at(rest, 10)
+            let _ = world.modify_actor(id) { mut a =>
+                while a.spell_states.len() < 8 { a.spell_states.push(0) }
+                a.spell_states[(state / 32).to_u64()] |= 1u32 << (state % 32)
+            }
+        }
+        "^" => {
+            let feat = number_at(rest, 10)
+            let i = (gemrb.ie.IE_FEATS1 + (feat >> 5)).to_u64()
+            let _ = world.modify_actor(id) { mut a =>
+                a.base[i] |= 1u32 << (feat & 31)
+                a.modified[i] |= 1u32 << (feat & 31)
+            }
+        }
+        "&" => {
+            let (setting, number) = halves(rest, "=")
+            let (i, bits) = (number_at(setting, 10).to_u64(), field_bits([number], 0))
+            let _ = world.modify_actor(id) { mut a =>
+                a.make_personal()
+                a.modify_personal() { mut p => p.extra_settings[i] = bits }
+            }
+        }
+        "@" => {
+            let parts = rest.split("/")
+            wear_and_hold(mut world, id, parts[0].replace(",", " "), parts[1], field_bits(parts, 2).to_u16())?
+        }
+        ">" => turn(mut world, id, gemrb.geom.Orientation.from_index(number_of(rest))),
+        "=" => {
+            let parts = rest.split(",")
+            world.set_position(id, at(field_int(parts, 0), field_int(parts, 1)), false)
+        }
+        "$$" => { let _ = world.modify_actor(id) { mut a => a.core.name = variable(rest) } }
+        "*" => {
+            world.create_derived_stats(id)
+            world.refresh_effects(id)
+        }
+        "?" => {
+            let roll = number_at(rest, 10).to_u8()
+            let _ = world.modify_actor(id) { mut a =>
+                a.saves.rolls = [roll; 5]
+                a.core.flags &= ~IF_USEDSAVE
+            }
+        }
+        "%" => set_actor_field(mut world, fight, id, before[2..].clone(), value)?,
+        _ => fail NotFound {},
+    }
+}
+
+priv fn turn(mut world: World, id: ActorId, face: gemrb.geom.Orientation) {
+    let _ = world.modify_actor(id) { mut a =>
+        a.motion.orientation = face
+        a.motion.new_orientation = face
+    }
+}
+
+/// Id of an object by its number.
+priv fn number_or_dash(id: u32) -> str { if id == 0 { "-" } else { id_text(id) } }
+
+/// FullEffects
+priv fn all_effects_text(list: EffectList) -> str {
+    let parts: Vec<str> = []
+    for one in list.effects {
+        let e = one.effect
+        let numbers = "${signed(e.parameter1)},${signed(e.parameter2)},${signed(e.parameter3)},${signed(e.parameter4)}"
+        parts.push("${e.opcode}($numbers)v${e.is_variable}p${e.power}t${e.timing}d${e.duration}r${res_text(e.resource)}s${res_text(e.source_name)}c${number_or_dash(one.caster)}")
+    }
+    list_or_dash(parts)
+}
+
+/// SnapshotOf
+struct Snapshot { base: Vec<u32>, modified: Vec<u32>, facts: Vec<(str, str)>, pictures: Vec<str> }
+
+priv fn snapshot_of(world: World, id: ActorId) -> Snapshot fails { NotFound } {
+    let a = world.actor(id).get()?
+    let (last, timers) = (a.core.last.clone(), a.timers.clone())
+    let modal = match a.modal.kind { .None => 0u32, .BattleSong => 1, .DetectTraps => 2, .Stealth => 3, .TurnUndead => 4, .ShamanDance => 5 }
+    let facts: Vec<(str, str)> = [
+        ("effects", all_effects_text(a.effects)), ("flags", hex_text(a.core.flags)), ("stance", "${a.motion.stance}"), ("looks", "${a.motion.orientation.index()}"),
+        ("at", point_text(a.core.position)), ("area", if a.core.area.is_some() { "yes" } else { "no" }), ("dead in", res_text(a.dead_area)),
+        ("attacker", number_or_dash(last.attacker)), ("hitter", number_or_dash(last.hitter)), ("killed", number_or_dash(last.killed)), ("target", number_or_dash(last.target)),
+        ("damage", "${a.last_damage} ${hex_text(to_bits(a.last_damage_type))}"), ("disrupted", "${bit(a.core.spell.interrupted)}"),
+        ("attacks", "${a.attacks_left}/${a.attacks_per_round} ${bit(a.second_round)}"), ("left", "${bit(a.used_left_hand)}"),
+        ("times", "${timers.round_start} ${timers.next_attack} ${timers.last_attack}"), ("removal", "${timers.removal}"), ("things", carried_text(world, id)?),
+        ("modal", "$modal"), ("backstab", res_text(a.backstab_spell)), ("queue", queue_text(world, .Actor(id))), ("wait", "${a.core.wait}"),
+    ]
+    if a.personal is .Some(p) {
+        facts.push(("kills", "${signed(p.best_killed_name)} ${p.best_killed_xp} ${p.total_kill_xp} ${p.total_kills}"))
+        facts.push(("weapons", "${res_text(p.favourite_weapons[0].name)}*${p.favourite_weapons[0].count}"))
+    }
+    let pictures = [res_text(picture.name).lower() for picture in a.drawing.scripted]
+    pictures.sort()
+    Snapshot { base: a.base.clone(), modified: a.modified.clone(), facts, pictures }
+}
+
+/// GameFacts
+priv fn game_facts(world: World, paused: bool) -> Vec<(str, str)> fails { NotFound } {
+    let area = world.area(world.game.current.get()?).get()?
+    let fallen: u64 = 0
+    for pile in area.containers { fallen += pile.inventory.slots.len() }
+    [
+        ("variables", variables_text(world.game.core)), ("kaputz", values_by_name(world.game.kill_vars)), ("area", variables_text(area.core)),
+        ("reputation", "${world.game.reputation}"), ("fights", "${bit(world.game.party_attack)}"), ("ground", "$fallen"), ("paused", "${bit(paused)}"),
+    ]
+}
+
+/// ChangedFacts, as parts of a text.
+priv fn changed_facts(before: [(str, str)], after: [(str, str)]) -> Vec<str> {
+    let parts: Vec<str> = []
+    for (name, value) in after {
+        if !before.any({ old => old.0 == name && old.1 == value }) { parts.push("$name $value") }
+    }
+    parts
+}
+
+/// What changed for one actor, in the order of FightStep. His triggers are taken away.
+priv fn changes_of(mut world: World, id: ActorId, before: Snapshot) -> Vec<str> fails { NotFound } {
+    let now = snapshot_of(world, id)?
+    let parts: Vec<str> = []
+    if before.base != now.base { parts.push("base ${changed_text(before.base, now.base)}") }
+    if before.modified != now.modified { parts.push("now ${changed_text(before.modified, now.modified)}") }
+    for fact in changed_facts(before.facts, now.facts) { parts.push(fact.clone()) }
+    let old = before.pictures.clone()
+    let pictures = ""
+    for name in now.pictures { if old.find_index({ one => one == name }) is .Some(i) { let _ = old.try_remove(i) } else { pictures.push(" $name") } }
+    if !pictures.is_empty() { parts.push("pictures$pictures") }
+    let triggers = core_triggers_text(world.actor(id).get()?.core)
+    if triggers != "-" { parts.push("triggers $triggers") }
+    let _ = world.modify_actor(id) { mut a => a.core.triggers = [] }
+    parts
+}
+
+/// The projectile of the dart has a file, area.pro, with a shaking of 16573 and PTF_TIMELESS. One that flies does not travel by its flags, so it has lost its target.
+// shortcut: only this file, until stage 12 reads the files of projectiles
+priv fn with_its_file(world: World, pro: Projectile, flies: bool) -> Projectile {
+    let one = pro.clone()
+    if res_text(one.name).lower() != "area" { return one }
+    if one.shake == 0 { one.shake = 16573 }
+    one.timeless = true
+    if flies && world.actor(ActorId { id: one.caster }) is .Some(a) { if one.target == a.core.last.target { one.target = 0 } }
+    one
+}
+
+/// A projectile that an attack made.
+priv fn projectile_text(pro: Projectile, place: str) -> str {
+    let ways = "to ${number_or_dash(pro.target)} by ${number_or_dash(pro.caster)} shake ${pro.shake} timeless ${bit(pro.timeless)}"
+    " $place[${res_text(pro.name)} ${pro.kind} $ways effects ${all_effects_text(pro.effects)}]"
+}
+
+/// ValuesOf
+priv fn values_text(mut world: World, id: ActorId, target: ActorId, kind: u32, flags: u32) -> str needs { std.Log, gemrb.res.Resources } fails { NotFound } {
+    let text = "defense ${world.defense(target, kind, flags, .Some(id))}"
+    for left in [false, true] {
+        let found = world.combat_details(id, left, .Some(target))
+        let d = found ?? CombatDetails { to_hit: 0, damage: 0, speed: 0, critical: 0, style: 0 }
+        let hand: u64 = if left && world.is_dual_wielding(id) { 1 } else { 0 }
+        let a = world.actor(id).get()?
+        let h = a.to_hit
+        text.push(" hand ${bit(found.is_some())},${d.to_hit},${d.damage},${d.speed},${d.critical},${d.style}")
+        text.push(" parts ${h.weapon},${h.armor},${h.shield},${h.ability},${h.proficiency},${h.generic} profs ${a.weapons[hand].proficiency_damage}")
+    }
+    let (armor, shield) = world.armor_penalty(id)
+    let weapon = world.actor(id).get()?.weapons[0]
+    text.push(" strength ${world.weapon_damage_bonus(id, weapon)} penalty $armor,$shield race ${world.racial_enemy_bonus(id, .Some(target))}")
+    text.push(" behind ${bit(world.is_behind(id, target))} near ${bit(world.is_within_range(target, id, 2))} unseen ${bit(world.is_invisible_to(target, .Some(id), 7))}")
+    text
+}
+
+/// StepResult
+priv fn step_result(mut world: World, fight: Fight, step: str) -> str needs { Effects, GuiRules, std.Log, gemrb.res.Resources } fails { NotFound } {
+    let parts = step.split(":")
+    if parts[0] == "tick" {
+        world.game.time += field_bits(parts, 1)
+        return "-"
+    }
+    let id = person_of(fight, parts[1])?
+    let answer = "-"
+    match parts[0] {
+        "values" => answer = values_text(mut world, id, person_of(fight, parts[2])?, field_bits(parts, 3), field_bits(parts, 4))?,
+        "attack" | "left" => {
+            let target = person_of(fight, parts[2])?
+            let left_over = if parts[0] == "attack" { 4 } else if fight.game == "iwd2" { 1 } else { 3 }
+            world.game.time += 1
+            let time = world.game.time
+            let _ = world.modify_actor(id) { mut a =>
+                a.core.last.target = target.id
+                a.attacks_left = left_over
+                a.attacks_per_round = 4
+                a.timers.round_start = time
+                a.timers.next_attack = time
+                a.timers.last_attack = 0
+            }
+            world.perform_attack(id, time)
+        }
+        "perform" => {
+            world.game.time += 1
+            let time = world.game.time
+            world.perform_attack(id, time)
+        }
+        "hits" => {
+            let target = person_of(fight, parts[2])?
+            let left = field_int(parts, 5) != 0
+            let _ = world.modify_actor(id) { mut a => a.used_left_hand = left }
+            let weapon = world.actor(id).get()?.weapons[if left { 1 } else { 0 }]
+            let (damage, critical) = world.modify_weapon_damage(id, target, weapon, field_int(parts, 3), field_int(parts, 4) != 0)
+            answer = "$damage ${bit(critical)}"
+        }
+        "save" => answer = "${bit(world.saving_throw(id, field_bits(parts, 2).to_u64(), field_int(parts, 3), fight.effect.clone()))}",
+        "damage" => {
+            let hitter: Option<ScriptableRef> = if other_person(fight, parts[4])? is .Some(other) { .Some(.Actor(other)) } else { .None }
+            if field_bits(parts, 5) == 3 {
+                // `DamageWay` has no way without a meaning, for which C++ only remembers the kind
+                let _ = world.modify_actor(id) { mut a =>
+                    a.last_damage = 0
+                    a.last_damage_type |= field_int(parts, 3)
+                }
+                return "0"
+            }
+            let ways: [DamageWay; 3] = [.Add, .Set, .Percent]
+            answer = "${world.damage(id, Blow {
+                amount: field_int(parts, 2), kind: field_bits(parts, 3), hitter, way: ways[field_bits(parts, 5).to_u64()], critical: field_int(parts, 6),
+                save_flags: field_bits(parts, 7), flags: field_bits(parts, 8),
+            })}"
+        }
+        "die" => {
+            let killer: Option<ScriptableRef> = if other_person(fight, parts[2])? is .Some(other) { .Some(.Actor(other)) } else { .None }
+            world.die(id, killer, field_int(parts, 3) == 0)
+        }
+        "check" => answer = "${bit(world.check_on_death(id))}",
+        "lies" => {
+            let _ = world.modify_actor(id) { mut a => a.core.flags &= ~IF_JUSTDIED }
+            world.set_stance(id, 9)
+        }
+        "refresh" => world.refresh_effects(id),
+        "raise" => world.resurrect(id, at(field_int(parts, 2), field_int(parts, 3))),
+        "destroy" => world.destroy_actor(id),
+        "reset" => world.reset_state(id),
+        "stop" => world.stop_attack(id),
+        _ => fail NotFound {},
+    }
+    answer
+}
+
+/// FightStep: the line for a step.
+priv fn step_line(mut world: World, fight: Fight, step: str, undoes: bool) -> str needs {
+    Notes, Effects, GuiRules, std.Log, gemrb.res.Resources, std.test.Asserts
+} fails { NotFound } {
+    let area = world.game.current.get()?
+    let letters = fight.people.keys()
+    letters.sort()
+    let before = [snapshot_of(world, person_of(fight, letter)?)? for letter in letters]
+    let was_paused = world.control.dialog_flags & DF_FREEZE_SCRIPTS != 0
+    let old_facts = game_facts(world, was_paused)?
+    let there = world.area(area).get()?.actors.clone()
+    let seeds = world.rng.clone()
+    let answer = if undoes { step_like_cpp(mut world, fight, step)? } else { step_result(mut world, fight, step)? }
+    let count = draws(mut seeds, world.rng)
+    let text = "$step = $answer |"
+    for i in 0..letters.len() {
+        let parts = changes_of(mut world, person_of(fight, letters[i])?, before[i])?
+        if !parts.is_empty() { text.push(" ${letters[i]}[${std.text.join(parts, "; ")}]") }
+    }
+    let paused = was_paused || world.events.contains(.Pause(true))
+    if paused { world.control.dialog_flags |= DF_FREEZE_SCRIPTS }
+    let facts = changed_facts(old_facts, game_facts(world, paused)?)
+    if !facts.is_empty() { text.push(" game[${std.text.join(facts, "; ")}]") }
+    for id in world.area(area).get()?.actors {
+        if there.contains(id) { continue }
+        let a = world.actor(id).get()?
+        let looks = hex_text(a.base[gemrb.ie.IE_ANIMATION_ID.to_u64()])
+        let rich = "gold ${a.base[gemrb.ie.IE_GOLD.to_u64()]} hit points ${signed(a.base[gemrb.ie.IE_HITPOINTS.to_u64()])}"
+        let stands = "at ${point_text(a.core.position)} stance ${a.motion.stance} flags ${hex_text(a.core.flags)}"
+        text.push(" new[${id_text(id.id)} ${var_text(a.core.name)} $stands looks like $looks $rich effects ${all_effects_text(a.effects)}]")
+    }
+    for letter in letters {
+        let id = person_of(fight, letter)?
+        if world.actor(id).get()?.attack_projectile is .Some(pro) { text.push(projectile_text(with_its_file(world, pro, false), "waits")) }
+        let _ = world.modify_actor(id) { mut a => a.attack_projectile = .None }
+    }
+    let index = world.find_area(area).get()?
+    for pro in world.areas[index].projectiles { text.push(projectile_text(with_its_file(world, pro, true), "flies")) }
+    world.areas[index].projectiles = []
+    "$text draws $count${fight_events_text(mut world)}"
+}
+
+/// A step where the known differences do as C++ does. Each has a section of its own in known_differences_world.txt, where nothing is undone.
+priv fn step_like_cpp(mut world: World, fight: Fight, step: str) -> str needs { Effects, GuiRules, std.Log, gemrb.res.Resources } fails { NotFound } {
+    let parts = step.split(":")
+    if parts[0] == "damage" {
+        // D910
+        let id = person_of(fight, parts[1])?
+        let health = signed(world.actor(id).get()?.base[gemrb.ie.IE_HITPOINTS.to_u64()])
+        let answer = step_result(mut world, fight, step)?
+        add_morale(mut world, id, morale_taken(world, id, health, number_of(answer)))
+        return answer
+    }
+    if parts[0] != "hits" && parts[0] != "attack" && parts[0] != "left" && parts[0] != "perform" { return step_result(mut world, fight, step)? }
+    let id = person_of(fight, parts[1])?
+    let target = if parts[0] == "perform" { ActorId { id: world.actor(id).get()?.core.last.target } } else { person_of(fight, parts[2])? }
+    if world.actor(target).is_none() { return step_result(mut world, fight, step)? }
+    let undone = undo_backstab(mut world, id, target, fight.game)?
+    let answer = step_result(mut world, fight, step)?
+    end_undone(mut world, target, undone)
+    answer
+}
+
+/// What `undo_backstab` changed for one attack.
+@derive(Copy)
+priv struct BackstabUndone { id: ActorId, disabled: u32, dodge: u32, face: gemrb.geom.Orientation, is_proper: bool, had_spell: bool }
+
+/// Stands for the spell `*` during one attack, and the events show it as `*`.
+const EMPTY_SPELL: str = "undo919"
+
+/// D834: in IWD2 a sneak attack of C++ needs a target that is immune to it, or to the weapon, or that dodges it. Here it needs one that is none of these.
+/// D918: without PROPER_BACKSTAB a backstab of C++ needs an effect that ignores the position. Here it needs only that nobody sees the attacker.
+/// D919: C++ applies the spell of a backstab also if its name is `*`, which is no spell. Here the name is another one for the attack.
+priv fn undo_backstab(mut world: World, id: ActorId, target: ActorId, game: str) -> BackstabUndone needs { gemrb.res.Resources } fails { NotFound } {
+    let (disabled, dodge) = (gemrb.ie.IE_DISABLEBACKSTAB.to_u64(), gemrb.ie.IE_UNCANNY_DODGE.to_u64())
+    let proper = gemrb.ie.GFFlags.PROPER_BACKSTAB
+    let a = world.actor(id).get()?
+    let t = world.actor(target).get()?
+    let old = BackstabUndone {
+        id, disabled: t.modified[disabled], dodge: t.modified[dodge], face: t.motion.orientation, is_proper: world.rules.has(proper),
+        had_spell: game == "iwd2" || a.backstab_spell != resource("*"),
+    }
+    if game == "iwd2" {
+        let sum = gemrb.ie.IE_CLASSLEVELSUM
+        let dodges = old.dodge & 0x200 != 0 && a.stat(sum) < t.stat(sum) + 4
+        let works = old.disabled != 0 || dodges || is_immune_to_hand(world, id, target)?
+        let _ = world.modify_actor(target) { mut one =>
+            one.modified[disabled] = if works { 0 } else { 1 }
+            one.modified[dodge] &= ~0x200u32
+        }
+    } else if !old.is_proper && a.modified[gemrb.ie.IE_ALWAYSBACKSTAB.to_u64()] & 5 == 0 {
+        // he looks at the attacker, so nobody is behind him
+        let face = gemrb.geom.Orientation.facing(t.core.position, a.core.position)
+        world.rules.features[proper.to_u64()] = true
+        turn(mut world, target, face)
+    }
+    if !old.had_spell { let _ = world.modify_actor(id) { mut one => one.backstab_spell = resource(EMPTY_SPELL) } }
+    old
+}
+
+priv fn end_undone(mut world: World, target: ActorId, undone: BackstabUndone) {
+    if !undone.had_spell { let _ = world.modify_actor(undone.id) { mut one => one.backstab_spell = resource("*") } }
+    world.rules.features[gemrb.ie.GFFlags.PROPER_BACKSTAB.to_u64()] = undone.is_proper
+    turn(mut world, target, undone.face)
+    let _ = world.modify_actor(target) { mut one =>
+        one.modified[gemrb.ie.IE_DISABLEBACKSTAB.to_u64()] = undone.disabled
+        one.modified[gemrb.ie.IE_UNCANNY_DODGE.to_u64()] = undone.dodge
+    }
+}
+
+/// Whether the target is immune to the weapon in the right hand.
+priv fn is_immune_to_hand(world: World, id: ActorId, target: ActorId) -> bool fails { NotFound } {
+    let weapon = world.actor(id).get()?.weapons[0]
+    let opcode = world.rules.opcode("Protection:Weapons").get()?
+    world.actor(target).get()?.effects.is_immune_to_weapon(opcode, weapon.enchantment.to_i32(), weapon.item_flags)
+}
+
+/// D910: C++ never lowers the morale when the hit points fall below a half or a quarter. This is what the rule takes.
+priv fn morale_taken(world: World, id: ActorId, health: i32, damage: i32) -> i32 {
+    let .Some(a) = world.actor(id) else { return 0 }
+    let most = signed(a.base[gemrb.ie.IE_MAXHITPOINTS.to_u64()])
+    if damage <= 0 || most == 0 || !world.shows_morale(a) { return 0 }
+    let before = 100 * health / most
+    let after = 100 * (health.to_i64() - damage.to_i64()) / most.to_i64()
+    if before > 50 && after < 25 { return 4 }
+    if (before > 50 && after < 50) || (before > 25 && after < 25) { 2 } else { 0 }
+}
+
+priv fn add_morale(mut world: World, id: ActorId, amount: i32) {
+    let i = gemrb.ie.IE_MORALE.to_u64()
+    let _ = world.modify_actor(id) { mut a =>
+        a.base[i] = a.base[i].wrapping_add(to_bits(amount))
+        a.modified[i] = a.modified[i].wrapping_add(to_bits(amount))
+    }
+}
+
+/// Runs the cases of a section and fails with the first lines that differ. `changes` are the known differences: the number of a line of the section, from 1, a text
+/// of it, and what the port has instead. `undoes`: with the corrections of `step_like_cpp`.
+priv fn check_fights(section: str, changes: Vec<(u64, str, str)> = [], file: str = "world.txt", undoes: bool = true) needs {
+    std.sys.Fs, std.Log, std.test.Asserts
+} fails { std.sys.IoError, std.Malformed, NotFound, AreaError } {
+    let lines = gemrb.testkit.section_lines(file, section)?
+    for (number, from, to) in changes {
+        // each of them has to be a difference
+        assert lines[number - 1].count(from) == 1 && from != to
+        lines[number - 1] = lines[number - 1].replace(from, to)
+    }
+    let steps: u64 = 0
+    let wrong: Vec<str> = []
+    let first: u64 = 0
+    while first < lines.len() {
+        // a group
+        let head = lines[first].split(" ")
+        let (_, start) = halves(lines[first], " | ")
+        let end = first + 1
+        while end < lines.len() && !lines[end].starts_with("== ") { end += 1 }
+        provide { gemrb.res.Live(fight_files(head[1], head[2])?), Creatures.Files, Struck } {
+            let ground = fight_world()?
+            let seed: u64 = 0
+            let at_line = first + 1
+            while at_line < end {
+                seed += 1
+                let words = if lines[at_line].len() > 2 { lines[at_line][2..].clone() } else { "" }
+                let world = ground.clone()
+                let fight = Fight { game: head[1].clone(), people: Map.new() }
+                for word in "$start $words".split(" ") { if !word.is_empty() { take_word(mut world, mut fight, word)? } }
+                let _ = fight_events_text(mut world)
+                for (_, id) in fight.people.entries() { let _ = world.modify_actor(id) { mut a => a.core.triggers = [] } }
+                world.rng = gemrb.rng.Rng.new(seed)
+                at_line += 1
+                while at_line < end && !lines[at_line].starts_with(">") {
+                    let (step, _) = halves(lines[at_line], " = ")
+                    let want = lines[at_line]
+                    let got = step_line(mut world, fight, step, undoes)?
+                    steps += 1
+                    if got != want { wrong.push("line ${at_line + 1}, $start $words:\n  got    $got\n  wanted $want") }
+                    at_line += 1
+                }
+            }
+        }
+        first = end
+    }
+    assert steps != 0
+    if !wrong.is_empty() {
+        let shown = [wrong[i].clone() for i in 0..std.num.min(wrong.len(), 3)]
+        std.test.fail_msg("$section: ${wrong.len()} of $steps steps differ, the first are\n${std.text.join(shown, "\n")}")
+    }
+}
+
+/// The same for a section of known_differences_world.txt, where only `changes` differ. `undoes`: another difference reaches the section too, see the test.
+priv fn check_known(section: str, changes: Vec<(u64, str, str)> = [], undoes: bool = false) needs { std.sys.Fs, std.Log, std.test.Asserts } fails {
+    std.sys.IoError, std.Malformed, NotFound, AreaError
+} { check_fights(section, changes, "known_differences_world.txt", undoes)? }
+
+// pairs
+
+/// Arm of WorldVectors.h.
+priv fn arm(mut world: World, mut inputs: gemrb.testkit.Inputs, id: ActorId) -> str needs { Effects, GuiRules, std.Log, gemrb.res.Resources } fails { NotFound } {
+    let weapon = inputs.pick(0, 7).to_u64()
+    let other = inputs.pick(0, 2)
+    let has_armor = inputs.pick(0, 1) != 0
+    let name = ["", "wsword", "wdagger", "wtwohan", "wbow", "wdart", "wcursed", "wbroken"][weapon].clone()
+    let text = if weapon == 0 { "-" } else { name.clone() }
+    let things: Vec<str> = []
+    if weapon != 0 { things.push("w0:$name") }
+    if weapon == 4 { things.push("q0:warrow*20") }
+    // Planescape has no slot for the left hand
+    let has_left = world.rules.has(gemrb.ie.GFFlags.HAS_WEAPON_SETS) || world.rules.slots.find_index({ slot => slot.effects == LEFT_SLOT }).is_some()
+    if other != 0 && (weapon < 3 || weapon > 5) && has_left {
+        let second = if other == 1 { "wshield" } else { "wdagger" }
+        things.push("s0:$second")
+        text.push("+$second")
+    }
+    if has_armor {
+        things.push("a:warmor")
+        text.push("+warmor")
+    }
+    wear_and_hold(mut world, id, std.text.join(things, " "), if weapon == 0 { NO_WEAPON } else if weapon == 4 { "q0" } else { "w0" })?
+    text
+}
+
+/// FightStats
+priv fn fight_stats(mut world: World, mut inputs: gemrb.testkit.Inputs, id: ActorId) -> str {
+    let ranges: [(u32, i32, i32); 31] = [
+        (gemrb.ie.IE_ACCRUSHINGMOD, -5, 5), (gemrb.ie.IE_ACMISSILEMOD, -5, 5), (gemrb.ie.IE_ACPIERCINGMOD, -5, 5), (gemrb.ie.IE_ACSLASHINGMOD, -5, 5),
+        (gemrb.ie.IE_HITBONUS, -5, 5), (gemrb.ie.IE_HITBONUSLEFT, -5, 5), (gemrb.ie.IE_HITBONUSRIGHT, -5, 5), (gemrb.ie.IE_DAMAGEBONUS, -5, 10),
+        (gemrb.ie.IE_DAMAGEBONUSLEFT, -5, 5), (gemrb.ie.IE_DAMAGEBONUSRIGHT, -5, 5), (gemrb.ie.IE_MELEETOHIT, -5, 5), (gemrb.ie.IE_MISSILEHITBONUS, -5, 5),
+        (gemrb.ie.IE_FISTHIT, -5, 5), (gemrb.ie.IE_CRITICALHITBONUS, 0, 6), (gemrb.ie.IE_LUCK, -5, 5), (gemrb.ie.IE_PHYSICALSPEED, -5, 5),
+        (gemrb.ie.IE_ALWAYSBACKSTAB, 0, 7), (gemrb.ie.IE_DISABLEBACKSTAB, 0, 1), (gemrb.ie.IE_BACKSTABDAMAGEMULTIPLIER, 0, 8),
+        (gemrb.ie.IE_UNCANNY_DODGE, 0, 0x3ff), (gemrb.ie.IE_HATEDRACE, 1, 7), (gemrb.ie.IE_PROFICIENCYLONGSWORD, 0, 5), (gemrb.ie.IE_PROFICIENCYDAGGER, 0, 5),
+        (gemrb.ie.IE_PROFICIENCYTWOHANDEDSWORD, 0, 5), (gemrb.ie.IE_PROFICIENCYSHORTBOW, 0, 5), (gemrb.ie.IE_PROFICIENCYSINGLEWEAPON, 0, 3),
+        (gemrb.ie.IE_PROFICIENCY2WEAPON, 0, 3), (gemrb.ie.IE_PROFICIENCYSWORDANDSHIELD, 0, 3), (gemrb.ie.IE_PROFICIENCY2HANDED, 0, 3),
+        (gemrb.ie.IE_ETHEREALNESS, 0, 0x64), (gemrb.ie.IE_SPECFLAGS, 0, 7),
+    ]
+    let parts: Vec<str> = []
+    for (stat, low, high) in ranges {
+        let value = 0
+        if inputs.pick(0, 3) == 0 {
+            value = inputs.pick(low, high)
+            parts.push("$stat:$value")
+        }
+        let _ = world.modify_actor(id) { mut a => a.base[stat.to_u64()] = to_bits(value) }
+    }
+    let state = 0u32
+    if inputs.pick(0, 3) == 0 {
+        state = [gemrb.ie.STATE_SLEEP, gemrb.ie.STATE_INVISIBLE, gemrb.ie.STATE_BLIND, gemrb.ie.STATE_HELPLESS][inputs.pick(0, 3).to_u64()]
+    }
+    let _ = world.modify_actor(id) { mut a => a.base[gemrb.ie.IE_STATE_ID.to_u64()] = state }
+    "${list_or_dash(parts, ",")} state ${hex_text(state)}"
+}
+
+/// MakePair: the attacker and the target.
+priv fn make_pair(mut world: World, mut inputs: gemrb.testkit.Inputs, mut lines: Vec<str>, game: str, n: u32) -> (ActorId, ActorId) needs {
+    Creatures, Notes, Effects, GuiRules, std.Log, gemrb.res.Resources, std.test.Asserts
+} fails { NotFound } {
+    let area = world.game.current.get()?
+    let two: Vec<ActorId> = []
+    for i in 0u32..2 {
+        let id = put_creature(mut world, area, .Protagon, at(600, 900))?
+        make_person(mut inputs, mut world, id, 2 * n + i, game)?
+        let _ = world.modify_actor(id) { mut a => a.base[gemrb.ie.IE_EA.to_u64()] = if i == 0 { gemrb.ie.EA_PC } else { gemrb.ie.EA_ENEMY } }
+        world.create_derived_stats(id)
+        let things = arm(mut world, mut inputs, id)?
+        let stats = fight_stats(mut world, mut inputs, id)
+        let person = {
+            let a = world.actor(id).get()?
+            person_text(a)
+        }
+        lines.push("$n ${if i == 0 { "attacker" } else { "target" }} $person wears $things stats $stats")
+        two.push(id)
+    }
+    let x = inputs.pick(-40, 40)
+    let y = inputs.pick(-40, 40)
+    world.set_position(two[1], at(600 + x, 900 + y), false)
+    for id in two { turn(mut world, id, gemrb.geom.Orientation.from_index(inputs.pick(0, 15))) }
+    for id in two { world.refresh_effects(id) }
+    let _ = fight_events_text(mut world)
+    (two[0], two[1])
+}
+
+/// The sum of dice with 6 sides without luck, after others from the same seed.
+priv fn sum_of_dice(seed: u64, skipped: u64, count: u64) -> i64 {
+    let rng = gemrb.rng.Rng.new(seed)
+    for _ in 0..skipped { let _ = rng.between(1, 6) ?? 0 }
+    let sum: i64 = 0
+    for _ in 0..count { sum += rng.between(1, 6) ?? 0 }
+    sum
+}

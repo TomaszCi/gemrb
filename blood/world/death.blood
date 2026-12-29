@@ -1,0 +1,489 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+/// Death: what it does to the others, what is left of the body, and the way back.
+namespace gemrb.world
+
+// triggers
+const DIES: u16 = 0x25
+const DIED: u16 = 0x4a
+const KILLED: u16 = 0x4b
+const MEMBER_DIED: u16 = 0x88
+const NAMELESS_DIED: u16 = 0xab
+
+/// CLASS_FLAMINGFIST
+const FLAMING_FIST: u32 = 156
+
+/// SetReputation: the usual minimum
+const LOWEST_REPUTATION: u32 = 10
+
+/// The race of the kegs and drums of IWD2.
+const KEG: u32 = 190
+
+/// Difficulty::Core
+const CORE_DIFFICULTY: u64 = 3
+
+// AppearanceFlags
+const APP_DEATHTYPE: u32 = 32
+const APP_ADDKILL: u32 = 64
+
+const COUNTERS: [str; 4] = ["GOOD", "LAW", "LADY", "MURDER"]
+
+const REACTION_SOUND: u64 = 53
+const SPECIAL_REACTION_SOUND: u64 = 54
+
+/// The animations of the pieces of a body.
+const PIECES: [u32; 7] = [0x200, 0x200, 0x210, 0x220, 0x230, 0x240, 0x240]
+const BURST: u32 = 0x220
+
+/// FX_DURATION_DELAY_PERMANENT
+const AFTER_DELAY: u16 = 4
+
+/// Icon of the state of stun.
+const STUN_ICON: u32 = 37
+
+/// The stats that make two creatures of one kind (OfType). The last one counts in IWD2.
+const KIND_STATS: [u32; 10] = [
+    gemrb.ie.IE_EA, gemrb.ie.IE_RACE, gemrb.ie.IE_GENERAL, gemrb.ie.IE_SPECIFIC, gemrb.ie.IE_CLASS, gemrb.ie.IE_TEAM, gemrb.ie.IE_FACTION, gemrb.ie.IE_SEX,
+    gemrb.ie.IE_ALIGNMENT, gemrb.ie.IE_SUBRACE,
+]
+
+/// Die. Without a killer it is the one who hit last.
+@overflow(wrap)
+pub fn World.die(mut world: World, id: ActorId, killer: Option<ScriptableRef> = .None, gives_experience: bool = true) needs {
+    std.Log, gemrb.res.Resources, Effects, GuiRules
+} {
+    let .Some(actor) = world.actor(id) else { return }
+    if actor.core.flags & IF_REALLYDIED != 0 { return }
+    let is_iwd2 = world.rules.has(gemrb.ie.GFFlags.RULES_3ED)
+    let (area, place) = (actor.core.area, actor.core.position)
+    let _ = world.select_actor(id, false, SELECT_NORMAL)
+    world.report(.Message(Message { text: .Constant(gemrb.ie.HCStrings.Death), color: world.rules.colors.get("WHITE"), speaker: .Some(.Actor(id)) }))
+    let count = world.tables.vb_data("SPECIAL_COUNT")
+    // C++ asks for it only if there is a line (D921)
+    if !world.speak(id, DYING_SOUND, count) { world.cry(id, DYING_SOUND, place) }
+
+    world.cause(id, id, "Cure:Poison")
+    world.cause(id, id, "Cure:Hold")
+    world.cause(id, id, "Cure:CasterHold", 0, 100)
+    world.cause(id, id, "Cure:Stun")
+    world.cause(id, id, "Icon:Remove", 0, STUN_ICON)
+
+    world.clear_mark_of(id)
+    let (bursts, falls) = (false, false)
+    let _ = world.modify_actor(id) { mut a =>
+        a.core.flags = (a.core.flags | IF_REALLYDIED | IF_JUSTDIED) & ~IF_IDLE
+        bursts = to_bits(a.last_damage_type) & gemrb.ie.DAMAGE_CHUNKING != 0
+        falls = a.motion.stance != DYING && a.stat(gemrb.ie.IE_STATE_ID) & gemrb.ie.STATE_FROZEN == 0
+    }
+    if bursts && (world.control.options.get_cloned("Gore") ?? 0) != 0 { world.burst(id) } else if falls { world.set_stance(id, DYING) }
+    let _ = world.modify_actor(id) { mut a => a.base[gemrb.ie.IE_GENERAL.to_u64()] = gemrb.ie.GEN_DEAD }
+    world.add_trigger(.Actor(id), TriggerEntry { id: DIES })
+    world.tell_neighbours(id)
+    if world.rules.has(gemrb.ie.GFFlags.PST_STATE_FLAGS) && world.party_member(0, false) == .Some(id) {
+        world.add_trigger(.Actor(id), TriggerEntry { id: NAMELESS_DIED })
+    }
+
+    let guilty = killer
+    if guilty.is_none() && area.is_some() && world.actor(id) is .Some(now) {
+        // the last one who hit has to be there (D925)
+        let hitter = ActorId { id: now.core.last.hitter }
+        if world.actor(hitter) is .Some(other) { if other.core.area == area { guilty = .Some(.Actor(hitter)) } }
+    }
+    if guilty is .Some(who) { let _ = world.modify_core(who) { mut core => core.last.killed = id.id } }
+    let slayer: Option<ActorId> = if guilty is .Some(.Actor(who)) && world.actor(who).is_some() { .Some(who) } else { .None }
+    let by_member = false
+    if slayer is .Some(who) && world.actor(who) is .Some(other) {
+        by_member = other.party_slot != 0
+        let shows = world.shows_morale(other)
+        if other.stat(gemrb.ie.IE_STATE_ID) & (gemrb.ie.STATE_DEAD | gemrb.ie.STATE_PETRIFIED | gemrb.ie.STATE_FROZEN) == 0 {
+            world.add_trigger(.Actor(who), TriggerEntry { id: KILLED, parameter1: id.id })
+            if shows { let _ = world.adjust_base(who, gemrb.ie.IE_MORALE, 3, .Add) }
+        }
+    }
+
+    let in_party = if world.actor(id) is .Some(now) { now.party_slot != 0 } else { false }
+    if in_party {
+        if area.is_some() { world.send_trigger_to_all(.Actor(id), TriggerEntry { id: MEMBER_DIED, parameter1: id.id }, GA_NO_SELF | GA_NO_ENEMY) }
+        world.party_member_died(id)
+        world.auto_pause(id, AP_DEAD)
+    } else if gives_experience && slayer is .Some(who) && world.reward_killer(id, who) { world.judge_killer(id, who) }
+
+    world.release_action(.Actor(id))
+    world.clear_path(id)
+    let _ = world.modify_actor(id) { mut a => a.modal.kind = .None }
+    if in_party && by_member { world.set_death_variable(false, gemrb.strings.VarName.new("PM_KILLED"), 1) }
+
+    let .Some(body) = world.actor(id) else { return }
+    let sex = body.stat(gemrb.ie.IE_SEX)
+    let is_plot = is_iwd2 && body.base[gemrb.ie.IE_MC_FLAGS.to_u64()] & gemrb.ie.MC_PLOT_CRITICAL != 0
+    if (sex == gemrb.ie.SEX_EXTRA || (sex >= gemrb.ie.SEX_EXTRA2 && sex <= gemrb.ie.SEX_MAXEXTRA)) && area is .Some(home) {
+        // scripts count how many of them are alive
+        let name = gemrb.strings.VarName.new(if sex == gemrb.ie.SEX_EXTRA { "EXTRACOUNT" } else { "EXTRACOUNT${sex - gemrb.ie.SEX_EXTRA2 + 2}" })
+        if world.find_area(home) is .Some(index) {
+            let left = world.areas[index].core.locals.get_cloned(name) ?? 0
+            if left > 0 { world.areas[index].core.locals.insert(name, left - 1) }
+        }
+    }
+    if is_plot { world.report(.Window(.Death)) }
+    let _ = world.modify_actor(id) { mut a => a.core.flags |= IF_FORCEUPDATE }
+}
+
+/// SendDiedTrigger: friends lose courage, and enemies get some.
+@overflow(wrap)
+priv fn World.tell_neighbours(mut world: World, id: ActorId) needs { std.Log, gemrb.res.Resources, Effects, GuiRules } {
+    let .Some(actor) = world.actor(id) else { return }
+    let .Some(area) = actor.core.area else { return }
+    let place = actor.core.position
+    let allegiance = signed_of(actor.stat(gemrb.ie.IE_EA))
+    let kinds = if world.rules.has(gemrb.ie.GFFlags.RULES_3ED) { KIND_STATS.len() } else { KIND_STATS.len() - 1 }
+    for near in world.actors_near(area, place, GA_NO_LOS | GA_NO_DEAD | GA_NO_UNSCHEDULED, world.visual_range(.Actor(id))) {
+        world.add_trigger(.Actor(near), TriggerEntry { id: DIED, parameter1: id.id })
+        let .Some(dead) = world.actor(id) else { return }
+        let .Some(other) = world.actor(near) else { continue }
+        if !world.shows_morale(other) { continue }
+        let theirs = signed_of(other.stat(gemrb.ie.IE_EA))
+        let is_same = true
+        for stat in KIND_STATS[..kinds] { if dead.stat(stat) != other.stat(stat) { is_same = false } }
+        if is_same || (allegiance == signed_of(gemrb.ie.EA_PC) && theirs == allegiance) {
+            let _ = world.change_base(near, gemrb.ie.IE_MORALE, other.base[gemrb.ie.IE_MORALE.to_u64()] - 1)
+        } else if (allegiance - theirs).abs() > 30 { let _ = world.adjust_base(near, gemrb.ie.IE_MORALE, 2, .Add) }
+    }
+}
+
+/// ProcessKillXP for somebody outside of the party. False if the party gets nothing.
+@overflow(wrap)
+priv fn World.reward_killer(mut world: World, id: ActorId, killer: ActorId) -> bool needs { std.Log, gemrb.res.Resources, Effects, GuiRules } {
+    let is_iwd2 = world.rules.has(gemrb.ie.GFFlags.RULES_3ED)
+    let .Some(actor) = world.actor(id) else { return false }
+    let .Some(other) = world.actor(killer) else { return false }
+    let (race, value, name) = (actor.stat(gemrb.ie.IE_RACE), actor.stat(gemrb.ie.IE_XPVALUE), actor.short_name_ref)
+    if is_iwd2 && (race == KEG || (race == 0 && actor.stat(gemrb.ie.IE_GENERAL) == 0)) { return false }
+    let is_member = other.party_slot != 0
+    let allegiance = other.stat(gemrb.ie.IE_EA)
+    let is_ours = (other.stat(gemrb.ie.IE_SEX) == gemrb.ie.SEX_SUMMON && allegiance == gemrb.ie.EA_CONTROLLED) || allegiance == gemrb.ie.EA_FAMILIAR
+    if is_member {
+        let experience = if is_iwd2 { to_bits(world.experience_for_rating(signed_of(value))) } else { value }
+        // NotifyKill
+        let _ = world.modify_actor(killer) { mut a =>
+            a.modify_personal() { mut p =>
+                if p.best_killed_xp <= experience {
+                    p.best_killed_xp = experience
+                    p.best_killed_name = name
+                }
+                p.total_kill_xp += experience
+                p.chapter_kill_xp += experience
+                p.total_kills += 1
+                p.chapter_kills += 1
+            }
+        }
+    }
+    if !is_member && !is_ours { return false }
+    world.share_experience(signed_of(value), SX_DIVIDE | SX_COMBAT | (if world.rules.has(gemrb.ie.GFFlags.CHALLENGERATING) { SX_CR } else { 0 }))
+    true
+}
+
+/// The reputation changes if the dead was an innocent, one of the Flaming Fist or evil.
+priv fn World.judge_killer(mut world: World, id: ActorId, killer: ActorId) needs { std.Log, gemrb.res.Resources, Effects, GuiRules } {
+    let .Some(actor) = world.actor(id) else { return }
+    let .Some(other) = world.actor(killer) else { return }
+    if other.stat(gemrb.ie.IE_EA) > gemrb.ie.EA_CONTROLLABLE || world.is_in_cutscene() { return }
+    let columns: Vec<u64> = match actor.stat(gemrb.ie.IE_CLASS) {
+        INNOCENT => [0],
+        FLAMING_FIST => [3],
+        _ => [],
+    }
+    if world.matches_ids(id, 8, gemrb.ie.AL_EVIL) { columns.push(7) }
+    world.change_reputation(columns)
+}
+
+/// ChunkActor: more actors fly away as the pieces.
+@overflow(wrap)
+priv fn World.burst(mut world: World, id: ActorId) needs { std.Log, gemrb.res.Resources, Effects, GuiRules } {
+    let .Some(actor) = world.actor(id) else { return }
+    let .Some(area) = actor.core.area else { return }
+    let place = actor.core.position
+    let .Some(index) = world.find_area(area) else { return }
+    if !world.areas[index].is_visible(place) { return }
+    let no_scripts = [gemrb.strings.ResRef.new(""); 8]
+    let _ = world.change_base(id, gemrb.ie.IE_ANIMATION_ID, BURST)
+    world.change_base_bits(id, gemrb.ie.IE_STATE_ID, gemrb.ie.STATE_STUNNED, true)
+    for animation in PIECES {
+        let piece = world.copy_actor(id)
+        world.clear_mark_of(piece)
+        let _ = world.change_base(piece, gemrb.ie.IE_GOLD, 0)
+        world.set_stance(piece, LYING)
+        world.set_animation(piece, animation)
+        let _ = world.change_base(piece, gemrb.ie.IE_DONOTJUMP, UNHINDERED)
+        // the order of the draws in C++
+        let length = world.draw(5, 40)
+        let direction = gemrb.geom.Orientation.from_index(world.draw(0, 15))
+        world.move_to(piece, place.add(direction.offset(length)))
+        let _ = world.change_base(piece, gemrb.ie.IE_DONOTJUMP, 0)
+        let duration = world.game.time + world.rules.time.round_size / 2 + to_bits(world.draw(-30, 30))
+        let opcode = world.rules.opcode("RemoveCreature")
+        let _ = world.modify_actor(piece) { mut a =>
+            a.core.scripts = no_scripts
+            a.core.flags |= IF_REALLYDIED
+            if opcode is .Some(number) {
+                a.effects.add_first(LiveEffect { effect: gemrb.formats.Effect { opcode: number, timing: AFTER_DELAY, target: ON_WEARER, duration } })
+            }
+        }
+    }
+    let _ = world.modify_actor(id) { mut a => a.core.scripts = no_scripts }
+}
+
+/// CopySelf(true, false), for the pieces of a body.
+// shortcut: without the things, the books and the effects of the source, until the opcodes of WS-12 copy them
+pub fn World.copy_actor(mut world: World, id: ActorId) -> ActorId needs { std.Log, gemrb.res.Resources, Effects, GuiRules } {
+    let copy = world.add_actor()
+    let comment = (100 + world.draw(0, 350)).to_u32()
+    world.roll_saves(copy)
+    let .Some(actor) = world.actor(id) else { return copy }
+    let base = actor.base.clone()
+    base[gemrb.ie.IE_XPVALUE.to_u64()] = 0
+    base[gemrb.ie.IE_EXPLORE.to_u64()] = 0
+    base[gemrb.ie.IE_MC_FLAGS.to_u64()] &= ~gemrb.ie.MC_EXPORTABLE
+    let side = gemrb.ie.IE_EA.to_u64()
+    base[side] = if base[side] <= gemrb.ie.EA_GOODCUTOFF { gemrb.ie.EA_ALLY } else if base[side] >= gemrb.ie.EA_EVILCUTOFF { gemrb.ie.EA_ENEMY } else {
+        gemrb.ie.EA_NEUTRAL
+    }
+    let (area, place, orientation, slots) = (actor.core.area, actor.core.position, actor.motion.orientation, actor.inventory.slots.len())
+    let (long_name, short_name, version) = (actor.long_name.clone(), actor.short_name.clone(), actor.version)
+    let (long_ref, short_ref) = (actor.long_name_ref, actor.short_name_ref)
+    let _ = world.modify_actor(copy) { mut a =>
+        a.timers.next_comment = comment
+        // the trigger of the creation wants an update
+        a.core.flags |= IF_FORCEUPDATE
+        a.core.name = gemrb.strings.VarName.new("COPY")
+        a.long_name = long_name.clone()
+        a.short_name = short_name.clone()
+        a.long_name_ref = long_ref
+        a.short_name_ref = short_ref
+        a.version = version
+        a.base = base.clone()
+        a.modified = base.clone()
+        a.inventory.slots = [Option.None for _ in 0..slots]
+    }
+    world.create_derived_stats(copy)
+    if area is .Some(home) { world.enter_area(copy, home) }
+    world.set_position(copy, place)
+    let _ = world.modify_actor(copy) { mut a =>
+        a.motion.orientation = orientation
+        a.motion.new_orientation = orientation
+    }
+    world.set_stance(copy, READY)
+    copy
+}
+
+/// DestroySelf: the next step of the area removes the actor.
+pub fn World.destroy_actor(mut world: World, id: ActorId) {
+    let _ = world.modify_actor(id) { mut a =>
+        a.core.flags |= IF_CLEANUP
+        a.timers.removal = 0
+    }
+    world.clear_mark_of(id)
+}
+
+/// CheckOnDeath: true if the actor has to go. The things fall at once, and the rest waits for the end of the fall.
+@overflow(wrap)
+pub fn World.check_on_death(mut world: World, id: ActorId) -> bool needs { std.Log, gemrb.res.Resources, Effects, GuiRules } {
+    let .Some(actor) = world.actor(id) else { return false }
+    let flags = actor.core.flags
+    if flags & IF_CLEANUP != 0 { return true }
+    let is_gone = to_bits(actor.last_damage_type) & gemrb.ie.DAMAGE_DISINTEGRATE != 0
+    let bursts = to_bits(actor.last_damage_type) & gemrb.ie.DAMAGE_CHUNKING != 0
+    if flags & IF_JUSTDIED != 0 && flags & IF_DUMPED == 0 {
+        let place = actor.core.position
+        // the nameless one keeps his things
+        let keeps = false
+        if world.game.protagonist == .No && world.party_member(0, false) is .Some(first) && world.actor(first) is .Some(leader) {
+            keeps = leader.core.name == actor.core.name
+        }
+        let nothing = gemrb.strings.ResRef.new("")
+        if is_gone && world.difficulty() > CORE_DIFFICULTY { let _ = world.destroy_items(id, nothing, DESTRUCTIBLE, std.u32.MAX) }
+        if !keeps && world.drop_items(id, nothing, 0, place) {
+            world.check_quick_weapons(id)
+            // shortcut: also without a change, until stage 8 has the quick items, whose empty places C++ sets again
+            if world.actor(id) is .Some(poor) { if poor.personal.is_some() { world.report(.Refresh(EF_ACTION)) } }
+        }
+        let _ = world.modify_actor(id) { mut a =>
+            a.core.flags |= IF_DUMPED
+            a.clear_stance()
+        }
+    }
+
+    let .Some(now) = world.actor(id) else { return false }
+    if flags & IF_JUSTDIED != 0 || now.core.current.action.is_some() || !now.core.actions.is_empty() || now.motion.stance == DYING { return false }
+    if flags & IF_REALLYDIED == 0 { return false }
+    if now.base[gemrb.ie.IE_STATE_ID.to_u64()] & gemrb.ie.STATE_DEAD != 0 { return bursts && now.timers.removal < world.game.time }
+    if world.control.talking.contains(id.id) { return false }
+
+    world.clear_actions(.Actor(id))
+    world.change_base_bits(id, gemrb.ie.IE_STATE_ID, gemrb.ie.STATE_DEAD, true)
+    world.count_death(id)
+    if is_gone { return true }
+
+    let (time, day) = (world.game.time, world.rules.time.day_size)
+    let is_pst = world.rules.has(gemrb.ie.GFFlags.PST_STATE_FLAGS)
+    let goes = false
+    let _ = world.modify_actor(id) { mut a =>
+        let kind = a.stat(gemrb.ie.IE_MC_FLAGS)
+        if a.is_kept() { a.dead_area = a.motion.area_name } else if !is_pst && kind & gemrb.ie.MC_REMOVE_CORPSE != 0 {
+            a.timers.removal = time
+            goes = true
+        } else if kind & gemrb.ie.MC_KEEP_CORPSE == 0 {
+            // scripts and effects have two seconds for what is in pieces
+            a.timers.removal = time + (if bursts { 2 * TICKS_PER_SECOND } else { day })
+        }
+    }
+    goes
+}
+
+/// The variables that count the dead.
+priv fn World.count_death(mut world: World, id: ActorId) needs { std.Log, gemrb.res.Resources } {
+    let .Some(actor) = world.actor(id) else { return }
+    let (name, kill_var, counter, looks) = (actor.core.name, actor.kill_var, actor.kill_counter, actor.appearance_flags)
+    let (sets_var, counts, numbers) = (actor.sets_death_var != 0, actor.counts_kill != 0, actor.death_counters)
+    let race = signed_of(actor.stat(gemrb.ie.IE_RACE))
+    if world.rules.has(gemrb.ie.GFFlags.HAS_KAPUTZ) {
+        let start = if looks & APP_ADDKILL != 0 { "KILL_" } else { "" }
+        let sides = [(APP_FACTION, "faction", gemrb.ie.IE_FACTION), (APP_TEAM, "team", gemrb.ie.IE_TEAM)]
+        if looks & APP_DEATHTYPE != 0 { world.count_dead(true, start, kill_var, "") }
+        for (flag, table, stat) in sides {
+            let value = if world.actor(id) is .Some(a) { signed_of(a.base[stat.to_u64()]) } else { 0 }
+            if looks & flag != 0 && gemrb.formats.load_symbols(table) is .Some(names) { world.count_dead(true, start, gemrb.strings.VarName.new(names.text(value)), "") }
+        }
+        if looks & APP_DEATHVAR != 0 { world.count_dead(true, "", name, "_DEAD") }
+    } else {
+        // also without a name, as in C++
+        world.set_death_variable(false, kill_var, 1)
+        world.count_dead(false, world.rules.death_prefix(), name, "")
+    }
+    world.count_dead(false, "", counter, "")
+    if sets_var && !name.is_empty() {
+        world.set_death_variable(false, death_name("", name, "_DEAD"), 1)
+        world.count_dead(false, "", name, "_KILL_CNT")
+    }
+    if counts && gemrb.formats.load_symbols("race") is .Some(names) {
+        world.count_dead(false, "KILL_", gemrb.strings.VarName.new(names.text(race)), "_CNT")
+    }
+    for i in 0..COUNTERS.len() {
+        if looks & (APP_GOOD << i.to_u32()) == 0 { continue }
+        let number = gemrb.strings.VarName.new(COUNTERS[i])
+        world.set_death_variable(false, number, (world.game.core.locals.get_cloned(number) ?? 0).wrapping_add(to_bits(numbers[i].to_i32())))
+    }
+}
+
+/// GetDeathVarFormat
+priv fn Rules.death_prefix(rules: Rules) -> str { if rules.has(gemrb.ie.GFFlags.IWD2_DEATHVARFORMAT) { "_DEAD" } else { "SPRITE_IS_DEAD" } }
+
+/// A name that is too long loses its end.
+priv fn death_name(start: str, name: gemrb.strings.VarName, end: str) -> gemrb.strings.VarName needs { std.Log } {
+    let bytes: Vec<u8> = []
+    bytes.append_cloned(std.bytes.of_str(start))
+    bytes.append_cloned(name.to_bytes())
+    bytes.append_cloned(std.bytes.of_str(end))
+    if bytes.len() > 32 { gemrb.log.error("Actor", "Scriptname ${name.to_str() ?? ""} is too long for generating death globals!") }
+    gemrb.strings.VarName.from_bytes(bytes)
+}
+
+/// UpdateOrCreate, in `kill_vars` or in the variables of the game. PST has no new variables.
+priv fn World.set_death_variable(mut world: World, kaputz: bool, name: gemrb.strings.VarName, value: u32) {
+    let is_known = if kaputz { world.game.kill_vars.contains(name) } else { world.game.core.locals.contains(name) }
+    if !is_known && world.rules.has(gemrb.ie.GFFlags.NO_NEW_VARIABLES) { return }
+    if kaputz { world.game.kill_vars.insert(name, value) } else { world.game.core.locals.insert(name, value) }
+}
+
+/// IncrementDeathVariable. Nothing without a name.
+priv fn World.count_dead(mut world: World, kaputz: bool, start: str, name: gemrb.strings.VarName, end: str) needs { std.Log } {
+    if name.is_empty() { return }
+    let full = death_name(start, name, end)
+    let old = (if kaputz { world.game.kill_vars.get_cloned(full) } else { world.game.core.locals.get_cloned(full) }) ?? 0
+    world.set_death_variable(kaputz, full, old.wrapping_add(1))
+}
+
+/// Resurrect. 0,0 leaves the actor where it is.
+pub fn World.resurrect(mut world: World, id: ActorId, at: gemrb.geom.Point) needs { std.Log, gemrb.res.Resources, Effects, GuiRules } {
+    let .Some(actor) = world.actor(id) else { return }
+    if actor.stat(gemrb.ie.IE_STATE_ID) & gemrb.ie.STATE_DEAD == 0 { return }
+    let (name, looks) = (actor.core.name, actor.appearance_flags)
+    let _ = world.modify_actor(id) { mut a => a.core.flags = (a.core.flags & IF_FROMGAME) | IF_ACTIVE | IF_VISIBLE }
+    world.change_base_bits(id, gemrb.ie.IE_STATE_ID, gemrb.ie.STATE_DEAD, false)
+    let _ = world.modify_actor(id) { mut a => a.base[gemrb.ie.IE_GENERAL.to_u64()] = gemrb.ie.GEN_HUMANOID }
+    let _ = world.change_base(id, gemrb.ie.IE_STATE_ID, 0)
+    let _ = world.change_base(id, gemrb.ie.IE_AVATARREMOVAL, 0)
+    let _ = world.modify_actor(id) { mut a => a.dead_area = gemrb.strings.ResRef.new("") }
+    if at != gemrb.geom.Point.new(0, 0) { world.set_position(id, at) }
+    let shows = if world.actor(id) is .Some(now) { world.shows_morale(now) } else { false }
+    if shows { let _ = world.change_base(id, gemrb.ie.IE_MORALE, 10) }
+    // spells that give more have an effect for it
+    let _ = world.change_base(id, gemrb.ie.IE_HITPOINTS, 1)
+    world.stop(.Actor(id))
+    world.set_stance(id, EMERGING)
+    if !world.rules.has(gemrb.ie.GFFlags.HAS_KAPUTZ) {
+        let variable = death_name(world.rules.death_prefix(), name, "")
+        if world.game.core.locals.contains(variable) { world.game.core.locals.insert(variable, 0) }
+    } else if looks & APP_DEATHVAR != 0 {
+        let variable = death_name("", name, "_DEAD")
+        let count = world.game.kill_vars.get_cloned(variable) ?? 0
+        if count > 0 { world.game.kill_vars.insert(variable, count - 1) }
+    }
+    world.delay_comment(id)
+}
+
+/// PartyMemberDied: one of the others says something, best one who has a special line for this member.
+pub fn World.party_member_died(mut world: World, id: ActorId) needs { std.Log, gemrb.res.Resources } {
+    let .Some(actor) = world.actor(id) else { return }
+    let (area, dead) = (actor.core.area, actor.core.name)
+    let size = world.game.party.len()
+    if size == 0 { return }
+    let start = world.draw(1, size.to_i32()).to_u64()
+    let speaker: Option<ActorId> = .None
+    for i in start..start + size {
+        let member = world.game.party[i % size]
+        if member == id { continue }
+        let .Some(other) = world.actor(member) else { continue }
+        let name = other.core.name
+        if other.stat(gemrb.ie.IE_STATE_ID) & gemrb.ie.STATE_DEAD != 0 || other.stat(gemrb.ie.IE_MC_FLAGS) & gemrb.ie.MC_EXPORTABLE != 0 { continue }
+        if other.core.area != area { continue }
+        // an empty field is special too, as in C++
+        let is_special = if world.death_line(name, dead, true) is .Some(line) { !line.starts_with("0") } else { false }
+        if is_special {
+            speaker = .Some(member)
+            break
+        }
+        if speaker.is_none() { speaker = .Some(member) }
+    }
+    if speaker is .Some(who) { world.react_to_death(who, dead) }
+}
+
+/// The field of death.2da: what the one says about the other. None without the table.
+priv fn World.death_line(mut world: World, speaker: gemrb.strings.VarName, dead: gemrb.strings.VarName, silent: bool) -> Option<str> needs {
+    std.Log, gemrb.res.Resources
+} {
+    let .Some(table) = world.tables.load("death", silent) else { return .None }
+    .Some(table.field_named(speaker.to_str() ?? "", dead.to_str() ?? "").to_owned())
+}
+
+/// ReactToDeath
+// shortcut: nobody waits for the end of the sound, until the host of WS-13 knows its length
+pub fn World.react_to_death(mut world: World, id: ActorId, dead: gemrb.strings.VarName) needs { std.Log, gemrb.res.Resources } {
+    let .Some(actor) = world.actor(id) else { return }
+    let (name, slot) = (actor.core.name, actor.party_slot)
+    let .Some(line) = world.death_line(name, dead, false) else {
+        // the Icewind Dales have no such table
+        let count = world.tables.vb_data("SPECIAL_COUNT")
+        let _ = world.speak(id, REACTION_SOUND, count)
+        return
+    }
+    if line.starts_with("0") || line.starts_with("1") {
+        let _ = world.speak(id, if line.starts_with("0") { REACTION_SOUND } else { SPECIAL_REACTION_SOUND }, 1)
+        return
+    }
+    let sounds = std.text.split(line, ",")
+    let choice = world.draw(1, sounds.len().to_i32()) - 1
+    let sound = gemrb.strings.ResRef.new(sounds[choice.to_u64()])
+    if slot != 0 { world.report(.Sound(Sound { name: sound, preset: .Dialog, channel: "CHARACT${slot - 1}" })) }
+}

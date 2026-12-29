@@ -1,0 +1,874 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+/// Values of a fight: dice, chances to hit, armor, bonuses of weapons and saving throws.
+namespace gemrb.world
+
+pub const LR_CRITICAL: u32 = 1
+pub const LR_DAMAGELUCK: u32 = 2
+pub const LR_NEGATIVE: u32 = 4
+
+pub const WEAPON_MELEE: u32 = 1
+pub const WEAPON_BYPASS: u32 = 0x10000
+
+/// WEAPON_STYLEMASK
+const STYLE_MASK: u32 = 15
+/// WEAPON_FIST
+const HAND_FIST: u32 = 0
+
+/// FT_COMBAT
+const FT_COMBAT: u32 = 2
+
+/// CLASS_FLAG of the settings of modal feats
+const EXPERTISE_SETTING: u64 = 3
+const POWER_ATTACK_SETTING: u64 = 4
+
+/// STAT_DEX_MISSILE, a column of dexmod.2da
+const MISSILE_COLUMN: u64 = 1
+
+/// Columns of wspecial.2da
+const STAR_TO_HIT: u64 = 0
+const STAR_DAMAGE: u64 = 1
+const STAR_SPEED: u64 = 2
+
+/// difficultySaveMod: a row of difflvls.2da
+const SAVE_MOD: u64 = 3
+
+// bits of the file of an item (IE_ITEM_*)
+const FILE_TWO_HANDED: u32 = 2
+const FILE_CURSED: u32 = 0x10
+const FILE_MAGICAL: u32 = 0x40
+const FILE_SILVER: u32 = 0x100
+const FILE_COLD_IRON: u32 = 0x200
+
+/// The kit of the clerics of Bane.
+const CLERIC_OF_BANE: u32 = 0x200000
+
+/// In the order of the bits of a file: spells, breath, death, wands and polymorph. IWD2 uses the last three for fortitude, reflexes and will.
+const SAVE_STATS: [u32; 5] = [
+    gemrb.ie.IE_SAVEVSSPELL, gemrb.ie.IE_SAVEVSBREATH, gemrb.ie.IE_SAVEVSDEATH, gemrb.ie.IE_SAVEVSWANDS, gemrb.ie.IE_SAVEVSPOLY,
+]
+const FORTITUDE: u64 = 2
+const REFLEXES: u64 = 3
+const WILL: u64 = 4
+
+@derive(Copy, Eq, Show)
+pub struct CombatDetails { pub to_hit: i32, pub damage: i32, pub speed: i32, pub critical: i32, pub style: i32 }
+
+/// A row of dmginfo.2da. `text` is one of `gemrb.ie.HCStrings`, `resistance` a stat, and `bonus_kind` the number of the kind in the effects for bonuses.
+/// The body falls apart if the hit points go that far below 0.
+@derive(Copy, Eq, Show)
+pub struct DamageKind { pub text: u32, pub resistance: u32, pub bonus_kind: i32, pub reduced: bool, pub chunks_at: i32 }
+
+// messages and effects
+
+/// DisplayConstantString, or DisplayConstantStringName with a speaker, for those who want to read about fights.
+fn World.tell_fight(mut world: World, text: u32, speaker: Option<ActorId> = .None) {
+    if world.control.feedback & FT_COMBAT == 0 { return }
+    let who: Option<ScriptableRef> = if speaker is .Some(id) { .Some(.Actor(id)) } else { .None }
+    world.report(.Message(Message { text: .Constant(text), color: world.rules.colors.get("WHITE"), speaker: who }))
+}
+
+/// CreateEffect and ApplyEffect. An effect that the game does not know is nothing.
+fn World.cause(
+    mut world: World, target: ActorId, caster: ActorId, name: str, parameter1: u32 = 0, parameter2: u32 = 0, timing: u16 = 1, duration: u32 = 0,
+) needs { Effects } {
+    let .Some(opcode) = world.rules.opcode(name) else { return }
+    let effect = gemrb.formats.Effect { opcode, parameter1, parameter2, timing, duration }
+    Effects.apply(mut world, EffectList { effects: [LiveEffect { effect, caster: caster.id }] }, target, .Some(.Actor(caster)), gemrb.geom.Point.new(-1, -1))
+}
+
+// dice
+
+/// LuckyRoll. Luck never makes a critical hit or miss: with LR_CRITICAL they come only from the dice.
+@overflow(wrap)
+pub fn World.lucky_roll(mut world: World, id: ActorId, dice: i32, sides: i32, add: i32 = 0, flags: u32 = LR_CRITICAL, opponent: Option<ActorId> = .None) -> i32 {
+    let luck: i32 = 0
+    if world.actor(id) is .Some(actor) {
+        luck = actor.safe_stat(gemrb.ie.IE_LUCK)
+        if flags & LR_DAMAGELUCK != 0 { luck += actor.safe_stat(gemrb.ie.IE_DAMAGELUCK) }
+    }
+    if opponent is .Some(other) { if world.actor(other) is .Some(actor) { luck -= actor.safe_stat(gemrb.ie.IE_LUCK) } }
+    if flags & LR_NEGATIVE != 0 { luck = -luck }
+    if dice < 1 || sides < 1 { return std.num.max(add + luck, 1) }
+
+    let (result, misses, hits) = (0i32, 0i32, 0i32)
+    for _ in 0..dice {
+        let roll = world.draw(1, sides)
+        if roll == 1 { misses += 1 } else if roll == sides { hits += 1 }
+        result += std.num.clamp(roll + luck, 1, sides)
+    }
+    if flags & LR_CRITICAL == 0 { return result + add }
+    if misses == dice { return 1 }
+    if hits == dice { return sides * dice }
+    std.num.min(result + add, sides * dice - 1)
+}
+
+// positions
+
+/// IsBehind: only the direction counts, with 2 steps to each side.
+pub fn World.is_behind(world: World, id: ActorId, target: ActorId) -> bool {
+    let .Some(actor) = world.actor(id) else { return false }
+    let .Some(other) = world.actor(target) else { return false }
+    let way = gemrb.geom.Orientation.facing(actor.core.position, other.core.position)
+    [-2i32, -1, 0, 1, 2].any { steps => way.next(steps) == other.motion.orientation }
+}
+
+/// WithinPersonalRange: between the circles of the two.
+pub fn World.is_within_range(world: World, id: ActorId, target: ActorId, feet: u32) -> bool {
+    let .Some(actor) = world.actor(id) else { return false }
+    let .Some(other) = world.actor(target) else { return false }
+    let distance = other.distance_from(actor.core.position).saturating_sub(actor.radius().to_u32())
+    distance <= (foot_towards(actor.core.position, other.core.position) * feet.to_f32()).to_u32()
+}
+
+/// IsInvisibleTo: `kinds` are 1 for the usual invisibility, 2 for the improved one and 4 for a sanctuary.
+pub fn World.is_invisible_to(world: World, id: ActorId, viewer: Option<ActorId>, kinds: u32) -> bool {
+    let .Some(actor) = world.actor(id) else { return false }
+    if world.rules.has(gemrb.ie.GFFlags.RULES_3ED) {
+        if to_bits(actor.safe_stat(gemrb.ie.IE_MC_FLAGS)) & gemrb.ie.MC_SEENPARTY != 0 || world.control.dialog_flags & DF_IN_DIALOG != 0 { return false }
+    }
+    if actor.is_underground() { return true }
+    if viewer is .Some(other) { if world.actor(other) is .Some(seeing) { if seeing.safe_stat(gemrb.ie.IE_SEEINVISIBLE) != 0 { return false } } }
+    let state = to_bits(actor.safe_stat(gemrb.ie.IE_STATE_ID))
+    (kinds & 1 != 0 && state & world.rules.invisible_state() != 0) || (kinds & 2 != 0 && state & gemrb.ie.STATE_INVIS2 != 0) ||
+        (kinds & 4 != 0 && actor.has_spell_state(gemrb.ie.SS_SANCTUARY))
+}
+
+// kinds of creatures
+
+/// ID_Allegiance
+priv fn is_on_side(allegiance: u32, wanted: u32) -> bool {
+    match wanted {
+        0 | gemrb.ie.EA_ANYTHING => true,
+        gemrb.ie.EA_GOODCUTOFF => allegiance <= gemrb.ie.EA_GOODCUTOFF,
+        gemrb.ie.EA_NOTGOOD => allegiance >= gemrb.ie.EA_NOTGOOD,
+        gemrb.ie.EA_NOTNEUTRAL => allegiance >= gemrb.ie.EA_EVILCUTOFF || allegiance <= gemrb.ie.EA_GOODCUTOFF,
+        gemrb.ie.EA_NOTEVIL => allegiance <= gemrb.ie.EA_NOTEVIL,
+        gemrb.ie.EA_EVILCUTOFF => allegiance >= gemrb.ie.EA_EVILCUTOFF,
+        _ => allegiance == wanted,
+    }
+}
+
+/// match_ids: `table` is the number of a kind of creature in effects, such as 4 for races.
+pub fn World.matches_ids(world: World, target: ActorId, table: u32, value: u32) -> bool {
+    if value == 0 { return true }
+    let .Some(actor) = world.actor(target) else { return false }
+    match table {
+        2 => is_on_side(actor.stat(gemrb.ie.IE_EA), value),
+        3 => (value == gemrb.ie.GEN_DEAD && actor.stat(gemrb.ie.IE_STATE_ID) & gemrb.ie.STATE_DEAD != 0) || actor.stat(gemrb.ie.IE_GENERAL) == value,
+        5 => world.active_class(actor) == value,
+        8 => {
+            // each half counts alone
+            let alignment = actor.stat(gemrb.ie.IE_ALIGNMENT)
+            return [0xfu32, 0xf0].all { half => value & half == 0 || value & half == alignment & half }
+        }
+        9 => world.class_mask(actor) & value != 0,
+        0 => actor.stat(gemrb.ie.IE_FACTION) == value,
+        1 => actor.stat(gemrb.ie.IE_TEAM) == value,
+        4 => actor.stat(gemrb.ie.IE_RACE) == value,
+        6 => actor.stat(gemrb.ie.IE_SPECIFIC) == value,
+        7 => actor.stat(gemrb.ie.IE_SEX) == value,
+        _ => false,
+    }
+}
+
+/// BonusAgainstCreature: the sum of the effects with this name that are about such a target.
+@overflow(wrap)
+pub fn World.bonus_against(world: World, id: ActorId, effect: str, target: ActorId) -> i32 {
+    let .Some(opcode) = world.rules.opcode(effect) else { return 0 }
+    let .Some(actor) = world.actor(id) else { return 0 }
+    let .Some(other) = world.actor(target) else { return 0 }
+    let sum: u32 = 0
+    for one in actor.effects.effects {
+        let e = one.effect
+        if !matches(e, opcode) { continue }
+        // unlike in match_ids the numbers have to be equal, except for the classes of IWD2, and an unknown table is about everybody
+        let is_meant = match e.parameter2 {
+            2 => other.stat(gemrb.ie.IE_EA) == e.parameter1,
+            3 => other.stat(gemrb.ie.IE_GENERAL) == e.parameter1,
+            8 => other.stat(gemrb.ie.IE_ALIGNMENT) == e.parameter1,
+            table if table <= 9 => world.matches_ids(target, table, e.parameter1),
+            _ => true,
+        }
+        if e.parameter1 == 0 || is_meant { sum += if e.parameter3 == 0 { 2 } else { e.parameter3 } }
+    }
+    signed_of(sum)
+}
+
+/// GetRacialEnemyBonus. In IWD2 a ranger gets more enemies with his levels.
+@overflow(wrap)
+pub fn World.racial_enemy_bonus(world: World, id: ActorId, target: Option<ActorId>) -> i32 {
+    let .Some(enemy) = target else { return 0 }
+    let .Some(actor) = world.actor(id) else { return 0 }
+    let .Some(other) = world.actor(enemy) else { return 0 }
+    let race = other.stat(gemrb.ie.IE_RACE)
+    let is_iwd2 = world.rules.has(gemrb.ie.GFFlags.RULES_3ED)
+    let bonus = if is_iwd2 { (signed_of(world.class_level(actor, IS_RANGER)) + 4) / 5 } else { 4 }
+    if actor.stat(gemrb.ie.IE_HATEDRACE) == race { return bonus }
+    if is_iwd2 { for i in 0u32..7 { if actor.stat(gemrb.ie.IE_HATEDRACE2 + i) == race { return bonus - i.to_i32() - 1 } } }
+    0
+}
+
+// armor
+
+/// GetFeat: how often the feat was taken.
+fn World.feat_level(world: World, actor: Actor, feat: u32) -> i32 {
+    if !actor.has_feat(feat) { return 0 }
+    let stat = world.rules.feat_stats.get_cloned(feat.to_u64()) ?? 0
+    if stat == 0 { 1 } else { signed_of(actor.stat(stat)) }
+}
+
+/// GetArmorPenalty and GetShieldPenalty of the item in the slot, and if the item is magical.
+priv fn World.slot_penalty(world: World, id: ActorId, slot: i32, kind: u32) -> (i32, bool) needs { gemrb.res.Resources } {
+    if slot < 0 { return (0, false) }
+    let .Some(entry) = world.carried(id, slot.to_u64()) else { return (0, false) }
+    let is_magical = entry.item.flags & MAGICAL != 0
+    let .Some(file) = world.load_item(entry.item.name) else { return (0, is_magical) }
+    let rules = world.rules.item_kind(file.kind.to_u32())
+    (if rules.slots & kind != 0 { rules.skill_penalty } else { 0 }, is_magical)
+}
+
+/// GetArmorWeightClass, by the penalty: 0 for none and robes, 1 light, 2 medium, 3 heavy.
+priv fn weight_class(penalty: i32) -> i32 { if penalty < 1 { 0 } else if penalty < 4 { 1 } else if penalty < 7 { 2 } else { 3 } }
+
+/// GetArmorSkillPenalty for an attack: of the armor and of the shield, without what the actor has learned.
+pub fn World.armor_penalty(world: World, id: ActorId) -> (i32, i32) needs { gemrb.res.Resources } {
+    let .Some(actor) = world.actor(id) else { return (0, 0) }
+    if !world.rules.has(gemrb.ie.GFFlags.RULES_3ED) { return (0, 0) }
+    let (armor, is_magical) = world.slot_penalty(id, world.rules.armor_slot().to_i32(), ARMOR_BIT)
+    if world.feat_level(actor, gemrb.ie.Feat.ArmourProficiency.to_u32()) >= weight_class(armor) { armor = 0 }
+    if is_magical { armor = std.num.max(armor - 1, 0) }
+    let (shield, is_magical_too) = world.slot_penalty(id, world.rules.shield_slot(actor.inventory.equipped), SHIELD_BIT)
+    if is_magical_too { shield = std.num.max(shield - 1, 0) }
+    if actor.has_feat(gemrb.ie.Feat.ShieldProf.to_u32()) { shield = 0 }
+    (armor, shield)
+}
+
+/// The first of the kinds, or the second one if the actor resists it less.
+priv fn World.weaker_kind(world: World, actor: Actor, first: u32, second: u32) -> u32 {
+    let resisted = [if world.rules.damage_kinds.get_cloned(kind) is .Some(rules) && rules.resistance.to_u64() < STATS { actor.safe_stat(rules.resistance) } else { 0 } for kind in [first, second]]
+    if resisted[0] > resisted[1] { second } else { first }
+}
+
+/// ConvertDamageType: the damage of an ability. Those with two kinds take the one that the actor resists less.
+pub fn World.damage_kind_of(world: World, id: ActorId, header_kind: u32) -> u32 {
+    let .Some(actor) = world.actor(id) else { return gemrb.ie.DAMAGE_CRUSHING }
+    match header_kind {
+        1 => gemrb.ie.DAMAGE_PIERCING,
+        3 => gemrb.ie.DAMAGE_SLASHING,
+        4 => if world.rules.has(gemrb.ie.GFFlags.RULES_3ED) { gemrb.ie.DAMAGE_PIERCINGMISSILE } else { gemrb.ie.DAMAGE_MISSILE },
+        5 => gemrb.ie.DAMAGE_STUNNING,
+        6 => world.weaker_kind(actor, gemrb.ie.DAMAGE_CRUSHING, gemrb.ie.DAMAGE_PIERCING),
+        7 => world.weaker_kind(actor, gemrb.ie.DAMAGE_SLASHING, gemrb.ie.DAMAGE_PIERCING),
+        8 => world.weaker_kind(actor, gemrb.ie.DAMAGE_CRUSHING, gemrb.ie.DAMAGE_SLASHING),
+        9 => gemrb.ie.DAMAGE_CRUSHINGMISSILE,
+        _ => gemrb.ie.DAMAGE_CRUSHING,
+    }
+}
+
+/// GetDefense: the armor class against such an attack.
+@overflow(wrap)
+pub fn World.defense(mut world: World, id: ActorId, kind: u32, flags: u32, attacker: Option<ActorId>) -> i32 needs { std.Log, gemrb.res.Resources } {
+    let .Some(actor) = world.actor(id) else { return 0 }
+    let is_iwd2 = world.rules.has(gemrb.ie.GFFlags.RULES_3ED)
+    let ac = actor.armor_class
+    let damage = world.damage_kind_of(id, kind)
+    let stat = match damage {
+        gemrb.ie.DAMAGE_CRUSHING => gemrb.ie.IE_ACCRUSHINGMOD,
+        gemrb.ie.DAMAGE_PIERCING => gemrb.ie.IE_ACPIERCINGMOD,
+        gemrb.ie.DAMAGE_SLASHING => gemrb.ie.IE_ACSLASHINGMOD,
+        gemrb.ie.DAMAGE_MISSILE => gemrb.ie.IE_ACMISSILEMOD,
+        gemrb.ie.DAMAGE_PIERCINGMISSILE | gemrb.ie.DAMAGE_CRUSHINGMISSILE => if is_iwd2 { gemrb.ie.IE_ACMISSILEMOD } else { std.u32.MAX },
+        _ => std.u32.MAX,
+    }
+    let defense = if stat == std.u32.MAX { 0 } else { signed_of(actor.stat(stat)) }
+    let sees_dodging = actor.stat(gemrb.ie.IE_UNCANNY_DODGE) & 0x100 == 0
+
+    let is_melee = if world.used_ability(id) is .Some(ability) { ability.kind == MELEE_ABILITY } else { false }
+    if is_melee && !world.is_dual_wielding(id) {
+        let (other_hand, _) = world.used_weapon(id, true)
+        if other_hand.is_none() {
+            let stars = world.stars(id, gemrb.ie.IE_PROFICIENCYSINGLEWEAPON)
+            defense += world.tables.weapon_style_bonus(.SingleWeapon, stars.to_u64(), .ACBase)
+        } else if damage == gemrb.ie.DAMAGE_MISSILE {
+            let stars = world.stars(id, gemrb.ie.IE_PROFICIENCYSWORDANDSHIELD)
+            defense += world.tables.weapon_style_bonus(.SwordAndShield, stars.to_u64(), .ACMissile)
+        }
+    }
+
+    defense += ac.total
+    if flags & WEAPON_BYPASS != 0 {
+        // the second edition has the armor in the deflection
+        defense -= if world.rules.has(gemrb.ie.GFFlags.REVERSE_TOHIT) { ac.deflection } else { ac.armor + ac.shield }
+    }
+    let .Some(other) = attacker else { return defense }
+    let .Some(foe) = world.actor(other) else { return defense }
+
+    if world.is_invisible_to(other, .Some(id), 3) {
+        let loses_dexterity = if is_iwd2 { sees_dodging } else { flags & WEAPON_MELEE != 0 && signed_of(foe.stat(gemrb.ie.IE_BACKSTABDAMAGEMULTIPLIER)) > 1 }
+        if loses_dexterity { defense -= ac.dexterity }
+    }
+    // a low armor class is a good one (D915)
+    if !is_iwd2 && world.is_invisible_to(id, .Some(other), 3) { defense -= 4 }
+    // the same for both of these (D927)
+    if world.rules.has(gemrb.ie.GFFlags.PST_STATE_FLAGS) {
+        let race = foe.stat(gemrb.ie.IE_RACE)
+        let has_truce = (world.game.core.locals.get_cloned(gemrb.strings.VarName.new("Dead_Truce")) ?? 0) != 0
+        if foe.stat(gemrb.ie.IE_GENERAL) == gemrb.ie.GEN_UNDEAD && has_truce { defense -= 4 }
+        // SHADOW_MARK_1 to SHADOW_MARK_3
+        if race >= 53 && race <= 55 && world.game.party.any({ member => world.count_items(member, gemrb.strings.ResRef.new("NTOKEN"), false, true) != 0 }) {
+            defense -= 3
+        }
+    }
+    let bonus = world.bonus_against(id, "ACVsCreatureType", other)
+    // more is better in IWD2 (D916)
+    if is_iwd2 { defense + bonus } else { defense - bonus }
+}
+
+// chances to hit
+
+/// GetNonProficiencyPenalty
+priv fn World.star_bonus(mut world: World, id: ActorId, stars: i32) -> i32 needs { std.Log, gemrb.res.Resources } {
+    let .Some(actor) = world.actor(id) else { return 0 }
+    let has_fists = actor.inventory.equipped == NO_EQUIPPED
+    let class = world.active_class(actor)
+    let bonus = if has_fists { 0 } else { world.tables.weapon_special_bonus(STAR_TO_HIT, stars.to_u64()) }
+    if stars != 0 || world.rules.has(gemrb.ie.GFFlags.RULES_3ED) { return bonus }
+    let .Some(rules) = world.rules.classes.get_view(class.to_u64()) else { return bonus - 4 }
+    if has_fists { bonus } else { bonus + rules.no_proficiency_penalty }
+}
+
+/// What GetProficiencyBonus finds.
+@derive(Copy)
+priv struct StyleBonuses { to_hit: i32 = 0, style: i32 = 0, damage: i32 = 0, speed: i32 = 0, critical: i32 = 0 }
+
+/// GetProficiencyBonus: of the race and of the way to fight, such as with two weapons.
+priv fn World.style_bonuses(mut world: World, id: ActorId, left: bool) -> StyleBonuses needs { std.Log, gemrb.res.Resources } {
+    let .Some(actor) = world.actor(id) else { return StyleBonuses {} }
+    let is_dual = world.is_dual_wielding(id)
+    let weapon = actor.weapons[if left && is_dual { 1u64 } else { 0 }]
+    let race = world.race_name(actor)
+    if world.rules.has(gemrb.ie.GFFlags.RULES_3ED) {
+        let is_ambidextrous = actor.has_feat(gemrb.ie.Feat.Ambidexterity.to_u32())
+        let has_trained = actor.has_feat(gemrb.ie.Feat.TwoWeaponFighting.to_u32())
+        if is_dual && world.class_level(actor, IS_RANGER) != 0 {
+            // rangers have both feats in light armor
+            let (armor, _) = world.slot_penalty(id, world.rules.armor_slot().to_i32(), ARMOR_BIT)
+            if weight_class(armor) <= 1 {
+                is_ambidextrous = true
+                has_trained = true
+            }
+        }
+        let has_simple = actor.weapons[1].flags & HAND_FINESSE != 0
+        let bonus = world.tables.racial_thac0_bonus(weapon.proficiency.to_u32(), race)
+        if !is_dual { return StyleBonuses { to_hit: bonus } }
+        let .Some(table) = world.tables.load("dwmods") else { return StyleBonuses { to_hit: bonus } }
+        let hand = if weapon.flags & HAND_LEFT != 0 { "LEFT" } else { "RIGHT" }
+        for (row, counts) in [("BASE", true), ("AMBIDEXTERITY", is_ambidextrous), ("2WFIGHTING", has_trained), ("SIMPLEWEAPONS", has_simple)] {
+            if counts { bonus += table.int_named(row, hand) }
+        }
+        return StyleBonuses { to_hit: bonus }
+    }
+
+    let bonus = world.tables.racial_thac0_bonus(weapon.proficiency.to_u32(), race)
+    let is_melee = weapon.flags & HAND_MELEE != 0
+    if !is_dual && !is_melee { return StyleBonuses { to_hit: bonus } }
+    let (stat, style): (u32, gemrb.formats.WeaponStyle) = if is_dual { (gemrb.ie.IE_PROFICIENCY2WEAPON, .TwoWeapons) } else if weapon.item_flags & NEEDS_TWO_HANDS != 0 {
+        (gemrb.ie.IE_PROFICIENCY2HANDED, .TwoHanded)
+    } else {
+        let (shield, _) = world.used_weapon(id, true)
+        if shield.is_none() { (gemrb.ie.IE_PROFICIENCYSINGLEWEAPON, .SingleWeapon) } else { (gemrb.ie.IE_PROFICIENCYSWORDANDSHIELD, .SwordAndShield) }
+    }
+    let count = world.stars(id, stat)
+    let stars = count.to_u64()
+    let damage: i32 = 0
+    // each of two hands has its own bonus once (D917), and otherwise both count
+    if !is_dual || left { damage += world.tables.weapon_style_bonus(style, stars, .DamageLeft) }
+    if !is_dual || !left { damage += world.tables.weapon_style_bonus(style, stars, .DamageRight) }
+    StyleBonuses {
+        to_hit: bonus + world.tables.weapon_style_bonus(style, stars, if is_dual && left { .THAC0Left } else { .THAC0Right })
+        style: 1000 * count + stat.to_i32()
+        damage
+        speed: world.tables.weapon_style_bonus(style, stars, .Speed)
+        critical: world.tables.weapon_style_bonus(style, stars, .CriticalRoll)
+    }
+}
+
+/// GetCombatDetails: none if the weapon cannot hit. It also sets `to_hit` of the actor and `proficiency_damage` of the weapon.
+@overflow(wrap)
+pub fn World.combat_details(mut world: World, id: ActorId, left: bool, target: Option<ActorId>) -> Option<CombatDetails> needs { std.Log, gemrb.res.Resources } {
+    let _ = world.number_of_attacks(id)
+    let is_dual = world.is_dual_wielding(id)
+    let hand: u64 = if left && is_dual { 1 } else { 0 }
+    let .Some(actor) = world.actor(id) else { return .None }
+    let weapon = actor.weapons[hand]
+    let .Some(ability) = world.ability_of(id, weapon) else { return .None }
+    let is_iwd2 = world.rules.has(gemrb.ie.GFFlags.RULES_3ED)
+    let is_reversed = world.rules.has(gemrb.ie.GFFlags.REVERSE_TOHIT)
+    let state = actor.stat(gemrb.ie.IE_STATE_ID)
+    let is_ranger = world.class_level(actor, IS_RANGER) != 0
+    let (class, kit) = (world.class_name(world.active_class(actor)), world.kit_name(actor.stat(gemrb.ie.IE_KIT)))
+    let hand_damage = if !is_dual { 0 } else if left { gemrb.ie.IE_DAMAGEBONUSLEFT } else { gemrb.ie.IE_DAMAGEBONUSRIGHT }
+    let damage = ability.damage_bonus.to_i32() + weapon.launcher_damage + signed_of(actor.stat(gemrb.ie.IE_DAMAGEBONUS))
+    if is_dual { damage += signed_of(actor.stat(hand_damage)) }
+    if is_iwd2 { if actor.personal is .Some(personal) { damage += signed_of(personal.extra_settings[POWER_ATTACK_SETTING]) } }
+    let speed = -signed_of(actor.stat(gemrb.ie.IE_PHYSICALSPEED))
+    let has_help = actor.has_spell_state(gemrb.ie.SS_TENSER) || world.has_magic_weapon(id)
+    let stars = world.proficiency(id, weapon.proficiency) & STARS_MASK.to_i32()
+    if stars == 0 && has_help { stars = 1 }
+
+    let star_damage = world.tables.weapon_special_bonus(STAR_DAMAGE, stars.to_u64())
+    speed += world.tables.weapon_special_bonus(STAR_SPEED, stars.to_u64())
+    if is_ranger { damage += world.racial_enemy_bonus(id, target) }
+    let style = world.style_bonuses(id, left)
+    let proficiency = world.star_bonus(id, stars) + style.to_hit
+    if is_reversed { proficiency = -proficiency }
+    if world.tables.load("clasthac", true) is .Some(table) { proficiency += table.int_named("BONUS", kit) + table.int_named("BONUS", class) }
+    let to_hit = signed_of(ability.thac0_bonus.to_u32()) + weapon.launcher_to_hit
+    let _ = world.modify_actor(id) { mut a =>
+        a.weapons[hand].proficiency_damage = star_damage
+        a.to_hit.weapon = if is_reversed { -to_hit } else { to_hit }
+        a.to_hit.proficiency = proficiency
+    }
+    let critical = style.critical
+    if world.rules.has(gemrb.ie.GFFlags.PST_STATE_FLAGS) && state & gemrb.ie.STATE_CRIT_ENH != 0 { critical += 1 }
+    .Some(CombatDetails {
+        to_hit: world.to_hit(id, weapon.flags, target), damage: damage + star_damage + style.damage, speed: speed + style.speed, critical, style: style.style,
+    })
+}
+
+/// The ability of a weapon that hits (extHeader).
+fn World.ability_of(world: World, id: ActorId, weapon: WeaponInfo) -> Option<gemrb.formats.ItemAbility> needs { gemrb.res.Resources } {
+    let .Some(number) = weapon.ability else { return .None }
+    let .Some(file) = world.weapon_file(id, weapon) else { return .None }
+    file.abilities.get_cloned(number)
+}
+
+fn World.weapon_name(world: World, id: ActorId, weapon: WeaponInfo) -> gemrb.strings.ResRef {
+    if world.carried(id, weapon.slot.to_u64()) is .Some(entry) { entry.item.name } else { gemrb.strings.ResRef.new("") }
+}
+
+fn World.weapon_file(world: World, id: ActorId, weapon: WeaponInfo) -> Option<gemrb.formats.Item> needs { gemrb.res.Resources } {
+    world.load_item(world.weapon_name(id, weapon))
+}
+
+/// MeleePenalty
+priv fn World.melee_penalty(world: World, actor: Actor) -> i32 {
+    if world.class_level(actor, IS_MONK) == 0 && actor.inventory.equipped == NO_EQUIPPED { -4 } else { 0 }
+}
+
+/// GetToHit. The parts that `combat_details` sets stay as they are.
+@overflow(wrap)
+pub fn World.to_hit(mut world: World, id: ActorId, flags: u32, target: Option<ActorId>) -> i32 needs { std.Log, gemrb.res.Resources } {
+    let ability = world.ability_to_hit(id, flags)
+    let (armor, shield) = world.armor_penalty(id)
+    let is_dual = world.is_dual_wielding(id)
+    let .Some(actor) = world.actor(id) else { return 0 }
+    let is_iwd2 = world.rules.has(gemrb.ie.GFFlags.RULES_3ED)
+    let is_reversed = world.rules.has(gemrb.ie.GFFlags.REVERSE_TOHIT)
+    let style = flags & STYLE_MASK
+    let (attacks_left, attacks) = (actor.attacks_left, actor.attacks_per_round)
+    let number = attacks_left
+    let generic = signed_of(actor.stat(gemrb.ie.IE_HITBONUS))
+    if is_dual {
+        // each hand counts its own attacks
+        if flags & HAND_LEFT != 0 {
+            generic += signed_of(actor.stat(gemrb.ie.IE_HITBONUSLEFT))
+            number = 1
+        } else {
+            generic += signed_of(actor.stat(gemrb.ie.IE_HITBONUSRIGHT))
+            number -= 1
+        }
+    }
+    match style {
+        HAND_MELEE => generic += signed_of(actor.stat(gemrb.ie.IE_MELEETOHIT)),
+        HAND_FIST => generic += signed_of(actor.stat(gemrb.ie.IE_FISTHIT)),
+        HAND_RANGED => generic += signed_of(actor.stat(gemrb.ie.IE_MISSILEHITBONUS)),
+        _ => {}
+    }
+    if target is .Some(enemy) {
+        if world.actor(enemy) is .Some(other) {
+            // as in C++ the hand is that of the attacker
+            if style != HAND_RANGED && other.weapons[if actor.used_left_hand { 1u64 } else { 0 }].flags & HAND_RANGED != 0 { generic += 4 }
+            generic += world.melee_penalty(other) - world.melee_penalty(actor)
+            if world.class_level(actor, IS_RANGER) != 0 { generic += world.racial_enemy_bonus(id, target) }
+            generic += world.bonus_against(id, "ToHitVsCreature", enemy)
+            if is_iwd2 && style == HAND_RANGED && world.is_within_range(enemy, id, 2) {
+                generic -= if actor.has_feat(gemrb.ie.Feat.PreciseShot.to_u32()) { 4 } else { 8 }
+            }
+        }
+    }
+    let has_more_shots = style == HAND_RANGED && actor.has_spell_state(gemrb.ie.SS_RAPIDSHOT)
+    let (total, step) = (0i32, 0i32)
+    let _ = world.modify_actor(id) { mut a =>
+        a.to_hit.ability = if is_iwd2 { ability } else { -ability }
+        a.to_hit.armor = -armor
+        a.to_hit.shield = -shield
+        a.to_hit.generic = if is_reversed { -generic } else { generic }
+        a.sum_to_hit()
+        total = a.to_hit.total
+        step = a.to_hit.decrement
+    }
+    if is_reversed { return total }
+    // the additional shot is as good as the first one, and does not count for those that follow
+    if has_more_shots { if attacks_left + 1 == attacks { number = 0 } else if attacks > 2 && number > 2 { number -= 1 } }
+    // C++ has no sign here, so an attack below 0 is a late one
+    if number == 0 || number == 1 { total } else { total - (number - 1) * step }
+}
+
+/// GetTHAbilityBonus, where more is better in all games.
+@overflow(wrap)
+priv fn World.ability_to_hit(mut world: World, id: ActorId, flags: u32) -> i32 needs { std.Log, gemrb.res.Resources } {
+    let .Some(actor) = world.actor(id) else { return 0 }
+    let is_iwd2 = world.rules.has(gemrb.ie.GFFlags.RULES_3ED)
+    let style = flags & STYLE_MASK
+    let (dexterity, strength) = (0i32, 0i32)
+    if flags & (HAND_STRENGTH | HAND_STRENGTH_HIT) != 0 {
+        strength = if is_iwd2 { half_bonus(actor.stat(gemrb.ie.IE_STR)) } else {
+            world.rules.strength_bonus(0, signed_of(actor.stat(gemrb.ie.IE_STR)), signed_of(actor.stat(gemrb.ie.IE_STREXTRA)))
+        }
+    }
+    let modes: i32 = 0
+    if is_iwd2 { if actor.personal is .Some(p) { modes = signed_of(p.extra_settings[EXPERTISE_SETTING]) + signed_of(p.extra_settings[POWER_ATTACK_SETTING]) } }
+    let is_fine = style == HAND_MELEE && flags & HAND_FINESSE != 0 && actor.has_feat(gemrb.ie.Feat.WeaponFinesse.to_u32())
+    if style == HAND_RANGED || is_fine {
+        let value = actor.stat(gemrb.ie.IE_DEX)
+        dexterity = if is_iwd2 { half_bonus(value) } else { world.ability_field("dexmod", MISSILE_COLUMN, value) }
+        if style == HAND_RANGED || dexterity > strength { strength = 0 } else { dexterity = 0 }
+    }
+    dexterity + strength - modes
+}
+
+// damage of weapons
+
+/// WeaponDamageBonus: of the strength.
+pub fn World.weapon_damage_bonus(world: World, id: ActorId, weapon: WeaponInfo) -> i32 {
+    let .Some(actor) = world.actor(id) else { return 0 }
+    if weapon.flags & (HAND_STRENGTH | HAND_STRENGTH_DAMAGE) == 0 { return 0 }
+    if !world.rules.has(gemrb.ie.GFFlags.RULES_3ED) {
+        return world.rules.strength_bonus(1, signed_of(actor.stat(gemrb.ie.IE_STR)), signed_of(actor.stat(gemrb.ie.IE_STREXTRA)))
+    }
+    let bonus = half_bonus(actor.stat(gemrb.ie.IE_STR))
+    if weapon.item_flags & NEEDS_TWO_HANDS != 0 { bonus += bonus / 2 }
+    if weapon.flags & HAND_LEFT != 0 { bonus / 2 } else { bonus }
+}
+
+/// WeaponSlotMatchesHand
+priv fn is_for_hand(which: u32, has_same_name: bool, left: bool) -> bool {
+    (which == 0 && has_same_name) || (which == 1 && !left) || (which == 2 && left) || which == 3
+}
+
+/// AdjustEnchantment: against this target and with the bonuses of the attacker.
+@overflow(wrap)
+priv fn World.enchantment_against(world: World, id: ActorId, target: ActorId, weapon: WeaponInfo) -> u32 needs { gemrb.res.Resources } {
+    let .Some(actor) = world.actor(id) else { return weapon.enchantment }
+    let .Some(file) = world.weapon_file(id, weapon) else { return weapon.enchantment }
+    let (name, kind, left) = (world.weapon_name(id, weapon), file.kind.to_u32(), actor.used_left_hand)
+    let enchantment = weapon.enchantment
+    if world.rules.opcode("EnchantmentVsCreatureType") is .Some(opcode) && actor.effects.find_opcode(opcode) is .Some(i) {
+        let e = actor.effects.effects[i].effect
+        let is_meant = world.matches_ids(target, e.parameter2, e.parameter1) && (e.parameter4 == 0 || e.parameter4 == kind)
+        if is_meant && is_for_hand(e.parameter3, e.source_name == name, left) { enchantment = e.is_variable.to_u32() }
+    }
+    let .Some(opcode) = world.rules.opcode("EnchantmentBonus") else { return enchantment }
+    let .Some(i) = actor.effects.find_opcode(opcode) else { return enchantment }
+    let e = actor.effects.effects[i].effect
+    if (e.parameter4 != 0 && e.parameter4 != kind) || !is_for_hand(e.is_variable.to_u32(), e.source_name == name, left) { return enchantment }
+    let is_right = match e.parameter2 {
+        0 => weapon.enchantment <= e.parameter1,
+        1 => file.flags & FILE_MAGICAL != 0,
+        2 => file.flags & FILE_MAGICAL == 0,
+        3 => file.flags & FILE_SILVER != 0,
+        4 => file.flags & FILE_SILVER == 0,
+        5 => file.flags & (FILE_MAGICAL | FILE_SILVER) == 0,
+        6 => file.flags & FILE_TWO_HANDED != 0,
+        7 => file.flags & FILE_TWO_HANDED == 0,
+        8 => file.flags & FILE_CURSED != 0,
+        9 => file.flags & FILE_CURSED == 0,
+        10 => file.flags & FILE_COLD_IRON != 0,
+        11 => file.flags & FILE_COLD_IRON == 0,
+        _ => false,
+    }
+    if is_right { enchantment + e.parameter1 } else { enchantment }
+}
+
+/// GetBackstabDamage of the second edition. ALWAYSBACKSTAB: 1 needs neither a hidden attacker nor a place, 2 no hidden attacker and 4 no place.
+pub fn World.backstab_damage(mut world: World, id: ActorId, target: ActorId, weapon: WeaponInfo, factor: i32, damage: i32) -> i32 {
+    let .Some(actor) = world.actor(id) else { return damage }
+    let .Some(other) = world.actor(target) else { return damage }
+    let always = actor.stat(gemrb.ie.IE_ALWAYSBACKSTAB)
+    if !world.is_invisible(actor) && always & 3 == 0 { return damage }
+    // without the feature the place does not matter (D918)
+    if world.rules.has(gemrb.ie.GFFlags.PROPER_BACKSTAB) && always & 5 == 0 && !world.is_behind(id, target) { return damage }
+    if other.stat(gemrb.ie.IE_DISABLEBACKSTAB) != 0 {
+        world.tell_fight(gemrb.ie.HCStrings.BackstabFail)
+        return damage
+    }
+    if !weapon.backstabbing {
+        world.tell_fight(gemrb.ie.HCStrings.BackstabBad)
+        return damage
+    }
+    if world.control.feedback & FT_COMBAT != 0 {
+        if factor < 7 {
+            // "double" to "sextuple" follow each other
+            world.tell_fight(gemrb.ie.HCStrings.BackstabDouble + to_bits(factor - 2), .Some(id))
+        } else if factor < 10 && world.rules.has(gemrb.ie.GFFlags.JOURNAL_HAS_SECTIONS) {
+            world.report(.Message(Message {
+                text: .Reference(ieStrRef.TOB_SEPTUPLE + to_bits(factor - 7)), color: world.rules.colors.get("WHITE"), speaker: .Some(.Actor(id)),
+            }))
+        } else {
+            world.tell_value(gemrb.ie.HCStrings.BackstabDamage, "WHITE", to_bits(factor))
+        }
+    }
+    factor.wrapping_mul(damage)
+}
+
+/// GetSneakAttackDamage of IWD2, with the dice that are left.
+pub fn World.sneak_attack_damage(mut world: World, id: ActorId, target: ActorId, weapon: WeaponInfo, factor: i32, immune: bool) -> (i32, i32) needs { Effects } {
+    let .Some(actor) = world.actor(id) else { return (0, factor) }
+    let .Some(other) = world.actor(target) else { return (0, factor) }
+    let is_hidden = world.is_invisible(actor) || actor.stat(gemrb.ie.IE_ALWAYSBACKSTAB) != 0
+    if !is_hidden && !world.is_immobile(other) && !world.is_behind(id, target) { return (0, factor) }
+    // four levels more overcome the dodge
+    let dodges = other.stat(gemrb.ie.IE_UNCANNY_DODGE) & 0x200 != 0 &&
+        actor.stat(gemrb.ie.IE_CLASSLEVELSUM) < other.stat(gemrb.ie.IE_CLASSLEVELSUM).saturating_add(4)
+    // D834
+    if other.stat(gemrb.ie.IE_DISABLEBACKSTAB) != 0 || immune || dodges {
+        world.tell_fight(gemrb.ie.HCStrings.BackstabFail)
+        return (0, factor)
+    }
+    if !weapon.backstabbing {
+        world.tell_fight(gemrb.ie.HCStrings.BackstabBad)
+        return (0, factor)
+    }
+
+    let (spell, dice, damage) = (actor.backstab_spell, factor, 0i32)
+    let is_hamstring = actor.has_spell_state(gemrb.ie.SS_HAMSTRING)
+    let is_arterial = actor.has_spell_state(gemrb.ie.SS_ARTERIAL)
+    let is_crippling = actor.has_feat(gemrb.ie.Feat.CripplingStrike.to_u32())
+    if spell != gemrb.strings.ResRef.new("*") {
+        if is_hamstring || is_arterial {
+            // the special attack costs dice
+            dice -= if is_hamstring { 2 } else { 1 }
+            damage = world.lucky_roll(id, dice, 6, 0, 0, .Some(target))
+            world.tell_roll(id, if is_hamstring { ieStrRef.ROLL18 } else { ieStrRef.ROLL17 }, [damage])
+        }
+        Effects.apply_spell(mut world, spell, target, id, dice)
+        // it works once, and then another one can be set (D920)
+        let _ = world.modify_actor(id) { mut a => a.backstab_spell = gemrb.strings.ResRef.new("*") }
+        if is_crippling { Effects.apply_spell(mut world, gemrb.strings.ResRef.new("cripstr"), target, id, dice) }
+    }
+    if damage == 0 {
+        damage = world.lucky_roll(id, dice, 6, 0, 0, .Some(target))
+        if world.control.feedback & FT_COMBAT != 0 { world.tell_value(gemrb.ie.HCStrings.BackstabDamage, "WHITE", to_bits(damage)) }
+    }
+    (damage, dice)
+}
+
+/// A number in sneakatt.2da or crippstr.2da, for the class and the level.
+priv fn World.thief_field(mut world: World, table: str, class: str, level: i32) -> Option<i32> needs { std.Log, gemrb.res.Resources } {
+    let .Some(rows) = world.tables.load(table, true) else { return .None }
+    .Some(rows.int(rows.row_index(class) ?? std.u64.MAX, to_bits(level.wrapping_sub(1)).to_u64()))
+}
+
+/// The backstab of the second edition, or with the option the sneak attack: the new damage, and what critical hits do not multiply.
+priv fn World.stab(mut world: World, id: ActorId, target: ActorId, weapon: WeaponInfo, factor: i32, damage: i32) -> (i32, i32) needs {
+    std.Log, gemrb.res.Resources, Effects
+} {
+    let .Some(actor) = world.actor(id) else { return (damage, 0) }
+    let (level, class, spell) = (signed_of(world.xp_level(actor, false)), world.class_name(world.active_class(actor)), actor.backstab_spell)
+    let is_sneak = (world.control.options.get_cloned("3E Thief Sneak Attack") ?? 0) != 0
+    let (new, more) = (damage, 0i32)
+    if is_sneak {
+        let dice = world.thief_field("sneakatt", class, level) ?? (level / 4 + 1)
+        more = world.lucky_roll(id, dice, 6, 0, 0, .Some(target))
+    } else {
+        new = world.backstab_damage(id, target, weapon, factor, damage)
+    }
+    // `*` is no spell (D919)
+    if !spell.is_empty() && spell != gemrb.strings.ResRef.new("*") {
+        let power = level
+        if is_sneak { if world.thief_field("crippstr", class, level) is .Some(found) { power = found + 1 } }
+        Effects.apply_spell(mut world, spell, target, id, power)
+    } else if is_sneak {
+        let malus = to_bits(-((level - 1) / 4))
+        for name in ["ToHitModifier", "DamageBonusModifier"] { world.cause(target, id, name, malus, 0, 0, world.rules.time.turn_seconds) }
+    }
+    (new, more)
+}
+
+/// ModifyWeaponDamage: strength, backstabs and critical hits.
+@overflow(wrap)
+pub fn World.modify_weapon_damage(mut world: World, id: ActorId, target: ActorId, weapon: WeaponInfo, damage: i32, critical: bool) -> (i32, bool) needs {
+    std.Log, gemrb.res.Resources, Effects, GuiRules
+} {
+    let enchantment = world.enchantment_against(id, target, weapon)
+    let .Some(actor) = world.actor(id) else { return (damage, critical) }
+    let .Some(other) = world.actor(target) else { return (damage, critical) }
+    let is_immune = if world.rules.opcode("Protection:Weapons") is .Some(opcode) {
+        other.effects.is_immune_to_weapon(opcode, signed_of(enchantment), weapon.item_flags)
+    } else { false }
+    let factor = signed_of(actor.stat(gemrb.ie.IE_BACKSTABDAMAGEMULTIPLIER))
+    let (in_party, fights_dirty) = (actor.party_slot != 0, actor.has_feat(gemrb.ie.Feat.DirtyFighting.to_u32()))
+    let is_protected = world.rules.has(gemrb.ie.GFFlags.PST_STATE_FLAGS) && other.stat(gemrb.ie.IE_STATE_ID) & gemrb.ie.STATE_CRIT_PROT != 0
+
+    let (sum, more) = (damage, 0i32)
+    if world.rules.has(gemrb.ie.GFFlags.RULES_3ED) {
+        if factor > 0 { 
+            let (extra, left) = world.sneak_attack_damage(id, target, weapon, factor, is_immune)
+            more = extra
+            factor = left
+        }
+    } else if factor > 1 {
+        let (new, extra) = world.stab(id, target, weapon, factor, damage)
+        sum = new
+        more = extra
+    }
+    sum += world.weapon_damage_bonus(id, weapon)
+    if is_immune {
+        if in_party {
+            // C++ writes it over the head, or in the window with subtitles
+            if world.control.feedback & FT_COMBAT != 0 {
+                let who: ScriptableRef = .Actor(id)
+                world.report(.Message(Message {
+                    text: .Constant(gemrb.ie.HCStrings.WeaponIneffective), color: world.rules.colors.get("WHITE"), speaker: .Some(who), over_head: .Some(who),
+                }))
+            }
+            world.auto_pause(id, AP_UNUSABLE)
+        }
+        return (0, false)
+    }
+    if !critical || is_protected { return (sum + more, false) }
+    if world.averts_critical(target) {
+        world.tell_fight(gemrb.ie.HCStrings.NoCritical, .Some(target))
+        return (sum + more, false)
+    }
+    if fights_dirty { Effects.apply_spell(mut world, gemrb.strings.ResRef.new("dirty"), target, id, factor) }
+    (sum * weapon.critical_multiplier + more, true)
+}
+
+// saving throws
+
+/// RollSaves: new numbers once the old ones were used.
+pub fn World.roll_saves(mut world: World, id: ActorId) needs { std.Log, gemrb.res.Resources } {
+    let .Some(actor) = world.actor(id) else { return }
+    if actor.core.flags & IF_USEDSAVE == 0 { return }
+    let sides = world.tables.misc_rule("SAVING_THROW_DICE_SIDES")
+    let rolls: [u8; 5] = [0; 5]
+    for i in 0u64..5 { rolls[i] = world.draw(1, sides).to_u8() }
+    let _ = world.modify_actor(id) { mut a =>
+        a.saves.rolls = rolls
+        a.core.flags &= ~IF_USEDSAVE
+    }
+}
+
+/// AdjustSaveVsSchool
+@overflow(wrap)
+priv fn World.save_against_school(world: World, actor: Actor, sum: i32, school: u32) -> i32 {
+    let .Some(opcode) = world.rules.opcode("SaveVsSchoolModifier") else { return sum }
+    let .Some(i) = actor.effects.find_opcode(opcode) else { return sum }
+    let e = actor.effects.effects[i].effect
+    if e.is_variable.to_u32() != school & 0xffff { return sum }
+    let amount = signed_of(e.parameter1)
+    match e.parameter2 { 1 => amount, 2 => sum * amount / 100, _ => sum + amount }
+}
+
+/// GetSavingThrow: true if the actor escapes. `kind` is a place in SAVE_STATS.
+@overflow(wrap)
+pub fn World.saving_throw(mut world: World, id: ActorId, kind: u64, modifier: i32, effect: Option<LiveEffect>) -> bool needs { std.Log, gemrb.res.Resources } {
+    let _ = world.modify_actor(id) { mut a => a.core.flags |= IF_USEDSAVE }
+    let .Some(actor) = world.actor(id) else { return false }
+    if actor.stat(gemrb.ie.IE_STATE_ID) & gemrb.ie.STATE_DEAD != 0 { return false }
+    if world.rules.has(gemrb.ie.GFFlags.RULES_3ED) { return world.saving_throw_iwd2(id, kind, modifier, effect ?? LiveEffect {}) }
+
+    let saves = actor.saves
+    let sum = saves.rolls[kind].to_i32() + modifier + signed_of(actor.stat(gemrb.ie.IE_LUCK))
+    if effect is .Some(cause) {
+        sum = world.save_against_school(actor, sum, cause.effect.primary_type)
+        // the litany of curses is worse for those whom Morte has taunted more
+        let is_curse = cause.effect.source_name == gemrb.strings.ResRef.new("spin101") && cause.effect.opcode != 45
+        if is_curse && world.rules.has(gemrb.ie.GFFlags.PST_STATE_FLAGS) {
+            sum -= signed_of(world.game.core.locals.get_cloned(gemrb.strings.VarName.new("Morte_Taunt")) ?? 0)
+        }
+    }
+    let success = sum >= signed_of(actor.stat(SAVE_STATS[kind]))
+    if success && world.control.feedback & FT_COMBAT != 0 && (saves.previous_kind != kind.to_i32() || saves.previous_roll != sum) {
+        world.report(.Message(Message {
+            text: .Constant(gemrb.ie.HCStrings.SaveSpell + kind.to_u32()), color: world.rules.colors.get("WHITE"), speaker: .Some(.Actor(id)),
+            tokens: [Token { name: "VALUE", value: "$sum" }],
+        }))
+    }
+    let _ = world.modify_actor(id) { mut a =>
+        a.saves.previous_kind = kind.to_i32()
+        a.saves.previous_roll = sum
+    }
+    success
+}
+
+/// The part of GetSavingThrow for IWD2, with the exceptions of the original.
+@overflow(wrap)
+priv fn World.saving_throw_iwd2(mut world: World, id: ActorId, kind: u64, modifier: i32, cause: LiveEffect) -> bool needs { std.Log, gemrb.res.Resources } {
+    let difficulty = world.tables.difficulty_mod(SAVE_MOD, world.difficulty())
+    let .Some(actor) = world.actor(id) else { return false }
+    let e = cause.effect
+    let (roll, save) = (actor.saves.rolls[kind].to_i32(), signed_of(actor.stat(SAVE_STATS[kind])))
+    let (level, bonus) = (signed_of(cause.spell_level), signed_of(e.save_bonus))
+    let (sum, needed) = (roll + save + modifier, 10 + level + bonus)
+    let race = base_of(actor, gemrb.ie.IE_RACE.to_u64())
+    if kind == FORTITUDE && e.opcode == 25 {
+        if race == 4 { sum += 2 }
+        if actor.has_feat(gemrb.ie.Feat.SnakeBlood.to_u32()) { sum += 2 }
+        if actor.has_feat(gemrb.ie.Feat.ResistPoison.to_u32()) { sum += 4 }
+    }
+
+    let caster = world.find(cause.caster)
+    let is_here = if caster is .Some(who) { if world.core(who) is .Some(core) { core.area.is_some() && core.area == actor.core.area } else { false } } else { false }
+    let traps: Vec<(i32, i32)> = []
+    if kind == REFLEXES && is_here && caster is .Some(who) {
+        let is_actor = if who is .Actor(_) { true } else { false }
+        if !is_actor {
+            for i in 0..CLASS_MASKS {
+                let own = world.class_level(actor, i)
+                if own != 0 { traps.push((signed_of(own), signed_of(world.rules.levels.ids[i]))) }
+            }
+        }
+    }
+    if kind == WILL {
+        if actor.stat(gemrb.ie.IE_EA) < gemrb.ie.EA_GOODCUTOFF && e.source_name != gemrb.strings.ResRef.new("SPWI420") && actor.core.area is .Some(area) {
+            let flags = GA_NO_LOS | GA_NO_DEAD | GA_NO_UNSCHEDULED | GA_NO_ENEMY | GA_NO_NEUTRAL | GA_NO_SELF
+            // C++ does not say who asks, so a paladin helps himself too
+            let friends = world.actors_near(area, actor.core.position, flags, 10)
+            if friends.any({ friend => if world.actor(friend) is .Some(ally) { world.class_level(ally, IS_PALADIN) >= 2 && !world.is_silenced(ally) } else { false } }) { sum += 4 }
+        }
+        if e.opcode == 24 && race == 5 { sum += 2 }
+        // drow
+        if world.race_of(actor) == 0x20001 { sum += 2 }
+        if is_here && caster is .Some(.Actor(other)) {
+            if world.actor(other) is .Some(cleric) {
+                // D924
+                if world.class_level(cleric, IS_CLERIC) != 0 && base_of(cleric, gemrb.ie.IE_KIT.to_u64()) & CLERIC_OF_BANE != 0 { needed += 1 }
+            }
+        }
+    }
+
+    let school = e.primary_type
+    if actor.stat(gemrb.ie.IE_EA) != gemrb.ie.EA_PC { sum += difficulty }
+    if (race == 2 || race == 3) && school == 4 { sum += 2 }
+    if race == 6 && school == 5 { sum += 2 }
+    // FX_CAN_RESIST_CAN_DISPEL
+    if race == 4 && e.resistance <= 1 { sum += 2 }
+    if world.class_level(actor, IS_MONK) >= 3 && school == 4 { sum += 2 }
+    if world.class_level(actor, IS_MAGE) != 0 && (1u32 << ((school + 5) & 31)) & base_of(actor, gemrb.ie.IE_KIT.to_u64()) != 0 { sum += 2 }
+    // who tames an animal has to be better than its will
+    if e.opcode == 5 && e.source_name != gemrb.strings.ResRef.new("SPIN108") {
+        needed = 5
+        if caster is .Some(.Actor(other)) { if world.actor(other) is .Some(tamer) { needed += world.skill_of(tamer, gemrb.ie.IE_ANIMALS) } }
+    }
+    for (own, class) in traps { sum += world.tables.trap_save_bonus(own, class, true) }
+    let .Some(now) = world.actor(id) else { return false }
+    let success = world.save_against_school(now, sum, school) >= needed
+    world.tell_roll(id, if success { ieStrRef.ROLL22 } else { ieStrRef.ROLL23 }, [roll, save, modifier, level, bonus])
+    success
+}

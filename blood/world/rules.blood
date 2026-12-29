@@ -127,6 +127,19 @@ const CLASS_COLUMNS: [(str, u64); 5] = [
     ("MAGESPELL", IS_MAGE), ("BARDSKILL", IS_BARD), ("THIEFSKILL", IS_THIEF), ("LAYHANDS", IS_PALADIN), ("HATERACE", IS_RANGER),
 ]
 
+/// MAX_PROJ_IDX
+const MOST_PROJECTILES: u32 = 0x1fff
+
+/// What a blow looks like, and the sparks of fire, cold and the like.
+@derive(Copy)
+pub struct DamagePicture {
+    pub main: gemrb.strings.ResRef
+    pub sparks: gemrb.strings.ResRef
+    /// -1 leaves the colors as they are.
+    pub gradient: i32
+    pub blends: bool
+}
+
 /// Sizes are in ticks.
 @derive(Copy, Eq, Show)
 pub struct TimeRules {
@@ -203,6 +216,16 @@ pub struct Rules {
     /// Sorted by `id`.
     pub avatars: Vec<Avatar> = []
     pub items: ItemRules = ItemRules {}
+    /// dmginfo.2da, by the bits of the kind.
+    pub damage_kinds: Map<u32, DamageKind> = Map.new()
+    /// damage.2da
+    pub damage_pictures: Vec<DamagePicture> = []
+    /// The armor for the sounds of hits, by the number of the animation, in games with resdata.ini or sounds.ini.
+    pub hit_armors: Option<Map<u32, i32>> = .None
+    /// projectl.ids and gemprjtl.ids. The last number decides which numbers are too high.
+    pub projectile_names: Map<u32, gemrb.strings.ResRef> = Map.new()
+    /// featreq.2da: the stat with the level of a feat that can be taken more than once, else 0.
+    pub feat_stats: Vec<u32> = []
 }
 
 /// Rules without tables.
@@ -243,9 +266,52 @@ pub fn Rules.load(mut tables: gemrb.formats.Tables) -> Rules needs { std.Log, ge
     rules.levels = LevelRules.load(mut tables, rules, highest, fist_stat)
     let resdata: Option<gemrb.formats.Ini> = if rules.has(gemrb.ie.GFFlags.RESDATA_INI) { gemrb.formats.load_ini("resdata") } else { .None }
     rules.avatars = load_avatars(mut tables, resdata)
+    if rules.has(gemrb.ie.GFFlags.SOUNDS_INI) || rules.has(gemrb.ie.GFFlags.RESDATA_INI) {
+        // these games go without the armor of the actor, also if the file is missing
+        let armors: Map<u32, i32> = Map.new()
+        let kinds = if rules.has(gemrb.ie.GFFlags.RESDATA_INI) { move resdata } else { gemrb.formats.load_ini("sounds") }
+        if kinds is .Some(ini) { for section in ini.sections() { armors.insert(number_at(section.name(), 10), section.int("armor", 0)) } }
+        rules.hit_armors = .Some(armors)
+    }
     rules.items = ItemRules.load(mut tables)
+    let .Some(stats) = gemrb.formats.load_symbols("stats") else { return rules }
+    if tables.load("dmginfo") is .Some(table) {
+        for row in 0..table.row_count() {
+            let kind = number_at(table.field(row, 2), 16)
+            if rules.damage_kinds.contains(kind) { continue }
+            rules.damage_kinds.insert(kind, DamageKind {
+                text: std.num.min(table.uint(row, 0), 0xffff), resistance: gemrb.formats.translate_stat(stats, table.field(row, 1)),
+                bonus_kind: table.int(row, 3), reduced: table.int(row, 4) != 0, chunks_at: table.int(row, 5),
+            })
+        }
+    }
+    if tables.load("damage") is .Some(table) {
+        rules.damage_pictures = [
+            DamagePicture {
+                main: picture_name(table.field_named(table.row_name(row), "MAIN")), sparks: picture_name(table.field_named(table.row_name(row), "SPARKS")),
+                gradient: table.int_named(table.row_name(row), "GRADIENT"), blends: table.uint_named(table.row_name(row), "BLEND") != 0,
+            }
+            for row in 0..table.row_count()
+        ]
+    }
+    // the names of GemRB count more than those of the game
+    for file in ["projectl", "gemprjtl"] {
+        if gemrb.formats.load_symbols(file) is .Some(names) {
+            // the first one counts
+            for i in 0..names.len() {
+                let row = names.len() - 1 - i
+                let number = to_bits(names.value_at(row))
+                if number <= MOST_PROJECTILES { rules.projectile_names.insert(number, gemrb.strings.ResRef.new(names.text_at(row))) }
+            }
+        }
+    }
+    if tables.load("featreq", true) is .Some(table) {
+        rules.feat_stats = [gemrb.formats.translate_stat(stats, table.field(row, 0)) & 0xff for row in 0..table.row_count()]
+    }
     rules
 }
+
+priv fn picture_name(field: str) -> gemrb.strings.ResRef { gemrb.strings.ResRef.new(if field == "*" { "" } else { field }) }
 
 /// `flag`: one of `gemrb.ie.GFFlags`.
 pub fn Rules.has(rules: Rules, flag: u32) -> bool { rules.features.get(flag.to_u64()) ?? false }

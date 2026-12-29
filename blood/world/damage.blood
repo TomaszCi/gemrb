@@ -1,0 +1,598 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+/// Damage: what is taken from it, what it does to the hit points, and how it looks and sounds.
+namespace gemrb.world
+
+/// `Set` leaves so many hit points, and `Percent` is a part of the highest ones.
+@derive(Copy, Eq, Show)
+pub enum DamageWay { Add, Set, Percent }
+
+/// `critical` counts only in PST, and `flags` only in games with the effects of the enhanced editions.
+pub struct Blow {
+    pub amount: i32
+    /// Bits `gemrb.ie.DAMAGE_*`.
+    pub kind: u32
+    pub hitter: Option<ScriptableRef> = .None
+    pub way: DamageWay = .Add
+    pub critical: i32 = 0
+    /// `SF_*`
+    pub save_flags: u32 = 0
+    /// `DAMAGE_FLAGS`
+    pub flags: u32 = 0
+}
+
+/// DR_IMMUNE
+pub const DR_IMMUNE: i32 = 999999
+
+// SF_*
+const BYPASSES_MIRRORS: u32 = 0x1000000
+const IGNORES_DIFFICULTY: u32 = 0x2000000
+
+// DamageFlags: drains, those that do not add up, and limits by the target and the hitter
+const DRAINS_TARGET: u32 = 1 | 8
+const DRAINS_HITTER: u32 = 2 | 0x10
+const SILENT_BLOW: u32 = 0x20
+const CAP_TO_TARGET: u32 = 0x40
+const CAP_TO_HITTER: u32 = 0x80
+const LETS_SLEEP: u32 = 0x400
+
+/// IMM_GUARDIAN
+const GUARDIAN_MANTLE: u32 = 0x80000000
+
+/// Difficulty::Normal
+const NORMAL_DIFFICULTY: u64 = 2
+
+/// A row of difflvls.2da
+const DAMAGE_MOD: u64 = 0
+
+/// Enough to kill anybody.
+const BREAKS_STATUES: i32 = 123456
+
+// triggers
+const HIT_BY: u16 = 0x20
+const TOOK_DAMAGE: u16 = 0xcc
+
+const DAMAGED_SOUND: u64 = 18
+
+/// CLASS_INNOCENT
+const INNOCENT: u32 = 155
+
+/// The spells of the Seven Eyes and of the armor of PST.
+const EYE_OF_THE_MAGE: str = "spin128"
+const PST_ARMOR: str = "spwi102"
+
+/// CLASSMASK_GROUP_CASTERS
+const CASTERS: u32 = 0x6ee
+
+// DL_*, the first row of each kind in damage.2da
+const BLOOD_PICTURE: u64 = 1
+const FIRE_PICTURE: u64 = 4
+const ELECTRICITY_PICTURE: u64 = 7
+const COLD_PICTURE: u64 = 10
+const ACID_PICTURE: u64 = 13
+const MAGIC_PICTURE: u64 = 16
+
+/// CanGetChunked
+priv fn World.can_burst(world: World, actor: Actor) -> bool {
+    if actor.stat(gemrb.ie.IE_MINHITPOINTS) != 0 || actor.stat(gemrb.ie.IE_DISABLECHUNKING) != 0 { return false }
+    if world.rules.has(gemrb.ie.GFFlags.PST_STATE_FLAGS) { return false }
+    if world.rules.has(gemrb.ie.GFFlags.HAS_EE_EFFECTS) && actor.stat(gemrb.ie.IE_MC_FLAGS) & gemrb.ie.MC_IGNORE_RETURN != 0 { return false }
+    actor.party_slot == 0 || world.difficulty() > NORMAL_DIFFICULTY
+}
+
+/// Damage: what it did, below 0 if it healed.
+@overflow(wrap)
+pub fn World.damage(mut world: World, id: ActorId, blow: Blow) -> i32 needs { std.Log, gemrb.res.Resources, Effects, GuiRules } {
+    let .Some(victim) = world.actor(id) else { return 0 }
+    if victim.core.flags & IF_REALLYDIED != 0 || victim.stat(gemrb.ie.IE_AVATARREMOVAL) != 0 || victim.stat(gemrb.ie.IE_DONOTJUMP) == BIRD { return 0 }
+    let kind = blow.kind
+    let critical = if world.rules.has(gemrb.ie.GFFlags.PST_STATE_FLAGS) { blow.critical } else { 0 }
+    let flags = if world.rules.has(gemrb.ie.GFFlags.HAS_EE_EFFECTS) { blow.flags } else { 0 }
+    let hitter: Option<ActorId> = if blow.hitter is .Some(.Actor(who)) && world.actor(who).is_some() { .Some(who) } else { .None }
+    let has_eye = victim.stat(gemrb.ie.IE_EXTSTATE_ID) & gemrb.ie.EXTSTATE_EYE_MAGE != 0
+    let images = signed_of(victim.stat(gemrb.ie.IE_MIRRORIMAGES))
+    let damage = match blow.way {
+        .Add => blow.amount,
+        .Set => signed_of(victim.base[HIT_POINTS]) - blow.amount,
+        // a product below 0 heals (D926)
+        .Percent => percent_of(signed_of(victim.stat(gemrb.ie.IE_MAXHITPOINTS)), blow.amount),
+    }
+    let _ = world.modify_actor(id) { mut a => a.last_damage_type |= signed_of(kind) }
+    if blow.way == .Add && damage != 0 && hitter is .Some(who) { damage += world.bonus_against(who, "DamageVsCreature", id) }
+
+    let elements = gemrb.ie.DAMAGE_FIRE | gemrb.ie.DAMAGE_COLD | gemrb.ie.DAMAGE_ACID | gemrb.ie.DAMAGE_ELECTRICITY
+    if has_eye && kind & elements != 0 {
+        world.end_effects(id, "EyeOfTheMage")
+        let _ = world.modify_actor(id) { mut a => a.spellbook.forget(gemrb.strings.ResRef.new(EYE_OF_THE_MAGE), false) }
+        world.change_base_bits(id, gemrb.ie.IE_EXTSTATE_ID, gemrb.ie.EXTSTATE_EYE_MAGE, false)
+        damage = 0
+    }
+    let finds_images = kind == gemrb.ie.DAMAGE_POISON || blow.save_flags & BYPASSES_MIRRORS == 0
+    if damage != 0 && finds_images && images != 0 && world.lucky_roll(id, 1, images + 1) != 1 {
+        world.weaken(id, "MirrorImageModifier", gemrb.ie.IE_MIRRORIMAGES)
+        damage = 0
+    }
+    if blow.save_flags & IGNORES_DIFFICULTY == 0 && hitter is .Some(who) && world.actor(who) is .Some(other) {
+        if other.stat(gemrb.ie.IE_EA) > gemrb.ie.EA_GOODCUTOFF {
+            let level = world.difficulty()
+            let percent = world.tables.difficulty_mod(DAMAGE_MOD, level)
+            if percent < 0 || (world.control.options.get_cloned("Suppress Extra Difficulty Damage") ?? 0) == 0 { damage += damage * percent / 100 }
+        }
+    }
+    if damage > 0 {
+        let (left, holds) = world.hit_shell(id, blow.hitter, damage)
+        if holds { return 0 }
+        damage = left
+    }
+
+    let resisted: i32 = 0
+    if damage != 0 {
+        let (rest, less) = world.modify_damage(id, blow.hitter, damage, kind)
+        damage = rest
+        resisted = less
+    }
+    if flags & SILENT_BLOW == 0 { world.tell_damage(id, damage, resisted, kind, hitter) }
+
+    if damage > 0 && world.actor(id) is .Some(actor) {
+        let bursts = world.can_burst(actor)
+        let is_statue = actor.stat(gemrb.ie.IE_STATE_ID) & (gemrb.ie.STATE_FROZEN | gemrb.ie.STATE_PETRIFIED) != 0
+        let limit: u32 = if world.rules.damage_kinds.get_cloned(kind) is .Some(rules) { to_bits(rules.chunks_at) + 1 } else { 1 }
+        if is_statue && bursts { damage = BREAKS_STATUES }
+        let is_burst = bursts && is_statue
+        if limit == 1 { bursts = false }
+        if actor.base[gemrb.ie.IE_EA.to_u64()] == gemrb.ie.EA_PC { limit = 20 }
+        if bursts && to_bits(damage) >= actor.modified[HIT_POINTS] + limit { is_burst = true }
+        let _ = world.modify_actor(id) { mut a =>
+            if is_burst { a.last_damage_type |= signed_of(gemrb.ie.DAMAGE_CHUNKING) }
+            if a.core.last.hitter == 0 && hitter is .Some(who) { a.core.last.hitter = who.id }
+        }
+    }
+    damage = world.stun_by_blow(id, kind, damage)
+
+    let .Some(actor) = world.actor(id) else { return 0 }
+    // the hitter loses the hit points, and the target gets them
+    let is_reversed = flags & DRAINS_HITTER != 0
+    let hit_points = signed_of(actor.base[HIT_POINTS])
+    let hitter_points: i32 = 0
+    if hitter is .Some(who) && world.actor(who) is .Some(other) {
+        hitter_points = signed_of(other.base[HIT_POINTS])
+        let (by_hitter, by_target) = (flags & CAP_TO_HITTER != 0, flags & CAP_TO_TARGET != 0)
+        if (by_hitter && !is_reversed) || (by_target && is_reversed) {
+            let least = actor.safe_stat(gemrb.ie.IE_MINHITPOINTS)
+            if least != 0 && hit_points - damage < least { damage = hit_points - least }
+        } else if by_target || by_hitter {
+            damage = std.num.min(damage, other.safe_stat(gemrb.ie.IE_MAXHITPOINTS) - hitter_points)
+        }
+        let is_ours = other.stat(gemrb.ie.IE_EA) <= gemrb.ie.EA_CONTROLLABLE
+        let is_innocent = world.rules.has(gemrb.ie.GFFlags.DAMAGE_INNOCENT_REP) && actor.stat(gemrb.ie.IE_CLASS) == INNOCENT
+        if is_innocent && is_ours && !world.is_in_cutscene() { world.change_reputation([1]) }
+    }
+
+    let kills = if world.actor(id) is .Some(a) { damage > hit_points && a.stat(gemrb.ie.IE_MINHITPOINTS) == 0 } else { false }
+    if damage > 0 {
+        if flags & LETS_SLEEP != 0 { let _ = world.modify_actor(id) { mut a => a.modified[gemrb.ie.IE_EXTSTATE_ID.to_u64()] |= gemrb.ie.EXTSTATE_NO_WAKEUP } }
+        world.get_hit(id, damage, kills)
+        let last: u32 = 0
+        let _ = world.modify_actor(id) { mut a =>
+            a.last_damage = damage
+            last = a.core.last.hitter
+        }
+        world.add_trigger(.Actor(id), TriggerEntry { id: TOOK_DAMAGE, parameter1: to_bits(damage) })
+        world.add_trigger(.Actor(id), TriggerEntry { id: HIT_BY, parameter1: last, parameter2: kind })
+        world.frighten(id, hit_points, damage)
+        if hitter is .Some(who) {
+            if is_reversed {
+                let _ = world.modify_actor(id) { mut a => a.base[HIT_POINTS] += to_bits(damage) }
+                let _ = world.change_base(who, gemrb.ie.IE_HITPOINTS, to_bits(hitter_points - damage))
+            } else if flags & DRAINS_TARGET != 0 { let _ = world.change_base(who, gemrb.ie.IE_HITPOINTS, to_bits(hitter_points + damage)) }
+        }
+    }
+    if damage != 0 && world.actor(id) is .Some(now) {
+        let is_awake = now.has_spell_state(gemrb.ie.SS_AWAKE)
+        let _ = world.change_base(id, gemrb.ie.IE_HITPOINTS, now.base[HIT_POINTS] - to_bits(damage))
+        if is_awake && world.rules.opcode("State:Stun") is .Some(opcode) { let _ = world.modify_actor(id) { mut a => a.effects.remove_parameter2(opcode, 1) } }
+        if kills && hitter is .Some(who) { world.check_cleave(who) }
+    }
+    let _ = world.modify_actor(id) { mut a => a.core.flags |= IF_ACTIVE }
+
+    world.play_damage_animation(id, world.damage_picture(kind, damage, hit_points, critical))
+    let .Some(after) = world.actor(id) else { return damage }
+    if after.party_slot != 0 {
+        if hit_points < signed_of(after.stat(gemrb.ie.IE_MAXHITPOINTS)) / 10 { world.auto_pause(id, AP_WOUNDED) }
+        if damage > 0 {
+            world.auto_pause(id, AP_HIT)
+            world.report(.Refresh(EF_PORTRAIT))
+        }
+    }
+    damage
+}
+
+/// Takes 1 from the effects and from the modified stat.
+@overflow(wrap)
+priv fn World.weaken(mut world: World, id: ActorId, name: str, stat: u32) {
+    let opcode = world.rules.opcode(name)
+    let _ = world.modify_actor(id) { mut a =>
+        if opcode is .Some(number) { let _ = a.effects.lower_parameter1(number, 1) }
+        a.modified[stat.to_u64()] -= 1
+    }
+}
+
+/// SetReputation by the sum of these columns of reputati.2da. It cannot fall below the lowest (D923).
+fn World.change_reputation(mut world: World, columns: [u64]) needs { std.Log, gemrb.res.Resources, Effects, GuiRules } {
+    let change: i32 = 0
+    for column in columns { change += world.tables.reputation_mod(world.game.reputation.to_i32(), column) }
+    if change != 0 { world.set_reputation(std.num.max(world.game.reputation.to_i32() + change, 0).to_u32(), LOWEST_REPUTATION) }
+}
+
+/// The tortoise shell: the damage that is left, and if the shell holds. One that breaks lets the rest through (D912).
+priv fn World.hit_shell(mut world: World, id: ActorId, hitter: Option<ScriptableRef>, damage: i32) -> (i32, bool) {
+    let .Some(opcode) = world.rules.opcode("TortoiseShell") else { return (damage, false) }
+    let .Some(actor) = world.actor(id) else { return (damage, false) }
+    if !actor.has_spell_state(gemrb.ie.SS_TORTOISE) { return (damage, false) }
+    let .Some(i) = actor.effects.find_opcode(opcode) else { return (damage, false) }
+    let shell = signed_of(actor.effects.effects[i].effect.parameter1)
+    let taken = std.num.min(shell, damage)
+    let _ = world.modify_actor(id) { mut a => a.effects.effects[i].effect.parameter1 = to_bits(shell - taken) }
+    let tokens: Vec<Token> = [Token { name: "AMOUNT", value: "$taken" }]
+    if hitter is .Some(who) && world.core(who) is .Some(core) { tokens.push(Token { name: "DAMAGER", value: "${core.id}" }) }
+    let white = world.rules.colors.get("WHITE")
+    let text = if hitter.is_some() { ieStrRef.SHELL1 } else { ieStrRef.SHELL2 }
+    world.report(.Message(Message { text: .Reference(text), color: white, speaker: .Some(.Actor(id)), tokens }))
+    if shell > taken { return (0, true) }
+    world.report(.Message(Message { text: .Reference(ieStrRef.SHELLB), color: white, speaker: .Some(.Actor(id)) }))
+    (damage - taken, false)
+}
+
+/// Blows that stun put to sleep instead of killing.
+@overflow(wrap)
+priv fn World.stun_by_blow(mut world: World, id: ActorId, kind: u32, damage: i32) -> i32 needs { std.Log, gemrb.res.Resources, Effects, GuiRules } {
+    let .Some(actor) = world.actor(id) else { return damage }
+    let hit_points = actor.base[HIT_POINTS]
+    if hit_points > to_bits(damage) || signed_of(actor.stat(gemrb.ie.IE_MINHITPOINTS)) > 0 || kind & gemrb.ie.DAMAGE_STUNNING == 0 { return damage }
+    // 15 seconds for each point below 1
+    let more = (to_bits(damage) - hit_points + 1) * 15
+    let sleep: Option<u64> = if world.rules.opcode("State:Helpless") is .Some(opcode) { actor.effects.find_parameters(opcode, 0, 0) } else { .None }
+    if sleep is .Some(i) {
+        // a second effect would play the fall again
+        let _ = world.modify_actor(id) { mut a => a.effects.effects[i].effect.duration += more }
+    } else { world.cause(id, id, "State:Helpless", 0, 0, 0, 2 * world.rules.time.round_seconds + more) }
+    if world.actor(id) is .Some(now) { signed_of(now.modified[HIT_POINTS]) - 1 } else { 0 }
+}
+
+/// The morale falls when a blow goes below a half and a quarter of the hit points (D910, D911).
+@overflow(wrap)
+priv fn World.frighten(mut world: World, id: ActorId, hit_points: i32, damage: i32) needs { std.Log, gemrb.res.Resources, Effects, GuiRules } {
+    let .Some(actor) = world.actor(id) else { return }
+    let highest = signed_of(actor.base[gemrb.ie.IE_MAXHITPOINTS.to_u64()])
+    if highest == 0 || !world.shows_morale(actor) { return }
+    let (before, after) = (100 * hit_points / highest, 100 * (hit_points.to_i64() - damage.to_i64()) / highest.to_i64())
+    let loss: u32 = if before > 50 && after < 25 { 4 } else if (before > 50 && after < 50) || (before > 25 && after < 25) { 2 } else { 0 }
+    if loss != 0 { let _ = world.change_base(id, gemrb.ie.IE_MORALE, actor.base[gemrb.ie.IE_MORALE.to_u64()] - loss) }
+}
+
+/// The row of damage.2da for a blow.
+@overflow(wrap)
+priv fn World.damage_picture(world: World, kind: u32, damage: i32, hit_points: i32, critical: i32) -> u64 {
+    let level: u64 = if damage < 10 { 0 } else if damage < 20 { 1 } else { 2 }
+    // in IWD2 these bits are two kinds of missiles
+    let is_iwd2 = world.rules.has(gemrb.ie.GFFlags.RULES_3ED)
+    let (fire, cold) = if is_iwd2 { (gemrb.ie.DAMAGE_FIRE, gemrb.ie.DAMAGE_COLD) } else {
+        (gemrb.ie.DAMAGE_FIRE | gemrb.ie.DAMAGE_MAGICFIRE, gemrb.ie.DAMAGE_COLD | gemrb.ie.DAMAGE_MAGICCOLD)
+    }
+    if kind & fire != 0 { return FIRE_PICTURE + level }
+    if kind & cold != 0 { return COLD_PICTURE + level }
+    if kind & gemrb.ie.DAMAGE_ELECTRICITY != 0 { return ELECTRICITY_PICTURE + level }
+    if kind & gemrb.ie.DAMAGE_ACID != 0 { return ACID_PICTURE + level }
+    if kind & (gemrb.ie.DAMAGE_MAGIC | gemrb.ie.DAMAGE_DISINTEGRATE) != 0 { return MAGIC_PICTURE + level }
+    if hit_points < -10 { (to_bits(critical) << 8).to_u64() } else { BLOOD_PICTURE + level }
+}
+
+/// DisplayCombatFeedback
+priv fn World.tell_damage(mut world: World, id: ActorId, damage: i32, resisted: i32, kind: u32, hitter: Option<ActorId>) {
+    if (damage == 0 && resisted == 0) || world.control.dialog_flags & DF_IN_DIALOG != 0 { return }
+    let white = world.rules.colors.get("WHITE")
+    let type_text: u32 = if world.rules.damage_kinds.get_cloned(kind) is .Some(rules) { rules.text } else { 0 }
+    if damage != 0 && resisted != DR_IMMUNE {
+        if world.control.feedback & FT_STATES != 0 {
+            let text = if resisted < 0 { gemrb.ie.HCStrings.DamageDetail3 } else if resisted > 0 { gemrb.ie.HCStrings.DamageDetail2 } else {
+                gemrb.ie.HCStrings.DamageDetail1
+            }
+            let tokens: Vec<Token> = [Token { name: "TYPE", value: "$type_text" }, Token { name: "AMOUNT", value: "$damage" }]
+            if resisted != 0 { tokens.push(Token { name: "RESISTED", value: "${resisted.abs()}" }) }
+            if hitter is .Some(who) { tokens.push(Token { name: "DAMAGER", value: "${who.id}" }) } else {
+                text -= gemrb.ie.HCStrings.DamageDetail1 - gemrb.ie.HCStrings.Damage1
+            }
+            world.report(.Message(Message { text: .Constant(text), color: white, speaker: .Some(.Actor(id)), tokens }))
+        }
+    } else if resisted == DR_IMMUNE && hitter is .Some(who) {
+        let tokens: Vec<Token> = [Token { name: "DAMAGEE", value: "${id.id}" }, Token { name: "TYPE", value: "$type_text" }]
+        world.report(.Message(Message { text: .Constant(gemrb.ie.HCStrings.DamageImmunity), color: white, speaker: .Some(.Actor(who)), tokens }))
+    }
+    world.play_hit_sound(id, kind)
+}
+
+/// PlayHitSound: by the exact kind, so that some of them have none.
+pub fn World.play_hit_sound(mut world: World, id: ActorId, kind: u32) {
+    let is_iwd2 = world.rules.has(gemrb.ie.GFFlags.RULES_3ED)
+    let .Some(actor) = world.actor(id) else { return }
+    let place = actor.core.position
+    let has_plain_armor = kind == gemrb.ie.DAMAGE_STUNNING
+    // the number in the name, and if the armor changes it
+    let (number, has_levels): (i32, bool) = match kind {
+        gemrb.ie.DAMAGE_PIERCING => (1, true),
+        gemrb.ie.DAMAGE_SLASHING => (2, true),
+        gemrb.ie.DAMAGE_CRUSHING | gemrb.ie.DAMAGE_STUNNING => (3, true),
+        gemrb.ie.DAMAGE_MISSILE => (4, true),
+        gemrb.ie.DAMAGE_ELECTRICITY => (5, false),
+        gemrb.ie.DAMAGE_COLD => (6, false),
+        gemrb.ie.DAMAGE_MAGICCOLD => if is_iwd2 { (3, true) } else { (6, false) },
+        gemrb.ie.DAMAGE_MAGIC => (7, false),
+        gemrb.ie.DAMAGE_FIRE => (0, false),
+        gemrb.ie.DAMAGE_MAGICFIRE => if is_iwd2 { (4, true) } else { (0, false) },
+        _ => (-1, false),
+    }
+    if number < 0 { return }
+    let name = gemrb.strings.ResRef.new("FIRE")
+    if number > 0 {
+        let armor: i32 = if has_plain_armor { 0 } else { signed_of(actor.stat(gemrb.ie.IE_ARMOR_TYPE)) }
+        if world.rules.hit_armors is .Some(armors) {
+            let animation = actor.base[gemrb.ie.IE_ANIMATION_ID.to_u64()]
+            if world.rules.has(gemrb.ie.GFFlags.ONE_BYTE_ANIMID) { animation &= 0xff }
+            armor = if has_plain_armor { 0 } else { armors.get_cloned(animation) ?? 0 }
+            if armor < 0 || armor > 35 { return }
+        }
+        if world.rules.has(gemrb.ie.GFFlags.IWD2_SCRIPTNAME) {
+            let worn = actor.stat(gemrb.ie.IE_ARMOR_TYPE)
+            let kind_letters = ["PC", "SL", "BL", "ML", "RK"][std.num.min(number, 5).to_u64() - 1]
+            let armor_letters = match worn {
+                0 => "MM",
+                1 => if world.draw(1, 2) == 1 { "CL" } else { "LR" },
+                2 => "CH",
+                3 => "PT",
+                _ => "MS",
+            }
+            name = gemrb.strings.ResRef.new("H_${kind_letters}_$armor_letters${world.draw(1, 3)}")
+        } else {
+            let letters = gemrb.strings.ResRef.new("HIT_0$number").to_bytes()
+            if has_levels { letters.push((to_bits(armor + 0x41) & 0xff).to_u8()) }
+            name = gemrb.strings.ResRef.from_bytes(letters)
+        }
+    }
+    world.report(.Sound(Sound { name, preset: .Spatial, channel: "HITS", place: .Some(place) }))
+}
+
+/// GetHit: what the body does, sleepers wake up, and a spell may fail.
+pub fn World.get_hit(mut world: World, id: ActorId, damage: i32, kills: bool) needs { std.Log, gemrb.res.Resources, Effects, GuiRules } {
+    let .Some(actor) = world.actor(id) else { return }
+    if !kills && actor.core.flags & IF_REALLYDIED == 0 && !world.is_immobile(actor) {
+        let place = actor.core.position
+        world.set_stance(id, DAMAGED)
+        let count = world.tables.vb_data("BEING_HIT_COUNT")
+        if !world.speak(id, DAMAGED_SOUND, count) { world.cry(id, DAMAGED_SOUND, place) }
+    }
+    let .Some(now) = world.actor(id) else { return }
+    if now.stat(gemrb.ie.IE_STATE_ID) & gemrb.ie.STATE_SLEEP != 0 {
+        let sleeps_on = now.stat(gemrb.ie.IE_EXTSTATE_ID) & (gemrb.ie.EXTSTATE_NO_WAKEUP | gemrb.ie.EXTSTATE_DOESNT_AWAKEN_ON_DAMAGE) != 0
+        if sleeps_on || now.has_spell_state(gemrb.ie.SS_NOAWAKE) { return }
+        if world.rules.opcode("Cure:Sleep") is .Some(opcode) {
+            let _ = world.modify_actor(id) { mut a => a.effects.add(LiveEffect { effect: gemrb.formats.Effect { opcode, timing: 1 } }) }
+        }
+    }
+    if world.is_spell_disrupted(id, damage) { let _ = world.modify_actor(id) { mut a => a.core.spell.interrupted = true } }
+}
+
+/// The sound of a creature for one of its lines.
+fn World.cry(mut world: World, id: ActorId, which: u64, place: gemrb.geom.Point) {
+    if world.creature_sound(id, which) is .Some(name) { world.report(.Sound(Sound { name, preset: .Spatial, channel: "MONSTER", place: .Some(place) })) }
+}
+
+/// CheckSpellDisruption
+@overflow(wrap)
+pub fn World.is_spell_disrupted(mut world: World, id: ActorId, damage: i32) -> bool needs { std.Log, gemrb.res.Resources } {
+    let .Some(actor) = world.actor(id) else { return false }
+    if actor.core.last.spell_target == 0 && actor.core.last.target_position == gemrb.geom.Point.new(-1, -1) { return false }
+    let constitution = half_bonus(actor.stat(gemrb.ie.IE_CON))
+    let concentration = world.skill_of(actor, gemrb.ie.IE_CONCENTRATION)
+    if actor.stat(gemrb.ie.IE_SPECFLAGS) & gemrb.ie.SPECF_DRIVEN != 0 { concentration += 10 }
+    let bonus: i32 = if actor.has_feat(gemrb.ie.Feat.CombatCasting.to_u32()) { 4 } else { 0 }
+    let class = world.active_class(actor)
+    let is_caster = (if class == 0 || class > 32 { 0u32 } else { 1u32 << (class - 1) } | world.class_mask(actor)) & CASTERS != 0
+    let name = actor.core.spell.name
+    let level = if world.spell(name) is .Some(spell) { spell.data.level.to_i32() } else { return false }
+
+    let roll = world.lucky_roll(id, 1, 20)
+    if world.rules.has(gemrb.ie.GFFlags.SIMPLE_DISRUPTION) { return roll < damage + level }
+    if world.rules.has(gemrb.ie.GFFlags.HAS_EE_EFFECTS) {
+        let mode = if world.tables.load("concentr", true) is .Some(table) { table.int_named("CHECK_MODE", "VALUE") } else { return true }
+        let plain = world.draw(1, 20)
+        return match mode {
+            1 => roll - 1 < level + damage,
+            2 => plain - 1 + constitution < level + 15,
+            3 => roll - 1 < level + 15,
+            4 => plain - 1 + constitution < level + damage,
+            _ => true,
+        }
+    }
+    if !world.rules.has(gemrb.ie.GFFlags.RULES_3ED) { return true }
+    if is_caster { world.tell_roll(id, ieStrRef.ROLL19, [roll, concentration, bonus, damage, level]) }
+    roll + concentration + bonus <= 10 + damage + level
+}
+
+/// CheckCleave: another attack after a kill. The first level of the feat gives one in a round.
+pub fn World.check_cleave(mut world: World, id: ActorId) needs { std.Log, gemrb.res.Resources, Effects } {
+    let .Some(actor) = world.actor(id) else { return }
+    let level = world.feat_level(actor, gemrb.ie.Feat.Cleave.to_u32())
+    let is_used = if world.rules.opcode("Cleave") is .Some(opcode) { actor.effects.find_opcode(opcode).is_some() } else { false }
+    if level == 0 || (level == 1 && is_used) { return }
+    world.cause(id, id, "Cleave", to_bits(actor.attacks_left + 1), 0, 0, world.rules.time.round_seconds)
+}
+
+/// ModifyDamage: the damage that is left, and what was resisted.
+@overflow(wrap)
+pub fn World.modify_damage(mut world: World, id: ActorId, hitter: Option<ScriptableRef>, damage: i32, kind: u32) -> (i32, i32) needs {
+    std.Log, gemrb.res.Resources, Effects, GuiRules
+} {
+    let is_iwd2 = world.rules.has(gemrb.ie.GFFlags.RULES_3ED)
+    let attacker: Option<ActorId> = if hitter is .Some(.Actor(who)) && world.actor(who).is_some() { .Some(who) } else { .None }
+    let .Some(actor) = world.actor(id) else { return (0, 0) }
+    let armor_spell: Option<u32> = if world.rules.has(gemrb.ie.GFFlags.PST_STATE_FLAGS) { world.rules.opcode("ACVsDamageTypeModifier") } else { .None }
+    let left = damage
+
+    if attacker is .Some(who) && actor.stat(gemrb.ie.IE_IMMUNITY) & GUARDIAN_MANTLE != 0 && !world.saving_throw(who, 0, -4, .None) { return (0, 0) }
+    // its points soak up damage, but no healing. An effect without points ends, and with the last one all of the spell (D913)
+    if armor_spell is .Some(opcode) && left > 0 {
+        let source = gemrb.strings.ResRef.new(PST_ARMOR)
+        let _ = world.modify_actor(id) { mut a =>
+            if a.effects.find_opcode_from(opcode, source).is_some() {
+                for e in mut a.effects.effects {
+                    if !matches(e.effect, opcode) || e.effect.source_name != source { continue }
+                    let soaked = std.num.min(e.effect.parameter3, to_bits(left))
+                    e.effect.parameter3 -= soaked
+                    left -= signed_of(soaked)
+                    if e.effect.parameter3 == 0 { e.effect.timing = JUST_EXPIRED }
+                }
+                if a.effects.find_opcode_from(opcode, source).is_none() { a.effects.remove_source(source) }
+            }
+        }
+        if left == 0 { return (0, 0) }
+    }
+    let enchantment: u32 = 0
+    if attacker is .Some(who) && world.actor(who) is .Some(other) { enchantment = other.weapons[if other.used_left_hand { 1u64 } else { 0 }].enchantment }
+
+    let skins = gemrb.ie.DAMAGE_PIERCING | gemrb.ie.DAMAGE_SLASHING | gemrb.ie.DAMAGE_MISSILE
+    if is_iwd2 { skins |= gemrb.ie.DAMAGE_PIERCINGMISSILE | gemrb.ie.DAMAGE_CRUSHINGMISSILE }
+    if kind & ~skins == 0 && world.actor(id) is .Some(now) {
+        let golem = now.safe_stat(gemrb.ie.IE_STONESKINSGOLEM)
+        let has_iron = is_iwd2 && now.has_spell_state(gemrb.ie.SS_STONESKIN) && enchantment < 5
+        if now.stat(gemrb.ie.IE_STONESKINS) != 0 {
+            // the cloak of warding of PST
+            left = world.soak(id, "Overlay", left)
+            if left == 0 { return (0, 0) }
+            if world.rules.opcode("Aegis") is .Some(opcode) { let _ = world.modify_actor(id) { mut a => let _ = a.effects.lower_parameter1(opcode, 1) } }
+            world.weaken(id, "StoneSkinModifier", gemrb.ie.IE_STONESKINS)
+            return (0, 0)
+        }
+        if golem != 0 {
+            world.weaken(id, "StoneSkin2Modifier", gemrb.ie.IE_STONESKINSGOLEM)
+            return (0, 0)
+        }
+        if has_iron {
+            let _ = world.soak(id, "IronSkins", std.num.min(left, 10))
+            let _ = world.modify_actor(id) { mut a =>
+                for stat in [gemrb.ie.IE_RESISTCRUSHING, gemrb.ie.IE_RESISTPIERCING, gemrb.ie.IE_RESISTSLASHING, gemrb.ie.IE_RESISTMISSILE] {
+                    a.modified[stat.to_u64()] = 10
+                }
+            }
+        }
+    }
+
+    let resisted: i32 = 0
+    if left > 0 {
+        resisted = world.resisted_damage(id, attacker, left, kind, enchantment)
+        left -= resisted
+        if left <= 0 && world.has_resistance(kind) {
+            resisted = DR_IMMUNE
+            // PST and BG1 heal
+            if !world.rules.has(gemrb.ie.GFFlags.HEAL_ON_100PLUS) { left = 0 }
+        }
+    }
+    if left <= 0 && !world.is_in_cutscene() && attacker is .Some(who) && world.actor(who) is .Some(other) {
+        if other.party_slot != 0 {
+            if world.control.feedback & FT_COMBAT != 0 {
+                let speaker: ScriptableRef = .Actor(who)
+                world.report(.Message(Message {
+                    text: .Constant(gemrb.ie.HCStrings.WeaponIneffective), color: world.rules.colors.get("WHITE"), speaker: .Some(speaker), over_head: .Some(speaker),
+                }))
+            }
+            world.auto_pause(id, AP_UNUSABLE)
+        }
+    }
+    (left, resisted)
+}
+
+/// The rest of the damage behind the points in parameter 3 of such effects.
+priv fn World.soak(mut world: World, id: ActorId, name: str, damage: i32) -> i32 {
+    let .Some(opcode) = world.rules.opcode(name) else { return damage }
+    let left = damage
+    let _ = world.modify_actor(id) { mut a => left = signed_of(a.effects.lower_parameter3(opcode, to_bits(damage), 0)) }
+    left
+}
+
+priv fn World.has_resistance(world: World, kind: u32) -> bool {
+    if world.rules.damage_kinds.get_cloned(kind) is .Some(rules) { rules.resistance != 0 && rules.resistance.to_u64() < STATS } else { false }
+}
+
+/// HandleDamageTypeMods: below 0 for more damage.
+priv fn World.resisted_damage(world: World, id: ActorId, attacker: Option<ActorId>, damage: i32, kind: u32, enchantment: u32) -> i32 needs { std.Log } {
+    let .Some(rules) = world.rules.damage_kinds.get_cloned(kind) else {
+        gemrb.log.error("ModifyDamage", "Unhandled damagetype: $kind")
+        return 0
+    }
+    if !world.has_resistance(kind) { return 0 }
+    let .Some(actor) = world.actor(id) else { return 0 }
+    let resisted: i32 = 0
+    if world.rules.has(gemrb.ie.GFFlags.SPECIFIC_DMG_BONUS) && attacker is .Some(who) && world.actor(who) is .Some(other) {
+        if world.rules.opcode("DamageBonusModifier2") is .Some(opcode) {
+            resisted -= percent_of(damage, other.effects.bonus_for_parameter2(opcode, to_bits(rules.bonus_kind)))
+        }
+    }
+    let resistance = actor.safe_stat(rules.resistance)
+    if !world.rules.has(gemrb.ie.GFFlags.RULES_3ED) {
+        if resistance.abs().to_u32() > HIGHEST[rules.resistance.to_u64()] { return resisted }
+        return resisted + percent_of(damage, resistance)
+    }
+    resisted += resistance
+    // traps have no weapon
+    if attacker.is_none() || !rules.reduced { return resisted }
+    let name = if rules.resistance == gemrb.ie.IE_RESISTMISSILE { "MissileDamageReduction" } else { "DamageReduction" }
+    if world.rules.opcode(name) is .Some(opcode) && actor.effects.sum_damage_reduction(opcode, enchantment) is .Some(sum) { resisted += sum.remaining }
+    match kind {
+        gemrb.ie.DAMAGE_PIERCINGMISSILE => resisted + actor.safe_stat(gemrb.ie.IE_RESISTPIERCING),
+        gemrb.ie.DAMAGE_CRUSHINGMISSILE => resisted + actor.safe_stat(gemrb.ie.IE_RESISTCRUSHING),
+        _ => resisted,
+    }
+}
+
+/// Toward 0.
+@overflow(wrap)
+priv fn percent_of(damage: i32, percent: i32) -> i32 { (damage.to_i64() * percent.to_i64() / 100).to_i32() }
+
+/// PlayDamageAnimation: `kind` is a row of damage.2da.
+// shortcut: the pictures of personal critical hits of PST (crits.2da) are not shown, until WS-16
+pub fn World.play_damage_animation(mut world: World, id: ActorId, kind: u64) needs { std.Log, gemrb.res.Resources } {
+    let .Some(actor) = world.actor(id) else { return }
+    let .Some(animation) = actor.drawing.animation else { return }
+    if kind & 0xff == 0 && kind != 0 { return }
+    let .Some(picture) = world.rules.damage_pictures.get_cloned(kind) else {
+        gemrb.log.error("Actor", "Unknown damage animation type: ${kind & 0xff} ($kind)!")
+        return
+    }
+    let gradient = picture.gradient
+    let first = kind + 1
+    if kind < FIRE_PICTURE {
+        if animation.avatar.blood_color != 0 { gradient = animation.avatar.blood_color.to_i32() }
+        if world.rules.opcode("AnimationOverrideData") is .Some(opcode) && actor.effects.find_parameter2(opcode, 2) is .Some(i) {
+            gradient = signed_of(actor.effects.effects[i].effect.parameter1)
+        }
+    } else if kind < MAGIC_PICTURE { first = kind - (kind - FIRE_PICTURE) % 3 }
+    world.add_picture(id, picture.main, gradient, picture.blends)
+    for i in first..kind + 1 { world.add_picture(id, world.rules.damage_pictures[i].sparks, gradient, picture.blends) }
+}
+
+/// AddAnimation, played once above the ground.
+priv fn World.add_picture(mut world: World, id: ActorId, name: gemrb.strings.ResRef, gradient: i32, blends: bool) needs { std.Log, gemrb.res.Resources } {
+    let .Some(cell) = world.load_scripted_animation(name, false) else { return }
+    cell.z_offset = if world.rules.has(gemrb.ie.GFFlags.PST_STATE_FLAGS) { 45 } else { 22 }
+    cell.play_once()
+    if blends { cell.set_blend() }
+    if gradient != -1 {
+        let row = (gradient & 0xff).to_u64()
+        let colors: Vec<gemrb.image.Color> = if world.animation_files is .Some(files) { files.gradients.short.get_cloned(row) ?? [] } else {
+            Gradients.load().short.get_cloned(row) ?? []
+        }
+        if !colors.is_empty() { cell.set_gradient(colors, world.translucent_shadows) }
+    }
+    let _ = world.modify_actor(id) { mut a => a.add_scripted_animation(cell.clone()) }
+}
