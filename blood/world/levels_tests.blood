@@ -130,14 +130,6 @@ priv fn abilities_text(world: World, id: ActorId) -> str fails { NotFound } {
     "${std.text.join(names, ",")} $slots"
 }
 
-/// BG2 sorts what it learns by the names in the texts, which is stage 8, so only the content is compared with the vectors.
-priv fn in_order(abilities: str) -> str {
-    let parts = abilities.split(" ")
-    let names = parts[0].split(",")
-    names.sort()
-    "${std.text.join(names, ",")} ${parts[1]}"
-}
-
 priv fn forget(mut world: World, id: ActorId) { let _ = world.modify_actor(id) { mut a => for book in mut a.spellbook.books { book = [] } } }
 
 /// The tables of the tests: a fighter gets SIMPLE at 1 and V1 at 9, KIT_ONE of the fighter has one more SIMPLE at 3.
@@ -212,17 +204,26 @@ test "T600 abilities when levels are gained and lost" {
 /// With several classes each gives its abilities, and the kit counts for its own class.
 test "T600 abilities of several classes" {
     provide { std.sys.Host, std.Log.Null } {
-        provide { gemrb.res.Live(game_files("bg2")?), Creatures.Files, Noted } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        // the text of a number is "$" and the number. The numbers of the two names are 1928419170 and 1058724426, which are cut to have a small file of texts
+        for (name, number) in [("simple", 1928u64), ("v1", 1058)] {
+            let bytes = std.sys.Fs.read("gemrb/tests/resources/formats/spl/$name.spl")?
+            for i in 0u64..4 { bytes[8 + i] = ((number >> (8 * i)) & 0xff).to_u8() }
+            std.sys.Fs.write("${t.path()}/$name.spl", bytes)?
+        }
+        provide { gemrb.res.Live(game_files("bg2", t.path())?), Creatures.Files, Noted } {
             let world = vector_world(1)?
+            world.texts = .Some(numbered_texts())
             let class = class_number(world, "FIGHTER_MAGE")?
             let lines: Vec<str> = []
             for (kit, flags, fighter, mage, expected) in [
-                // by the number of the class: the mage first, who has V1 at 5
-                (0u32, 0u32, 3u32, 5u32, "v1,simple 2"), (1, 0, 3, 1, "simple,simple 2"),
+                // the mage comes first by the number of the class and has V1 at 5, but BG2 sorts by the names
+                (0u32, 0u32, 3u32, 5u32, "simple,v1 2"), (1, 0, 3, 1, "simple,simple 2"),
                 // the old class and its kit sleep
                 (1, gemrb.ie.MC_WAS_FIGHTER, 9, 5, "v1 1"),
                 // and are back
-                (1, gemrb.ie.MC_WAS_FIGHTER, 4, 5, "v1,simple,simple 3"),
+                (1, gemrb.ie.MC_WAS_FIGHTER, 4, 5, "simple,simple,v1 3"),
             ] {
                 let id = person(mut world, [
                     (gemrb.ie.IE_CLASS, class), (gemrb.ie.IE_KIT, kit), (gemrb.ie.IE_MC_FLAGS, flags), (STAT_LEVEL, fighter), (STAT_LEVEL2, mage),
@@ -231,7 +232,7 @@ test "T600 abilities of several classes" {
                 assert world.apply_kit(id, false, 0, 0)
                 let got = abilities_text(world, id)?
                 assert got == expected
-                lines.push("two ${hex_text(kit)} ${hex_text(flags)} $fighter $mage = 1 ${in_order(got)}")
+                lines.push("two ${hex_text(kit)} ${hex_text(flags)} $fighter $mage = 1 $got")
             }
             // the abilities of the kit of a dual class are never taken back first, those of the other class are
             let id = person(mut world, [
@@ -240,8 +241,8 @@ test "T600 abilities of several classes" {
             forget(mut world, id)
             for _ in 0..2 { let _ = world.apply_kit(id, false, 0, 0) }
             let got = abilities_text(world, id)?
-            assert got == "simple,simple,v1,simple,simple 6"
-            lines.push("two twice = ${in_order(got)}")
+            assert got == "simple,simple,simple,simple,v1 6"
+            lines.push("two twice = $got")
             assert_part(lines, "kits", 13, 2)?
         }
     }

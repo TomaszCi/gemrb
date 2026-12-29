@@ -56,4 +56,30 @@ Spell books SHALL learn, memorize and use spells by the rules of the game.
 #### Scenario: T611 Spells
 - **GIVEN** the spells of `gemrb/tests/resources/formats` with the tables of each game
 - **WHEN** a Blood test asks for the header of each caster level, casting time and distance, projectile, block of effects, casting glow and sounds, `splspec.2da` and names of IWD2 spells
-- **THEN** the answers are those of C++
+- **THEN** the answers are those of C++, but for D953 and D955
+
+### Requirement: R302 Rules of spell books beyond the random steps
+Spell books SHALL follow C++ also for sorcerers, copies, lookups by number, lists of the player's choice and bonus slots that end.
+
+#### Scenario: T670 Sorcerers, copies and lists
+- **GIVEN** books in bg2, how and iwd2, of which some need no memorizing
+- **WHEN** a Blood test casts and recharges spells of such a book, copies a book with spells that `splspec.2da` does not let copy, removes spells by their number, charges, uses up and counts spells by name and book, and makes a list of chosen spells
+- **THEN** the pages, the answers and the list for the action bar are those of C++, but for D900, D901, D903 to D906 and D908
+
+#### Scenario: T671 Bonus slots that end
+- **GIVEN** an actor with memorized spells in bonus slots that an item gives, with each kind of the effects for wizard and priest slots
+- **WHEN** the effects of the item end, also because it is taken off, dropped or destroyed, breaks, cannot be used any more, or its time is over during a rest
+- **THEN** the memorized spells that are left are those of C++, but for D902 and D907: a level without bonus slots loses nothing, and each other one keeps the spells that have a slot after the effects are undone from the last to the first, where doubled slots are halved without the bonus for the ability, and a book that needs no memorizing keeps so many copies of each spell
+
+### Requirement: R303 Effects of a spell
+The block of effects of a spell SHALL have the durations, targets, flags and bonuses of C++, but for the differences D950, D951, D956 and D957.
+
+#### Scenario: T672 Block of effects
+- **GIVEN** spells with a duration by level, with effects for the caster and with hostile ones, and casters with changed durations and spell focus, in bg2, pst and iwd2
+- **WHEN** a Blood test asks for the block of a header and for the block of the spell itself
+- **THEN** the effects for the projectile and those that go to the caster at once are those of C++, but for D950, D951, D956 and D957
+
+#### Scenario: T673 Level and distance of a caster
+- **GIVEN** casters of each class, a wild mage, and spells for the dead, in the games with their own rules of sight
+- **WHEN** a Blood test asks for the level, the distance and the time of a cast
+- **THEN** the answers, the random draws and the messages are those of C++, but for D951, D952 and D954

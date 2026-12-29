@@ -929,6 +929,7 @@ Differences from C++:
 - D872: `SetPalette` and `AlterPalette` crash for a picture without a palette (BAM V2). Here nothing changes.
 - D873: a frame that is missing crashes `Draw`. Here it has no part.
 - D874: a VVC file that is cut off gives undefined values. Here it is refused like one with a wrong signature. Offsets and sizes of the light near the ends of `i32` are limited, where C++ overflows. C++ counts very negative numbers of phases up one by one, here the result is computed.
+- D958: `BMPImporter` reads 256 colors for 8 bits and ignores that the file ends before, so the others are memory that nobody wrote. Here they are opaque black. A generator that uses a palette of a BMP needs a file with all colors.
 
 **Changes in files of earlier stages**
 
@@ -1082,3 +1083,109 @@ Differences from C++:
 - `is_hidden_from` has only the flags that the drawing and the lookups use. Attacks and spells also ask for `STATE_INVIS2` (flags 3 and 7 of `IsInvisibleTo`): stages 7 and 12 add them. The lines of T651 show the order of the checks, not this state.
 - The missing stance of `AddPSTSuffix` has no debug message here.
 - `area_animation.blood` of stage 3 takes the rate of an animation from animfps.2da now, as C++. Before, it always had the default.
+
+### Stage 10
+
+Two slices, whose tests are written at the same time: **books** (`spellbook.blood`, T610, T670, T671) and **spells** (`spells.blood`, T611, T672, T673).
+The C++ generators are `blood/e2e/WorldVectorsBooks.h` and `blood/e2e/WorldVectorsSpells.h`, included by `WorldVectors.h` like those of stages 5 and 6.
+
+**Fixed before the tests**
+
+- `spells.blood` has `struct LoadedSpell { name: ResRef, data: gemrb.formats.Spell, casting_sound: i32 }` and `World.spell(mut, name: ResRef) -> Option<view LoadedSpell> needs {files}`. The spell is normalized, and kept in
+  `World.spells`, as `gamedata->GetSpell` does. A view ends with the next call, as with `Tables.load`. A file that is missing or broken gives `.None`.
+- `spells.blood` has `World.book_of_spell(mut, name: ResRef, level: u16, classes: u32, kit: u32) -> (u64, u16) needs {files}`: `CREImporter::FindSpellType`, the book and the level in it.
+- A book, a level and a place in it replace the pointers of C++ to known and memorized spells.
+- The list for the action bar is made when it is asked for. Only a list of chosen spells (`SetCustomSpellInfo`) is kept, until the book changes.
+- `spellbook.blood` takes over what stages 5 and 6 wrote for their needs: `World.learn` and `forget_spell` in `levels.blood`, `Spellbook.charge` in `rest.blood`, `ClearBonus` and the bonus slots in `stats.blood`. They call the new functions.
+- `RA_` in the class tables removes spells by their number.
+- `EffectList.remove_equipping` stays without the book. A function of the world calls it and takes away the memorized spells (`RemoveBonusMemorizations`), and `spawns.blood` uses that one.
+
+**`spells.blood`**
+
+All `World` functions with a name need `{files}`. A `view` of `World.spell` borrows the whole world, so take what is needed from it first.
+
+| Function | C++ |
+|---|---|
+| `World.spell(mut, name) -> Option<view LoadedSpell>` | `GameData::GetSpell` and what `SPLImporter` adds |
+| `LoadedSpell.ability_index(level: i32) -> Option<u64>`, `LoadedSpell.ability(index: u64) -> Option<view SpellAbility>` | `GetHeaderIndexFromLevel`, `GetExtHeader` |
+| `World.spell_effects(mut, name, ability: Option<u64>, level: i32, caster: Option<ScriptableRef>, at: Point, projectile: u32) -> SpellEffects` | `GetEffectBlock`; `.None` is -1, the effects of the spell itself |
+| `World.is_damage_spell(mut, name) -> bool`, `World.is_taming_spell(mut, name) -> bool` | `ContainsDamageOpcode`, `ContainsTamingOpcode` |
+| `World.visual_range(who: ScriptableRef) -> u32`, `World.casting_distance(mut, name, caster: ScriptableRef) -> u32` | `GetVisualRange`, `GetCastingDistance` |
+| `World.base_caster_level(actor, kind: u16, strict: bool) -> i32`, `World.any_caster_level(actor) -> i32` | `GetBaseCasterLevel`, `GetAnyActiveCasterLevel` |
+| `World.caster_level(mut, id, kind: u16) -> i32` | `GetCasterLevel` with `GetWildMod` and `CastingLevelBonus` |
+| `World.casting_time(mut, name, caster: ScriptableRef, level: i32) -> u32` | the time in `SpellCast` for this level. It never rolls: `SpellCast` asks `World.caster_level` once and uses that level for the time and the effects of the spell itself |
+| `World.casting_glow(mut, name, caster: ActorId, ticks: u32, sex: u32) -> Option<LiveEffect>` | `AddCastingGlow`; the sound is an event |
+| `World.check_special_spell(mut, name, id) -> i32`, `World.is_silenced(actor) -> bool` | `CheckSpecialSpell`, `CheckSilenced` |
+| `World.book_of_spell(mut, name, level: u16, classes: u32, kit: u32) -> (u64, u16)` | `FindSpellType` |
+
+- `SpellEffects { projectile: EffectList, caster: EffectList }`: C++ applies the second list in `GetEffectBlock`. Here the caller hands it to `Effects.apply`. It is empty without a caster.
+- `Sound` has a new field `facing: Option<Orientation>`. The glow is a `.SpatialVoice` on the channel CASTING at the place of the caster, with his direction (`PlayDirectional`). WS-13 plays it with `Settings.for_casting`.
+- `World.spell` sets what the importer of C++ sets and `Spell.normalize` does not: the target of `splspec.2da` (64 gives 3, 32 gives 4), and for each effect the name of the spell, `source_type` 2 and both types.
+  An effect from a file has no place, which C++ prints as -1,-1. An effect for the caster has the place that was asked for.
+- D956: `SpellDurationModifier` with parameter 2 of 2 counts for songs (kind 5). `GetEffectBlock` compares the kind with the number of a book, so in C++ it counts for psionic spells (kind 3).
+- D951: `ability_index` counts a level below 0 as 0. It is `.None` only for a spell without abilities, whose cast takes no time.
+- D957: a school whose stat in `splfocus.2da` is 0 or above 255 has no bonus. C++ reads such a stat behind the end of the list.
+- C++ keeps these oddities, and so do the tests:
+  - A wild mage rolls when his level is asked for, also for a distance, and also with the rules of IWD2. While the modifier is not 0, the next questions leave it out. So `SpellCast` must not ask twice, and level 0 is an answer like any other.
+  - Nobody hears the voice of a cast of up to 1 tick, and BG2 has only the background sound up to 3 ticks.
+- The token LEVELDIF goes with the message. C++ sets it also without one.
+
+**For T619 (stage 12)**
+
+- C++ asks for the level of a wild mage more than once for each cast. `SpellCast` asks at the start and sets the modifier back to 0 at its end (`Scriptable.cpp:1402`), and `CastSpellEnd` and `CastSpellPointEnd` ask again for the projectile if no level was given (`:956`, `:1036`).
+  So the projectile can have another level than the time and the effects of the spell itself, and there is one more random draw. Stage 12 follows this, or gives it a D number.
+
+- The text `pro -` in the lines of `[spells in ...]` is fixed in the test, as C++ finds no file for these projectiles. `[other casts]` compares the numbers of the projectiles.
+- The lines `time` of `[spells in ...]` are compared completely, but `draws 176` (11 for each of 16 casts) and `flags 8` (EF_ACTION) are fixed texts in the test, as they belong to the cast.
+- A cast sets `wild_magic_modifier` back to 0. A caster with `IE_AVATARREMOVAL` has no glow, and the sex of an illusion is that of its master (`GetCGGender`).
+- The projectile takes `SpellEffects.projectile`, its range is `casting_distance`, and its form that of the ability.
+
+**`spellbook.blood`**
+
+A `kind` is the number of a book. `Option` arguments are filters, and `.None` means all. No function crashes for a book, level or index that is not there. {files} is `std.Log, gemrb.res.Resources`.
+
+- `struct BookRules { count: u64, innate: u64 }` (Copy) from `Rules.books()`: `NUM_BOOK_TYPES` and the book that memorizes without a limit. It is a copy, as a change of an actor cannot ask the world.
+- `struct SpellPlace { book, level, index: u64 }`: `CREMemorizedSpell*` or `CREKnownSpell*`. `enum MemorizedState { Any, Used, Usable }`: the flags 0, 1 and 2 of `UnmemorizeSpell`.
+- `struct SpellEntry`: `SpellExtHeader`. `slot` is `.None` for a chosen spell (-1 in C++). `Spellbook.chosen: Vec<SpellEntry>` is the list of `SetCustomSpellInfo`, and empty without one, as in C++.
+- `Spellbook.level_count(kind)`: `GetSpellLevelCount`. `known_count(kind?, level?)`: `GetKnownSpellsCount`, `GetTotalKnownSpellsCount`.
+- `Spellbook.memorized_count(kind?, level?, usable_only)`: `GetMemorizedSpellsCount(type, real)`, `(type, level, real)` and `GetTotalMemorizedSpellsCount`.
+- `Spellbook.count_spell(name, kind?, usable_only)`: `CountSpells`, where the flag of C++ is the opposite, and `GetMemorizedSpellsCount(name, type, real)`.
+- `Spellbook.slots(kind, level, with_bonus)`: `GetMemorizableSpellsCount`. `set_slots(rules, kind, level, count)` and `add_slots(rules, kind, level, count)`: `SetMemorizableSpellsCount` without and with `bonus`; they make the levels up to this one.
+- `Spellbook.add_ability_slots(kind, bonuses)`: `BonusSpells` with the answer of `Tables.bonus_spells`. `clear_bonus_slots()`: `ClearBonus`.
+- `Spellbook.knows(name, kind?, level?)` and `knows_number(rules, number)`: `KnowSpell`.
+- `Spellbook.has_spell(name)`, `has_number(rules, number)`, `cast(name)`, `cast_number(rules, number)`: `HaveSpell` without and with `HS_DEPLETE`.
+- `Spellbook.memorize(rules, KnownSpell, usable) -> bool`: `MemorizeSpell`.
+- `Spellbook.unmemorize(name, state)` and `use_up(name, state)`: `UnmemorizeSpell` by name without and with `deplete`. `unmemorize_at(place)`: by pointer. `use_up_highest(kind)`: `DepleteSpell(type)`.
+- `Spellbook.find_used(without, level?) -> Option<SpellPlace>`: `FindUnchargedSpell`. `without` is a mask of books. The level counts from 0, but from 1 in C++, where 0 means all.
+- `Spellbook.recharge_at(place)` and `recharge(name, kind)`: `ChargeSpell`. `recharge_all()`: `ChargeAllSpells`. `fill_from_known(rules, kind)`: `CreateSorcererMemory`.
+- `Spellbook.forget(name, keep_memorized)`, `forget_at(place)` and `forget_number(rules, number)`: `RemoveSpell`.
+- `World.learn_spell(id, name, memorize, classes, kit, level?) -> u32 needs {files}`: `LearnSpell`.
+- `World.copy_spellbook(from, to) needs {files}`: `CopyFrom`.
+- `World.spell_list(id, kinds) -> Vec<SpellEntry> needs {files}`: `GetSpellInfo`, `GetSpellInfoSize` and `FindSpellInfo`. `kinds` is a mask of books, and 0 means all.
+- `World.choose_spells(id, names, without, kinds) needs {files}`: `SetCustomSpellInfo`.
+- `World.remove_equipping_effects(id, slot?) -> bool`: `RemoveEquippingEffects` with `RemoveBonusMemorizations`. A level whose slots with bonus are not above its own slots loses nothing: an item can only take back what it gave. This covers a level without slots, a bonus of 0 or below, and level 17, where the opcodes give nothing.
+  For each other level of the two books it starts with the slots with bonus, without what `add_bonus_spells` gave to this level for the ability, as that comes after all effects.
+  Then it undoes the effects that end now, from the last to the first, and adds the bonus for the ability again.
+  An effect with a mask of levels takes parameter 1, a signed number, away. One that doubles the slots halves what is there, rounded down: parameter 2 = 0 for the levels below parameter 1, 0x200 for the level parameter 1 - 1 (D902), and a mask with parameter 1 = 0.
+  The level keeps the first `max(slots, result)` memorized spells (D907). If the result is not below the slots with bonus, nothing goes.
+  A book that needs no memorizing (its bit in `sorcerer`) has each known spell once for each slot, so there the level keeps the first `max(slots, result)` copies of each spell, in the same order. The slots themselves stay until the next refresh, as in C++.
+  For example, 2 own slots, doubled to 4, and 2 for wisdom are 6. If the doubling ends, (6 - 2) / 2 + 2 = 4 spells stay.
+  Three known limits. If a doubling ends and a later effect of another item stays, the half is too small by a part of that effect, so a spell that has a slot can go.
+  If the item that ends also changes the ability, the bonus of the changed ability is added back. If the item raised it, a few spells too many stay until the slots are counted again. If the item lowered it, a spell that has a slot can go.
+  Outside of IWD2 a book can know a spell twice. The copies are counted by name, so a book without memorizing keeps only one set of them until the next rest.
+- For WS-12, two defects of the opcodes that must not be copied. `fx_bonus_priest_spells` with 0x200 adds parameter 1, although its comment says that it doubles.
+  `fx_bonus_wizard_spells` with 0x200 has no `return`, so it doubles the level and also adds parameter 1 to the tenth level, as 0x200 is bit 9 of the mask. The end of the effect here expects that one level is doubled and nothing else.
+- For WS-12: `begin_actor` puts the books into a creature from a file after its items, so that the bonus for the ability counts once (D959). An effect of an item that teaches a spell in that refresh (0xab, or a changed level)
+  would lose it, as the books of the file replace it. C++ keeps it. Nothing does this before WS-12, which has to join both.
+- In IWD2 only the books 8 and 9 bring a slot with a known spell (D906), and `learn_spell` asks whether a spell is known with the level that `book_of_spell` gave (D908).
+- A number of a spell from -1 to -999 is looked for in the books of the numbers below 1000. The number in a name is what `atoi` reads behind the first 4 bytes, whatever the other bytes are.
+- `World.texts: Option<Vec<str>>` in `world.blood`, by number: the names by which BG2 sorts known spells, in descending order, and a new one after equal ones. Without texts all names are equal.
+  C++ compares what the game shows, in the units of UTF-16: decoded, with the tags replaced, without the line feed at the end, and empty if the kind of the text has no bit 0, or for the number 0. WS-16 makes the texts like this, so the world needs no `Iconv`.
+  The tests of WS-11 give the decoded texts and compare their order with that of C++. The decoding, the tags, the line feed and the bit of the kind are to be tested in WS-16.
+- The list of C++ keeps the old entries in some cases (D901), two lines of "spell books in iwd2" among them. T610 names these two and adds the old entry to them.
+
+**What belongs to other stages**
+
+- `Actor::LearnSpell` with its messages, experience and checks: stage 8. Here is `Spellbook::LearnSpell`.
+- The projectile itself, with the damage that C++ adds to projectile 108: stage 12. Here are its number, range, form and effects.
+- Casting: stage 12. Here is the time of a cast, with `IE_MENTALSPEED` and the effect that limits it, and the sound and effect of the glow.

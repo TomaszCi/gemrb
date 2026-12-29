@@ -1,0 +1,1848 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace gemrb.world
+
+// The vectors come from "spell books in ..." of blood/e2e/WorldVectors.h and from WorldVectorsBooks.h, where the steps are explained.
+
+priv fn text_of_names(names: [str]) -> str { if names.is_empty() { "" } else { "${std.text.join(names.to_vec(), ",")}," } }
+
+/// The pages that have something, as BookLine of the vectors writes them.
+priv fn pages_of(book: Spellbook) -> str {
+    let parts: Vec<str> = []
+    for kind in 0..book.books.len() {
+        for level in book.books[kind] {
+            let page = level.page
+            if level.known.is_empty() && page.spells.is_empty() && page.slots == 0 && page.slots_with_bonus == 0 { continue }
+            let known = text_of_names([res_text(spell.name) for spell in level.known])
+            let memorized = text_of_names(["${res_text(spell.name)}${if spell.flags != 0 { "" } else { "-" }}" for spell in page.spells])
+            parts.push("$kind.${page.level}:${page.slots}/${page.slots_with_bonus}:$known+$memorized")
+        }
+    }
+    list_or_dash(parts)
+}
+
+priv fn book_text(book: Spellbook, rules: BookRules) -> str {
+    let pages: u64 = 0
+    for kind in 0..rules.count { pages += book.level_count(kind) }
+    "${pages_of(book)} pages $pages known ${book.known_count(.None, .None)} memorized ${book.memorized_count(.None, .None, false)}"
+}
+
+priv fn book_of(world: World, id: ActorId) -> str fails { NotFound } { book_text(world.actor(id).get()?.spellbook, world.rules.books()) }
+
+priv fn digit_of(value: bool) -> str { if value { "1" } else { "0" } }
+
+/// Changes the book of an actor, and gives the answer as a text.
+priv fn change(mut world: World, id: ActorId, f: |mut Spellbook| -> str) -> str {
+    let answer = "nobody"
+    let _ = world.modify_actor(id) { mut a => answer = f(mut a.spellbook).clone() }
+    answer
+}
+
+priv fn known_at(book: Spellbook, kind: u64, level: u64, index: u64) -> Option<gemrb.formats.KnownSpell> {
+    if kind >= book.books.len() || level >= book.books[kind].len() { return .None }
+    book.books[kind][level].known.get_cloned(index)
+}
+
+priv fn name_at(book: Spellbook, place: SpellPlace) -> str { res_text(book.books[place.book][place.level].page.spells[place.index].name) }
+
+/// `World.texts` as WorldStrings of WorldVectors.h: the text of a number is the number behind a "$". There are more than the names of all spells here.
+fn numbered_texts() -> Vec<str> { ["$$$n" for n in 0..5000] }
+
+/// Compares with the lines of C++. In the lines that begin with one of these keys Blood gives something else, which stands behind the key.
+priv fn assert_but(got: [str], section: str, differences: [(str, str)]) needs { std.sys.Fs, std.test.Asserts } fails { std.sys.IoError, std.Malformed, NotFound } {
+    let want = gemrb.testkit.section_lines("world.txt", section)?
+    for (key, ours) in differences {
+        assert want.count { line => line.starts_with("$key = ") } == 1
+        let at = want.find_index({ line => line.starts_with("$key = ") }).get()?
+        // each of them has to be a difference
+        assert want[at] != "$key = $ours"
+        want[at] = "$key = $ours"
+    }
+    assert got.len() == want.len()
+    let wrong: Vec<str> = []
+    for i in 0..got.len() { if got[i] != want[i] { wrong.push("  got ${got[i]}\n want ${want[i]}") } }
+    if !wrong.is_empty() { std.test.fail_msg("$section: ${wrong.len()} lines\n${std.text.join(wrong, "\n")}") }
+}
+
+/// Learns a spell. C++ adds a slot to the book of the paladins in IWD2, and Blood does not (D906): this adds it, so that the steps behind it can be compared, and counts them.
+priv fn learn_like_cpp(mut world: World, id: ActorId, name: gemrb.strings.ResRef, memorize: bool, classes: u32, level: Option<u16>, mut added: u64) -> u32 needs {
+    std.Log, gemrb.res.Resources
+} {
+    let rules = world.rules.books()
+    let is_paladin = world.rules.has(gemrb.ie.GFFlags.HAS_SPELLLIST) && classes == 8
+    let before = if world.actor(id) is .Some(a) { a.spellbook.clone() } else { return 0 }
+    let answer = world.learn_spell(id, name, memorize, classes, 0, level)
+    if !is_paladin { return answer }
+    let _ = change(mut world, id) { mut b =>
+        for i in 0..b.level_count(3) {
+            if b.known_count(.Some(3), .Some(i)) == before.known_count(.Some(3), .Some(i)) { continue }
+            added += 1
+            b.set_slots(rules, 3, i, before.slots(3, i, false).to_i32() + 1)
+            let is_memorized = b.memorized_count(.Some(3), .Some(i), false) != before.memorized_count(.Some(3), .Some(i), false)
+            if memorize && !is_memorized { let _ = b.memorize(rules, gemrb.formats.KnownSpell { name, kind: 3, level: i.to_u16() }, true) }
+        }
+        ""
+    }
+    answer
+}
+
+// T610
+
+const SPELLS: [str; 12] = ["WMAGIC1", "WMAGIC2", "WMAGIC3", "WPRAY1", "WPRAY2", "WINNATE", "WSONG", "WPOINT", "SPWI101", "SPWI102", "SPPR101", "SPIN101"]
+
+/// SpellSteps of WorldVectors.h.
+priv fn assert_steps(game: str, seed: u64) needs { std.sys.Env, std.sys.Fs, std.test.Asserts } fails { std.sys.IoError, std.Malformed, NotFound } {
+    provide { std.Log.Null } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        for (name, file) in [("spwi101", "wmagic1"), ("spwi102", "wmagic2"), ("sppr101", "wpray1"), ("spin101", "winnate")] {
+            std.sys.Fs.write("${t.path()}/$name.spl", std.sys.Fs.read("gemrb/tests/resources/world/$file.spl")?)?
+        }
+        provide { gemrb.res.Live(game_files(game, t.path())?) } {
+            let world = new_world(seed)
+            world.texts = .Some(numbered_texts())
+            let input = gemrb.testkit.Inputs.new(seed)
+            let v = gemrb.testkit.Vectors.new()
+            let id = world.add_actor()
+            let rules = world.rules.books()
+            let is_iwd2 = game == "iwd2"
+            let _ = change(mut world, id) { mut b =>
+                for kind in 0..rules.count {
+                    for level in 0u64..3 {
+                        b.set_slots(rules, kind, level, 2)
+                        b.add_slots(rules, kind, level, 2)
+                    }
+                }
+                ""
+            }
+            let start = world.actor(id).get()?.spellbook
+            v.line("types ${rules.count}${std.text.join([" ${start.level_count(kind)}" for kind in 0..rules.count], "")}")
+            // the stub has no books, and then there is no type to draw
+            assert rules.count != 0
+            let paladin_slots: u64 = 0
+            for n in 0..2000 {
+                let step = input.pick(0, 15)
+                let name = resource(SPELLS[input.pick(0, 11).to_u64()])
+                let kind = input.pick(0, rules.count.to_i32() - 1).to_u64()
+                let level = input.pick(0, 3).to_u64()
+                let number = input.pick(0, 5)
+                let flag = input.pick(0, 1) == 1
+                let has_page = level < world.actor(id).get()?.spellbook.level_count(kind)
+                let place = SpellPlace { book: kind, level, index: number.to_u64() }
+                let spell_number = [1101i32, 2101, 3101, 2102, 1101, 4101][number.to_u64()]
+                let bonuses = world.tables.bonus_spells(12 + 2 * number, world.rules.levels.highest, world.rules.has(gemrb.ie.GFFlags.RULES_3ED))
+                let answer = if step < 3 {
+                    let classes = if is_iwd2 { 1u32 << kind.to_u32() } else { 0u32 }
+                    let as_level: Option<u16> = if is_iwd2 && flag { .Some((level % 3).to_u16()) } else { .None }
+                    "${learn_like_cpp(mut world, id, name, number % 4 != 0, classes, as_level, mut paladin_slots)}"
+                } else {
+                    change(mut world, id) { mut b =>
+                        let has_known = known_at(b, kind, level, number.to_u64()).is_some()
+                        let has_memorized = has_page && number.to_u64() < b.memorized_count(.Some(kind), .Some(level), false)
+                        match step {
+                            3 if has_page => {
+                                b.set_slots(rules, kind, level, number)
+                                if flag { b.add_slots(rules, kind, level, number) }
+                                "-"
+                            }
+                            4 => {
+                                b.add_ability_slots(kind, bonuses)
+                                "-"
+                            }
+                            5 | 6 => if known_at(b, kind, level, number.to_u64()) is .Some(known) { digit_of(b.memorize(rules, known, flag)) } else { "-" },
+                            7 => digit_of(if flag { b.cast(name) } else { b.has_spell(name) }),
+                            8 if has_memorized => digit_of(b.unmemorize_at(place)),
+                            9 => digit_of(if flag { b.use_up(name, .Any) } else { b.unmemorize(name, .Any) }),
+                            10 => {
+                                b.forget(name, flag)
+                                "-"
+                            }
+                            11 => {
+                                // the type is a mask here too, of the books that do not count
+                                let used = b.find_used(kind.to_u32(), .None)
+                                if flag {
+                                    b.recharge_all()
+                                    "-"
+                                } else if used is .Some(found) { digit_of(b.recharge_at(found)) } else { "-" }
+                            }
+                            12 => digit_of(b.use_up_highest(kind)),
+                            13 => {
+                                if number == 0 && flag { b.fill_from_known(rules, kind) } else if number == 0 { b.clear_bonus_slots() }
+                                "-"
+                            }
+                            14 if has_known => digit_of(b.forget_at(place)),
+                            15 => "${digit_of(b.knows_number(rules, spell_number))} ${digit_of(if flag { b.cast_number(rules, spell_number) } else { b.has_number(rules, spell_number) })}",
+                            _ => "-",
+                        }
+                    }
+                }
+                let entries = [
+                    "${res_text(e.name)}:${e.level}:${e.book}:${e.count}:${e.slot ?? 0xffffffff}:${e.header}:${e.target}:${e.range}:${e.projectile}:${e.casting_time}"
+                    for e in world.spell_list(id, 0)
+                ]
+                if is_iwd2 && (n == 851 || n == 852) {
+                    // D901: step 851 empties the innate book, whose old entry stays in the list of C++ until the next change
+                    assert !entries.any({ e => e.starts_with("WPRAY2:1:8:") })
+                    let at = entries.find_index({ e => e.starts_with("WMAGIC3:2:9:") }).get()?
+                    entries.insert(at, "WPRAY2:1:8:3:0:0:1:10:0:4")?
+                }
+                let book = world.actor(id).get()?.spellbook
+                let used = if book.find_used(kind.to_u32(), .None) is .Some(found) { name_at(book, found) } else { "-" }
+                let (in_kind, in_level): (Option<u64>, Option<u64>) = (.Some(kind), .Some(level))
+                let counts = if has_page {
+                    "${book.known_count(in_kind, in_level)} ${book.memorized_count(in_kind, in_level, false)} ${book.memorized_count(in_kind, in_level, true)} ${book.slots(kind, level, false)} ${book.slots(kind, level, true)}"
+                } else { "0 0 0 0 0" }
+                v.line("$n $step ${res_text(name)} $kind $level $number ${digit_of(flag)} = $answer ${book_text(book, rules)}; $counts; ${digit_of(book.knows(name, .None, .None))} ${book.count_spell(name, in_kind, true)} $used | list ${list_or_dash(entries)}")
+            }
+            // the steps that differ from C++ by D906
+            assert paladin_slots == if is_iwd2 { 39 } else { 0u64 }
+            v.assert_equal("world.txt", "spell books in $game")?
+        }
+    }
+}
+
+test "T610 spell books in bg1" { provide { std.sys.Host } { assert_steps("bg1", 610)? } }
+
+test "T610 spell books in bg2" { provide { std.sys.Host } { assert_steps("bg2", 6101)? } }
+
+test "T610 spell books in how" { provide { std.sys.Host } { assert_steps("how", 6102)? } }
+
+test "T610 spell books in iwd2" { provide { std.sys.Host } { assert_steps("iwd2", 6103)? } }
+
+test "T610 spell books in pst" { provide { std.sys.Host } { assert_steps("pst", 6104)? } }
+
+// T670
+
+const OWN: [str; 11] = ["SPWI101", "SPWI102", "SPWI103", "SPWI104", "SPWI201", "SPPR101", "SPPR103", "SPPR201", "SPIN101", "SPCL101", "WSONG"]
+
+/// Writes a spell of the tests with another text for its name, another kind and level.
+priv fn own_spell(dir: str, name: str, base: str, text: u8, kind: u8, level: u8, has_headers: bool = true) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.sys.Fs.read("gemrb/tests/resources/world/$base.spl")?
+    for (at, value) in [(0x08u64, text), (0x1c, kind), (0x34, level)] {
+        bytes[at] = value
+        // the kind has 2 bytes and the others have 4
+        for i in 1u64..(if at == 0x1c { 2u64 } else { 4 }) { bytes[at + i] = 0 }
+    }
+    if !has_headers { for i in 0u64..2 { bytes[0x68 + i] = 0 } }
+    std.sys.Fs.write("$dir/$name.spl", bytes)?
+}
+
+/// OwnSpells of WorldVectorsBooks.h.
+fn own_spells(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for (name, base, text, kind, level) in [
+        ("spwi101", "wmagic1", 36u8, 1u8, 1u8), ("spwi102", "wmagic1", 39, 1, 1), ("spwi103", "wmagic2", 50, 1, 1), ("spwi104", "wpoint", 36, 1, 1),
+        ("spwi201", "wmagic2", 55, 1, 2), ("sppr101", "wpray1", 57, 2, 1), ("sppr201", "wpray2", 60, 2, 2), ("spin101", "winnate", 38, 4, 1),
+        ("spcl101", "winnate", 37, 4, 1), ("wsong", "wsong", 42, 5, 1),
+    ] { own_spell(dir, name, base, text, kind, level)? }
+    own_spell(dir, "sppr103", "wpray1", 58, 2, 1, false)?
+    for (i, text) in [(0u64, 50u8), (1, 70), (2, 60), (3, 50), (4, 80)] { own_spell(dir, "name$i", "winnate", text, 4, 1)? }
+}
+
+/// Runs a body with the own spells and tables ("name", then the text behind the first line) in a game, whose world has the numbered texts. The body provides the files itself.
+priv fn with_books(game: str, tables: [(str, str)], body: |mut World, gemrb.res.Manager| -> () fails E) needs { std.sys.Env, std.sys.Fs } fails { E, std.sys.IoError, gemrb.formats.BadTlk } {
+    provide { std.Log.Null } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        own_spells(t.path())?
+        for (name, text) in tables { write_table(t.path(), name, text)? }
+        let files = game_files(game, t.path())?
+        let world = provide { gemrb.res.Live(files) } { new_world(1) }
+        world.texts = .Some(numbered_texts())
+        body(mut world, files)?
+    }
+}
+
+/// ListText of WorldVectorsBooks.h.
+priv fn list_text(entries: [SpellEntry]) -> str {
+    list_or_dash([
+        "${res_text(e.name)}:${e.level}:${e.book}:${e.count}:${if e.slot is .Some(slot) { "$slot" } else { "-" }}:${e.header}:${e.target}:${e.range}:${e.projectile}:${e.casting_time}:${e.form}:${res_text(e.icon)}:${e.target_count}:${e.text}"
+        for e in entries
+    ])
+}
+
+/// The place of a spell in the list, from 1. 0 is none.
+priv fn place_in(entries: [SpellEntry], name: gemrb.strings.ResRef) -> u64 { if entries.find_index({ e => e.name == name }) is .Some(i) { i + 1 } else { 0 } }
+
+/// MoreSpellSteps of WorldVectorsBooks.h.
+priv fn assert_more_steps(mut world: World, game: str, seed: u64, sorcerer: i32) needs { std.Log, gemrb.res.Resources, std.sys.Fs, std.test.Asserts } fails { std.sys.IoError, std.Malformed, NotFound } {
+    let input = gemrb.testkit.Inputs.new(seed)
+    let v = gemrb.testkit.Vectors.new()
+    let id = world.add_actor()
+    let rules = world.rules.books()
+    assert rules.count != 0
+    let is_iwd2 = game == "iwd2"
+    let _ = change(mut world, id) { mut b =>
+        b.sorcerer |= sorcerer
+        for kind in 0..rules.count { for level in 0u64..3 { b.set_slots(rules, kind, level, 2) } }
+        ""
+    }
+    let paladin_slots: u64 = 0
+    for n in 0..2000 {
+        let step = input.pick(0, 20)
+        let which = input.pick(0, OWN.len().to_i32() - 1).to_u64()
+        let name = resource(OWN[which])
+        let kind = input.pick(0, rules.count.to_i32() - 1).to_u64()
+        let level = input.pick(0, 2).to_u64()
+        let number = input.pick(0, 5)
+        let flag = input.pick(0, 1) == 1
+        let is_odd = number % 2 == 1
+        let at = number.to_u64()
+        let place = SpellPlace { book: kind, level, index: at }
+        let spell_number = [101i32, 1101, 1103, 2101, 2102, 2201, 3101, 4101, 5101, 0, 1000, 3000][at + if flag { 6u64 } else { 0 }]
+        let in_kind: Option<u64> = if flag { .None } else { .Some(kind) }
+        let answer = if step < 3 {
+            let as_level: Option<u16> = if is_iwd2 && flag { .Some(level.to_u16()) } else { .None }
+            "${learn_like_cpp(mut world, id, name, is_odd, if is_iwd2 { 1u32 << kind.to_u32() } else { 0u32 }, as_level, mut paladin_slots)}"
+        } else if step == 15 {
+            let names: Vec<gemrb.strings.ResRef> = if flag { [name, resource(OWN[(which + at) % OWN.len()]), name] } else { [] }
+            world.choose_spells(id, names, name, (1u32 << kind.to_u32()) | (1u32 << (at % rules.count).to_u32()))
+            "-"
+        } else {
+            change(mut world, id) { mut b =>
+                let has_known = known_at(b, kind, level, at).is_some()
+                let has_memorized = at < b.memorized_count(.Some(kind), .Some(level), false)
+                match step {
+                    3 => if known_at(b, kind, level, at) is .Some(known) { digit_of(b.memorize(rules, known, flag)) } else { "-" },
+                    4 => {
+                        b.set_slots(rules, kind, level, number % 4)
+                        if flag { b.add_slots(rules, kind, level, number) }
+                        "-"
+                    }
+                    5 | 6 => digit_of(if flag { b.cast(name) } else { b.has_spell(name) }),
+                    7 => digit_of(b.cast_number(rules, spell_number)),
+                    8 => digit_of(b.use_up_highest(kind)),
+                    9 => {
+                        b.recharge_all()
+                        "-"
+                    }
+                    10 => {
+                        b.fill_from_known(rules, kind)
+                        "-"
+                    }
+                    11 => {
+                        b.forget_number(rules, spell_number)
+                        "-"
+                    }
+                    12 => {
+                        let state: MemorizedState = match number % 3 { 0 => .Any, 1 => .Used, _ => .Usable }
+                        digit_of(if flag { b.use_up(name, state) } else { b.unmemorize(name, state) })
+                    }
+                    13 => {
+                        b.recharge(name, kind)
+                        "-"
+                    }
+                    14 => {
+                        if b.find_used(number.to_u32(), if level == 0 { .None } else { .Some(level.to_u16() - 1) }) is .Some(found) {
+                            let _ = b.recharge_at(found)
+                            name_at(b, found)
+                        } else { "-" }
+                    }
+                    16 => "${b.count_spell(name, in_kind, !is_odd)} ${b.count_spell(name, in_kind, is_odd)} ${b.memorized_count(.Some(kind), .None, is_odd)} ${b.memorized_count(.Some(kind), .Some(level), is_odd)}",
+                    17 => {
+                        let known = b.knows(name, in_kind, if is_odd { .None } else { .Some(level.to_u16()) })
+                        "${digit_of(known)} ${digit_of(b.knows_number(rules, spell_number))} ${digit_of(b.has_number(rules, spell_number))}"
+                    }
+                    18 if has_known => digit_of(b.forget_at(place)),
+                    19 => {
+                        b.forget(name, flag)
+                        "-"
+                    }
+                    20 if has_memorized => digit_of(b.unmemorize_at(place)),
+                    _ => "-",
+                }
+            }
+        }
+        let all = world.spell_list(id, 0)
+        let own = world.spell_list(id, 1u32 << kind.to_u32())
+        v.line("$n $step ${res_text(name)} $kind $level $number ${digit_of(flag)} = $answer ${book_of(world, id)?} | list ${list_text(all)} size ${own.len()} at ${place_in(own, name)} ${place_in(all, name)}")
+    }
+    // the steps that differ from C++ by D906
+    assert paladin_slots == if is_iwd2 { 27 } else { 0u64 }
+    v.assert_equal("world.txt", "more of spell books in $game")?
+}
+
+test "T670 books without memorizing in bg2" {
+    provide { std.sys.Host } {
+        with_books("bg2", []) { mut world, files =>
+            provide { gemrb.res.Live(files), std.Log.Null } { assert_more_steps(mut world, "bg2", 670, 2)? }
+        }?
+    }
+}
+
+test "T670 books without memorizing in how" {
+    provide { std.sys.Host } {
+        with_books("how", []) { mut world, files =>
+            provide { gemrb.res.Live(files), std.Log.Null } { assert_more_steps(mut world, "how", 6701, 9)? }
+        }?
+    }
+}
+
+test "T670 books without memorizing in iwd2" {
+    provide { std.sys.Host } {
+        with_books("iwd2", []) { mut world, files =>
+            provide { gemrb.res.Live(files), std.Log.Null } { assert_more_steps(mut world, "iwd2", 6702, 0xa1)? }
+        }?
+    }
+}
+
+/// Copies of WorldVectorsBooks.h: splspec.2da does not let SPWI102 and SPIN101 be copied.
+test "T670 copies of spell books" {
+    provide { std.sys.Host } {
+        let lines: Vec<str> = []
+        for game in ["bg2", "how", "iwd2"] {
+            with_books(game, [("splspec", "*\n FLAGS AMOUNT BONUS_LIMIT\nSPWI102 128 0 0\nSPIN101 130 0 0\nSPWI101 2 0 0\n")]) { mut world, files =>
+                provide { gemrb.res.Live(files), std.Log.Null } {
+                    let rules = world.rules.books()
+                    let (source, copy) = (world.add_actor(), world.add_actor())
+                    let _ = change(mut world, source) { mut b =>
+                        b.sorcerer = 2
+                        for kind in 0u64..3 {
+                            b.set_slots(rules, kind, 0, 2)
+                            b.add_slots(rules, kind, 0, 1)
+                        }
+                        ""
+                    }
+                    for (name, kind) in [("SPWI101", 1u32), ("SPWI102", 1), ("SPPR101", 0), ("SPIN101", 2), ("SPCL101", 2)] {
+                        let _ = world.learn_spell(source, resource(name), true, 1u32 << kind, 0, .None)
+                    }
+                    let _ = change(mut world, source) { mut b => digit_of(b.cast(resource("SPPR101"))) }
+                    let _ = change(mut world, copy) { mut b =>
+                        b.set_slots(rules, 1, 1, 1)
+                        ""
+                    }
+                    let _ = world.learn_spell(copy, resource("SPWI201"), true, 2, 0, .None)
+                    world.choose_spells(copy, [resource("SPWI103")], resource(""), 0)
+                    world.copy_spellbook(source, copy)
+                    lines.push("$game copy = ${book_of(world, copy)?} | list ${list_text(world.spell_list(copy, 0))}")
+                    let more = change(mut world, copy) { mut b =>
+                        let answers = ""
+                        for _ in 0..2 { if known_at(b, 1, 0, 0) is .Some(known) { answers.push("${digit_of(b.memorize(rules, known, true))} ") } }
+                        answers
+                    }
+                    lines.push("$game more = $more${book_of(world, copy)?}")
+                    lines.push("$game source = ${book_of(world, source)?}")
+                }
+            }?
+        }
+        assert_part(lines, "copies of spell books", 0, 0)?
+    }
+}
+
+const IWD2_LISTS: [(str, str); 6] = [
+    ("listspll", "*\n L0 L1 L2 L3 L4 L5 L6 NAME\n0 1 0 0 0 0 1 2 SPWI101\n1 2 0 0 0 0 3 2 SPWI201\n2 0 1 1 1 2 0 0 SPPR101\n3 0 2 3 0 0 0 0 SPPR201\n4 0 0 0 0 0 0 0 SPWI102\n"),
+    ("listdomn", "*\n L0 L1 L2 L3 L4 L5 L6 L7 L8 NAME\n0 2 1 0 0 0 0 0 0 0 SPPR201\n1 0 0 1 0 0 0 0 0 0 SPWI101\n"),
+    ("listmage", "*\n L0 L1 L2 L3 L4 L5 L6 L7 L8 NAME\n0 1 1 1 1 1 1 1 1 1 *****00\n"),
+    ("listinnt", "*\n NAME\n0 SPIN101\n"), ("listsong", "*\n NAME\n0 WSONG\n"), ("listshap", "*\n NAME\n0 SPCL101\n"),
+]
+
+/// The pages with spells, as Iwd2Learning writes them.
+priv fn learned_text(book: Spellbook) -> str {
+    let parts: Vec<str> = []
+    for kind in 0..book.books.len() {
+        for level in book.books[kind] {
+            if level.known.is_empty() && level.page.spells.is_empty() { continue }
+            let known = text_of_names(["${res_text(spell.name)}.${spell.level}.${spell.kind}" for spell in level.known])
+            let memorized = text_of_names(["${res_text(spell.name)}${if spell.flags != 0 { "" } else { "-" }}" for spell in level.page.spells])
+            parts.push("$kind/${level.page.level}:${level.page.slots}:$known+$memorized")
+        }
+    }
+    list_or_dash(parts)
+}
+
+/// An actor with one slot in the levels 0 to 3 of each book.
+priv fn reader(mut world: World) -> ActorId {
+    let id = world.add_actor()
+    let rules = world.rules.books()
+    let _ = change(mut world, id) { mut b =>
+        for kind in 0..rules.count { for level in 0u64..4 { b.set_slots(rules, kind, level, 1) } }
+        ""
+    }
+    id
+}
+
+/// The inputs of the lines are the cases: name, memorized, classes, kit and level.
+test "T670 learning in iwd2" {
+    provide { std.sys.Host } {
+        with_books("iwd2", IWD2_LISTS) { mut world, files =>
+            provide { gemrb.res.Live(files), std.Log.Null } {
+                let want = gemrb.testkit.section_lines("world.txt", "learning spells in iwd2")?
+                let lines: Vec<str> = []
+                for line in want[0..want.len() - 1] {
+                    let inputs = line[..line.find(" = ")?].clone()
+                    let words = inputs.split(" ")
+                    let (classes, kit) = (std.num.parse_u64_radix(words[2], 16)?.to_u32(), std.num.parse_u64_radix(words[3], 16)?.to_u32())
+                    let level: Option<u16> = if words[4] == "-1" { .None } else { .Some(std.num.parse_u64(words[4])?.to_u16()) }
+                    let id = reader(mut world)
+                    let first = world.learn_spell(id, resource(words[0]), words[1] == "1", classes, kit, level)
+                    let once = learned_text(world.actor(id).get()?.spellbook)
+                    let second = world.learn_spell(id, resource(words[0]), words[1] == "1", classes, kit, level)
+                    lines.push("$inputs = $first $once again $second ${learned_text(world.actor(id).get()?.spellbook)}")
+                }
+                let id = reader(mut world)
+                let first = world.learn_spell(id, resource("SPWI101"), false, 1, 0, .Some(3))
+                let second = world.learn_spell(id, resource("SPWI101"), true, 0x21, 0, .Some(3))
+                lines.push("first = $first $second ${learned_text(world.actor(id).get()?.spellbook)}")
+                assert lines.len() == 35
+                assert_but(lines, "learning spells in iwd2", [
+                    // no slot for a spell of a paladin (D906)
+                    ("SPPR101 1 18 0 -1", "1 3/0:1:SPPR101.0.3,+SPPR101, again 0 3/0:1:SPPR101.0.3,+SPPR101,"),
+                    // known with the level of the list (D908)
+                    ("SPWI101 1 21 0 3", "1 0/0:1:SPWI101.0.0,+SPWI101, again 0 0/0:1:SPWI101.0.0,+SPWI101,"),
+                    ("SPWI201 1 60 0 -1", "2 5/2:1:SPWI201.2.5,+SPWI201, again 0 5/2:1:SPWI201.2.5,+SPWI201,"),
+                    ("SPPR201 1 6 8000 0", "2 1/1:1:SPPR201.1.1,+SPPR201, again 0 1/1:1:SPPR201.1.1,+SPPR201,"),
+                    ("SPWI102 1 60 0 1", "1 5/0:1:SPWI102.0.5,+SPWI102, again 0 5/0:1:SPWI102.0.5,+SPWI102,"),
+                    ("SPWI103 0 21 0 2", "1 6/0:1:SPWI103.0.6,+ again 1 6/0:1:SPWI103.0.6,+SPWI103-,"),
+                    // at the level 3 it was learned as the spell of one book, and the list has it at the level 0
+                    ("first", "1 1 0/0:1:SPWI101.0.0,+SPWI101, 0/3:1:SPWI101.3.0,+"),
+                ])?
+            }
+        }?
+    }
+}
+
+/// TakenAbilities of WorldVectorsBooks.h.
+test "T670 abilities taken by number" {
+    provide { std.sys.Host } {
+        let lines: Vec<str> = []
+        for game in ["bg2", "iwd2"] {
+            for entry in ["RA_3101", "RA_2101", "RA_1101", "RA_101", "RA_4101", "RA_3102", "RA_5101", "RA_SPIN101"] {
+                with_books(game, [("clabfi01", "****\n 1 2\nA1 GA_SPIN101 $entry\nA2 GA_SPCL101 ****\nA3 GA_SPWI101 ****\nA4 GA_SPPR101 ****\n")]) { mut world, files =>
+                    provide { gemrb.res.Live(files), std.Log.Null } {
+                        let is_iwd2 = game == "iwd2"
+                        let class = world.rules.classes.find_index({ c => c.name == "FIGHTER" }).get()?.to_u32()
+                        let id = world.add_actor()
+                        let _ = world.modify_actor(id) { mut a =>
+                            set_both(mut a, gemrb.ie.IE_CLASS, class)
+                            set_both(mut a, gemrb.ie.IE_LEVEL, 2)
+                            if is_iwd2 { a.version = .Iwd2 }
+                        }
+                        provide { Effects.Off } {
+                            world.create_derived_stats(id)
+                            if is_iwd2 {
+                                for kind in 0u32..5 { let _ = world.learn_spell(id, resource(if kind == 0 || kind == 3 { "SPWI101" } else { "SPPR101" }), false, 1u32 << kind, 0, .None) }
+                            }
+                            let _ = world.apply_kit(id, false, if is_iwd2 { class } else { 0 }, 2)
+                            let given = book_of(world, id)?
+                            let _ = world.apply_kit(id, true, if is_iwd2 { class } else { 0 }, 0)
+                            lines.push("$game $entry = $given taken ${book_of(world, id)?}")
+                        }
+                    }
+                }?
+            }
+        }
+        // the spell of the paladin brings no slot (D906): in all lines of iwd2 C++ has "3.0:1/1"
+        let differences: Vec<(str, str)> = []
+        for line in gemrb.testkit.section_lines("world.txt", "abilities taken by number")? {
+            if !line.starts_with("iwd2 ") { continue }
+            let at = line.find(" = ")?
+            differences.push((line[..at].clone(), line[at + 3..].clone().replace(" 3.0:1/1:+ ", " ").replace("3.0:1/1:SPWI101,", "3.0:0/0:SPWI101,")))
+        }
+        assert differences.len() == 8
+        assert_but(lines, "abilities taken by number", differences)?
+    }
+}
+
+/// ClassAbilitiesByName of WorldVectorsBooks.h: BG2 sorts the abilities of a class too.
+test "T670 class abilities by name" {
+    provide { std.sys.Host } {
+        let lines: Vec<str> = []
+        for (game, class_name, table) in [("bg2", "FIGHTER", "clabfi01"), ("how", "DRUID", "clabdrui"), ("iwd2", "FIGHTER", "clabfi01")] {
+            with_books(game, [(table.clone(), "****\n 1\nA0 GA_NAME0\nA1 GA_NAME1\nA2 GA_NAME2\nA3 GA_NAME3\nA4 GA_NAME4\nA5 GA_WSONG\n")]) { mut world, files =>
+                provide { gemrb.res.Live(files), std.Log.Null, Effects.Off } {
+                    let class = class_number(world, class_name)?
+                    let id = world.add_actor()
+                    let is_iwd2 = game == "iwd2"
+                    let _ = world.modify_actor(id) { mut a =>
+                        set_both(mut a, gemrb.ie.IE_CLASS, class)
+                        set_both(mut a, gemrb.ie.IE_LEVEL, 1)
+                        if is_iwd2 { a.version = .Iwd2 }
+                    }
+                    world.create_derived_stats(id)
+                    let _ = world.apply_kit(id, false, if is_iwd2 { class } else { 0 }, 1)
+                    lines.push("$game = ${book_of(world, id)?}")
+                }
+            }?
+        }
+        assert_part(lines, "class abilities by name", 0, 0)?
+    }
+}
+
+priv fn from_hex(text: str) -> Vec<u8> fails { std.Malformed, std.Overflow } {
+    [std.num.parse_u64_radix(text[2 * i..2 * i + 2], 16)?.to_u8() for i in 0..text.len() / 2]
+}
+
+/// NumbersInNames of WorldVectorsBooks.h. The names are the inputs, as hexadecimal bytes.
+priv fn assert_numbers(count: u64, is_wanted: |str| -> bool) -> () needs { std.sys.Env, std.sys.Fs, std.test.Asserts } fails {
+    std.sys.IoError, std.Malformed, std.Overflow, NotFound, gemrb.formats.BadTlk
+} {
+    let want = [line.clone() for line in gemrb.testkit.section_lines("world.txt", "numbers in names")? if is_wanted(line)]
+    let got: Vec<str> = []
+    let numbers: Vec<i32> = []
+    for thousand in 0i32..5 { for rest in [0i32, 1, 5, 12, 101, 999] { numbers.push(thousand * 1000 + rest) } }
+    numbers.append_copy([-5, -1, -101, -999, 5000, 5101])
+    for game in ["bg2", "how", "iwd2"] {
+        with_books(game, []) { mut world, _ =>
+            let rules = world.rules.books()
+            for line in want {
+                if !line.starts_with("$game ") { continue }
+                let hex = line.split(" ")[1].clone()
+                let name = gemrb.strings.ResRef.from_bytes(from_hex(hex)?)
+                let id = world.add_actor()
+                let answer = change(mut world, id) { mut b =>
+                    for kind in 0..rules.count {
+                        b.set_slots(rules, kind, 0, 0)
+                        b.books[kind][0].known.push(gemrb.formats.KnownSpell { name, kind: kind.to_u16() })
+                        b.books[kind][0].page.spells.push(gemrb.formats.MemorizedSpell { name, flags: 1 })
+                    }
+                    let knows = list_or_dash(["$n" for n in numbers if b.knows_number(rules, n)])
+                    let has = list_or_dash(["$n" for n in numbers if b.has_number(rules, n)])
+                    b.forget_number(rules, -5)
+                    "$knows / $has after ${b.known_count(.None, .None)}"
+                }
+                got.push("$game $hex = $answer")
+            }
+        }?
+    }
+    assert want.len() == count
+    if got != want { std.test.fail_msg("Blood, then C++:\n${std.text.join(got, "\n")}\n\n${std.text.join(want, "\n")}") }
+}
+
+/// atoi reads the digits behind the first 4 letters. The names with "-" and those with bytes that are not ASCII are in the tests below.
+test "T670 numbers in names" {
+    provide { std.sys.Host } {
+        assert_numbers(27) { line => !line.contains("535057492d") && !line.contains("c9") && !line.contains("e9") }?
+    }
+}
+
+/// C++ finds a number from -1 to -999 in the book of the thousands 0.
+test "T670 negative numbers of spells" {
+    provide { std.sys.Host } {
+        assert_numbers(6) { line => line.contains("535057492d") }?
+    }
+}
+
+/// C++ reads outside of a table for these, so there is no value of C++: Blood finds nothing.
+test "T670 numbers of spells from -1000 down" {
+    for rules in [BookRules { count: 5, innate: 2 }, BookRules { count: 11, innate: 8 }] {
+        let book = Spellbook {}
+        for kind in 0..rules.count {
+            book.set_slots(rules, kind, 0, 1)
+            book.books[kind][0].known.push(gemrb.formats.KnownSpell { name: resource("SPWI000"), kind: kind.to_u16() })
+            book.books[kind][0].page.spells.push(gemrb.formats.MemorizedSpell { name: resource("SPWI000"), flags: 1 })
+        }
+        for number in [-1000i32, -1999, -2000, -5000] { assert !book.knows_number(rules, number) && !book.cast_number(rules, number) }
+        assert book.knows_number(rules, 0)
+        // the shortest name with a number
+        book.books[2][0].known.push(gemrb.formats.KnownSpell { name: resource("SPWI5"), kind: 2 })
+        assert book.knows_number(rules, 3005) == (rules.innate == 2) && !book.knows_number(rules, 3004)
+    }
+}
+
+test "T670 numbers in names that are not ASCII" {
+    provide { std.sys.Host } {
+        assert_numbers(12) { line => line.contains("c9") || line.contains("e9") }?
+    }
+}
+
+/// NamesOfKnownSpells of WorldVectorsBooks.h: the order of five spells with these names. C++ reads the bytes of the line from a dialog.tlk. `names` are the same
+/// texts as the game shows them, as `World.texts` has decoded texts. So these tests compare the order of decoded texts with that of C++, and not the decoding,
+/// the tags, the line feed at the end or the bit for a missing text, which belong to WS-16.
+priv fn assert_order(title: str, names: [str; 5]) needs { std.sys.Env, std.sys.Fs, std.test.Asserts } fails { std.sys.IoError, std.Malformed, NotFound } {
+    let line = gemrb.testkit.section_lines("world.txt", "names of known spells")?.find({ line => line.starts_with("$title ") }).get()?.clone()
+    let t = std.r#test.TempDir.with_prefix("gemrb")?
+    defer std.r#test.TempDir.close_quiet(move t)
+    for i in 0u64..5 { own_spell(t.path(), "name$i", "wmagic1", i.to_u8() + 2, 1, 1)? }
+    provide { std.Log.Null } {
+        provide { gemrb.res.Live(game_files("bg2", t.path())?) } {
+            let world = new_world(1)
+            let texts: Vec<str> = ["zero", "one"]
+            for name in names { texts.push(name.clone()) }
+            world.texts = .Some(texts)
+            let id = world.add_actor()
+            for i in 0..5 { let _ = world.learn_spell(id, resource("NAME$i"), false, 0, 0, .None) }
+            let order = std.text.join([res_text(k.name)[4..].clone() for k in world.actor(id).get()?.spellbook.books[1][0].known], " ")
+            let expected = line[line.find(" -> ")? + 4..].clone()
+            assert order == expected
+        }
+    }
+}
+
+test "T670 known spells by name" { provide { std.sys.Host } { assert_order("plain", ["Bless", "bless", "Bless 2", "Bless", ""])? } }
+
+/// The bytes of these are in another order than their letters.
+test "T670 known spells by name in CP1252" { provide { std.sys.Host } { assert_order("western", ["\u{160}", "\u{c9}", "\u{20ac}", "\u{178}", "\u{c0}"])? } }
+
+test "T670 known spells by name in CP1250" {
+    provide { std.sys.Host } {
+        assert_order("central", ["\u{15a}", "\u{c9}", "\u{107}", "\u{17b}", "\u{d3}"])?
+        assert_order("polish", ["\u{15a}a", "\u{141}a", "\u{d3}a", "z", "\u{179}"])?
+    }
+}
+
+test "T670 known spells by name in CP1251" { provide { std.sys.Host } { assert_order("cyrillic", ["\u{410}", "\u{401}", "\u{44f}", "\u{402}", "\u{451}"])? } }
+
+/// Two bytes for a letter, and one for the last.
+test "T670 known spells by name in SJIS" { provide { std.sys.Host } { assert_order("japanese", ["\u{4e9c}", "\u{4e00}", "\u{65e5}", "\u{3042}", "\u{ff71}"])? } }
+
+/// C++ compares the units of UTF-16, where U+1F525 comes before U+FF21. The bytes of UTF-8 are the other way round.
+test "T670 known spells by name in UTF-8" { provide { std.sys.Host } { assert_order("utf", ["\u{ff21}", "\u{1f525}", "\u{e9}", "\u{4e00}", "z"])? } }
+
+/// Without the bit 0 of its kind a text is empty, whatever its bytes are.
+test "T670 known spells whose names are missing" { provide { std.sys.Host } { assert_order("missing", ["Aa", "", "Ca", "", "0"])? } }
+
+/// If the texts of a game end with a line feed, it does not count.
+test "T670 known spells whose names end with a line feed" { provide { std.sys.Host } { assert_order("lines", ["Fire", "Fire", "Fire", "Fir", "Fire"])? } }
+
+/// The value of FOO is "z", and there is no BAR.
+test "T670 known spells whose names have tags" { provide { std.sys.Host } { assert_order("tags", ["z", "m", "z", "", "A"])? } }
+
+/// SlotsThatWrap of WorldVectorsBooks.h.
+test "T670 counts of slots that wrap" {
+    provide { std.sys.Host } {
+        with_books("bg2", []) { mut world, _ =>
+            let rules = world.rules.books()
+            let book = Spellbook {}
+            let lines: Vec<str> = []
+            for line in gemrb.testkit.section_lines("world.txt", "counts of slots that wrap")? {
+                let words = line.split(" ")
+                let count = gemrb.formats.parse_decimal(words[1])
+                if words[0] == "bonus" { book.add_slots(rules, 1, 0, count) } else { book.set_slots(rules, 1, 0, count) }
+                lines.push("${words[0]} $count = ${book.slots(1, 0, false)}/${book.slots(1, 0, true)}")
+            }
+            assert lines.len() == 23
+            assert_part(lines, "counts of slots that wrap", 0, 0)?
+        }?
+    }
+}
+
+/// TakenAgain of WorldVectorsBooks.h: RA_ takes a spell too when the abilities are taken away.
+test "T670 abilities taken again" {
+    provide { std.sys.Host } {
+        let lines: Vec<str> = []
+        for game in ["bg2", "iwd2"] {
+            with_books(game, [("clabfi01", "****\n 1\nA1 RA_2102\n")]) { mut world, files =>
+                provide { gemrb.res.Live(files), std.Log.Null, Effects.Off } {
+                    let class = class_number(world, "FIGHTER")?
+                    let is_iwd2 = game == "iwd2"
+                    for remove in [false, true] {
+                        let id = world.add_actor()
+                        let _ = world.modify_actor(id) { mut a =>
+                            set_both(mut a, gemrb.ie.IE_CLASS, class)
+                            set_both(mut a, gemrb.ie.IE_LEVEL, 1)
+                            if is_iwd2 { a.version = .Iwd2 }
+                        }
+                        world.create_derived_stats(id)
+                        for name in ["SPWI101", "SPWI102"] { let _ = world.learn_spell(id, resource(name), false, if is_iwd2 { 1u32 << 6 } else { 0 }, 0, .None) }
+                        let _ = world.apply_kit(id, remove, if is_iwd2 { class } else { 0 }, 0)
+                        lines.push("$game ${digit_of(remove)} = ${book_of(world, id)?}")
+                    }
+                }
+            }?
+        }
+        assert_part(lines, "abilities taken again", 0, 0)?
+    }
+}
+
+/// LearningLevelZero of WorldVectorsBooks.h.
+test "T670 learning a spell of level 0 in iwd2" {
+    provide { std.sys.Host, std.Log.Null } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        own_spells(t.path())?
+        own_spell(t.path(), "spwi105", "wmagic1", 36, 1, 0)?
+        for (name, text) in IWD2_LISTS { write_table(t.path(), name, if name == "listspll" { "${text}5 1 0 0 0 0 1 2 SPWI105\n" } else { text })? }
+        provide { gemrb.res.Live(game_files("iwd2", t.path())?) } {
+            let world = new_world(1)
+            let lines: Vec<str> = []
+            for classes in [0x21u32, 0x60, 0x41] {
+                let id = world.add_actor()
+                let first = world.learn_spell(id, resource("SPWI105"), false, classes, 0, .None)
+                let once = book_of(world, id)?
+                let second = world.learn_spell(id, resource("SPWI105"), false, classes, 0, .None)
+                lines.push("${hex_text(classes)} = $first $once again $second ${book_of(world, id)?}")
+            }
+            assert_part(lines, "learning a spell of level 0 in iwd2", 0, 0)?
+        }
+    }
+}
+
+/// LevelZeroElsewhere of WorldVectorsBooks.h: without a level, a spell of level 0 is looked for in all levels of the book.
+test "T670 a spell of level 0 known at another level" {
+    provide { std.sys.Host, std.Log.Null } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        own_spells(t.path())?
+        own_spell(t.path(), "spwi105", "wmagic1", 36, 1, 0)?
+        for (name, text) in IWD2_LISTS { write_table(t.path(), name, if name == "listspll" { "${text}5 1 0 0 0 0 1 2 SPWI105\n" } else { text })? }
+        provide { gemrb.res.Live(game_files("iwd2", t.path())?) } {
+            let world = new_world(1)
+            let lines: Vec<str> = []
+            for (classes, others) in [(0x20u32, 0x60u32), (0x1, 0x21)] {
+                let id = world.add_actor()
+                let first = world.learn_spell(id, resource("SPWI105"), false, classes, 0, .Some(3))
+                let second = world.learn_spell(id, resource("SPWI105"), false, others, 0, .None)
+                lines.push("${hex_text(classes)} ${hex_text(others)} = $first $second ${book_of(world, id)?}")
+            }
+            assert_part(lines, "a spell of level 0 known at another level", 0, 0)?
+            // with one book C++ crashes, so this is no value of C++: the spell stays where it is
+            let id = world.add_actor()
+            let _ = world.learn_spell(id, resource("SPWI105"), false, 0x40, 0, .Some(3))
+            let once = book_of(world, id)?
+            assert world.learn_spell(id, resource("SPWI105"), false, 0x40, 0, .None) == 0 && book_of(world, id)? == once
+            // a level that is given counts, also for a spell of level 0. C++ is only read here
+            let _ = world.learn_spell(id, resource("SPWI105"), false, 0x40, 0, .Some(2))
+            let known = world.actor(id).get()?.spellbook
+            assert [known.known_count(.Some(6), .Some(level)) for level in 0u64..4] == [0, 0, 1, 1]
+        }
+    }
+}
+
+/// SlotsOfAbilities of WorldVectorsBooks.h. The answer of `Tables.bonus_spells` for the three rows is the input here.
+test "T670 bonus slots of abilities" {
+    provide { std.sys.Host } {
+        with_books("bg2", []) { mut world, _ =>
+            let rules = world.rules.books()
+            let lines: Vec<str> = []
+            for (wisdom, bonuses) in [(16u32, [3i32, 1, 4, 1, 5, 9, 2]), (17, [0, 5, 5, 1, 1, 1, 1]), (18, [-1, 2, 7, 0, 6, 1, 8])] {
+                let book = Spellbook {}
+                let pages = [(4u16, 4u16), (0, 0), (0, 3), (1, 1), (3, 5)]
+                for level in 0..pages.len() {
+                    book.set_slots(rules, 0, level, 0)
+                    let (slots, with_bonus) = pages[level]
+                    book.books[0][level].page.slots = slots
+                    book.books[0][level].page.slots_with_bonus = with_bonus
+                }
+                book.add_ability_slots(0, bonuses)
+                lines.push("$wisdom = ${std.text.join(["${book.slots(0, level, false)}/${book.slots(0, level, true)}" for level in 0..pages.len()], " ")}")
+            }
+            assert_part(lines, "bonus slots of abilities", 0, 0)?
+        }?
+    }
+}
+
+/// BonusSpells goes over all levels of the book, so the last column counts too. The levels behind it get nothing. C++ is only read here.
+test "T670 bonus slots of abilities in the last level" {
+    let rules = BookRules { count: 3, innate: 2 }
+    let book = Spellbook {}
+    for level in 0u64..4 { book.set_slots(rules, 0, level, 1) }
+    book.add_ability_slots(0, [1, 2, 3])
+    assert [book.slots(0, level, true) for level in 0u64..4] == [2, 3, 4, 1]
+}
+
+/// AddSpellMemorization refuses a level above 16, and the level has 16 bits. C++ is only read here.
+test "T670 a spell of level 257 is not learned" {
+    provide { std.sys.Host, std.Log.Null } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        own_spell(t.path(), "high", "wmagic1", 36, 1, 1)?
+        let bytes = std.sys.Fs.read("${t.path()}/high.spl")?
+        bytes[0x35] = 1
+        std.sys.Fs.write("${t.path()}/high.spl", bytes)?
+        for game in ["bg2", "how", "iwd2"] {
+            provide { gemrb.res.Live(game_files(game, t.path())?) } {
+                let world = new_world(1)
+                let id = world.add_actor()
+                assert world.learn_spell(id, resource("HIGH"), true, 0x40, 0, .None) == 0
+                assert world.actor(id).get()?.spellbook.known_count(.None, .None) == 0
+            }
+        }
+    }
+}
+
+/// `String::compare` compares the units of UTF-16, where the letters above U+FFFF begin with 0xd8 to 0xdb. This is that order and no run of C++.
+test "T670 known spells by name in the order of UTF-16" {
+    provide { std.sys.Host, std.Log.Null } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        for i in 0u64..5 { own_spell(t.path(), "name$i", "wmagic1", i.to_u8() + 1, 1, 1)? }
+        provide { gemrb.res.Live(game_files("bg2", t.path())?) } {
+            let world = new_world(1)
+            world.texts = .Some(["", "\u{1f525}", "\u{e000}", "\u{d55c}", "\u{ff21}", "\u{4e00}"])
+            let id = world.add_actor()
+            for i in 0..5 { let _ = world.learn_spell(id, resource("NAME$i"), false, 0, 0, .None) }
+            assert [res_text(k.name) for k in world.actor(id).get()?.spellbook.books[1][0].known] == ["NAME3", "NAME1", "NAME0", "NAME2", "NAME4"]
+            // a number behind the last text has an empty one, and without texts all names are equal
+            for (texts, order) in [(Option.Some(["", "z", "a"]), ["NAME0", "NAME1", "NAME4", "NAME2"]), (.None, ["NAME4", "NAME1", "NAME0", "NAME2"])] {
+                world.texts = if texts is .Some(names) { .Some([name.clone() for name in names]) } else { .None }
+                let other = world.add_actor()
+                for i in [4u64, 1, 0, 2] { let _ = world.learn_spell(other, resource("NAME$i"), false, 0, 0, .None) }
+                assert [res_text(k.name) for k in world.actor(other).get()?.spellbook.books[1][0].known] == order
+            }
+        }
+    }
+}
+
+/// ChosenListAndChanges of WorldVectorsBooks.h: the list that the player chose stays until the memorized spells change, and slots do not end it.
+test "T670 a chosen list and changes of the book" {
+    provide { std.sys.Host } {
+        with_books("bg2", []) { mut world, files =>
+            provide { gemrb.res.Live(files), std.Log.Null } {
+                let rules = world.rules.books()
+                let (first, second) = (resource("SPWI101"), resource("SPWI102"))
+                let lines: Vec<str> = []
+                for line in gemrb.testkit.section_lines("world.txt", "a chosen list and changes of the book")? {
+                    let change_name = line[..line.find(" = ")?].clone()
+                    let id = world.add_actor()
+                    let _ = change(mut world, id) { mut b =>
+                        b.set_slots(rules, 1, 0, 3)
+                        ""
+                    }
+                    for name in [first, second] { let _ = world.learn_spell(id, name, true, 0, 0, .None) }
+                    let _ = change(mut world, id) { mut b =>
+                        let _ = b.cast(first)
+                        b.set_slots(rules, 1, 1, 0)
+                        for _ in 0..2 { b.books[1][1].page.spells.push(gemrb.formats.MemorizedSpell { name: first, flags: 0 }) }
+                        ""
+                    }
+                    if change_name == "spells without a name" {
+                        let _ = change(mut world, id) { mut b =>
+                            b.books[1][0].page.spells.push(gemrb.formats.MemorizedSpell { name: resource(""), flags: 1 })
+                            ""
+                        }
+                        lines.push("$change_name = ${world.actor(id).get()?.spellbook.count_spell(resource(""), .Some(1), true)}")
+                        continue
+                    }
+                    world.choose_spells(id, [resource("SPPR101")], resource(""), 0)
+                    if change_name.starts_with("LearnSpell") {
+                        let _ = world.learn_spell(id, resource("SPWI103"), change_name == "LearnSpell-memorized", 0, 0, .None)
+                    } else if change_name == "CopyFrom" {
+                        let other = world.add_actor()
+                        world.copy_spellbook(other, id)
+                    } else {
+                        let done = change(mut world, id) { mut b =>
+                            match change_name {
+                                "nothing" => {}
+                                "SetMemorizableSpellsCount" => b.set_slots(rules, 1, 0, 4),
+                                "SetMemorizableSpellsCount-bonus" => b.add_slots(rules, 1, 0, 1),
+                                "ClearBonus" => b.clear_bonus_slots(),
+                                "HaveSpell" => { let _ = b.has_spell(second) }
+                                "HaveSpell-deplete" => { let _ = b.cast(second) }
+                                "DepleteSpell" => { let _ = b.use_up_highest(1) }
+                                "UnmemorizeSpell" => { let _ = b.unmemorize(second, .Any) }
+                                "UnmemorizeSpell-deplete" => { let _ = b.use_up(second, .Any) }
+                                "ChargeSpell" => b.recharge(first, 1),
+                                "ChargeAllSpells" => b.recharge_all(),
+                                "CreateSorcererMemory" => b.fill_from_known(rules, 1),
+                                "RemoveSpell" => b.forget(second, false),
+                                "RemoveSpell-known" => b.forget(second, true),
+                                "RemoveSpell-number" => b.forget_number(rules, 2102),
+                                "RemoveSpell-other" => b.forget(resource("SPWI104"), false),
+                                _ => { return "unknown" }
+                            }
+                            "done"
+                        }
+                        assert done == "done"
+                    }
+                    let names = [res_text(e.name) for e in world.spell_list(id, 0)]
+                    lines.push("$change_name = list ${if names.is_empty() { "-" } else { std.text.join(names, " ") }} pages ${book_of(world, id)?}")
+                }
+                assert lines.len() == 20
+                assert_part(lines, "a chosen list and changes of the book", 0, 0)?
+            }
+        }?
+    }
+}
+
+/// KindsAndLevels of WorldVectorsBooks.h. The kind and the level are those of the file.
+test "T670 learning each kind and level" {
+    provide { std.sys.Host, std.Log.Null } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        for kind in 0u8..8 { for level in [0u8, 1, 9] { own_spell(t.path(), "kind$kind$level", "wmagic1", 36, kind, level)? } }
+        let lines: Vec<str> = []
+        for game in ["bg2", "how"] {
+            provide { gemrb.res.Live(game_files(game, t.path())?) } {
+                let world = new_world(1)
+                for kind in 0..8 {
+                    for level in [0u64, 1, 9] {
+                        let id = world.add_actor()
+                        let answer = world.learn_spell(id, resource("KIND$kind$level"), false, 0, 0, .None)
+                        lines.push("$game $kind $level = $answer ${book_of(world, id)?}")
+                    }
+                }
+            }
+        }
+        assert_part(lines, "learning each kind and level", 0, 0)?
+    }
+}
+
+/// CopiesOfSorcerers of WorldVectorsBooks.h: the copy fills its books as the source does.
+test "T670 copies of books without memorizing" {
+    provide { std.sys.Host } {
+        with_books("bg2", []) { mut world, files =>
+            provide { gemrb.res.Live(files), std.Log.Null } {
+                let rules = world.rules.books()
+                let lines: Vec<str> = []
+                for (first, second) in [(2i32, 0i32), (0, 2), (2, 1), (3, 2)] {
+                    let (source, copy) = (world.add_actor(), world.add_actor())
+                    let _ = change(mut world, copy) { mut b =>
+                        b.sorcerer = second
+                        ""
+                    }
+                    let _ = change(mut world, source) { mut b =>
+                        b.sorcerer = first
+                        for kind in 0u64..2 { b.set_slots(rules, kind, 0, 2) }
+                        ""
+                    }
+                    for name in ["SPPR101", "SPWI101"] { let _ = world.learn_spell(source, resource(name), false, 0, 0, .None) }
+                    world.copy_spellbook(source, copy)
+                    let _ = change(mut world, copy) { mut b =>
+                        b.recharge_all()
+                        ""
+                    }
+                    lines.push("$first $second = ${book_of(world, copy)?}")
+                }
+                assert_part(lines, "copies of books without memorizing", 0, 0)?
+            }
+        }?
+    }
+}
+
+/// HeadersOfEntries of WorldVectorsBooks.h: which ability of a spell the entry shows, with other values in each.
+test "T670 headers of entries for the action bar" {
+    provide { std.sys.Host, std.Log.Null } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let cases = [[1u8, 1, 1], [0, 0, 0], [0, 0, 1], [0, 1, 0], [1, 0, 1], [0, 0, 2], [9, 0, 0]]
+        for i in 0..cases.len() {
+            own_spell(t.path(), "head$i", "wmagic1", 36, 1, 1)?
+            let bytes = std.sys.Fs.read("${t.path()}/head$i.spl")?
+            put_bytes(mut bytes, 0x3a, b"SPELLICO")
+            for n in 0u64..3 {
+                let number = n.to_u8()
+                let at = 114 + 40 * n
+                put_bytes(mut bytes, at, [number + 1])
+                put_bytes(mut bytes, at + 4, std.bytes.of_str("ICON$n\0\0\0"))
+                // the target, how many targets, the range and the level
+                put_bytes(mut bytes, at + 12, [number + 2, number, number, 1, cases[i][n], 0])
+                // the casting time has 4 bytes, of which 2 count
+                put_bytes(mut bytes, at + 18, [number, 1, 1, 0])
+                put_bytes(mut bytes, at + 38, [number + 5, 0])
+            }
+            std.sys.Fs.write("${t.path()}/head$i.spl", bytes)?
+        }
+        provide { gemrb.res.Live(game_files("bg2", t.path())?) } {
+            let world = new_world(1)
+            let rules = world.rules.books()
+            let lines: Vec<str> = []
+            for i in 0..cases.len() {
+                let id = world.add_actor()
+                let _ = change(mut world, id) { mut b =>
+                    b.set_slots(rules, 1, 0, 1)
+                    ""
+                }
+                let _ = world.learn_spell(id, resource("HEAD$i"), true, 0, 0, .None)
+                lines.push("${cases[i][0]} ${cases[i][1]} ${cases[i][2]} = ${list_text(world.spell_list(id, 0))}")
+            }
+            assert_part(lines, "headers of entries for the action bar", 0, 0)?
+        }
+    }
+}
+
+priv fn put_bytes(mut bytes: Vec<u8>, at: u64, values: [u8]) { for i in 0..values.len() { bytes[at + i] = values[i] } }
+
+/// AbilitiesForTheirNames of WorldVectorsBooks.h.
+test "T670 abilities learned for their names" {
+    provide { std.sys.Host } {
+        let lines: Vec<str> = []
+        for (first, second) in [
+            ("GA_WSONG", "FS_WSONG"), ("GA_SPIN101", "FS_SPIN101"), ("GA_SPIN101", "FA_SPIN101"), ("FS_WSONG", "FS_WSONG"), ("FA_SPIN101", "FA_SPIN101"),
+            ("FS_SPIN101", "****"),
+        ] {
+            with_books("iwd2", [("clabfi01", "****\n 1\nA1 $first\nA2 $second\n")]) { mut world, files =>
+                provide { gemrb.res.Live(files), std.Log.Null, Effects.Off } {
+                    let class = class_number(world, "FIGHTER")?
+                    let id = world.add_actor()
+                    let _ = world.modify_actor(id) { mut a =>
+                        set_both(mut a, gemrb.ie.IE_CLASS, class)
+                        set_both(mut a, gemrb.ie.IE_LEVEL, 1)
+                        a.version = .Iwd2
+                    }
+                    world.create_derived_stats(id)
+                    let _ = world.apply_kit(id, false, class, 1)
+                    lines.push("$first $second = ${book_of(world, id)?}")
+                }
+            }?
+        }
+        assert_part(lines, "abilities learned for their names", 0, 0)?
+    }
+}
+
+/// LearnSpell of C++ takes a spell that was found, so there is no value from there.
+test "T670 learning a spell without a file" {
+    provide { std.sys.Host } {
+        for game in ["bg2", "how", "iwd2"] {
+            with_books(game, []) { mut world, files =>
+                provide { gemrb.res.Live(files), std.Log.Null } {
+                    let id = world.add_actor()
+                    let empty = world.actor(id).get()?.spellbook.books.len()
+                    assert world.learn_spell(id, resource("NOFILE"), true, 1, 0, .None) == 0
+                    let book = world.actor(id).get()?.spellbook
+                    assert book.known_count(.None, .None) == 0 && book.memorized_count(.None, .None, false) == 0 && book.books.len() == empty
+                }
+            }?
+        }
+    }
+}
+
+/// FilledCreatures of WorldVectorsBooks.h: no known spell of a creature file has another book or level than its page.
+test "T670 creatures that memorize all" {
+    provide { std.sys.Host, std.Log.Null } {
+        let lines: Vec<str> = []
+        for game in ["bg1", "bg2", "iwd", "iwd2", "pst"] {
+            provide { gemrb.res.Live(game_files(game)?), Creatures.Files, Noted } {
+                let world = vector_world(1)?
+                let rules = world.rules.books()
+                for kind in ["cre", "chr"] {
+                    let reader = gemrb.streams.Reader.new(format_file(kind, game)?)
+                    let id = if kind == "cre" { world.load_actor(gemrb.formats.read_creature(reader)?) } else { world.load_character(gemrb.formats.read_character(reader)?) }
+                    let _ = change(mut world, id) { mut b =>
+                        for book in 0..rules.count { b.fill_from_known(rules, book) }
+                        ""
+                    }
+                    let book = world.actor(id).get()?.spellbook
+                    let others: u64 = 0
+                    for i in 0..book.books.len() {
+                        for j in 0..book.books[i].len() {
+                            others += book.books[i][j].known.count { k => k.kind.to_u64() != i || k.level.to_u64() != j || book.books[i][j].page.level.to_u64() != j }
+                        }
+                    }
+                    lines.push("$game $kind known ${book.known_count(.None, .None)} others $others memorized ${book.memorized_count(.None, .None, false)}")
+                }
+            }
+        }
+        assert_part(lines, "creatures that memorize all", 0, 0)?
+    }
+}
+
+// T671
+
+const PRIEST_BONUS: str = "PriestSpellSlotsModifier"
+const WIZARD_BONUS: str = "WizardSpellSlotsModifier"
+
+/// Slots, bonus and memorized spells of the levels 0 to 5.
+const BONUS_PAGES: [(u16, u16, u64); 6] = [(2, 2, 4), (1, 3, 3), (3, 1, 3), (0, 2, 1), (2, 0, 3), (1, 4, 5)]
+
+/// GiveBonusPages of WorldVectorsBooks.h, for the books 0 and 1.
+priv fn bonus_books(rules: BookRules, pages: [(u16, u16, u64)]) -> Vec<Vec<SpellLevel>> {
+    let books: Vec<Vec<SpellLevel>> = [[] for _ in 0..std.num.max(rules.count, 2)]
+    for kind in 0u64..2 {
+        for i in 0..pages.len() {
+            let (slots, bonus, count) = pages[i]
+            let spells = [
+                gemrb.formats.MemorizedSpell { name: resource("ABCDEFGHIJKL"[n..n + 1].clone()), flags: if n % 2 == 0 { 1 } else { 0 } } for n in 0..count
+            ]
+            books[kind].push(SpellLevel { page: gemrb.formats.SpellPage { kind: kind.to_u16(), level: i.to_u16(), slots, slots_with_bonus: slots.wrapping_add(bonus), spells } })
+        }
+    }
+    books
+}
+
+priv fn books_left_text(book: Spellbook) -> str {
+    let kinds: Vec<str> = []
+    for kind in 0u64..2 {
+        let levels = [std.text.join(["${res_text(s.name)}${if s.flags != 0 { "" } else { "'" }}" for s in level.page.spells], "") for level in book.books[kind]]
+        kinds.push(std.text.join([if text == "" { "-" } else { text.clone() } for text in levels], " "))
+    }
+    std.text.join(kinds, " / ")
+}
+
+fn bonus_effect(rules: Rules, name: str, parameter1: u32, parameter2: u32, slot: i32, timing: u16) -> LiveEffect fails { NotFound } {
+    LiveEffect { effect: gemrb.formats.Effect { opcode: rules.opcode(name).get()?, parameter1, parameter2, slot, timing } }
+}
+
+/// The effects end for an actor with the books above: the answer and what is left, twice.
+priv fn ended_text(mut world: World, move effects: Vec<LiveEffect>, slot: Option<i32>, pages: [(u16, u16, u64)] = BONUS_PAGES) -> str needs {
+    std.Log, gemrb.res.Resources
+} fails { NotFound } {
+    let id = world.add_actor()
+    let books = bonus_books(world.rules.books(), pages)
+    let _ = world.modify_actor(id) { mut a =>
+        std.mem.swap(mut a.spellbook.books, mut books)
+        std.mem.swap(mut a.effects.effects, mut effects)
+    }
+    let first = world.remove_equipping_effects(id, slot)
+    let once = books_left_text(world.actor(id).get()?.spellbook)
+    let again = world.remove_equipping_effects(id, slot)
+    let is_same = books_left_text(world.actor(id).get()?.spellbook) == once
+    "${digit_of(first)} $once again ${digit_of(again)} ${if is_same { "same" } else { "other" }}"
+}
+
+/// Lines of "bonus slots that end" in which the effect is for one level, and C++ takes from the next one (D902).
+const ONE_LEVEL: [(str, str); 8] = [
+    ("bg2 0 0 200", "AB'CD' AB'C AB'C A AB'C AB'CD'E / AB'CD' AB'C AB'C A AB'C AB'CD'E"),
+    ("bg2 0 1 200", "AB' AB'C AB'C A AB'C AB'CD'E / AB'CD' AB'C AB'C A AB'C AB'CD'E"),
+    ("bg2 0 3 200", "AB'CD' AB'C AB'C A AB'C AB'CD'E / AB'CD' AB'C AB'C A AB'C AB'CD'E"),
+    ("bg2 0 5 200", "AB'CD' AB'C AB'C A AB'C AB'CD'E / AB'CD' AB'C AB'C A AB'C AB'CD'E"),
+    ("bg2 1 0 200", "AB'CD' AB'C AB'C A AB'C AB'CD'E / AB'CD' AB'C AB'C A AB'C AB'CD'E"),
+    ("bg2 1 1 200", "AB'CD' AB'C AB'C A AB'C AB'CD'E / AB' AB'C AB'C A AB'C AB'CD'E"),
+    ("bg2 1 3 200", "AB'CD' AB'C AB'C A AB'C AB'CD'E / AB'CD' AB'C AB'C A AB'C AB'CD'E"),
+    ("bg2 1 5 200", "AB'CD' AB'C AB'C A AB'C AB'CD'E / AB'CD' AB'C AB'C A AB'C AB'CD'E"),
+]
+
+/// Lines of "bonus slots that end" in which C++ takes spells that still have a slot, or all because of a negative bonus (D907). The fifth level has no bonus
+/// slots, so nothing goes there, as in C++.
+const OWN_SLOTS: [(str, str); 18] = [
+    ("bg2 0 2 0", "AB' AB' AB'C A AB'C AB'CD'E / AB'CD' AB'C AB'C A AB'C AB'CD'E"),
+    ("bg2 0 6 0", "AB' AB' AB'C A AB'C AB' / AB'CD' AB'C AB'C A AB'C AB'CD'E"),
+    ("bg2 0 7 0", "AB' AB' AB'C A AB'C AB' / AB'CD' AB'C AB'C A AB'C AB'CD'E"),
+    ("bg2 0 ffffffff 0", "AB' AB' AB'C A AB'C AB' / AB'CD' AB'C AB'C A AB'C AB'CD'E"),
+    ("bg2 0 ffffffff 1", "AB'CD' AB'C AB'C A AB'C AB'CD'E / AB'CD' AB'C AB'C A AB'C AB'CD'E"),
+    ("bg2 0 1 2", "AB'CD' AB'C AB'C A AB'C AB'CD'E / AB'CD' AB'C AB'C A AB'C AB'CD'E"),
+    ("bg2 0 1 3f", "AB'C AB'C AB'C A AB'C AB'CD' / AB'CD' AB'C AB'C A AB'C AB'CD'E"),
+    ("bg2 1 2 0", "AB'CD' AB'C AB'C A AB'C AB'CD'E / AB' AB' AB'C A AB'C AB'CD'E"),
+    ("bg2 1 6 0", "AB'CD' AB'C AB'C A AB'C AB'CD'E / AB' AB' AB'C A AB'C AB'"),
+    ("bg2 1 7 0", "AB'CD' AB'C AB'C A AB'C AB'CD'E / AB' AB' AB'C A AB'C AB'"),
+    ("bg2 1 ffffffff 0", "AB'CD' AB'C AB'C A AB'C AB'CD'E / AB' AB' AB'C A AB'C AB'"),
+    ("bg2 1 ffffffff 1", "AB'CD' AB'C AB'C A AB'C AB'CD'E / AB'CD' AB'C AB'C A AB'C AB'CD'E"),
+    ("bg2 1 1 2", "AB'CD' AB'C AB'C A AB'C AB'CD'E / AB'CD' AB'C AB'C A AB'C AB'CD'E"),
+    ("bg2 1 1 3f", "AB'CD' AB'C AB'C A AB'C AB'CD'E / AB'C AB'C AB'C A AB'C AB'CD'"),
+    ("how 0 ffffffff 1", "AB'CD' AB'C AB'C A AB'C AB'CD'E / AB'CD' AB'C AB'C A AB'C AB'CD'E"),
+    ("how 1 ffffffff 1", "AB'CD' AB'C AB'C A AB'C AB'CD'E / AB'CD' AB'C AB'C A AB'C AB'CD'E"),
+    ("iwd2 0 ffffffff 1", "AB'CD' AB'C AB'C A AB'C AB'CD'E / AB'CD' AB'C AB'C A AB'C AB'CD'E"),
+    ("iwd2 1 ffffffff 1", "AB'CD' AB'C AB'C A AB'C AB'CD'E / AB'CD' AB'C AB'C A AB'C AB'CD'E"),
+]
+
+/// BonusEnds of WorldVectorsBooks.h. The slots are still those with the bonus.
+test "T671 bonus slots that end" {
+    provide { std.sys.Host } {
+        let lines: Vec<str> = []
+        for game in ["bg2", "how", "iwd2"] {
+            with_books(game, []) { mut world, files =>
+                provide { gemrb.res.Live(files), std.Log.Null } {
+                    for (number, name) in [(0u32, PRIEST_BONUS), (1, WIZARD_BONUS)] {
+                        for (first, second) in [
+                            (0u32, 0u32), (1, 0), (2, 0), (6, 0), (7, 0), (0xffffffff, 0), (0, 0x200), (1, 0x200), (3, 0x200), (5, 0x200), (7, 0x200),
+                            (0xffffffff, 0x200), (1, 1), (2, 1), (3, 1), (0, 1), (0xffffffff, 1), (1, 2), (1, 0x3f), (4, 0x20), (1, 0x40), (1, 0x201),
+                            (2, 0x80000001),
+                        ] {
+                            if game != "bg2" && second != 1 { continue }
+                            let effect = bonus_effect(world.rules, name, first, second, 4, WHILE_EQUIPPED)?
+                            lines.push("$game $number ${hex_text(first)} ${hex_text(second)} = ${ended_text(mut world, [effect], .Some(4))?}")
+                        }
+                    }
+                    let two: Vec<LiveEffect> = [
+                        bonus_effect(world.rules, PRIEST_BONUS, 1, 1, 4, WHILE_EQUIPPED)?, bonus_effect(world.rules, PRIEST_BONUS, 1, 0x21, 4, WHILE_EQUIPPED)?,
+                    ]
+                    lines.push("$game two = ${ended_text(mut world, two, .Some(4))?}")
+                    for (title, slot) in [("slots", Option.Some(4i32)), ("all", .None)] {
+                        // the last one is permanent
+                        let several: Vec<LiveEffect> = [
+                            bonus_effect(world.rules, PRIEST_BONUS, 1, 1, 4, WHILE_EQUIPPED)?, bonus_effect(world.rules, PRIEST_BONUS, 1, 0x20, 5, WHILE_EQUIPPED)?,
+                            bonus_effect(world.rules, WIZARD_BONUS, 1, 1, 4, 1)?,
+                        ]
+                        lines.push("$game $title = ${ended_text(mut world, several, slot)?}")
+                    }
+                    lines.push("$game other = ${ended_text(mut world, [bonus_effect(world.rules, "StrengthModifier", 1, 1, 4, WHILE_EQUIPPED)?], .Some(4))?}")
+                }
+            }?
+        }
+        let differences: Vec<(str, str)> = []
+        for (key, left) in ONE_LEVEL { differences.push((key.clone(), "1 $left again 0 same")) }
+        for (key, left) in OWN_SLOTS { differences.push((key.clone(), "1 $left again 0 same")) }
+        assert_but(lines, "bonus slots that end", differences)?
+    }
+}
+
+/// Slots, bonus and memorized spells: fewer slots than spells, a bonus below 0, and no slots.
+const FEW_SLOTS: [(u16, u16, u64); 8] = [(2, 1, 5), (4, 65533, 3), (4, 65533, 5), (0, 0, 3), (1, 65535, 2), (0, 3, 5), (2, 2, 2), (1, 2, 2)]
+
+/// The lines in which Blood gives something else: 0x200 is D902, the others are D907. A bonus below 0 takes nothing, and a level never keeps fewer spells than its own slots.
+/// In the first and the sixth level C++ takes as many spells as there were bonus slots, and not all that have no slot any more. The fourth and the seventh level
+/// have no bonus slots, so nothing goes, as in C++.
+const FEW_LEFT: [(str, str); 16] = [
+    ("0 0 ff", "AB' AB'C AB'CD'E AB'C AB' A AB' A / AB'CD'E AB'C AB'CD'E AB'C AB' AB'CD'E AB' AB'"),
+    ("0 1 ff", "AB' AB'C AB'CD'E AB'C AB' AB' AB' AB' / AB'CD'E AB'C AB'CD'E AB'C AB' AB'CD'E AB' AB'"),
+    ("0 2 200", "AB'CD'E AB'C AB'CD'E AB'C AB' AB'CD'E AB' AB' / AB'CD'E AB'C AB'CD'E AB'C AB' AB'CD'E AB' AB'"),
+    ("0 2 ff", "AB' AB'C AB'CD'E AB'C AB' A AB' A / AB'CD'E AB'C AB'CD'E AB'C AB' AB'CD'E AB' AB'"),
+    ("0 3 0", "AB' AB'C AB'CD'E AB'C AB' AB'CD'E AB' AB' / AB'CD'E AB'C AB'CD'E AB'C AB' AB'CD'E AB' AB'"),
+    ("0 4 ff", "AB' AB'C AB'CD'E AB'C AB' - AB' A / AB'CD'E AB'C AB'CD'E AB'C AB' AB'CD'E AB' AB'"),
+    ("0 9 0", "AB' AB'C AB'CD'E AB'C AB' A AB' A / AB'CD'E AB'C AB'CD'E AB'C AB' AB'CD'E AB' AB'"),
+    ("0 ffffffff ff", "AB'CD'E AB'C AB'CD'E AB'C AB' AB'CD'E AB' AB' / AB'CD'E AB'C AB'CD'E AB'C AB' AB'CD'E AB' AB'"),
+    ("1 0 ff", "AB'CD'E AB'C AB'CD'E AB'C AB' AB'CD'E AB' AB' / AB' AB'C AB'CD'E AB'C AB' A AB' A"),
+    ("1 1 ff", "AB'CD'E AB'C AB'CD'E AB'C AB' AB'CD'E AB' AB' / AB' AB'C AB'CD'E AB'C AB' AB' AB' AB'"),
+    ("1 2 200", "AB'CD'E AB'C AB'CD'E AB'C AB' AB'CD'E AB' AB' / AB'CD'E AB'C AB'CD'E AB'C AB' AB'CD'E AB' AB'"),
+    ("1 2 ff", "AB'CD'E AB'C AB'CD'E AB'C AB' AB'CD'E AB' AB' / AB' AB'C AB'CD'E AB'C AB' A AB' A"),
+    ("1 3 0", "AB'CD'E AB'C AB'CD'E AB'C AB' AB'CD'E AB' AB' / AB' AB'C AB'CD'E AB'C AB' AB'CD'E AB' AB'"),
+    ("1 4 ff", "AB'CD'E AB'C AB'CD'E AB'C AB' AB'CD'E AB' AB' / AB' AB'C AB'CD'E AB'C AB' - AB' A"),
+    ("1 9 0", "AB'CD'E AB'C AB'CD'E AB'C AB' AB'CD'E AB' AB' / AB' AB'C AB'CD'E AB'C AB' A AB' A"),
+    ("1 ffffffff ff", "AB'CD'E AB'C AB'CD'E AB'C AB' AB'CD'E AB' AB' / AB'CD'E AB'C AB'CD'E AB'C AB' AB'CD'E AB' AB'"),
+]
+
+test "T671 bonus slots with few of them left" {
+    provide { std.sys.Host } {
+        with_books("bg2", []) { mut world, files =>
+            provide { gemrb.res.Live(files), std.Log.Null } {
+                let lines: Vec<str> = []
+                for (number, name) in [(0u32, PRIEST_BONUS), (1, WIZARD_BONUS)] {
+                    for (first, second) in [(9u32, 0u32), (3, 0), (2, 0x200), (1, 0xff), (2, 0xff), (4, 0xff), (0, 0xff), (0xffffffff, 0xff)] {
+                        let ended = ended_text(mut world, [bonus_effect(world.rules, name, first, second, 4, WHILE_EQUIPPED)?], .Some(4), FEW_SLOTS)?
+                        // the answer and the second time are in the test above
+                        lines.push("$number ${hex_text(first)} ${hex_text(second)} = ${ended[2..ended.find(" again ")?]}")
+                    }
+                }
+                assert_but(lines, "bonus slots with few of them left", FEW_LEFT)?
+            }
+        }?
+    }
+}
+
+// what Blood does in another way
+
+priv fn known(section: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, NotFound } {
+    gemrb.testkit.section_lines("known_differences_world.txt", section)?
+}
+
+test "T670 a copied book has spells of its own (D900)" {
+    provide { std.sys.Host } {
+        let want = known("a copied book shares its spells (D900)")?
+        with_books("bg2", []) { mut world, files =>
+            provide { gemrb.res.Live(files), std.Log.Null } {
+                let rules = world.rules.books()
+                let (source, copy) = (world.add_actor(), world.add_actor())
+                let _ = change(mut world, source) { mut b =>
+                    b.set_slots(rules, 1, 0, 2)
+                    ""
+                }
+                let _ = world.learn_spell(source, resource("SPWI101"), true, 0, 0, .None)
+                let _ = change(mut world, source) { mut b => if known_at(b, 1, 0, 0) is .Some(spell) { digit_of(b.memorize(rules, spell, true)) } else { "" } }
+                let full = book_of(world, source)?
+                assert full == "1.0:2/2:SPWI101,+SPWI101,SPWI101, pages 1 known 1 memorized 2"
+                world.copy_spellbook(source, copy)
+                assert change(mut world, copy) { mut b => digit_of(b.cast(resource("SPWI101"))) } == "1"
+                let used = book_of(world, copy)?
+                // in C++ the spell of the source is used up too, and comes back for the copy
+                assert want == ["copy casts: source $used", "copy casts: copy $used", "source rests: copy $full"]
+                assert book_of(world, source)? == full
+                let _ = change(mut world, source) { mut b =>
+                    b.recharge_all()
+                    ""
+                }
+                assert book_of(world, copy)? == used
+            }
+        }?
+    }
+}
+
+test "T670 the list follows the book (D901)" {
+    provide { std.sys.Host } {
+        let want = known("an old list for the action bar (D901)")?
+        with_books("bg2", []) { mut world, files =>
+            provide { gemrb.res.Live(files), std.Log.Null } {
+                let rules = world.rules.books()
+                let lines: Vec<str> = []
+                for (title, fills_all) in [("CreateSorcererMemory", false), ("ChargeAllSpells", true)] {
+                    let id = world.add_actor()
+                    let _ = change(mut world, id) { mut b =>
+                        b.sorcerer = 2
+                        b.set_slots(rules, 1, 0, 1)
+                        ""
+                    }
+                    let _ = world.learn_spell(id, resource("SPWI101"), true, 0, 0, .None)
+                    assert world.spell_list(id, 0).len() == 1
+                    let _ = change(mut world, id) { mut b =>
+                        b.set_slots(rules, 1, 0, 0)
+                        if fills_all { b.recharge_all() } else { b.fill_from_known(rules, 1) }
+                        ""
+                    }
+                    assert world.spell_list(id, 0).is_empty()
+                    lines.push("$title ${book_of(world, id)?}")
+                }
+                let id = world.add_actor()
+                let _ = change(mut world, id) { mut b =>
+                    b.set_slots(rules, 1, 0, 1)
+                    b.add_slots(rules, 1, 0, 1)
+                    ""
+                }
+                for name in ["SPWI101", "SPWI102"] { let _ = world.learn_spell(id, resource(name), true, 0, 0, .None) }
+                assert world.spell_list(id, 0).len() == 2
+                let effect = bonus_effect(world.rules, WIZARD_BONUS, 1, 1, 4, WHILE_EQUIPPED)?
+                let _ = world.modify_actor(id) { mut a => a.effects.effects = [effect.clone()] }
+                assert world.remove_equipping_effects(id, .Some(4))
+                assert [res_text(e.name) for e in world.spell_list(id, 0)] == ["SPWI101"]
+                lines.push("RemoveEquippingEffects ${book_of(world, id)?}")
+                // the books are the same, only the lists differ
+                assert [line[..line.find(" | ")?].clone() for line in want] == lines
+            }
+        }?
+    }
+}
+
+/// The opcode counts the level from 1, and so does the end of its effect.
+test "T671 a bonus for one level ends in that level (D902)" {
+    provide { std.sys.Host } {
+        // the opcode of the priests adds parameter 1, and that of the wizards doubles. The effect ends one level behind
+        assert known("a bonus for one level takes from the next one (D902)")? == [
+            "0 1 slots 3 2 2 left 4 2 4", "0 2 slots 2 4 2 left 4 4 2", "0 3 slots 2 2 5 left 4 4 4",
+            "1 1 slots 4 2 2 left 4 2 4", "1 2 slots 2 4 2 left 4 4 2", "1 3 slots 2 2 4 left 4 4 4",
+        ]
+        assert known("a bonus for one level behind the last one (D902)")? == [
+            "2 1 no crash 2", "2 2 no crash 3", "2 3 no crash 2", "0 0 no crash 1", "17 16 no crash 17", "17 17 crash 17",
+        ]
+        with_books("bg2", []) { mut world, files =>
+            provide { gemrb.res.Live(files), std.Log.Null } {
+                let rules = world.rules.books()
+                for (opcode, name) in [(0u64, PRIEST_BONUS), (1, WIZARD_BONUS)] {
+                    for (parameter1, left) in [(0u32, [4u64, 4, 4]), (1, [2, 4, 4]), (2, [4, 2, 4]), (3, [4, 4, 2]), (4, [4, 4, 4])] {
+                        assert spells_left(mut world, opcode, (2, 2, 4), [bonus_effect(world.rules, name, parameter1, 0x200, 4, WHILE_EQUIPPED)?])? == left
+                    }
+                }
+                // no level is added, and the highest one is like the others
+                for (levels, parameter1, left) in [(2u64, 1u32, 4u64), (2, 2, 2), (2, 3, 4), (0, 0, 0), (17, 16, 4), (17, 17, 2)] {
+                    let id = world.add_actor()
+                    let _ = change(mut world, id) { mut b =>
+                        if levels != 0 {
+                            b.set_slots(rules, 1, levels - 1, 2)
+                            b.add_slots(rules, 1, levels - 1, 2)
+                            for _ in 0..4 { b.books[1][levels - 1].page.spells.push(gemrb.formats.MemorizedSpell { name: resource("A"), flags: 1 }) }
+                        }
+                        ""
+                    }
+                    let effect = bonus_effect(world.rules, WIZARD_BONUS, parameter1, 0x200, 4, WHILE_EQUIPPED)?
+                    let _ = world.modify_actor(id) { mut a => a.effects.effects = [effect.clone()] }
+                    assert world.remove_equipping_effects(id, .Some(4))
+                    let book = world.actor(id).get()?.spellbook
+                    assert book.level_count(1) == levels && book.memorized_count(.None, .None, false) == left
+                }
+            }
+        }?
+    }
+}
+
+/// How many spells are left in three levels like this (slots, bonus, memorized) of the book `kind`, when these effects of one item end.
+priv fn spells_left(mut world: World, kind: u64, page: (u16, u16, u64), move effects: Vec<LiveEffect>) -> Vec<u64> needs { std.Log, gemrb.res.Resources } fails { NotFound } {
+    let id = world.add_actor()
+    let books = bonus_books(world.rules.books(), [page, page, page])
+    let _ = world.modify_actor(id) { mut a =>
+        std.mem.swap(mut a.spellbook.books, mut books)
+        std.mem.swap(mut a.effects.effects, mut effects)
+    }
+    let _ = world.remove_equipping_effects(id, .Some(4))
+    let book = world.actor(id).get()?.spellbook
+    [book.memorized_count(.Some(kind), .Some(level), false) for level in 0u64..3]
+}
+
+/// A level keeps as many spells as it has slots after the effects of the item are undone from the last to the first, and as many as its own slots. A negative
+/// bonus takes nothing.
+test "T671 spells that still have a slot stay (D907)" {
+    provide { std.sys.Host } {
+        let cases: Vec<(str, str, (u16, u16, u64), Vec<(u32, u32)>, Vec<u64>)> = [
+            // three slots are left, and one
+            ("1 4 3 1/2", "3 2 3", (1, 3, 3), [(1, 2)], [3, 3, 3]), ("1 4 3 3/2", "3 0 3", (1, 3, 3), [(3, 2)], [3, 1, 3]),
+            ("2 1 4 -3/1", "0 4 4", (2, 65535, 4), [(0xfffffffd, 1)], [4, 4, 4]),
+            // two effects together
+            ("1 4 2 1/2 1/2", "2 1 2", (1, 3, 2), [(1, 2), (1, 2)], [2, 2, 2]), ("1 4 4 1/2 1/2", "4 2 4", (1, 3, 4), [(1, 2), (1, 2)], [4, 2, 4]),
+            ("1 6 6 1/1 1/3 1/7", "3 4 5", (1, 5, 6), [(1, 1), (1, 3), (1, 7)], [3, 4, 5]), ("2 6 5 1/0 1/3", "1 4 5", (2, 4, 5), [(1, 0), (1, 3)], [2, 5, 5]),
+            // one gives and one takes: 2 slots go, in any order
+            ("1 5 5 3/1 -1/1", "0 5 5", (1, 4, 5), [(3, 1), (0xffffffff, 1)], [3, 5, 5]), ("1 5 5 -1/1 3/1", "1 5 5", (1, 4, 5), [(0xffffffff, 1), (3, 1)], [3, 5, 5]),
+            // the opcode doubles the slots for the number 0
+            ("3 5 4 0/4", "4 4 2", (3, 2, 4), [(0, 4)], [4, 4, 3]),
+        ]
+        assert known("spells go that still have a slot (D907)")? == ["$title = $cpp" for (title, cpp, _, _, _) in cases]
+        with_books("bg2", []) { mut world, files =>
+            provide { gemrb.res.Live(files), std.Log.Null } {
+                for (title, _, page, effects, expected) in cases {
+                    for (kind, name) in [(0u64, PRIEST_BONUS), (1, WIZARD_BONUS)] {
+                        let left = spells_left(mut world, kind, page, [bonus_effect(world.rules, name, first, second, 4, WHILE_EQUIPPED)? for (first, second) in effects])?
+                        if left != expected { std.test.fail_msg("$title of $name: $left and not $expected") }
+                    }
+                }
+            }
+        }?
+    }
+}
+
+/// An effect that doubles gives back half of the slots, rounded down, and not the bonus of an earlier effect. Nobody here has a bonus for an ability. These are
+/// values of the rule and not of C++: there are no lines for them.
+test "T671 a doubling that ends gives back half (D907)" {
+    provide { std.sys.Host } {
+        let cases: Vec<(str, (u16, u16, u64), Vec<(u32, u32)>, Vec<u64>)> = [
+            // 2 own slots and 2 from an earlier effect of another item, which stays, then doubled to 8: in all levels, in one, and by a mask with the number 0
+            ("another item, all levels", (2, 6, 8), [(9, 0)], [4, 4, 4]), ("another item, one level", (2, 6, 8), [(2, 0x200)], [8, 4, 8]),
+            ("another item, mask", (2, 6, 8), [(0, 4)], [8, 8, 4]),
+            // doubled to 4, then one more, and both end
+            ("doubled, then 1 more", (2, 3, 5), [(1, 0), (1, 1)], [2, 5, 5]),
+            // 2 more, then doubled to 8: the last one is undone first, or 3 would stay
+            ("2 more, then doubled", (2, 6, 8), [(2, 1), (1, 0)], [2, 8, 8]),
+            // doubled twice, with 1 slot of something else
+            ("doubled twice", (2, 10, 12), [(1, 0), (1, 0x200)], [3, 12, 12]),
+            ("only doubled", (2, 2, 4), [(1, 0)], [2, 4, 4]),
+            // doubled to 8 behind 2 of another item, then 2 more: undone in turn, and not all numbers or all halves first
+            ("doubled, then 2 more, and another item", (2, 8, 10), [(1, 0), (2, 1)], [4, 10, 10]),
+            // 1 less, doubled, then 4 more: a step below the own slots counts
+            ("1 less, doubled, 4 more", (2, 4, 6), [(0xffffffff, 1), (1, 0), (4, 1)], [2, 6, 6]),
+            // the half of -3 is -2. The opcodes do not make such slots, this is only the rule
+            ("rounded down below 0", (1, 3, 5), [(0xfffffffc, 1), (0, 1), (7, 1)], [2, 5, 5]),
+            // 5 slots are halved to 2
+            ("rounded down", (1, 4, 5), [(1, 0)], [2, 5, 5]),
+        ]
+        with_books("bg2", []) { mut world, files =>
+            provide { gemrb.res.Live(files), std.Log.Null } {
+                for (title, page, effects, expected) in cases {
+                    for (kind, name) in [(0u64, PRIEST_BONUS), (1, WIZARD_BONUS)] {
+                        let left = spells_left(mut world, kind, page, [bonus_effect(world.rules, name, first, second, 4, WHILE_EQUIPPED)? for (first, second) in effects])?
+                        if left != expected { std.test.fail_msg("$title of $name: $left and not $expected") }
+                    }
+                }
+            }
+        }?
+    }
+}
+
+/// The bonus for the ability comes after all effects, so a doubling that ends does not halve it. As in a refresh: the own slots, then the effects as the opcodes give
+/// them, then `add_bonus_spells`, and one
+/// spell more than there are slots. These are values of the rule and not of C++: there are no lines for them.
+test "T671 a doubling that ends leaves the bonus for the ability (D907)" {
+    provide { std.sys.Host } {
+        for game in ["bg2", "how", "iwd2"] {
+            // for the intelligence 12, the wisdom 14 and the charisma 16, which an effect gives, and not for the 10 of the actor himself
+            let rows = "0\n 1 2 3 4 5 6 7 8 9\n12 5 5 5 0 0 0 0 0 0\n14 2 2 4 0 0 0 0 0 0\n16 3 1 4 0 0 0 0 0 0\n"
+            // class, its levels, the effect, how many of the effects belong to another item and stay, the effects, the slots of three levels, the spells that are
+            // left. The own slots are 2, 3 and 0. The third level got nothing, so its spell without a slot stays
+            let cases: Vec<(str, Vec<u32>, str, u64, Vec<(u32, u32)>, Vec<u16>, Vec<u64>)> = if game == "iwd2" { [
+                // the book 0 is that of the bards, with the charisma, and 1 that of the clerics, with the wisdom
+                ("BARD", [gemrb.ie.IE_LEVELBARD], PRIEST_BONUS, 0, [(9, 0)], [7, 7, 0], [5, 4, 1]), ("BARD", [gemrb.ie.IE_LEVELBARD], PRIEST_BONUS, 0, [(2, 7), (9, 0)], [11, 11, 0], [5, 4, 1]),
+                ("BARD", [gemrb.ie.IE_LEVELBARD], WIZARD_BONUS, 0, [(9, 0)], [4, 6, 0], [2, 3, 1]),
+                ("CLERIC", [gemrb.ie.IE_LEVELCLERIC], WIZARD_BONUS, 0, [(9, 0)], [6, 8, 0], [4, 5, 1]),
+                ("CLERIC", [gemrb.ie.IE_LEVELCLERIC], WIZARD_BONUS, 0, [(1, 0x200)], [6, 5, 0], [4, 6, 1]),
+                ("CLERIC", [gemrb.ie.IE_LEVELCLERIC], WIZARD_BONUS, 0, [(2, 7), (9, 0)], [10, 12, 0], [4, 5, 1]),
+                // with levels of both classes each book has its own bonus
+                ("BARD", [gemrb.ie.IE_LEVELBARD, gemrb.ie.IE_LEVELCLERIC], PRIEST_BONUS, 0, [(9, 0)], [7, 7, 0], [5, 4, 1]),
+                ("BARD", [gemrb.ie.IE_LEVELBARD, gemrb.ie.IE_LEVELCLERIC], WIZARD_BONUS, 0, [(9, 0)], [6, 8, 0], [4, 5, 1]),
+            ] } else { [
+                // 2 own slots, doubled to 4, and 2 for the wisdom: 4 of 6 stay
+                ("CLERIC", [gemrb.ie.IE_LEVEL], PRIEST_BONUS, 0, [(9, 0)], [6, 8, 0], [4, 5, 1]), ("DRUID", [gemrb.ie.IE_LEVEL], PRIEST_BONUS, 0, [(1, 0x200)], [6, 5, 0], [4, 6, 1]),
+                // 2 more, doubled to 8, and 2 for the wisdom
+                ("CLERIC", [gemrb.ie.IE_LEVEL], PRIEST_BONUS, 0, [(2, 7), (9, 0)], [10, 12, 0], [4, 5, 1]),
+                // 1 less by another item, 1 more, and 2 for the wisdom: 3 slots are left, which is above the own ones
+                ("CLERIC", [gemrb.ie.IE_LEVEL], PRIEST_BONUS, 1, [(0xffffffff, 7), (1, 7)], [4, 5, 0], [3, 4, 1]),
+                // no bonus for wizards
+                ("CLERIC", [gemrb.ie.IE_LEVEL], WIZARD_BONUS, 0, [(9, 0)], [4, 6, 0], [2, 3, 1]), ("MAGE", [gemrb.ie.IE_LEVEL], WIZARD_BONUS, 0, [(9, 0)], [4, 6, 0], [2, 3, 1]),
+            ] }
+            with_books(game, [(if game == "iwd2" { "mxsplbon" } else { "mxsplwis" }, rows)]) { mut world, files =>
+                provide { gemrb.res.Live(files), std.Log.Null } {
+                    let rules = world.rules.books()
+                    for (class_name, level_stats, name, staying, effects, slots, expected) in cases {
+                        let class = class_number(world, class_name)?
+                        let kind = if name == PRIEST_BONUS { 0u64 } else { 1 }
+                        let id = world.add_actor()
+                        let _ = world.modify_actor(id) { mut a =>
+                            if game == "iwd2" { a.version = .Iwd2 }
+                            set_both(mut a, gemrb.ie.IE_CLASS, class)
+                            for stat in level_stats { set_both(mut a, stat, 5) }
+                            for (stat, value) in [(gemrb.ie.IE_INT, 12u32), (gemrb.ie.IE_WIS, 14), (gemrb.ie.IE_CHR, 16)] {
+                                a.base[stat.to_u64()] = 10
+                                a.modified[stat.to_u64()] = value
+                            }
+                            for level in 0u64..3 {
+                                a.spellbook.set_slots(rules, kind, level, [2i32, 3, 0][level])
+                                for (first, second) in effects {
+                                    let number = if second == 7 { signed_of(first) } else { 0 }
+                                    if second != 0x200 || level + 1 == first.to_u64() { a.spellbook.add_slots(rules, kind, level, number) }
+                                }
+                            }
+                        }
+                        world.add_bonus_spells(id)
+                        assert [world.actor(id).get()?.spellbook.slots(kind, level, true) for level in 0u64..3] == slots
+                        let live: Vec<LiveEffect> = [bonus_effect(world.rules, name, effects[i].0, effects[i].1, if i < staying { 5 } else { 4 }, WHILE_EQUIPPED)? for i in 0..effects.len()]
+                        let _ = world.modify_actor(id) { mut a =>
+                            for level in 0u64..3 {
+                                for _ in 0..slots[level] + 1 { a.spellbook.books[kind][level].page.spells.push(gemrb.formats.MemorizedSpell { name: resource("A"), flags: 1 }) }
+                            }
+                            std.mem.swap(mut a.effects.effects, mut live)
+                        }
+                        assert world.remove_equipping_effects(id, .Some(4))
+                        let book = world.actor(id).get()?.spellbook
+                        let left = [book.memorized_count(.Some(kind), .Some(level), false) for level in 0u64..3]
+                        // the slots stay until the next refresh
+                        assert [book.slots(kind, level, true) for level in 0u64..3] == slots
+                        if left != expected { std.test.fail_msg("$game $class_name, $name $effects: $left and not $expected") }
+                    }
+                }
+            }?
+        }
+    }
+}
+
+/// A book that needs no memorizing has each known spell once for each slot. It keeps as many of each as there are slots, the first ones. C++ takes copies of
+/// the last spell only, so the others keep copies without a slot. These are values of the rule, and C++ is only read
+/// (`RemoveMemo`: 8 of the first 9 stay).
+test "T671 bonus slots of a book without memorizing (D907)" {
+    provide { std.sys.Host } {
+        // a sorcerer, and the book of the bards, which the opcode of the priests reaches
+        for (game, kind, name, classes) in [("bg2", 1u64, WIZARD_BONUS, 0u32), ("iwd2", 0, PRIEST_BONUS, 1)] {
+            // own slots, the effect, how often one spell is cast, and what is left of each spell ("-" is used up)
+            let cases: Vec<(i32, (u32, u32), u64, Vec<str>)> = [
+                (2, (1, 1), 0, ["", ""]), (3, (1, 0), 0, ["", "", ""]), (2, (1, 1), 1, ["-", ""]), (3, (1, 0), 4, ["-", "-", "-"]),
+            ]
+            with_books(game, []) { mut world, files =>
+                provide { gemrb.res.Live(files), std.Log.Null } {
+                    let rules = world.rules.books()
+                    for (own, (first, second), casts, copies) in cases {
+                        let id = world.add_actor()
+                        for spell in ["SPWI101", "SPWI102", "SPWI103", "SPWI201"] { let _ = world.learn_spell(id, resource(spell), false, classes, 0, .None) }
+                        let live: Vec<LiveEffect> = [bonus_effect(world.rules, name, first, second, 4, WHILE_EQUIPPED)?]
+                        let _ = world.modify_actor(id) { mut a =>
+                            a.spellbook.sorcerer = 1 << kind.to_i32()
+                            for level in 0u64..2 {
+                                a.spellbook.set_slots(rules, kind, level, own)
+                                a.spellbook.add_slots(rules, kind, level, if second == 0 { 0 } else { signed_of(first) })
+                            }
+                            a.spellbook.recharge_all()
+                            for _ in 0..casts { let _ = a.spellbook.cast(resource("SPWI102")) }
+                            std.mem.swap(mut a.effects.effects, mut live)
+                        }
+                        let known = [res_text(k.name) for k in world.actor(id).get()?.spellbook.books[kind][0].known]
+                        let full = world.actor(id).get()?.spellbook.memorized_count(.Some(kind), .Some(1), false)
+                        assert known.len() == 3 && full.to_i32() == own + (if second == 0 { own } else { 1 })
+                        assert world.remove_equipping_effects(id, .Some(4))
+                        let book = world.actor(id).get()?.spellbook
+                        let left = ["${res_text(s.name)}${if s.flags != 0 { "" } else { "-" }}" for s in book.books[kind][0].page.spells]
+                        let expected: Vec<str> = []
+                        for spell in known { for copy in copies { expected.push("$spell$copy") } }
+                        if left != expected { std.test.fail_msg("$game, $own slots, $first/$second, $casts casts: $left and not $expected") }
+                        // the effect is for the first level
+                        assert book.memorized_count(.Some(kind), .Some(1), false) == full
+                    }
+                }
+            }?
+        }
+    }
+}
+
+/// The same with spells in any order and number. The own slots are 2. A lower case letter is used up.
+test "T671 the copies of a spell that stay (D907)" {
+    provide { std.sys.Host } {
+        with_books("bg2", []) { mut world, files =>
+            provide { gemrb.res.Live(files), std.Log.Null } {
+                let rules = world.rules.books()
+                // the mask of the books without memorizing, the bonus slots, the number of the effect, the spells before and after it ends
+                for (sorcerer, bonus, number, before, expected) in [
+                    (2i32, 1i32, 1u32, "AAABBBCCC", "AABBCC"), (2, 1, 1, "ABABA", "ABAB"), (2, 1, 1, "ABBB", "ABB"), (2, 1, 1, "aAAbBB", "aAbB"), (2, 1, 1, "AAaBbB", "AABb"),
+                    // a bonus slot of another item stays
+                    (2, 2, 1, "AAAABBBB", "AAABBB"),
+                    // nothing goes
+                    (2, 1, 0xffffffff, "AAAABBBB", "AAAABBBB"), (2, 1, 1, "AABB", "AABB"),
+                    // books with memorizing: the first ones by the number of all, also if the book of the priests needs none
+                    (0, 1, 1, "AAaB", "AA"), (0, 1, 1, "ABAB", "AB"), (1, 1, 1, "ABAB", "AB"),
+                ] {
+                    let id = world.add_actor()
+                    let live: Vec<LiveEffect> = [bonus_effect(world.rules, WIZARD_BONUS, number, 3, 4, WHILE_EQUIPPED)?]
+                    let _ = world.modify_actor(id) { mut a =>
+                        a.spellbook.sorcerer = sorcerer
+                        // the same spells in two levels, which count each for itself
+                        for level in 0u64..2 {
+                            a.spellbook.set_slots(rules, 1, level, 2)
+                            a.spellbook.add_slots(rules, 1, level, bonus)
+                            for i in 0..before.len() {
+                                let letter = before[i..i + 1].clone()
+                                a.spellbook.books[1][level].page.spells.push(gemrb.formats.MemorizedSpell { name: resource(letter.upper()), flags: if letter == letter.upper() { 1 } else { 0 } })
+                            }
+                        }
+                        std.mem.swap(mut a.effects.effects, mut live)
+                    }
+                    assert world.remove_equipping_effects(id, .Some(4))
+                    for level in world.actor(id).get()?.spellbook.books[1] {
+                        let left = std.text.join([if s.flags != 0 { res_text(s.name) } else { res_text(s.name).lower() } for s in level.page.spells], "")
+                        if left != expected { std.test.fail_msg("$sorcerer, $bonus, ${hex_text(number)}, $before: $left and not $expected") }
+                    }
+                }
+            }
+        }?
+    }
+}
+
+/// The list that the player chose ends if spells go, but not if none does. C++ keeps it in both cases (D901).
+test "T671 a chosen list when bonus slots end" {
+    provide { std.sys.Host } {
+        with_books("bg2", []) { mut world, files =>
+            provide { gemrb.res.Live(files), std.Log.Null } {
+                let rules = world.rules.books()
+                let cases: Vec<(i32, Vec<str>, Vec<str>)> = [
+                    (0, ["SPWI101", "SPWI102"], ["SPWI101"]), (0, ["SPWI101"], ["SPPR101"]), (2, ["SPWI101", "SPWI101", "SPWI102"], ["SPWI101", "SPWI102"]),
+                    (2, ["SPWI101", "SPWI102"], ["SPPR101"]),
+                ]
+                for (sorcerer, spells, expected) in cases {
+                    let id = world.add_actor()
+                    let live: Vec<LiveEffect> = [bonus_effect(world.rules, WIZARD_BONUS, 1, 1, 4, WHILE_EQUIPPED)?]
+                    let _ = world.modify_actor(id) { mut a =>
+                        a.spellbook.sorcerer = sorcerer
+                        a.spellbook.set_slots(rules, 1, 0, 1)
+                        a.spellbook.add_slots(rules, 1, 0, 1)
+                        // a level behind it, where nothing ends
+                        a.spellbook.set_slots(rules, 1, 1, 1)
+                        for name in spells { a.spellbook.books[1][0].page.spells.push(gemrb.formats.MemorizedSpell { name: resource(name), flags: 1 }) }
+                        std.mem.swap(mut a.effects.effects, mut live)
+                    }
+                    world.choose_spells(id, [resource("SPPR101")], resource(""), 0)
+                    assert world.remove_equipping_effects(id, .Some(4))
+                    let list = [res_text(e.name) for e in world.spell_list(id, 0)]
+                    if list != expected { std.test.fail_msg("$sorcerer, $spells: $list and not $expected") }
+                }
+            }
+        }?
+    }
+}
+
+/// An item can only take back what it gave: a level whose slots with bonus are not above its own ones loses nothing, whatever ends. For no bonus C++ is the
+/// same (`diff == 0` in `RemoveMemo`, and the fifth level of "bonus slots that end"), for a negative one it takes all (D907).
+test "T671 a level without bonus slots loses nothing" {
+    provide { std.sys.Host } {
+        // the level, its own slots, the numbers that the opcodes gave, how many of the effects belong to another item and stay, the effects, the spells
+        let cases: Vec<(str, u64, i32, Vec<i32>, u64, Vec<(u32, u32)>, u64)> = [
+            ("no bonus, mask", 0, 2, [], 0, [(1, 1)], 3), ("no bonus, doubled", 0, 2, [], 0, [(9, 0)], 3), ("no bonus, one level", 0, 2, [], 0, [(1, 0x200)], 3),
+            ("no slots", 0, 0, [], 0, [(1, 1)], 3), ("no slots, two effects", 0, 0, [], 0, [(2, 1), (9, 0)], 3),
+            ("-1 stays, +1 ends", 0, 2, [-1, 1], 1, [(0xffffffff, 1), (1, 1)], 4), ("+1 and -1 end", 0, 2, [1, -1], 0, [(1, 1), (0xffffffff, 1)], 4),
+            ("-2 stays, +1 ends", 0, 3, [-2, 1], 1, [(0xfffffffe, 1), (1, 1)], 5),
+            // the opcodes stop before level 17
+            ("level 17, doubled", 16, 2, [], 0, [(17, 0)], 4), ("level 17, all doubled", 16, 2, [], 0, [(0xffffffff, 0)], 4),
+            ("level 17, one level", 16, 2, [], 0, [(17, 0x200)], 4), ("level 17, mask", 16, 2, [], 0, [(1, 0x10000)], 4),
+        ]
+        with_books("bg2", []) { mut world, files =>
+            provide { gemrb.res.Live(files), std.Log.Null } {
+                let rules = world.rules.books()
+                for (title, level, own, given, staying, effects, count) in cases {
+                    // both books, with and without memorizing
+                    for (kind, name, sorcerer) in [(0u64, PRIEST_BONUS, 0i32), (0, PRIEST_BONUS, 1), (1, WIZARD_BONUS, 0), (1, WIZARD_BONUS, 2)] {
+                        let id = world.add_actor()
+                        let live: Vec<LiveEffect> = [bonus_effect(world.rules, name, effects[i].0, effects[i].1, if i < staying { 5 } else { 4 }, WHILE_EQUIPPED)? for i in 0..effects.len()]
+                        let _ = world.modify_actor(id) { mut a =>
+                            a.spellbook.sorcerer = sorcerer
+                            a.spellbook.set_slots(rules, kind, level, own)
+                            for number in given { a.spellbook.add_slots(rules, kind, level, number) }
+                            for _ in 0..count { a.spellbook.books[kind][level].page.spells.push(gemrb.formats.MemorizedSpell { name: resource("A"), flags: 1 }) }
+                            std.mem.swap(mut a.effects.effects, mut live)
+                        }
+                        assert world.remove_equipping_effects(id, .Some(4))
+                        let left = world.actor(id).get()?.spellbook.memorized_count(.Some(kind), .Some(level), false)
+                        if left != count { std.test.fail_msg("$title of $name, $sorcerer: $left and not $count") }
+                    }
+                }
+            }
+        }?
+    }
+}
+
+/// Only the innate abilities (8) and the songs (9) of IWD2 bring their own slot. 3 is the book of the songs in the other games, and of the paladins in IWD2.
+test "T670 a spell of a paladin brings no slot (D906)" {
+    provide { std.sys.Host } {
+        assert known("a spell of a paladin brings a slot (D906)")? == [
+            "$kind ${if kind == 3 || kind == 8 || kind == 9 { "2 2" } else { "1 1" }}" for kind in 0u64..11
+        ]
+        with_books("iwd2", []) { mut world, files =>
+            provide { gemrb.res.Live(files), std.Log.Null } {
+                let rules = world.rules.books()
+                for kind in 0u64..11 {
+                    let id = world.add_actor()
+                    let _ = change(mut world, id) { mut b =>
+                        b.set_slots(rules, kind, 0, 1)
+                        ""
+                    }
+                    assert world.learn_spell(id, resource("SPPR101"), false, 1u32 << kind.to_u32(), 0, .None) == 1
+                    let book = world.actor(id).get()?.spellbook
+                    let slots: u16 = if kind == 8 || kind == 9 { 2 } else { 1 }
+                    assert book.slots(kind, 0, false) == slots && book.slots(kind, 0, true) == slots
+                }
+            }
+        }?
+    }
+}
+
+/// Whether a spell is known is asked with the level of the list, by which it is learned.
+test "T670 a known spell stays once in the book (D908)" {
+    provide { std.sys.Host } {
+        let cases = [
+            ("SPWI201 60 0 -1", "5.2:0/0:SPWI201,SPWI201,SPWI201,+ pages 3 known 3 memorized 0", "SPWI201", 0x60u32, 0u32, Option<u16>.None, "5.2:0/0:SPWI201,+ pages 3 known 1 memorized 0"),
+            ("SPWI201 60 0 2", "5.2:0/0:SPWI201,+ pages 3 known 1 memorized 0", "SPWI201", 0x60, 0, .Some(2u16), "5.2:0/0:SPWI201,+ pages 3 known 1 memorized 0"),
+            ("SPWI102 60 0 1", "5.0:0/0:SPWI102,SPWI102,SPWI102,+ pages 1 known 3 memorized 0", "SPWI102", 0x60, 0, .Some(1), "5.0:0/0:SPWI102,+ pages 1 known 1 memorized 0"),
+            ("SPPR201 6 8000 0", "1.1:0/0:SPPR201,SPPR201,SPPR201,+ pages 2 known 3 memorized 0", "SPPR201", 0x06, 0x8000, .Some(0), "1.1:0/0:SPPR201,+ pages 2 known 1 memorized 0"),
+            ("SPWI201 20 0 -1", "5.1:0/0:SPWI201,+ pages 2 known 1 memorized 0", "SPWI201", 0x20, 0, .None, "5.1:0/0:SPWI201,+ pages 2 known 1 memorized 0"),
+        ]
+        assert known("a known spell is learned again if its list has another level (D908)")? == ["$title = $cpp" for (title, cpp, _, _, _, _, _) in cases]
+        with_books("iwd2", IWD2_LISTS) { mut world, files =>
+            provide { gemrb.res.Live(files), std.Log.Null } {
+                for (_, _, name, classes, kit, level, expected) in cases {
+                    let id = world.add_actor()
+                    for _ in 0..3 { let _ = world.learn_spell(id, resource(name), false, classes, kit, level) }
+                    let got = book_of(world, id)?
+                    assert got == expected
+                }
+            }
+        }?
+    }
+}
+
+/// Learning again a spell whose level has no page memorizes nothing. The first one is known at another level than that of its list, so it is learned there (D908).
+test "T670 learning without a page (D903)" {
+    provide { std.sys.Host } {
+        assert known("learning a spell of iwd2 without a place for it (D903)")? == [
+            "SPWI201 21 0 0 crash", "SPWI201 21 1 1 no crash", "SPWI105 1 0 -1 crash", "SPWI105 1 -1 -1 no crash",
+        ]
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        own_spells(t.path())?
+        own_spell(t.path(), "spwi105", "wmagic1", 36, 1, 0)?
+        for (name, text) in IWD2_LISTS { write_table(t.path(), name, text)? }
+        provide { std.Log.Null } {
+            provide { gemrb.res.Live(game_files("iwd2", t.path())?) } {
+                let world = new_world(1)
+                for (name, classes, first, level, answer, expected) in [
+                    ("SPWI201", 0x21u32, Option.Some(0u16), Option.Some(0u16), 2u32, "0/0:0:SPWI201.0.0,+ 0/1:0:SPWI201.1.0,+"),
+                    ("SPWI201", 0x21, .Some(1), .Some(1), 0, "0/1:0:SPWI201.1.0,+"), ("SPWI105", 1, .Some(0), .None, 0, "0/0:0:SPWI105.0.0,+"),
+                    ("SPWI105", 1, .None, .None, 0, "-"),
+                ] {
+                    let id = world.add_actor()
+                    if first.is_some() { let _ = world.learn_spell(id, resource(name), false, 1, 0, first) }
+                    assert world.learn_spell(id, resource(name), true, classes, 0, level) == answer
+                    assert learned_text(world.actor(id).get()?.spellbook) == expected
+                }
+            }
+        }
+    }
+}
+
+/// Without a file a spell has no name, which comes last.
+test "T670 learning beside a spell without a file (D904)" {
+    provide { std.sys.Host } {
+        assert known("learning beside a spell without a file (D904)")? == ["bg2 crash", "how no crash"]
+        for (game, expected) in [("bg2", "1.0:0/0:SPWI101,NOFILE,+"), ("how", "1.0:0/0:NOFILE,SPWI101,+")] {
+            with_books(game, []) { mut world, files =>
+                provide { gemrb.res.Live(files), std.Log.Null } {
+                    let id = world.add_actor()
+                    let rules = world.rules.books()
+                    let _ = change(mut world, id) { mut b =>
+                        b.set_slots(rules, 1, 0, 0)
+                        if b.level_count(1) != 0 { b.books[1][0].known.push(gemrb.formats.KnownSpell { name: resource("NOFILE"), kind: 1 }) }
+                        ""
+                    }
+                    assert world.learn_spell(id, resource("SPWI101"), false, 0, 0, .None) == 1
+                    assert pages_of(world.actor(id).get()?.spellbook) == expected
+                }
+            }?
+        }
+    }
+}
+
+test "T670 slots for a level that no book has (D905)" {
+    provide { std.sys.Host } {
+        assert known("slots for a level that no book has (D905)")? == ["16 no crash", "17 crash", "100 crash"]
+        with_books("bg2", []) { mut world, files =>
+            provide { gemrb.res.Live(files), std.Log.Null } {
+                let rules = world.rules.books()
+                for (level, count) in [(16u64, 17u64), (17, 0), (100, 0)] {
+                    let id = world.add_actor()
+                    let _ = change(mut world, id) { mut b =>
+                        b.set_slots(rules, 1, level, 1)
+                        b.add_slots(rules, 1, level, 1)
+                        ""
+                    }
+                    let book = world.actor(id).get()?.spellbook
+                    assert book.level_count(1) == count
+                    assert book.slots(1, level, true) == if count != 0 { 2u16 } else { 0 }
+                }
+            }
+        }?
+    }
+}

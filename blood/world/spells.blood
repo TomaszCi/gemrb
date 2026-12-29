@@ -1,0 +1,515 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+/// Spells: their files, the effects that a cast gives, and the level, the distance, the time and the glow of a caster. Casting itself is stage 12.
+namespace gemrb.world
+
+/// SF_*
+const SIMPLE_DURATION: u32 = 0x40
+const HOSTILE: u32 = 0x400
+
+/// SpecialSpell, the flags of splspec.2da
+const IDENTIFIES: i32 = 1
+const NEEDS_NO_VOICE: i32 = 2
+const NOT_IN_SURGE: i32 = 4
+const FOR_AREAS: i32 = 32
+const FOR_THE_DEAD: i32 = 64
+
+/// TARGET_* of an ability
+const TARGET_CREATURE: u8 = 1
+const TARGET_DEAD: u8 = 3
+const TARGET_AREA: u8 = 4
+
+/// FX_TARGET_*
+const EFFECT_NOWHERE: u32 = 0
+const EFFECT_SELF: u32 = 1
+const EFFECT_PRESET: u32 = 2
+
+/// FX_DURATION_*
+const INSTANT_LIMITED: u16 = 0
+const DELAY_LIMITED: u16 = 3
+const DELAY_PERMANENT: u16 = 4
+const UNTIL_TIME: u16 = 0x1000
+
+/// The kind of source of an effect, and the slot of one that no item gave.
+const SPELL_SOURCE: u32 = 2
+const NO_ITEM_SLOT: i32 = 0xffff
+
+/// The opcode of fx_tint_screen.
+const TINT_SCREEN: u32 = 195
+
+/// EFFECT_PRESET_TARGET and EFFECT_TAMING
+const PRESET_TARGET_EFFECTS: [str; 2] = ["SummonCreature2", "Sequencer:Activate"]
+const TAMING_EFFECTS: [str; 7] = [
+    "CastFromList", "CastSpellOnCondition", "CreateContingency", "Cure:Death", "FindFamiliar", "Sequencer:Create", "Sequencer:Store",
+]
+
+/// The second parameter of SpellDurationModifier for songs, and that of CastingSpeedModifier for a highest time.
+const FOR_SONGS: u32 = 2
+const HIGHEST_TIME: u32 = 2
+
+const LONGEST_CAST: i32 = 10
+
+/// A bit in the number of a sound of BG2.
+const BG2_SOUND: i32 = 0x100
+
+/// VOODOO_VISUAL_RANGE: in PST everybody sees as far, elsewhere it is for those without a stat.
+const PST_SIGHT: u32 = 34
+const USUAL_SIGHT: u32 = 28
+
+/// Feat::SubvocalCasting
+const SUBVOCAL_FEAT: u32 = 68
+
+const KIT_WILD_MAGE: u32 = KIT_BASE + 30
+
+/// The kit of the first domain in IWD2.
+const FIRST_DOMAIN: u32 = 0x8000
+
+/// MAX_LEVEL
+const HIGHEST_CASTER_LEVEL: i32 = 128
+
+/// FT_STATES
+const FT_STATES: u32 = 8
+
+/// A normalized spell. Effects and abilities have what the importer of C++ adds to them.
+pub struct LoadedSpell {
+    pub name: gemrb.strings.ResRef
+    pub data: gemrb.formats.Spell
+    /// From cgtable.2da, with 0x100 for the sounds of BG2. Below 0 there is none.
+    pub casting_sound: i32
+}
+
+/// What a cast gives: the effects for the projectile, and those that go to the caster at once, for `Effects.apply`.
+pub struct SpellEffects {
+    pub projectile: EffectList = EffectList {}
+    pub caster: EffectList = EffectList {}
+}
+
+/// A row of splfocus.2da: the bonus for saving throws if the stat of the caster is 1, and if it is higher.
+@derive(Copy)
+pub struct SpellFocus { pub stat: u32, pub bonus: u32, pub higher_bonus: u32 }
+
+fn spell_focus_of(table: gemrb.formats.Table) -> Vec<SpellFocus> needs { std.Log, gemrb.res.Resources } {
+    let .Some(stats) = gemrb.formats.load_symbols("stats") else { return [] }
+    [
+        SpellFocus { stat: gemrb.formats.translate_stat(stats, table.field(row, 0)), bonus: table.uint(row, 1), higher_bonus: table.uint(row, 2) }
+        for row in 0..table.row_count()
+    ]
+}
+
+// files
+
+/// GetHeaderIndexFromLevel: the ability for a caster of this level. A level below 0 counts as 0 (D951).
+pub fn LoadedSpell.ability_index(spell: LoadedSpell, level: i32) -> Option<u64> {
+    let abilities = spell.data.abilities
+    if abilities.is_empty() { return .None }
+    let at_least_0 = std.num.max(level, 0)
+    if spell.data.flags & SIMPLE_DURATION != 0 { return .Some(at_least_0.to_u64()) }
+    for i in 1..abilities.len() { if abilities[i].level.to_i32() > at_least_0 { return .Some(i - 1) } }
+    .Some(abilities.len() - 1)
+}
+
+/// GetExtHeader. A spell with SF_SIMPLIFIED_DURATION has only one ability, for each index.
+pub fn LoadedSpell.ability(spell: LoadedSpell, index: u64) -> Option<view gemrb.formats.SpellAbility> {
+    spell.data.abilities.get_view(if spell.data.flags & SIMPLE_DURATION != 0 { 0 } else { index })
+}
+
+/// The ability for a caster of this level. Only a spell without abilities has none.
+priv fn LoadedSpell.ability_at(spell: LoadedSpell, level: i32) -> Option<view gemrb.formats.SpellAbility> {
+    spell.ability(spell.ability_index(level) ?? 0)
+}
+
+/// GetSpell of GameData. The view ends with the next call.
+pub fn World.spell(mut world: World, name: gemrb.strings.ResRef) -> Option<view LoadedSpell> needs { std.Log, gemrb.res.Resources } {
+    if !world.spells.contains(name) {
+        let loaded = world.load_spell(name)
+        let .Some(spell) = move loaded else { return .None }
+        world.spells.insert(name, spell)
+    }
+    world.spells.get_view(name)
+}
+
+/// SPLImporter::GetSpell
+priv fn World.load_spell(mut world: World, name: gemrb.strings.ResRef) -> Option<LoadedSpell> needs { std.Log, gemrb.res.Resources } {
+    if name.is_empty() { return .None }
+    let found = gemrb.res.Resources.find(name_of(name), gemrb.res.ResType.Spl.format(), false)
+    let .Some(file) = move found else { return .None }
+    defer gemrb.res.Resource.close(move file)
+    let data = try { gemrb.formats.read_spell(file.reader())? } catch { gemrb.formats.BadFormat { .. } => {
+        gemrb.log.error("World", "Broken spell ${name_of(name)}")
+        return .None
+    } }
+    data.normalize(world.rules.has(gemrb.ie.GFFlags.SPELLBOOKICONHACK), world.rules.has(gemrb.ie.GFFlags.HAS_EE_EFFECTS))
+    let special = world.tables.special_spell(name_of(name))
+    let (primary, secondary) = (data.primary_type.to_u32(), data.secondary_type.to_u32())
+    for ability in mut data.abilities {
+        if ability.target == TARGET_CREATURE {
+            if special & FOR_THE_DEAD != 0 { ability.target = TARGET_DEAD } else if special & FOR_AREAS != 0 { ability.target = TARGET_AREA }
+        }
+        for effect in mut ability.effects { set_source(mut effect, name, primary, secondary) }
+    }
+    for effect in mut data.effects { set_source(mut effect, name, primary, secondary) }
+    let casting_sound = world.casting_sound(data.casting_graphics)
+    .Some(LoadedSpell { name, data, casting_sound })
+}
+
+/// SPLImporter::GetFeature
+priv fn set_source(mut effect: gemrb.formats.Effect, name: gemrb.strings.ResRef, primary: u32, secondary: u32) {
+    effect.source_name = name
+    effect.source_type = SPELL_SOURCE
+    effect.primary_type = primary
+    effect.secondary_type = secondary
+}
+
+/// GetCGSound
+priv fn World.casting_sound(mut world: World, graphics: u16) -> i32 needs { std.Log, gemrb.res.Resources } {
+    let (is_plain, is_bg2) = (world.rules.has(gemrb.ie.GFFlags.CASTING_SOUNDS), world.rules.has(gemrb.ie.GFFlags.CASTING_SOUNDS2))
+    if is_bg2 && !is_plain { return -1 }
+    let .Some(table) = world.tables.load("cgtable") else { return -1 }
+    if graphics.to_u64() >= table.row_count() { return -1 }
+    table.int(graphics.to_u64(), 1) | (if is_bg2 { BG2_SOUND } else { 0 })
+}
+
+// books of IWD2
+
+/// IsSong, IsShape and IsInnate: the names are in the last column.
+priv fn World.is_in_list(mut world: World, list: str, name: gemrb.strings.ResRef) -> bool needs { std.Log, gemrb.res.Resources } {
+    let .Some(table) = world.tables.load(list) else { return false }
+    let columns = table.field_count(0)
+    if columns == 0 { return false }
+    for row in 0..table.row_count() { if gemrb.strings.ResRef.new(table.field(row, columns - 1)) == name { return true } }
+    false
+}
+
+/// IsDomain: the level of a spell in the domain of this kit, from 0 on.
+priv fn World.domain_level(mut world: World, name: gemrb.strings.ResRef, kit: u32) -> Option<i32> needs { std.Log, gemrb.res.Resources } {
+    if kit < FIRST_DOMAIN || !world.is_in_list("listspll", name) { return .None }
+    let column: u64 = 0
+    while (kit / FIRST_DOMAIN) >> (column + 1).to_u32() != 0 { column += 1 }
+    let .Some(table) = world.tables.load("listdomn") else { return .None }
+    let columns = table.field_count(0)
+    if column + 1 >= columns { return .None }
+    let level: Option<i32> = .None
+    for row in 0..table.row_count() {
+        let field = table.field(row, columns - 1)
+        // the names of spells that are switched off begin with stars
+        if field.starts_with("*") || gemrb.strings.ResRef.new(field) != name { continue }
+        let found = table.int(row, column)
+        if found != 0 { level = .Some(found.wrapping_sub(1)) }
+    }
+    level
+}
+
+/// FindSpellType: the book of IWD2 for a spell and its level there. `classes` has a bit for each book.
+pub fn World.book_of_spell(mut world: World, name: gemrb.strings.ResRef, level: u16, classes: u32, kit: u32) -> (u64, u16) needs {
+    std.Log, gemrb.res.Resources
+} {
+    for (list, book) in [("listsong", SONG_BOOK), ("listshap", SHAPE_BOOK), ("listinnt", INNATE_BOOK)] {
+        if world.is_in_list(list, name) { return (book, level) }
+    }
+    if world.domain_level(name, kit) == .Some(level.to_i32()) { return (DOMAIN_BOOK, level) }
+    // the first of the classes
+    let book: u64 = 0
+    while book < DOMAIN_BOOK && (classes >> book.to_u32()) & 1 == 0 { book += 1 }
+    if book < DOMAIN_BOOK && world.tables.load("listspll") is .Some(table) {
+        let columns = table.field_count(0)
+        for row in 0..table.row_count() {
+            if columns == 0 || gemrb.strings.ResRef.new(table.field(row, columns - 1)) != name { continue }
+            let found = if book + 1 < columns { table.int(row, book) } else { 0 }
+            if found == 0 { gemrb.log.error("World", "The spell ${name_of(name)} has no level in book $book") }
+            return (book, (to_bits(if found == 0 { 0 } else { found.wrapping_sub(1) }) & 0xffff).to_u16())
+        }
+    }
+    gemrb.log.error("World", "No book for the spell ${name_of(name)}")
+    (CLASS_BOOKS[IS_MAGE], 0)
+}
+
+// opcodes
+
+/// The numbers of the effects that the game has.
+priv fn Rules.opcodes(rules: Rules, names: [str]) -> Vec<u32> {
+    let numbers: Vec<u32> = []
+    for name in names { if rules.opcode(name) is .Some(number) { numbers.push(number) } }
+    numbers
+}
+
+/// ContainsDamageOpcode
+pub fn World.is_damage_spell(mut world: World, name: gemrb.strings.ResRef) -> bool needs { std.Log, gemrb.res.Resources } {
+    let .Some(damage) = world.rules.opcode("Damage") else { return false }
+    let .Some(spell) = world.spell(name) else { return false }
+    let count = spell.data.abilities.len()
+    if spell.data.flags & SIMPLE_DURATION != 0 { count = std.num.min(count, 1) }
+    for i in 0..count { if spell.data.abilities[i].effects.any({ e => e.opcode == damage }) { return true } }
+    false
+}
+
+/// ContainsTamingOpcode
+pub fn World.is_taming_spell(mut world: World, name: gemrb.strings.ResRef) -> bool needs { std.Log, gemrb.res.Resources } {
+    let taming = world.rules.opcodes(TAMING_EFFECTS)
+    let .Some(spell) = world.spell(name) else { return false }
+    spell.data.abilities.any { ability => ability.effects.any { e => taming.contains(e.opcode) } }
+}
+
+// effects
+
+/// A row of spldurat.2da, for the effects whose duration PST has in its program.
+@derive(Copy)
+priv struct FixedDuration { base: u32, per_level: u32, skipped: u32, delay: u16, maximum: u32 }
+
+priv fn World.fixed_duration(mut world: World, name: gemrb.strings.ResRef) -> Option<FixedDuration> needs { std.Log, gemrb.res.Resources } {
+    if !world.rules.has(gemrb.ie.GFFlags.PST_STATE_FLAGS) { return .None }
+    let .Some(table) = world.tables.load("spldurat", true) else { return .None }
+    let .Some(row) = table.row_index(name_of(name)) else { return .None }
+    .Some(FixedDuration {
+        base: table.uint(row, 0), per_level: table.uint(row, 1), skipped: table.uint(row, 2),
+        delay: std.num.min(table.uint(row, 3), 0xffff).to_u16(), maximum: table.uint(row, 4),
+    })
+}
+
+/// AdjustPSTDurations. `place`: that of the effect in its ability.
+@overflow(wrap)
+priv fn FixedDuration.adjust(rule: FixedDuration, mut effect: gemrb.formats.Effect, place: u64) {
+    if (effect.timing != INSTANT_LIMITED && effect.timing != DELAY_LIMITED) || effect.opcode == TINT_SCREEN || rule.skipped.to_u64() == place { return }
+    effect.duration = rule.base + rule.per_level * effect.caster_level
+    if rule.maximum != 0 { effect.duration = std.num.min(effect.duration, rule.maximum) }
+    if rule.delay != 0 { effect.is_variable = rule.delay }
+}
+
+/// The percentage of the durations that this caster gives, or 0 for no change.
+// D956: C++ takes psionic spells for songs
+priv fn World.duration_percentage(world: World, actor: Actor, kind: u16) -> u32 {
+    match kind {
+        WIZARD_SPELL => actor.stat(gemrb.ie.IE_SPELLDURATIONMODMAGE),
+        PRIEST_SPELL => actor.stat(gemrb.ie.IE_SPELLDURATIONMODPRIEST),
+        SONG_SPELL => {
+            let .Some(opcode) = world.rules.opcode("SpellDurationModifier") else { return 0 }
+            let .Some(place) = actor.effects.find_parameter2(opcode, FOR_SONGS) else { return 0 }
+            actor.effects.effects[place].effect.parameter1
+        }
+        _ => 0,
+    }
+}
+
+/// AddSpellFocusBonus
+priv fn World.focus_bonus(world: World, actor: Actor, school: u16) -> u32 {
+    let .Some(focus) = world.rules.spell_focus.get_cloned(school.to_u64()) else { return 0 }
+    if focus.stat == 0 || focus.stat.to_u64() >= STATS { return 0 }
+    match actor.stat(focus.stat) { 0 => 0, 1 => focus.bonus, _ => focus.higher_bonus }
+}
+
+/// GetEffectBlock. Without an ability these are the effects of the spell itself. There are none if the spell has no such ability.
+@overflow(wrap)
+pub fn World.spell_effects(
+    mut world: World, name: gemrb.strings.ResRef, ability: Option<u64>, level: i32, caster: Option<ScriptableRef>, at: gemrb.geom.Point, projectile: u32,
+) -> SpellEffects needs { std.Log, gemrb.res.Resources } {
+    let block = SpellEffects {}
+    let is_pst = world.rules.has(gemrb.ie.GFFlags.PST_STATE_FLAGS)
+    let round = world.rules.time.round_seconds
+    let .Some(spell) = world.spell(name) else { return block }
+    let (flags, kind, school, spell_level) = (spell.data.flags, spell.data.kind, spell.data.primary_type, spell.data.level)
+    let is_simple = flags & SIMPLE_DURATION != 0
+    let effects: Vec<gemrb.formats.Effect> = []
+    let simple_duration: Option<u32> = .None
+    // only PST marks the abilities that are attacks
+    let is_friendly = false
+    if ability is .Some(index) {
+        let .Some(chosen) = spell.ability(index) else { return block }
+        effects = chosen.effects.clone()
+        if is_simple { simple_duration = .Some((spell.data.time_per_level.to_u32() * index.to_u32() + spell.data.time_constant.to_u32()) * round) }
+        is_friendly = is_pst && !is_simple && chosen.hostile & 4 == 0
+    } else {
+        effects = spell.data.effects.clone()
+    }
+
+    let fixed_duration = world.fixed_duration(name)
+    let damage = world.rules.opcode("Damage")
+    let presets = world.rules.opcodes(PRESET_TARGET_EFFECTS)
+    let (caster_id, percentage, bonus) = (0u32, 0u32, 0u32)
+    if caster is .Some(who) {
+        if world.core(who) is .Some(core) { caster_id = core.id }
+        if who is .Actor(id) && world.actor(id) is .Some(actor) {
+            percentage = world.duration_percentage(actor, kind)
+            bonus = world.focus_bonus(actor, school)
+        }
+    }
+    for place in 0..effects.len() {
+        let effect = effects[place].clone()
+        effect.caster_level = to_bits(level)
+        let has_duration = effect.timing == INSTANT_LIMITED || effect.timing == DELAY_LIMITED || effect.timing == DELAY_PERMANENT
+        if has_duration && simple_duration is .Some(duration) {
+            effect.duration = duration
+        } else if fixed_duration is .Some(rule) {
+            rule.adjust(mut effect, place)
+        }
+        effect.slot = NO_ITEM_SLOT
+        effect.source_flags = if damage == .Some(effect.opcode) && !is_friendly { flags | HOSTILE } else { flags }
+        if percentage != 0 { effect.duration = effect.duration * percentage / 100 }
+        effect.save_bonus += bonus
+        if effect.target == EFFECT_NOWHERE || presets.contains(effect.opcode) { effect.target = EFFECT_PRESET }
+        let is_own = effect.target == EFFECT_SELF
+        effect.projectile = if is_own { 0 } else { projectile }
+        if is_own { effect.position = at }
+        let live = LiveEffect { effect, caster: caster_id, spell_level }
+        if !is_own { block.projectile.add(live) } else if caster.is_some() { block.caster.add(live) }
+    }
+    block
+}
+
+// casters
+
+/// GetVisualRange
+pub fn World.visual_range(world: World, who: ScriptableRef) -> u32 {
+    if world.rules.has(gemrb.ie.GFFlags.PST_STATE_FLAGS) { return PST_SIGHT }
+    if who is .Actor(id) && world.actor(id) is .Some(actor) { actor.stat(gemrb.ie.IE_VISUALRANGE) } else { USUAL_SIGHT }
+}
+
+/// GetCastingDistance
+pub fn World.casting_distance(mut world: World, name: gemrb.strings.ResRef, caster: ScriptableRef) -> u32 needs { std.Log, gemrb.res.Resources } {
+    let limit = world.visual_range(caster)
+    let .Some(spell) = world.spell(name) else { return 0 }
+    let kind = spell.data.kind
+    let level = if caster is .Actor(id) { world.caster_level(id, kind) } else { 0 }
+    let .Some(known) = world.spell(name) else { return 0 }
+    let .Some(ability) = known.ability_at(std.num.max(level, 1)) else {
+        gemrb.log.error("World", "The spell ${name_of(name)} has no ability for level $level")
+        return 0
+    }
+    if ability.target == TARGET_DEAD { 0x7fffffff } else { std.num.min(ability.range.to_u32(), limit) }
+}
+
+/// GetBaseCasterLevel. `kind` is IE_SPL_*, and `strict` leaves out the average for somebody without a class for it.
+pub fn World.base_caster_level(world: World, actor: Actor, kind: u16, strict: bool) -> i32 {
+    let classes: Vec<u64> = match kind {
+        PRIEST_SPELL => [IS_CLERIC, IS_DRUID, IS_PALADIN, IS_RANGER, IS_SHAMAN],
+        WIZARD_SPELL => [IS_MAGE, IS_SORCERER, IS_BARD],
+        _ => [],
+    }
+    for class in classes {
+        let level = world.class_level(actor, class)
+        if level != 0 { return signed_of(level) }
+    }
+    if strict { 0 } else { signed_of(world.xp_level(actor, true)) }
+}
+
+/// GetAnyActiveCasterLevel
+pub fn World.any_caster_level(world: World, actor: Actor) -> i32 {
+    // only the classes of players have their levels in the right places
+    let strict = world.has_player_class(actor)
+    world.base_caster_level(actor, PRIEST_SPELL, strict).wrapping_add(world.base_caster_level(actor, WIZARD_SPELL, strict))
+}
+
+/// GetCasterLevel, which rolls for a wild mage.
+pub fn World.caster_level(mut world: World, id: ActorId, kind: u16) -> i32 needs { std.Log, gemrb.res.Resources } {
+    let .Some(actor) = world.actor(id) else { return 0 }
+    let level = world.base_caster_level(actor, kind, false)
+    // CastingLevelBonus
+    let bonus = match kind {
+        PRIEST_SPELL => signed_of(actor.stat(gemrb.ie.IE_CASTINGLEVELBONUSCLERIC)),
+        WIZARD_SPELL => signed_of(actor.stat(gemrb.ie.IE_CASTINGLEVELBONUSMAGE)).wrapping_add(world.roll_wild_modifier(id, level)),
+        INNATE_SPELL => world.boon_bonus(actor),
+        _ => 0,
+    }
+    level.wrapping_add(bonus)
+}
+
+/// GetIWD2BoonBonus: a level more for the boons of the clerics, SPIN263 to SPIN271.
+priv fn World.boon_bonus(world: World, actor: Actor) -> i32 {
+    let name = name_of(actor.core.spell.name)
+    if !world.rules.has(gemrb.ie.GFFlags.RULES_3ED) || world.class_level(actor, IS_CLERIC) == 0 || !has_prefix(name, "SPIN2") { return 0 }
+    let number = number_at(name[4..], 10)
+    if number >= 263 && number <= 271 { 1 } else { 0 }
+}
+
+/// GetWildMod: 0 while an earlier roll counts, which the next cast ends.
+priv fn World.roll_wild_modifier(mut world: World, id: ActorId, level: i32) -> i32 needs { std.Log, gemrb.res.Resources } {
+    let .Some(actor) = world.actor(id) else { return 0 }
+    if actor.stat(gemrb.ie.IE_KIT) != KIT_WILD_MAGE || actor.wild_magic_modifier != 0 { return 0 }
+    let columns = if world.tables.load("lvlmodwm", true) is .Some(table) { table.field_count(0) } else { 0 }
+    if columns == 0 { return 0 }
+    let column = (world.draw(1, columns.to_i32()) - 1).to_u64()
+    let row = (std.num.clamp(level, 1, HIGHEST_CASTER_LEVEL) - 1).to_u64()
+    let modifier = if world.tables.load("lvlmodwm", true) is .Some(table) { table.int(row, column) } else { 0 }
+    let _ = world.modify_actor(id) { mut a => a.wild_magic_modifier = modifier }
+    if modifier != 0 && world.control.feedback & FT_STATES != 0 {
+        world.report(.Message(Message {
+            text: .Constant(if modifier > 0 { gemrb.ie.HCStrings.CasterLvlInc } else { gemrb.ie.HCStrings.CasterLvlDec }),
+            color: world.rules.colors.get("WHITE"), speaker: .Some(.Actor(id)), tokens: [Token { name: "LEVELDIF", value: "${modifier.to_i64().abs()}" }],
+        }))
+    }
+    modifier
+}
+
+// casts
+
+/// The ticks of a cast (SpellCast) at the level that `caster_level` gave, as each question there rolls again for a wild mage. A spell without abilities takes no time.
+@overflow(wrap)
+pub fn World.casting_time(mut world: World, name: gemrb.strings.ResRef, caster: ScriptableRef, level: i32) -> u32 needs {
+    std.Log, gemrb.res.Resources
+} {
+    let .Some(spell) = world.spell(name) else { return 0 }
+    // others always have the first ability
+    let found = if caster is .Actor(_) { spell.ability_at(level) } else { spell.ability(0) }
+    let .Some(ability) = found else { return 0 }
+    let time = signed_of(ability.casting_time)
+    if caster is .Actor(id) {
+        let .Some(actor) = world.actor(id) else { return 0 }
+        let limit = LONGEST_CAST
+        if world.rules.opcode("CastingSpeedModifier") is .Some(opcode) && actor.effects.find_parameter2(opcode, HIGHEST_TIME) is .Some(place) {
+            limit = signed_of(actor.effects.effects[place].effect.parameter1)
+        }
+        time = if limit < LONGEST_CAST && time > limit { limit } else { time - signed_of(actor.stat(gemrb.ie.IE_MENTALSPEED)) }
+        time = std.num.clamp(time, 0, LONGEST_CAST)
+    }
+    to_bits(time) * world.rules.time.round_size / 10
+}
+
+/// AddCastingGlow: tells the sound, and gives the effect for the caster.
+// shortcut: nobody can stop the sound (castingSound), until stage 12 interrupts casts
+pub fn World.casting_glow(mut world: World, name: gemrb.strings.ResRef, caster: ActorId, ticks: u32, sex: u32) -> Option<LiveEffect> needs {
+    std.Log, gemrb.res.Resources
+} {
+    let .Some(spell) = world.spell(name) else { return .None }
+    let (sound, kind, graphics) = (spell.casting_sound, spell.data.kind, spell.data.casting_graphics)
+    let .Some(actor) = world.actor(caster) else { return .None }
+    let (place, facing) = (actor.core.position, actor.motion.orientation)
+    if sound >= 0 && ticks > 1 {
+        let voice = if sound & BG2_SOUND == 0 {
+            if sex == gemrb.ie.SEX_FEMALE { "f" } else { "m" }
+        } else if ticks <= 3 {
+            // only the sound in the background
+            "s"
+        } else {
+            match sex {
+                gemrb.ie.SEX_MALE | gemrb.ie.SEX_SUMMON_DEMON => "m",
+                gemrb.ie.SEX_FEMALE | gemrb.ie.SEX_BOTH => "f",
+                _ => "s",
+            }
+        }
+        let magic = if kind == PRIEST_SPELL { "p" } else { "m" }
+        let is_bg1 = !world.rules.has(gemrb.ie.GFFlags.CASTING_SOUNDS) && !world.rules.has(gemrb.ie.GFFlags.CASTING_SOUNDS2)
+        let number = std.num.min(sound & 0xff, 99)
+        let file = if is_bg1 { "CAS_P$magic${std.num.min(sound, 9)}$voice" } else { "CHA_$voice$magic${if number < 10 { "0" } else { "" }}$number" }
+        world.report(.Sound(Sound { name: gemrb.strings.ResRef.new(file), preset: .SpatialVoice, channel: "CASTING", place: .Some(place), facing: .Some(facing) }))
+    }
+    let .Some(opcode) = world.rules.opcode("CastingGlow") else { return .None }
+    .Some(LiveEffect { effect: gemrb.formats.Effect {
+        opcode, target: EFFECT_SELF, parameter2: graphics.to_u32(), timing: UNTIL_TIME, probability_max: 100,
+        duration: world.game.time.wrapping_add(ticks), slot: NO_ITEM_SLOT, position: gemrb.geom.Point.new(-1, -1),
+    } })
+}
+
+/// CheckSpecialSpell: what splspec.2da says for this caster now.
+pub fn World.check_special_spell(mut world: World, name: gemrb.strings.ResRef, id: ActorId) -> i32 needs { std.Log, gemrb.res.Resources } {
+    let flags = world.tables.special_spell(name_of(name))
+    if flags & IDENTIFIES != 0 { return IDENTIFIES }
+    let is_silenced = if world.actor(id) is .Some(actor) { world.is_silenced(actor) } else { false }
+    if flags & NEEDS_NO_VOICE == 0 && is_silenced { return NEEDS_NO_VOICE }
+    flags & NOT_IN_SURGE
+}
+
+/// CheckSilenced
+pub fn World.is_silenced(_world: World, actor: Actor) -> bool {
+    let state = actor.spell_states.get_cloned((gemrb.ie.SS_VOCALIZE >> 5).to_u64()) ?? 0
+    actor.stat(gemrb.ie.IE_STATE_ID) & gemrb.ie.STATE_SILENCED != 0 && !actor.has_feat(SUBVOCAL_FEAT) && (state >> (gemrb.ie.SS_VOCALIZE & 31)) & 1 == 0
+}

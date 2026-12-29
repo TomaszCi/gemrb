@@ -174,6 +174,9 @@ static std::string SoundLine(const char* kind, const std::string& name, const Au
 	return line + (config.loop ? " loop" : "");
 }
 
+// The last sound, for what SoundLine does not show.
+static AudioPlaybackConfig lastSound;
+
 namespace GemRB {
 
 void DisplayMessage::DisplayMarkupString(String text) const
@@ -191,6 +194,7 @@ void DisplayMessage::DisplayString(String text, const Color& color, Scriptable* 
 Holder<PlaybackHandle> AudioPlayback::Play(StringView resource, const AudioPlaybackConfig& config)
 {
 	if (!recording) return Original<Holder<PlaybackHandle> (*)(AudioPlayback*, StringView, const AudioPlaybackConfig&)>("_ZN5GemRB13AudioPlayback4PlayENS_13StringViewImpIKcEERKNS_19AudioPlaybackConfigE")(this, resource, config);
+	lastSound = config;
 	if (!resource.empty()) seenEvents.push_back(SoundLine("sound", std::string(resource.c_str(), resource.length()), config));
 	return {};
 }
@@ -297,6 +301,10 @@ struct WaitingDamage {
 };
 // What effects 12 with a first parameter would do, for the sections that do it later.
 static std::vector<WaitingDamage> waitingDamage;
+// Gets the effects that are applied, for the sections that show more of them than the events do.
+static std::function<void(const Actor*, const EffectQueue&)> appliedEffects;
+// RemoveEquippingEffects does its work, although the recording is on
+static bool endsEquipping = false;
 
 namespace GemRB {
 
@@ -304,6 +312,7 @@ int EffectQueue::AddAllEffects(Actor* target, const Point& dest)
 {
 	if (!recording) return Original<int (*)(EffectQueue*, Actor*, const Point&)>("_ZN5GemRB11EffectQueue13AddAllEffectsEPNS_5ActorERKNS_5PointE")(this, target, dest);
 	if (GetEffectsCount()) Seen("effects on {} {}", ObjectId(target), EffectsLine(*this));
+	if (appliedEffects) appliedEffects(target, *this);
 	auto iter = GetFirstEffect();
 	while (const Effect* fx = GetNextEffect(iter)) {
 		if (target && fx->Opcode == 12 && fx->Parameter1) waitingDamage.push_back({ target, int(fx->Parameter1), int(fx->Parameter2 >> 16) });
@@ -313,7 +322,7 @@ int EffectQueue::AddAllEffects(Actor* target, const Point& dest)
 
 bool EffectQueue::RemoveEquippingEffects(size_t slot)
 {
-	if (!recording) return Original<bool (*)(EffectQueue*, size_t)>("_ZN5GemRB11EffectQueue22RemoveEquippingEffectsEm")(this, slot);
+	if (!recording || endsEquipping) return Original<bool (*)(EffectQueue*, size_t)>("_ZN5GemRB11EffectQueue22RemoveEquippingEffectsEm")(this, slot);
 	Seen("effects off slot {}", slot);
 	return false;
 }
@@ -6182,12 +6191,14 @@ static void KnownStageEleven(VectorFile& file)
 		}
 	});
 
-	// SHADES.bmp is sample_8bit.bmp of the tests. The change is a static tint of 100,150,200. Lines: the hashes of the palettes of two animations and of both parts of a pair.
+	// SHADES.bmp is sample_8bit.bmp of the tests, with zeros behind it so that it has all 256 colors: C++ keeps what the memory held for those that the file ends before (D958). The change is a static tint of 100,150,200. Lines: the hashes of the palettes of two animations and of both parts of a pair.
 	Guarded(file, "known shared palette", [&] {
 		StartWorld(870);
 		const std::string dir = core->config.CachePath + "/shades";
 		if (!MakeDirectories(dir)) Fail(__LINE__);
-		WriteAll(dir + "/shades.bmp", ReadAll(RepoPath("gemrb/tests/resources/BMPImporter/sample_8bit.bmp")));
+		std::string shades = ReadAll(RepoPath("gemrb/tests/resources/BMPImporter/sample_8bit.bmp"));
+		shades.resize(54 + 256 * 4, '\0');
+		WriteAll(dir + "/shades.bmp", shades);
 		if (!gamedata->AddSource(dir, "shades", PLUGIN_RESOURCE_DIRECTORY)) Fail(__LINE__);
 		AddCellFiles();
 		Section s(file, "a palette from a file is shared (D870)", Section::ALL);
@@ -6207,6 +6218,18 @@ static void KnownStageEleven(VectorFile& file)
 		show("the first is altered");
 		pair->AlterPalette(mod);
 		show("the pair is altered");
+	});
+
+	// sample_8bit.bmp has 334 bytes, which end after 70 of its 256 colors, 40 of them declared. C++ takes the file and has 256 opaque colors. Red, green and blue from 70 on are
+	// not defined, so they are not here. "index:color" for defined ones, "index:alpha" for the others.
+	Guarded(file, "known short palette", [&] {
+		Section s(file, "a palette whose file ends before all colors (D958)", Section::ALL);
+		Palette palette;
+		Import<ImageMgr>("gemrb/tests/resources/BMPImporter/sample_8bit.bmp", "bmp")->GetPalette(256, palette);
+		std::string text;
+		for (const size_t i : { 39, 40, 69 }) text += fmt::format(" {}:{:08x}", i, palette.GetColorAt(i).Packed());
+		for (const size_t i : { 70, 255 }) text += fmt::format(" {}:{:02x}", i, palette.GetColorAt(i).a);
+		s.Line("colors{}", text);
 	});
 
 	// A pair that plays once, with the gradient 1, for 12 steps of 67 ms: the phases of both and the box. In the phase 3 C++ takes the palette for a picture.
@@ -6289,6 +6312,8 @@ static void KnownStageEleven(VectorFile& file)
 #include "WorldVectors6.h"
 #include "WorldVectors5.h"
 #include "WorldVectors9.h"
+#include "WorldVectorsSpells.h"
+#include "WorldVectorsBooks.h"
 
 static void WorldVectors()
 {
@@ -6404,6 +6429,8 @@ static void WorldVectors()
 		StageElevenVectors(file);
 		StageSixVectors(file);
 		StageNineVectors(file);
+		SpellVectors(file);
+		BookVectors(file);
 		Joined(file);
 	}
 	{
@@ -6421,6 +6448,8 @@ static void WorldVectors()
 		KnownStageEleven(file);
 		KnownStageSix(file);
 		KnownStageNine(file);
+		KnownSpells(file);
+		KnownBooks(file);
 		Joined(file);
 	}
 	StageFiveVectors();

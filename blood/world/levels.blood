@@ -50,12 +50,6 @@ const PSIONIC_SPELL: u16 = 3
 const INNATE_SPELL: u16 = 4
 const SONG_SPELL: u16 = 5
 
-/// Books of the games before IWD2. Only IWD has the one of the songs.
-const PLAIN_INNATE_BOOK: u64 = 2
-const PLAIN_SONG_BOOK: u64 = 3
-
-const HIGHEST_SPELL_LEVEL: u64 = 16
-
 // what the tables say
 
 /// A table whose field for a stat is a bonus. `column` is the one of the values of the stat, or -1 for the names of the rows.
@@ -486,14 +480,20 @@ priv fn World.use_abilities(mut world: World, id: ActorId, name: gemrb.strings.R
     for entry in entries { world.use_ability(id, entry, remove) }
 }
 
-/// ApplyClabEntry: a kind of 3 letters, then the name of a spell.
-// shortcut: RA_ takes no abilities, until stage 10 finds spells by their number
+/// ApplyClabEntry: a kind of 3 letters, then the name of a spell, or for RA_ its number.
+// shortcut: FA_ and FS_ do not tell the name, until stage 8 has the messages of Actor::LearnSpell
 priv fn World.use_ability(mut world: World, id: ActorId, entry: str, remove: bool) needs { std.Log, gemrb.res.Resources, Effects } {
     let is_name = has_prefix(entry, "FA_")
     let is_song = has_prefix(entry, "FS_")
     if has_prefix(entry, "GA_") {
         let spell = gemrb.strings.ResRef.new(entry[3..])
-        if remove { world.forget_spell(id, spell) } else { world.learn(id, spell, .None, true) }
+        if remove {
+            let _ = world.modify_actor(id) { mut a => a.spellbook.forget(spell, false) }
+        } else {
+            // GetClabSpellType: IWD2 gives usual spells as innate ones too
+            let gives_song = if world.spell(spell) is .Some(found) { found.data.kind == SONG_SPELL } else { false }
+            let _ = world.learn_spell(id, spell, true, 1u32 << (if gives_song { SONG_BOOK } else { INNATE_BOOK }).to_u32(), 0, .None)
+        }
     } else if has_prefix(entry, "AP_") || is_name || is_song {
         let spell = gemrb.strings.ResRef.new(entry[3..])
         if remove {
@@ -502,71 +502,13 @@ priv fn World.use_ability(mut world: World, id: ActorId, entry: str, remove: boo
             return
         }
         // C++ learns these two only to tell their names, but their slots stay
-        if is_name { world.learn(id, spell, .Some(INNATE_BOOK), true) } else if is_song { world.learn(id, spell, .Some(SONG_BOOK), false) }
-        if is_name || is_song { world.forget_spell(id, spell) }
+        if is_name { let _ = world.learn_spell(id, spell, true, 1u32 << INNATE_BOOK.to_u32(), 0, .None) }
+        let has_song = if world.actor(id) is .Some(actor) { actor.spellbook.has_spell(spell) } else { false }
+        if is_song && !has_song { let _ = world.learn_spell(id, spell, false, 1u32 << SONG_BOOK.to_u32(), 0, .None) }
+        if is_name || is_song { let _ = world.modify_actor(id) { mut a => a.spellbook.forget(spell, false) } }
         Effects.apply_spell(mut world, spell, id, id, 0)
-    }
-}
-
-/// AddSpellMemorization: IWD2 has all books, and only IWD has one for songs besides the other three.
-fn Rules.has_spell_page(rules: Rules, kind: u64, level: u64) -> bool {
-    let books = if rules.has(gemrb.ie.GFFlags.HAS_SPELLLIST) { BOOKS } else if rules.has(gemrb.ie.GFFlags.IWD_MAP_DIMENSIONS) { 4u64 } else { 3u64 }
-    kind < books && level <= HIGHEST_SPELL_LEVEL
-}
-
-/// LearnSpell for the abilities of a class. `book`: only for IWD2, which has the others by the kind of the spell.
-// shortcut: no message, no numbers of spells in other books of IWD2, and no order of known spells by name, until stage 8
-priv fn World.learn(mut world: World, id: ActorId, spell: gemrb.strings.ResRef, book: Option<u64>, memorize: bool) needs { std.Log, gemrb.res.Resources } {
-    let .Some(actor) = world.actor(id) else { return }
-    if !memorize && (actor.spellbook.books.any { levels => levels.any { level => level.page.spells.any { s => s.flags != 0 && s.name == spell } } }) { return }
-    let found = gemrb.res.Resources.find(name_of(spell), gemrb.res.ResType.Spl.format(), false)
-    let .Some(file) = move found else { return }
-    defer gemrb.res.Resource.close(move file)
-    let data = try { gemrb.formats.read_spell(file.reader())? } catch { gemrb.formats.BadFormat { .. } => return }
-    let is_iwd2 = world.rules.has(gemrb.ie.GFFlags.HAS_SPELLLIST)
-    let (kind, level, innate) = if is_iwd2 {
-        // C++ keeps the level in 16 bits
-        (book ?? (if data.kind == SONG_SPELL { SONG_BOOK } else { INNATE_BOOK }), data.level.wrapping_sub(1).to_u64() & 0xffff, INNATE_BOOK)
-    } else {
-        let kind = match data.kind {
-            WIZARD_SPELL | PSIONIC_SPELL => WIZARD_SPELLS.to_u64(),
-            PRIEST_SPELL => PRIEST_SPELLS.to_u64(),
-            SONG_SPELL => PLAIN_SONG_BOOK,
-            _ => PLAIN_INNATE_BOOK,
-        }
-        (kind, if data.kind > SONG_SPELL { 0u64 } else { data.level.to_u64().saturating_sub(1) }, PLAIN_INNATE_BOOK)
-    }
-    if !world.rules.has_spell_page(kind, level) { return }
-    let is_memorized = memorize || data.kind == INNATE_SPELL
-    let _ = world.modify_actor(id) { mut a =>
-        if a.spellbook.books.is_empty() { a.spellbook.books = empty_books() }
-        let is_known = is_iwd2 && a.spellbook.books[kind].any { page => page.known.any { k => k.name == spell && k.level.to_u64() == level } }
-        add_level(mut a.spellbook.books, kind, level)
-        if !is_known {
-            a.spellbook.books[kind][level].known.push(gemrb.formats.KnownSpell { name: spell, level: level.to_u16(), kind: kind.to_u16() })
-            // an innate ability and a song bring their own slot
-            if kind == innate || kind == SONG_BOOK || kind == PLAIN_SONG_BOOK {
-                a.spellbook.books[kind][level].page.slots = a.spellbook.books[kind][level].page.slots.wrapping_add(1)
-                a.spellbook.books[kind][level].page.slots_with_bonus = a.spellbook.books[kind][level].page.slots_with_bonus.wrapping_add(1)
-            }
-            if !is_memorized { return }
-        }
-        let has_place = a.spellbook.books[kind][level].page.slots_with_bonus.to_u64() > a.spellbook.books[kind][level].page.spells.len()
-        if has_place || kind == innate || (a.spellbook.sorcerer >> kind.to_i32()) & 1 != 0 {
-            a.spellbook.books[kind][level].page.spells.push(gemrb.formats.MemorizedSpell { name: spell, flags: if is_memorized { 1 } else { 0 } })
-        }
-    }
-}
-
-/// RemoveSpell. The slots stay.
-priv fn World.forget_spell(mut world: World, id: ActorId, spell: gemrb.strings.ResRef) {
-    let _ = world.modify_actor(id) { mut a =>
-        for book in mut a.spellbook.books {
-            for level in mut book {
-                let before = level.known.len()
-                level.known.retain { k => k.name != spell }
-                if level.known.len() != before { level.page.spells.retain { s => s.name != spell } }
-            }
-        }
+    } else if has_prefix(entry, "RA_") {
+        let (books, number) = (world.rules.books(), gemrb.formats.parse_decimal(entry[3..]))
+        let _ = world.modify_actor(id) { mut a => a.spellbook.forget_number(books, number) }
     }
 }

@@ -116,3 +116,26 @@
 2026-12-29 stage 9: review round 2 (last): no critical, no major, no defect in the code. Findings 16 and 17 (minor, test) are with the test coder
 2026-12-29 stage 9: findings 16 and 17 closed (party_tests 22, equipment_tests 32), each wrong version caught. Hashes written, task 2.9 done, the gate runs before the commit
 2026-12-29 stage 9: blood/check.sh before the commit: exit 0, 1219 of 1219 tests passed
+2026-12-28 stage 10: started on TomaszCi/ws-11-stg-10 from 31deed5e3, at the same time as stage 9 in another container. New numbers start at R300, T670 and D900. R300, R301 and T670 to T673 added for rules that the sections of world.txt do not reach. The plan is the approved one, so no new approval was asked. The one C++ build of the engine is done. Two test coders: books and spells
+2026-12-29 stage 10: tests of spells (22) and spell books (18) failed for the right reasons. Spells are implemented (22 of 22) and get wrong versions now, spell books are being implemented.
+2026-12-29 stage 10: 60 wrong versions of spells, 19 survived the first tests, 3 new tests catch them. Review 1 of spells: 8 findings (4 medium, 4 low), see review-stage10-1.md
+2026-12-29 stage 10: spell books are implemented (18 of 18), and levels, rest, stats and spawns use them. Wrong versions and review 1 of spell books are running
+2026-12-29 stage 10: review 1 of spell books: 11 findings (1 high, 5 medium, 5 low), see review-stage10-books-1.md. Four of them are defects of C++ that Blood repeated
+2026-12-29 the user decided: spells after a short rest are a separate change, noted in migration/blood/ws-11-world.md under Open points
+2026-12-29 stage 10: 130 wrong versions of spells in all, none survives now. Tests changed for review 1 of spells, 2 of 28 fail until the code follows
+2026-12-29 stage 10: review 1 of spells is fixed (28 of 28). Full guarded run of the merged code before the changes of spell books: 1154 of 1154, lint and check without findings
+2026-12-29 stage 10: 194 wrong versions of spell books, one survives and is equivalent; 32 new tests. D902 and D903 rewritten, D906 to D908 new. World.texts will hold decoded texts. 19 of 47 tests fail until the code follows review 1 of spell books
+2026-12-29 stage 10: first complete vector run of both slices: 4 of 7 passed. The palette of D870 (stage 11) changes between runs, the test coder looks for the cause
+2026-12-29 stage 10: review 1 of spell books is fixed (47 of 47). One decision was too coarse: a doubling of slots that ends halves them now, tests first
+2026-12-29 the user asked: after review round 2, rebase onto a fresh blood/ws-11-world, then the full gate
+2026-12-29 stage 10: blood/ws-11-world has stage 9 now (c703d8170). To settle in the join: Effects.remove_equipping of stage 9 and World.remove_equipping_effects of stage 10, the place of effects of version 1, both generators
+2026-12-29 stage 10: the final rule for bonus slots is in (49 of 49). D870 read colors that sample_8bit.bmp does not have, the generator fills them up, D958 new; vectors_e2e 7 of 7. Review round 2 (last) of both slices started, the reviewers have changed places
+2026-12-29 stage 10: review 2 of spell books: 5 findings (1 major, 4 minor), see review-stage10-books-2.md. The rule for bonus slots took the spells of sorcerers
+2026-12-29 stage 10: review 2 of spells: 2 minor findings, both in the plan and settled, see review-stage10-2.md. 24 wrong versions of the reviewer were all caught
+2026-12-29 stage 10: review 2 is fixed: a level without bonus slots loses nothing, and books without memorizing keep copies of each spell (53 of 53). Commit, then the rebase onto stage 9
+2026-12-29 stage 10: 167 wrong versions of spell books on the final code, 166 caught, 1 equivalent, 4 new tests (57 of 57). Rebased onto stage 9 (c703d8170), vectors of both stages 7 of 7. The join tests run
+2026-12-29 stage 10: joined with stage 9: 28 wrong versions, 10 new tests in item_spells_tests. One defect of the join: the ability bonus counts twice in creatures from files. C++ does that in IWD2 too (D959)
+2026-12-29 stage 10: the bonus for the ability counts once in creatures from files (D959). Hashes written, task 2.10 done, the full gate runs on the rebased commit
+2026-12-29 stage 10: blood/check.sh full on the rebased commit: exit 0 after 1291 s, 1317 of 1317 tests, vectors 7 of 7, both CTest runs, host and bridge pass. Waits for the user's verification, not pushed
+2026-12-29 stage 10: the user confirmed it. Merged into blood/ws-11-world, then into blood-migration
+2026-12-29 stage 10: R300 and R301 are R302 and R303 now, as blood-migration used both numbers for removing the bridge. The reviews still have the old numbers
