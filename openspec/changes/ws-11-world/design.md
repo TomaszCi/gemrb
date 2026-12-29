@@ -814,6 +814,171 @@ Everything is `pub` in `gemrb.world`, functions are methods of `World`, `{files}
 - `calculate_speed` with RESDATA_INI uses the walk and run scale of the avatar. The repository has no `resdata.ini`, so in the vectors all scales and speeds of pst are 0.
 - Open: the pulse of the circle and the speed per tick (stage 8), two weapons, ranged weapons, their colors and effects of equipment (stage 9), overlays and the seven eyes (stage 12).
 
+### Stage 7
+
+Four slices, in this order: **combat** (values), **attack** (rounds), **damage**, **death**, each with a file of that name and its `_tests.blood` in `blood/world/`.
+Everything is `pub` in `gemrb.world`, functions are methods of `World`, `{files}` stands for `std.Log, gemrb.res.Resources` and `{all}` for `{files}, Effects, GuiRules`.
+Test coders may add names, and write them here. All signatures were compiled as stubs, which are in `.e2e-first/ws-11-world/stage7-stubs.patch`. One name changed: `use_weapon_on`, as `actor_drawing.blood` has a `use_weapon`.
+
+**`combat.blood`** (T601, T680, T682, T683)
+
+- `lucky_roll(mut, id, dice: i32, sides: i32, add: i32 = 0, flags: u32 = LR_CRITICAL, opponent: Option<ActorId> = .None) -> i32`, with the flags `LR_CRITICAL`, `LR_DAMAGELUCK` and `LR_NEGATIVE`. Less than one die or side draws nothing.
+- `struct CombatDetails { to_hit: i32, damage: i32, speed: i32, critical: i32, style: i32 }` and `combat_details(mut, id, left: bool, target: Option<ActorId>) -> Option<CombatDetails> needs {files}` (`GetCombatDetails`).
+  `.None` is a weapon without an `ability`. It also sets `to_hit` of the actor and `proficiency_damage` of the weapon.
+- `to_hit(mut, id, flags: u32, target: Option<ActorId>) -> i32 needs {files}` (`GetToHit`), `defense(mut, id, kind: u32, flags: u32, attacker: Option<ActorId>) -> i32 needs {files}` (`GetDefense`).
+- `damage_kind_of(id, header_kind: u32) -> u32` (`ConvertDamageType`), `weapon_damage_bonus(id, weapon: WeaponInfo) -> i32`, `armor_penalty(id) -> (i32, i32) needs gemrb.res.Resources` (armor and shield, `GetArmorSkillPenalty(1)`),
+  `racial_enemy_bonus(id, target: Option<ActorId>) -> i32`, `is_behind(id, target: ActorId) -> bool`, `is_within_range(id, target: ActorId, feet: u32) -> bool` (`WithinPersonalRange`), all without `mut`.
+- `is_invisible_to(id, viewer: Option<ActorId>, kinds: u32) -> bool` (`IsInvisibleTo`, bits 1, 2 and 4). `is_hidden_from` in `area_queries.blood` becomes this function with 5.
+- `backstab_damage(mut, id, target: ActorId, weapon: WeaponInfo, factor: i32, damage: i32) -> i32` and
+  `sneak_attack_damage(mut, id, target: ActorId, weapon: WeaponInfo, factor: i32, immune: bool) -> (i32, i32) needs Effects`: the damage and the factor that is left, as C++ changes its parameter.
+- `modify_weapon_damage(mut, id, target: ActorId, weapon: WeaponInfo, damage: i32, critical: bool) -> (i32, bool) needs {all}` (`ModifyWeaponDamage`, with `AdjustEnchantment`).
+- `roll_saves(mut, id) needs {files}` and `saving_throw(mut, id, kind: u64, modifier: i32, effect: Option<LiveEffect>) -> bool needs {files}`. IWD2 needs the effect: without one C++ stops, and here it counts as an empty one.
+  `SavingThrows.previous` becomes `previous_kind: i32 = -1` and `previous_roll: i32 = 0`, as C++ keeps both.
+- `matches_ids(target: ActorId, table: u32, value: u32) -> bool` (`match_ids`) and `bonus_against(id, effect: str, target: ActorId) -> i32` (`BonusAgainstCreature`), on `World` because they need classes and opcodes.
+- `Rules.damage_kinds: Map<u32, DamageKind>` with `DamageKind { text: u32, resistance: u32, bonus_kind: i32, reduced: bool, chunks_at: i32 }` from `dmginfo.2da`. It replaces `ItemRules.damage_texts`, which only `damage_details` reads.
+  A kind without a row in the table has no text and no resistance, as in C++.
+
+**`attack.blood`** (T602, T681)
+
+- `perform_attack(mut, id, time: u32) needs {all}`, `init_round(mut, id, time: u32) needs {files}`, `stop_attack(mut, id)`, `attacked_by(mut, id, attacker: ActorId)`, `reset_state(mut, id) needs {files}, Effects`.
+- `use_weapon_on(mut, id, target: ActorId, left: bool, blow: Option<WeaponBlow>) -> bool needs {all}` with `WeaponBlow { damage: i32, critical: bool }` is the part of `UseItem` that an attack uses. `.None` is a miss.
+  Stage 12 writes `use_item` in `item_use.blood` and calls this for weapons.
+- `auto_pause(mut, id, reason: u32)`: `Pause(true)`, the message and the viewport, by the options `Auto Pause State` and `Auto Pause Center`. The reasons are the numbers of `AUTOPAUSE`.
+- `EffectList.weapon_effects(opcode: u32, parameter2: u32) -> Vec<(ResRef, u32)>` in `effects.blood` gives the files and powers that `AddWeaponEffects` loads.
+  `use_weapon_on` reads them with `gemrb.formats.read_effect`. A file that is missing or broken adds nothing.
+
+**The projectile of an attack.** The `Projectile` of stage 1 is enough, with two new fields: `shake: i32 = 0` and `timeless: bool = false` (`PTF_TIMELESS`, melee attacks ignore a stop of the time).
+
+- A hit goes to `actor.attack_projectile` and waits there for the end of the animation. A miss of a ranged weapon goes to `area.projectiles` at once, with `state: .New`, without effects.
+- Stage 7 fills `kind` (the number of the item), `name`, `range`, `form`, `caster`, `level`, `effects`, `shake` and `timeless`, and for a miss `target`, `origin` and `position`. The rest stays as it is made, and nothing moves it.
+- `name` comes from `projectl.ids` (`Rules.projectile_names: Map<u32, ResRef>`). A number above the highest one takes 0, as `GetProjectileByIndex` does. Without the table there is no name, but the projectile is there.
+  `gemprjtl.ids` is read after `projectl.ids`, and its names replace those of the same number.
+- Stage 12 fills `data` from the PRO file, launches `attack_projectile` and moves what is in `area.projectiles`. It must not read `data` of a projectile of stage 7 before that.
+- The first effect is `Damage`: parameter 1 the damage, the kind in the upper half of parameter 2, parameter 3 = 1, `source_type` 1. `is_variable` is the critical hit, in PST the number of `crits.2da`.
+
+**`damage.blood`** (T603, T684, T685)
+
+- `struct Blow { amount: i32, kind: u32, hitter: Option<ScriptableRef> = .None, way: DamageWay = .Add, critical: i32 = 0, save_flags: u32 = 0, flags: u32 = 0 }`, `enum DamageWay { Add, Set, Percent }`.
+  `Set` leaves so many hit points, and `Percent` is a part of the highest ones.
+- `damage(mut, id, blow: Blow) -> i32 needs {all}` (`Damage`): the damage that was done, below 0 if it healed.
+- `modify_damage(mut, id, hitter: Option<ScriptableRef>, damage: i32, kind: u32) -> (i32, i32) needs {all}`: damage and what was resisted, `DR_IMMUNE` for all.
+- `get_hit(mut, id, damage: i32, kills: bool) needs {all}`, `is_spell_disrupted(mut, id, damage: i32) -> bool needs {files}`, `check_cleave(mut, id) needs {files}, Effects`,
+  `play_damage_animation(mut, id, kind: u64) needs {files}` with `Rules.damage_pictures` from `damage.2da`, and `play_hit_sound(mut, id, kind: u32)`.
+
+**`death.blood`** (T603, T686 to T689)
+
+- `die(mut, id, killer: Option<ScriptableRef> = .None, gives_experience: bool = true) needs {all}`, `check_on_death(mut, id) -> bool needs {all}` (true: the caller removes the actor),
+  `resurrect(mut, id, at: Point) needs {all}` (0,0 leaves the actor where it is), `destroy_actor(mut, id)` (`DestroySelf`).
+- `party_member_died(mut, id) needs {files}` and `react_to_death(mut, id, dead: VarName) needs {files}`.
+- `copy_actor(mut, id) -> ActorId needs {all}` is `CopySelf(true, false)`, for the pieces of a body. `shortcut:` without the things, books and effects of the source, until the opcodes of WS-12 copy them.
+
+**Messages** (the tests read them as text or by their tokens)
+
+- A line with a number behind it is the `Constant` with the token `VALUE`. A roll for an attack is `AttackRoll` or `AttackRollLeft` with the attacker as speaker and the tokens `ROLL`, `BONUS` (with its sign) and `RESULT` (the number of the text `Hit` or `Miss`).
+- The details of damage have the tokens of C++: `AMOUNT`, `TYPE` (the number of the text in `dmginfo.2da`), `RESISTED` and `DAMAGER`, immunity `DAMAGEE` and `TYPE`, a miss by concealment `TARGETNAME`, and the shell `AMOUNT` and `DAMAGER`.
+  Actors are their ids as decimal numbers, and WS-16 puts the names in.
+- `HasStringReference` is true for every text in the vectors, so the world always gives the detailed text. WS-16 takes the older one if a game has no detailed one. No vector shows that case.
+
+**What exists and is used:** `number_of_attacks`, `World.proficiency`, `stars`, `is_dual_wielding`, `used_weapon`, `averts_critical`, `break_item`, `equip_best_weapon`, `charge_item`, `item_projectile`, `item_effects`,
+`share_experience`, `set_reputation`, `living_members`, `actors_near`, `send_trigger_to_all`, `add_trigger`, `drop_items`, `destroy_items`, `select_actor`, `clear_mark_of`, `clear_path`, `delay_comment`, `set_stance`, `set_position`,
+`load_scripted_animation` with `Actor.add_scripted_animation`, `EffectList.sum_damage_reduction`, `is_immune_to_weapon`, `lower_parameter1`, `lower_parameter3`, `World.has_player_class`, `class_mask`, `active_class`, `Orientation.facing`.
+
+**Changes in files of earlier stages**
+
+- `stat_changes.blood`: `fall_dead` goes, and `settle_hit_points` and `settle_ability` call `die`. Both then need `{all}`. Only `react` calls them (and `settle_ability` the other one), and it has `{all}` already, so no other signature changes.
+  C++ gives no killer there, so `die` takes `core.last.hitter`. Its value is written after `die` returns, as in C++, so a dead actor keeps the hit points below 0.
+- `spawns.blood` (`respawn_nameless`): the final fight calls `die` before the window, and the return calls `resurrect`. `actor.blood`: `SavingThrows`. `area.blood`: two fields of `Projectile`. `items.blood`: `damage_texts`.
+- `priv` hides a name outside of its file, so these lost it, and are visible in the package only: `safe_stat` (`stat_changes.blood`), `has_spell_state`, `sum_to_hit` (`stats.blood`), `matches` (`effects.blood`), `experience_for_rating`,
+  `tell_value` (`journal.blood`), `tell_roll`, `roll_die` (`lock.blood`), `race_name` (`party.blood`), `has_magic_weapon`, `area_of`, `clear_stance`, `shield_slot`, `armor_slot` (`inventory.blood`).
+- New in `rules.blood`: `Rules.feat_stats: Vec<u32>` from `featreq.2da` (the stat with the level of a feat), and `Rules.hit_armors: Option<Map<u32, i32>>` with the key `armor` of `resdata.ini` or `sounds.ini`.
+  Games with one of these features never ask the actor for its armor when a hit sounds, also if the file is missing.
+- New in `stat_changes.blood`: `change_base_bits(mut, id, stat, bits, on: bool)` (`SetBaseBit`).
+- `number_of_attacks` in IWD2 stops at the sum of the levels, as C++ does. `speak` shows no text in games with ONSCREEN_TEXT.
+- `auto_pause`, `stop_attack` and `attacked_by` need `{files}`, as selecting an actor reads tables.
+- `party.blood`: next to `speak`, `creature_sound(mut, id, which: u64) -> Option<ResRef>` stands for `GetSoundFromFile` and gives `.None` until stage 8. `die`, `get_hit` and `perform_attack` call it where C++ does, so stage 8 changes one function.
+- `rest.blood` sets `modal.kind` itself in `lie_down`. `reset_state` and `die` do the same, and stage 8 replaces all three by its `set_modal`.
+
+**Older tests that change**
+
+- `stat_changes_tests.blood`: `DEATH_TRIGGER` and `death_events_text` add what stage 7 now does. They go, and the lines of `[changes of stats in ...]` have to come from the code. Tests of single deaths there (`limits of the hit points`, `abilities at zero`) look at the flags only.
+- `equipment_tests.blood`, `T662 the things of the nameless one`: its `shortcut:` goes, and he dies with `die`. C++ does not raise him in that test, as his stats do not say yet that he is dead, and `resurrect` keeps that.
+- Any test that takes the hit points of an actor to 0 now has events, triggers and random draws of the death. Run `stats_tests`, `levels_tests`, `rest_tests`, `party_tests`, `item_spells_tests` and `actor_loader_tests` once after slice death.
+
+**The sections of `world.txt` and the differences.** The committed sections stay as they are. Eight differences reach their lines. The test undoes each of them in one place, named after its number, and a section of `known_differences_world.txt` proves the C++ side:
+
+- D834 in `[attacks and saving throws in iwd2]` and `[rounds in iwd2]`: the random draws differ too, so the test changes the target and not the text. C++ succeeds if the target has `IE_DISABLEBACKSTAB`, a weapon immunity or an uncanny dodge that counts.
+  The test gives the target `IE_DISABLEBACKSTAB` exactly if it has none of them, and takes the bit 0x200 of `IE_UNCANNY_DODGE` away.
+- D918 in the sections of bg1, how and pst: where C++ would not backstab, the test switches `PROPER_BACKSTAB` on and lets the target look at the attacker.
+- D915 in `[attacks and saving throws in ...]` of all games but iwd2: an invisible target has 8 less in the first number of `defense`.
+- D919 in `[rounds in ...]` and the new sections of the second edition: C++ applies a spell with the name `*`. For the time of an attack the test gives the spell another name, so the port reports it where C++ does, and the events show it as `*`.
+- D910 in `[damage in ...]`: C++ never lowers the morale. The refresh after each blow brings it back to 10 anyway, so the test adds what the rule took.
+- D897 in `[damage in how]`: C++ gives the first member what a leaving one carries, and what finds no room lies on the ground, which later lines count. `give_like_cpp` does that after `leave_party`, as `Game.cpp:382` does.
+- D926 in `[damage in iwd2]` and `[damage in pst]`: some have highest hit points below 0. `undo_percent` of `damage_tests.blood` gives those the damage that C++ computes.
+- D927 in `[attack bonuses in pst]`: three lines have another first number of `defense`. This section proves the C++ side too.
+
+If more than these differ, it is a defect of the port and not a ninth correction.
+
+**What the vectors do not reach.** The pairs have no effects, no feats, no spell states and no options, `Damage` gets no `saveflags` and no `specialFlags`, only targets are members of the party, and in `rounds` the attacker is in no party. By file and line of C++:
+
+| Rule | C++ | Scenario |
+|---|---|---|
+| bonus against a kind of creature, for attack, damage and armor class; enchantment against a kind | `EffectQueue.cpp:1893`, `Actor.cpp:4349`, `7150`, `7343`, `9595` | T680 |
+| feats: weapon finesse, precise shot, rapid shot, ambidexterity and two weapons, expertise, power attack; Tenser and magic weapons | `6930`, `7041`, `7075`, `7155`, `7174`, `7204`, `7237` | T680 |
+| Dead Truce and the token of PST | `7331`, `7335` | T680 |
+| puppets, smite evil, concealment by the attacker and Blind Fight, eye of the sword, invulnerable targets, a target that cannot move | `7526`, `7534`, `7540`, `7595`, `7604`, `7674` | T681 |
+| critical hits: helmets, dirty fighting, the state of PST, immunity, spells on critical hits and misses, the threshold of a miss, shaking | `7083`, `7363`, `7563`, `7633`, `9727`, `9956` | T681 |
+| weapons that break, other dice against large creatures, favourite weapon, berserk | `7446`, `7479`, `7579`, `7648` | T681 |
+| the option for sneak attacks with `sneakatt.2da` and `crippstr.2da`, hamstring, arterial strike, crippling strike, a spell of the backstab | `9677`, `9691`, `9782` | T682 |
+| saves with a bonus against a school, `spin101`, race, feats, traps, paladins nearby, clerics of Bane, difficulty, taming | `3246`, `3299`, `3329` to `3390` | T683 |
+| eye of the mage, mirror images, tortoise shell, golems, iron skins, cloak and armor of PST, guardian mantle, damage reduction by enchantment | `4364`, `4373`, `4395`, `7721`, `7761`, `7772`, `7795`, `7808`, `7817` | T684 |
+| damage by stunning, waking up, limits and drains, spells that are disrupted, cleave, innocents, morale | `4155`, `4171`, `4250`, `4467`, `4484` to `4549`, `4508`, `4530` | T685 |
+| petrified and frozen bodies, pieces of a body | `4268`, `4309`, `4442`, `4455` | T686 |
+| experience of the killer, summons and familiars, reputation, `PM_KILLED` | `5600`, `5726`, `5748` | T686 |
+| morale of those nearby, `death.2da`, the members of the party | `3625`, `5566`, `Game.cpp:1342` | T687 |
+| disintegration, corpses that stay or go, `EXTRACOUNT`, `KAPUTZ` and other variables, death counters, plot, the protagonist | `5753`, `5775`, `5823`, `5834`, `5870` to `5948` | T688 |
+| resurrecting in PST, with a name that is too long, with morale | `5497`, `5506` | T689 |
+
+The numbers without a file are lines of `Actor.cpp`. Gore is on in half of the cases of `[damage in ...]`, but the section only prints the first lines, so the test coder looks at a full output before writing T686.
+
+**New sections**, all in `blood/e2e/WorldVectorsCombat.h`, included by `WorldVectors.h` like those of stages 5, 6 and 10. All of them are written before one compile of `blood_vectors`. The seed of a case is its number in its group, from 1:
+
+| Section | Games | Scenario |
+|---|---|---|
+| `attack bonuses in <game>`: one line for each rule alone and for some together | bg2, how, iwd2, pst | T680 |
+| `special attacks in <game>`: `PerformAttack` with one rule each, for members too | bg1, bg2, how, iwd2, pst | T681 |
+| `sneak attacks in <game>`: options, tables, states and positions | bg1, bg2, how, iwd2, bg2ee | T682 |
+| `saving throws with bonuses in <game>` | bg2, iwd2, pst | T683 |
+| `protections from damage in <game>` | bg2, iwd2, pst | T684 |
+| `what damage does in <game>` | bg1, bg2, bg2ee, iwd2, pst | T685 |
+| `killers in <game>`, `pieces of a body in bg2` | bg2, iwd2, pst | T686 |
+| `reactions to a death in <game>` | bg2, how, pst | T687 |
+| `the dead in <game>`: line before and after each call of `CheckOnDeath` | bg2, iwd2, pst | T688 |
+| `resurrections in <game>` | bg2, pst | T689 |
+| `more attack bonuses in <game>`, `more special attacks in <game>`, `more damage in <game>`, `more deaths in bg2`: what the wrong versions of review round 1 showed to be missing | bg1, bg2, bg2ee, iwd2 | T680, T681, T684, T688 |
+| `luck in fights in <game>`: luck against concealment, mirror images and disrupted spells, where `LR_CRITICAL` is the default | bg2, bg2ee, iwd2 | T681, T684 |
+| `speakers that die in bg2`: the speaker of a dialog that did not begin | bg2 | T688 |
+| in `known_differences_world.txt`: one section for each of D910 to D926 that a run can show, and D834 again with a dodge and an immunity | | T625 |
+
+Their files are in `gemrb/tests/resources/combat/`, as the committed sections read `world/`: items, an EFF file and tables, with a folder in it for each other version of a table. `blood/` is for the Blood tests only:
+the process that wrote the vectors had looked for `fistweap.2da` in a game without it and then kept `FIST` in all games (`GameData.cpp:793`), and it had copies of four spells under other names. `fight_world` sets the options of `defaults.ini` that a fight asks for. `CastSpellOnCriticalHit` has a name only in `ee/effects.ids` there, as no `effects.ids` of the engine has one.
+
+`fights_tests.blood` reads these sections: a line `== game folder | words` starts a group, `> words` a case, and each line after it is a step, `step = answer | what changed, draws | events`. The words are explained at the top of `WorldVectorsCombat.h`.
+A test repeats the steps and compares all of it. What it changes in the lines of C++ is in the test, with the line and the number of the difference.
+
+What the run showed, and the tests now ask for:
+
+- All of D834 and D910 to D926 show in `known_differences_world.txt`. The vectors have no numbers of messages, so D928 has a test without them. D921 and D922 need `creature_sound`, so their tests come with stage 8 (T606).
+- D912: a shell that breaks exactly leaves 0 damage, and the blow goes on like others that are absorbed, with a picture and without a sound, a stance or a trigger. D913: the same for the armor spell, which ends at exactly 0 points and lets a healing through, and what is more than its points meets the resistances.
+- Without the key of `kaputz` in the table, `CheckOnDeath` sets a variable with an EMPTY name to 1. The port does it too.
+- `area.pro` gives its projectile a `shake` of 16573 and the flag for a stopped time, and one that flies loses its target (`Projectile.cpp:NextTarget`). `with_its_file` adds that for this file only, until stage 12 reads the files.
+
+**What stays a shortcut**
+
+- Stage 8: `GetSoundFromFile`, sound sets and `VCMap` in `speak`, `SetModal`, the kind of panic, buttons after an attack, `TryUsingMagicDevice` (an attack always succeeds in it).
+- Stage 12: `UseItem` for anything but weapons, the launch and flight of projectiles, the PRO file, and the check for the aura, which attacks do not have.
+- WS-12: `Damage` from the opcode, all effects that are only listed, copies of actors with things and effects. WS-13: the actions that call `perform_attack`, and the wait after the sound of `death.2da`, whose length the world does not know.
+- WS-16: `GetSoundLength`, text over a head in PST as an event, and pictures of a personal critical hit of PST. C++ asks for fewer than -10 hit points before the blow, which a living actor never has, so `crits.2da` never shows there either.
+
 ### Stage 9
 
 Names that the slices share. Everything is `pub` in `gemrb.world`, functions are methods of `World`, `{files}` is `std.Log, gemrb.res.Resources` and `{all}` is `{files}, Effects, GuiRules`. Test coders may add names, and write them here.

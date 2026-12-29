@@ -37,6 +37,68 @@ Attacks and saving throws SHALL follow the formulas of C++ and draw the same ran
 - **WHEN** a Blood test deals damage of each type until they die, and resurrects them
 - **THEN** hit points, interrupted spells, morale, chunks, dropped items, experience, variables, triggers and events are those of C++, and an actor dies only once
 
+### Requirement: R304 Attacks with special rules
+An attack SHALL count bonuses against kinds of creatures, feats, states and effects as C++ does, but for the differences in the list.
+
+#### Scenario: T680 Bonuses of an attack
+- **GIVEN** pairs of actors with effects against kinds of creatures and for the enchantment, with each feat of a fight, with expertise and power attack, with Tenser's transformation, a magic weapon, and in Planescape with Dead Truce and the token
+- **WHEN** a Blood test asks for the attack bonus, damage and armor class, with each rule alone and with some together
+- **THEN** every part of the results is that of C++, but for D915, D916, D917 and D927
+
+#### Scenario: T681 Attacks with special results
+- **GIVEN** an attacker who is a puppet, removed, berserk or smites evil, luck that never helps against the concealment, a target that is concealed, helpless, invulnerable, large, wears a helmet or has the eye of the sword, effects on critical hits and misses, and weapons that break
+- **WHEN** a Blood test runs attacks of members of the party and of others with fixed seeds
+- **THEN** hits, misses, critical hits, damage, spells, broken weapons, shaking, removed effects, events and random draws are those of C++, and nobody attacks a target that is dead or cannot be seen (D925)
+
+#### Scenario: T682 Sneak attacks
+- **GIVEN** thieves of several levels, visible and invisible, in front of and behind the target, with and without the option for sneak attacks and its tables
+- **WHEN** a Blood test runs hits in each game, also with hamstring, arterial strike, crippling strike and a spell of the backstab
+- **THEN** damage, factor, spells, effects, messages and random draws are those of C++, but for D834, D918, D919 and D920
+
+### Requirement: R305 Bonuses of saving throws
+A saving throw SHALL count schools, races, feats, classes, allies, traps and the difficulty as C++ does.
+
+#### Scenario: T683 Saving throws with bonuses
+- **GIVEN** actors with each race, feat and class that counts, with a bonus against a school, with a paladin nearby, and effects of each school from spells, traps and animal taming
+- **WHEN** a Blood test asks for each saving throw, also twice with the same roll and for a dead actor
+- **THEN** the results and messages are those of C++, but for D924 and D926, and the same result is told only once in a row
+
+### Requirement: R306 Protection from damage and its results
+Damage SHALL be stopped, reduced and followed by its results in the order of C++.
+
+#### Scenario: T684 Protections
+- **GIVEN** targets with luck and mirror images, a tortoise shell, the eye of the mage, stone, golem and iron skins, the cloak, armor and mantle of Planescape, damage reduction and resistances above 100, and targets that are removed or cannot be reached
+- **WHEN** a Blood test heals, and deals damage of each type, with weapons of several enchantments, until each protection is used up
+- **THEN** the damage, what is left of the protection, the messages and the random draws are those of C++, but for D912, D913 and D914, a healing leaves the points of a protection, and the attacker says that his weapon has no effect
+
+#### Scenario: T685 Results of damage
+- **GIVEN** targets that sleep, cast, are innocent, or are above half of their hit points, and damage that stuns, does not wake, is limited or drains
+- **WHEN** a Blood test deals the damage in games with each rule for disrupted spells
+- **THEN** hit points of both, sleep, interrupted spells, reputation, cleave, pauses, pictures and sounds of the hit are those of C++, but for D910, D911, D923, D926 and D928
+
+### Requirement: R307 Death and its results
+A death SHALL reach the killer, the party, those nearby, the variables and the body as in C++.
+
+#### Scenario: T686 Killers and pieces
+- **GIVEN** killers who are members, summoned creatures, familiars, dead or nobody, and victims who are innocent, guards, evil, members, frozen or petrified
+- **WHEN** the victims die in a Blood test, with Gore on and off
+- **THEN** experience, kill statistics, reputation, morale, triggers, variables, pieces of the body with their time, and random draws are those of C++, but for D923 and D925
+
+#### Scenario: T687 Reactions to a death
+- **GIVEN** a party of six and creatures nearby that are friends, enemies and of the same kind, with and without `death.2da`
+- **WHEN** members and others die in a Blood test
+- **THEN** who reacts, the line or sound, the morale of each and the random draws are those of C++
+
+#### Scenario: T688 What stays of the dead
+- **GIVEN** dead actors that were disintegrated, chunked, belong to the party, are in a dialog or could not begin one, keep or lose their body, are of an extra sex, have names for the variables, or are the protagonist
+- **WHEN** a Blood test checks them until nothing changes any more
+- **THEN** dropped and destroyed things, variables and counters of each game, the state, the time of removal and whether the body goes are those of C++, and each variable counts a death once
+
+#### Scenario: T689 Resurrection
+- **GIVEN** dead and living actors, with variables of their death, in Planescape and in other games
+- **WHEN** a Blood test resurrects them where they are and at a point that is taken
+- **THEN** place, stats, flags, stance, actions, morale and variables are those of C++, and nothing changes for the living
+
 ### Requirement: R252 State and skills
 Actors SHALL keep modal states, skills, levels and stances as in C++.
 

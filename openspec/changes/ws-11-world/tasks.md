@@ -17,7 +17,12 @@ The files of each stage are in `design.md`. Which stages may run at the same tim
 - [x] 2.5.1 Stage 5 tests (T590 to T597). All 44 passed against a temporary port, including the nine ported GoogleTests. Apply `.e2e-first/ws-11-world/stage5.patch` in the implementation copy.
 - [x] 2.5.2 Stage 5, 11g: game, party, time, world map and spawns, with `UseExit`, `MoveToNewArea`, `ClearTrap`, `SeeSpellCast` and `Shout`. Loading creatures from files for T590, T591 and T597, and spawn files with their area, wait for stage 6. The vectors that are wanted from C++ are in `.e2e-first/ws-11-world/review-stage5-1.md` and `review-stage5-2.md`, for one build in bulk.
 - [x] 2.6 Stage 6, 11e: stats of actors (T598 to T600), the three actors of `ar0100` for T621, and creatures from files for T590, T591 and T597. The vectors that are wanted from C++ are in `design.md`, for one build in bulk.
-- [ ] 2.7 Stage 7, 11e: combat, damage and death (T601 to T603)
+- [x] 2.7.1 Stage 7, 11e, vectors: `WorldVectorsCombat.h` with all new sections of `design.md`, one compile, `only.py` for the new sections, then `world.txt` and `known_differences_world.txt`. The committed sections do not change.
+- [x] 2.7.2 Stage 7 tests, all four slices in bulk: `combat_tests`, `attack_tests`, `damage_tests`, `death_tests` (T601 to T603, T680 to T689, T625 for D910 to D925), and the changed `stat_changes_tests` and `equipment_tests`. They fail for the right reason.
+- [x] 2.7.3 Stage 7 implementation: `combat`, `attack`, `damage`, `death` in this order, and the changes in files of earlier stages. `fall_dead` and its comments are gone.
+- [x] 2.7.4 Stage 7 wrong versions, in one bulk run over all four files and the changed ones. Each survivor gets a test or a reason. After review round 1 tests kill 44 of the 45 survivors. The last one, x26, is what C++ does, so the port has to change there.
+- [x] 2.7.5 Stage 7 review, at most 2 rounds. The user ended it after round 1. Its corrections were checked against C++ and with the tests, not by a second review.
+- [x] 2.7.6 Stage 7 gate: `blood check`, `blood lint`, `blood test --guard`, `vectors_e2e.py`, one after the other and never beside a build, then `blood/check.sh` before the commit.
 - [ ] 2.8 Stage 8, 11e: state, skills, levels and sounds of actors (T604 to T606, T585 with live creatures)
 - [x] 2.9 Stage 9, 11f: items, inventory and stores (T607 to T609), equipment in the world (T660 to T663)
 - [x] 2.10 Stage 10, 11f: spells and spell books (T610, T611, T670 to T673). Spells after a short rest are a separate change, see "Open points" in `migration/blood/ws-11-world.md`.

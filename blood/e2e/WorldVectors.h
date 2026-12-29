@@ -6314,6 +6314,7 @@ static void KnownStageEleven(VectorFile& file)
 #include "WorldVectors9.h"
 #include "WorldVectorsSpells.h"
 #include "WorldVectorsBooks.h"
+#include "WorldVectorsCombat.h"
 
 static void WorldVectors()
 {
@@ -6431,6 +6432,7 @@ static void WorldVectors()
 		StageNineVectors(file);
 		SpellVectors(file);
 		BookVectors(file);
+		CombatVectors(file);
 		Joined(file);
 	}
 	{
@@ -6450,6 +6452,7 @@ static void WorldVectors()
 		KnownStageNine(file);
 		KnownSpells(file);
 		KnownBooks(file);
+		KnownCombat(file);
 		Joined(file);
 	}
 	StageFiveVectors();

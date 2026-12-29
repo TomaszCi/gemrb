@@ -26,7 +26,7 @@ A result that differs and is not on this list is a defect of the port.
 | D831 | `ClearActions` with 1 or 2 stops at the first action that it has to keep, and keeps all actions behind it too (the run shows 1, the loop is the same for 2) | removes every action that it does not have to keep |
 | D832 | mirroring an animation in true color crashes | mirrors it like the others |
 | D833 | `GetEncounterLink` never ends on some world maps | the way back ends at the area where it began, on every map |
-| D834 | the sneak attack of IWD2 works only on targets that are immune to it | works on targets that are not immune |
+| D834 | the sneak attack of IWD2 works only on targets that are immune to it, or to the weapon, or that dodge it (`Actor.cpp:9768`) | works on targets that are none of these |
 | D835 | an animation id below the first row of the avatars counts as a found row | there is no avatar for it |
 | D836 | a worn item that cannot be used is lost if the backpack is full | the item goes to the backpack, or to the ground |
 | D837 | an opcode outside of the table crashes `OverrideTarget` | it has no target of its own |
@@ -95,6 +95,25 @@ A result that differs and is not on this list is a defect of the port.
 | D906 | in IWD2, each spell that a paladin learns brings him a slot: `AddKnownSpell` compares with the number of the book of songs of the older games (3), which is the book of the paladins in IWD2 | only innate abilities (8) and songs (9) bring their own slot in IWD2 |
 | D907 | when bonus slots end, spells go that still have a slot: `RemoveMemo` takes as many spells as there were bonus slots and not as many as have no slot any more, and for a negative bonus it takes all. In a book that needs no memorizing it takes copies of the last spell only, so the others keep copies without a slot | a level whose slots with bonus are not above its own slots loses nothing. In the others the effects that end are undone from the last to the first: a number is taken away, and doubled slots are halved, rounded down. The bonus for the ability is left out of this, as it is added after all effects. A level keeps as many spells as are left then, and never fewer than fit into its own slots. In a book that needs no memorizing the number counts for the copies of each spell |
 | D909 | a number of a spell of -1000 or below reads in front of the table of books, except in IWD2 (`GetType` in `Spellbook.cpp`; read in the source, no run, as the answer is random) | there is no such spell |
+| D910 | damage never lowers the morale at half and a quarter of the hit points, as the damage is added to what is left instead of taken away (`Actor.cpp:4532`) | the morale falls by 2 or 4 when a blow goes below them |
+| D911 | damage to an actor whose highest hit points are 0 divides by zero (`Actor.cpp:4531`) | the morale stays |
+| D912 | a tortoise shell with exactly as many points as the damage breaks, and the whole damage goes through as well (`Actor.cpp:4401` and `4420`) | it breaks and takes the damage, so the blow does nothing, like others that are absorbed |
+| D913 | in PST the armor spell ends with the first blow, which also skips all resistances: its points are looked up with -1 for parameter 2, which no effect has (`Actor.cpp:7773`) | the points of the spell go down, and it ends when they are used up. The damage that is left goes on to the resistances |
+| D914 | in IWD2 a bonus against a kind of damage is lost if the kind can be reduced, as the reduction replaces it (`Actor.cpp:7861` and `7873`) | both count |
+| D915 | in the second edition a target with improved invisibility is easier to hit by 4, as a higher number is worse there (`Actor.cpp:7325`) | it is harder to hit by 4 |
+| D916 | in IWD2 a bonus of the armor class against a kind of creature makes the target easier to hit (`Actor.cpp:7343`) | it makes the target harder to hit |
+| D917 | with two weapons the damage bonus for the left hand counts for both hands, and twice for the left one (`Actor.cpp:6974` and `6999`). The tables of the games have 0 there | each hand has its own bonus once |
+| D918 | without `ProperBackstab` (BG1, both Icewind Dales of the second edition and PST), a backstab never works unless an effect allows it (`Actor.cpp:9828`) | the position does not matter in these games, so an invisible attacker is enough |
+| D919 | with the option for sneak attacks, a thief of the second edition never weakens the victim, and each hit applies a spell with the name `*` instead (`Actor.cpp:9691`) | `*` is no spell |
+| D920 | in IWD2 hamstring and arterial strike work once: then the name of their spell is empty instead of `*`, so no new one is set, and later sneak attacks keep the smaller dice (`Actor.cpp:9797`) | the name is `*` again |
+| D921 | the sound of dying from the tables is played only if the creature has a line for it, and not if it has none (`Actor.cpp:5652`) | it is played if there is no line |
+| D922 | an attacker with a line for the attack plays the sound of the table as well (`Actor.cpp:4992`, `found` never changes) | the sound of the table comes only without a line |
+| D923 | a loss of reputation that is larger than what is left gives the highest reputation, as the number has no sign (`Actor.cpp:5740` and `4512`, `Game.cpp:1396`) | it stays at the lowest |
+| D924 | in IWD2 the bonus of a cleric of Bane looks at the kit of the victim (`Actor.cpp:3364`) | it looks at the kit of the cleric |
+| D925 | the program ends when somebody attacks a target that is dead or cannot be seen (`Actor.cpp:7443`), has the state of a tortoise shell without its effect (`4399`), dies in no area without a killer (`5706`), or dies as no member in a game without a party (`5834`, only in the mode without a protagonist) | there is no attack, no shell, no killer, and the things are dropped |
+| D926 | a product below 0 is divided by 100 without a sign, so -10 percent of the hit points are a damage of 42949666 (`Actor.cpp:4357`), and a saving throw below 0 with a percentage against its school always succeeds (`Actor.cpp:3252`) | the sign stays in both |
+| D927 | in PST Dead Truce and the token make a target easier to hit by 4 and 3, as a higher number is worse there (`Actor.cpp:7331` and `7335`) | they make it harder to hit by 4 and 3, as with D915 |
+| D928 | the number in the message of a healing has no sign, so -5 is 4294967291 (`Actor.cpp:4610`) | the number has its sign |
 | D950 | the block of effects changes the spell itself, so the durations and the bonuses for saving throws grow with each question for the same copy (`Spell::GetEffectBlock`) | each question starts from the file |
 | D951 | casting a spell without an ability for the level crashes: a spell without abilities, or a level below 0 after the modifier of a wild mage or a bonus for the level (a wild mage of level 3 with the modifier -4, or anybody with a low bonus) | a level below 0 counts as 0, so the cast has the time of the first ability, as `GetCastingDistance` has its range. Without abilities the cast takes no time. The effects of the spell itself stay in both cases |
 | D952 | a wild mage without columns in `lvlmodwm.2da` crashes | he has no modifier and draws nothing |
@@ -137,6 +156,14 @@ following under that preapproval. They were not asked one by one, so each lists 
 | Bridge to C++ | flip modules; none | none, as this is phase B of `01-strategy.md` |
 | C++ builds | per stage; once | all C++ code of the vectors is written first and compiled once. A later change of it is collected and compiled once per round |
 | Reviews | up to 5; 2 | 2 rounds, and more only for critical findings, as the user said |
+| Lines of committed sections that a difference changes (stage 7) | leave the defect in; other sections; undo the difference in the test | undo it in the test, in one place for each number. The C++ engine does not change, and the hashes of the sections stay useful |
+| D897 in `[damage in how]` (stage 7) | call it a defect of the port; other vectors; undo it in the test | undo it as a sixth correction, in `give_like_cpp` of `damage_tests.blood`. D897 is an approved difference of stage 6, and a leaving member reaches it in this section |
+| The projectile of an attack before stage 12 | only its name and effects as text; the struct of stage 1 | the struct, filled but not moved. Stage 12 then launches it without another form |
+| `UseItem` for weapons | wait for stage 12; the part for weapons now | the part for weapons, as T602 needs the projectile. The rest is stage 12 |
+| Sounds of creatures from 2DA and INI files in a fight | stage 7; stage 8 | stage 8, as `design.md` says. Stage 7 calls a function that gives none, so D921 and D922 get their test with T606 |
+| Personal critical hits of PST, which C++ never shows (stage 7) | show them; leave them out | left out, as nobody knows when they should show. The number in the effect of the attack is there |
+| When the armor spell of PST ends (stage 7, D913) | at the first blow that its points do not cover; as soon as they are used up | as soon as they are used up, also at exactly 0. An effect without points ends alone if another one of the spell still has some, and with the last one all effects of the spell end |
+| The second parameter when effects apply other files (`EffectQueue.cpp:2036`) | call it a difference; keep it | kept as in C++, without a number: 0 takes only effects that have 0, and any other value takes all of them |
 | Games other than the demo | need installs; tables only | the tables of `gemrb/unhardcoded` for all games. No game files are committed |
 
 - **Branch:** `blood/ws-11-world`, from `blood-migration`. It is pushed when the checks pass, as `migration/blood/README.md` says, and merged only after an explicit yes.
@@ -145,4 +172,5 @@ following under that preapproval. They were not asked one by one, so each lists 
   are left to stage 6. Gaps that remain stay open: numbers are not moved afterwards. T612 to T615, R256 and R257 keep their numbers.
 - **Numbers of stage 9:** it runs at the same time as stage 10, on a branch of its own. New numbers of stage 9 start at R290, T660 and D880. At most 2 rounds of review, and the recommended option in every doubt, as the user said. D878 and D879 were free and are of stage 9 as well.
 - **Buying more than there is:** `buy_from_shop` gives one piece too many if the count is above the stock, also with a stock of 0, as C++ does. The store window (WS-15) has to limit the count.
+- **Numbers of stage 7:** requirements R304 to R307 (R308 and R309 stay free for it), scenarios T680 to T689, differences D910 to D928 (D929 stays free for it). R310 to R319, T690 to T699 and D930 to D949 are left to stage 8.
 - **Numbers of stage 10:** it runs at the same time as stage 9, on a branch of its own. New numbers of stage 10 start at R302, T670 and D900, as `blood-migration` took R300 and R301 for removing the bridge at the same time.

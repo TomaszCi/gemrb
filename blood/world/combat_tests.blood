@@ -1,0 +1,258 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace gemrb.world
+
+/// AttackValues of WorldVectors.h.
+priv fn attack_values(game: str, seed: u64) -> Vec<str> needs {
+    Creatures, Notes, Effects, GuiRules, std.Log, gemrb.res.Resources, std.test.Asserts
+} fails { AreaError, NotFound } {
+    let world = fight_world()?
+    let is_iwd2 = game == "iwd2"
+    let inputs = gemrb.testkit.Inputs.new(seed)
+    world.rng = gemrb.rng.Rng.new(seed)
+    let lines: Vec<str> = []
+    for n in 0u32..200 {
+        let (id, target) = make_pair(mut world, mut inputs, mut lines, game, n)?
+        let before = world.rng.clone()
+        let kind = inputs.pick(0, 9).to_u32()
+        let flags = if inputs.pick(0, 1) != 0 { WEAPON_BYPASS } else { 0 }
+        // D915: 4 better here, and 4 worse in C++
+        let unseen = if !is_iwd2 && world.is_invisible_to(target, .Some(id), 3) { 8 } else { 0 }
+        let text = "defense ${world.defense(target, kind, flags | WEAPON_MELEE, .Some(id)) + unseen} ${world.defense(target, kind, flags, .None)}"
+        for left in [false, true] {
+            let found = world.combat_details(id, left, .Some(target))
+            let d = found ?? CombatDetails { to_hit: 0, damage: 0, speed: 0, critical: 0, style: 0 }
+            let hit = world.actor(id).get()?.to_hit
+            text.push(" hand ${bit(found.is_some())},${d.to_hit},${d.damage},${d.speed},${d.critical},${d.style}")
+            text.push(" parts ${hit.weapon},${hit.armor},${hit.shield},${hit.ability},${hit.proficiency},${hit.generic},${hit.effects}")
+            text.push(" turns ${hit.total},${hit.total - hit.decrement},${hit.total - 2 * hit.decrement}")
+        }
+        lines.push("$n $text${fight_events_text(mut world)}")
+        text = "$n"
+        let weapons = world.actor(id).get()?.weapons
+        for w in weapons {
+            let parts = "${w.slot},${w.enchantment},${w.range},${w.item_type},${hex_text(w.item_flags)},${w.proficiency},${bit(w.backstabbing)}"
+            text.push(" weapon $parts,${hex_text(w.flags)},${w.critical_range},${w.critical_multiplier}")
+        }
+        let factor = inputs.pick(2, 8)
+        let undone = undo_backstab(mut world, id, target, game)?
+        let damage = 0
+        if is_iwd2 {
+            let (sneak, left) = world.sneak_attack_damage(id, target, weapons[0], factor, false)
+            damage = sneak
+            factor = left
+        } else {
+            damage = world.backstab_damage(id, target, weapons[0], factor, 10)
+        }
+        end_undone(mut world, target, undone)
+        let strength = if weapons[0].ability.is_some() { world.weapon_damage_bonus(id, weapons[0]) } else { 0 }
+        let (armor, shield) = world.armor_penalty(id)
+        let stars = "${world.stars(id, gemrb.ie.IE_PROFICIENCYLONGSWORD)},${world.stars(id, gemrb.ie.IE_PROFICIENCYSINGLEWEAPON)}"
+        text.push(" backstab $damage $factor strength $strength penalty ${0 - armor - shield} stars $stars")
+        world.roll_saves(target)
+        let modifier = inputs.pick(-5, 5)
+        text.push(" saves")
+        for save in 0u64..(if is_iwd2 { 3 } else { 5 }) {
+            let roll = world.actor(target).get()?.saves.rolls[save]
+            text.push(" $roll:${bit(world.saving_throw(target, save, modifier, .Some(LiveEffect {})))}")
+        }
+        // C++ looks at the events and the draws first, and rolls with luck last
+        let events = fight_events_text(mut world)
+        let drawn = draws(mut before, world.rng)
+        let attacks = world.number_of_attacks(id)
+        let (dual, behind) = (bit(world.is_dual_wielding(id)), bit(world.is_behind(id, target)))
+        let luck = world.lucky_roll(id, 3, 6, 2, LR_DAMAGELUCK, .Some(target))
+        lines.push("$text luck $luck behind $behind dual $dual attacks $attacks draws $drawn$events")
+        let _ = world.remove_actor(id)
+        let _ = world.remove_actor(target)
+    }
+    lines
+}
+
+priv fn check_values(game: str, seed: u64) needs { std.sys.Fs, std.Log, std.test.Asserts } fails { std.sys.IoError, std.Malformed, NotFound, AreaError } {
+    provide { gemrb.res.Live(game_files(game, PROCESS_FILES)?), Creatures.Files, Struck } {
+        check_lines(attack_values(game, seed)?, 60, "attacks and saving throws in $game")?
+    }
+}
+
+test "T601 attacks and saving throws in BG1" { provide { std.sys.Host, std.Log.Null } { check_values("bg1", 6014)? } }
+test "T601 attacks and saving throws in BG2" { provide { std.sys.Host, std.Log.Null } { check_values("bg2", 6010)? } }
+test "T601 attacks and saving throws in Heart of Winter" { provide { std.sys.Host, std.Log.Null } { check_values("how", 6011)? } }
+test "T601 attacks and saving throws in IWD2" { provide { std.sys.Host, std.Log.Null } { check_values("iwd2", 6012)? } }
+test "T601 attacks and saving throws in Planescape" { provide { std.sys.Host, std.Log.Null } { check_values("pst", 6013)? } }
+
+test "T680 bonuses of an attack in BG2" { provide { std.sys.Host, std.Log.Null } { check_fights("attack bonuses in bg2")? } }
+test "T680 bonuses of an attack in Heart of Winter" { provide { std.sys.Host, std.Log.Null } { check_fights("attack bonuses in how")? } }
+test "T680 bonuses of an attack in IWD2" { provide { std.sys.Host, std.Log.Null } { check_fights("attack bonuses in iwd2")? } }
+test "T680 bonuses of an attack in Planescape" { provide { std.sys.Host, std.Log.Null } { check_fights("attack bonuses in pst", dead_truce_undone())? } }
+
+test "T680 armor, shields and enchantments in BG2 EE" { provide { std.sys.Host, std.Log.Null } { check_fights("more attack bonuses in bg2ee")? } }
+test "T680 armor, shields and enchantments in IWD2" { provide { std.sys.Host, std.Log.Null } { check_fights("more attack bonuses in iwd2")? } }
+
+test "T682 sneak attacks in BG1" { provide { std.sys.Host, std.Log.Null } { check_fights("sneak attacks in bg1")? } }
+test "T682 sneak attacks in BG2" { provide { std.sys.Host, std.Log.Null } { check_fights("sneak attacks in bg2")? } }
+test "T682 sneak attacks in Heart of Winter" { provide { std.sys.Host, std.Log.Null } { check_fights("sneak attacks in how")? } }
+test "T682 sneak attacks in IWD2" { provide { std.sys.Host, std.Log.Null } { check_fights("sneak attacks in iwd2", [
+    // D920
+    (54, "backstab -", "backstab *"), (55, "spell - on #14 by #12 level 5; ", ""), (57, "backstab -", "backstab *"),
+    (58, "spell - on #14 by #12 level 5; spell cripstr on #14 by #12 level 5; ", ""),
+    (64, "backstab -", "backstab *"), (66, "backstab -", "backstab *"), (68, "backstab -", "backstab *"), (70, "backstab -", "backstab *"),
+    (72, "backstab -", "backstab *"), (74, "backstab -", "backstab *"), (76, "backstab -", "backstab *"),
+])? } }
+test "T682 sneak attacks in BG2 EE" { provide { std.sys.Host, std.Log.Null } { check_fights("sneak attacks in bg2ee")? } }
+
+test "T683 saving throws with bonuses in BG2" { provide { std.sys.Host, std.Log.Null } { check_fights("saving throws with bonuses in bg2")? } }
+test "T683 saving throws with bonuses in IWD2" { provide { std.sys.Host, std.Log.Null } { check_fights("saving throws with bonuses in iwd2")? } }
+test "T683 saving throws with bonuses in Planescape" { provide { std.sys.Host, std.Log.Null } { check_fights("saving throws with bonuses in pst")? } }
+
+/// D927: Dead Truce and the token make the armor class 4 and 3 better here, and worse in C++.
+priv fn dead_truce_undone() -> Vec<(u64, str, str)> { [(139, "defense 14", "defense 6"), (151, "defense 13", "defense 7"), (155, "defense 13", "defense 7")] }
+
+/// Actor.cpp:7297. Only spells of the Icewind Dales give a shield bonus, and they come with WS-12.
+test "T680 a weapon that ignores armor ignores the shield too" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { gemrb.res.Live(fight_files("iwd2", "-")?), Creatures.Files, Struck } {
+            let world = fight_world()?
+            let fight = fight_with(mut world, "iwd2", "t+620,900")?
+            let id = person_of(fight, "t")?
+            let _ = world.modify_actor(id) { mut a => a.armor_class = ArmorClass { total: 27, natural: 10, deflection: 5, armor: 4, shield: 3, dexterity: 2, wisdom: 2, generic: 1 } }
+            assert world.defense(id, 1, 0, .None) - world.defense(id, 1, WEAPON_BYPASS, .None) == 7
+        }
+    }
+}
+
+/// Actor.cpp:11538: also for those who see the invisible. The animation 0x3000 is an ankheg.
+test "T680 nobody sees who walks under the ground" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { gemrb.res.Live(fight_files("bg2", "-")?), Creatures.Files, Struck } {
+            let world = fight_world()?
+            let fight = fight_with(mut world, "bg2", "a+600,900 t+620,900 a.${gemrb.ie.IE_SEEINVISIBLE}=1")?
+            let (viewer, id) = (person_of(fight, "a")?, person_of(fight, "t")?)
+            for (animation, stance, is_unseen) in [(0x3000u32, WALKING, true), (0x3000, READY, false), (0x200, WALKING, false)] {
+                let looks = CharacterAnimation.new(world.rules, animation, 0).get()?
+                let _ = world.modify_actor(id) { mut a =>
+                    a.drawing.animation = .Some(looks.clone())
+                    a.motion.stance = stance
+                }
+                assert world.is_invisible_to(id, .Some(viewer), 5) == is_unseen
+            }
+        }
+    }
+}
+
+/// Actor.cpp:9682: one die, and another one for each 4 levels.
+test "T682 a sneak attack without the table" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { Without(fight_files("bg2", "-")?, "sneakatt"), Creatures.Files, Struck } {
+            let ground = fight_world()?
+            for (level, dice) in [(3u32, 1u64), (4, 2), (9, 3)] {
+                let world = ground.clone()
+                let start = "a+600,900 t+620,900 a@w0:wdagger/w0 a.${gemrb.ie.IE_BACKSTABDAMAGEMULTIPLIER}=3 a.${gemrb.ie.IE_CLASS}=4"
+                let fight = fight_with(mut world, "bg2", "$start a.${gemrb.ie.IE_LEVEL}=$level :3E_Thief_Sneak_Attack=1")?
+                assert step_result(mut world, fight, "hits:a:t:10:0:0")? == "${10 + sum_of_dice(1, 0, dice)} 0"
+            }
+        }
+    }
+}
+
+// known differences
+
+test "T625 a percentage below 0 has a sign (D926)" {
+    provide { std.sys.Host, std.Log.Null } {
+        // -10 percent of 60 heal as much as 6 do
+        let lines = gemrb.testkit.section_lines("known_differences_world.txt", "a percentage below 0 (D926)")?
+        check_known("a percentage below 0 (D926)", [(5, halves(lines[4], " = ").1, halves(lines[2], " = ").1), (10, halves(lines[9], " = ").1, halves(lines[7], " = ").1)])?
+    }
+}
+
+/// A sneak attack of IWD2 with 5 dice, which come after others from the same seed.
+priv fn all_dice(seed: u64, skipped: u64 = 0) -> str {
+    let sum = sum_of_dice(seed, skipped, 5)
+    " = ${10 + sum} 0 | draws 5 | markup [p][color=FF0000FF]$$H136: $sum[/color][/p]"
+}
+
+/// Three times the damage, and the message of it.
+priv fn tripled(name: str, color: str) -> str { " = 30 0 | draws 0 | markup [color=$color]$name - [/color][p][color=FF0000FF]$$H191[/color][/p]" }
+
+/// For one turn, less attack and less damage for each 4 levels after the first one.
+priv fn weaker(malus: i32) -> str { "effect on #13 by #12 54($malus,0)t0d60r-s-i0x0d0; effect on #13 by #12 73($malus,0)t0d60r-s-i0x0d0" }
+
+test "T625 a sneak attack needs a target that can be hit (D834)" {
+    provide { std.sys.Host, std.Log.Null } {
+        // the dice are those of C++, as it shows with this seed
+        assert sum_of_dice(2, 0, 5) == 25
+        let fails = " = 10 0 | draws 0 | say ff0000ff $$H138"
+        check_known("the target of a sneak attack that is immune, dodges or none of both (D834)", [
+            (3, fails.clone(), all_dice(1)), (5, all_dice(2), fails.clone()), (7, " = 0 0 | draws 5 | markup [p][color=FF0000FF]$$H136: 17[/color][/p]", " = 0 0 | draws 0 | say ff0000ff $$H138"),
+            (9, all_dice(4), fails.clone()), (11, fails.clone(), all_dice(5)), (13, all_dice(6), fails.clone()), (15, all_dice(7), fails.clone()),
+        ])?
+    }
+}
+
+test "T625 a target that cannot be seen is harder to hit (D915)" {
+    provide { std.sys.Host, std.Log.Null } {
+        check_known("a target that cannot be seen is easier to hit (D915)", [(5, "defense 14", "defense 6"), (7, "defense 14", "defense 6")])?
+    }
+}
+
+test "T625 a bonus of the armor class against a kind of creature helps the target (D916)" {
+    provide { std.sys.Host, std.Log.Null } {
+        check_known("a bonus of the armor class against a kind of creature (D916)", [(3, "defense 5", "defense 15")])?
+    }
+}
+
+test "T625 each hand has its own damage bonus once (D917)" {
+    provide { std.sys.Host, std.Log.Null } {
+        // the sword has 1 and the dagger none, the table has 1 for the right hand and 4 for the left one
+        check_known("the damage of the left hand (D917)", [
+            (3, "hand 1,25,6,", "hand 1,25,2,"), (3, "hand 1,30,8,", "hand 1,30,4,"), (5, "hand 1,21,6,", "hand 1,21,2,"), (5, "hand 1,26,8,", "hand 1,26,4,"),
+        ])?
+    }
+}
+
+test "T625 a backstab without ProperBackstab needs no place (D918)" {
+    provide { std.sys.Host, std.Log.Null } {
+        // the spell `*` is D919
+        let fails = " = 10 0 | draws 0 | spell * on #13 by #12 level 1"
+        let fails_pst = fails.replace("#13", "#14")
+        let (old, pst) = (tripled("$$1", "5593ACFF"), tripled("HWnXUxxTLuUEJCtqNinWRwy", "C5A59EFF"))
+        check_known("a backstab without ProperBackstab (D918)", [
+            (3, fails.clone(), old.clone()), (5, fails.clone(), old.clone()), (7, "; spell * on #13 by #12 level 1", ""),
+            (10, fails.clone(), old.clone()), (12, fails.clone(), old.clone()), (14, "; spell * on #13 by #12 level 1", ""),
+            (17, fails_pst.clone(), pst.clone()), (19, fails_pst.clone(), pst.clone()), (21, "; spell * on #14 by #12 level 1", ""),
+        ])?
+    }
+}
+
+test "T625 a sneak attack with the option weakens the victim (D919)" {
+    provide { std.sys.Host, std.Log.Null } {
+        check_known("the option for sneak attacks without a spell (D919)", [
+            (3, "spell * on #13 by #12 level 2", weaker(-2)), (5, "spell * on #13 by #12 level 1", weaker(0)),
+            (7, " | spell * on #13 by #12 level 9", ""),
+        ])?
+    }
+}
+
+test "T625 hamstring and arterial strike a second time (D920)" {
+    provide { std.sys.Host, std.Log.Null } {
+        // once it is used, there are all 5 dice again, and the message with them
+        let slower = " 0 | draws 3 | spell - on #14 by #12 level 3"
+        let bleeding = " 0 | draws 4 | spell - on #14 by #12 level 4"
+        check_known("hamstring and arterial strike a second time (D920)", [
+            (3, "backstab -", "backstab *"), (4, " = 20$slower", all_dice(1, 3)), (5, " = 18$slower", all_dice(1, 8)),
+            (7, "backstab -", "backstab *"), (8, " = 16$bleeding", all_dice(2, 4)), (9, " = 26$bleeding", all_dice(2, 9)),
+            (11, "backstab -", "backstab *"), (12, "spell - on #14 by #12 level 5; ", ""), (13, "spell - on #14 by #12 level 5; ", ""),
+            // D834: the target has IE_DISABLEBACKSTAB, without which C++ makes no sneak attack at all
+        ], true)?
+    }
+}
+
+test "T625 the kit of a cleric of Bane counts (D924)" {
+    provide { std.sys.Host, std.Log.Null } {
+        check_known("a cleric of Bane (D924)", [
+            (5, " = 0 ", " = 1 "), (5, "$$40975", "$$40974"), (7, " = 1 ", " = 0 "), (7, "$$40974", "$$40975"),
+        ])?
+    }
+}

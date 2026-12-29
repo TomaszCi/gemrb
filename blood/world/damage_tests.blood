@@ -1,0 +1,384 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace gemrb.world
+
+const RESISTANCES: [u32; 11] = [
+    gemrb.ie.IE_RESISTFIRE, gemrb.ie.IE_RESISTCOLD, gemrb.ie.IE_RESISTELECTRICITY, gemrb.ie.IE_RESISTACID, gemrb.ie.IE_RESISTMAGIC, gemrb.ie.IE_RESISTMAGICFIRE,
+    gemrb.ie.IE_RESISTMAGICCOLD, gemrb.ie.IE_RESISTSLASHING, gemrb.ie.IE_RESISTCRUSHING, gemrb.ie.IE_RESISTPIERCING, gemrb.ie.IE_RESISTMISSILE,
+]
+
+/// D897: where critical things can be sold, C++ gives the first member all things of somebody who leaves, but not the critical ones and not those that cannot be
+/// dropped. What finds no room falls to the ground. Here the others stay with him. FindItem, RemoveItem and MoveItemCore of C++.
+priv fn give_like_cpp(mut world: World, from: ActorId) needs { Effects, GuiRules, std.Log, gemrb.res.Resources } fails { NotFound } {
+    if !world.rules.has(gemrb.ie.GFFlags.SELLABLE_CRITS_NO_CONV) { return }
+    let first = world.game.party[0]
+    loop {
+        let slots = world.actor(from).get()?.inventory.slots.clone()
+        let .Some(found) = slots.find_index({ slot => slot is .Some(entry) && entry.item.flags & (CRITICAL | UNDROPPABLE) == 0 }) else { return }
+        let name = slots[found].clone().get()?.item.name
+        // the last one with this name
+        let last = found
+        for i in 0..slots.len() { if slots[i] is .Some(entry) { if entry.item.name == name && entry.item.flags & UNDROPPABLE == 0 { last = i } } }
+        let item = world.take_item(from, last, 0).get()?
+        let place = world.actor(first).get()?.core.position
+        match world.add_item(first, item, .Backpack) {
+            .Added => {}
+            .Partial(rest) | .Refused(rest) => world.drop_item(world.game.current.get()?, place, rest.clone()),
+        }
+    }
+}
+
+/// D926: C++ computes a percentage without a sign, so with highest hit points below 0 it is a huge damage. Here the blow says so itself.
+priv fn undo_percent(world: World, target: ActorId, blow: Blow) -> Blow fails { NotFound } {
+    let most = world.actor(target).get()?.stat(gemrb.ie.IE_MAXHITPOINTS)
+    if blow.way != .Percent || signed_of(most).to_i64() * blow.amount.to_i64() >= 0 { return blow.clone() }
+    Blow { amount: signed_of(most.wrapping_mul(to_bits(blow.amount)) / 100), kind: blow.kind, hitter: blow.hitter, way: .Add, critical: blow.critical }
+}
+
+/// DamageAndDeath of WorldVectors.h.
+priv fn damage_lines(game: str, seed: u64) -> Vec<str> needs {
+    Creatures, Notes, Effects, GuiRules, std.Log, gemrb.res.Resources, std.test.Asserts
+} fails { AreaError, NotFound } {
+    let world = fight_world()?
+    let area = world.game.current.get()?
+    let inputs = gemrb.testkit.Inputs.new(seed)
+    world.rng = gemrb.rng.Rng.new(seed)
+    let _ = add_member(mut world, area, at(700, 1000))?
+    let lines: Vec<str> = []
+    let hit_points = gemrb.ie.IE_HITPOINTS.to_u64()
+    for n in 0u32..150 {
+        let (id, target) = make_pair(mut world, mut inputs, mut lines, game, n)?
+        let is_member = inputs.pick(0, 2) == 0
+        if is_member {
+            let _ = world.join_party(target, JP_JOIN)
+            let _ = world.change_base(target, gemrb.ie.IE_EA, gemrb.ie.EA_PC)
+        }
+        let _ = world.modify_actor(target) { mut a => a.base[gemrb.ie.IE_STATE_ID.to_u64()] = 0 }
+        let text = ""
+        for stat in RESISTANCES {
+            let value = if inputs.pick(0, 2) != 0 { 0 } else { inputs.pick(-50, 150) }
+            let _ = world.modify_actor(target) { mut a => a.base[stat.to_u64()] = to_bits(value) }
+            text.push("$value,")
+        }
+        let skins = inputs.pick(0, 3)
+        let least = if inputs.pick(0, 5) == 0 { 1 } else { 0 }
+        let difficulty = inputs.pick(0, 4)
+        let gore = inputs.pick(0, 1)
+        let worth = inputs.pick(0, 5000)
+        let _ = world.modify_actor(target) { mut a =>
+            a.base[gemrb.ie.IE_STONESKINS.to_u64()] = to_bits(skins)
+            a.base[gemrb.ie.IE_MINHITPOINTS.to_u64()] = to_bits(least)
+            a.base[gemrb.ie.IE_XPVALUE.to_u64()] = to_bits(worth)
+        }
+        world.control.options.insert("Difficulty Level", difficulty)
+        world.control.difficulty = difficulty
+        world.control.options.insert("Gore", gore)
+        world.refresh_effects(target)
+        world.game.time += 10
+        let start = "resistances $text skins $skins least $least difficulty $difficulty gore $gore worth $worth"
+        lines.push("$n member ${bit(is_member)} $start${fight_events_text(mut world)}")
+        let before = world.rng.clone()
+        for hit in 0u32..12 {
+            let amount = inputs.pick(0, 60)
+            let kind = inputs.pick(0, 13).to_u32()
+            let ways: [DamageWay; 6] = [.Add, .Add, .Add, .Add, .Set, .Percent]
+            let way = ways[inputs.pick(0, 5).to_u64()]
+            let critical = inputs.pick(0, 1)
+            let hitter: Option<ScriptableRef> = if inputs.pick(0, 3) != 0 { .Some(.Actor(id)) } else { .None }
+            let health = signed(world.actor(target).get()?.base[hit_points])
+            let blow = undo_percent(world, target, Blow { amount, kind: if kind == 0 { 0 } else { 1u32 << (kind - 1) }, hitter, way, critical })?
+            let answer = world.damage(target, blow)
+            // D910
+            add_morale(mut world, target, morale_taken(world, target, health, answer))
+            let is_dead = {
+                let a = world.actor(target).get()?
+                a.base[hit_points] == 0 || a.core.flags & IF_REALLYDIED != 0
+            }
+            if is_dead {
+                world.die(target, hitter)
+                let _ = world.check_on_death(target)
+            }
+            let events = fight_events_text(mut world)
+            let drawn = draws(mut before, world.rng)
+            before = world.rng.clone()
+            let (a, t) = (world.actor(id).get()?, world.actor(target).get()?)
+            let carried = [1u8 for slot in t.inventory.slots if slot.is_some()].len()
+            let fallen: u64 = 0
+            for pile in world.area(area).get()?.containers { fallen += pile.inventory.slots.len() }
+            let state = "stance ${t.motion.stance} state ${hex_text(t.base[gemrb.ie.IE_STATE_ID.to_u64()])} flags ${hex_text(t.core.flags)} cells ${t.drawing.scripted.len()}"
+            let points = "${signed(t.base[hit_points])} morale ${signed(t.base[gemrb.ie.IE_MORALE.to_u64()])}"
+            let rest = "items $carried $fallen xp ${signed(a.base[gemrb.ie.IE_XP.to_u64()])} ${variables_text(world.game.core)} draws $drawn$events"
+            lines.push("$n $hit $answer $points $state ${core_triggers_text(t.core)} ${core_triggers_text(a.core)} $rest")
+            for one in [id, target] { let _ = world.modify_actor(one) { mut a => a.core.triggers = [] } }
+            world.refresh_effects(target)
+            if is_dead { break }
+        }
+        if world.actor(target).get()?.core.flags & IF_REALLYDIED != 0 {
+            let _ = world.modify_actor(target) { mut a => a.core.flags &= ~IF_JUSTDIED }
+            world.set_stance(target, 9)
+            let gone = world.check_on_death(target)
+            world.refresh_effects(target)
+            let t = world.actor(target).get()?
+            let state = "state ${hex_text(t.base[gemrb.ie.IE_STATE_ID.to_u64()])} flags ${hex_text(t.core.flags)}"
+            lines.push("$n dead ${bit(gone)} $state ${variables_text(world.game.core)}${fight_events_text(mut world)}")
+        }
+        world.resurrect(target, at(700, 900))
+        let events = fight_events_text(mut world)
+        let drawn = draws(mut before, world.rng)
+        let t = world.actor(target).get()?
+        let state = "${hex_text(t.base[gemrb.ie.IE_STATE_ID.to_u64()])} ${hex_text(t.core.flags)}"
+        lines.push("$n back ${signed(t.base[hit_points])} ${point_text(t.core.position)} $state $drawn$events")
+        if is_member {
+            let _ = world.leave_party(target)
+            give_like_cpp(mut world, target)?
+        }
+        let _ = fight_events_text(mut world)
+        let _ = world.remove_actor(id)
+        let _ = world.remove_actor(target)
+    }
+    lines
+}
+
+priv fn check_damage(game: str, seed: u64) needs { std.sys.Fs, std.Log, std.test.Asserts } fails { std.sys.IoError, std.Malformed, NotFound, AreaError } {
+    provide { gemrb.res.Live(game_files(game, PROCESS_FILES)?), Creatures.Files, Struck } {
+        check_lines(damage_lines(game, seed)?, 60, "damage in $game")?
+    }
+}
+
+test "T603 damage and death in BG2" { provide { std.sys.Host, std.Log.Null } { check_damage("bg2", 6030)? } }
+test "T603 damage and death in Heart of Winter" { provide { std.sys.Host, std.Log.Null } { check_damage("how", 6031)? } }
+test "T603 damage and death in IWD2" { provide { std.sys.Host, std.Log.Null } { check_damage("iwd2", 6032)? } }
+test "T603 damage and death in Planescape" { provide { std.sys.Host, std.Log.Null } { check_damage("pst", 6033)? } }
+
+test "T684 protections from damage in BG2" { provide { std.sys.Host, std.Log.Null } { check_fights("protections from damage in bg2")? } }
+test "T684 protections from damage in IWD2" { provide { std.sys.Host, std.Log.Null } { check_fights("protections from damage in iwd2")? } }
+test "T684 protections from damage in Planescape" { provide { std.sys.Host, std.Log.Null } { check_fights("protections from damage in pst")? } }
+
+test "T685 what damage does in BG1" { provide { std.sys.Host, std.Log.Null } { check_fights("what damage does in bg1")? } }
+test "T685 what damage does in BG2" { provide { std.sys.Host, std.Log.Null } { check_fights("what damage does in bg2")? } }
+test "T685 what damage does in BG2 EE" { provide { std.sys.Host, std.Log.Null } { check_fights("what damage does in bg2ee")? } }
+test "T685 what damage does in IWD2" { provide { std.sys.Host, std.Log.Null } { check_fights("what damage does in iwd2")? } }
+test "T685 what damage does in Planescape" { provide { std.sys.Host, std.Log.Null } { check_fights("what damage does in pst")? } }
+
+test "T684 more protections in BG2" { provide { std.sys.Host, std.Log.Null } { check_fights("more damage in bg2")? } }
+test "T684 more protections in BG2 EE" { provide { std.sys.Host, std.Log.Null } { check_fights("more damage in bg2ee")? } }
+test "T684 more protections in IWD2" { provide { std.sys.Host, std.Log.Null } { check_fights("more damage in iwd2")? } }
+test "T684 luck in fights in BG2" { provide { std.sys.Host, std.Log.Null } { check_fights("luck in fights in bg2")? } }
+test "T684 luck in fights in BG2 EE" { provide { std.sys.Host, std.Log.Null } { check_fights("luck in fights in bg2ee")? } }
+test "T684 luck in fights in IWD2" { provide { std.sys.Host, std.Log.Null } { check_fights("luck in fights in iwd2")? } }
+
+// known differences
+
+test "T625 damage lowers the morale (D910)" {
+    provide { std.sys.Host, std.Log.Null } {
+        // the line, the hit points that are left, and the morale of 10 less 2 or 4
+        let lines: [(u64, i32, i32); 7] = [(4, 25, 8), (5, 13, 6), (7, 10, 6), (10, 13, 6), (12, 13, 8), (14, 14, 8), (19, 10, 6)]
+        check_known("damage never lowers the morale (D910)", [
+            (line, "t[base 0:$left; now 0:$left;", "t[base 0:$left,252:$morale; now 0:$left,252:$morale;") for (line, left, morale) in lines
+        ])?
+    }
+}
+
+/// C++ divides by zero there, see "damage to somebody without hit points (D911)".
+test "T625 the morale of somebody without hit points stays (D911)" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { gemrb.res.Live(fight_files("bg2", "-")?), Creatures.Files, Struck } {
+            let world = fight_world()?
+            let fight = fight_with(mut world, "bg2", "a+600,900 t+620,900 t.0=5 t.1=0 t.252=10")?
+            assert step_result(mut world, fight, "damage:t:3:16:a")? == "3"
+            let t = world.actor(person_of(fight, "t")?).get()?
+            assert t.base[gemrb.ie.IE_HITPOINTS.to_u64()] == 2 && t.base[gemrb.ie.IE_MORALE.to_u64()] == 10
+        }
+    }
+}
+
+test "T625 a tortoise shell that breaks takes the damage (D912)" {
+    provide { std.sys.Host, std.Log.Null } {
+        // like other blows that do nothing, it leaves a picture
+        let nothing = "t[effects 432(0,0,0,0)v0p0t1d0r-s-c-; flags 450a00"
+        check_known("a tortoise shell that breaks exactly (D912)", [
+            (3, " = 12 | t[base 0:48; now 0:48; effects 432(0,0,0,0)v0p0t1d0r-s-c-; flags 450a00; stance 4; hitter #12; damage 12 10; pictures wmdag; triggers cc(12,0),20(#12,16)] draws 1",
+                " = 0 | $nothing; damage 0 10; pictures carot] draws 0"),
+            (3, "; markup [color=C5A59EFF]gwtiRfVKZApRzUZCTB - [/color][p][color=FF0000FF]$$H181[/color][/p]; sound H_PC_MM1 100 at 620,900,0", ""),
+            (8, " = 1 | t[base 0:59; now 0:59; effects 432(0,0,0,0)v0p0t1d0r-s-c-; flags 450a00; stance 4; damage 1 10; pictures carot; triggers cc(1,0),20(0,16)] draws 1",
+                " = 0 | $nothing; pictures carot] draws 0"),
+            (8, "; markup [color=C5A59EFF]gwtiRfVKZApRzUZCTB - [/color][p][color=FF0000FF]$$H113[/color][/p]; sound H_PC_MM2 100 at 620,900,0", ""),
+        ])?
+    }
+}
+
+/// The effect of the armor spell with so many points.
+priv fn armor_effect(points: i32) -> str { "0(4,0,$points,0)v0p0t1d0r-sspwi102c-" }
+
+test "T625 the armor spell of Planescape lasts until its points are used up (D913)" {
+    provide { std.sys.Host, std.Log.Null } {
+        let told = " | markup [color=C5A59EFF]HWnXUxxTLuUEJCtqNinWRwy - [/color][p][color=FF0000FF]$$H181[/color][/p]; sound HIT_02A 100 at 620,900,0"
+        let ended = "0(4,0,20,0)v0p0t11d0r-sspwi102c-"
+        // of two spells the one without points ends
+        let used_up = "0(4,0,0,0)v0p0t11d0r-sspwi102c-"
+        check_known("the armor spell ends with the first blow (D913)", [
+            (3, " = 10 | t[base 0:50; now 0:50; effects $ended; flags 450a00; stance 4; hitter #12; damage 10 100; pictures wmdag; triggers cc(10,0),20(#12,256)] draws 0$told",
+                " = 0 | t[effects ${armor_effect(10)}; flags 450a00; damage 0 100; pictures carot] draws 0"),
+            (5, " = 30 | t[base 0:30; now 0:30; effects $ended $ended; flags 450a00; stance 4; hitter #12; damage 30 100; pictures ruby32; triggers cc(30,0),20(#12,256)] draws 1$told",
+                " = 0 | t[effects $used_up ${armor_effect(10)}; flags 450a00; damage 0 100; pictures carot] draws 0"),
+        ])?
+        provide { gemrb.res.Live(fight_files("pst", "-")?), Creatures.Files, Struck } {
+            let ground = fight_world()?
+            // what is left of the damage meets the resistance of 50 percent, and with the points all effects of the spell end, also at exactly 0
+            for (damage, answer, left, is_on) in [(50i32, "15", 45u32, false), (24, "2", 58, false), (20, "0", 60, false), (19, "0", 60, true)] {
+                let world = ground.clone()
+                let spell = "t!ACVsDamageTypeModifier,4,0,20,0,0,0,-,spwi102 t!StrengthModifier,1,0,0,0,0,0,-,spwi102"
+                let fight = fight_with(mut world, "pst", "a+600,900 t+620,900 t.232=2 t.0=60 t.21=50 $spell")?
+                let got = step_result(mut world, fight, "damage:t:$damage:256:a")?
+                let t = world.actor(person_of(fight, "t")?).get()?
+                let now = t.base[gemrb.ie.IE_HITPOINTS.to_u64()]
+                let has_spell = t.effects.find_source(resource("spwi102")).is_some()
+                if got != answer || now != left || has_spell != is_on { std.test.fail_msg("damage $damage: answer $got, $now hit points, the spell is there: $has_spell") }
+            }
+        }
+    }
+}
+
+/// A healing goes through the spell and leaves its points. C++ ends the spell, as with each blow (Actor.cpp:7773).
+test "T625 the armor spell of Planescape does not stop a healing (D913)" {
+    provide { std.sys.Host, std.Log.Null } {
+        let ended = "effects 0(4,0,20,0)v0p0t11d0r-sspwi102c-; "
+        // the last case is a blow with exactly the points of the spell
+        let lines = gemrb.testkit.section_lines("known_differences_world.txt", "healing under the armor spell (D913)")?
+        let absorbed = "0 | t[effects 0(4,0,0,0)v0p0t11d0r-sspwi102c-; flags 450a00; damage 0 10; pictures carot] draws 0"
+        check_known("healing under the armor spell (D913)", [(6, ended.clone(), ""), (8, ended, ""), (10, halves(lines[9], " = ").1, absorbed)])?
+    }
+}
+
+test "T625 a bonus against a kind of damage that can be reduced (D914)" {
+    provide { std.sys.Host, std.Log.Null } {
+        check_known("a bonus against a kind of damage that can be reduced (D914)", [
+            (3, " = 10 | t[base 0:50; now 0:50;", " = 15 | t[base 0:45; now 0:45;"), (3, "damage 10 100", "damage 15 100"), (3, "cc(10,0)", "cc(15,0)"), (3, "$$H181", "$$H183"),
+            (5, " = 8 | t[base 0:52; now 0:52;", " = 13 | t[base 0:47; now 0:47;"), (5, "damage 8 100; pictures carot", "damage 13 100; pictures wmdag"),
+            (5, "cc(8,0)", "cc(13,0)"), (5, "$$H182", "$$H183"),
+        ])?
+    }
+}
+
+test "T625 damage to an innocent never gives reputation (D923)" {
+    provide { std.sys.Host, std.Log.Null } {
+        // it stays at the lowest, so there is no message
+        check_known("a loss of more reputation than there is (D923)", [
+            (3, "m[base 48:200,252:15; now 48:200,252:15;", "m[base 48:10,252:15; now 48:10,252:15;"), (3, " game[reputation 200]", ""), (3, "; markup [p][color=FF0000FF]$$H22: 19[/color][/p]", ""),
+            (9, "m[base 48:200; now 48:200]", "m[base 48:10; now 48:10]"), (9, " game[reputation 200]", ""), (9, "; markup [p][color=FF0000FF]$$H22: 19[/color][/p]", ""),
+        ])?
+    }
+}
+
+/// C++ ends the program there, see "the state of a shell without its effect (D925)".
+test "T625 the state of a shell without its effect (D925)" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { gemrb.res.Live(fight_files("iwd2", "-")?), Creatures.Files, Struck } {
+            let world = fight_world()?
+            let fight = fight_with(mut world, "iwd2", "a+600,900 t+620,900 t.0=60 t#58")?
+            assert step_result(mut world, fight, "damage:t:5:16:a")? == "5"
+            assert world.actor(person_of(fight, "t")?).get()?.base[gemrb.ie.IE_HITPOINTS.to_u64()] == 55
+            // nothing about a shell
+            assert ![m.text.clone() for m in messages_of(mut world)].contains(.Reference(17067))
+        }
+    }
+}
+
+/// The vectors have the texts without what is put into them.
+test "T685 who did how much of what is in the messages" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { gemrb.res.Live(fight_files("iwd2", "-")?), Creatures.Files, Struck } {
+            let ground = fight_world()?
+            // words, step, number of the text, whether the attacker speaks, amount, what was resisted. 120 is the text for piercing damage in dmginfo.2da
+            let cases: [(str, str, u32, bool, str, str); 5] = [
+                ("t.0=60", "damage:t:7:16:a", gemrb.ie.HCStrings.DamageDetail1, false, "7", ""),
+                ("t.0=60 t.23=3", "damage:t:7:16:a", gemrb.ie.HCStrings.DamageDetail1 + 1, false, "4", "3"),
+                ("t.0=60 a!DamageBonusModifier2,100,8", "damage:t:7:16:a", gemrb.ie.HCStrings.DamageDetail1 + 2, false, "14", "7"),
+                ("t.0=60", "damage:t:7:16:-", gemrb.ie.HCStrings.Damage1, false, "7", ""),
+                ("t.0=60 t.23=200", "damage:t:7:16:a", gemrb.ie.HCStrings.DamageImmunity, true, "", ""),
+            ]
+            for (words, step, text, attacker_speaks, amount, resisted) in cases {
+                let world = ground.clone()
+                let fight = fight_with(mut world, "iwd2", "a+600,900 t+620,900 $words")?
+                let (a, t) = (person_of(fight, "a")?, person_of(fight, "t")?)
+                let _ = step_result(mut world, fight, step)?
+                let messages = messages_of(mut world)
+                let told = [m.clone() for m in messages if m.text == .Constant(text)]
+                if told.len() != 1 { std.test.fail_msg("$words $step: the text $text came ${told.len()} times in ${messages.len()} messages") }
+                let message = told[0]
+                assert message.speaker == .Some(.Actor(if attacker_speaks { a } else { t }))
+                assert token_of(message, "TYPE") == .Some("120")
+                assert (token_of(message, "AMOUNT") ?? "") == amount
+                assert (token_of(message, "RESISTED") ?? "") == resisted
+                assert (token_of(message, "DAMAGER") ?? "") == (if attacker_speaks || step.ends_with("-") { "" } else { "${a.id}" })
+                assert (token_of(message, "DAMAGEE") ?? "") == (if attacker_speaks { "${t.id}" } else { "" })
+            }
+        }
+    }
+}
+
+test "T684 what a tortoise shell absorbs is in the message" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { gemrb.res.Live(fight_files("iwd2", "-")?), Creatures.Files, Struck } {
+            let world = fight_world()?
+            let fight = fight_with(mut world, "iwd2", "a+600,900 t+620,900 t.0=60 t#58 t!TortoiseShell,12")?
+            for (step, amount) in [("damage:t:5:16:a", "5"), ("damage:t:20:16:a", "7")] {
+                let _ = step_result(mut world, fight, step)?
+                let told = [m.clone() for m in messages_of(mut world) if m.text == .Reference(17067)]
+                assert told.len() == 1
+                assert token_of(told[0], "AMOUNT") == .Some(amount.clone())
+                assert token_of(told[0], "DAMAGER") == .Some("${person_of(fight, "a")?.id}")
+            }
+        }
+    }
+}
+
+/// D928: C++ gives the text a number without a sign (Actor.cpp:4610).
+test "T625 a healing has its sign in the message (D928)" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { gemrb.res.Live(fight_files("bg2", "-")?), Creatures.Files, Struck } {
+            let world = fight_world()?
+            let fight = fight_with(mut world, "bg2", "a+600,900 t+620,900 t.0=30 t.1=60")?
+            let _ = step_result(mut world, fight, "damage:t:-5:16:a")?
+            let told = [m.clone() for m in messages_of(mut world) if token_of(m, "AMOUNT").is_some()]
+            assert told.len() == 1 && token_of(told[0], "AMOUNT") == .Some("-5")
+        }
+    }
+}
+
+/// What a member tells about a weapon without effect: when he hits (Actor.cpp:9719), and when all of the damage is resisted (7835).
+priv fn ineffective(step: str, feedback: u32) -> (Vec<Message>, ScriptableRef) needs { std.sys.Fs, std.Log, std.test.Asserts } fails {
+    std.sys.IoError, NotFound, AreaError
+} {
+    provide { gemrb.res.Live(fight_files("bg2", "-")?), Creatures.Files, Struck } {
+        let world = fight_world()?
+        let words = "m+600,900,p t+620,900 m@w0:wsword/w0 t.${gemrb.ie.IE_RESISTFIRE}=100 t!Protection:Weapons,3,0 :Feedback=$feedback"
+        let fight = fight_with(mut world, "bg2", words)?
+        let _ = step_result(mut world, fight, step)?
+        ([m.clone() for m in messages_of(mut world) if m.over_head.is_some()], .Actor(person_of(fight, "m")?))
+    }
+}
+
+test "T684 a weapon without effect is told over the head of the attacker" {
+    provide { std.sys.Host, std.Log.Null } {
+        for step in ["hits:m:t:10:0:0", "damage:t:8:8:m"] {
+            let (told, who) = ineffective(step, 0xFFFFFFFF)?
+            assert told.len() == 1
+            assert told[0].text == .Constant(gemrb.ie.HCStrings.WeaponIneffective) && told[0].over_head == .Some(who)
+            // FT_COMBAT is off
+            assert ineffective(step, 0xFFFFFFFF & ~FT_COMBAT)?.0.is_empty()
+        }
+    }
+}
+
+/// C++ calls DisplayStringOrVerbalConstant on the attacker in both places.
+test "T684 the attacker says that his weapon has no effect" {
+    provide { std.sys.Host, std.Log.Null } {
+        for step in ["hits:m:t:10:0:0", "damage:t:8:8:m"] {
+            let (told, who) = ineffective(step, 0xFFFFFFFF)?
+            if told.len() != 1 || told[0].speaker != .Some(who) { std.test.fail_msg("$step: the speaker is not the attacker") }
+        }
+    }
+}

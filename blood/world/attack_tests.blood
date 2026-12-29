@@ -1,0 +1,219 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace gemrb.world
+
+/// Rounds of WorldVectors.h.
+priv fn rounds_of(game: str, seed: u64) -> Vec<str> needs {
+    Creatures, Notes, Effects, GuiRules, std.Log, gemrb.res.Resources, std.test.Asserts
+} fails { AreaError, NotFound } {
+    let world = fight_world()?
+    let index = world.find_area(world.game.current.get()?).get()?
+    world.control.options.insert("Attack", 1)
+    let inputs = gemrb.testkit.Inputs.new(seed)
+    world.rng = gemrb.rng.Rng.new(seed)
+    let lines: Vec<str> = []
+    let (state, ethereal) = (gemrb.ie.IE_STATE_ID.to_u64(), gemrb.ie.IE_ETHEREALNESS.to_u64())
+    for n in 0u32..60 {
+        let (id, target) = make_pair(mut world, mut inputs, mut lines, game, n)?
+        put_stats(mut world, target, [(gemrb.ie.IE_STATE_ID, 0), (gemrb.ie.IE_ETHEREALNESS, 0)])
+        assert world.actor(target).get()?.modified[state] == 0 && world.actor(target).get()?.modified[ethereal] == 0
+        let _ = world.modify_actor(id) { mut a =>
+            a.base[state] &= gemrb.ie.STATE_INVISIBLE
+            a.modified[state] &= gemrb.ie.STATE_INVISIBLE
+            a.core.last.target = target.id
+        }
+        for tick in 0u32..(10 * world.rules.time.attack_round_size) {
+            world.game.time += 1
+            let time = world.game.time
+            let before = world.rng.clone()
+            // D834, D918 and D919
+            let undone = undo_backstab(mut world, id, target, game)?
+            world.perform_attack(id, time)
+            end_undone(mut world, target, undone)
+            let waiting = [with_its_file(world, pro, true) for pro in world.areas[index].projectiles]
+            world.areas[index].projectiles = []
+            if world.actor(id).get()?.attack_projectile is .Some(pro) { waiting.push(with_its_file(world, pro, false)) }
+            let _ = world.modify_actor(id) { mut a => a.attack_projectile = .None }
+            let text = ""
+            for pro in waiting { text.push(" pro ${res_text(pro.name)} to ${number_or_dash(pro.target)} shake ${pro.shake} ${effects_text(pro.effects)}") }
+            let drawn = draws(mut before, world.rng)
+            let events = fight_events_text(mut world)
+            let (a, t) = (world.actor(id).get()?, world.actor(target).get()?)
+            let triggers = core_triggers_text(t.core)
+            if drawn != 0 || !events.is_empty() || !text.is_empty() {
+                let stances = "${a.motion.stance} ${t.motion.stance}"
+                let left = "left ${a.attacks_left} next ${a.timers.next_attack}"
+                lines.push("$n $tick $left $stances ${signed(t.base[gemrb.ie.IE_HITPOINTS.to_u64()])} $triggers$text draws $drawn$events")
+            }
+            let _ = world.modify_actor(target) { mut one => one.core.triggers = [] }
+        }
+        let _ = world.remove_actor(id)
+        let _ = world.remove_actor(target)
+    }
+    lines
+}
+
+priv fn check_rounds(game: str, seed: u64) needs { std.sys.Fs, std.Log, std.test.Asserts } fails { std.sys.IoError, std.Malformed, NotFound, AreaError } {
+    provide { gemrb.res.Live(game_files(game, PROCESS_FILES)?), Creatures.Files, Struck } {
+        check_lines(rounds_of(game, seed)?, 100, "rounds in $game")?
+    }
+}
+
+test "T602 rounds in BG1" { provide { std.sys.Host, std.Log.Null } { check_rounds("bg1", 6024)? } }
+test "T602 rounds in BG2" { provide { std.sys.Host, std.Log.Null } { check_rounds("bg2", 6020)? } }
+test "T602 rounds in Heart of Winter" { provide { std.sys.Host, std.Log.Null } { check_rounds("how", 6021)? } }
+test "T602 rounds in IWD2" { provide { std.sys.Host, std.Log.Null } { check_rounds("iwd2", 6022)? } }
+test "T602 rounds in Planescape" { provide { std.sys.Host, std.Log.Null } { check_rounds("pst", 6023)? } }
+
+test "T681 attacks with special results in BG1" { provide { std.sys.Host, std.Log.Null } { check_fights("special attacks in bg1")? } }
+test "T681 attacks with special results in BG2" { provide { std.sys.Host, std.Log.Null } { check_fights("special attacks in bg2")? } }
+test "T681 attacks with special results in Heart of Winter" { provide { std.sys.Host, std.Log.Null } { check_fights("special attacks in how")? } }
+test "T681 attacks with special results in IWD2" { provide { std.sys.Host, std.Log.Null } { check_fights("special attacks in iwd2")? } }
+test "T681 attacks with special results in Planescape" { provide { std.sys.Host, std.Log.Null } { check_fights("special attacks in pst")? } }
+test "T681 rounds, half attacks and charges in BG1" { provide { std.sys.Host, std.Log.Null } { check_fights("more special attacks in bg1")? } }
+test "T681 rounds, half attacks and charges in BG2" { provide { std.sys.Host, std.Log.Null } { check_fights("more special attacks in bg2")? } }
+test "T681 rounds, half attacks and charges in IWD2" { provide { std.sys.Host, std.Log.Null } { check_fights("more special attacks in iwd2")? } }
+
+/// A fight with these words, ready for its first step.
+priv fn fight_with(mut world: World, game: str, words: str) -> Fight needs { Creatures, Notes, Effects, GuiRules, std.Log, gemrb.res.Resources, std.test.Asserts } fails { NotFound } {
+    let fight = Fight { game: game.clone(), people: Map.new() }
+    for word in words.split(" ") { take_word(mut world, mut fight, word)? }
+    let _ = fight_events_text(mut world)
+    for (_, id) in fight.people.entries() { let _ = world.modify_actor(id) { mut a => a.core.triggers = [] } }
+    world.rng = gemrb.rng.Rng.new(1)
+    fight
+}
+
+/// C++ ends the program there, see "attacks and deaths that end the program (D925)".
+test "T681 nobody attacks a target that is dead or cannot be seen (D925)" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { gemrb.res.Live(fight_files("bg2", "-")?), Creatures.Files, Struck } {
+            let ground = fight_world()?
+            // the state of the target, whether the attacker sees the invisible, and whether he attacks. The spell state 20 is a sanctuary
+            for (state, sees, attacks) in [("t.206=0", 0u32, true), ("t.206=2048", 0, false), ("t.206=16", 0, false), ("t.206=16", 1, true), ("t#20", 0, false), ("t#20", 1, true)] {
+                let world = ground.clone()
+                let fight = fight_with(mut world, "bg2", "a+600,900 t+620,900 a>12 t>4 a@w0:wsword/w0 $state a.81=$sees")?
+                let (id, target) = (person_of(fight, "a")?, person_of(fight, "t")?)
+                let stance = world.actor(id).get()?.motion.stance
+                let before = world.rng.clone()
+                let _ = step_result(mut world, fight, "attack:a:t")?
+                let a = world.actor(id).get()?
+                let has_drawn = draws(mut before, world.rng) != 0
+                let is_told = core_triggers_text(world.actor(target).get()?.core) != "-"
+                let what = "$state, sees $sees: left ${a.attacks_left}, drawn $has_drawn, told $is_told, stance ${a.motion.stance}"
+                if (a.attacks_left == 3) != attacks || has_drawn != attacks || is_told != attacks || (a.motion.stance != stance) != attacks { std.test.fail_msg(what) }
+                if attacks { assert !fight_events_text(mut world).is_empty() } else {
+                    assert a.attack_projectile.is_none() && fight_events_text(mut world) == ""
+                }
+            }
+        }
+    }
+}
+
+/// The vectors have the text of the roll. Whom somebody missed is only in the token.
+test "T681 the target of a miss is in the message" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { gemrb.res.Live(fight_files("bg2", "-")?), Creatures.Files, Struck } {
+            let world = fight_world()?
+            // 0x6500, a concealment of 101 of the attacker himself, so that each roll fails
+            let fight = fight_with(mut world, "bg2", "a+600,900 t+620,900 a>12 t>4 a@w0:wsword/w0 a.${gemrb.ie.IE_ETHEREALNESS}=25856")?
+            let _ = step_result(mut world, fight, "attack:a:t")?
+            let told = [m.clone() for m in messages_of(mut world) if m.text == .Constant(gemrb.ie.HCStrings.ConcealedMiss)]
+            assert told.len() == 1
+            assert told[0].speaker == .Some(.Actor(person_of(fight, "a")?))
+            assert token_of(told[0], "TARGETNAME") == .Some("${person_of(fight, "t")?.id}")
+        }
+    }
+}
+
+priv fn messages_of(mut world: World) -> Vec<Message> {
+    let messages: Vec<Message> = []
+    for event in world.take_events() { if event is .Message(message) { messages.push(message.clone()) } }
+    messages
+}
+
+/// Planescape writes them over the head of the attacker, where the vectors do not see them (Actor.cpp:7642 and 7684, DisplayMessage.cpp:378).
+test "T681 critical hits and misses over a head in Planescape" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { gemrb.res.Live(fight_files("pst", "-")?), Creatures.Files, Struck } {
+            let ground = fight_world()?
+            let start = "a+600,900 t+620,900 a>12 t>4 a@w0:wsword/w0"
+            let lucky = "a.${gemrb.ie.IE_HITBONUS}=50 a.${gemrb.ie.IE_CRITICALHITBONUS}=30"
+            for (words, text) in [(lucky, gemrb.ie.HCStrings.CriticalHit), ("a.${gemrb.ie.IE_LUCK}=-30", gemrb.ie.HCStrings.CriticalMiss)] {
+                for feedback in [0xFFFFFFFFu32, 0] {
+                    let world = ground.clone()
+                    let fight = fight_with(mut world, "pst", "$start $words :Feedback=$feedback")?
+                    let _ = step_result(mut world, fight, "attack:a:t")?
+                    let who: Option<ScriptableRef> = .Some(.Actor(person_of(fight, "a")?))
+                    let told = [m.clone() for m in messages_of(mut world) if m.over_head.is_some()]
+                    assert told.len() == (if feedback == 0 { 0u64 } else { 1 })
+                    for message in told { assert message.text == .Constant(text) && message.speaker == who && message.over_head == who }
+                }
+            }
+        }
+    }
+}
+
+/// RegisterFavorite (PCStatStruct.cpp:193): a weapon takes the place of a weaker one only with more uses, and the count stops at 65535 (lines 200 and 205).
+test "T681 the order of the favourite weapons" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { gemrb.res.Live(fight_files("bg2", "-")?), Creatures.Files, Struck } {
+            let ground = fight_world()?
+            // the uses of WTWOHAN and WSWORD before the attack with WSWORD, and what comes first and second after it
+            for (first, second, want) in [(3u16, 1u16, "wtwohan*3 wsword*2"), (3, 2, "wtwohan*3 wsword*3"), (3, 3, "wsword*4 wtwohan*3"), (65535, 65535, "wtwohan*65535 wsword*65535")] {
+                let world = ground.clone()
+                let fight = fight_with(mut world, "bg2", "a+600,900 t+620,900 a>12 t>4 a@w0:wsword/w0 a&3=0")?
+                let id = person_of(fight, "a")?
+                let _ = world.modify_actor(id) { mut a =>
+                    a.modify_personal() { mut p =>
+                        p.favourite_weapons = [Favourite { name: resource("wtwohan"), count: first }, Favourite { name: resource("wsword"), count: second }, Favourite {}, Favourite {}]
+                    }
+                }
+                let _ = step_result(mut world, fight, "attack:a:t")?
+                let .Some(personal) = world.actor(id).get()?.personal else { fail NotFound {} }
+                let got = std.text.join(["${res_text(personal.favourite_weapons[i].name).lower()}*${personal.favourite_weapons[i].count}" for i in 0u64..2], " ")
+                if got != want { std.test.fail_msg("$first and $second: got $got, C++ has $want") }
+            }
+        }
+    }
+}
+
+/// Actor.cpp:7415: the same time comes several times.
+test "T681 one attack in a tick" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { gemrb.res.Live(fight_files("bg2", "-")?), Creatures.Files, Struck } {
+            let world = fight_world()?
+            let fight = fight_with(mut world, "bg2", "a+600,900 t+620,900 a>12 t>4 a@w0:wsword/w0")?
+            let id = person_of(fight, "a")?
+            let _ = step_result(mut world, fight, "attack:a:t")?
+            assert world.actor(id).get()?.attacks_left == 3
+            // the next attack is due since long ago
+            let _ = world.modify_actor(id) { mut a => a.timers.next_attack = 1 }
+            let time = world.game.time
+            for (later, left) in [(0u32, 3i32), (1, 2)] {
+                world.perform_attack(id, time + later)
+                assert world.actor(id).get()?.attacks_left == left
+            }
+        }
+    }
+}
+
+/// GetProjectileByIndex (ProjectileServer.cpp:113). WSWORD has the number 78.
+test "T681 a projectile with a number that is too high is the first one" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { gemrb.res.Live(fight_files("bg2", "-")?), Creatures.Files, Struck } {
+            let ground = fight_world()?
+            for (highest, name) in [(77u32, "first"), (78, "last")] {
+                let world = ground.clone()
+                world.rules.projectile_names = Map.new()
+                world.rules.projectile_names.insert(0, resource("first"))
+                world.rules.projectile_names.insert(highest, resource("last"))
+                let fight = fight_with(mut world, "bg2", "a+600,900 t+620,900 a>12 t>4 a@w0:wsword/w0 a.${gemrb.ie.IE_HITBONUS}=50 a.${gemrb.ie.IE_CRITICALHITBONUS}=30")?
+                let got = step_line(mut world, fight, "attack:a:t", false)?
+                if !got.contains(" waits[$name ") { std.test.fail_msg("with $highest as the highest number: $got") }
+            }
+        }
+    }
+}

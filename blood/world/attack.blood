@@ -1,0 +1,506 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+/// Rounds of a fight: when somebody attacks, if he hits, and the projectile that takes the blow to its target.
+namespace gemrb.world
+
+@derive(Copy, Eq, Show)
+pub struct WeaponBlow { pub damage: i32, pub critical: bool }
+
+/// FT_TOHIT
+const FT_TOHIT: u32 = 1
+
+// AUTOPAUSE
+const AP_UNUSABLE: u32 = 0
+const AP_ATTACKED: u32 = 1
+const AP_HIT: u32 = 2
+const AP_WOUNDED: u32 = 3
+const AP_DEAD: u32 = 4
+const AP_NO_TARGET: u32 = 5
+const AP_END_OF_ROUND: u32 = 6
+
+// triggers
+const ATTACKED: u16 = 0x2
+const BECAME_VISIBLE: u16 = 0x33
+
+// verbal constants
+const FIRST_ATTACK_SOUND: u64 = 14
+const CRITICAL_HIT_SOUND: u64 = 65
+const CRITICAL_MISS_SOUND: u64 = 66
+/// Only the tables have it, for every attack.
+const ATTACK_SOUND: u64 = 99
+
+/// EQUIP_MELEE
+const ONLY_MELEE: u32 = 1
+
+/// CHG_DAY
+const GONE_FOR_THE_DAY: u16 = 3
+
+/// UI_CRITICAL
+const CRITICAL_BLOW: u16 = 4
+
+/// FX_TARGET_PRESET, and a spell of the Seven Eyes
+const PRESET_TARGET: u32 = 2
+const EYE_OF_THE_SWORD: str = "spin127"
+
+/// More dice than that are no damage.
+const TOO_MANY_DICE: u16 = 256
+
+/// Autopause: only for the kinds that the player wants.
+pub fn World.auto_pause(mut world: World, id: ActorId, reason: u32) needs { std.Log, gemrb.res.Resources } {
+    if to_bits(world.control.options.get_cloned("Auto Pause State") ?? 0) & (1u32 << reason) == 0 { return }
+    if world.is_in_cutscene() || world.control.dialog_flags & DF_FREEZE_SCRIPTS != 0 { return }
+    world.control.dialog_flags |= DF_FREEZE_SCRIPTS
+    world.report(.Pause(true))
+    world.report(.Message(Message { text: .Constant(gemrb.ie.HCStrings.ApUnusable + reason), color: world.rules.colors.get("RED"), speaker: .Some(.Actor(id)) }))
+    if (world.control.options.get_cloned("Auto Pause Center") ?? 0) == 0 { return }
+    let .Some(actor) = world.actor(id) else { return }
+    let is_ours = actor.stat(gemrb.ie.IE_EA) < gemrb.ie.EA_GOODCUTOFF
+    world.report(.Viewport(ViewportMove { goal: actor.core.position, center: true }))
+    if is_ours { let _ = world.select_actor(id, true, SELECT_REPLACE) }
+}
+
+pub fn World.attacked_by(mut world: World, id: ActorId, attacker: ActorId) needs { std.Log, gemrb.res.Resources } {
+    world.add_trigger(.Actor(id), TriggerEntry { id: ATTACKED, parameter1: attacker.id })
+    let .Some(actor) = world.actor(id) else { return }
+    let .Some(other) = world.actor(attacker) else { return }
+    let is_remembered = other.stat(gemrb.ie.IE_EA) != gemrb.ie.EA_PC && actor.stat(gemrb.ie.IE_EA) != gemrb.ie.EA_PC
+    let in_party = actor.party_slot != 0
+    if is_remembered { let _ = world.modify_actor(id) { mut a => a.core.last.attacker = attacker.id } }
+    if in_party { world.auto_pause(id, AP_ATTACKED) }
+}
+
+/// StopAttack: the target is gone.
+pub fn World.stop_attack(mut world: World, id: ActorId) needs { std.Log, gemrb.res.Resources } {
+    world.set_stance(id, READY)
+    let in_party = false
+    let _ = world.modify_actor(id) { mut a =>
+        a.timers.last_attack = 0
+        a.second_round = false
+        in_party = a.party_slot != 0
+    }
+    if in_party { world.auto_pause(id, AP_NO_TARGET) }
+}
+
+/// InitRound: half an attack counts in every second round.
+pub fn World.init_round(mut world: World, id: ActorId, time: u32) needs { std.Log, gemrb.res.Resources } {
+    let _ = world.modify_actor(id) { mut a =>
+        a.second_round = !a.second_round
+        a.attacks_left = 0
+        a.attacks_per_round = 0
+        a.timers.next_attack = 0
+        a.timers.last_attack = 0
+    }
+    let halves = world.number_of_attacks(id)
+    let is_ending = false
+    let _ = world.modify_actor(id) { mut a =>
+        let count = (if a.second_round { halves + 1 } else { halves }) >> 1
+        // rats have none at all
+        if count < 1 && a.base[gemrb.ie.IE_NUMBEROFATTACKS.to_u64()] != 0 { count = 1 }
+        a.attacks_left = count
+        a.attacks_per_round = count
+        a.timers.round_start = time
+        is_ending = count != 0 && a.party_slot != 0
+    }
+    if is_ending { world.auto_pause(id, AP_END_OF_ROUND) }
+}
+
+/// ResetState: an attacker shows himself.
+// shortcut: the picture of the sanctuary stays for a tick (pcf_sanctuary), until stage 12 has overlays
+pub fn World.reset_state(mut world: World, id: ActorId) needs { std.Log, gemrb.res.Resources, Effects } {
+    let state = gemrb.ie.IE_STATE_ID
+    let invisible = world.rules.invisible_state()
+    let .Some(actor) = world.actor(id) else { return }
+    if actor.stat(state) & invisible != 0 {
+        world.cause(id, id, "ForceVisible")
+        let is_visible = if world.actor(id) is .Some(now) { now.stat(state) & invisible == 0 } else { false }
+        if is_visible { world.add_trigger(.Actor(id), TriggerEntry { id: BECAME_VISIBLE }) }
+    }
+    // who was seen is less invisible from now on
+    if world.rules.opcode("State:Invisible") is .Some(opcode) {
+        let _ = world.modify_actor(id) { mut a =>
+            if a.stat(state) & gemrb.ie.STATE_INVIS2 != 0 {
+                for one in mut a.effects.effects { if one.effect.opcode == opcode && one.effect.parameter2 == 1 { one.effect.parameter2 = 2 } }
+            }
+        }
+    }
+    world.cause(id, id, "Cure:Sanctuary")
+    let _ = world.modify_actor(id) { mut a => a.modal.kind = .None }
+    world.delay_comment(id)
+}
+
+/// RegisterFavorite. The order of C++, which keeps the most used one in front.
+priv fn count_favourite(mut favourites: [Favourite; 4], name: gemrb.strings.ResRef) {
+    let (place, least) = (0u64, favourites[0].count)
+    for i in 0u64..4 {
+        if favourites[i].name == name {
+            if favourites[i].count == std.u16.MAX { return }
+            favourites[i].count += 1
+            if favourites[i].count > least {
+                let other = favourites[place]
+                favourites[place] = favourites[i]
+                favourites[i] = other
+            }
+            return
+        }
+        if favourites[i].count < least { place = i }
+    }
+    favourites[3] = Favourite { name, count: 1 }
+}
+
+priv fn World.play_swing(mut world: World, name: gemrb.strings.ResRef, place: gemrb.geom.Point) {
+    world.report(.Sound(Sound { name, preset: .Spatial, channel: "SWINGS", place: .Some(place) }))
+}
+
+/// PlaySwingSound
+priv fn World.play_swing_sounds(mut world: World, id: ActorId, item_type: u32) needs { std.Log, gemrb.res.Resources } {
+    let .Some(actor) = world.actor(id) else { return }
+    let (stance, place) = (actor.motion.stance, actor.core.position)
+    // not with each blow of a member
+    let speaks = actor.party_slot == 0 || actor.attacks_left == actor.attacks_per_round
+    let common = world.creature_sound(id, ATTACK_SOUND)
+    if common is .Some(name) { world.play_swing(name, place) }
+    let line: Option<u64> = match stance {
+        SLASHING => .Some(0),
+        BACKSLASHING => .Some(1),
+        JABBING => .Some(2),
+        SHOOTING => .Some(3),
+        _ => .None,
+    }
+    if line is .Some(number) {
+        // the sound of the table is for those without a line (D922)
+        if !speaks || !world.speak(id, FIRST_ATTACK_SOUND + number, 1) {
+            let own = world.creature_sound(id, FIRST_ATTACK_SOUND + number)
+            if own != common { if own is .Some(name) { world.play_swing(name, place) } }
+        }
+    }
+    let count = world.tables.swing_count(item_type)
+    if count == -2 {
+        // as in C++ the first sound comes again
+        if common is .Some(name) { world.play_swing(name, place) }
+        return
+    }
+    let choice = world.roll_die(count) + 1
+    if world.tables.item_sound(item_type, "", to_bits(choice).to_u64()) is .Some(name) { world.play_swing(name, place) }
+}
+
+/// IsCriticalEffectEligible: the effect is about this weapon.
+priv fn World.is_about_weapon(world: World, id: ActorId, weapon: WeaponInfo, effect: gemrb.formats.Effect) -> bool needs { gemrb.res.Resources } {
+    if effect.parameter2 == 1 && effect.source_name != world.weapon_name(id, weapon) { return false }
+    let .Some(file) = world.weapon_file(id, weapon) else { return false }
+    if effect.parameter3 != 0 && effect.parameter3 != file.kind.to_u32() { return false }
+    let .Some(ability) = world.ability_of(id, weapon) else { return false }
+    match effect.is_variable {
+        1 => ability.kind == MELEE_ABILITY,
+        2 => ability.kind == BOW_ABILITY || ability.kind == PROJECTILE_ABILITY,
+        3 => ability.kind == MAGIC_ABILITY,
+        _ => true,
+    }
+}
+
+/// The effect with this name if it is about the weapon.
+priv fn World.weapon_effect(world: World, id: ActorId, weapon: WeaponInfo, name: str) -> Option<gemrb.formats.Effect> needs { gemrb.res.Resources } {
+    let .Some(opcode) = world.rules.opcode(name) else { return .None }
+    let .Some(actor) = world.actor(id) else { return .None }
+    let .Some(i) = actor.effects.find_opcode(opcode) else { return .None }
+    let effect = actor.effects.effects[i].effect.clone()
+    if world.is_about_weapon(id, weapon, effect) { .Some(effect) } else { .None }
+}
+
+/// ApplyCriticalEffect
+priv fn World.cast_on_critical(mut world: World, id: ActorId, target: ActorId, weapon: WeaponInfo, hits: bool) needs { gemrb.res.Resources, Effects } {
+    let name = if hits { "CastSpellOnCriticalHit" } else { "CastSpellOnCriticalMiss" }
+    let .Some(effect) = world.weapon_effect(id, weapon, name) else { return }
+    let .Some(actor) = world.actor(id) else { return }
+    let level = signed_of(world.xp_level(actor, false))
+    Effects.apply_spell(mut world, effect.resource, target, id, level)
+}
+
+priv fn World.has_effect(world: World, id: ActorId, name: str, parameter2: u32) -> bool {
+    let .Some(opcode) = world.rules.opcode(name) else { return false }
+    if world.actor(id) is .Some(actor) { actor.effects.find_parameter2(opcode, parameter2).is_some() } else { false }
+}
+
+fn World.end_effects(mut world: World, id: ActorId, name: str) {
+    if world.rules.opcode(name) is .Some(opcode) { let _ = world.modify_actor(id) { mut a => a.effects.remove_opcode(opcode) } }
+}
+
+/// GetWeaponRange, in feet.
+priv fn World.weapon_range(world: World, id: ActorId, weapon: WeaponInfo) -> u32 { std.num.min(weapon.range, world.visual_range(.Actor(id))) }
+
+/// PerformAttack: called each tick while somebody attacks.
+@overflow(wrap)
+pub fn World.perform_attack(mut world: World, id: ActorId, time: u32) needs { std.Log, gemrb.res.Resources, Effects, GuiRules } {
+    let .Some(before) = world.actor(id) else { return }
+    if before.stat(gemrb.ie.IE_AVATARREMOVAL) != 0 { return }
+    let in_party = before.party_slot != 0
+    let start = before.timers.round_start
+    if in_party { world.game.party_attack = true }
+    if start == 0 || time - start > world.rules.time.attack_round_size { world.init_round(id, time) }
+
+    let .Some(ready) = world.actor(id) else { return }
+    let (count, all, next) = (ready.attacks_left, ready.attacks_per_round, ready.timers.next_attack)
+    if count == 0 || (all != 0 && (next > time || time == ready.timers.last_attack)) {
+        let _ = world.modify_actor(id) { mut a => a.timers.last_attack = time }
+        return
+    }
+    if all == 0 || ready.core.flags & IF_STOPATTACK != 0 || ready.core.last.target == 0 { return }
+    let target = ActorId { id: ready.core.last.target }
+    let is_berserk = ready.stat(gemrb.ie.IE_STATE_ID) & gemrb.ie.STATE_BERSERK != 0
+    let .Some(other) = world.actor(target) else { return }
+    if ready.core.area.is_none() || other.core.area != ready.core.area { return }
+    let is_dead = other.safe_stat(gemrb.ie.IE_STATE_ID) & signed_of(gemrb.ie.STATE_DEAD) != 0
+    if !in_party && other.is_with_party() { world.game.party_attack = true }
+    // C++ ends the program there (D925)
+    if is_dead || world.is_invisible_to(target, .Some(id), 5) { return }
+    world.attacked_by(target, id)
+
+    let is_iwd2 = world.rules.has(gemrb.ie.GFFlags.RULES_3ED)
+    // the main hand comes first, and in IWD2 the other one has only the last attack
+    let left = if is_iwd2 { count == 1 && world.is_dual_wielding(id) } else { (all - count) & 1 != 0 }
+    let _ = world.modify_actor(id) { mut a =>
+        if is_berserk { a.base[gemrb.ie.IE_CHECKFORBERSERK.to_u64()] = 3 }
+        a.used_left_hand = left && a.weapons[1].ability.is_some()
+        left = a.used_left_hand
+    }
+    let .Some(details) = world.combat_details(id, left, .Some(target)) else { return }
+    let .Some(armed) = world.actor(id) else { return }
+    let weapon = armed.weapons[if left { 1u64 } else { 0 }]
+    let .Some(ability) = world.ability_of(id, weapon) else { return }
+    let name = world.weapon_name(id, weapon)
+    let _ = world.modify_actor(id) { mut a => a.modify_personal() { mut p => count_favourite(mut p.favourite_weapons, name) } }
+
+    if next == 0 {
+        // the initiative of the round
+        let speed = std.num.max(ability.speed.to_i32() + details.speed, 0)
+        let factor = std.num.clamp(speed + world.lucky_roll(id, 1, 6, -4, LR_NEGATIVE), 0, 10)
+        next = world.rules.time.attack_round_size * to_bits(factor) / to_bits(all * 10) + time
+        let _ = world.modify_actor(id) { mut a => a.timers.next_attack = next }
+        if next > time { return }
+    }
+    if !world.is_within_range(id, target, world.weapon_range(id, weapon)) { return }
+
+    let stance = if world.actor(id) is .Some(a) { a.figure.attack_stance } else { return }
+    world.set_stance(id, stance)
+    world.play_swing_sounds(id, weapon.item_type)
+    let step = world.rules.time.round_size / to_bits(all)
+    let _ = world.modify_actor(id) { mut a =>
+        a.attacks_left = count - 1
+        a.timers.next_attack = next + step
+        a.timers.last_attack = time
+    }
+    // illusions cannot hit
+    if !world.has_effect(id, "PuppetMarker", 1) && !world.has_effect(id, "PuppetMarker", 2) { world.swing(id, target, weapon, ability, details) }
+    world.reset_state(id)
+}
+
+/// The part of PerformAttack that decides what the blow does.
+@overflow(wrap)
+priv fn World.swing(
+    mut world: World, id: ActorId, target: ActorId, weapon: WeaponInfo, ability: gemrb.formats.ItemAbility, details: CombatDetails,
+) needs { std.Log, gemrb.res.Resources, Effects, GuiRules } {
+    let is_iwd2 = world.rules.has(gemrb.ie.GFFlags.RULES_3ED)
+    let is_reversed = world.rules.has(gemrb.ie.GFFlags.REVERSE_TOHIT)
+    let is_ranged = weapon.flags & HAND_RANGED != 0
+    let sides = world.tables.misc_rule("ATTACK_ROLL_DICE_SIDES")
+    let special_count = world.tables.vb_data("SPECIAL_COUNT")
+    let .Some(actor) = world.actor(id) else { return }
+    let .Some(other) = world.actor(target) else { return }
+    let (in_party, left, has_feat) = (actor.party_slot != 0, actor.used_left_hand, actor.has_feat(gemrb.ie.Feat.BlindFight.to_u32()))
+    let critical_bonus = signed_of(actor.stat(gemrb.ie.IE_CRITICALHITBONUS))
+    let has_no_criticals = actor.stat(gemrb.ie.IE_SPECFLAGS) & gemrb.ie.SPECF_CRITIMMUNITY != 0
+    let concealment = (signed_of(actor.stat(gemrb.ie.IE_ETHEREALNESS)) >> 8) + signed_of(other.stat(gemrb.ie.IE_ETHEREALNESS) & 0x64)
+    let is_large = other.stat(gemrb.ie.IE_MC_FLAGS) & gemrb.ie.MC_LARGE_CREATURE != 0
+    let is_invulnerable = other.stat(gemrb.ie.IE_MC_FLAGS) & gemrb.ie.MC_INVULNERABLE != 0
+    let is_helpless = world.is_immobile(other) || other.stat(gemrb.ie.IE_STATE_ID) & gemrb.ie.STATE_SLEEP != 0
+    let has_eye = other.stat(gemrb.ie.IE_EXTSTATE_ID) & gemrb.ie.EXTSTATE_EYE_SWORD != 0
+    let was_smiting = actor.has_spell_state(gemrb.ie.SS_SMITEEVIL)
+
+    // it lasts for one attack
+    if was_smiting { world.end_effects(id, "SmiteEvil") }
+    if concealment != 0 && world.lucky_roll(id, 1, 100) < concealment && (!has_feat || world.lucky_roll(id, 1, 100) < concealment) {
+        if world.control.feedback & FT_COMBAT != 0 {
+            world.report(.Message(Message {
+                text: .Constant(gemrb.ie.HCStrings.ConcealedMiss), color: world.rules.colors.get("WHITE"), speaker: .Some(.Actor(id)),
+                tokens: [Token { name: "TARGETNAME", value: "${target.id}" }],
+            }))
+        }
+        return
+    }
+
+    let roll = world.lucky_roll(id, 1, sides, 0, LR_CRITICAL)
+    let is_critical = roll + critical_bonus + details.critical >= sides
+    // IWD2 rolls again for critical hits
+    if is_iwd2 { is_critical = world.lucky_roll(id, 1, sides, 0, LR_CRITICAL) >= weapon.critical_range - critical_bonus && !has_no_criticals }
+
+    let damage: i32 = 0
+    if ability.dice_thrown < TOO_MANY_DICE {
+        damage = if !is_iwd2 && ability.alt_dice_sides != 0 && is_large {
+            let bonus = details.damage - ability.damage_bonus.to_i32() + ability.alt_damage_bonus.to_i32()
+            world.lucky_roll(id, ability.alt_dice_thrown.to_i32(), ability.alt_dice_sides.to_i32(), bonus, LR_DAMAGELUCK)
+        } else {
+            world.lucky_roll(id, ability.dice_thrown.to_i32(), ability.dice_sides.to_i32(), details.damage, LR_DAMAGELUCK)
+        }
+        damage = std.num.max(damage, 1)
+    }
+
+    let defense = world.defense(target, ability.damage_type.to_u32(), weapon.flags, .Some(id))
+    let bonus = if is_reversed { defense } else { details.to_hit }
+    let hits = is_critical || is_helpless || (roll != 1 && roll + bonus > (if is_reversed { details.to_hit } else { defense }))
+    if has_eye {
+        world.end_effects(target, "EyeOfTheSword")
+        let _ = world.modify_actor(target) { mut a => a.spellbook.forget(gemrb.strings.ResRef.new(EYE_OF_THE_SWORD), false) }
+        world.change_base_bits(target, gemrb.ie.IE_EXTSTATE_ID, gemrb.ie.EXTSTATE_EYE_SWORD, false)
+        hits = false
+        // no critical miss
+        roll = 2
+    }
+
+    let in_dialog = world.control.dialog_flags & DF_IN_DIALOG != 0
+    if world.control.feedback & FT_TOHIT != 0 && !in_dialog {
+        let result = if hits { gemrb.ie.HCStrings.Hit } else { gemrb.ie.HCStrings.Miss }
+        world.report(.Message(Message {
+            text: .Constant(if left { gemrb.ie.HCStrings.AttackRollLeft } else { gemrb.ie.HCStrings.AttackRoll }), color: world.rules.colors.get("WHITE"),
+            speaker: .Some(.Actor(id)),
+            tokens: [Token { name: "ROLL", value: "$roll" }, Token { name: "BONUS", value: "$bonus" }, Token { name: "RESULT", value: "$result" }],
+        }))
+    }
+
+    let threshold: i32 = 1
+    if world.weapon_effect(id, weapon, "CriticalMissModifier") is .Some(effect) { threshold += signed_of(effect.parameter1) }
+    if roll <= threshold {
+        if !in_dialog {
+            world.tell_about(.Actor(id), id, gemrb.ie.HCStrings.CriticalMiss, FT_COMBAT, "WHITE")
+            let _ = world.speak(id, CRITICAL_MISS_SOUND, 1)
+        }
+        world.cast_on_critical(id, target, weapon, false)
+        if is_ranged { let _ = world.use_weapon_on(id, target, left, .None) } else if in_party && world.rules.has(gemrb.ie.GFFlags.BREAKABLE_WEAPONS) {
+            if weapon.flags & HAND_BREAKABLE != 0 && world.draw(1, 10) == 1 {
+                world.break_item(id, weapon.slot.to_u64())
+                let _ = world.equip_best_weapon(id, ONLY_MELEE)
+            }
+        }
+        return
+    }
+    if !hits {
+        // the arrow flies anyway
+        if is_ranged { let _ = world.use_weapon_on(id, target, left, .None) }
+        return
+    }
+
+    let (done, critical) = world.modify_weapon_damage(id, target, weapon, damage, is_critical)
+    if is_iwd2 && is_invulnerable { done = 0 }
+    if critical {
+        if !in_dialog {
+            world.tell_about(.Actor(id), id, gemrb.ie.HCStrings.CriticalHit, FT_COMBAT, "WHITE")
+            let _ = world.speak(id, CRITICAL_HIT_SOUND, special_count)
+        }
+        world.cast_on_critical(id, target, weapon, true)
+    }
+    let _ = world.use_weapon_on(id, target, left, .Some(WeaponBlow { damage: done, critical }))
+}
+
+/// GetProjectileByIndex. A number that is too high takes the first one.
+priv fn Rules.projectile_name(rules: Rules, number: u32) -> gemrb.strings.ResRef {
+    let highest: u32 = 0
+    for key in rules.projectile_names.keys() { highest = std.num.max(highest, key) }
+    rules.projectile_names.get_cloned(if number > highest { 0 } else { number }) ?? gemrb.strings.ResRef.new("")
+}
+
+/// GetEffect: none if the file is missing or broken.
+priv fn effect_from_file(name: gemrb.strings.ResRef, power: u32) -> Option<LiveEffect> needs { std.Log, gemrb.res.Resources } {
+    if name.is_empty() { return .None }
+    let found = gemrb.res.Resources.find(name_of(name), gemrb.res.ResType.Eff.format(), false)
+    let .Some(file) = move found else { return .None }
+    defer gemrb.res.Resource.close(move file)
+    if (try gemrb.formats.read_effect(file.reader())) is .Ok(effect) {
+        let own = effect.clone()
+        // -1 leaves the one of the file
+        if power != std.u32.MAX { own.power = std.num.max(power, 1) }
+        own.position = gemrb.geom.Point.new(-1, -1)
+        own.target = PRESET_TARGET
+        return .Some(LiveEffect { effect: own })
+    }
+    gemrb.log.error("World", "Cannot decode the effect ${name_of(name)}")
+    .None
+}
+
+/// GetCriticalType: the picture for the critical hits of this person in PST.
+priv fn World.critical_kind(mut world: World, id: ActorId) -> u16 needs { std.Log, gemrb.res.Resources } {
+    let .Some(actor) = world.actor(id) else { return 0 }
+    let person = base_of(actor, gemrb.ie.IE_SPECIFIC.to_u64())
+    if world.tables.load("crits", true) is .Some(table) { (table.uint(person.to_u64(), 1) & 0xffff).to_u16() } else { 0 }
+}
+
+/// The part of UseItem for a weapon that somebody attacks with: false if there is no projectile. Without a blow it is a miss, whose projectile flies at once.
+// shortcut: magical devices never fail (TryUsingMagicDevice), until stage 8 has the skill
+pub fn World.use_weapon_on(mut world: World, id: ActorId, target: ActorId, left: bool, blow: Option<WeaponBlow>) -> bool needs {
+    std.Log, gemrb.res.Resources, Effects, GuiRules
+} {
+    let .Some(actor) = world.actor(id) else { return false }
+    let .Some(other) = world.actor(target) else { return false }
+    if world.is_immobile(actor) { return false }
+    let weapon = actor.weapons[if left { 1u64 } else { 0 }]
+    let is_ranged = weapon.flags & HAND_RANGED != 0
+    let which: i32 = if is_ranged { -2 } else { -1 }
+    let (from, to, area) = (actor.core.position, other.core.position, actor.core.area)
+    let own_name = gemrb.strings.ResRef.from_bytes(actor.core.name.to_bytes())
+    let someone_of_us = actor.party_slot != 0 || other.party_slot != 0
+    // fists of a monk
+    let is_monk = actor.inventory.equipped == NO_EQUIPPED && world.class_level(actor, IS_MONK) != 0
+    let slot = weapon.slot.to_u64()
+    let .Some(entry) = world.carried(id, slot) else { return false }
+    let (name, usages) = (entry.item.name, entry.item.usages.clone())
+    let .Some(file) = world.load_item(name) else {
+        gemrb.log.warning("Actor", "Invalid quick slot item: ${name_of(name)}!")
+        return false
+    }
+    if file.use_charge(mut usages, which, false) == GONE_FOR_THE_DAY { return false }
+
+    let effects = EffectList {}
+    let number = file.ability_number(which)
+    let made = item_projectile(file, which)
+    if blow.is_some() {
+        let .Some(_) = number else { return false }
+        effects = world.item_effects(id, name, file, number, weapon.slot, (made ?? ItemProjectile {}).number, to)
+    }
+    world.charge_item(id, slot, which, false, true)
+    world.delay_comment(id)
+    let .Some(shape) = made else { return false }
+
+    let level = world.tables.misc_rule("ITEM_CASTERLEVEL")
+    let projectile = Projectile {
+        name: world.rules.projectile_name(shape.number), kind: shape.number.to_u16(), form: shape.form.to_i32(), range: shape.range, caster: id.id, level,
+    }
+    let .Some(hit) = blow else {
+        world.face(id, to)
+        projectile.target = target.id
+        projectile.area = area
+        projectile.origin = from
+        projectile.position = from
+        projectile.destination = from
+        if area is .Some(place) { if world.find_area(place) is .Some(index) { world.areas[index].projectiles.push(projectile) } }
+        return true
+    }
+
+    if number is .Some(i) && world.rules.opcode("Damage") is .Some(opcode) {
+        let kind = world.damage_kind_of(id, file.abilities[i].damage_type.to_u32())
+        let is_variable = if world.rules.has(gemrb.ie.GFFlags.PST_STATE_FLAGS) { world.critical_kind(id) } else if hit.critical { CRITICAL_BLOW } else { 0 }
+        effects.add_first(LiveEffect { caster: id.id, effect: gemrb.formats.Effect {
+            opcode, parameter1: to_bits(hit.damage), parameter2: kind << 16, parameter3: 1, is_variable, projectile: shape.number, target: PRESET_TARGET,
+            source_type: 1, source_name: name, resource: own_name,
+        } })
+    }
+    let (list, wanted) = if is_ranged { ("SetRangedEffect", 1u32) } else { ("SetMeleeEffect", if is_monk { 4u32 } else { 0u32 }) }
+    if world.rules.opcode(list) is .Some(opcode) && world.actor(id) is .Some(armed) {
+        for (resource, power) in armed.effects.weapon_effects(opcode, wanted) {
+            if effect_from_file(resource, power) is .Some(more) { effects.add_first(more.clone()) }
+        }
+    }
+    projectile.effects = effects
+    projectile.timeless = !is_ranged
+    if hit.critical && someone_of_us && (world.control.options.get_cloned("Critical Hit Screen Shake") ?? 1) != 0 { projectile.shake = 10 }
+    let _ = world.modify_actor(id) { mut a => a.attack_projectile = .Some(projectile.clone()) }
+    true
+}
