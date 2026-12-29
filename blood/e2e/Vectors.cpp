@@ -2040,6 +2040,7 @@ int main(int argc, char** argv)
 	// before the others, as they leave an engine behind that has lost its files
 	if (part != "others") {
 		InChild([] {
+			slotsWait = true;
 			LiveGameTest::SetUpTestSuite();
 			actor = gamedata->GetCreature(ResRef("protagon"));
 			WorldVectors();

@@ -1372,7 +1372,6 @@ static void StageSixVectors(VectorFile& file)
 	}
 	Guarded(file, "the start of a panic", [&] { PanicStart(file); });
 	Guarded(file, "first area", [&] { FirstWeapon(file, { "" }, "first area"); });
-	// No test in Blood reads this section yet: stage 8 brings the quick slots, see World.first_entry.
 	Guarded(file, "first area with quick slots", [&] { FirstWeapon(file, { "usual", "empty" }, "first area with quick slots"); });
 }
 

@@ -228,6 +228,22 @@ void Map::PlayAreaSong(AreaSong type, bool restart, bool hard) const
 	Seen("song {} {} {}", int(type), int(restart), int(hard));
 }
 
+static void SetInventorySlotOfEngine(int slot)
+{
+	Original<void (*)(int)>("_ZN5GemRB9Inventory16SetInventorySlotEi")(slot);
+}
+
+// The engine keeps the first slot of the backpack that a process sets, and this process starts the demo before the game of a section.
+// So the slots of the demo wait here until StartWorld needs them, and StartEngine drops them.
+static bool slotsWait = false;
+static std::vector<int> waitingSlots;
+
+void Inventory::SetInventorySlot(int slot)
+{
+	if (slotsWait) return waitingSlots.push_back(slot);
+	SetInventorySlotOfEngine(slot);
+}
+
 }
 
 // error() of the engine ends the program. While this is set, it comes back here instead.
@@ -549,6 +565,9 @@ static Game* StartWorld(uint64_t seed)
 {
 	recording = true;
 	worldClock = 3600000;
+	slotsWait = false;
+	for (const int slot : waitingSlots) SetInventorySlotOfEngine(slot);
+	waitingSlots.clear();
 	core->config.UseAsLibrary = false;
 	// as the main loop does while the game is not paused, or animations stand still
 	core->*Get(ScriptsRun()) = true;
@@ -628,9 +647,12 @@ static Actor* AddCreature(Map* map, const char* name, const Point& pos)
 	return who;
 }
 
-#ifndef WORLD_RUNS
-	#define WORLD_RUNS(NAME) true
-#endif
+// only.py asks for single sections by a part of their name
+static bool WorldRuns(const std::string& name)
+{
+	const char* only = getenv("WORLD_SECTIONS");
+	return !only || name.find(only) != std::string::npos;
+}
 
 static std::string worldDir;
 
@@ -678,7 +700,7 @@ static void Joined(VectorFile& file)
 template<typename FN>
 static void World(VectorFile& file, const std::string& name, FN fn)
 {
-	if (!WORLD_RUNS(name.c_str())) return;
+	if (!WorldRuns(name)) return;
 	while (WorldsRunning() >= WORLDS_AT_ONCE) WaitForWorld();
 	const std::string dir = fmt::format("{}/run{}", worldDir, ++worldNumber);
 	if (!MakeDirectories(dir + "/cache")) Fail(__LINE__);
@@ -726,6 +748,11 @@ static void StartEngine(const std::string& game, const std::map<std::string, std
 	LiveGameTest::Engine().release();
 	Spellbook::ReleaseMemory();
 	InfoPoint::Reset();
+	slotsWait = false;
+	waitingSlots.clear();
+	// pst has no slot for the head and would keep that of the demo
+	Inventory::SetHeadSlot(-1);
+	if (Inventory::GetInventorySlot() != -1) Fail(__LINE__);
 	const std::string dir = fmt::format("{}/{}{}", worldDir, game, getpid());
 	if (!MakeDirectories(dir + "/override") || !MakeDirectories(dir + "/cache") || !MakeDirectories(dir + "/save")) Fail(__LINE__);
 	std::set<std::string> known;
@@ -6261,6 +6288,7 @@ static void KnownStageEleven(VectorFile& file)
 
 #include "WorldVectors6.h"
 #include "WorldVectors5.h"
+#include "WorldVectors9.h"
 
 static void WorldVectors()
 {
@@ -6375,6 +6403,7 @@ static void WorldVectors()
 		World(file, "projectile particles", [&] { Sparks(file); });
 		StageElevenVectors(file);
 		StageSixVectors(file);
+		StageNineVectors(file);
 		Joined(file);
 	}
 	{
@@ -6391,6 +6420,7 @@ static void WorldVectors()
 		KnownWorld(file);
 		KnownStageEleven(file);
 		KnownStageSix(file);
+		KnownStageNine(file);
 		Joined(file);
 	}
 	StageFiveVectors();

@@ -22,6 +22,29 @@ Items and stores SHALL give the values and choices of C++.
 - **WHEN** a Blood test sells, buys, steals, recharges and identifies items, and fills a bag
 - **THEN** the stock, its order, the accepted actions, numbers of items and capacity are those of C++, and an item without a name in a store of IWD2 is left out
 
+### Requirement: R290 Equipment in the world
+Creatures, areas, rests and the party SHALL treat items by the rules of the inventory.
+
+#### Scenario: T660 Equipment of creatures
+- **GIVEN** creature files with random treasure, gold, broken numbers of the equipped weapon, bows, arrows, two weapons and a magic weapon
+- **WHEN** a Blood test loads them and lets them enter their first area
+- **THEN** the items, the equipped slot with its header, the quick weapons, the figure, the listed effects and the random draws are those of C++
+
+#### Scenario: T661 Equipment in the stats
+- **GIVEN** actors with armor, a shield, one or two weapons, proficiencies and feats
+- **WHEN** a Blood test refreshes them and asks for their attacks and their armor class
+- **THEN** the number of attacks, the bonus of the attack with its step, and the limited bonuses to the armor class are those of C++
+
+#### Scenario: T662 Items while the world goes on
+- **GIVEN** a party with items that recharge, expire, are critical or lie in bags, containers with items in the file of their area, and piles on the ground
+- **WHEN** a Blood test rests, lets time go by, sends a member away, opens locks with keys in bags, loads the area and gathers the piles
+- **THEN** the items, charges, bags, piles and messages are those of C++
+
+#### Scenario: T663 Charges and refusals
+- **GIVEN** items with each kind of depletion, and effects that forbid an item or its type
+- **WHEN** a Blood test charges them in an actor's hand, asks for the item of a quick slot, and asks why the actor cannot use an item
+- **THEN** the charges, broken items, sounds, stances, texts and answers are those of C++
+
 ### Requirement: R255 Spells
 Spell books SHALL learn, memorize and use spells by the rules of the game.
 

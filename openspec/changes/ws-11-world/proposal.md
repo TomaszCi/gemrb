@@ -28,7 +28,7 @@ A result that differs and is not on this list is a defect of the port.
 | D833 | `GetEncounterLink` never ends on some world maps | the way back ends at the area where it began, on every map |
 | D834 | the sneak attack of IWD2 works only on targets that are immune to it | works on targets that are not immune |
 | D835 | an animation id below the first row of the avatars counts as a found row | there is no avatar for it |
-| D836 | a worn item that cannot be used is lost if the backpack is full | the item is kept, stage 9 settles where |
+| D836 | a worn item that cannot be used is lost if the backpack is full | the item goes to the backpack, or to the ground |
 | D837 | an opcode outside of the table crashes `OverrideTarget` | it has no target of its own |
 | D838 | a cone of cold that fills its area crashes | it fills the area |
 | D839 | smoke without an animation clears all travel flags except the one for smoke | clears only the flag for smoke |
@@ -62,6 +62,29 @@ A result that differs and is not on this list is a defect of the port.
 | D872 | changing the palette of a scripted animation in true color crashes | nothing changes |
 | D873 | drawing a scripted animation whose picture is missing crashes | it has no part |
 | D874 | a VVC file that is cut off gives undefined values, and offsets or sizes of the light near the ends of `i32` overflow (the second half is to confirm) | it is refused, and these numbers are limited |
+| D877 | the random treasure of a bag is drawn once, when the bag is read first | a bag that is not open is read again at each look, so the treasure can be another one until the bag opens |
+| D878 | charging an item adds with 16 bits, so a counter of 65535 (old saves, see D899) becomes 0 after a rest of one hour | it is filled up |
+| D879 | a store that fills up charges takes the size of a pile for charges, so 12 gems sold to it become one | the size of a pile stays |
+| D880 | an item whose type is above the table of types is looked up outside of it, with a random answer | it fits into no slot |
+| D881 | the average damage of a weapon overflows 32 bits | it is limited |
+| D882 | a ZZ weapon that is read before any item without a proficiency of its own has its bonus against race or alignment 0 | it always has the one of zzweaps.2da |
+| D883 | the glow of a weapon reads an empty list if the picture of the palettes is missing | there is no glow |
+| D884 | IWD2 crashes without `itemabil.2da` | no item is in it, so level and abilities do not count |
+| D885 | gold above 65535 is lost when a creature drops all it has, as a stack counts with 16 bits | it is dropped in up to 16 stacks. What is above that stays with the creature, and all of it if gold has no item |
+| D886 | an item without a row in `itemdial.2da` has a dialog with the name `*` | it has none |
+| D887 | taking an item without a file out of a worn slot stops the program | it is taken off like any other |
+| D888 | ammunition or a thrown weapon without a launcher that fits crashes, if the fist that takes its place is missing, has no file or no ability | the weapon has no ability |
+| D889 | asking for the item of a slot behind the inventory stops the program | there is no item |
+| D890 | a pile bought from a store that fits only in part is given in part, and the store keeps the whole piece | it counts as bought, and what did not fit comes back |
+| D891 | taking more from a bag than it has would make up pieces, but C++ itself only ever takes one | what is there is given |
+| D892 | taking several of an item that is no pile out of a bag would give one and lose the others, but C++ itself only ever takes one | one is taken, and the others stay |
+| D893 | taking a part of a pile out of a bag loses the rest | the rest stays as single pieces |
+| D894 | a store whose entry has a trigger crashes if nobody is selected | the trigger is asked for the game |
+| D895 | a random treasure crashes if its table lacks a row, if it turns into a list that does not exist, or if it is a stack of 0 | there is no item |
+| D896 | a number of the equipped weapon outside of the inventory stops the program when the creature enters its first area | it fights with its fists |
+| D897 | in BG1 and Icewind Dale a leaving member keeps the critical items and gives all others to the first one | the critical items go to the first one, also worn ones and those that cannot be dropped, but not the fist, and the others stay. What finds no room falls to the ground where the first one is (C++ takes the area of the one who leaves), and stays where it was if there is no ground |
+| D898 | an item without a file in the other hand stops the program | the hand counts as empty |
+| D899 | an item for the day that has no charges has 65535 after it is used | it stays at 0 |
 
 ## Out of scope
 
@@ -100,3 +123,5 @@ following under that preapproval. They were not asked one by one, so each lists 
 - **Numbers:** requirements start at R228, scenarios at T560 and differences at D830. No `blood/*` branch uses them.
 - **Numbers of stage 11:** it runs at the same time as stage 6, on a branch of its own. New numbers of stage 11 start at R280, T650 and D860, and those before them (R265 to R279, T630 to T649, D848 to D859)
   are left to stage 6. Gaps that remain stay open: numbers are not moved afterwards. T612 to T615, R256 and R257 keep their numbers.
+- **Numbers of stage 9:** it runs at the same time as stage 10, on a branch of its own. New numbers of stage 9 start at R290, T660 and D880. At most 2 rounds of review, and the recommended option in every doubt, as the user said. D878 and D879 were free and are of stage 9 as well.
+- **Buying more than there is:** `buy_from_shop` gives one piece too many if the count is above the stock, also with a stock of 0, as C++ does. The store window (WS-15) has to limit the count.

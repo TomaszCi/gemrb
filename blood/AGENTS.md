@@ -11,6 +11,10 @@ Blood is pre-alpha: read `blood guide` and `blood guide std` instead of guessing
 | `blood/check.sh bridge` | and the C++ tests of the build with `USE_BLOOD` | if the change touches C++, `blood/cabi/` or a package it exports |
 | `blood/check.sh full` | and the builds without it, the vectors and the traces | once at the end of a round, and before the branch is pushed |
 
+Steps that do not need each other run at the same time, tests in copies of the checkout. Logs are in `build/blood-check/logs/`.
+Single sections of the world vectors run in seconds, for work on `WorldVectors*.h`:
+`python3 blood/e2e/only.py build/blood-check/cpp/gemrb/blood_vectors <output directory> "things inventory bg1"`.
+
 Most of the time goes into the C++ builds, so:
 
 - Keep `build/blood-check/`. The three builds take 15 minutes in empty folders. In kept folders an

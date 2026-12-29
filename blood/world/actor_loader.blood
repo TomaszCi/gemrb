@@ -54,7 +54,7 @@ const NEEDS_TWO_HANDS: u32 = 0x200
 /// The walking rate if nothing tells another one.
 const USUAL_RATE: u32 = 9
 
-pub layer Creatures.Files: Creatures needs { std.Log, gemrb.res.Resources } {
+pub layer Creatures.Files: Creatures needs { std.Log, gemrb.res.Resources, Effects, GuiRules } {
     fn create(mut world: World, name: gemrb.strings.ResRef) -> Option<ActorId> {
         let found = gemrb.res.Resources.find(name_of(name), gemrb.res.ResType.Cre.format(), false)
         let .Some(file) = move found else {
@@ -70,7 +70,7 @@ pub layer Creatures.Files: Creatures needs { std.Log, gemrb.res.Resources } {
     }
 }
 
-pub fn World.load_actor(mut world: World, data: gemrb.formats.Creature) -> ActorId needs { std.Log, gemrb.res.Resources } {
+pub fn World.load_actor(mut world: World, data: gemrb.formats.Creature) -> ActorId needs { std.Log, gemrb.res.Resources, Effects, GuiRules } {
     let id = world.begin_actor(data)
     world.start_stats(id)
     id
@@ -78,7 +78,7 @@ pub fn World.load_actor(mut world: World, data: gemrb.formats.Creature) -> Actor
 
 /// An exported character (ReadChrHeader).
 // shortcut: a name or a folder with letters outside of ASCII is left out if it is not UTF-8, until WS-14 knows the encoding of the game
-pub fn World.load_character(mut world: World, data: gemrb.formats.Character) -> ActorId needs { std.Log, gemrb.res.Resources } {
+pub fn World.load_character(mut world: World, data: gemrb.formats.Character) -> ActorId needs { std.Log, gemrb.res.Resources, Effects, GuiRules } {
     let id = world.begin_actor(data.creature)
     let name = gemrb.strings.trim(std.text.from_utf8_slice(data.name.to_bytes()) ?? "")
     let personal = PersonalStats {
@@ -106,7 +106,7 @@ pub fn World.load_character(mut world: World, data: gemrb.formats.Character) -> 
 }
 
 /// CREImporter::GetActor up to InitStatsOnLoad.
-priv fn World.begin_actor(mut world: World, data: gemrb.formats.Creature) -> ActorId needs { std.Log, gemrb.res.Resources } {
+priv fn World.begin_actor(mut world: World, data: gemrb.formats.Creature) -> ActorId needs { std.Log, gemrb.res.Resources, Effects, GuiRules } {
     let id = world.add_actor()
     let comment = (100 + world.draw(0, 350)).to_u32()
     // RollSaves
@@ -115,7 +115,7 @@ priv fn World.begin_actor(mut world: World, data: gemrb.formats.Creature) -> Act
     for i in 0u64..5 { rolls[i] = (world.draw(1, sides) & 0xff).to_u8() }
     let colors = [world.random_color(color.to_u32()) for color in data.colors]
     let books = if data.version == .Iwd2 { world.iwd2_books(data) } else { world.plain_books(data) }
-    let has_ee_portraits = world.rules.has(gemrb.ie.GFFlags.HAS_EE_EFFECTS)
+    let is_ee = world.rules.has(gemrb.ie.GFFlags.HAS_EE_EFFECTS)
     let _ = world.modify_actor(id) { mut a =>
         a.timers.next_comment = comment
         a.saves.rolls = rolls
@@ -124,12 +124,16 @@ priv fn World.begin_actor(mut world: World, data: gemrb.formats.Creature) -> Act
         a.fill_stats(data, colors)
         a.fill_fields(data)
         a.fill_saved(data)
-        if has_ee_portraits { a.small_portrait = small_portrait_name(a.small_portrait) } else if data.version != .Iwd2 {
+        if is_ee { a.small_portrait = small_portrait_name(a.small_portrait) } else if data.version != .Iwd2 {
             if a.small_portrait.is_empty() { a.small_portrait = gemrb.strings.ResRef.new("NONE") }
             if a.large_portrait.is_empty() { a.large_portrait = gemrb.strings.ResRef.new("NONE") }
         }
         // C++ wants to leave out the feats of IWD2 that are modes, but its list of them is always empty
-        for effect in data.effects { a.effects.add(LiveEffect { effect: effect.clone() }) }
+        for entry in data.effects {
+            let effect = entry.clone()
+            effect.normalize(is_ee)
+            a.effects.add(LiveEffect { effect })
+        }
         std.mem.swap(mut a.spellbook.books, mut books)
     }
     world.fill_inventory(id, data)
@@ -318,8 +322,7 @@ priv fn Actor.fill_saved(mut a: Actor, d: gemrb.formats.Creature) {
 // items
 
 /// ReadInventory
-// shortcut: a creature with -1 as its weapon keeps the first one, until stage 9 has EquipBestWeapon
-priv fn World.fill_inventory(mut world: World, id: ActorId, data: gemrb.formats.Creature) needs { std.Log, gemrb.res.Resources } {
+priv fn World.fill_inventory(mut world: World, id: ActorId, data: gemrb.formats.Creature) needs { std.Log, gemrb.res.Resources, Effects, GuiRules } {
     let count = match data.version { .Pst => PST_SLOTS, .Iwd2 => IWD2_SLOTS, _ => SLOTS }
     let equipped = data.equipped
     // the weapon sets of IWD2 have two slots each
@@ -330,7 +333,8 @@ priv fn World.fill_inventory(mut world: World, id: ActorId, data: gemrb.formats.
         a.inventory.equipped_header = data.equipped_ability
         for _ in 0..=count { a.inventory.slots.push(.None) }
     }
-    let hour = world.game.time / std.num.max(world.rules.time.hour_size, 1)
+    let hour = world.game_hour()
+    let files = ItemFiles {}
     for i in 0..std.num.min(count, data.slots.len()) {
         let index = data.slots[i].to_u64()
         if index == 0xffff { continue }
@@ -340,27 +344,71 @@ priv fn World.fill_inventory(mut world: World, id: ActorId, data: gemrb.formats.
             gemrb.log.error("World", "A creature has no item $index or no slot $slot")
             continue
         }
-        let item = world.make_item(data.items[index], hour)
+        let .Some(item) = world.read_item_with(data.items[index], hour, mut files) else { continue }
         let _ = world.modify_actor(id) { mut a => a.inventory.slots[slot] = .Some(item.clone()) }
         // each new item takes the mark of the earlier ones that they are new
-        world.weigh(id)
+        world.weigh_with(id, mut files)
     }
+    // the file does not know the weapon
+    if data.equipped == -1 { let _ = world.equip_best_with(id, BEST_MELEE, mut files) }
 }
 
-/// ReadItem and SanitizeItem. `hour` is the hour of the game, from which the item lasts.
-// shortcut: no random treasure and no random gold (ResolveRandomItem), until stage 9. Where a game has random treasure, that also takes away
-// items without a file and empty placeholders, which stay here
-fn World.make_item(world: World, data: gemrb.formats.CarriedItem, hour: u32) -> InventoryItem needs { gemrb.res.Resources } {
-    let item = InventoryItem { item: data.clone() }
-    // a file has the days that are left
-    if data.expired != 0 && data.expired <= 255 {
-        item.item.expired = (hour.wrapping_add(data.expired.to_u32() * 24 + 255) & 0xFFFF).to_u16()
+/// The hours since the game began, which items last by.
+fn World.game_hour(world: World) -> u32 { world.game.time / std.num.max(world.rules.time.hour_size, 1) }
+
+/// ReadItem: the item of a file, or what random treasure and random gold make of it (ResolveRandomItem). None if nothing comes of it.
+/// `hour` is the hour of the game, from which the item lasts.
+pub fn World.read_item(mut world: World, data: gemrb.formats.CarriedItem, hour: u32) -> Option<InventoryItem> needs { std.Log, gemrb.res.Resources } {
+    let files = ItemFiles {}
+    world.read_item_with(data, hour, mut files)
+}
+
+fn World.read_item_with(mut world: World, data: gemrb.formats.CarriedItem, hour: u32, mut files: ItemFiles) -> Option<InventoryItem> needs { std.Log, gemrb.res.Resources } {
+    let item = data.clone()
+    let rng = world.rng.clone()
+    let is_there = world.settle_item(mut item, mut rng, mut files)
+    world.rng = rng
+    if !is_there {
+        gemrb.log.error("World", "Nothing comes of the item ${name_of(item.name)}")
+        return .None
     }
+    let made = world.sanitize_item(item, files.get(world, item.name))
+    made.item.expired = end_of(data.expired, hour)
+    .Some(made)
+}
+
+/// The numbers of ReadItem and ResolveRandomItem. False if nothing comes of the item, but it can have changed all the same.
+fn World.settle_item(world: World, mut item: gemrb.formats.CarriedItem, mut rng: gemrb.rng.Rng, mut files: ItemFiles) -> bool needs { gemrb.res.Resources } {
+    while item.usages.len() < 3 { item.usages.push(0) }
+    // Icewind Dale has the dice for more gold here
+    if item.usages[1] > 0 && item.name == world.rules.items.gold {
+        item.usages[0] = ((item.usages[0].to_i32() + draw_from(mut rng, item.usages[1].to_i32()) - 1) & 0xffff).to_u16()
+        item.usages[1] = 0
+    }
+    world.resolve_treasure(mut item, mut rng, mut files)
+}
+
+/// `read_item` for an item that is no treasure, also one without a file.
+fn World.make_item(world: World, data: gemrb.formats.CarriedItem, hour: u32) -> InventoryItem needs { gemrb.res.Resources } {
+    let found = find_item(data.name)
+    let item = world.sanitize_item(data, if found is .Some(file) { .Some(file) } else { .None })
+    item.item.expired = end_of(data.expired, hour)
+    item
+}
+
+/// ResolveExpiry: up to 255 are the days that are left, and more is the hour of the end and 255.
+fn end_of(expired: u16, hour: u32) -> u16 {
+    if expired == 0 || expired > 255 { expired } else { (hour.wrapping_add(expired.to_u32() * 24 + 255) & 0xFFFF).to_u16() }
+}
+
+/// SanitizeItem
+fn World.sanitize_item(world: World, data: gemrb.formats.CarriedItem, found: Option<view gemrb.formats.Item>) -> InventoryItem {
+    let item = InventoryItem { item: data.clone() }
     while item.item.usages.len() < 3 { item.item.usages.push(0) }
     let flags = data.flags & ~(EQUIPPED | STACKED)
     if flags & UNDROPPABLE != 0 && world.rules.has(gemrb.ie.GFFlags.MAGICBIT) { flags = (flags | MAGICAL | MAGIC_BIT) & ~UNDROPPABLE }
     if world.rules.has(gemrb.ie.GFFlags.NO_UNDROPPABLE) { flags &= ~UNDROPPABLE }
-    if find_item(data.name) is .Some(file) {
+    if found is .Some(file) {
         item.max_stack = file.max_stack.to_i32()
         if file.max_stack != 0 {
             flags |= STACKED
@@ -401,21 +449,27 @@ priv fn sanitize_charges(mut usages: Vec<u16>, file: gemrb.formats.Item) {
     }
 }
 
-fn find_item(name: gemrb.strings.ResRef) -> Option<gemrb.formats.Item> needs { gemrb.res.Resources } {
+/// The item of a file without the rules of the game, which `World.load_item` adds. `melee_projectiles` and `ee`: as in Item.normalize.
+fn find_item(name: gemrb.strings.ResRef, melee_projectiles: bool = true, ee: bool = false) -> Option<gemrb.formats.Item> needs { gemrb.res.Resources } {
     let found = gemrb.res.Resources.find(name_of(name), gemrb.res.ResType.Itm.format(), true)
     let .Some(file) = move found else { return .None }
     defer gemrb.res.Resource.close(move file)
     let item = try { gemrb.formats.read_item(file.reader())? } catch { gemrb.formats.BadFormat { .. } => return .None }
-    // shortcut: melee weapons keep their projectile in all games, until stage 9 needs it
-    item.normalize(true)
+    item.normalize(melee_projectiles, ee)
     .Some(item)
 }
 
 /// CalculateWeight of what a creature carries.
 fn World.weigh(mut world: World, id: ActorId) needs { gemrb.res.Resources } {
+    let files = ItemFiles {}
+    world.weigh_with(id, mut files)
+}
+
+/// `weigh` for an operation that has read some of the files.
+fn World.weigh_with(mut world: World, id: ActorId, mut files: ItemFiles) needs { gemrb.res.Resources } {
     let inventory = Inventory {}
     let _ = world.modify_actor(id) { mut a => std.mem.swap(mut a.inventory, mut inventory) }
-    inventory.weigh()
+    inventory.weigh_by { name => if files.get(world, name) is .Some(file) { .Some(file.weight) } else { .None } }
     let weight = to_bits(inventory.weight)
     let _ = world.modify_actor(id) { mut a => std.mem.swap(mut a.inventory, mut inventory) }
     let _ = world.change_base_only(id, gemrb.ie.IE_ENCUMBRANCE, weight)
@@ -528,15 +582,20 @@ priv fn World.start_stats(mut world: World, id: ActorId) needs { std.Log, gemrb.
     world.add_bonus_spells(id)
 }
 
+/// The letters of the item in the names of files, without spaces at the end.
+fn letters_of(item: gemrb.formats.Item) -> str {
+    let animation = gemrb.streams.Reader.new(item.animation)
+    std.text.from_utf8_slice(animation.read_name(item.animation.len()) ?? []) ?? ""
+}
+
 /// UpdateWeaponAnimation, for a weapon that is no ammunition.
-// shortcut: two weapons count as one, until stage 9 has IsDualWielding
-fn World.show_weapon(mut world: World, id: ActorId, item: gemrb.formats.Item, flags: u32) needs { std.Log, gemrb.res.Resources } {
-    let letters = std.text.from_utf8_slice(item.animation) ?? ""
+fn World.show_weapon(mut world: World, id: ActorId, item: gemrb.formats.Item, flags: u32, has_two: bool = false) needs { std.Log, gemrb.res.Resources } {
+    let letters = letters_of(item)
     let moves: [u16; 3] = [100, 0, 0]
     if item.abilities.find_index({ ability => ability.location == WEAPON_PLACE && ability.kind == MELEE_ABILITY }) is .Some(i) {
         for n in 0u64..3 { moves[n] = item.abilities[i].melee_animation.get(n) ?? 0 }
     }
-    world.use_weapon(id, letters, moves, if flags & NEEDS_TWO_HANDS != 0 { TWO_HANDED } else { 0 })
+    world.use_weapon(id, letters, moves, if flags & NEEDS_TWO_HANDS != 0 { TWO_HANDED } else if has_two { TWO_WEAPONS } else { 0 })
 }
 
 /// IE_COLORS and the six after it.

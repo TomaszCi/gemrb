@@ -1,0 +1,1640 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+/// Equipment in the world, against the vectors of blood/e2e/WorldVectors9.h, whose comments tell what the lines have. Places and things are written
+/// as there: `w0:wdart*5/2^8` is WDART in the first weapon slot with 5 and 2 charges and the flags 8.
+namespace gemrb.world
+
+const NO_WEAPON: str = "-"
+
+priv struct Thing { place: str, name: str, charges: u16, second: u16, flags: u32 }
+
+priv fn number_of(text: str) -> i32 {
+    if text.starts_with("-") { return 0 - number_of(text[1..]) }
+    (std.num.parse_u64(text) ?? 0).to_i32()
+}
+
+/// ThingsOf
+priv fn things_of(text: str) -> Vec<Thing> {
+    let things: Vec<Thing> = []
+    for word in text.split(" ") {
+        if word.is_empty() || word == "-" { continue }
+        let sides = word.split(":")
+        let marks = sides[1].split("^")
+        let counts = marks[0].split("*")
+        let charges = if counts.len() > 1 { counts[1].split("/") } else { ["1"].to_vec() }
+        things.push(Thing {
+            place: sides[0].clone(), name: counts[0].clone(), charges: number_of(charges[0]).to_u16(),
+            second: if charges.len() > 1 { number_of(charges[1]).to_u16() } else { 0 }, flags: if marks.len() > 1 { number_at(marks[1], 16) } else { 0 },
+        })
+    }
+    things
+}
+
+/// SlotWith: the first slot for this kind of items.
+priv fn slot_for(world: World, kind: u32) -> u64 fails { NotFound } { world.rules.slots.find_index({ slot => slot.kind & kind != 0 }).get()? }
+
+/// SlotOf: weapon, shield, quiver, armor, helmet, magic weapon, quick item, ring and backpack.
+priv fn slot_at(world: World, place: str) -> u64 fails { NotFound } {
+    let slots = world.rules.slots
+    let has_sets = world.rules.has(gemrb.ie.GFFlags.HAS_WEAPON_SETS)
+    let n = number_of(place[1..]).to_u64()
+    let weapon = slots.find_index({ slot => slot.effects == MELEE_SLOT }).get()?
+    match place[0..1] {
+        "w" => weapon + (if has_sets { 2 * n } else { n }),
+        "s" => if has_sets { weapon + 2 * n + 1 } else { slot_for(world, 4)? },
+        "q" => slot_for(world, 0x200)? + n,
+        // in PST the first row of slottype.2da for something worn is the lens of the nameless one (SetArmorSlot)
+        "a" => world.rules.slots.find({ row => world.rules.slots[row.slot.to_u64()].effects == 1 }).get()?.slot.to_u64(),
+        "h" => slot_for(world, 1)?,
+        "m" => slots.find_index({ slot => slot.effects == MAGIC_SLOT }).get()?,
+        "i" => slot_for(world, 0x800)? + n,
+        "r" => slot_for(world, 16)?,
+        "b" => slot_for(world, 0x8000)? + n,
+        _ => fail NotFound {},
+    }
+}
+
+/// NumberOf: the number of the equipped weapon at a place.
+priv fn number_at_place(world: World, place: str) -> i16 fails { NotFound } {
+    if place == NO_WEAPON { return NO_EQUIPPED }
+    if place.starts_with("w") { return number_of(place[1..]).to_i16() }
+    (slot_at(world, place)?.to_i32() - slot_at(world, "w0")?.to_i32()).to_i16()
+}
+
+/// Wear: these things and nothing else. Nothing is equipped yet.
+priv fn wear(mut world: World, id: ActorId, text: str) needs { std.Log, gemrb.res.Resources } fails { NotFound } {
+    let _ = world.modify_actor(id) { mut a =>
+        a.inventory.equipped = NO_EQUIPPED
+        a.inventory.equipped_header = 0
+        a.inventory.slots = Vec.filled(a.inventory.slots.len(), .None)
+    }
+    world.set_up_fist(id)
+    for thing in things_of(text) {
+        let slot = slot_at(world, thing.place)?
+        let name = resource(thing.name)
+        let has_file = find_item(name).is_some()
+        let data = gemrb.formats.CarriedItem { name, usages: [if has_file { thing.charges } else { 0u16 }, 0, 0] }
+        let item = if has_file { world.make_item(data, 0) } else { InventoryItem { item: data } }
+        let _ = world.modify_actor(id) { mut a => a.inventory.slots[slot] = .Some(item.clone()) }
+        world.weigh(id)
+        if has_file { set_charges(mut world, id, slot, [thing.charges, thing.second, 0], thing.flags) }
+    }
+}
+
+priv fn set_charges(mut world: World, id: ActorId, slot: u64, usages: [u16; 3], flags: u32 = 0) {
+    let _ = world.modify_actor(id) { mut a =>
+        if a.inventory.slots[slot].clone() is .Some(entry) {
+            entry.item.usages = [usages[0], usages[1], usages[2]]
+            entry.item.flags |= flags
+            a.inventory.slots[slot] = .Some(entry)
+        }
+    }
+}
+
+/// WearAndHold: `weapon` is a place, or "-" for the fists.
+priv fn wear_and_hold(mut world: World, id: ActorId, text: str, weapon: str, header: u16 = 0) needs { std.Log, gemrb.res.Resources, Effects, GuiRules } fails { NotFound } {
+    wear(mut world, id, text)?
+    let number = number_at_place(world, weapon)?
+    let _ = world.set_equipped(id, number, header)
+}
+
+/// In IWD2 the fists are 00FIST by fistweap.2da, a table that the process that wrote the vectors had looked for before there was one.
+priv fn carried_text(world: World, id: ActorId) -> str fails { NotFound } { inventory_text(world.actor(id).get()?.inventory).replace(" 10=00FIST*", " 10=FIST*") }
+
+priv fn letters_text(text: str) -> str { if text.is_empty() { "-" } else { text.clone() } }
+
+/// FigureLine
+priv fn figure_text(world: World, id: ActorId) -> str fails { NotFound } {
+    let a = world.actor(id).get()?
+    let types = if a.drawing.animation is .Some(animation) { "${animation.weapon_type} ${animation.ranged_type}" } else { "-1 -1" }
+    let moves = a.motion.attack_moves
+    let letters = "${letters_text(a.figure.weapon)} ${letters_text(a.figure.shield)} ${letters_text(a.figure.helmet)}"
+    "figure $letters types $types attack ${a.figure.attack_stance} ${moves[0]}/${moves[1]}/${moves[2]}"
+}
+
+/// QuickLine
+priv fn quick_text(world: World, id: ActorId) -> str fails { NotFound } {
+    let .Some(personal) = world.actor(id).get()?.personal else { return "quick -" }
+    "quick ${std.text.join(["${personal.quick.weapons[i]}/${personal.quick.weapon_abilities[i]}" for i in 0u64..8], " ")}"
+}
+
+priv fn make_quick_weapons(mut world: World, id: ActorId, weapons: Vec<u16>, abilities: Vec<u16>) {
+    let _ = world.modify_actor(id) { mut a =>
+        a.make_personal()
+        a.modify_personal() { mut p =>
+            p.quick.weapons = weapons.clone()
+            p.quick.weapon_abilities = abilities.clone()
+        }
+    }
+}
+
+/// Protagon: in ar0100 at 600,900.
+priv fn protagon(mut world: World) -> ActorId needs { Creatures, GuiRules, Effects, std.Log, gemrb.res.Resources } fails { NotFound } {
+    put_creature(mut world, world.game.current.get()?, .Protagon, at(600, 900))?
+}
+
+/// Member
+priv fn member(mut world: World, place: gemrb.geom.Point = at(600, 900)) -> ActorId needs { Creatures, GuiRules, Effects, std.Log, gemrb.res.Resources } fails { NotFound } {
+    add_member(mut world, world.game.current.get()?, place)?
+}
+
+/// Put
+priv fn put_stats(mut world: World, id: ActorId, stats: [(u32, u32)]) {
+    let _ = world.modify_actor(id) { mut a => for (stat, value) in stats { set_both(mut a, stat, value) } }
+}
+
+/// Gone
+priv fn gone(mut world: World, id: ActorId) needs { Notes, GuiRules, Effects, std.Log, gemrb.res.Resources } {
+    if world.game.party.contains(id) { let _ = world.leave_party(id) }
+    let _ = world.remove_actor(id)
+    let _ = game_events_text(mut world)
+}
+
+/// Forgets the events and starts the random numbers again (Seed).
+priv fn start(mut world: World) -> gemrb.rng.Rng needs { Notes } {
+    let _ = game_events_text(mut world)
+    world.rng = gemrb.rng.Rng.new(1)
+    world.rng.clone()
+}
+
+// files
+
+priv fn world_item(name: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.read("gemrb/tests/resources/world/$name.itm")? }
+
+priv fn word_at(bytes: [u8], place: u64) -> u32 {
+    bytes[place].to_u32() | (bytes[place + 1].to_u32() << 8) | (bytes[place + 2].to_u32() << 16) | (bytes[place + 3].to_u32() << 24)
+}
+
+/// Patched: each change has a place, a value and its size.
+priv fn patch(mut bytes: Vec<u8>, changes: [(u64, u32, u64)]) {
+    for (place, value, size) in changes { for i in 0..size { bytes[place + i] = ((value >> (8 * i).to_u32()) & 0xff).to_u8() } }
+}
+
+/// ItemWith
+priv fn item_with(name: str, changes: [(u64, u32, u64)]) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = world_item(name)?
+    patch(mut bytes, changes)
+    bytes
+}
+
+/// ReplacedBy: another item takes its place when it breaks.
+priv fn replaced_by(mut bytes: Vec<u8>, name: str) { for i in 0u64..8 { bytes[0x10 + i] = if i < name.len() { std.bytes.of_str(name)[i] } else { 0 } } }
+
+/// HeaderPlace
+priv fn ability_place(name: str, ability: u64, field: u64) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    word_at(world_item(name)?, 0x64).to_u64() + ability * 0x38 + field
+}
+
+priv fn write_item(dir: str, name: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.write("$dir/$name.itm", bytes)? }
+
+priv fn write_table(dir: str, name: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write("$dir/$name.2da", std.bytes.of_str("2DA V1.0\n$text"))?
+}
+
+/// WornItems
+priv fn write_worn_items(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    write_item(dir, "wbows", item_with("wbow", [(ability_place("wbow", 0, 50)?, 1, 2)])?)?
+    write_item(dir, "whelms", item_with("whelm", [(0x18, 4, 4)])?)?
+    write_item(dir, "wlight", item_with("warmor", [(0x22, 0x4132, 2)])?)?
+}
+
+/// The files of a game, with those of this folder before them. Like the process that wrote the vectors it has no random colors, see `check_random_colors`.
+priv fn equipment_files(game: str, dir: str) -> gemrb.res.Manager needs { std.Log, std.sys.Fs } fails { std.sys.IoError } {
+    write_table(dir, "randcolr", "0\n 1 2\nA 200 201\n")?
+    write_item(dir, "00fist", std.sys.Fs.read("demo/override/fist.itm")?)?
+    game_files(game, dir)?
+}
+
+// T660: random treasure
+
+/// TreasureItems
+priv fn write_treasure_items(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let gold = std.sys.Fs.read("demo/override/ruby.itm")?
+    for name in ["misc07", "copper"] { write_item(dir, name, gold)? }
+    let nothing: [(u64, u32, u64); 4] = [(0x08, 0xffffffff, 4), (0x0c, 0xffffffff, 4), (0x1c, 0, 2), (0x68, 0, 2)]
+    for (name, place, value, size) in [("wempty", 0x68u64, 0u32, 2u64), ("wnamed", 0x0c, 7, 4), ("wtyped", 0x1c, 10, 2)] {
+        let bytes = item_with("wring", nothing)?
+        patch(mut bytes, [(place, value, size)])
+        write_item(dir, name, bytes)?
+    }
+}
+
+const TREASURE_TABLE: str = "*\n 1 2 3\n1 RUBY WSWORD WSCROLL*10\n2 25 1000 0\n3 NOFILE NOFILE WSWORD\n4 RNDMAG01 RNDMAG01 RNDMAG02\n5 RNDTRE05 RNDTRE05 RNDTRE05\n6 NO_DROP * no_drop\n7 WDART*20 1*10 4*5\n8 WEMPTY WNAMED WTYPED\n"
+const EQUIPMENT_TABLE: str = "*\n 2 3 4 5 6\n1 WRING WBOOTS WHELM WSHIELD WARMOR\n2 WRING WBOOTS WHELM WSHIELD\n"
+const NAMED_TABLE: str = "*\n 1 2\nRT_ONE_L UP UP\nRT_ONE_M WSWORD UP\nRT_ONE_R WSHIELD WHELM\nRT_TWO_V UP RUBY\nRT_SIX_X UP WDART*3\nRT_SEV_L UP2 RUBY\nRUP UP RUBY\nCHAIN RT_ONE_R RT_ONE_R\nMONEY 7 70\n"
+
+/// Six items of a file in a row, at the hour 5.
+priv fn treasure_line(mut world: World, title: str, name: str, expired: u16, charges: [u16; 3], flags: u32) -> str needs { std.Log, gemrb.res.Resources } {
+    world.rng = gemrb.rng.Rng.new(1)
+    let before = world.rng.clone()
+    let items = ""
+    for _ in 0i32..6 {
+        let data = gemrb.formats.CarriedItem { name: resource(name), expired, usages: [charges[0], charges[1], charges[2]], flags }
+        items = "$items ${item_text(world.read_item(data, 5))}"
+    }
+    "$title $name ${charges[0]}/${charges[1]}/${charges[2]} $expired ${hex_text(flags)} =$items draws ${draws(mut before, world.rng)}"
+}
+
+test "T660 random treasure of all versions" {
+    provide { std.sys.Host, std.Log.Null } {
+        let lines: Vec<str> = []
+        for game in ["bg1", "bg2", "how", "iwd", "iwd2", "pst"] {
+            let t = std.r#test.TempDir.with_prefix("gemrb")?
+            defer std.r#test.TempDir.close_quiet(move t)
+            let dir = t.path()
+            write_treasure_items(dir)?
+            let rows: Vec<str> = ["RT_ONE_L", "RT_ONE_M", "RT_ONE_R", "RT_TWO_V", "RT_SIX_X", "RT_SEV_L", "RUP", "CHAIN", "MONEY"]
+            match game {
+                "bg1" | "bg2" => {
+                    rows = ["RNDTRE0$i" for i in 1i32..10]
+                    for name in ["RNDEQU01", "RNDEQU02", "RNDMAG01", "rndscr01", "RNDWEP01"] { rows.push(name.clone()) }
+                    for name in ["rndequip", "rndwep"] { write_table(dir, name, EQUIPMENT_TABLE)? }
+                    write_table(dir, "rndmagic", "*\n 1\n1 RNDSCR01\n2 WWAND\n")?
+                    write_table(dir, "rndscrol", "*\n 1 2\n1 WDART*5 RUBY*2\n")?
+                    write_table(dir, "rndtreas", TREASURE_TABLE)?
+                }
+                "how" | "iwd" => write_table(dir, "rndtres", NAMED_TABLE)?,
+                "iwd2" => {
+                    write_table(dir, "rt_norm", NAMED_TABLE)?
+                    write_table(dir, "rt_fury", "*\n 1\nRT_ONE_L WQUEST\n")?
+                }
+                _ => {
+                    rows = ["RNDTRE01", "RNDTRE04", "RNDTRE05", "RNDTRE06", "RNDTRE07"]
+                    for name in ["copear", "silear", "stiletto", "agoody", "bolt01"] { write_item(dir, name, world_item("wring")?)? }
+                }
+            }
+            provide { gemrb.res.Live(equipment_files(game, dir)?), Creatures.Files, Noted } {
+                let world = vector_world(1)?
+                for row in rows { lines.push(treasure_line(mut world, game, row, 0, [3, 0, 0], 0)) }
+                for name in ["NOFILE", "WEMPTY", "WNAMED", "WTYPED", "WWAND"] { lines.push(treasure_line(mut world, game, name, 0, [3, 0, 0], 1)) }
+                let gold = if game == "pst" { "COPPER" } else { "MISC07" }
+                lines.push(treasure_line(mut world, game, gold, 0, [100, 0, 0], 0))
+                lines.push(treasure_line(mut world, game, gold, 0, [100, 50, 7], 0))
+                lines.push(treasure_line(mut world, game, "WWAND", 2, [9, 50, 1], 8))
+                lines.push(treasure_line(mut world, game, "WWAND", 255, [0, 0, 0], 0))
+                lines.push(treasure_line(mut world, game, "WWAND", 300, [0, 0, 0], 0))
+                if game == "iwd2" {
+                    world.load_treasure(true)
+                    for name in ["RT_ONE_L", "RT_ONE_M"] { lines.push(treasure_line(mut world, "iwd2 fury", name, 0, [3, 0, 0], 0)) }
+                }
+            }
+        }
+        assert_lines(lines, "treasure", [])?
+    }
+}
+
+/// D895: C++ crashes on a row that is not there and on an item of which there are none.
+test "T660 random treasure with a broken table gives nothing" {
+    provide { std.sys.Host, std.Log.Null } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        write_table(t.path(), "rt_norm", "*\n 1 2\nRT_ONE_L UP UP\nRT_ONE_M WSWORD WSWORD\nRT_BAD_L UP UP\nNONE WDART*0 WDART*0\n")?
+        provide { gemrb.res.Live(equipment_files("iwd2", t.path())?), Creatures.Files, Noted } {
+            let world = vector_world(1)?
+            let got = ["$name ${item_text(world.read_item(gemrb.formats.CarriedItem { name: resource(name), usages: [1, 0, 0] }, 0))}" for name in ["RT_ONE_L", "RT_BAD_L", "NONE"]]
+            // the sword is that of RT_ONE_M in the vectors, which is the list that RT_ONE_L leads to
+            let sword = "WSWORD*0/0/0:4420:0:-1:0"
+            assert gemrb.testkit.section_lines("world.txt", "treasure")?.any { line => line.starts_with("iwd2 RT_ONE_M ") && line.contains(" $sword ") }
+            if got != ["RT_ONE_L $sword", "RT_BAD_L -", "NONE -"] { std.test.fail_msg("got ${std.text.join(got, ", ")}") }
+            assert gemrb.testkit.section_lines("known_differences_world.txt", "random treasure that ends the program (D895)")? == [
+                "RT_ONE_L goes on", "RT_BAD_L crash", "NONE crash",
+            ]
+        }
+    }
+}
+
+/// Read from C++ (ReadRandomItems and ReadItemTable in Interface.cpp): the tables are read from the last one on, and the first list with a name counts.
+test "T660 lists of random treasure with the same name" {
+    provide { std.sys.Host, std.Log.Null } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        write_table(t.path(), "randitem", "*\n RESREF\nGOLD MISC07\nRND 2\nTWIN TWINA\nTWIN TWINB\n")?
+        write_table(t.path(), "twina", "*\n 1\n1 WRING\n2 WHELM\n3 WHELM WHELM\n")?
+        write_bag(t.path(), "wbag", ["TWIN03"])?
+        write_table(t.path(), "twinb", "*\n 1\n1 WSWORD\n")?
+        provide { gemrb.res.Live(equipment_files("bg2", t.path())?), Creatures.Files, Noted } {
+            let world = vector_world(1)?
+            let got = [if world.new_item(resource(name), [1, 0, 0]) is .Some(made) { name_of(made.item.name) } else { "-" } for name in ["TWIN01", "TWIN02", "TWIN04"]]
+            // a new item can be random treasure too (CreateItemCore in GSUtils.cpp)
+            if got != ["WSWORD", "WHELM", "-"] { std.test.fail_msg("got ${std.text.join(got, ", ")}") }
+
+            // stores draw from the numbers of the world too, so these do not come again
+            let before = start(mut world)
+            assert world.load_shop(resource("wbag")) && draws(mut before, world.rng) == 1
+        }
+    }
+}
+
+// T660: the equipped weapon in the file of a creature
+
+const THREE_WEAPONS: str = "w0:wdagger w1:wsword w2:wtwohan"
+
+/// CreatureWith: <game>.cre without effects and only with these things.
+priv fn creature_wearing(world: World, game: str, text: str, number: i16, header: u16) -> gemrb.formats.Creature needs { std.sys.Fs } fails {
+    std.sys.IoError
+    gemrb.formats.BadFormat
+    NotFound
+} {
+    let data = gemrb.formats.read_creature(gemrb.streams.Reader.new(format_file("cre", game)?))?
+    data.effects = []
+    data.items = []
+    data.slots = Vec.filled(data.slots.len(), 0xffff)
+    for thing in things_of(text) {
+        let slot = slot_at(world, thing.place)?
+        for i in 0..data.slots.len() {
+            if i + 1 < world.rules.slots.len() && world.rules.slots[i + 1].slot.to_u64() == slot { data.slots[i] = data.items.len().to_u16() }
+        }
+        data.items.push(gemrb.formats.CarriedItem { name: resource(thing.name), usages: [1, 0, 0], flags: 1 })
+    }
+    data.equipped = number
+    data.equipped_ability = header
+    data
+}
+
+test "T660 the equipped weapon in the file of a creature" {
+    provide { std.sys.Host, std.Log.Null } {
+        let cases: Vec<(i16, u16, str)> = [(number, 0, THREE_WEAPONS) for number in [0i16, 1, 2, 3, 4, 5, 6, 7, 1000, -2, -24, 500, 32767, -32768]]
+        cases.push((0, 1, THREE_WEAPONS))
+        cases.push((0, 9, THREE_WEAPONS))
+        for things in [
+            THREE_WEAPONS, "-", "b0:wsword", "w1:wdagger", "w0:wbow w1:wdagger q0:warrow", "w0:wbow q0:warrow", "w0:wdart", "w0:wcursed w1:wtwohan", "w1:wcursed w0:wsword",
+            "w0:wtwohan w1:wsword", "w0:NOFILE w1:wdagger", "m:wsword w0:wdagger", "a:warmor w3:wsword",
+        ] { cases.push((-1, 0, things.clone())) }
+        cases.push((-1, 1, THREE_WEAPONS))
+        let lines: Vec<str> = []
+        for game in ["bg2", "iwd2", "pst"] {
+            let t = std.r#test.TempDir.with_prefix("gemrb")?
+            defer std.r#test.TempDir.close_quiet(move t)
+            provide { gemrb.res.Live(equipment_files(game, t.path())?), Creatures.Files, Noted } {
+                let world = vector_world(1)?
+                for (number, header, things) in cases {
+                    let data = creature_wearing(world, game, things, number, header)?
+                    let before = start(mut world)
+                    let id = world.load_actor(data)
+                    let drawn = draws(mut before, world.rng)
+                    lines.push("$game $number/$header $things = ${carried_text(world, id)?} draws $drawn${game_events_text(mut world, true)}")
+                }
+            }
+        }
+        assert_lines(lines, "gear in files", [])?
+    }
+}
+
+// T660: the first area
+
+/// ColoredSword: WSWORD in the version of PST, whose items have the color of the weapon behind the header.
+priv fn colored_sword() -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = world_item("wsword")?
+    for i in 0u64..8 { bytes[i] = std.bytes.of_str("ITM V1.1")[i] }
+    patch(mut bytes, [(0x64, word_at(bytes, 0x64) + 40, 4), (0x6a, word_at(bytes, 0x6a) + 40, 4)])
+    let more: Vec<u8> = Vec.filled(40, 0)
+    patch(mut more, [(8, 0xffffffff, 4), (12, 5, 2)])
+    let all = bytes[..0x72].to_vec()
+    for byte in more { all.push(byte) }
+    for byte in bytes[0x72..] { all.push(byte) }
+    all
+}
+
+/// The stats of the player: "stats", "held" or "none" of FirstEquipment.
+priv fn give_quick_weapons(mut world: World, id: ActorId, stats: str, weapon: str) fails { NotFound } {
+    let _ = world.modify_actor(id) { mut a => a.personal = .None }
+    if stats == "none" { return }
+    let slots: Vec<u16> = Vec.filled(8, 0xffff)
+    let abilities: Vec<u16> = Vec.filled(8, 0xffff)
+    for i in 0u64..4 {
+        slots[i] = slot_at(world, "w$i")?.to_u16()
+        abilities[i] = 0
+        if world.rules.has(gemrb.ie.GFFlags.HAS_WEAPON_SETS) {
+            slots[i + 4] = slot_at(world, "s$i")?.to_u16()
+            abilities[i + 4] = 0
+        }
+    }
+    if stats == "held" { slots[0] = slot_at(world, weapon)?.to_u16() }
+    make_quick_weapons(mut world, id, slots, abilities)
+}
+
+/// FirstEquipment
+priv fn check_first_area(game: str) needs { std.sys.Fs, std.sys.Env, std.Log, std.test.Asserts } fails {
+    std.sys.IoError
+    std.Malformed
+    NotFound
+    AreaError
+} {
+    let t = std.r#test.TempDir.with_prefix("gemrb")?
+    defer std.r#test.TempDir.close_quiet(move t)
+    write_worn_items(t.path())?
+    if game == "pst" { write_item(t.path(), "wcolor", colored_sword()?)? }
+    let cases: Vec<(str, str, u16)> = [
+        ("-", "-", 0), ("w0:wsword", "w0", 0), ("w0:wsword", "-", 0), ("w0:wsword", "w1", 0), ("w0:wdagger w1:wsword", "w1", 0), ("w0:wdagger", "w0", 1),
+        ("w0:wdart*20", "w0", 0), ("w0:wtwohan", "w0", 0), ("w0:wbows q0:warrow*20", "w0", 0), ("w0:wbows q0:warrow*20", "q0", 0),
+        ("w0:wbows q0:warrow*20 q1:warrow*7", "q1", 0), ("w0:wbows", "w0", 0), ("w0:wbow q0:warrow*20", "w0", 0), ("w0:wbow q0:warrow*20", "q0", 0),
+        ("w0:wsword q0:warrow*20", "q0", 0), ("w0:wsword w1:wbows q0:warrow*20", "w0", 0), ("m:wsword w0:wdagger", "m", 0), ("m:wsword w0:wdagger", "w0", 0),
+        ("w0:wsword a:warmor", "w0", 0), ("a:wlight r:wring", "-", 0), ("w0:wcursed", "w0", 0), ("w0:wcursed w1:wsword", "w1", 0), ("w0:NOFILE", "w0", 0),
+        ("a:NOFILE w0:wsword", "w0", 0), ("b0:wsword b1:warmor i0:wpotion*3", "-", 0),
+    ]
+    if game == "pst" {
+        cases.push(("w0:wcolor", "w0", 0))
+        cases.push(("w0:wsword w1:wcolor", "w0", 0))
+    } else {
+        for (things, weapon) in [
+            ("w0:wsword s0:wshield", "w0"), ("w0:wsword s0:wdagger", "w0"), ("s0:wshield", "-"), ("w0:wtwohan s0:wshield", "w0"), ("w0:wbows q0:warrow*20 s0:wshield", "q0"),
+            ("w1:wsword s1:wshield", "w1"), ("h:whelm", "-"), ("h:whelms w0:wsword a:warmor", "w0"), ("m:wsword w0:wdagger s0:wshield", "m"),
+        ] { cases.push((things.clone(), weapon.clone(), 0)) }
+    }
+    let lines: Vec<str> = []
+    provide { gemrb.res.Live(equipment_files(game, t.path())?), Creatures.Files, Noted } {
+        let world = vector_world(1)?
+        let area = world.game.current.get()?
+        for stats in ["stats", "held", "none"] {
+            for (things, weapon, header) in cases {
+                if stats == "held" && (weapon.starts_with("w") || weapon == NO_WEAPON) { continue }
+                let id = new_creature(mut world, .Protagon)?
+                wear(mut world, id, things)?
+                let number = number_at_place(world, weapon)?
+                let _ = world.modify_actor(id) { mut a =>
+                    a.inventory.equipped = number
+                    a.inventory.equipped_header = header
+                    a.base[gemrb.ie.IE_COLORS.to_u64()] = 77
+                }
+                give_quick_weapons(mut world, id, stats, weapon)?
+                let before = start(mut world)
+                world.enter_area(id, area)
+                let drawn = draws(mut before, world.rng)
+                let looks = "${quick_text(world, id)?} ${figure_text(world, id)?}"
+                let base = world.actor(id).get()?.base.clone()
+                lines.push("$game $stats $weapon/$header $things = ${carried_text(world, id)?} $looks color ${base[gemrb.ie.IE_COLORS.to_u64()]} armor ${base[gemrb.ie.IE_ARMOR_TYPE.to_u64()]} draws $drawn${game_events_text(mut world)}")
+                gone(mut world, id)
+            }
+        }
+    }
+    assert_lines(lines, "gear in the first area in $game", [])?
+}
+
+test "T660 gear in the first area in bg2" { provide { std.sys.Host, std.Log.Null } { check_first_area("bg2")? } }
+
+test "T660 gear in the first area in iwd2" { provide { std.sys.Host, std.Log.Null } { check_first_area("iwd2")? } }
+
+test "T660 gear in the first area in pst" { provide { std.sys.Host, std.Log.Null } { check_first_area("pst")? } }
+
+/// D896: C++ looks for the weapon outside of the inventory, and the program ends. The fists fight for these numbers.
+test "T660 the number of an equipped weapon that is outside of the inventory" {
+    provide { std.sys.Host, std.Log.Null } {
+        for game in ["bg2", "iwd2", "pst"] {
+            let t = std.r#test.TempDir.with_prefix("gemrb")?
+            defer std.r#test.TempDir.close_quiet(move t)
+            provide { gemrb.res.Live(equipment_files(game, t.path())?), Creatures.Files, Noted } {
+                let world = vector_world(1)?
+                let area = world.game.current.get()?
+                let weapon = slot_at(world, "w0")?.to_u16()
+                let stopped: Vec<i32> = []
+                for line in gemrb.testkit.section_lines("known_differences_world.txt", "the number of an equipped weapon that is outside of the inventory in $game (D896)")? {
+                    let words = line.split(" ")
+                    let number = number_of(words[1])
+                    let id = world.load_actor(creature_wearing(world, game, "w0:wsword", number.to_i16(), 0)?)
+                    let _ = world.modify_actor(id) { mut a =>
+                        a.core.scripts = [resource(""); 8]
+                        a.personal = .None
+                    }
+                    if words[0] == "1" { make_quick_weapons(mut world, id, Vec.filled(8, weapon), Vec.filled(8, 0)) }
+                    world.enter_area(id, area)
+                    let inventory = world.actor(id).get()?.inventory
+                    assert inventory.slots[weapon.to_u64()].is_some()
+                    if words[2] == "stop" {
+                        stopped.push(number)
+                        if inventory.equipped != NO_EQUIPPED || inventory.equipped_header != 0 {
+                            std.test.fail_msg("$game, $line: got ${inventory.equipped}/${inventory.equipped_header} and not the fists")
+                        }
+                    }
+                    if number == 0 { assert inventory.equipped == 0 }
+                    gone(mut world, id)
+                }
+                let wanted: Vec<i32> = if game == "iwd2" { [-60, -32768, -60, -32768] } else { [5, 7, 8, 20, 500, 32767, -60, -32768, 5, 7, 8, 20, 500, 32767, -60, -32768] }
+                assert stopped == wanted
+            }
+        }
+    }
+}
+
+/// Read from C++ (SetEquippedQuickSlot and CheckWeaponQuickSlot in Actor.cpp): no section tells these.
+test "T660 what the quick weapons have to do with the equipped one" {
+    provide { std.sys.Host, std.Log.Null } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        write_worn_items(t.path())?
+        provide { gemrb.res.Live(equipment_files("bg2", t.path())?), Creatures.Files, Noted } {
+            let world = vector_world(1)?
+            let id = protagon(mut world)?
+            let (first, second, arrows) = (slot_at(world, "w0")?.to_u16(), slot_at(world, "w1")?.to_u16(), slot_at(world, "q0")?.to_u16())
+            let fist = world.rules.first_slot(FIST_SLOT)
+            // the number of a quick weapon, or of the fists, with an ability. The slot of the quick weapon counts, and it keeps the ability
+            for (quick, number, header, equipped, own, kept) in [
+                (first, 0i16, 1u16, 0i16, 1u16, 1u16), (second, 0, 0, 1, 0, 0), (fist, NO_EQUIPPED, 1, NO_EQUIPPED, 0, 0),
+            ] {
+                wear(mut world, id, "w0:wdagger w1:wsword")?
+                make_quick_weapons(mut world, id, [quick, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff], Vec.filled(8, 0))
+                world.set_equipped_quick(id, number, header)
+                let worn = world.actor(id).get()?.inventory
+                let got = quick_text(world, id)?
+                if worn.equipped != equipped || worn.equipped_header != own || !got.starts_with("quick $quick/$kept ") {
+                    std.test.fail_msg("$quick $number/$header: ${worn.equipped}/${worn.equipped_header} $got")
+                }
+            }
+            // arrows without their bow, and those with an ability that they do not have, leave the place to the fists
+            for (things, ability, stays) in [
+                ("w0:wbows q0:warrow*20", 0u16, true), ("w0:wbow q0:warrow*20", 0, false), ("w0:wsword q0:warrow*20", 0, false), ("q0:warrow*20", 0, false), ("w0:wbows q0:warrow*20", 5, false),
+            ] {
+                wear(mut world, id, things)?
+                make_quick_weapons(mut world, id, [arrows, first, first, first, 0xffff, 0xffff, 0xffff, 0xffff], [ability, 0, 0, 0, 0, 0, 0, 0])
+                world.check_quick_weapons(id)
+                let got = quick_text(world, id)?
+                if !got.starts_with(if stays { "quick $arrows/$ability " } else { "quick $fist/0 " }) { std.test.fail_msg("$things with the ability $ability: $got") }
+            }
+        }
+    }
+}
+
+// T661: attacks and armor
+
+/// ArmorItems
+priv fn write_armor_items(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    write_worn_items(dir)?
+    for kind in [60u32, 61, 62, 63, 64, 65, 66, 67, 68] { write_item(dir, "warm$kind", item_with("warmor", [(0x1c, kind, 2)])?)? }
+    for kind in [41u32, 47, 49, 53] { write_item(dir, "wshd$kind", item_with("wshield", [(0x1c, kind, 2)])?)? }
+}
+
+/// NoLevels, and then these.
+priv fn put_levels(mut world: World, id: ActorId, fighter: u32, monk: u32) {
+    put_stats(mut world, id, [(stat, 0u32) for stat in LEVEL_STATS])
+    put_stats(mut world, id, [(gemrb.ie.IE_LEVELFIGHTER, fighter), (gemrb.ie.IE_LEVELMONK, monk), (gemrb.ie.IE_CLASSLEVELSUM, fighter + monk)])
+}
+
+/// SetSpellState
+priv fn put_spell_state(mut actor: Actor, state: u32) {
+    actor.spell_states = Vec.filled(8, 0)
+    actor.spell_states[(state / 32).to_u64()] = 1 << (state % 32)
+}
+
+const RAPID_SHOT: u32 = 88
+const TENSER: u32 = 90
+
+const STAR_TABLE: str = "0\n 1 2 3 4 5 6 7 8 9 10 11 12 13\n0 0 0 0 0 0 0 0 0 0 0 0 0 0\n1 0 0 0 0 0 0 -1 -1 -1 -1 -1 -1 1\n2 -1 -1 -1 -1 -1 -1 1 1 1 1 1 1 -2\n3 -1 -1 -1 -1 -1 -1 1 1 1 1 1 1 -2\n4 -1 -1 -1 -1 -1 -1 1 1 1 1 1 1 -2\n5 1 1 1 1 1 1 -2 -2 -2 -2 -2 -2 2\n"
+
+test "T661 attacks with a second weapon in IWD2" {
+    provide { std.sys.Host, std.Log.Null } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        write_armor_items(t.path())?
+        provide { gemrb.res.Live(equipment_files("iwd2", t.path())?), Creatures.Files, Noted } {
+            let world = vector_world(1)?
+            let id = protagon(mut world)?
+            let lines: Vec<str> = []
+            for (fighter, monk, rapid, things, weapon, header) in [
+                (5u32, 0u32, false, "w0:wsword", "w0", 0u16), (5, 0, false, "w0:wsword s0:wdagger", "w0", 0), (5, 0, false, "w0:wsword s0:wshield", "w0", 0),
+                (5, 0, false, "w0:wsword s1:wdagger", "w0", 0), (5, 0, false, "s0:wdagger", "-", 0), (5, 0, false, "m:wsword s0:wdagger", "m", 0),
+                (11, 0, false, "w0:wsword s0:wdagger", "w0", 0), (20, 0, false, "w0:wsword s0:wdagger", "w0", 0), (5, 0, true, "w0:wsword", "w0", 0), (5, 0, true, "-", "-", 0),
+                (5, 0, false, "w0:wbows q0:warrow*20", "q0", 0), (5, 0, true, "w0:wbows q0:warrow*20", "q0", 0), (5, 0, true, "w0:wbows", "w0", 0),
+                (5, 0, false, "w0:wdart*20", "w0", 0), (5, 0, true, "w0:wdart*20", "w0", 0), (5, 0, true, "w0:wdagger", "w0", 0), (5, 0, true, "w0:wdagger", "w0", 1),
+                (20, 0, true, "w0:wbows q0:warrow*20", "q0", 0), (0, 11, false, "-", "-", 0), (0, 11, true, "w0:wdart*20", "w0", 0), (0, 11, false, "w0:wsword", "w0", 0),
+                (0, 11, false, "a:warm60", "-", 0), (0, 11, false, "a:warm67", "-", 0), (0, 11, false, "a:warm65", "-", 0), (0, 11, false, "a:warmor", "-", 0),
+                (0, 11, false, "s0:wshd41", "-", 0), (0, 11, false, "s0:wshd47", "-", 0), (0, 11, false, "s0:wshield", "-", 0), (0, 11, false, "s1:wshd47", "-", 0),
+                (0, 11, false, "m:wsword", "m", 0), (5, 11, false, "-", "-", 0), (5, 11, false, "a:warm60", "-", 0), (5, 11, false, "w0:wsword s0:wdagger", "w0", 0),
+            ] {
+                put_levels(mut world, id, fighter, monk)
+                put_stats(mut world, id, [(gemrb.ie.IE_NUMBEROFATTACKS, 0)])
+                wear_and_hold(mut world, id, things, weapon, header)?
+                let _ = world.modify_actor(id) { mut a => if rapid { put_spell_state(mut a, RAPID_SHOT) } else { a.spell_states = Vec.filled(8, 0) } }
+                let attacks = world.number_of_attacks(id)
+                let to_hit = world.actor(id).get()?.to_hit
+                lines.push("$fighter/$monk ${bit(rapid)} $weapon/$header $things = $attacks ${to_hit.base} ${to_hit.decrement}")
+            }
+            assert_lines(lines, "armed with a second weapon", [])?
+        }
+    }
+}
+
+/// `instead` of Stars: 1 is the spell state of Tenser's transformation, and 2 and 3 change the modified number of attacks to 4 and 5.
+priv layer Hastened(state: u32): Effects {
+    fn apply_all(mut world: World, actor: ActorId) {
+        let _ = world.modify_actor(actor) { mut a =>
+            if state == 1 { put_spell_state(mut a, TENSER) }
+            if state > 1 { a.modified[gemrb.ie.IE_NUMBEROFATTACKS.to_u64()] = state + 2 }
+        }
+    }
+    fn apply(mut _world: World, _effects: EffectList, _target: ActorId, _caster: Option<ScriptableRef>, _at: gemrb.geom.Point) {}
+    fn clean_up(mut _world: World, _actor: ActorId) {}
+    fn apply_spell(mut _world: World, _spell: gemrb.strings.ResRef, _target: ActorId, _caster: ActorId, _level: i32) {}
+    fn add_equipping(mut _world: World, _effects: EffectList, _target: ActorId) {}
+    fn remove_equipping(mut _world: World, _target: ActorId, _slot: i32) -> bool { false }
+    fn undo_spell(mut _world: World, _spell: gemrb.strings.ResRef, _target: ActorId) {}
+}
+
+test "T661 attacks by the stars of a weapon and with a launcher" {
+    provide { std.sys.Host, std.Log.Null } {
+        let lines: Vec<str> = []
+        for table in ["own", "none"] {
+            let t = std.r#test.TempDir.with_prefix("gemrb")?
+            defer std.r#test.TempDir.close_quiet(move t)
+            write_worn_items(t.path())?
+            write_item(t.path(), "woldfist", item_with("wsword", [(0x31, 254, 1)])?)?
+            write_item(t.path(), "wnoprof", item_with("wsword", [(0x31, 255, 1)])?)?
+            if table == "own" {
+                write_table(t.path(), "wspatck", STAR_TABLE)?
+            }
+            provide { gemrb.res.Live(equipment_files("bg2", t.path())?), Creatures.Files, Noted } {
+                let world = vector_world(1)?
+                for (class, level, stars, state, things, weapon) in [
+                    ("FIGHTER", 1u32, 0u32, 0u32, "w0:wsword", "w0"), ("FIGHTER", 1, 1, 0, "w0:wsword", "w0"), ("FIGHTER", 1, 2, 0, "w0:wsword", "w0"),
+                    ("FIGHTER", 7, 1, 0, "w0:wsword", "w0"), ("FIGHTER", 7, 2, 0, "w0:wsword", "w0"), ("FIGHTER", 13, 5, 0, "w0:wsword", "w0"),
+                    ("FIGHTER", 40, 7, 0, "w0:wsword", "w0"), ("FIGHTER", 13, 8, 0, "w0:wsword", "w0"), ("THIEF", 13, 1, 0, "w0:wsword", "w0"),
+                    ("THIEF", 13, 2, 0, "w0:wsword", "w0"), ("FIGHTER", 7, 0, 1, "w0:wsword", "w0"), ("MAGE", 13, 0, 1, "w0:wsword", "w0"),
+                    ("FIGHTER", 7, 2, 0, "w0:wsword s0:wdagger", "w0"), ("FIGHTER", 7, 0, 0, "w0:wsword s0:wdagger", "w0"), ("THIEF", 7, 2, 0, "w0:wsword s0:wdagger", "w0"),
+                    ("FIGHTER", 7, 2, 0, "w0:wsword s0:wshield", "w0"), ("FIGHTER", 7, 2, 0, "w0:wbows q0:warrow*20", "q0"), ("FIGHTER", 7, 2, 2, "w0:wbows q0:warrow*20", "q0"),
+                    ("FIGHTER", 7, 2, 2, "w0:wsword", "w0"), ("THIEF", 7, 2, 2, "w0:wsword", "w0"), ("FIGHTER", 7, 0, 2, "w0:wsword", "w0"), ("FIGHTER", 7, 2, 3, "w0:wsword", "w0"),
+                    ("THIEF", 7, 2, 3, "w0:wsword", "w0"), ("FIGHTER", 7, 0, 3, "w0:wsword", "w0"), ("FIGHTER", 7, 2, 0, "w0:wdart*20", "w0"),
+                    ("FIGHTER", 7, 2, 0, "w0:woldfist", "w0"), ("FIGHTER", 7, 2, 0, "w0:wnoprof", "w0"), ("MONK", 7, 2, 0, "-", "-"), ("MONK", 13, 2, 0, "w0:wsword", "w0"),
+                ] {
+                    // without the table the stars do nothing
+                    if table == "none" && state == 0 && stars != 5 { continue }
+                    let number: u32 = match class { "MAGE" => 1, "FIGHTER" => 2, "THIEF" => 4, _ => 20 }
+                    // 0x4000 is no kit, and the last four are the proficiencies of the weapons
+                    let id = protagon(mut world)?
+                    put_stats(mut world, id, [
+                        (gemrb.ie.IE_CLASS, number), (gemrb.ie.IE_LEVEL, level), (gemrb.ie.IE_KIT, 0x4000), (gemrb.ie.IE_NUMBEROFATTACKS, 2), (90, stars), (96, stars), (104, stars), (106, stars),
+                    ])
+                    wear_and_hold(mut world, id, things, weapon)?
+                    if state == 2 { give_effect(mut world, id, "AttacksPerRoundModifier", 1)? }
+                    provide { Hastened(state) } { world.refresh_effects(id) }
+                    let (base, modified) = {
+                        let a = world.actor(id).get()?
+                        (a.base[gemrb.ie.IE_NUMBEROFATTACKS.to_u64()], a.modified[gemrb.ie.IE_NUMBEROFATTACKS.to_u64()])
+                    }
+                    lines.push("$table $class $level $stars $state $weapon $things = $base $modified ${world.number_of_attacks(id)}")
+                    gone(mut world, id)
+                }
+            }
+        }
+        assert_lines(lines, "armed with stars", [])?
+    }
+}
+
+/// Read from C++ (BAB2APR in Actor.cpp): no section tells these. A thrown dagger is an ability of the quick weapon.
+test "T661 rapid shot by the ability of the quick weapon and without a bonus" {
+    provide { std.sys.Host, std.Log.Null } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        provide { gemrb.res.Live(equipment_files("iwd2", t.path())?), Creatures.Files, Noted } {
+            let world = vector_world(1)?
+            let id = protagon(mut world)?
+            for (fighter, ability, things, wanted) in [(5u32, 0u16, "w0:wdagger", 2i32), (5, 1, "w0:wdagger", 4), (0, 0, "w0:wdart*20", 2)] {
+                put_levels(mut world, id, fighter, 0)
+                put_stats(mut world, id, [(gemrb.ie.IE_NUMBEROFATTACKS, 0)])
+                wear_and_hold(mut world, id, things, "w0")?
+                let slots: Vec<u16> = Vec.filled(8, 0xffff)
+                slots[0] = slot_at(world, "w0")?.to_u16()
+                make_quick_weapons(mut world, id, slots, Vec.filled(8, ability))
+                world.cache_weapons(id)
+                let _ = world.modify_actor(id) { mut a => put_spell_state(mut a, RAPID_SHOT) }
+                let got = world.number_of_attacks(id)
+                if got != wanted { std.test.fail_msg("$fighter $things with the ability $ability: got $got") }
+                // the chance to hit stays the same
+                assert world.actor(id).get()?.to_hit.base == fighter.to_i32()
+            }
+        }
+    }
+}
+
+/// The class of a thief with a kit that is in clswpbon.2da.
+const KIT_CASE: u32 = 104
+
+/// Read from C++ (GetStyleExtraAPR and RefreshPCStats in Actor.cpp): no section tells these.
+test "T661 the level for the stars, stars with the transformation, and a launcher with another base" {
+    provide { std.sys.Host, std.Log.Null } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        write_table(t.path(), "wspatck", STAR_TABLE)?
+        write_table(t.path(), "clswpbon", "0\n GETS_PROF_APR UNARMED_DIVISOR ZERO_SKILL_THAC0\nFIGHTER 1 0 2\nTHIEF 0 0 3\nKIT_THREE 1 0 3\n")?
+        provide { gemrb.res.Live(equipment_files("bg2", t.path())?), Creatures.Files, Noted } {
+            let world = vector_world(1)?
+            let kit = world.rules.kits.find({ own => own.name == "KIT_THREE" }).get()?.id
+            // the level 6 is still in the sixth column, and the level 13 in the last. The highest of three levels counts, and a kit can do as much as a class
+            for (class, levels, stars, state, before, has_launcher, base, modified) in [
+                (2u32, [6u32, 0, 0], 2u32, 0u32, 2u32, false, 3u32, 3u32), (2, [12, 0, 0], 1, 0, 2, false, 3, 3), (2, [6, 7, 0], 2, 0, 2, false, 4, 4), (2, [6, 1, 7], 2, 0, 2, false, 4, 4),
+                (4, [7, 0, 0], 2, 0, 2, false, 3, 3), (KIT_CASE, [7, 0, 0], 2, 0, 2, false, 4, 4), (2, [7, 0, 0], 2, 1, 2, false, 4, 4), (2, [7, 0, 0], 2, 2, 3, false, 4, 5),
+                (2, [7, 0, 0], 2, 2, 3, true, 4, 6),
+            ] {
+                let id = protagon(mut world)?
+                put_stats(mut world, id, [
+                    (gemrb.ie.IE_CLASS, if class == KIT_CASE { 4 } else { class }), (gemrb.ie.IE_LEVEL, levels[0]), (gemrb.ie.IE_LEVEL2, levels[1]), (gemrb.ie.IE_LEVEL3, levels[2]),
+                    (gemrb.ie.IE_KIT, if class == KIT_CASE { kit } else { 0x4000 }), (90, stars),
+                ])
+                wear_and_hold(mut world, id, "w0:wsword", "w0")?
+                put_stats(mut world, id, [(gemrb.ie.IE_NUMBEROFATTACKS, before)])
+                if has_launcher { give_effect(mut world, id, "AttacksPerRoundModifier", 1)? }
+                provide { Hastened(state) } { world.refresh_effects(id) }
+                let a = world.actor(id).get()?
+                let got = (a.base[gemrb.ie.IE_NUMBEROFATTACKS.to_u64()], a.modified[gemrb.ie.IE_NUMBEROFATTACKS.to_u64()])
+                if got != (base, modified) { std.test.fail_msg("class $class, levels ${levels[0]} ${levels[1]} ${levels[2]}, stars $stars, state $state, before $before: got ${got.0} ${got.1}") }
+                gone(mut world, id)
+            }
+        }
+    }
+}
+
+test "T661 armor limits the bonus of the dexterity and of the wisdom" {
+    provide { std.sys.Host, std.Log.Null } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        write_armor_items(t.path())?
+        let cases: Vec<(u32, u32, u32, u32, str)> = []
+        for things in [
+            "-", "a:warmor", "a:warm60", "a:warm61", "a:warm62", "a:warm63", "a:warm64", "a:warm65", "a:warm66", "a:warm67", "a:warm68", "s0:wshd41", "s0:wshd47", "s0:wshd49",
+            "s0:wshd53", "s0:wshield", "s1:wshd47", "a:warm67 s0:wshd41", "b0:warm65",
+        ] {
+            cases.push((0, 30, 18, 0, things.clone()))
+            cases.push((5, 30, 18, 0, things.clone()))
+        }
+        for one in [
+            (0u32, 14u32, 10u32, 0u32, "a:warm62"), (0, 12, 10, 0, "a:warm65"), (0, 4, 10, 0, "a:warm65"), (5, 4, 4, 0, "a:warm67"), (0, 30, 18, gemrb.ie.STATE_BLIND, "a:warm60"),
+            (5, 17, 18, 0, "-"), (5, 17, 18, 0, "a:warm65"),
+        ] { cases.push(one.clone()) }
+        let lines: Vec<str> = []
+        for game in ["iwd2", "bg2"] {
+            provide { gemrb.res.Live(equipment_files(game, t.path())?), Creatures.Files, Noted } {
+                let world = vector_world(1)?
+                for (monk, dexterity, wisdom, state, things) in cases {
+                    // the table of BG2 ends at 25, and armor limits nothing there
+                    if game == "bg2" && dexterity == 30 { continue }
+                    let id = protagon(mut world)?
+                    put_stats(mut world, id, [(gemrb.ie.IE_DEX, dexterity), (gemrb.ie.IE_WIS, wisdom), (gemrb.ie.IE_STATE_ID, state)])
+                    if game == "iwd2" {
+                        put_levels(mut world, id, 5 - monk, monk)
+                        put_stats(mut world, id, [(gemrb.ie.IE_FEATS1, 0), (gemrb.ie.IE_FEATS2, 0), (gemrb.ie.IE_FEATS3, 0)])
+                    }
+                    wear_and_hold(mut world, id, things, NO_WEAPON)?
+                    let _ = world.modify_actor(id) { mut a => a.armor_class.natural = 10 }
+                    world.refresh_effects(id)
+                    let armor = world.actor(id).get()?.armor_class
+                    lines.push("$game $monk $dexterity $wisdom ${hex_text(state)} $things = ${armor.dexterity} ${armor.wisdom} ${armor.total}")
+                    gone(mut world, id)
+                }
+            }
+        }
+        assert_lines(lines, "armed with limits of armor", [])?
+    }
+}
+
+test "T661 what protects against critical hits" {
+    provide { std.sys.Host, std.Log.Null } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        write_worn_items(t.path())?
+        for (name, original) in [("wtarmor", "warmor"), ("wtsword", "wsword"), ("wtring", "wring"), ("wtshield", "wshield")] {
+            write_item(t.path(), name, item_with(original, [(0x18, word_at(world_item(original)?, 0x18) | 0x2000000, 4)])?)?
+        }
+        let lines: Vec<str> = []
+        for game in ["bg2", "iwd2", "pst"] {
+            provide { gemrb.res.Live(equipment_files(game, t.path())?), Creatures.Files, Noted } {
+                let world = vector_world(1)?
+                let id = protagon(mut world)?
+                for (things, weapon) in [
+                    ("-", "-"), ("h:whelm", "-"), ("h:whelms", "-"), ("h:NOFILE", "-"), ("s0:wtshield", "-"), ("s0:wtshield^40", "-"), ("s0:wshield^40", "-"), ("a:warmor", "-"),
+                    ("a:wtarmor", "-"), ("a:wtarmor h:whelm", "-"), ("w0:wsword", "w0"), ("w0:wtsword", "w0"), ("w0:wtsword", "-"), ("w0:wsword w1:wtsword", "w0"),
+                    ("r:wtring", "-"), ("r:wtring^40", "-"), ("r:wring^40", "-"), ("b0:wtarmor^40", "-"), ("b0:whelms", "-"),
+                ] {
+                    // PST has no slots for them
+                    if game == "pst" && (things.starts_with("h") || things.starts_with("s") || things.contains(" h:")) { continue }
+                    wear_and_hold(mut world, id, things, weapon)?
+                    lines.push("$game $weapon $things = ${bit(world.averts_critical(id))}")
+                }
+            }
+        }
+        assert_lines(lines, "armed against critical hits", [])?
+    }
+}
+
+/// D898: C++ crashes, as it asks for the kind of an item that is not there. The hand counts as empty.
+test "T661 an item without a file in the other hand is no second weapon" {
+    provide { std.sys.Host, std.Log.Null } {
+        let known: Vec<str> = []
+        for game in ["bg2", "iwd2"] {
+            let t = std.r#test.TempDir.with_prefix("gemrb")?
+            defer std.r#test.TempDir.close_quiet(move t)
+            provide { gemrb.res.Live(equipment_files(game, t.path())?), Creatures.Files, Noted } {
+                let world = vector_world(1)?
+                let id = protagon(mut world)?
+                // the things, and the same with an empty hand
+                for (things, bare, how) in [
+                    ("w0:wsword s0:wshield", "", "goes on"), ("w0:wsword s0:NOFILE", "w0:wsword", "crash"), ("w0:wtwohan s0:NOFILE", "w0:wtwohan", "goes on"),
+                ] {
+                    known.push("$game $things $how")
+                    if bare == "" { continue }
+                    let seen: Vec<str> = []
+                    for text in [bare.clone(), things.clone()] {
+                        wear_and_hold(mut world, id, text, "w0")?
+                        let equipped = world.actor(id).get()?.inventory.equipped
+                        seen.push("$equipped two ${bit(world.is_dual_wielding(id))} ${figure_text(world, id)?} attacks ${world.number_of_attacks(id)}")
+                    }
+                    if seen[0] != seen[1] || !seen[0].starts_with("0 two 0 ") { std.test.fail_msg("$game $things: got ${seen[1]}, with an empty hand ${seen[0]}") }
+                    assert world.actor(id).get()?.inventory.slots[slot_at(world, "s0")?].is_some()
+                }
+            }
+        }
+        assert gemrb.testkit.section_lines("known_differences_world.txt", "an item without a file in the other hand (D898)")? == known
+    }
+}
+
+// T662: things over time
+
+test "T662 a rest charges items" {
+    provide { std.sys.Host, std.Log.Null } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let (charges, recharge) = (ability_place("wwand", 0, 34)?, ability_place("wwand", 0, 38)?)
+        let first = word_at(world_item("wwand")?, recharge)
+        write_item(t.path(), "wmuch", item_with("wwand", [(charges, 100, 2), (recharge, first | RECHARGES, 4)])?)?
+        write_item(t.path(), "wdays", item_with("wwand", [(charges, 100, 2), (recharge, first & ~RECHARGES, 4)])?)?
+        let cases: Vec<(str, u32, u16, u16)> = []
+        for hours in [0u32, 1, 2, 8, 24, 200] { for (one, two) in [(0u16, 0u16), (95, 2), (100, 3), (120, 5)] { cases.push(("", hours, one, two)) } }
+        for hours in [1u32, 4, 7, 8, 9] { cases.push(("rest ", hours, 0, 0)) }
+        cases.push(("party", 0, 0, 0))
+        provide { gemrb.res.Live(equipment_files("bg2", t.path())?), Creatures.Files, Noted } {
+            let world = vector_world(1)?
+            let id = member(mut world)?
+            let lines: Vec<str> = []
+            for (way, hours, one, two) in cases {
+                wear(mut world, id, "b0:wwand b1:wmuch b2:wdays b3:NOFILE a:warmor")?
+                for i in 0u64..3 { set_charges(mut world, id, slot_at(world, "b$i")?, [one, two, 9]) }
+                match way {
+                    "" => world.charge_items(id, hours),
+                    "party" => { let _ = world.rest_party(0, .None, 1) }
+                    _ => world.refresh_actor(id, hours),
+                }
+                let text = ""
+                for i in 0u64..3 {
+                    let slot = slot_at(world, "b$i")?
+                    let usages = if world.actor(id).get()?.inventory.slots[slot] is .Some(entry) { entry.item.usages.clone() } else { fail NotFound {} }
+                    text = "$text ${usages[0]}/${usages[1]}/${usages[2]}"
+                }
+                lines.push("${if way == "party" { way.clone() } else { "$way$hours" }} $one/$two =$text")
+            }
+            assert_lines(lines, "belongings charged by a rest", [])?
+
+            // D878: C++ adds with 16 bits (ChargeAllItems in Inventory.cpp), so that 65535 and one hour are 0. Here the counter is filled up
+            wear(mut world, id, "b0:wwand")?
+            set_charges(mut world, id, slot_at(world, "b0")?, [0, 0xffff, 0])
+            world.charge_items(id, 1)
+            let charged = carried_text(world, id)?
+            if !charged.contains("=wwand*0/3/0:") { std.test.fail_msg("a counter of 65535: got $charged") }
+        }
+    }
+}
+
+test "T662 items that expire" {
+    provide { std.sys.Host, std.Log.Null } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        for (name, original) in [("wlast", "wsword"), ("wgone", "wring"), ("wdarts", "wdart")] {
+            let bytes = world_item(original)?
+            replaced_by(mut bytes, "WBROKEN")
+            write_item(t.path(), name, bytes)?
+        }
+        let lines: Vec<str> = []
+        for game in ["bg2", "iwd2", "pst"] {
+            provide { gemrb.res.Live(equipment_files(game, t.path())?), Creatures.Files, Noted } {
+                let world = vector_world(1)?
+                let hour = world.rules.time.hour_size
+                world.control.options.insert("Bored Timeout", 0)
+                let first = member(mut world)?
+                let other = put_creature(mut world, world.game.current.get()?, .Protagon, at(500, 900))?
+                lines.push("$game hour = $hour")
+                for (things, weapon, ticks, end) in [
+                    ("b0:wgone", "-", hour, 0u32), ("b0:wgone", "-", hour, 10), ("b0:wgone", "-", hour, 11), ("b0:wgone", "-", hour, 12), ("b0:wgone", "-", hour - 1, 11),
+                    ("b0:wgone", "-", 3 * hour, 12), ("b0:wring", "-", hour, 11), ("b0:NOFILE", "-", hour, 11), ("w0:wlast w1:wdagger", "w0", hour, 11),
+                    ("w0:wlast w1:wdagger", "w1", hour, 11), ("w0:wlast", "w0", hour, 11), ("w0:wdarts*5 w1:wdagger", "w0", hour, 11), ("w0:wdarts*5 b0:wgone", "w0", hour, 11),
+                    ("m:wlast w0:wdagger", "m", hour, 11), ("r:wgone w0:wsword", "w0", hour, 11),
+                ] {
+                    world.game.time = 10 * hour
+                    let slot = slot_at(world, things_of(things)[0].place)?
+                    for id in [first, other] {
+                        wear_and_hold(mut world, id, things, weapon)?
+                        let _ = world.modify_actor(id) { mut a =>
+                            if a.inventory.slots[slot].clone() is .Some(entry) {
+                                entry.item.expired = if end == 0 { 0 } else { (end + 255).to_u16() }
+                                a.inventory.slots[slot] = .Some(entry)
+                            }
+                        }
+                    }
+                    let before = start(mut world)
+                    world.advance_time(ticks)
+                    let drawn = draws(mut before, world.rng)
+                    lines.push("$game $weapon $ticks $end $things = ${carried_text(world, first)?} and ${carried_text(world, other)?} draws $drawn${game_events_text(mut world)}")
+                }
+                // a file has the days that are left
+                world.game.time = 5 * hour
+                for id in [first, other] { wear(mut world, id, "-")? }
+                let place = slot_at(world, "b0")?
+                let made = world.read_item(gemrb.formats.CarriedItem { name: resource("WGONE"), expired: 2, usages: [1, 0, 0], flags: 1 }, 5)
+                let _ = world.modify_actor(first) { mut a => a.inventory.slots[place] = made.clone() }
+                world.weigh(first)
+                let hours = 5i32
+                while hours < 200 {
+                    let has_it = if world.actor(first).get()?.inventory.slots[place] is .Some(entry) { entry.item.name == resource("WGONE") } else { false }
+                    if !has_it { break }
+                    world.advance_time(hour)
+                    hours += 1
+                }
+                lines.push("$game loaded = $hours")
+            }
+        }
+        assert_lines(lines, "belongings that expire", [])?
+    }
+}
+
+/// Read from C++ (AdvanceTime in Game.cpp): only the area that is shown now. Items elsewhere last until the hour changes while the party is there.
+test "T662 items in another area do not expire" {
+    provide { std.sys.Host, std.Log.Null } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        provide { gemrb.res.Live(equipment_files("bg2", t.path())?), Creatures.Files, Noted } {
+            let world = vector_world(1)?
+            let hour = world.rules.time.hour_size
+            let other = world.build_area(resource("OTHER"), gemrb.formats.Area { wed: resource("AR0100"), kind: 1, songs: Vec.filled(10, 0) }, true)?
+            let slot = slot_at(world, "b0")?
+            let ids = [member(mut world)?, member(mut world)?]
+            world.move_actor(ids[1], .Some(other))?
+            for id in ids {
+                wear(mut world, id, "b0:wring")?
+                let _ = world.modify_actor(id) { mut a =>
+                    if a.inventory.slots[slot].clone() is .Some(entry) {
+                        entry.item.expired = 1
+                        a.inventory.slots[slot] = .Some(entry)
+                    }
+                }
+            }
+            world.advance_time(hour)
+            assert !carried_text(world, ids[0])?.contains("wring") && carried_text(world, ids[1])?.contains("wring")
+        }
+    }
+}
+
+/// Pile: what lies there goes away.
+priv fn pile_text(mut world: World, place: gemrb.geom.Point) -> str needs { gemrb.res.Resources } fails { NotFound } {
+    let pile = world.pile_at(world.game.current.get()?, place).get()?
+    let items: Vec<str> = []
+    while !world.container(pile).get()?.inventory.slots.is_empty() { items.push(item_text(world.take_from_container(pile, 0, 0))) }
+    list_or_dash(items, ",")
+}
+
+/// One who leaves, and what comes of his things. The first member is in the first area, or in the "other" one, or in "none".
+priv struct Leaving {
+    name: str
+    first: str
+    second: str
+    has_line: bool = false
+    feedback: u32 = 0xffffffff
+    place: str = "here"
+    gains: str = ""
+    stays: str = ""
+    pile: str = ""
+    texts: str = ""
+}
+
+const LEFT_THINGS: [str; 4] = ["b0:wquest", "b0:wquest b1:wring b2:wsword", "w0:wsword b0:wquest^8", "b0:wquest b1:wring^8"]
+
+/// LeavingLines
+priv fn leaving_lines(games: [str]) -> Vec<str> needs { std.sys.Fs, std.sys.Env, std.Log } fails { std.sys.IoError, NotFound, AreaError } {
+    let lines: Vec<str> = []
+    for game in games {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        provide { gemrb.res.Live(equipment_files(game, t.path())?), Creatures.Files, Noted } {
+            let world = vector_world(1)?
+            for returned in [true, false] {
+                for things in LEFT_THINGS {
+                    let first = member(mut world)?
+                    let second = member(mut world, at(500, 900))?
+                    wear(mut world, first, "b0:wring")?
+                    wear(mut world, second, things)?
+                    let _ = game_events_text(mut world)
+                    let answer = if world.leave_party(second, returned) is .Some(place) { "$place" } else { "-1" }
+                    let events = game_events_text(mut world)
+                    lines.push("$game ${bit(returned)} $things = $answer ${carried_text(world, first)?} and ${carried_text(world, second)?} pile ${pile_text(mut world, at(600, 900))?}$events")
+                    // both stay among the NPCs, so that the answers count on
+                    let _ = world.leave_party(first)
+                    for id in [first, second] { world.move_actor(id, .None)? }
+                }
+            }
+        }
+    }
+    lines
+}
+
+test "T662 the things of one who leaves the party" {
+    provide { std.sys.Host, std.Log.Null } { assert_lines(leaving_lines(["bg2", "iwd2", "pst"])?, "belongings of one who leaves", [])? }
+}
+
+/// D897: C++ gives everything but the critical items to the first member, and it never ends if nobody is left. Here only the critical ones go to him.
+test "T662 critical items go to the first member" {
+    provide { std.sys.Host, std.Log.Null } {
+        let games = ["bg1", "how", "iwd"]
+        let (quest, ring) = ("wquest*1/0/0:108:0:0:0", "wring*1/0/0:4420:0:0:0")
+        let (fist, sword) = ("10=FIST*0/0/0:2109:0:0:0", "wsword*1/0/0:4420:0:4:0")
+        let wanted: Vec<str> = []
+        for game in games {
+            for returned in [true, false] {
+                for i in 0..LEFT_THINGS.len() {
+                    let others: str = match i { 0 => "", 1 => " 19=$ring 20=$sword", 2 => " 35=$sword", _ => " 19=wring*1/0/0:4428:0:0:0" }
+                    let weight: u32 = if i == 1 || i == 2 { 4 } else { 0 }
+                    let (got, kept, events) = if returned { (" 19=$quest", "", "say ff0000ff $$H20; flags 8c") } else { ("", " 18=$quest", "flags 84") }
+                    let answer = 2 * i + (if returned { 0 } else { 8 })
+                    wanted.push("$game ${bit(returned)} ${LEFT_THINGS[i]} = $answer equipped 1000/0 weight 0 $fist 18=$ring$got and equipped 1000/0 weight $weight $fist$kept$others pile - | $events")
+                }
+            }
+        }
+        let known = gemrb.testkit.section_lines("known_differences_world.txt", "critical items of one who leaves (D897)")?
+        assert known.len() == wanted.len() + 3
+        // C++ differs where the items come back, and only there
+        for i in 0..wanted.len() { assert (wanted[i] == known[i]) == (i / 4 % 2 == 1) }
+        assert known[wanted.len()..] == ["the last one - ends", "the last one b0:wquest ends", "the last one b0:wring endless"]
+        let got = leaving_lines(games)?
+        for i in 0..wanted.len() { if got[i] != wanted[i] { std.test.fail_msg("line ${i + 1}: got ${got[i]}, wanted ${wanted[i]}") } }
+
+        // without another member he keeps everything
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        provide { gemrb.res.Live(equipment_files("bg1", t.path())?), Creatures.Files, Noted } {
+            let world = vector_world(1)?
+            for things in ["-", "b0:wquest", "b0:wring", "b0:wring b1:wquest"] {
+                let id = member(mut world)?
+                wear(mut world, id, things)?
+                let before = carried_text(world, id)?
+                let _ = world.leave_party(id, true)
+                assert world.game.party.is_empty() && carried_text(world, id)? == before
+                gone(mut world, id)
+            }
+        }
+    }
+}
+
+/// D897: what finds no room falls to the ground under the first member, in his area. C++ takes the area of the one who leaves (MoveItemCore in
+/// GSUtils.cpp), and ends if he has none. The rest is read from C++, and here an item stays if there is no ground. Worn critical items go too.
+test "T662 critical items that find no room (D897)" {
+    provide { std.sys.Host, std.Log.Null } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let rings = std.text.join(["b$i:wring" for i in 1u64..16], " ")
+        provide { gemrb.res.Live(equipment_files("bg1", t.path())?), Creatures.Files, Noted } {
+            let world = vector_world(1)?
+            let here = world.game.current.get()?
+            let other = world.build_area(resource("OTHER"), gemrb.formats.Area { wed: resource("AR0100"), kind: 1, songs: Vec.filled(10, 0) }, true)?
+            // the things of both, where the first one is, his line for a full backpack, the options, and what has to be: his new things, those that stay, the pile and the texts
+            let cases: Vec<Leaving> = [
+                Leaving { name: "full", first: "b0:wring RINGS", second: "b0:wquest", pile: "wquest*1/", texts: "no room" },
+                Leaving { name: "full with a voice", first: "b0:wring RINGS", second: "b0:wquest", has_line: true, pile: "wquest*1/", texts: "voice, no room" },
+                Leaving { name: "without feedback", first: "b0:wring RINGS", second: "b0:wquest", has_line: true, feedback: 0, pile: "wquest*1/", texts: "voice" },
+                Leaving { name: "free without feedback", first: "b0:wring", second: "b0:wquest", feedback: 0, gains: "wquest*1/" },
+                Leaving { name: "in another area", first: "b0:wring RINGS", second: "b0:wquest", place: "other", pile: "wquest*1/", texts: "no room" },
+                Leaving { name: "in no area", first: "b0:wring RINGS", second: "b0:wquest", place: "none", stays: "wquest*1/" },
+                Leaving { name: "in no area with room", first: "b0:wring", second: "b0:wquest", place: "none", gains: "wquest*1/", texts: "got item" },
+                Leaving { name: "worn", first: "b0:wring", second: "a:warmor^108", gains: "warmor*1/", texts: "got item" },
+                Leaving { name: "worn and full", first: "b0:wring RINGS", second: "a:warmor^108", pile: "warmor*1/", texts: "no room" },
+                Leaving { name: "a stack with room, in no area", first: "b0:warrow*10 RINGS", second: "b0:warrow*5^100", place: "none", gains: "warrow*15/", texts: "got item" },
+                Leaving { name: "a stack without room, in no area", first: "b0:warrow*38 RINGS", second: "b0:warrow*5^100", place: "none", stays: "warrow*5/" },
+            ]
+            for one in cases {
+                let first = member(mut world)?
+                let second = member(mut world, at(500, 900))?
+                wear(mut world, first, one.first.replace("RINGS", rings))?
+                wear(mut world, second, one.second)?
+                let _ = world.modify_actor(first) { mut a =>
+                    a.personal = .None
+                    a.make_personal()
+                    a.texts[68] = if one.has_line { 777 } else { NO_TEXT }
+                }
+                let place: Option<AreaId> = match one.place { "here" => .Some(here), "other" => .Some(other), _ => .None }
+                if place != .Some(here) { world.move_actor(first, place)? }
+                world.control.feedback = one.feedback
+                let (before, own) = (carried_text(world, first)?, carried_text(world, second)?)
+                let _ = game_events_text(mut world)
+                let _ = world.leave_party(second, true)
+                let events = game_events_text(mut world, true)
+                let (after, left) = (carried_text(world, first)?, carried_text(world, second)?)
+                if one.gains.is_empty() { assert_text(after, before, "the first member, ${one.name}") } else if before.contains("=${one.gains}") || !after.contains("=${one.gains}") {
+                    std.test.fail_msg("${one.name}: the first member has $after")
+                }
+                if one.stays.is_empty() { assert_text(left, "equipped 1000/0 weight 0 10=FIST*0/0/0:2109:0:0:0", "the one who leaves, ${one.name}") } else {
+                    assert_text(left, own, "the one who leaves, ${one.name}")
+                    assert left.contains("=${one.stays}")
+                }
+                let said: Vec<str> = []
+                for part in events.split("; ") {
+                    for (code, text) in [("$$777", "voice"), ("$$H${gemrb.ie.HCStrings.GotItem}", "got item"), ("$$H${gemrb.ie.HCStrings.InventoryFullItemDrop}", "no room")] {
+                        if part.ends_with(code) { said.push(text.clone()) }
+                    }
+                }
+                if std.text.join(said, ", ") != one.texts { std.test.fail_msg("${one.name}: got the texts $events") }
+                // under the feet of the first one, and nowhere else
+                for area in [here, other] {
+                    for (at_first, point) in [(true, at(600, 900)), (false, at(500, 900))] {
+                        let pile = world.pile_at(area, point).get()?
+                        let lies = list_or_dash([item_text(entry) for entry in world.container(pile).get()?.inventory.slots], ",")
+                        let is_here = at_first && !one.pile.is_empty() && place == .Some(area)
+                        if (lies != "-") != is_here || (is_here && !lies.starts_with(one.pile)) { std.test.fail_msg("${one.name}: the pile is $lies") }
+                        world.modify_container(pile) { mut heap => heap.inventory.slots.clear() }
+                    }
+                }
+                let _ = world.leave_party(first)
+                for id in [first, second] { gone(mut world, id) }
+            }
+        }
+    }
+}
+
+/// BagWith: the store of a bag with these items, each once and identified.
+priv fn write_bag(dir: str, name: str, items: [str]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.sys.Fs.read("gemrb/tests/resources/formats/sto/v1.sto")?
+    patch(mut bytes, [(8, 4, 4), (0x30, 0, 4), (0x34, bytes.len().to_u32(), 4), (0x38, items.len().to_u32(), 4)])
+    for item in items {
+        let entry: Vec<u8> = Vec.filled(28, 0)
+        for i in 0..item.len() { entry[i] = std.bytes.of_str(item)[i] }
+        patch(mut entry, [(10, 1, 2), (16, 1, 4), (20, 1, 4)])
+        for byte in entry { bytes.push(byte) }
+    }
+    std.sys.Fs.write("$dir/$name.sto", bytes)?
+}
+
+/// BagLine
+priv fn bag_text(mut world: World, name: str) -> str needs { std.Log, gemrb.res.Resources } {
+    let _ = world.load_shop(resource(name))
+    let .Some(shop) = world.shops.get_view(resource(name)) else { return "no bag" }
+    list_or_dash(["${res_text(entry.item.name)}*${entry.stock}" for entry in shop.store.items], ",")
+}
+
+test "T662 keys in bags" {
+    provide { std.sys.Host, std.Log.Null } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        write_bag(t.path(), "wbag", ["WSWORD", "WRING", "WQUEST", "WRING"])?
+        write_bag(t.path(), "wbag2", ["WRING"])?
+        write_item(t.path(), "wbag2", world_item("wbag")?)?
+        provide { gemrb.res.Live(equipment_files("bg2", t.path())?), Creatures.Files, Noted } {
+            let world = vector_world(1)?
+            let area = world.game.current.get()?
+            let index = world.find_area(area).get()?
+            let lines: Vec<str> = []
+            for (way, who, things) in [
+                ("keep", 0u64, ["-", "-", "-"]), ("keep", 0, ["b0:wring", "-", "-"]), ("keep", 0, ["b0:wbag", "-", "-"]), ("keep", 0, ["-", "b0:wbag", "-"]),
+                ("keep", 0, ["-", "-", "b0:wbag"]), ("keep", 2, ["b0:wbag", "-", "-"]), ("keep", 2, ["-", "-", "b0:wbag"]), ("remove", 0, ["b0:wring", "-", "-"]),
+                ("remove", 0, ["b0:wring b1:wbag", "-", "-"]), ("remove", 0, ["b0:wbag", "-", "-"]), ("remove", 0, ["-", "b0:wbag", "-"]), ("remove", 0, ["b0:wbag", "b0:wring", "-"]),
+                ("remove", 0, ["b0:wbag b1:wbag2", "-", "-"]), ("remove", 1, ["-", "-", "b0:wbag"]), ("remove", 2, ["-", "-", "b0:wbag"]), ("quest", 0, ["b0:wquest", "-", "-"]),
+                ("quest", 0, ["b0:wquest b1:wbag", "-", "-"]), ("quest", 0, ["b0:wbag", "-", "-"]), ("chest", 0, ["b0:wring", "-", "-"]), ("chest", 0, ["-", "b0:wbag", "-"]),
+                ("chest", 0, ["-", "-", "-"]), ("no key", 0, ["b0:wbag", "-", "-"]), ("open", 0, ["-", "-", "-"]),
+            ] {
+                // each line begins with the bags as in their files
+                world.shops = Map.new()
+                let actors = [member(mut world)?, member(mut world, at(500, 900))?, put_creature(mut world, area, .Protagon, at(550, 900))?]
+                for i in 0u64..3 { wear(mut world, actors[i], things[i])? }
+                let chest = world.add_container(area, variable("chest"))?
+                let place = world.areas[index].containers.len() - 1
+                world.areas[index].containers[place].kind = 2
+                world.areas[index].containers[place].trap.outline = box_outline(580, 880, 40, 40)
+                world.areas[index].containers[place].flags = if way == "open" { 0 } else { CONT_LOCKED }
+                if way != "no key" { world.areas[index].containers[place].trap.key = resource(if way == "quest" { "WQUEST" } else { "WRING" }) }
+                let _ = game_events_text(mut world)
+                let answer = match way {
+                    "keep" | "remove" | "quest" => world.has_key(.Container(chest), actors[who], way != "keep"),
+                    _ => world.unlock_container(chest, actors[who]),
+                }
+                let events = game_events_text(mut world)
+                let carried = std.text.join([carried_text(world, id)? for id in actors], " and ")
+                lines.push("$way $who ${things[0]}, ${things[1]}, ${things[2]} = ${bit(answer)} $carried bags ${bag_text(mut world, "wbag")} ${bag_text(mut world, "wbag2")}$events")
+                let _ = world.areas[index].containers.try_remove(place)
+                for id in actors { gone(mut world, id) }
+            }
+            assert_lines(lines, "belongings and keys in bags", [])?
+        }
+    }
+}
+
+/// Read from C++ (RemoveItem in Inventory.cpp and RemoveItemByName in Store.cpp, with their count 0): no section has a key that is a stack.
+test "T662 a stack of keys goes at once" {
+    provide { std.sys.Host, std.Log.Null } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        for name in ["wbag", "wsword"] { write_bag(t.path(), name, ["WARROW", "WRING"])? }
+        provide { gemrb.res.Live(equipment_files("bg2", t.path())?), Creatures.Files, Noted } {
+            let world = vector_world(1)?
+            let area = world.game.current.get()?
+            let id = member(mut world)?
+            let chest = world.add_container(area, variable("chest"))?
+            world.modify_container(chest) { mut c => c.trap.key = resource("WARROW") }
+            wear(mut world, id, "b0:warrow*5 b1:wring")?
+            assert world.has_key(.Container(chest), id, true)
+            assert !carried_text(world, id)?.contains("warrow") && carried_text(world, id)?.contains("wring")
+
+            wear(mut world, id, "b0:wbag")?
+            assert world.load_shop(resource("wbag"))
+            world.shops.modify(resource("wbag")) { mut shop => for entry in mut shop.store.items { entry.stock = 3 } }
+            assert world.has_key(.Container(chest), id, true)
+            assert_text(bag_text(mut world, "wbag"), "WRING*3", "the bag")
+
+            // a store with the name of something that is no bag does not count (HasItemCore in GSUtils.cpp)
+            wear(mut world, id, "b0:wsword")?
+            assert !world.has_key(.Container(chest), id, false)
+        }
+    }
+}
+
+/// AreaWithContainers: a container of the demo without corners, and with other contents.
+priv fn stored(model: gemrb.formats.AreaContainer, number: u64, kind: u16, items: [(str, u16, [u16; 3], u32)]) -> gemrb.formats.AreaContainer {
+    let new = model.clone()
+    new.name = variable("box$number")
+    new.position = at((600 + 40 * number).to_i32(), 900)
+    new.kind = kind
+    new.outline = []
+    new.items = [
+        gemrb.formats.CarriedItem { name: resource(name), expired, usages: [charges[0], charges[1], charges[2]], flags } for (name, expired, charges, flags) in items
+    ]
+    new
+}
+
+priv fn container_lines(title: str, area: Area) -> Vec<str> {
+    let lines: Vec<str> = []
+    for i in 0..area.containers.len() {
+        let one = area.containers[i]
+        lines.push("$title $i ${var_text(one.core.name)} ${one.kind} = ${point_text(one.core.position)} ${inventory_text(one.inventory)}")
+    }
+    lines
+}
+
+test "T662 what lies in the containers of areas" {
+    provide { std.sys.Host, std.Log.Null } {
+        let lines: Vec<str> = []
+        for game in ["bg2", "how", "iwd2", "pst"] {
+            let t = std.r#test.TempDir.with_prefix("gemrb")?
+            defer std.r#test.TempDir.close_quiet(move t)
+            write_treasure_items(t.path())?
+            for name in ["rndtreas", "rndtres", "rt_norm"] { write_table(t.path(), name, TREASURE_TABLE)? }
+            provide { gemrb.res.Live(equipment_files(game, t.path())?), Creatures.Files, Noted } {
+                let world = vector_world(1)?
+                for line in container_lines("$game demo area", world.areas[0]) { lines.push(line.clone()) }
+                world.game.time = 5 * world.rules.time.hour_size
+                let versions = gemrb.formats.AreaGame { pst: world.rules.has(gemrb.ie.GFFlags.AUTOMAP_INI), iwd: world.rules.has(gemrb.ie.GFFlags.IWD2_SCRIPTNAME) }
+                let data = gemrb.formats.read_area(gemrb.streams.Reader.new(std.sys.Fs.read("demo/override/ar0100.are")?), versions)?
+                let model = data.containers[0].clone()
+                data.actors = []
+                data.containers = [
+                    stored(model, 0, 2, [("WSWORD", 0, [1, 0, 0], 1), ("WARROW", 0, [60, 0, 0], 0), ("NOFILE", 0, [1, 0, 0], 0)]),
+                    stored(model, 1, 4, [
+                        ("WARROW", 0, [10, 0, 0], 0), ("WARROW", 0, [12, 0, 0], 0), ("RNDTRE01", 0, [1, 0, 0], 0), ("RNDTRE05", 0, [1, 0, 0], 0), ("MISC07", 0, [100, 50, 0], 0),
+                    ]),
+                    stored(model, 2, 2, []), stored(model, 3, 2, [("WRING", 2, [0, 0, 0], 0), ("WWAND", 0, [20, 1, 0], 8)]),
+                ]
+                let before = start(mut world)
+                let own = world.build_area(resource("AR0100"), data, true)?
+                let drawn = draws(mut before, world.rng)
+                let made = world.areas[world.find_area(own).get()?]
+                for line in container_lines("$game own area", made) { lines.push(line.clone()) }
+                lines.push("$game own area draws = $drawn")
+            }
+        }
+        assert_lines(lines, "belongings in containers of areas", [])?
+    }
+}
+
+/// Read from C++ (AddItem in Container.cpp): a pile in the file of an area has pictures, and a chest has none.
+test "T662 pictures of what lies in the containers of areas" {
+    provide { std.sys.Host, std.Log.Null } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        provide { gemrb.res.Live(equipment_files("bg2", t.path())?), Creatures.Files, Noted } {
+            let world = vector_world(1)?
+            let data = gemrb.formats.read_area(gemrb.streams.Reader.new(std.sys.Fs.read("demo/override/ar0100.are")?), .{ pst: false, iwd: false })?
+            let model = data.containers[0].clone()
+            data.actors = []
+            data.containers = [stored(model, 0, kind, [("RUBY", 0, [1, 0, 0], 0), ("RUBY", 0, [1, 0, 0], 0)]) for kind in [2u16, 4]]
+            let own = world.build_area(resource("AR0100"), data, true)?
+            assert [icon_count(container) for container in world.areas[world.find_area(own).get()?].containers] == [0, 2]
+        }
+    }
+}
+
+test "T662 piles that move fill up stacks" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { gemrb.res.Live(game_files("bg2")?), Creatures.Files, Noted } {
+            let world = vector_world(1)?
+            let area = world.game.current.get()?
+            let index = world.find_area(area).get()?
+            let cases = [
+                "-", "600,900:warrow*10", "600,900:warrow*10 700,1000:warrow*5", "600,900:warrow*30 700,1000:warrow*25", "600,900:warrow*40 700,1000:warrow*40",
+                "600,900:warrow*30 650,900:warrow*30 700,1000:warrow*30", "600,900:warrow*10 600,900:warrow*10 700,1000:warrow*5 700,1000:warrow*39",
+                "600,900:warrow*40 700,1000:warrow*3 700,1000:warrow*4", "600,900:wsword 700,1000:wsword",
+                "600,900:wsword 600,900:ruby*3 600,900:wsword 700,1000:wring 700,1000:ruby*4",
+                "600,900:ruby*5 650,900:wsword 650,900:ruby*2 700,1000:wring 700,1000:wsword 700,1000:ruby*1", "600,900:warrow*10^8 700,1000:warrow*5",
+                "600,900:warrow*10 700,1000:warrow*5^8", "600,900:warrow*10^8 700,1000:warrow*35", "600,900:wdagger*2 600,900:wdagger*4 600,900:wring 700,1000:wdagger*3",
+            ]
+            let lines: Vec<str> = []
+            for explored in [true, false] {
+                for text in (if explored { cases[..] } else { cases[..3] }) {
+                    world.areas[index].fill_explored(explored)
+                    for thing in things_of(text) {
+                        let place = thing.place.split(",")
+                        let item = world.make_item(gemrb.formats.CarriedItem { name: resource(thing.name), usages: [thing.charges, 0, 0] }, 0)
+                        item.item.flags |= thing.flags
+                        world.drop_item(area, at(number_of(place[0]), number_of(place[1])), item)
+                    }
+                    let _ = game_events_text(mut world)
+                    world.gather_piles(area, at(700, 1000))
+                    let left = ""
+                    let i: u64 = 0
+                    while i < world.areas[index].containers.len() {
+                        // the container of the area
+                        if world.areas[index].containers[i].kind != IE_CONTAINER_PILE {
+                            i += 1
+                            continue
+                        }
+                        let core = world.areas[index].containers[i].core
+                        let id = ContainerId { area, id: core.id }
+                        left = "$left ${point_text(core.position)}:"
+                        while !world.areas[index].containers[i].inventory.slots.is_empty() { left = "$left ${item_text(world.take_from_container(id, 0, 0))}" }
+                        let _ = world.areas[index].containers.try_remove(i)
+                    }
+                    lines.push("${bit(explored)} $text =$left${game_events_text(mut world)}")
+                }
+            }
+            assert_lines(lines, "belongings in piles that move", [])?
+        }
+    }
+}
+
+// shortcut: he only looks dead, until stage 7 has Die
+test "T662 the things of the nameless one when he comes back" {
+    provide { std.sys.Host, std.Log.Null } {
+        let lines: Vec<str> = []
+        for area in ["AR0100", "AR0110"] {
+            for things in ["-", "w0:wsword", "w0:wsword a:warmor r:wring"] {
+                provide { gemrb.res.Live(game_files("pst")?), Creatures.Files, Noted } {
+                    let world = vector_world(1)?
+                    let map = world.game.current.get()?
+                    let id = member(mut world)?
+                    wear_and_hold(mut world, id, things, if things == "-" { NO_WEAPON } else { "w0" })?
+                    let text = "[nameless]\ndestare=$area\npoint=[500.600]\npartyarea=$area\npartypoint=[520.620]\nstate=36\n[namelessvar]\nDied=1\n"
+                    let reader = gemrb.streams.Reader.new(std.bytes.of_str(text))
+                    let file = gemrb.formats.SpawnFile.parse(gemrb.formats.Ini.parse(mut reader, "ar0100"), "ar0100", 2)
+                    // only he moves, and not the party when the area is entered
+                    file.party_area = resource("")
+                    world.enter_spawns(map, file)?
+                    if things != "-" { world.game.core.locals.insert(variable("Died"), 0) }
+                    // he lies there (IE_ANI_DIE). C++ does not raise him, as his stats do not say yet that he is dead, and so nobody is selected
+                    world.set_stance(id, 5)
+                    let _ = world.modify_actor(id) { mut a => a.core.flags |= IF_REALLYDIED }
+                    let before = start(mut world)
+                    world.respawn_nameless(map)?
+                    let drawn = draws(mut before, world.rng)
+                    let events = game_events_text(mut world)
+                    let a = world.actor(id).get()?
+                    let state = "${res_text(a.motion.area_name)} ${point_text(a.core.position)} ${a.base[gemrb.ie.IE_HITPOINTS.to_u64()]} ${a.motion.stance}"
+                    lines.push("$area $things = $state ${carried_text(world, id)?} ${figure_text(world, id)?} variables ${variables_text(world.game.core)} draws $drawn$events")
+                }
+            }
+        }
+        // the song of the day has the number 19 in ar0110, and 1 in ar0100, by which song_text tells it
+        assert_lines([line.replace("song 18 0 1", "song 65535 0 1") for line in lines], "belongings of the nameless one", ["ambients"])?
+    }
+}
+
+// T663: using things and who may
+
+/// UsedItems
+priv fn write_used_items(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let depletion = ability_place("wwand", 0, 36)?
+    write_item(dir, "wfree1", item_with("wwand", [(ability_place("wwand", 0, 34)?, 0, 2), (depletion, 1, 2)])?)?
+    write_item(dir, "wloose", item_with("wwand", [(0x38, 0, 2), (ability_place("wwand", 1, 36)?, 3, 2)])?)?
+    let dart = world_item("wdart")?
+    replaced_by(mut dart, "WBROKEN")
+    write_item(dir, "wbrkd", dart)?
+    for n in 0u32..4 {
+        let bytes = item_with("wwand", [(depletion, n, 2)])?
+        write_item(dir, "wuse$n", bytes)?
+        replaced_by(mut bytes, "WBROKEN")
+        write_item(dir, "wbrk$n", bytes)?
+    }
+}
+
+/// A case of Using.
+priv struct Use { selected: bool, silent: bool, expend: bool, slot: str, which: i32, weapon: str, things: str }
+
+priv fn use_line(mut world: World, title: str, one: Use) -> str needs { Creatures, Notes, GuiRules, Effects, std.Log, gemrb.res.Resources } fails { NotFound } {
+    let id = if one.selected { member(mut world)? } else { protagon(mut world)? }
+    let _ = world.select_actor(id, one.selected, SELECT_QUIET)
+    wear_and_hold(mut world, id, one.things, one.weapon)?
+    // IE_ANI_READY
+    world.set_stance(id, 7)
+    if world.take_animation(id) is .Some(animation) {
+        let ready = move animation
+        ready.next_stance = 0
+        ready.auto_switch = false
+        world.put_animation(id, move ready)
+    }
+    let before = start(mut world)
+    world.charge_item(id, slot_at(world, one.slot)?, one.which, one.silent, one.expend)
+    let drawn = draws(mut before, world.rng)
+    let events = game_events_text(mut world)
+    let a = world.actor(id).get()?
+    let next = if a.drawing.animation is .Some(animation) { "${animation.next_stance} ${bit(animation.auto_switch)}" } else { "no animation" }
+    let line = "$title ${bit(one.selected)} ${bit(one.silent)} ${bit(one.expend)} ${one.slot}/${one.which} ${one.weapon} ${one.things} = ${carried_text(world, id)?} stance ${a.motion.stance} $next draws $drawn$events"
+    gone(mut world, id)
+    line
+}
+
+test "T663 a use with each depletion" {
+    provide { std.sys.Host, std.Log.Null } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        write_used_items(t.path())?
+        write_worn_items(t.path())?
+        let cases: Vec<Use> = []
+        for things in [
+            "i0:wuse0*2", "i0:wuse0*1", "i0:wuse1*2", "i0:wuse1*1", "i0:wuse2*1", "i0:wuse3*2", "i0:wuse3*1", "i0:wbrk1*1", "i0:wbrk2*1", "i0:wbrk0*1", "i0:wfree1*0",
+            "i0:wuse1*0", "i0:wuse0*0",
+        ] {
+            for silent in [false, true] { cases.push(Use { selected: false, silent, expend: true, slot: "i0", which: 0, weapon: NO_WEAPON, things: things.clone() }) }
+        }
+        for (selected, silent, expend, slot, which, weapon, things) in [
+            (true, false, true, "i0", 0i32, "-", "i0:wuse1*2"), (true, false, true, "i0", 0, "-", "i0:wbrk1*1"), (true, true, false, "i0", 0, "-", "i0:wbrk1*1"),
+            (false, false, false, "i0", 0, "-", "i0:wuse1*1"), (false, false, false, "i0", 0, "-", "i0:wuse1*0"), (false, false, true, "i0", 1, "-", "i0:wuse1*1"),
+            (false, false, true, "i0", 2, "-", "i0:wuse1*1"), (false, false, true, "i0", 5, "-", "i0:wuse1*1"), (false, false, true, "i0", 0, "-", "i0:wloose*2"),
+            (false, false, true, "i0", 1, "-", "i0:wloose*2/2"), (false, false, true, "i0", 1, "-", "i0:wloose*2/1"), (false, false, true, "i0", 0, "-", "i0:wpotion*2"),
+            (false, false, true, "i0", 0, "-", "i0:wpotion*1"), (false, false, true, "i0", 1, "-", "i0:wscroll*3"), (false, false, true, "i0", 0, "-", "i0:NOFILE"),
+            (false, false, true, "i0", 0, "-", "-"), (false, false, true, "w0", 0, "w0", "w0:wdart*2 w1:wdagger"), (false, false, true, "w0", 0, "w0", "w0:wdart*1 w1:wdagger"),
+            (false, true, true, "w0", 0, "w0", "w0:wdart*1 w1:wdagger"), (false, true, true, "w0", -2, "w0", "w0:wdart*2 w1:wdagger"),
+            (false, true, true, "w0", -1, "w0", "w0:wsword w1:wdagger"), (false, true, true, "w0", 0, "w0", "w0:wbrkd*1 w1:wdagger"),
+            (false, true, true, "w1", 0, "w0", "w0:wdagger w1:wbrkd*1"), (false, true, true, "w0", 0, "w0", "w0:wbrk1*1 w1:wdagger"),
+            (false, true, true, "q0", 0, "q0", "w0:wbows q0:warrow*1 w1:wdagger"), (false, true, true, "q0", 0, "q0", "w0:wbows q0:warrow*1 q1:warrow*5"),
+            (false, true, true, "q0", 0, "q0", "w0:wbows q0:warrow*2"), (false, false, true, "i0", 0, "w0", "i0:wbrk1*1 w0:wdart*5"),
+            (false, true, true, "m", 0, "m", "m:wbrk1*1 w0:wdagger"),
+        ] { cases.push(Use { selected, silent, expend, slot: slot.clone(), which, weapon: weapon.clone(), things: things.clone() }) }
+        let lines: Vec<str> = []
+        for game in ["bg2", "iwd2", "pst"] {
+            provide { gemrb.res.Live(equipment_files(game, t.path())?), Creatures.Files, Noted } {
+                let world = vector_world(1)?
+                for one in cases { lines.push(use_line(mut world, game, one)?) }
+            }
+        }
+        let own = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move own)
+        write_used_items(own.path())?
+        write_table(own.path(), "itemanim", "0\n ANIMATION\nWUSE0 2\nWUSE3 0\n")?
+        provide { gemrb.res.Live(equipment_files("bg2", own.path())?), Creatures.Files, Noted } {
+            let world = vector_world(1)?
+            for things in ["i0:wuse0*2", "i0:wuse1*2", "i0:wuse3*2"] {
+                for silent in [false, true] {
+                    lines.push(use_line(mut world, "itemanim", Use { selected: false, silent, expend: true, slot: "i0", which: 0, weapon: NO_WEAPON, things: things.clone() })?)
+                }
+            }
+        }
+        assert_lines(lines, "handling a use", [])?
+    }
+}
+
+/// SlotInfoLine
+priv fn slot_text_of(found: Option<SlotItem>) -> str {
+    let .Some(item) = found else { return "- slot 0 header 0 charges 0 of depletion 0 attack 0 target 0/0 range 0 projectile 0" }
+    let a = item.ability
+    "${res_text(item.name)} slot ${item.slot} header ${item.ability_number} charges ${item.charges} of depletion ${a.charge_depletion} attack ${a.kind} target ${a.target}/${a.target_count} range ${a.range} projectile ${a.projectile}"
+}
+
+test "T663 what the slots of items show" {
+    provide { std.sys.Host, std.Log.Null } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        write_worn_items(t.path())?
+        provide { gemrb.res.Live(equipment_files("bg2", t.path())?), Creatures.Files, Noted } {
+            let world = vector_world(1)?
+            let id = member(mut world)?
+            wear(mut world, id, "i0:wwand*7 i1:wpotion*2 i2:NOFILE w0:wsword w1:wdagger*3 q0:warrow*20 a:warmor")?
+            set_charges(mut world, id, slot_at(world, "i0")?, [7, 2, 1])
+            let lines: Vec<str> = []
+            for place in ["i0", "i1", "i2", "w0", "w1", "w2", "q0", "a"] {
+                for ability in 0u64..4 { lines.push("$place $ability = ${slot_text_of(world.slot_item(id, slot_at(world, place)?, .Some(ability)))}") }
+            }
+            let slots: Vec<u16> = Vec.filled(5, 0xffff)
+            for i in 0u64..3 { slots[i] = slot_at(world, "i$i")?.to_u16() }
+            let _ = world.modify_actor(id) { mut a =>
+                a.modify_personal() { mut p =>
+                    p.quick.items = slots.clone()
+                    p.quick.item_abilities = [1, 0xffff, 0, 0xffff, 0xffff]
+                }
+            }
+            // the button of C++, and the number of the quick item
+            for (button, item) in [(9u32, 0u64), (11, 1), (12, 2), (10, 3), (31, 4), (60, 0), (61, 1), (62, 2), (64, 4)] {
+                lines.push("$button -1 = ${slot_text_of(world.slot_item(id, item, .None))}")
+            }
+            let _ = world.modify_actor(id) { mut a => a.personal = .None }
+            lines.push("nobody -1 = ${slot_text_of(world.slot_item(id, 0, .None))}")
+            assert_lines(lines, "handling slots", [])?
+        }
+    }
+}
+
+/// Refusal of WorldVectors9.h: opcode, item, second parameter, text and third parameter.
+priv struct Refusal { opcode: str, item: str, kind: u32, text: u32, forbids: u32 }
+
+priv fn refusals_text(refusals: [Refusal]) -> str { list_or_dash(["${r.opcode}/${r.item}/${r.kind}/${r.text}/${r.forbids}" for r in refusals], ",") }
+
+/// Refuse
+priv fn refuse(mut world: World, id: ActorId, refusals: [Refusal]) fails { NotFound } {
+    for one in refusals {
+        let effect = gemrb.formats.Effect {
+            opcode: world.rules.opcode(one.opcode).get()?, parameter1: one.text, parameter2: one.kind, parameter3: one.forbids, timing: 1, resource: resource(one.item),
+            source_name: resource(one.item), is_variable: (one.text + 1).to_u16(),
+        }
+        let _ = world.modify_actor(id) { mut a => a.effects.effects.push(LiveEffect { effect: effect.clone() }) }
+    }
+}
+
+priv fn use_of(item: str, text: u32, forbids: u32) -> Refusal { Refusal { opcode: "Usability:ItemUsability", item: item.clone(), kind: 0, text, forbids } }
+
+test "T663 disabled items" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { gemrb.res.Live(game_files("bg2")?), Creatures.Files, Noted } {
+            let world = vector_world(1)?
+            let item = Refusal { opcode: "CantUseItem", item: "WSWORD", kind: 0, text: 100, forbids: 0 }
+            let kind = Refusal { opcode: "CantUseItemType", item: "", kind: 20, text: 200, forbids: 0 }
+            let (forbidden, allowed) = (use_of("WSWORD", 300, 1), use_of("WSWORD", 400, 0))
+            let cases: Vec<(Vec<Refusal>, str, u32)> = [
+                ([], "WSWORD", 20), ([item.clone()], "WSWORD", 20), ([item.clone()], "wsword", 5), ([item.clone()], "WRING", 20), ([kind.clone()], "WRING", 20),
+                ([kind.clone()], "WSWORD", 10), ([forbidden.clone()], "WSWORD", 20), ([forbidden.clone()], "WRING", 20), ([allowed.clone()], "WSWORD", 20),
+                ([forbidden.clone(), kind.clone(), item.clone()], "WSWORD", 20), ([forbidden.clone(), kind.clone()], "WSWORD", 20), ([allowed.clone(), forbidden.clone()], "WSWORD", 20),
+            ]
+            let lines: Vec<str> = []
+            for (refusals, name, type) in cases {
+                let id = protagon(mut world)?
+                refuse(mut world, id, refusals)?
+                let text = if world.disabled_text(id, resource(name), type) is .Some(number) { "$number" } else { "-1" }
+                lines.push("${refusals_text(refusals)} $name $type = $text")
+                gone(mut world, id)
+            }
+            assert_lines(lines, "handling disabled items", [])?
+        }
+    }
+}
+
+test "T663 unusable items" {
+    provide { std.sys.Host, std.Log.Null } {
+        let ring = [(gemrb.ie.IE_STR, "WNEEDSTR"), (gemrb.ie.IE_INT, "WNEEDINT"), (gemrb.ie.IE_DEX, "WNEEDDEX"), (gemrb.ie.IE_WIS, "WNEEDWIS"), (gemrb.ie.IE_CON, "WNEEDCON"), (gemrb.ie.IE_CHR, "WNEEDCHR")]
+        let any = (gemrb.ie.IE_CANUSEANYITEM, 1u32)
+        let (strength, extra, level) = (gemrb.ie.IE_STR, gemrb.ie.IE_STREXTRA, gemrb.ie.IE_LEVEL)
+        let cases: Vec<(Vec<(u32, u32)>, Vec<Refusal>, str)> = [
+            ([], [], "WRING"), ([], [use_of("WRING", 300, 1)], "WRING"), ([any], [use_of("WRING", 300, 1)], "WRING"), ([], [], "WNOBODY"), ([any], [], "WNOBODY"),
+            ([], [use_of("WNOBODY", 300, 0)], "WNOBODY"), ([], [use_of("WNOBODY", 300, 1)], "WNOBODY"), ([any], [use_of("WNEEDDEX", 300, 0)], "WNEEDDEX"),
+            ([], [], "WNEEDSTR"), ([(strength, 18)], [], "WNEEDSTR"), ([(strength, 18), (extra, 49)], [], "WNEEDSTR"), ([(strength, 18), (extra, 50)], [], "WNEEDSTR"),
+            ([(strength, 19)], [], "WNEEDSTR"),
+        ]
+        for (stat, name) in ring[1..] {
+            cases.push(([], [], name.clone()))
+            cases.push(([(stat, 15u32)], [], name.clone()))
+        }
+        cases.push(([], [], "WNEEDLVL"))
+        for number in [4u32, 5] { cases.push(([(level, number)], [], "WNEEDLVL")) }
+        cases.push(([], [], "00AX2H94"))
+        cases.push(([(gemrb.ie.IE_DEX, 15)], [], "00AX2H94"))
+        cases.push(([], [], "WTWOHAN"))
+        cases.push(([(strength, 14)], [], "WTWOHAN"))
+        cases.push(([], [], "WSWORD"))
+        let lines: Vec<str> = []
+        for (title, game) in [("bg2", "bg2"), ("pst", "pst"), ("iwd2 shipped", "iwd2"), ("iwd2 own", "iwd2")] {
+            let t = std.r#test.TempDir.with_prefix("gemrb")?
+            defer std.r#test.TempDir.close_quiet(move t)
+            let changes: Vec<(str, Vec<(u64, u32, u64)>)> = [
+                ("wneedstr", [(0x26, 18, 1), (0x28, 50, 1)]), ("wneedint", [(0x2a, 15, 1)]), ("wneeddex", [(0x2c, 15, 1)]), ("wneedwis", [(0x2e, 15, 1)]),
+                ("wneedcon", [(0x30, 15, 1)]), ("wneedchr", [(0x32, 15, 2)]), ("wneedlvl", [(0x24, 5, 2)]), ("wnobody", [(0x1e, 0xffffffff, 4)]), ("00ax2h94", [(0x2c, 15, 1)]),
+            ]
+            for (name, bytes) in changes { write_item(t.path(), name, item_with("wring", bytes)?)? }
+            if title == "iwd2 own" { write_table(t.path(), "itemabil", "0\n CHECK\nWNEEDSTR 1\nWNEEDDEX 1\nWNEEDLVL 1\nWNOBODY 1\nWNEEDINT 0\n")? }
+            provide { gemrb.res.Live(equipment_files(game, t.path())?), Creatures.Files, Noted } {
+                let world = vector_world(1)?
+                for (stats, refusals, name) in cases {
+                    // the opcode is only in BG2
+                    if game != "bg2" && !refusals.is_empty() { continue }
+                    let id = protagon(mut world)?
+                    put_stats(mut world, id, [(stat, 10u32) for (stat, _) in ring])
+                    put_stats(mut world, id, [(gemrb.ie.IE_CLASS, if game == "iwd2" { 5 } else { 2 }), (extra, 0), (gemrb.ie.IE_CANUSEANYITEM, 0), (level, 1)])
+                    put_stats(mut world, id, stats)
+                    if game == "iwd2" {
+                        let number = world.actor(id).get()?.base[level.to_u64()]
+                        put_stats(mut world, id, [(gemrb.ie.IE_CLASSLEVELSUM, number)])
+                    }
+                    refuse(mut world, id, refusals)?
+                    let item = world.load_item(resource(name)).get()?
+                    let text = list_or_dash(["$stat:$value" for (stat, value) in stats], ",")
+                    lines.push("$title $text ${refusals_text(refusals)} $name = ${bit(world.why_unusable(id, resource(name), item).is_some())}")
+                    gone(mut world, id)
+                }
+            }
+        }
+        assert_lines(lines, "handling unusable items", [])?
+    }
+}

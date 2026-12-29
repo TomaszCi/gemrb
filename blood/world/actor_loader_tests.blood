@@ -17,18 +17,6 @@ fn changed_text(before: [u32], after: [u32]) -> str {
 /// GetShortName and GetLongName of C++, whose test engine has "$number" as the text of each number.
 fn shown_name(own: str, reference: u32) -> str { if own != "" { own.clone() } else if reference == NO_TEXT { "" } else { "$$$reference" } }
 
-/// InventoryLine() of WorldVectors.h.
-priv fn inventory_text(inventory: Inventory) -> str {
-    let text = "equipped ${inventory.equipped}/${inventory.equipped_header} weight ${inventory.weight}"
-    for i in 0..inventory.slots.len() {
-        if inventory.slots[i] is .Some(entry) {
-            let u = entry.item.usages
-            text.push(" $i=${res_text(entry.item.name)}*${u[0]}/${u[1]}/${u[2]}:${hex_text(entry.item.flags)}:${entry.item.expired}:${entry.weight}:${entry.max_stack}")
-        }
-    }
-    text
-}
-
 priv fn spells_text(spellbook: Spellbook) -> str {
     let text = ""
     for kind in 0..spellbook.books.len() {
@@ -43,7 +31,7 @@ priv fn spells_text(spellbook: Spellbook) -> str {
 }
 
 /// EffectsLine() of WorldVectors.h.
-priv fn effects_text(list: EffectList) -> str {
+fn effects_text(list: EffectList) -> str {
     list_or_dash([
         "${e.effect.opcode}(${signed(e.effect.parameter1)},${signed(e.effect.parameter2)})t${e.effect.timing}d${e.effect.duration}r${res_text(e.effect.resource)}s${res_text(e.effect.source_name)}i${e.effect.slot}x${e.effect.dice_thrown}d${e.effect.dice_sides}"
         for e in list.effects
@@ -88,14 +76,6 @@ priv fn assert_creatures(got: [str], game: str) needs { std.sys.Fs, std.test.Ass
     for i in 0..want.len() {
         // fistweap.2da names 00FIST, but the process that wrote the vectors had looked for the table before there was one and kept FIST
         let line = if game == "iwd2" { got[i].replace(" 10=00FIST*", " 10=FIST*") } else { got[i].clone() }
-        // ResolveRandomItem, a rule of stage 9, drops an item without a file where the game has random treasure, as only pst has it here. These
-        // are the three items of the fixture, and nothing else of the lines `items` of pst is left out.
-        if game == "pst" {
-            for item in [
-                " 1=xMgBBntz*26990/43703/59813:1f4a9c21:17961:0:0", " 18=avaLs*15001/1642/22656:b0c70e20:39615:0:0",
-                " 42=UjUYchUy*54541/40117/33731:bb27aa20:46407:0:0",
-            ] { line = line.replace(item, "") }
-        }
         if line != want[i] { std.test.fail_msg("creatures of $game, line ${i + 1}\n got $line\nC++ ${want[i]}") }
     }
 }
@@ -805,6 +785,45 @@ test "T598 buttons and name of an exported character" {
                     for text in ["spell0", "innate1", "song2", "song3", "innate4", "song5", "", "song7", "spell8"]
                 ]
                 assert shown == expected && quick.spell_kinds == [1, 0xff, 0xfe, 0xfe, 0xff, 0xfe, 7, 0xfe, 9]
+            }
+        }
+    }
+}
+
+/// CREImporter::GetEffect reads the effects of a creature with EFFImporter, so they change as those of a file do. The save flags, the levels, the opcodes
+/// and the places of version 2 are as in the sections "effects" of formats.txt. The places of version 1 are read from C++ (GetEffectV1).
+test "T598 effects of a creature change as those of a file" {
+    provide { std.sys.Host, std.Log.Null } {
+        for (game, flags) in [("bg2", [0u32, 1, 0x800000, 0x800000, 0x800011]), ("bgee", [0u32, 1, 0x800000, 0x2000000, 0x2000011])] {
+            provide { gemrb.res.Live(game_files(game)?), Creatures.Files, Effects.Off, GuiRules.Off } {
+                let world = new_world(598)
+                let data = demo_creature("rabbit")?
+                let file = gemrb.formats.Effect { source: gemrb.geom.Point.new(3, 4), position: gemrb.geom.Point.new(5, 6), min_level: 7, max_level: 8 }
+                data.effects = []
+                let wanted: Vec<str> = []
+                for version in [gemrb.formats.EffectVersion.V1, gemrb.formats.EffectVersion.V2] {
+                    let places = if version == .V1 { "-1,-1 -1,-1" } else { "3,4 5,6" }
+                    let saves = [0u32, 1, 0x800000, 0x2000000, 0x2000011]
+                    for i in 0..saves.len() {
+                        data.effects.push(gemrb.formats.Effect { version, opcode: 1, save_type: saves[i], ..file })
+                        wanted.push("$version 1 ${flags[i]} 7-8 $places")
+                    }
+                    for (thrown, sides) in [(5u32, 0u32), (0, 6), (5, 6)] {
+                        data.effects.push(gemrb.formats.Effect { version, opcode: 1, dice_thrown: thrown, dice_sides: sides, ..file })
+                        wanted.push("$version 1 0 ${if version == .V1 { "$sides-$thrown" } else { "7-8" }} $places")
+                    }
+                    for (old, new) in [(395u32, 395u32), (396, 0x76), (397, 397), (398, 0x79), (458, 0x24), (459, 0x25), (511, 0xc0)] {
+                        data.effects.push(gemrb.formats.Effect { version, opcode: old, ..file })
+                        wanted.push("$version ${if version == .V1 { old } else { new }} 0 7-8 $places")
+                    }
+                }
+                let who = world.actor(world.load_actor(data)).get()?
+                let got = [
+                    "${e.version} ${e.opcode} ${e.save_type} ${e.min_level}-${e.max_level} ${e.source.x},${e.source.y} ${e.position.x},${e.position.y}"
+                    for e in [live.effect.clone() for live in who.effects.effects]
+                ]
+                assert got.len() == wanted.len()
+                for i in 0..got.len() { if got[i] != wanted[i] { std.test.fail_msg("$game: effect $i is '${got[i]}' instead of '${wanted[i]}'") } }
             }
         }
     }

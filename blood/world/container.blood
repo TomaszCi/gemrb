@@ -49,7 +49,7 @@ pub fn World.set_container_locked(mut world: World, id: ContainerId, locked: boo
 }
 
 /// TryUnlock: true if the container is not locked or the actor has the key, which stays.
-pub fn World.unlock_container(mut world: World, id: ContainerId, actor: ActorId) -> bool {
+pub fn World.unlock_container(mut world: World, id: ContainerId, actor: ActorId) -> bool needs { std.Log, gemrb.res.Resources, Effects, GuiRules } {
     let .Some(container) = world.container(id) else { return false }
     container.flags & CONT_LOCKED == 0 || world.has_key(.Container(id), actor, false)
 }
@@ -83,16 +83,47 @@ fn Inventory.find_item(inventory: Inventory, name: gemrb.strings.ResRef, without
     .None
 }
 
+/// The pieces of a stack, or the charges of the first ability.
+fn InventoryItem.count(entry: InventoryItem) -> u16 { entry.item.usages.get_cloned(0) ?? 0 }
+
+/// MergeItems, for a stack in a slot or in a pile: takes as many pieces as there is room for. False if it takes none.
+fn InventoryItem.merge(mut target: InventoryItem, mut more: InventoryItem) -> bool {
+    if target.max_stack == 0 || more.item.flags & STACKED == 0 || target.item.name != more.item.name { return false }
+    let pieces = std.num.min(more.count().to_i32(), target.max_stack - target.count().to_i32())
+    if pieces <= 0 { return false }
+    target.item.flags |= ACQUIRED
+    target.item.usages[0] = (target.count().to_i32() + pieces).to_u16()
+    more.item.usages[0] = (more.count().to_i32() - pieces).to_u16()
+    true
+}
+
 /// CalculateWeight: an item that comes for the first time also gets its own weight and the bit that it cannot be dropped.
-@overflow(wrap)
 fn Inventory.weigh(mut inventory: Inventory) needs { gemrb.res.Resources } {
+    inventory.weigh_by { name => if find_item(name) is .Some(file) { .Some(file.weight) } else { .None } }
+}
+
+/// The items of a container in the file of an area, one after the other, so that only the last one stays new.
+fn Container.fill(mut container: Container, mut world: World, items: [gemrb.formats.CarriedItem]) needs { std.Log, gemrb.res.Resources } {
+    let files = ItemFiles {}
+    let hour = world.game_hour()
+    for data in items {
+        let .Some(item) = world.read_item_with(data, hour, mut files) else { continue }
+        container.inventory.slots.push(.Some(move item))
+        container.inventory.weigh_by { name => if files.get(world, name) is .Some(file) { .Some(file.weight) } else { .None } }
+    }
+    container.refresh_icons_by { name => if files.get(world, name) is .Some(file) { .Some(file.ground_icon) } else { .None } }
+}
+
+/// `weigh` with another way to the weight in the file of an item. None if there is no file.
+@overflow(wrap)
+fn Inventory.weigh_by(mut inventory: Inventory, weight_of: |gemrb.strings.ResRef| -> Option<u32>) {
     let weight: i32 = 0
     for slot in 0..inventory.slots.len() {
         let .Some(entry) = inventory.slots[slot].clone() else { continue }
         if entry.weight == -1 {
             entry.weight = 0
-            if find_item(entry.item.name) is .Some(file) {
-                entry.weight = signed_of(file.weight)
+            if weight_of(entry.item.name) is .Some(own) {
+                entry.weight = signed_of(own)
                 if entry.item.flags & MOVABLE == 0 { entry.item.flags |= UNDROPPABLE }
             }
         } else {
@@ -107,13 +138,17 @@ fn Inventory.weigh(mut inventory: Inventory) needs { gemrb.res.Resources } {
 
 /// RefreshGroundIcons: the pictures of the first items of a pile. An item without one leaves its place empty.
 priv fn Container.refresh_icons(mut container: Container) needs { gemrb.res.Resources } {
+    container.refresh_icons_by { name => if find_item(name) is .Some(file) { .Some(file.ground_icon) } else { .None } }
+}
+
+/// `refresh_icons` with another way to the icon in the file of an item. None if there is no file.
+priv fn Container.refresh_icons_by(mut container: Container, icon_of: |gemrb.strings.ResRef| -> Option<gemrb.strings.ResRef>) needs { gemrb.res.Resources } {
     if container.kind != IE_CONTAINER_PILE { return }
     for i in 0..container.ground_icons.len() {
         let icon = gemrb.strings.ResRef.new("")
         if container.inventory.slots.get_cloned(i) is .Some(.Some(entry)) {
-            if find_item(entry.item.name) is .Some(file) {
-                let is_there = !file.ground_icon.is_empty() && gemrb.res.Resources.has(name_of(file.ground_icon), gemrb.res.ResType.Bam.format(), true)
-                if is_there { icon = file.ground_icon }
+            if icon_of(entry.item.name) is .Some(own) {
+                if !own.is_empty() && gemrb.res.Resources.has(name_of(own), gemrb.res.ResType.Bam.format(), true) { icon = own }
             }
         }
         container.ground_icons[i] = icon
@@ -185,7 +220,6 @@ pub fn World.clean_piles(mut world: World, area: AreaId) -> u64 {
 }
 
 /// MoveVisibleGroundPiles: all piles that the party has seen become one at this point.
-// shortcut: stacks are not filled up, until stage 9 has MergeItems
 pub fn World.gather_piles(mut world: World, area: AreaId, p: gemrb.geom.Point) needs { gemrb.res.Resources } {
     let .Some(target) = world.pile_at(area, p) else { return }
     let .Some(index) = world.find_area(area) else { return }
@@ -197,11 +231,31 @@ pub fn World.gather_piles(mut world: World, area: AreaId, p: gemrb.geom.Point) n
         let slot = pile.inventory.slots.len()
         while slot > 0 {
             slot -= 1
-            if world.areas[index].containers[place].take(slot, 0) is .Some(item) { world.add_to_container(target, item) }
+            if world.areas[index].containers[place].take(slot, 0) is .Some(item) { world.add_to_stacks(target, item) }
         }
         let _ = world.areas[index].containers.remove(place) catch { NotFound {} => continue }
     }
     world.sort_pile(target)
+}
+
+/// MergePiles for one item: it fills the last stack that is not full, and what is left becomes a new one.
+priv fn World.add_to_stacks(mut world: World, id: ContainerId, move item: InventoryItem) needs { gemrb.res.Resources } {
+    let left = move item
+    world.modify_container(id) { mut pile =>
+        let slot = pile.inventory.slots.len()
+        while slot > 0 {
+            slot -= 1
+            let .Some(entry) = pile.inventory.slots[slot].clone() else { continue }
+            if entry.item.name != left.item.name || entry.count().to_i32() == entry.max_stack { continue }
+            if entry.merge(mut left) {
+                pile.inventory.slots[slot] = .Some(entry)
+                pile.inventory.weigh()
+                if left.count() == 0 { return }
+            }
+            break
+        }
+        pile.add(left.clone())
+    }
 }
 
 /// Puts the copies of each item next to each other, except those that cannot be dropped.

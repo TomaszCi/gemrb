@@ -2,13 +2,10 @@
 
 Agreed with the user on 2026-12-28, after stage 6 took 7 hours. Tests before any code took 1 h 51, the reviews 1 h 34, and the vectors at the end 1 h 31.
 
-## First, once
+## Tools
 
-Bring the tools of stage 6 into the repository. The drafts are in `tools/`, with fixed paths of one container and its temporary folder:
-
-- `gate.sh`: all guarded Blood tests in three parts at the same time, each in a checkout of its own. `full.sh`: the steps of `blood/check.sh full`, independent ones at the same time. Make them a part of `blood/check.sh`.
-- `only.py`: runs single sections of the vectors, most in 1 to 4 s. It needs a vector program that is compiled with
-  `-DWORLD_RUNS(NAME)=(!getenv("ONLY") || strstr(NAME, getenv("ONLY")))`.
+- `blood/check.sh` runs all guarded Blood tests in five parts at the same time, four of them in copies of the checkout below `build/blood-check/copies`, and `full` runs independent steps at the same time.
+- `blood/e2e/only.py` runs single sections of the vectors in 1 to 4 s. The variable `WORLD_SECTIONS` tells `blood_vectors` which ones.
 
 ## Each stage
 

@@ -10,22 +10,26 @@ priv service Notes {
     fn written() -> Vec<(u64, str, Option<ActorId>)>
 }
 
-/// Writes down the calls of the GUI scripts and of effects. C++ tells there too that the equipped slot is empty, which it does when a
-/// creature first enters an area, after its feats.
+/// Writes down the calls of the GUI scripts and of effects.
 layer Noted: Effects, GuiRules, Notes {
     let notes: std.sync.Mutex<Vec<(u64, str, Option<ActorId>)>> = std.sync.Mutex.new([])
     fn apply_all(mut _world: World, _actor: ActorId) {}
-    fn apply(mut _world: World, _effects: EffectList, _target: ActorId, _caster: Option<ScriptableRef>, _at: gemrb.geom.Point) {}
+    fn apply(mut world: World, effects: EffectList, target: ActorId, _caster: Option<ScriptableRef>, _at: gemrb.geom.Point) {
+        if effects.effects.is_empty() { return }
+        notes.with { mut n => n.push((world.events.len(), "effects on ${id_text(target.id)} ${effects_text(effects)}", .Some(target))) }
+    }
     fn clean_up(mut _world: World, _actor: ActorId) {}
     fn apply_spell(mut world: World, spell: gemrb.strings.ResRef, target: ActorId, caster: ActorId, level: i32) {
         let text = "spell ${res_text(spell)} on ${id_text(target.id)} by ${id_text(caster.id)} level $level"
-        notes.with { mut n =>
-            // the empty slot comes last
-            let after = [note.clone() for note in n[n.len().saturating_sub(1)..n.len()] if note.1.starts_with("effects off")]
-            n.truncate(n.len() - after.len())
-            n.push((world.events.len(), text, .Some(target)))
-            for note in move after { n.push(note) }
-        }
+        notes.with { mut n => n.push((world.events.len(), text, .Some(target))) }
+    }
+    fn add_equipping(mut world: World, effects: EffectList, target: ActorId) {
+        if effects.effects.is_empty() { return }
+        notes.with { mut n => n.push((world.events.len(), "effects on ${id_text(target.id)} ${effects_text(effects)}", .Some(target))) }
+    }
+    fn remove_equipping(mut world: World, target: ActorId, slot: i32) -> bool {
+        notes.with { mut n => n.push((world.events.len(), "effects off slot ${to_bits(slot)}", .Some(target))) }
+        false
     }
     fn undo_spell(mut _world: World, _spell: gemrb.strings.ResRef, _target: ActorId) {}
     fn can_level_up(world: World, actor: ActorId) -> bool {
@@ -34,13 +38,7 @@ layer Noted: Effects, GuiRules, Notes {
         false
     }
     fn apply_feats(mut world: World, actor: ActorId) {
-        let .Some(a) = world.actor(actor) else { return }
-        let first = if world.rules.has(gemrb.ie.GFFlags.RULES_3ED) { 45i32 } else { 35i32 }
-        let equipped = a.inventory.equipped
-        notes.with { mut n =>
-            n.push((world.events.len(), "gui LUCommon.ApplyFeats(${id_text(actor.id)})", .None))
-            if equipped != NO_EQUIPPED { n.push((world.events.len(), "effects off slot ${first + equipped.to_i32()}", .None)) }
-        }
+        notes.with { mut n => n.push((world.events.len(), "gui LUCommon.ApplyFeats(${id_text(actor.id)})", .None)) }
     }
     fn written() -> Vec<(u64, str, Option<ActorId>)> { notes.with { mut n => std.mem.take(mut n) } }
 }
@@ -76,10 +74,10 @@ fn vector_world(seed: u64) -> World needs { Creatures, GuiRules, Effects, std.Lo
     world
 }
 
-/// Events() of WorldVectors.h. The parts to draw again come last and as one number.
-fn game_events_text(mut world: World) -> str needs { Notes } {
-    // a creature that was made but never came into an area has no calls
-    let notes = Notes.written().filter { note => if note.2 is .Some(id) { world.actor(id) is .Some(a) && a.core.area.is_some() } else { true } }
+/// Events() of WorldVectors.h. The parts to draw again come last and as one number. `outside`: also the calls for creatures that never came into an
+/// area, which are left out otherwise.
+fn game_events_text(mut world: World, outside: bool = false) -> str needs { Notes } {
+    let notes = Notes.written().filter { note => if note.2 is .Some(id) { outside || (world.actor(id) is .Some(a) && a.core.area.is_some()) } else { true } }
     let events = world.take_events()
     let parts: Vec<str> = []
     let refreshed: u32 = 0
@@ -113,7 +111,7 @@ priv fn event_text(world: World, event: WorldEvent) -> str {
         .DefaultSound(sound) => "default ${sound.index} 100",
         .Song(song) => song_text(world, song),
         .Movie(name) => "movie ${res_text(name)}",
-        .Window(window) => if window == .Clock { "gui Clock.UpdateClock()" } else { "window $window" },
+        .Window(window) => if window == .Clock { "gui Clock.UpdateClock()" } else if window == .Maze { "gui Maze.CustomizeArea()" } else { "window $window" },
         .Ambients(_) => "ambients",
         _ => "another event",
     }

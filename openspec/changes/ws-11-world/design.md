@@ -814,6 +814,71 @@ Everything is `pub` in `gemrb.world`, functions are methods of `World`, `{files}
 - `calculate_speed` with RESDATA_INI uses the walk and run scale of the avatar. The repository has no `resdata.ini`, so in the vectors all scales and speeds of pst are 0.
 - Open: the pulse of the circle and the speed per tick (stage 8), two weapons, ranged weapons, their colors and effects of equipment (stage 9), overlays and the seven eyes (stage 12).
 
+### Stage 9
+
+Names that the slices share. Everything is `pub` in `gemrb.world`, functions are methods of `World`, `{files}` is `std.Log, gemrb.res.Resources` and `{all}` is `{files}, Effects, GuiRules`. Test coders may add names, and write them here.
+
+**`services.blood`**: `Effects` has two new functions, which do nothing in `Effects.Off`:
+
+- `add_equipping(mut world: World, effects: EffectList, target: ActorId)` is `AddAllEffects` within `Actor::AddEffects`. The caller refreshes the actor afterwards, also without any effect.
+- `remove_equipping(mut world: World, target: ActorId, slot: i32) -> bool` is `RemoveEquippingEffects`. True makes the caller refresh the actor.
+
+**`items.blood`** (slice 1), only questions, on `gemrb.formats.Item` where they need no world:
+
+- `Item.weapon_ability(ranged: bool) -> Option<u64>`, `Item.equipment_ability(count: u64) -> Option<u64>`, `Item.ability_number(which: i32) -> Option<u64>` (-1 the melee one, -2 the ranged one), `Item.damage_potential(ranged: bool) -> i32` (-1 for none),
+  `Item.casting_distance(which: i32) -> u32`, `Item.name_text(identified: bool) -> u32`, `Item.description_text(identified: bool) -> u32`, `Item.use_charge(mut usages: Vec<u16>, which: i32, expend: bool) -> u16`.
+- `item_effects(mut, id: ActorId, name: ResRef, item: Item, which: Option<u64>, slot: i32, projectile: u32) -> EffectList needs {files}, Effects` (`GetEffectBlock`, `None` for wearing). Effects on the wearer go to `Effects.apply` at once.
+- `item_projectile` gives the number, range and form that stage 12 makes a projectile of. `glow_effect(gradient) -> Option<LiveEffect>`, `damage_details(item, which) -> Vec<DamageDetail>`.
+- `why_unusable(id, name: ResRef, item: Item) -> Option<u32> needs {files}` (`Unusable`, the number of the text), `check_usability` (`CheckUsability`), `disabled_text(id, name, kind) -> Option<u32>`, `proficiency(id, kind: u8) -> i32`, `stars(id, kind) -> i32`.
+- `Rules.items: ItemRules` has the masks of the types (`itemtype`), multipliers and ranges of critical hits, exclusions, usability tables and lists of random treasure. `Rules.fits(kind: u32, slots: u32) -> bool` is `CheckItemType`.
+- `find_item` is there already. It loses its `shortcut:`, as the option of melee projectiles comes from the rules.
+
+**`inventory.blood`** (slice 2):
+
+- `enum ItemPlace { Slot(u64), Worn, Backpack }` (a slot, `SLOT_AUTOEQUIP`, `SLOT_ONLYINVENTORY`), `enum AddResult { Added, Partial(InventoryItem), Refused(InventoryItem) }`. Whoever adds an item always gets back what found no room, so nothing is lost.
+- `add_item(mut, id, item: InventoryItem, place: ItemPlace, kinds: u32 = 0xffffffff, ranged: bool = false) -> AddResult`, `take_item(mut, id, slot: u64, count: u32) -> Option<InventoryItem>`, `equip_item(mut, id, slot) -> bool`,
+  `unequip_item(mut, id, slot, uncurse: bool) -> bool`, `equip_best_weapon(mut, id, flags: u32) -> bool`, `set_equipped(mut, id, number: i16, header: u16, without_effects: bool = false) -> bool`, `break_item(mut, id, slot)`,
+  `drop_slot(mut, id, slot: Option<u64>, flags: u32, at: Point) -> bool`, `drop_items(mut, id, name, flags, at) -> bool`, `destroy_items(mut, id, name, flags, count: u32) -> u32`, `enforce_usability(mut, id)`, `check_expiry(mut, id, hour: u32)`, all `needs {all}`.
+- `charge_items(mut, id, hours: u32)`, `deplete_items(mut, id, weapons: bool)`, `resolve_expiry(mut, id, hour)`, `count_items(id, name, stacks: bool, bags: bool) -> u32`, `find_stealable(mut, id) -> Option<u64>`, `why_cant_equip(id, slot, two_handed: bool, ranged: bool) -> Option<u32>`,
+  `used_weapon(id, left: bool) -> (Option<InventoryItem>, i32)`, `is_dual_wielding(id) -> bool`, `equipment_exclusion(id, slot: Option<u64>) -> u32`, `equipment_list(id, first: u64, count: u64)`, `averts_critical(id) -> bool`, `cache_weapons(mut, id)` (`CacheAllWeaponInfo`), all `needs {files}`.
+- `new_item(mut, name, charges: [i32; 3], expiry: u16 = 0) -> Option<InventoryItem> needs {files}` (`CreateItemCore`, with `ResolveRandomItem`).
+- `is_slot_blocked(id, slot) -> bool`, `launcher(id) -> u64` and `launcher_for(id, kinds: u32) -> u64 needs {files}` (the slot of the bow, or of the fist), `copy_inventory(mut, from, to) needs {all}` (`CopyFrom`).
+  `equipment_list` gives `(Vec<WornAbility>, bool)`, with `WornAbility { name, slot, number, charges }`, and the bool says that there are more. `WeaponInfo.ability: Option<u64>` is `extHeader`.
+- C++ rules that the tests keep: the last slot for quivers and the last one for weapons do not count when a ranged weapon is chosen, a thrown dagger has the range of its first ability, the flag 8 drops nothing, and dropping only gold answers false.
+- The piles of containers keep their functions in `container.blood`. Both use one `merge` of stacks.
+
+**`stores.blood`** (slice 3):
+
+- `struct Shop { store: gemrb.formats.Store, weights: Vec<i32>, purchased: Vec<u32>, triggers: Vec<Option<Trigger>>, has_triggers: bool, owner: u32 }`. The lists have one entry for each item, and a weight is -1 until it is known.
+  `World.shops: Map<ResRef, Shop>` holds those that are open or changed, which is `gamedata`'s cache of stores with bags as well.
+  A trigger from a file has the id 0 and the number of its text in `int0`. `supply` keeps that number too.
+- `load_shop(mut, name) -> bool needs {files}`. `add_to_shop`, `remove_from_shop` and `take_from_bag` open the store themselves, and the others that take the name of a store need it open.
+- `Shop.accepts(world, kind: u32, flags: u32, from_party: bool) -> u32` (`SHOP_*`), `real_stock(mut, name) -> u64` and `shop_item(mut, name, index: u64, by_trigger: bool) -> Option<u64>`, both `needs Scripts`.
+  `Scripts.check` gets the one selected member, or `.Game` without one.
+- `recharge(name, mut item)` and `identify(name, mut item)`, both `needs {files}`.
+- `add_to_shop(mut, name, item) -> bool needs {files}, Scripts`: false without a store, and the caller keeps the item. `remove_from_shop(mut, name, item, count) -> bool needs {files}`: the count 0 takes all.
+- `buy_from_shop(mut, id, name, index, count, steal: bool) -> Option<AddResult> needs {all}`: `.None` if there is nothing to buy. An entry whose last piece was bought is gone, otherwise `purchased[index]` says how many are left.
+  The caller limits the count, as C++ gives one piece more than the stock if more are asked for.
+- `count_in_bag(bag, name) -> u32` and `bag_has(bag, name) -> bool` do not keep a bag that is not open. `take_from_bag(mut, bag, name, count) -> Option<InventoryItem> needs {files}`.
+
+**Equipment in the world** (slice 4):
+
+- `World.read_item(mut, data, hour) -> Option<InventoryItem> needs {files}` is `ReadItem` with `ResolveRandomItem`; `.None` if nothing comes of it. Creatures and containers of areas load their items with it.
+  `World.load_treasure(mut, nightmare: bool) needs {files}` is `ReadRandomItems`; `ItemRules.load` takes the usual tables.
+- `leave_party(mut, id, return_critical: bool = false)`: the first member gets the critical items in games with SELLABLE_CRITS_NO_CONV. `refresh_actor(mut, id, hours)` is `Actor::Rest`, and charges items.
+- Fields of treasure tables are cut to 8 characters: `WSCROLL*10` is `WSCROLL` and keeps its charges. `*` is gold with the number 0. `UP` in a row of an unknown tier draws again from the same row.
+  A container is weighed after each item, so only the last one stays marked as new.
+- `respawn_nameless` calls `Effects.remove_equipping(id, -1)` if the area changes.
+- D895: a missing row, a list that does not exist, or a stack of 0, gives no item. D896: the fists fight. D897: only critical items go to the first member, and nothing happens if nobody is left. D898: the hand counts as empty.
+
+**Boundaries of the stage**
+
+- `UseItem` and `UseItemPoint` always make a projectile, so they are stage 12 (`item_use.blood`). Stage 9 has everything they ask before: `charge_item(mut, id, slot, which: i32, silent: bool, expend: bool) needs {all}`, `item_projectile`, `slot_item(id, which, header) -> Option<SlotItem>`.
+- `TryUsingMagicDevice`, `RequiresUMD` and quick items are stage 8. `MoveItemCore` is here for `leave_party`. The other script actions with items are WS-13.
+- D836: the item that cannot be worn goes to the backpack, or else to the ground.
+- `Effect.normalize` gives effects of version 1 no place and no source (-1,-1), and creatures use it as well. Who reads EFF files or the effects of area traps later has to call it.
+  Actors hold the changed effects, so WS-14 has to turn the save flags back when it saves, as `PutEffectV2` does.
+
 ### Stage 11, scripted animations
 
 The tests in `blood/world/scripted_animation_tests.blood` (T615) compile only with these names and those of the earlier stages.

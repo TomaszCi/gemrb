@@ -88,7 +88,7 @@ fn World.default_sound(mut world: World, index: u32, channel: str = "HITS", plac
 // skills
 
 /// GetSkill of IWD2: the bonus of dexterity is already in the stat. 0 for those who have to learn the skill first.
-priv fn World.skill_of(world: World, actor: Actor, stat: u32) -> i32 {
+fn World.skill_of(world: World, actor: Actor, stat: u32) -> i32 {
     for row in world.rules.skill_stats {
         if row[0] != stat.to_i32() { continue }
         if actor.base[stat.to_u64()] == 0 && row[2] == 0 { return 0 }
@@ -256,21 +256,30 @@ pub fn World.disarm_trap(mut world: World, who: ScriptableRef, id: ActorId) {
 // locks
 
 /// TryUnlock: the actor, or for a member of the party anyone in it, has the key. `remove`: the key is used up.
-// shortcut: no keys in bags, until stage 9 has stores
-fn World.has_key(mut world: World, who: ScriptableRef, id: ActorId, remove: bool) -> bool {
+fn World.has_key(mut world: World, who: ScriptableRef, id: ActorId, remove: bool) -> bool needs { std.Log, gemrb.res.Resources, Effects, GuiRules } {
     let .Some(trap) = world.trap_of(who) else { return false }
     let key = trap.key
     if key.is_empty() { return false }
     let .Some(actor) = world.actor(id) else { return false }
-    let .Some(owner) = (if actor.party_slot == 0 { world.first_with([id], key) } else { world.first_with(world.members_by_slot(), key) }) else { return false }
+    let found: Option<ActorId> = .None
+    for member in if actor.party_slot == 0 { [id].to_vec() } else { world.members_by_slot() } {
+        if world.has_item_or_bagged(member, key) {
+            found = .Some(member)
+            break
+        }
+    }
+    let .Some(owner) = found else { return false }
     if !remove { return true }
     let kept = world.rules.kept_items()
-    let _ = world.modify_actor(owner) { mut a =>
-        let last: Option<u64> = .None
-        for i in 0..a.inventory.slots.len() {
-            if a.inventory.slots[i] is .Some(entry) { if entry.item.name == key && entry.item.flags & kept == 0 { last = .Some(i) } }
+    let last: Option<u64> = .None
+    if world.actor(owner) is .Some(carrier) {
+        for i in 0..carrier.inventory.slots.len() {
+            if carrier.inventory.slots[i] is .Some(entry) { if entry.item.name == key && entry.item.flags & kept == 0 { last = .Some(i) } }
         }
-        if last is .Some(i) { a.inventory.slots[i] = .None }
+    }
+    if last is .Some(slot) { let _ = world.take_item(owner, slot, 0) } else {
+        // as in C++ it goes from each of the bags
+        for bag in world.bags_of(owner) { let _ = world.remove_from_shop(bag, key, 0) }
     }
     true
 }
@@ -286,12 +295,12 @@ priv fn World.members_by_slot(world: World) -> Vec<ActorId> {
     members
 }
 
-priv fn World.first_with(world: World, ids: [ActorId], name: gemrb.strings.ResRef) -> Option<ActorId> {
-    for id in ids {
-        let .Some(actor) = world.actor(id) else { continue }
-        if actor.inventory.find_item(name) is .Some(_) { return .Some(id) }
-    }
-    .None
+/// HasItemCore
+priv fn World.has_item_or_bagged(world: World, id: ActorId, name: gemrb.strings.ResRef) -> bool needs { std.Log, gemrb.res.Resources } {
+    let .Some(actor) = world.actor(id) else { return false }
+    if actor.inventory.find_item(name).is_some() { return true }
+    for bag in world.bags_of(id) { if world.bag_has(bag, name) { return true } }
+    false
 }
 
 /// TryBashLock: true if the lock breaks, which the caller then opens. `fail_text`: a line of HCStrings.

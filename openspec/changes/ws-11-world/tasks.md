@@ -19,7 +19,7 @@ The files of each stage are in `design.md`. Which stages may run at the same tim
 - [x] 2.6 Stage 6, 11e: stats of actors (T598 to T600), the three actors of `ar0100` for T621, and creatures from files for T590, T591 and T597. The vectors that are wanted from C++ are in `design.md`, for one build in bulk.
 - [ ] 2.7 Stage 7, 11e: combat, damage and death (T601 to T603)
 - [ ] 2.8 Stage 8, 11e: state, skills, levels and sounds of actors (T604 to T606, T585 with live creatures)
-- [ ] 2.9 Stage 9, 11f: items, inventory and stores (T607 to T609)
+- [x] 2.9 Stage 9, 11f: items, inventory and stores (T607 to T609), equipment in the world (T660 to T663)
 - [ ] 2.10 Stage 10, 11f: spells and spell books (T610, T611)
 - [x] 2.11 Stage 11, 11h: character and scripted animations (T612 to T615), and drawn actors, ankhegs and paper dolls (T650 to T652)
 - [ ] 2.12 Stage 12, 11i: projectiles, casting and particles (T616 to T620)

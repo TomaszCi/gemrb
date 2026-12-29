@@ -1,0 +1,963 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace gemrb.world
+
+/// True() and !True() of the vectors. A trigger from a file has the id 0, and its text in the demo has no trigger in it, which counts as true.
+const TRUE_TRIGGER: u16 = 0x4023
+const NEGATED: u32 = 1
+
+/// IE_INV_ITEM_RESELLABLE
+const RESELLABLE: u32 = 0x800
+
+priv service Asked {
+    /// Who was asked since the last time, by the number of the actor, or 0 for the game.
+    fn asked() -> Vec<u32>
+}
+
+priv layer Answers: Scripts, Asked {
+    let who_was: std.sync.Mutex<Vec<u32>> = std.sync.Mutex.new([])
+    fn run(mut _world: World, _who: ScriptableRef, _slot: u64, _continuing: bool) -> ScriptResult { .Unmatched }
+    fn execute(mut _world: World, _who: ScriptableRef, _action: Action) {}
+    fn compile(_text: str) -> Option<Action> { .None }
+    fn check(mut _world: World, who: ScriptableRef, trigger: Trigger) -> bool {
+        who_was.with { mut w => w.push(if who is .Actor(id) { id.id } else { 0 }) }
+        trigger.id == 0 || trigger.flags & NEGATED == 0
+    }
+    fn asked() -> Vec<u32> { who_was.with { mut w => std.mem.take(mut w) } }
+}
+
+fn shown_if(shown: bool) -> Option<Trigger> { .Some(Trigger { id: TRUE_TRIGGER, flags: if shown { 0 } else { NEGATED } }) }
+
+fn kind_of_item(name: gemrb.strings.ResRef) -> Option<u32> needs { gemrb.res.Resources } {
+    if find_item(name) is .Some(file) { .Some(file.kind.to_u32()) } else { .None }
+}
+
+/// StockLine of WorldVectors.h.
+fn stock_text(mut world: World, name: gemrb.strings.ResRef) -> str needs { Scripts } fails { NotFound } {
+    let real = world.real_stock(name)
+    let shop = world.shops.get_view(name).get()?
+    let text = "${shop.store.items.len()}/${shop.store.capacity} real $real"
+    for i in 0..shop.store.items.len() {
+        let entry = shop.store.items[i]
+        let usages = entry.item.usages
+        let mark = if shop.triggers[i].is_some() { ":t" } else { "" }
+        text.push(" ${res_text(entry.item.name)}*${usages[0]}/${usages[1]}/${usages[2]}:${hex_text(entry.item.flags)}")
+        text.push(":${entry.stock}:${entry.supply}:${shop.purchased[i]}$mark")
+    }
+    text
+}
+
+fn slots_of_actor(world: World, id: ActorId) -> Vec<Option<InventoryItem>> { if world.actor(id) is .Some(a) { a.inventory.slots.clone() } else { [] } }
+
+/// The places of the backpack: SLOT_ITEM and SLOT_INVENTORY.
+fn backpack_places(rules: Rules) -> Vec<u64> { [i for i in 0..rules.slots.len() if rules.slots[i].kind & 0x8800 == 0x8800] }
+
+/// The fixture as StoreSteps of WorldVectors.h changes it: the second item is a wand, and the first one has no name.
+priv fn write_vector_store(dir: str, name: str) needs { std.sys.Fs } fails { std.sys.IoError, gemrb.formats.BadFormat } {
+    let bytes = std.sys.Fs.read(gemrb.testkit.fixture_path("formats/sto/$name.sto"))?
+    let store = gemrb.formats.read_store(gemrb.streams.Reader.new(bytes))?
+    store.items[0].item.name = resource("WNONAME")
+    store.items[1].item.name = resource("WWAND")
+    std.sys.Fs.write("$dir/shop.sto", gemrb.formats.write_store(store))?
+    write_ring(dir, "wnoname", 0x0c)?
+    // the actors would draw random numbers, and StartEngine has taken them out
+    let area = std.sys.Fs.read("demo/override/ar0100.are")?
+    for i in 0u64..2 { area[0x58 + i] = 0 }
+    std.sys.Fs.write("$dir/ar0100.are", area)?
+}
+
+/// A copy of WRING without the text at this place: 8 is the name, 0x0c the one that shows when it is identified.
+priv fn write_ring(dir: str, name: str, place: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let ring = std.sys.Fs.read(gemrb.testkit.fixture_path("world/wring.itm"))?
+    for i in 0u64..4 { ring[place + i] = 0xff }
+    std.sys.Fs.write("$dir/$name.itm", ring)?
+}
+
+/// What the store accepts of an item, or "-" without a file.
+priv fn accepted_text(world: World, name: gemrb.strings.ResRef, item: gemrb.formats.CarriedItem, from_party: bool) -> str needs { gemrb.res.Resources } {
+    let .Some(kind) = kind_of_item(item.name) else { return "-" }
+    let .Some(shop) = world.shops.get_view(name) else { return "no shop" }
+    hex_text(shop.accepts(world, kind, item.flags, from_party))
+}
+
+/// The numbers of ASI_* for what AddSlotItem answers.
+fn add_number(result: AddResult) -> u32 { match result { .Added => 2, .Partial(_) => 1, .Refused(_) => 0 } }
+
+/// StoreSteps of WorldVectors.h, which describes the inputs.
+priv fn store_steps(section: str, seed: u64) needs {
+    std.Log, std.sys.Fs, std.test.Asserts, gemrb.res.Resources, Creatures, Notes, Effects, GuiRules, Scripts
+} fails { std.sys.IoError, std.Malformed, AreaError, NotFound } {
+    let world = vector_world(seed)?
+    let before = gemrb.rng.Rng.new(seed)
+    let who = add_member(mut world, world.game.current.get()?, at(600, 900))?
+    let _ = world.select_actor(who, true, SELECT_QUIET)
+    let _ = game_events_text(mut world)
+    let inputs = gemrb.testkit.Inputs.new(seed)
+    let shop = resource("shop")
+    let v = gemrb.testkit.Vectors.new()
+    assert world.load_shop(shop)
+    v.line("loaded ${stock_text(mut world, shop)?}")
+    let backpack = backpack_places(world.rules)
+    for round in 0..6 {
+        let kind = inputs.pick(0, 5).to_u32()
+        let flags = inputs.pick(0, 0x1fff).to_u32()
+        let capacity = inputs.pick(0, 6).to_u32()
+        let lore = inputs.pick(0, 60).to_u32()
+        let categories: Vec<u32> = []
+        for _ in 0..inputs.pick(0, 5) { categories.push(kind_of_item(resource(WORLD_ITEMS[inputs.pick(0, 17).to_u64()])).get()?) }
+        let _ = world.shops.modify(shop) { mut s =>
+            s.store.kind = kind
+            s.store.flags = flags
+            s.store.capacity = capacity
+            s.store.lore = lore
+            s.store.categories = categories.clone()
+        }
+        for slot in backpack { let _ = world.take_item(who, slot, 0) }
+        let kinds = ""
+        for number in categories { kinds.push(" $number") }
+        v.line("round $round type $kind flags ${hex_text(flags)} capacity $capacity lore $lore categories$kinds")
+        for n in 0..60 {
+            let way = inputs.pick(0, 7)
+            let number = inputs.pick(0, 40).to_u64()
+            let answer = "-"
+            let slot: Option<u64> = backpack.get_cloned(number % 16)
+            let own: Option<InventoryItem> = if slot is .Some(i) { slots_of_actor(world, who)[i].clone() } else { .None }
+            let real = world.real_stock(shop)
+            let item: Option<u64> = if real > 0 { world.shop_item(shop, number % real, true) } else { .None }
+            if way < 3 {
+                let given = draw_item(mut inputs, mut world)
+                answer = "${add_number(world.add_item(who, given, .Backpack))}"
+            } else if way == 3 && own.is_some() {
+                if capacity != 0 && capacity.to_u64() <= real {
+                    answer = "full"
+                } else {
+                    let sold = world.take_item(who, slot.get()?, 0).get()?
+                    answer = "gone"
+                    if sold.item.expired == 0 && sold.item.flags & RESELLABLE != 0 {
+                        sold.item.flags &= ~EQUIPPED
+                        assert world.add_to_shop(shop, sold)
+                        answer = "sold"
+                    }
+                }
+            } else if (way == 4 || way == 5) && item.is_some() {
+                let index = item.get()?
+                let count = world.shops.get_view(shop).get()?.store.items.len()
+                let wanted = if way == 5 { 1u32 } else { 1 + (number / 14).to_u32() }
+                let result = world.buy_from_shop(who, shop, index, wanted, way == 5).get()?
+                let is_gone = world.shops.get_view(shop).get()?.store.items.len() < count
+                let left = if is_gone { 0u32 } else { world.shops.get_view(shop).get()?.purchased[index] }
+                answer = "${add_number(result)} left $left"
+                if is_gone { item = .None } else { let _ = world.shops.modify(shop) { mut s => s.purchased[index] = 0 } }
+            } else if way == 6 && own is .Some(mine) {
+                let changed = mine.clone()
+                world.identify(shop, mut changed)
+                world.recharge(shop, mut changed)
+                answer = item_text(.Some(changed.clone()))
+                let i = slot.get()?
+                let _ = world.modify_actor(who) { mut a => a.inventory.slots[i] = .Some(changed.clone()) }
+            } else if way == 7 && item is .Some(index) {
+                let _ = world.shops.modify(shop) { mut s =>
+                    s.triggers[index] = shown_if(number % 2 == 0)
+                    s.has_triggers = true
+                }
+            }
+            let now: Option<InventoryItem> = if slot is .Some(i) { slots_of_actor(world, who)[i].clone() } else { .None }
+            let of_own = if now is .Some(mine) { accepted_text(world, shop, mine.item, true) } else { "-" }
+            let of_shop = if item is .Some(index) { accepted_text(world, shop, world.shops.get_view(shop).get()?.store.items[index].item, false) } else { "-" }
+            let stock = stock_text(mut world, shop)?
+            let wands = world.count_in_bag(shop, resource("WWAND"))
+            let slots = slots_of_actor(world, who)
+            // C++ stops at an empty stack
+            let is_empty = slots.any { entry => if entry is .Some(e) { e.item.flags & STACKED != 0 && e.item.usages[0] == 0 } else { false } }
+            let size = if is_empty { "zero" } else { "${world.count_items(who, resource(""), true, false)}" }
+            let weight = world.actor(who).get()?.inventory.weight
+            let draws = draws_after(mut before, world.rng)
+            v.line("$n $way $number = $answer; ${item_text(now)} $of_own $of_shop; $stock count $wands weight $weight $size draws $draws${game_events_text(mut world)}")
+        }
+    }
+    v.assert_equal("world.txt", section)?
+}
+
+test "T609 stores of all versions" {
+    provide { std.sys.Host, std.Log.Null } {
+        for (file, game, seed) in [("v0", "bg1", 609u64), ("v1", "bg2", 6091), ("v9", "how", 6092), ("v9", "iwd2", 6093), ("v11", "pst", 6094)] {
+            let t = std.r#test.TempDir.with_prefix("gemrb")?
+            defer std.r#test.TempDir.close_quiet(move t)
+            write_vector_store(t.path(), file)?
+            provide { gemrb.res.Live(game_files(game, t.path())?), Creatures.Files, Noted, Answers } { store_steps("store $file in $game", seed)? }
+        }
+    }
+}
+
+/// A store that is open, without its file.
+priv fn put_shop(mut world: World, name: str, kind: u32, flags: u32, lore: u32, items: Vec<gemrb.formats.StoreItem>) {
+    let shop = Shop { store: gemrb.formats.Store { kind, flags, lore, items: items.clone() } }
+    for _ in items {
+        shop.weights.push(-1)
+        shop.purchased.push(0)
+        shop.triggers.push(.None)
+    }
+    world.shops.insert(resource(name), shop)
+}
+
+/// An entry of a stock that is identified.
+priv fn stock_entry(name: str, usages: [u16; 3], stock: u32, supply: i32 = 0) -> gemrb.formats.StoreItem {
+    gemrb.formats.StoreItem { item: gemrb.formats.CarriedItem { name: resource(name), usages: usages.to_vec(), flags: IDENTIFIED }, stock, supply }
+}
+
+/// An item that somebody carries.
+priv fn carried_piece(name: str, usages: [u16; 3], max_stack: i32 = 0, flags: u32 = IDENTIFIED, weight: i32 = 3) -> InventoryItem {
+    InventoryItem { item: gemrb.formats.CarriedItem { name: resource(name), usages: usages.to_vec(), flags }, weight, max_stack }
+}
+
+/// The items of these tests. ZZBOW has nothing to fill up. ZZROD has an ability with 10 charges and one with 5, which a store fills up. ZZARROW is a stack of 20.
+priv fn write_shop_items(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write("$dir/zzbow.itm", item_file(4, 0, []))?
+    std.sys.Fs.write("$dir/zzrod.itm", item_file(4, 0, [TestAbility { charges: 10 }, TestAbility { charges: 5, flags: RESELLABLE }]))?
+    std.sys.Fs.write("$dir/zzarrow.itm", item_file(4, 20, [TestAbility {}]))?
+}
+
+// the sections "trading ..." of WorldVectors9.h
+
+/// AcceptableItemType: "type of the store, its flags, kind and flags of the item, 1 if the party has it, SELLABLE_CRITS_NO_CONV = actions"
+test "T609 what a store accepts" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { gemrb.res.Live(game_files("bg2")?) } {
+            let world = new_world(1)
+            let critical_sells = gemrb.ie.GFFlags.SELLABLE_CRITS_NO_CONV.to_u64()
+            let v = gemrb.testkit.Vectors.new(std.u64.MAX)
+            // an identified item that can be destroyed, in a store that buys and sells its kind
+            let (plain, both) = (IDENTIFIED | DESTRUCTIBLE, SHOP_BUY | SHOP_SELL)
+            for (kind, allowed, item_kind, flags, from_party, feature) in [
+                (0u32, both, 7u32, plain, true, false),
+                // the flags of the item
+                (0, both, 7, plain & ~IDENTIFIED, true, false),
+                (0, both, 7, plain | 2, true, false),
+                (0, both, 7, plain | UNDROPPABLE, true, false),
+                (0, both, 7, (plain | UNDROPPABLE) & ~IDENTIFIED, true, false),
+                (0, both, 7, plain & ~DESTRUCTIBLE, true, false),
+                // what the store allows, where stealing is always accepted
+                (0, SHOP_BUY, 7, plain, true, false),
+                (0, SHOP_SELL, 7, plain, true, false),
+                (0, 0, 7, plain, true, false),
+                // only the party needs the right kind
+                (0, both, 8, plain, true, false),
+                (0, both, 8, plain, false, false),
+                (0, both, 9, plain, true, false),
+                // stolen
+                (0, both, 7, plain | STOLEN, true, false),
+                (0, both | SHOP_FENCE, 7, plain | STOLEN, true, false),
+                // critical
+                (0, both, 7, plain | CRITICAL, true, false),
+                (0, both | SHOP_BUYS_CRITICAL, 7, plain | CRITICAL, true, false),
+                (0, both, 7, plain | CRITICAL, true, true),
+                // one that somebody talks to stays
+                (0, both, 7, plain | CRITICAL | 0x80000, true, true),
+                // this rule comes after the ones for the store and for what cannot be destroyed, and before the ones for stolen items and for kinds
+                (0, SHOP_BUY, 7, plain | CRITICAL, true, true),
+                (0, both, 7, IDENTIFIED | CRITICAL, true, true),
+                (0, both, 7, plain | CRITICAL | STOLEN, true, true),
+                (0, both, 8, plain | CRITICAL, true, true),
+                (0, both, 7, plain | CRITICAL | UNDROPPABLE, true, true),
+                // nothing of this counts for the stock of the store
+                (0, both, 8, IDENTIFIED | CRITICAL | STOLEN, false, false),
+                (0, SHOP_BUY, 7, plain | CRITICAL, false, true),
+                // a temple, the last kind that is no bag, and the bags
+                (3, both, 7, IDENTIFIED, true, false),
+                (4, both, 7, IDENTIFIED | CRITICAL | STOLEN, true, false),
+                (5, both, 7, IDENTIFIED | CRITICAL | STOLEN, true, false),
+                (6, both, 7, IDENTIFIED | CRITICAL | STOLEN, true, false),
+                (4, both, 8, plain, true, false),
+                (4, SHOP_BUY, 7, plain | CRITICAL, true, true),
+            ] {
+                world.rules.features[critical_sells] = feature
+                let shop = Shop { store: gemrb.formats.Store { kind, flags: allowed, categories: [7, 9] } }
+                let actions = hex_text(shop.accepts(world, item_kind, flags, from_party))
+                v.line("$kind ${hex_text(allowed)} $item_kind ${hex_text(flags)} ${bit(from_party)} ${bit(feature)} = $actions")
+            }
+            v.assert_equal("world.txt", "trading what a store accepts")?
+        }
+    }
+}
+
+fn largest_stack(name: gemrb.strings.ResRef) -> i32 needs { gemrb.res.Resources } { if find_item(name) is .Some(file) { file.max_stack.to_i32() } else { 0 } }
+
+/// "NAME*charges:flags" of TradingSales in WorldVectors9.h.
+priv fn traded_text(item: gemrb.formats.CarriedItem) -> str {
+    "${res_text(item.name)}*${item.usages[0]}/${item.usages[1]}/${item.usages[2]}:${hex_text(item.flags)}"
+}
+
+/// "NAME*charges:flags:largest stack:weight = " and all entries after the store got the item.
+priv fn sale_text(mut world: World, item: InventoryItem) -> str needs { std.Log, gemrb.res.Resources, Scripts } fails { NotFound } {
+    let shop = resource("shop")
+    assert world.add_to_shop(shop, item)
+    let found = world.shops.get_view(shop).get()?
+    let entries: Vec<str> = []
+    for i in 0..found.store.items.len() {
+        let e = found.store.items[i]
+        let mark = if found.triggers[i].is_some() { ":t" } else { "" }
+        entries.push("${traded_text(e.item)} ${e.stock} ${e.supply} ${found.weights[i]}:${largest_stack(e.item.name)}$mark")
+    }
+    // the lists stay together, and nothing of a new entry is chosen
+    assert found.purchased == Vec.filled(entries.len(), 0u32)
+    "${traded_text(item.item)}:${item.max_stack}:${item.weight} = ${std.text.join(entries, "; ")}"
+}
+
+test "T609 selling to a store" {
+    provide { std.sys.Host, std.Log.Null } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        write_shop_items(t.path())?
+        provide { gemrb.res.Live(game_files("bg2", t.path())?), Answers } {
+            let world = new_world(1)
+            let shop = resource("shop")
+            let v = gemrb.testkit.Vectors.new(std.u64.MAX)
+            let rod = carried_piece("ZZROD", [1, 1, 0])
+            // the size of the pile of the store and its stock, the entry that nobody sees, and what is sold
+            for (size, stock, hidden, sold) in [
+                (5u16, 2u32, -1i32, carried_piece("ZZARROW", [5, 0, 0], 20)), (5, 2, -1, carried_piece("ZZARROW", [1, 0, 0], 20)),
+                (5, 2, -1, carried_piece("ZZARROW", [6, 0, 0], 20)), (5, 2, -1, carried_piece("ZZARROW", [10, 0, 0], 20)),
+                (5, 2, -1, carried_piece("ZZARROW", [11, 0, 0], 20)), (5, 2, -1, carried_piece("ZZARROW", [0, 0, 0], 20)),
+                (1, 2, -1, carried_piece("ZZARROW", [7, 0, 0], 20)), (0, 2, -1, carried_piece("ZZARROW", [7, 0, 0], 20)),
+                (0, 2, -1, carried_piece("ZZARROW", [0, 0, 0], 20)),
+                // an endless one takes everything, also with other charges
+                (5, 2, -1, rod.clone()), (5, 2, -1, carried_piece("ZZBOW", [0, 0, 0])),
+                // one with a file that nobody has is new, and keeps its weight
+                (5, 2, -1, carried_piece("ZZGONE", [4, 1, 0], 0, IDENTIFIED, 7)),
+                // an entry that nobody sees gets nothing, and a new pile has single pieces
+                (5, 2, 2, carried_piece("ZZARROW", [7, 0, 0], 20)), (5, 2, 2, carried_piece("ZZARROW", [1, 0, 0], 20)), (5, 2, 0, rod.clone()),
+            ] {
+                // the flag keeps the charges
+                let items = [stock_entry("ZZROD", [9, 9, 0], 1, -1), stock_entry("ZZBOW", [0, 0, 0], 2), stock_entry("ZZARROW", [size, 0, 0], stock)]
+                put_shop(mut world, "shop", 0, SHOP_RECHARGE, 0, items.to_vec())
+                if hidden >= 0 {
+                    let _ = world.shops.modify(shop) { mut s =>
+                        s.triggers[hidden.to_u64()] = shown_if(false)
+                        s.has_triggers = true
+                    }
+                }
+                v.line("$size $stock $hidden ${sale_text(mut world, sold)?}")
+            }
+            // An item is identified and filled up before it is compared. The store has no place left, which stops nobody here: only the windows look at that.
+            put_shop(mut world, "shop", 0, 0, 10, [stock_entry("ZZROD", [3, 5, 0], 1)])
+            let _ = world.shops.modify(shop) { mut s => s.store.capacity = 1 }
+            for charges in [3u16, 4] {
+                let sold = carried_piece("ZZROD", [charges, 0, 7], 0, 0)
+                sold.item.expired = 40
+                v.line("own ${sale_text(mut world, sold)?}")
+            }
+            v.assert_equal("world.txt", "trading what is sold")?
+            assert world.shops.get_view(shop).get()?.store.items[1].item.expired == 0
+        }
+    }
+}
+
+test "T609 filling up and identifying" {
+    provide { std.sys.Host, std.Log.Null } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        write_shop_items(t.path())?
+        provide { gemrb.res.Live(game_files("bg2", t.path())?) } {
+            let world = new_world(1)
+            let shop = resource("shop")
+            let feature = gemrb.ie.GFFlags.SHOP_RECHARGE.to_u64()
+            let v = gemrb.testkit.Vectors.new(std.u64.MAX)
+            // a bag needs the flag, and anything else must not have it. The option of the game fills up all abilities.
+            for all in [false, true] {
+                world.rules.features[feature] = all
+                let cases: Vec<(u32, u32, str, [u16; 3])> = []
+                for kind in [0u32, 3, 4, 5, 6] { for flags in [0u32, SHOP_RECHARGE] { cases.push((kind, flags, "ZZROD", [2, 2, 2])) } }
+                // more charges than the file has stay, and so do those of an item without a file
+                cases.push((0, 0, "ZZROD", [12, 6, 0]))
+                cases.push((0, 0, "ZZGONE", [2, 2, 2]))
+                for (kind, flags, name, usages) in cases {
+                    put_shop(mut world, "shop", kind, flags, 0, [])
+                    let item = carried_piece(name, usages)
+                    world.recharge(shop, mut item)
+                    let now = item.item.usages
+                    v.line("$kind ${hex_text(flags)} ${bit(all)} $name ${usages[0]}/${usages[1]}/${usages[2]} = ${now[0]}/${now[1]}/${now[2]}")
+                }
+            }
+            for (kind, lore, flags) in [(0u32, 9u32, 0u32), (0, 10, 0), (0, 11, 0x20), (0, 0, 1), (3, 10, 0), (4, 99, 0), (5, 99, 0), (6, 10, 0), (4, 99, 1)] {
+                put_shop(mut world, "shop", kind, 0, lore, [])
+                let item = carried_piece("ZZROD", [2, 2, 2], 0, flags)
+                world.identify(shop, mut item)
+                v.line("$kind $lore ${hex_text(flags)} = ${hex_text(item.item.flags)}")
+            }
+            put_shop(mut world, "shop", 0, 0, 100, [])
+            let unknown = carried_piece("ZZGONE", [2, 2, 2], 0, 0)
+            world.identify(shop, mut unknown)
+            v.line("0 100 0 ZZGONE = ${hex_text(unknown.item.flags)}")
+            v.assert_equal("world.txt", "trading filling up")?
+        }
+    }
+}
+
+test "T609 items of a store file" {
+    provide { std.sys.Host, std.Log.Null } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.path()
+        write_shop_items(dir)?
+        // without the text for an identified item it is not there, in any game. The other text does not count.
+        write_ring(dir, "zznone", 0x0c)?
+        write_ring(dir, "zzother", 0x08)?
+        let plain = [
+            stock_entry("ZZROD", [1, 2, 3], 4), stock_entry("ZZARROW", [6, 0, 0], 0), stock_entry("ZZBOW", [0, 0, 0], 2, 1), stock_entry("ZZNONE", [0, 0, 0], 1),
+            stock_entry("ZZOTHER", [0, 0, 0], 1),
+        ]
+        for item in mut plain {
+            item.item.flags = 0
+            item.item.expired = 9
+        }
+        // identified with a lore of 10. The kinds 4 and 5 are bags, and only a bag needs the flag for filling up.
+        let kinds = [("ashop", 0u32, 0u32, 9u32), ("bshop", 3, SHOP_RECHARGE, 10), ("cbag", 4, SHOP_RECHARGE, 99), ("dbag", 5, 0, 10)]
+        for (name, kind, flags, lore) in kinds {
+            let store = gemrb.formats.Store { kind, flags, lore, items: plain.to_vec() }
+            std.sys.Fs.write("$dir/$name.sto", gemrb.formats.write_store(store))?
+        }
+        // the number of the text with the triggers is in the supply of version 0, and has a place of its own in version 1.1
+        let hidden = [
+            ("aold", gemrb.formats.StoreVersion.V0, "V0.0", 7i32, 0i32), ("bold", .V0, "V0.0", -1, 0), ("cnew", .V1, "V1.0", 7, 0), ("dthird", .V9, "V9.0", 7, 0),
+            ("epst", .V11, "V1.1", 7, 8), ("fpst", .V11, "V1.1", 0, 8), ("gpst", .V11, "V1.1", 7, 0),
+        ]
+        for (name, version, _, supply, trigger) in hidden {
+            let second = stock_entry("ZZBOW", [0, 0, 0], 1, supply)
+            second.trigger = trigger
+            let store = gemrb.formats.Store { version, items: [stock_entry("ZZBOW", [0, 0, 0], 1), second] }
+            std.sys.Fs.write("$dir/$name.sto", gemrb.formats.write_store(store))?
+        }
+        std.sys.Fs.write("$dir/broken.sto", std.bytes.of_str("STORV1.0"))?
+        let v = gemrb.testkit.Vectors.new(std.u64.MAX)
+        for game in ["bg2", "iwd2", "pst"] {
+            provide { gemrb.res.Live(game_files(game, dir)?), Answers } {
+                let world = new_world(1)
+                for (name, kind, flags, lore) in kinds {
+                    assert world.load_shop(resource(name))
+                    let text = "$game V1.0 $kind ${hex_text(flags)} $lore = ${stock_text(mut world, resource(name))?} weights"
+                    let shop = world.shops.get_view(resource(name)).get()?
+                    for i in 0..shop.store.items.len() { text.push(" ${shop.weights[i]}:${largest_stack(shop.store.items[i].item.name)}") }
+                    v.line(text)
+                    assert shop.store.items.all { e => e.item.expired == 0 }
+                    assert !shop.has_triggers
+                }
+                for (name, _, version, supply, trigger) in hidden {
+                    assert world.load_shop(resource(name))
+                    v.line("$game $version $supply $trigger = ${stock_text(mut world, resource(name))?}")
+                    let shop = world.shops.get_view(resource(name)).get()?
+                    assert shop.has_triggers == shop.triggers[1].is_some()
+                    // which text it is, by its number
+                    if shop.triggers[1] is .Some(asked) { assert (asked.id, asked.int0) == (0, shop.store.items[1].supply) }
+                }
+                v.line("$game no file = ${if world.load_shop(resource("nostore")) { "a store" } else { "none" }}")
+                assert !world.load_shop(resource("broken"))
+                assert world.shops.len() == kinds.len() + hidden.len()
+            }
+        }
+        v.assert_equal("world.txt", "trading files of stores")?
+    }
+}
+
+/// C++ reads the kind as 4 bytes into a StoreType of one byte (STOImporter.cpp:61, Store.h:30), so 0x104 is a bag.
+test "T609 the kind of a store has one byte" {
+    provide { std.sys.Host, std.Log.Null } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.path()
+        write_shop_items(dir)?
+        let bow = stock_entry("ZZBOW", [0, 0, 0], 1)
+        bow.item.flags = 0
+        std.sys.Fs.write("$dir/zzwide.sto", gemrb.formats.write_store(gemrb.formats.Store { kind: 0x104, lore: 99, items: [bow] }))?
+        provide { gemrb.res.Live(game_files("bg2", dir)?), Answers } {
+            let world = new_world(1)
+            let shop = resource("zzwide")
+            assert world.load_shop(shop)
+            assert world.shops.get_view(shop).get()?.store.kind == 4
+            // a bag identifies nothing
+            assert stock_text(mut world, shop)? == "1/0 real 1 ZZBOW*0/0/0:420:1:0:0"
+        }
+    }
+}
+
+/// Version 9 has 4 bytes for the capacity, and C++ keeps the lower two (STOImporter.cpp:92), so 0x10000 is a store without a limit.
+test "T609 the capacity of a store has two bytes" {
+    provide { std.sys.Host, std.Log.Null } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.path()
+        let sizes = [("zzfree", 0x10000u32, 0u32), ("zztwo", 0x10002, 2), ("zzmost", 0xffff, 0xffff)]
+        for (name, capacity, _) in sizes { std.sys.Fs.write("$dir/$name.sto", gemrb.formats.write_store(gemrb.formats.Store { version: .V9, capacity }))? }
+        provide { gemrb.res.Live(game_files("iwd2", dir)?) } {
+            let world = new_world(1)
+            for (name, _, wanted) in sizes {
+                assert world.load_shop(resource(name))
+                assert world.shops.get_view(resource(name)).get()?.store.capacity == wanted
+            }
+        }
+    }
+}
+
+/// OutOfBag of WorldVectors9.h: one piece out of ZZBAG as it is in the empty backpack of the taker, or "-", and then the stock. The action that asks for it adds the
+/// flag 2.
+priv fn out_of_bag(mut world: World, taker: ActorId, name: str) -> str needs {
+    std.Log, gemrb.res.Resources, Effects, GuiRules, Scripts
+} fails { NotFound } {
+    let bag = resource("zzbag")
+    fill_backpack(mut world, taker, 99, InventoryItem {})
+    if world.take_from_bag(bag, resource(name), 1) is .Some(got) {
+        got.item.flags |= 2
+        assert add_number(world.add_item(taker, got, .Backpack)) == 2
+    }
+    let first = backpack_places(world.rules)[0]
+    "${item_text(slots_of_actor(world, taker)[first])}, ${stock_text(mut world, bag)?}"
+}
+
+test "T609 items in bags" {
+    provide { std.sys.Host, std.Log.Null } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.path()
+        write_shop_items(dir)?
+        for name in ["zzbag", "zzinner", "nobag"] { std.sys.Fs.write("$dir/$name.itm", std.sys.Fs.read(gemrb.testkit.fixture_path("world/wbag.itm"))?)? }
+        // a bag with another one in it
+        let outer = [
+            stock_entry("ZZBOW", [0, 0, 0], 2), stock_entry("ZZINNER", [0, 0, 0], 1), stock_entry("ZZARROW", [1, 0, 0], 7), stock_entry("ZZBOW", [0, 0, 0], 3),
+            stock_entry("ZZROD", [4, 0, 0], 1, 1),
+        ]
+        std.sys.Fs.write("$dir/zzbag.sto", gemrb.formats.write_store(gemrb.formats.Store { kind: 4, items: outer.to_vec() }))?
+        std.sys.Fs.write("$dir/zzinner.sto", gemrb.formats.write_store(gemrb.formats.Store { kind: 4, items: [stock_entry("ZZGONE", [0, 0, 0], 1)] }))?
+        provide { gemrb.res.Live(game_files("bg2", dir)?), Creatures.Files, Noted, Answers } {
+            let world = vector_world(1)?
+            let who = add_member(mut world, world.game.current.get()?, at(600, 900))?
+            let taker = add_member(mut world, world.game.current.get()?, at(700, 900))?
+            let first = backpack_places(world.rules)[0]
+            let v = gemrb.testkit.Vectors.new(std.u64.MAX)
+            // all pieces of all entries count, and one piece of an endless one. A bag in the bag is only an item.
+            for bag in ["ZZBAG", "NOBAG", "", "ZZBAG"] {
+                if bag == "" {
+                    v.line("take ZZBOW out of NOBAG = ${item_text(world.take_from_bag(resource("NOBAG"), resource("ZZBOW"), 1))}")
+                    for name in ["ZZGONE", "ZZBOW", "ZZBOW", "ZZBOW", "ZZARROW", "ZZARROW", "ZZROD", "ZZROD", "ZZINNER"] {
+                        v.line("take $name = ${out_of_bag(mut world, taker, name)?}")
+                    }
+                    continue
+                }
+                let _ = world.modify_actor(who) { mut a => a.inventory.slots[first] = .Some(carried_piece(bag, [0, 0, 0])) }
+                for name in ["ZZBOW", "ZZARROW", "ZZROD", "ZZINNER", "ZZGONE"] {
+                    v.line("$bag $name = ${world.count_items(who, resource(name), true, true)} ${bit(world.bag_has(resource(bag), resource(name)))}")
+                }
+            }
+            v.assert_equal("world.txt", "trading bags")?
+        }
+    }
+}
+
+// Differences from C++, see known_differences_world.txt.
+
+/// C++ fills up the first number of a pile too, which is its size: 12 gems without abilities become 0, which counts as one, and 12 darts become 15.
+test "T609 filling up a pile leaves its size (D879)" {
+    provide { std.sys.Host, std.Log.Null } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.path()
+        std.sys.Fs.write("$dir/zzgem.itm", item_file(4, 20, []))?
+        std.sys.Fs.write("$dir/zzdart.itm", item_file(4, 20, [TestAbility { charges: 15, flags: RESELLABLE }, TestAbility { charges: 5 }]))?
+        let stock = [stock_entry("ZZGEM", [12, 0, 0], 1), stock_entry("ZZDART", [12, 2, 3], 1)]
+        std.sys.Fs.write("$dir/zzshop.sto", gemrb.formats.write_store(gemrb.formats.Store { items: stock.to_vec() }))?
+        provide { gemrb.res.Live(game_files("bg2", dir)?), Answers } {
+            let world = new_world(1)
+            let shop = resource("shop")
+            // a store without the flag and a bag with it fill up, and the option of the game does it for all abilities
+            for (kind, flags, all, wanted) in [
+                (0u32, 0u32, false, "gems 12/0/0 darts 12/2/0"), (0, SHOP_RECHARGE, false, "gems 12/2/3 darts 12/2/3"),
+                (4, 0, false, "gems 12/2/3 darts 12/2/3"), (4, SHOP_RECHARGE, false, "gems 12/0/0 darts 12/2/0"),
+                (0, 0, true, "gems 12/0/0 darts 12/5/0"), (4, SHOP_RECHARGE, true, "gems 12/0/0 darts 12/5/0"),
+            ] {
+                world.rules.features[gemrb.ie.GFFlags.SHOP_RECHARGE.to_u64()] = all
+                put_shop(mut world, "shop", kind, flags, 0, [])
+                let (gems, darts) = (carried_piece("ZZGEM", [12, 2, 3], 20), carried_piece("ZZDART", [12, 2, 3], 20))
+                world.recharge(shop, mut gems)
+                world.recharge(shop, mut darts)
+                let (g, d) = (gems.item.usages, darts.item.usages)
+                assert "$kind $flags $all gems ${g[0]}/${g[1]}/${g[2]} darts ${d[0]}/${d[1]}/${d[2]}" == "$kind $flags $all $wanted"
+            }
+            // 12 of them are sold, and not one
+            world.rules.features[gemrb.ie.GFFlags.SHOP_RECHARGE.to_u64()] = false
+            put_shop(mut world, "shop", 0, 0, 0, [])
+            for name in ["ZZGEM", "ZZDART"] { assert world.add_to_shop(shop, carried_piece(name, [12, 0, 0], 20, IDENTIFIED | STACKED)) }
+            assert stock_text(mut world, shop)? == "2/0 real 2 ZZGEM*1/0/0:81:12:0:0 ZZDART*1/0/0:81:12:0:0"
+            // and so it is with those of a file
+            assert world.load_shop(resource("zzshop"))
+            assert stock_text(mut world, resource("zzshop"))? == "2/0 real 2 ZZGEM*12/0/0:4a1:1:0:0 ZZDART*12/2/0:4a1:1:0:0"
+        }
+    }
+}
+
+/// 2 piles of 6 are bought, and the first place has n pieces. C++ keeps a pile in the store that went into the backpack in part, so its pieces are there twice. In Blood
+/// it is sold, and the caller has the pieces that are left.
+test "T609 a pile that is bought and fits only in part (D890)" {
+    provide { std.sys.Host, std.Log.Null } {
+        let lines = gemrb.testkit.section_lines("known_differences_world.txt", "a pile that is bought and fits only in part (D890)")?
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        write_shop_items(t.path())?
+        provide { gemrb.res.Live(game_files("bg2", t.path())?), Creatures.Files, Noted, Answers } {
+            let world = vector_world(1)?
+            let who = add_member(mut world, world.game.current.get()?, at(600, 900))?
+            let shop = resource("shop")
+            let flags = IDENTIFIED | MOVABLE | STACKED
+            let first = backpack_places(world.rules)[0]
+            let got: Vec<str> = []
+            for size in [8u16, 14, 16, 20] {
+                let pile = stock_entry("ZZARROW", [6, 0, 0], 3)
+                pile.item.flags = flags
+                put_shop(mut world, "shop", 0, 0, 0, [pile])
+                fill_backpack(mut world, who, 0, carried_piece("ZZARROW", [20, 0, 0], 20, flags))
+                let _ = world.modify_actor(who) { mut a => a.inventory.slots[first] = .Some(carried_piece("ZZARROW", [size, 0, 0], 20, flags)) }
+                let result = world.buy_from_shop(who, shop, 0, 2, false)
+                if size == 16 { assert bought_text(result).starts_with("partial ZZARROW*2/0/0:") }
+                let answer = if result is .Some(r) { "${add_number(r)}" } else { "nothing" }
+                got.push("$size = $answer, ${item_text(slots_of_actor(world, who)[first])}, ${stock_text(mut world, shop)?}")
+            }
+            assert lines[2] == "16 = 1, ZZARROW*20/0/0:481:0:3:20, 1/0 real 1 ZZARROW*6/0/0:481:3:0:2"
+            assert got == [lines[0].clone(), lines[1].clone(), "16 = 1, ZZARROW*20/0/0:481:0:3:20, 1/0 real 1 ZZARROW*6/0/0:481:2:0:1", lines[3].clone()]
+        }
+    }
+}
+
+/// A bag has 2 piles of 5, and gives one piece at a time. C++ loses the 4 others of the pile. In Blood they stay as single pieces.
+test "T609 a part of a pile out of a bag (D893)" {
+    provide { std.sys.Host, std.Log.Null } {
+        let lines = gemrb.testkit.section_lines("known_differences_world.txt", "a part of a pile out of a bag (D893)")?
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.path()
+        write_shop_items(dir)?
+        std.sys.Fs.write("$dir/zzbag.sto", gemrb.formats.write_store(gemrb.formats.Store { kind: 4, items: [stock_entry("ZZARROW", [5, 0, 0], 2)] }))?
+        provide { gemrb.res.Live(game_files("bg2", dir)?), Creatures.Files, Noted, Answers } {
+            let world = vector_world(1)?
+            let taker = add_member(mut world, world.game.current.get()?, at(600, 900))?
+            assert world.load_shop(resource("zzbag"))
+            assert "before ${stock_text(mut world, resource("zzbag"))?}" == lines[0]
+            let piece = "take 1 = ZZARROW*1/0/0:4b3:0:3:20"
+            assert lines[1..] == ["$piece, 1/0 real 1 ZZARROW*5/0/0:4a1:1:0:0", "$piece, 0/0 real 0", "take 1 = -, 0/0 real 0"]
+            for (i, left) in [(1u64, 9u32), (2, 8), (3, 7)] {
+                let got = "take 1 = ${out_of_bag(mut world, taker, "ZZARROW")?}"
+                assert got == "$piece, 1/0 real 1 ZZARROW*1/0/0:4a1:$left:0:0"
+                assert got != lines[i]
+            }
+        }
+    }
+}
+
+/// C++ asks the triggers of an entry for the member who is selected, and crashes if there is nobody. Blood asks them for the game then.
+test "T609 an entry with a trigger while nobody looks at the store (D894)" {
+    provide { std.sys.Host, std.Log.Null } {
+        let lines = gemrb.testkit.section_lines("known_differences_world.txt", "an entry with a trigger while nobody looks at the store (D894)")?
+        assert lines == ["0 0 = goes on", "0 1 = crash", "1 0 = goes on", "1 1 = goes on"]
+        provide { gemrb.res.Live(game_files("bg2")?), Creatures.Files, Noted, Answers } {
+            let world = vector_world(1)?
+            let shop = resource("shop")
+            let who: u32 = 0
+            for members in 0..2 {
+                if members == 1 { who = add_member(mut world, world.game.current.get()?, at(600, 900))?.id }
+                put_shop(mut world, "shop", 0, 0, 0, [stock_entry("ZZBOW", [0, 0, 0], 1)])
+                assert world.real_stock(shop) == 1
+                assert Asked.asked() == []
+                let _ = world.shops.modify(shop) { mut s =>
+                    s.triggers[0] = shown_if(false)
+                    s.has_triggers = true
+                }
+                assert world.real_stock(shop) == 0
+                assert Asked.asked() == [who]
+            }
+        }
+    }
+}
+
+// Values read from C++, for which the vectors have no section.
+
+test "T609 a changed store is not read again" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { gemrb.res.Live(game_files("bg2")?), Answers } {
+            let world = new_world(1)
+            let shop = resource("v1")
+            assert world.load_shop(shop)
+            let count = world.shops.get_view(shop).get()?.store.items.len()
+            assert world.add_to_shop(shop, carried_piece("WSWORD", [0, 0, 0]))
+            let text = stock_text(mut world, shop)?
+            assert world.load_shop(shop)
+            assert stock_text(mut world, shop)? == text
+            assert world.shops.get_view(shop).get()?.store.items.len() == count + 1
+            // also when it was never opened, as for a bag that gets its first item
+            let other = resource("v9")
+            assert world.add_to_shop(other, carried_piece("WSWORD", [0, 0, 0]))
+            assert world.load_shop(other)
+            assert world.count_in_bag(other, resource("WSWORD")) == 1
+            assert !world.add_to_shop(resource("nostore"), carried_piece("WSWORD", [0, 0, 0]))
+        }
+    }
+}
+
+test "T609 items that only some see" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { gemrb.res.Live(game_files("pst")?), Creatures.Files, Noted, Answers } {
+            let world = vector_world(1)?
+            let shop = resource("shop")
+            put_shop(mut world, "shop", 0, 0, 0, [stock_entry(name, [0, 0, 0], 1) for name in ["ZZA", "ZZB", "ZZC", "ZZD"]])
+            let _ = world.shops.modify(shop) { mut s =>
+                s.triggers[0] = shown_if(false)
+                s.triggers[2] = shown_if(true)
+            }
+            // nobody asks the triggers without this mark
+            assert world.real_stock(shop) == 4
+            assert [world.shop_item(shop, n, true) for n in 0u64..5] == [.Some(0), .Some(1), .Some(2), .Some(3), .None]
+            assert Asked.asked() == []
+            let _ = world.shops.modify(shop) { mut s => s.has_triggers = true }
+            assert world.real_stock(shop) == 3
+            assert [world.shop_item(shop, n, true) for n in 0u64..4] == [.Some(1), .Some(2), .Some(3), .None]
+            // the game answers as long as nobody is selected
+            let asked = Asked.asked()
+            assert !asked.is_empty()
+            assert asked.all { id => id == 0 }
+            assert [world.shop_item(shop, n, false) for n in 0u64..5] == [.Some(0), .Some(1), .Some(2), .Some(3), .None]
+            assert Asked.asked() == []
+            let first = add_member(mut world, world.game.current.get()?, at(600, 900))?
+            let second = add_member(mut world, world.game.current.get()?, at(700, 900))?
+            for id in [second, first] {
+                world.game.selected_single = world.actor(id).get()?.party_slot.to_i32()
+                assert world.real_stock(shop) == 3
+                assert Asked.asked() == [id.id, id.id]
+            }
+            assert world.real_stock(resource("nostore")) == 0
+            assert world.shop_item(resource("nostore"), 0, true) == .None
+        }
+    }
+}
+
+/// What the backpack has in it, and the stock of the store with what is left to buy.
+priv fn after_buying(mut world: World, who: ActorId) -> str needs { Scripts } fails { NotFound } {
+    let slots = slots_of_actor(world, who)
+    let text = ""
+    for i in backpack_places(world.rules) { if slots[i].is_some() { text.push("${item_text(slots[i])} ") } }
+    "$text| ${stock_text(mut world, resource("shop"))?}"
+}
+
+priv fn bought_text(result: Option<AddResult>) -> str {
+    match result {
+        .None => "nothing",
+        .Some(.Added) => "added",
+        .Some(.Partial(rest)) => "partial ${item_text(.Some(rest.clone()))}",
+        .Some(.Refused(rest)) => "refused ${item_text(.Some(rest.clone()))}",
+    }
+}
+
+/// Fills all places of the backpack up to the last `free` ones.
+priv fn fill_backpack(mut world: World, who: ActorId, free: u64, item: InventoryItem) {
+    let slots = backpack_places(world.rules)
+    let _ = world.modify_actor(who) { mut a =>
+        for i in 0..slots.len() { a.inventory.slots[slots[i]] = if i + free < slots.len() { .Some(item.clone()) } else { .None } }
+    }
+}
+
+test "T609 buying and stealing" {
+    provide { std.sys.Host, std.Log.Null } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        write_shop_items(t.path())?
+        let shop = resource("shop")
+        for (game, stolen) in [("bg2", STOLEN), ("pst", 0u32)] {
+            provide { gemrb.res.Live(game_files(game, t.path())?), Creatures.Files, Noted, Answers } {
+                let world = vector_world(1)?
+                let who = add_member(mut world, world.game.current.get()?, at(600, 900))?
+                let bow = stock_entry("ZZBOW", [0, 0, 0], 2)
+                // What a buyer marked is not marked any more in his backpack, and nothing from a store runs out. The mark (0x40) stays on the stock: ChangeStoreItem of
+                // GUIScript.cpp takes it away afterwards, which the store window has to do (WS-15).
+                bow.item.flags = IDENTIFIED | MOVABLE | EQUIPPED
+                bow.item.expired = 9
+                let rod = stock_entry("ZZROD", [3, 0, 0], 1, -1)
+                rod.item.flags = IDENTIFIED | MOVABLE
+                put_shop(mut world, "shop", 0, 0, 0, [bow.clone(), rod.clone()])
+                fill_backpack(mut world, who, 99, InventoryItem {})
+                assert bought_text(world.buy_from_shop(who, shop, 0, 1, true)) == "added"
+                let taken = "ZZBOW*0/0/0:${hex_text(0x411 | stolen)}:0:3:0"
+                assert after_buying(mut world, who)? == "$taken | 2/0 real 2 ZZBOW*0/0/0:441:1:0:0 ZZROD*3/0/0:401:1:-1:0"
+                // the last one takes the entry away
+                fill_backpack(mut world, who, 99, InventoryItem {})
+                assert bought_text(world.buy_from_shop(who, shop, 0, 1, false)) == "added"
+                assert after_buying(mut world, who)? == "ZZBOW*0/0/0:411:0:3:0 | 1/0 real 1 ZZROD*3/0/0:401:1:-1:0"
+                // an endless one never gets less. Its first piece has lost the mark that it is new when the second one comes.
+                fill_backpack(mut world, who, 99, InventoryItem {})
+                assert bought_text(world.buy_from_shop(who, shop, 0, 3, false)) == "added"
+                let old = "ZZROD*3/0/0:401:0:3:0"
+                assert after_buying(mut world, who)? == "$old $old ZZROD*3/0/0:411:0:3:0 | 1/0 real 1 ZZROD*3/0/0:401:1:-1:0"
+                // no such place, nothing to buy, no such store
+                assert bought_text(world.buy_from_shop(who, shop, 1, 1, false)) == "nothing"
+                assert bought_text(world.buy_from_shop(who, shop, 0, 0, false)) == "nothing"
+                assert bought_text(world.buy_from_shop(who, resource("nostore"), 0, 1, false)) == "nothing"
+                assert after_buying(mut world, who)? == "$old $old ZZROD*3/0/0:411:0:3:0 | 1/0 real 1 ZZROD*3/0/0:401:1:-1:0"
+            }
+        }
+    }
+}
+
+test "T609 buying with a full backpack" {
+    provide { std.sys.Host, std.Log.Null } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        write_shop_items(t.path())?
+        provide { gemrb.res.Live(game_files("bg2", t.path())?), Creatures.Files, Noted, Answers } {
+            let world = vector_world(1)?
+            let who = add_member(mut world, world.game.current.get()?, at(600, 900))?
+            let shop = resource("shop")
+            let bow = stock_entry("ZZBOW", [0, 0, 0], 5)
+            bow.item.flags = IDENTIFIED | MOVABLE
+            let stock = "ZZBOW*0/0/0:401"
+            // 3 are wanted and 2 have a place. The store says that 1 is left to buy, and still has it.
+            put_shop(mut world, "shop", 0, 0, 0, [bow.clone()])
+            fill_backpack(mut world, who, 2, carried_piece("ZZROD", [0, 0, 0]))
+            assert bought_text(world.buy_from_shop(who, shop, 0, 3, false)).starts_with("refused ZZBOW*")
+            assert stock_text(mut world, shop)? == "1/0 real 1 $stock:3:0:1"
+            assert world.count_items(who, resource("ZZBOW"), false, false) == 2
+            // the next number replaces the one that was left
+            fill_backpack(mut world, who, 99, InventoryItem {})
+            assert bought_text(world.buy_from_shop(who, shop, 0, 2, false)) == "added"
+            assert stock_text(mut world, shop)? == "1/0 real 1 $stock:1:0:0"
+        }
+    }
+}
+
+test "T609 taking an item out of a store by its name" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { gemrb.res.Live(game_files("bg2")?), Answers } {
+            let world = new_world(1)
+            let shop = resource("shop")
+            for (count, first) in [(0u32, ""), (1, "ZZA 3 "), (3, "ZZA 1 "), (4, ""), (5, "")] {
+                put_shop(mut world, "shop", 0, 0, 0, [stock_entry("ZZB", [0, 0, 0], 9), stock_entry("ZZA", [1, 0, 0], 4), stock_entry("ZZA", [2, 0, 0], 4)])
+                // what nobody sees is found as well
+                let _ = world.shops.modify(shop) { mut s =>
+                    s.triggers = [.None, shown_if(false), shown_if(true)]
+                    s.weights = [5, 6, 7]
+                    s.purchased = [1, 2, 3]
+                    s.has_triggers = true
+                }
+                assert world.remove_from_shop(shop, resource("ZZA"), count)
+                let now = world.shops.get_view(shop).get()?
+                let text = ""
+                for e in now.store.items { text.push("${res_text(e.item.name)} ${e.stock} ") }
+                assert text == "ZZB 9 ${first}ZZA 4 "
+                // the lists stay together
+                let last = now.store.items.len() - 1
+                assert "${now.weights} ${now.purchased} ${now.triggers.len()}" == (if last == 2 { "[5, 6, 7] [1, 2, 3] 3" } else { "[5, 7] [1, 3] 2" })
+                if now.triggers[last] is .Some(shown) { assert shown.flags == 0 } else { assert false }
+            }
+            assert world.remove_from_shop(shop, resource("ZZGONE"), 1)
+            assert world.shops.get_view(shop).get()?.store.items.len() == 2
+            assert !world.remove_from_shop(resource("nostore"), resource("ZZA"), 1)
+            // one that nobody opened is changed too
+            let other = resource("v1")
+            assert world.load_shop(other)
+            let name = world.shops.get_view(other).get()?.store.items[0].item.name
+            let count = world.shops.get_view(other).get()?.store.items.len()
+            let _ = world.shops.remove(other)
+            assert world.remove_from_shop(other, name, 0)
+            assert world.shops.get_view(other).get()?.store.items.len() == count - 1
+        }
+    }
+}
+
+/// C++ itself only ever asks a bag for one piece.
+test "T609 several pieces out of a bag" {
+    provide { std.sys.Host, std.Log.Null } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        write_shop_items(t.path())?
+        provide { gemrb.res.Live(game_files("bg2", t.path())?), Answers } {
+            let world = new_world(1)
+            let (bag, bow, arrow) = (resource("zzbag"), resource("ZZBOW"), resource("ZZARROW"))
+            put_shop(mut world, "zzbag", 4, 0, 0, [stock_entry("ZZBOW", [0, 0, 0], 3), stock_entry("ZZARROW", [1, 0, 0], 7)])
+            // D892. It is no pile, so a higher number takes one as well and does not lose the others.
+            assert item_text(world.take_from_bag(bag, bow, 2)) == "ZZBOW*0/0/0:1:0:-1:0"
+            assert world.count_in_bag(bag, bow) == 2
+            // one pile for all pieces
+            assert item_text(world.take_from_bag(bag, arrow, 3)) == "ZZARROW*3/0/0:1:0:-1:20"
+            assert world.count_in_bag(bag, arrow) == 4
+            // D891. Not more than there are.
+            assert item_text(world.take_from_bag(bag, arrow, 6)) == "ZZARROW*4/0/0:1:0:-1:20"
+            assert !world.bag_has(bag, arrow)
+            // D893. The rest of a pile that was opened stays, as single pieces.
+            put_shop(mut world, "zzbag", 4, 0, 0, [stock_entry("ZZARROW", [5, 0, 0], 2), stock_entry("ZZARROW", [1, 0, 0], 1, -1)])
+            assert item_text(world.take_from_bag(bag, arrow, 3)) == "ZZARROW*3/0/0:1:0:-1:20"
+            assert stock_text(mut world, bag)? == "2/0 real 2 ZZARROW*1/0/0:1:7:0:0 ZZARROW*1/0/0:1:1:-1:0"
+            assert item_text(world.take_from_bag(bag, arrow, 7)) == "ZZARROW*7/0/0:1:0:-1:20"
+            // an endless one gives any number
+            assert item_text(world.take_from_bag(bag, arrow, 9)) == "ZZARROW*9/0/0:1:0:-1:20"
+            assert stock_text(mut world, bag)? == "1/0 real 1 ZZARROW*1/0/0:1:1:-1:0"
+            // its weight comes with it
+            assert world.add_to_shop(bag, carried_piece("ZZBOW", [0, 0, 0], 0, IDENTIFIED, 8))
+            assert item_text(world.take_from_bag(bag, bow, 1)) == "ZZBOW*0/0/0:1:0:8:0"
+            // hidden or not, a bag gives it
+            let _ = world.shops.modify(bag) { mut s =>
+                s.triggers[0] = shown_if(false)
+                s.has_triggers = true
+            }
+            assert world.count_in_bag(bag, arrow) == 1
+            assert world.bag_has(bag, arrow)
+            assert world.take_from_bag(bag, arrow, 1).is_some()
+        }
+    }
+}
+
+test "T609 counting items with those in bags" {
+    provide { std.sys.Host, std.Log.Null } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.path()
+        write_shop_items(dir)?
+        for name in ["zzbag", "zzinner", "nobag"] { std.sys.Fs.write("$dir/$name.itm", std.sys.Fs.read(gemrb.testkit.fixture_path("world/wbag.itm"))?)? }
+        let outer = [
+            stock_entry("ZZBOW", [0, 0, 0], 2), stock_entry("ZZARROW", [5, 0, 0], 3), stock_entry("ZZINNER", [0, 0, 0], 1), stock_entry("ZZBAG", [0, 0, 0], 4),
+            stock_entry("ZZBOW", [0, 0, 0], 1),
+        ]
+        let inner = [stock_entry("ZZROD", [1, 0, 0], 6), stock_entry("ZZBOW", [0, 0, 0], 9)]
+        // the rod is no bag, so nobody looks into a store with its name
+        for (name, items) in [("zzbag", outer.to_vec()), ("zzinner", inner.to_vec()), ("zzrod", inner.to_vec())] {
+            std.sys.Fs.write("$dir/$name.sto", gemrb.formats.write_store(gemrb.formats.Store { kind: 4, items: items.clone() }))?
+        }
+        provide { gemrb.res.Live(game_files("bg2", dir)?), Creatures.Files, Noted, Answers } {
+            let world = vector_world(1)?
+            let who = add_member(mut world, world.game.current.get()?, at(600, 900))?
+            let places = backpack_places(world.rules)
+            // NOBAG is a bag without the file of a store, and ZZGONE has no file at all
+            let carried = [
+                carried_piece("ZZBAG", [0, 0, 0]), carried_piece("ZZBOW", [0, 0, 0]), carried_piece("ZZARROW", [7, 0, 0], 20, IDENTIFIED | STACKED),
+                carried_piece("NOBAG", [0, 0, 0]), carried_piece("ZZGONE", [0, 0, 0]), carried_piece("ZZROD", [1, 0, 0]),
+            ]
+            let _ = world.modify_actor(who) { mut a =>
+                a.inventory.slots = Vec.filled(a.inventory.slots.len(), .None)
+                for i in 0..carried.len() { a.inventory.slots[places[i]] = .Some(carried[i].clone()) }
+            }
+            for is_open in [false, true] {
+                if is_open { assert world.load_shop(resource("zzbag")) }
+                // Without stacks, with stacks, and both again with bags. A pile in a bag counts as one piece in any case. What is in a bag in the bag does not count, and
+                // neither does what a bag has with its own name.
+                for (name, wanted) in [
+                    ("ZZBOW", [1u32, 1, 4, 4]), ("ZZARROW", [1, 7, 4, 10]), ("ZZROD", [1, 1, 1, 1]), ("ZZINNER", [0, 0, 1, 1]), ("ZZBAG", [1, 1, 1, 1]), ("ZZNEVER", [0, 0, 0, 0]),
+                    // all that somebody carries
+                    ("", [6, 12, 6, 12]),
+                ] {
+                    let got: Vec<u32> = []
+                    for bags in [false, true] { for stacks in [false, true] { got.push(world.count_items(who, resource(name), stacks, bags)) } }
+                    assert "$name $is_open $got" == "$name $is_open ${wanted.to_vec()}"
+                }
+            }
+            // an open bag has its stock of now
+            assert world.take_from_bag(resource("zzbag"), resource("ZZBOW"), 1).is_some()
+            assert world.count_items(who, resource("ZZBOW"), false, true) == 3
+            // a bag of its own counts when it is carried itself
+            let _ = world.modify_actor(who) { mut a => a.inventory.slots[places[6]] = .Some(carried_piece("ZZINNER", [0, 0, 0])) }
+            assert world.count_items(who, resource("ZZBOW"), false, true) == 12
+        }
+    }
+}

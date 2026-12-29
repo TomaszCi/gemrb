@@ -17,6 +17,10 @@ const FATIGUE_ICON: i8 = 39
 /// Verbal::Tired
 const TIRED_SOUND: u64 = 7
 
+/// SS_RAPIDSHOT and SS_TENSER
+const RAPID_SHOT_STATE: u32 = 88
+const TENSER_STATE: u32 = 90
+
 /// Feat
 const BLIND_FIGHT: u32 = 6
 const STRONG_BACK: u32 = 66
@@ -289,7 +293,6 @@ pub fn World.calculate_speed(mut world: World, id: ActorId) -> i32 needs { std.L
 }
 
 /// GetNumberOfAttacks: twice the attacks of a round. In IWD2 it also sets the chance to hit.
-// shortcut: no second weapon, no rapid shot, and a monk always fights without armor, until stage 9
 @overflow(wrap)
 pub fn World.number_of_attacks(mut world: World, id: ActorId) -> i32 needs { std.Log, gemrb.res.Resources } {
     let .Some(actor) = world.actor(id) else { return 0 }
@@ -302,15 +305,22 @@ pub fn World.number_of_attacks(mut world: World, id: ActorId) -> i32 needs { std
         return own + world.tables.monk_bonus(0, signed_of(monk), class, kit)
     }
     let (bonus, step) = (0i32, ATTACK_STEP)
-    if monk != 0 && has_fists {
+    let (armor, shield) = if monk != 0 && has_fists { world.armor_failure(id) } else { (0i32, 0i32) }
+    if monk != 0 && has_fists && armor + shield == 0 {
         // only the levels of the monk count
         bonus = world.attack_bonus(IS_MONK, monk)
         step = MONK_ATTACK_STEP
     } else {
-        // with a weapon a monk is as good as a thief
+        // with a weapon or in armor a monk is as good as a thief
         for i in 0..CLASS_MASKS { bonus += world.attack_bonus(if i == IS_MONK { IS_THIEF } else { i }, world.class_level(actor, i)) }
     }
     let more: i32 = if actor.stat(gemrb.ie.IE_STATE_ID) & gemrb.ie.STATE_HASTED != 0 { 2 } else { 0 }
+    if world.is_dual_wielding(id) { more += 2 }
+    let shots = 0i32
+    // it does not change the chance to hit
+    if actor.has_spell_state(RAPID_SHOT_STATE) && world.used_ability(id) is .Some(ability) {
+        if ability.kind == BOW_ABILITY || ability.kind == PROJECTILE_ABILITY { shots = ATTACK_STEP }
+    }
     if world.rules.opcode("State:Diseased") is .Some(opcode) {
         for kind in [DISEASE_SLOW, DISEASE_CONTAGION] { if actor.effects.find_parameter2(opcode, kind).is_some() { more -= 2 } }
     }
@@ -320,7 +330,7 @@ pub fn World.number_of_attacks(mut world: World, id: ActorId) -> i32 needs { std
         a.base[gemrb.ie.IE_TOHIT.to_u64()] = to_bits(bonus)
         a.sum_to_hit()
     }
-    std.num.max(std.num.min((bonus - 1) / step + 1, 4) * 2, own) + more
+    std.num.max(std.num.min((bonus + shots - 1) / step + 1, 4) * 2, own) + more
 }
 
 /// SetLevelBAB
@@ -431,14 +441,19 @@ priv fn World.settle_triggers(mut world: World, id: ActorId) needs { std.Log, ge
 }
 
 /// GetWisdomAC and GetDexterityAC
-// shortcut: no armor that limits these bonuses, until stage 9
+// shortcut: IWD2 reads the files of the armor and of the shield at each refresh, until WS-16 can measure if they need a cache
 priv fn World.refresh_armor(mut world: World, id: ActorId) needs { std.Log, gemrb.res.Resources } {
     let .Some(actor) = world.actor(id) else { return }
     let is_iwd2 = world.rules.has(gemrb.ie.GFFlags.RULES_3ED)
     let dexterity = actor.stat(gemrb.ie.IE_DEX)
-    let wisdom = if is_iwd2 && actor.stat(gemrb.ie.IE_LEVELMONK) != 0 { half_bonus(actor.stat(gemrb.ie.IE_WIS)) } else { 0 }
+    let is_monk = actor.stat(gemrb.ie.IE_LEVELMONK) != 0
+    // others have no use for the files of what they wear
+    let (armor, shield) = if is_iwd2 && (is_monk || half_bonus(dexterity) != 0) { world.armor_failure(id) } else { (0i32, 0i32) }
+    let wisdom = if is_iwd2 && is_monk && armor + shield == 0 { half_bonus(actor.stat(gemrb.ie.IE_WIS)) } else { 0 }
     let is_blind = actor.stat(gemrb.ie.IE_STATE_ID) & gemrb.ie.STATE_BLIND != 0 && !actor.has_feat(BLIND_FIGHT)
     let bonus = if !is_iwd2 { world.ability_field("dexmod", 2, dexterity) } else if is_blind { 0 } else { half_bonus(dexterity) }
+    // no table has the limit of an armor, but it is the rest up to a failure of 8
+    if armor != 0 && bonus != 0 { bonus = std.num.min(bonus, 8 - armor) }
     let _ = world.modify_actor(id) { mut a =>
         a.armor_class.wisdom = wisdom
         a.armor_class.dexterity = bonus
@@ -491,12 +506,12 @@ priv fn World.check_hit_points(mut world: World, id: ActorId, first: bool) needs
 }
 
 /// RefreshPCStats, for all with a class of players.
-// shortcut: the proficiency with a weapon gives no attacks, until stage 9
 // shortcut: no text over the head of somebody who heals, until WS-16
 priv fn World.refresh_person(mut world: World, id: ActorId) needs { std.Log, gemrb.res.Resources, Effects, GuiRules } {
     world.refresh_hit_points(id)
     let (luck, morale) = world.refresh_intoxication(id)
     world.recover_morale(id, morale)
+    world.refresh_attacks(id)
     let lore = world.lore_bonus(id)
     let _ = world.modify_actor(id) { mut a => a.add_to_stat(gemrb.ie.IE_LORE, lore) }
     world.refresh_fatigue(id)
@@ -507,6 +522,47 @@ priv fn World.refresh_person(mut world: World, id: ActorId) needs { std.Log, gem
     if rate != 0 && world.game.time % rate == 0 { let _ = world.adjust_base(id, gemrb.ie.IE_HITPOINTS, 1, .Add) }
     world.refresh_skills(id)
 }
+
+/// The attacks by the weapon and by the stars for it. IWD2 counts them only when they are needed.
+// shortcut: the file of what is in the other hand is read at each refresh, until WS-16 can measure if it needs a cache
+priv fn World.refresh_attacks(mut world: World, id: ActorId) needs { std.Log, gemrb.res.Resources, Effects, GuiRules } {
+    let is_armed = if world.actor(id) is .Some(armed) { armed.weapons[0].ability.is_some() } else { false }
+    if !is_armed || world.rules.has(gemrb.ie.GFFlags.RULES_3ED) { return }
+    let (bonus, is_full) = world.style_attacks(id)
+    let base = 2 + (if world.is_dual_wielding(id) { 2 } else { 0 }) + bonus
+    if bonus == 0 || !is_full {
+        let _ = world.change_base(id, gemrb.ie.IE_NUMBEROFATTACKS, to_bits(base))
+        return
+    }
+    let .Some(actor) = world.actor(id) else { return }
+    let has_launcher = if world.rules.opcode("AttacksPerRoundModifier") is .Some(opcode) { actor.effects.find_parameter2(opcode, 1).is_some() } else { false }
+    let stat = gemrb.ie.IE_NUMBEROFATTACKS.to_u64()
+    let _ = world.modify_actor(id) { mut a =>
+        // an effect of a bow tells how fast it is, and the stars come on top. Other effects keep their part
+        a.modified[stat] = if has_launcher { a.modified[stat].wrapping_add(to_bits(bonus)) } else { to_bits(base).wrapping_add(a.modified[stat].wrapping_sub(a.base[stat])) }
+        a.base[stat] = to_bits(base)
+    }
+}
+
+/// GetStyleExtraAPR: the attacks for the stars, and if the class or the kit gets those for its level.
+priv fn World.style_attacks(mut world: World, id: ActorId) -> (i32, bool) needs { std.Log, gemrb.res.Resources } {
+    let .Some(actor) = world.actor(id) else { return (0, false) }
+    let weapon = actor.weapons[0]
+    if weapon.flags & HAND_RANGED != 0 { return (0, false) }
+    let stars = (to_bits(world.proficiency(id, weapon.proficiency)) & STARS_MASK).to_i32()
+    if stars == 0 && actor.has_spell_state(TENSER_STATE) { stars = 1 }
+    // the fists of a monk only look as if they had some
+    if stars == 0 || weapon.proficiency == HAND_PROFICIENCY { return (0, false) }
+    let (class, kit) = (world.class_name(world.active_class(actor)), base_of(actor, gemrb.ie.IE_KIT.to_u64()))
+    let names: Vec<str> = [class]
+    if kit != KIT_BASE { names.push(world.kit_name(kit)) }
+    let highest = std.num.max(base_of(actor, gemrb.ie.IE_LEVEL.to_u64()), std.num.max(base_of(actor, gemrb.ie.IE_LEVEL2.to_u64()), base_of(actor, gemrb.ie.IE_LEVEL3.to_u64())))
+    let is_full = if world.tables.load("clswpbon", true) is .Some(table) { names.any { name => table.int_named(name, "GETS_PROF_APR") != 0 } } else { false }
+    (world.tables.weapon_style_apr_bonus(stars, if is_full { signed_of(highest) - 1 } else { 0 }), is_full)
+}
+
+/// HasSpellState
+priv fn Actor.has_spell_state(actor: Actor, state: u32) -> bool { (actor.spell_states.get_cloned((state / 32).to_u64()) ?? 0) & (1u32 << (state % 32)) != 0 }
 
 /// Gives what the drinks do to the luck and to the morale.
 priv fn World.refresh_intoxication(mut world: World, id: ActorId) -> (i32, i32) needs { std.Log, gemrb.res.Resources } {
