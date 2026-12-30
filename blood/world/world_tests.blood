@@ -137,6 +137,77 @@ test "T561 a removed area" {
     assert c.world.find(c.area.id) == .None
 }
 
+/// Everybody whom the world names as a part of it is known, and whoever is `gone` is nobody.
+priv fn assert_known(world: World, gone: [u32]) needs { std.test.Asserts } {
+    for id in gone { assert world.find(id) == .None }
+    let named = world.game.party.clone()
+    for list in [world.game.npcs.view_of(), world.game.selected.view_of()] { for id in list { named.push(id) } }
+    for map in world.areas {
+        for list in [map.actors.view_of(), map.run_queue.view_of(), map.display_queue.view_of()] {
+            for id in list {
+                assert world.actor(id) is .Some(a) && a.core.area == .Some(AreaId { id: map.core.id })
+                named.push(id)
+            }
+        }
+    }
+    for id in named { assert world.actor(id).is_some() && !gone.any({ other => other == id.id }) }
+}
+
+test "T561 ticks of others after somebody and an area are gone" {
+    provide { std.sys.Host, gemrb.res.Live(gemrb.res.Manager.new()), std.Log.Null, Creatures.Files, Effects.Off, GuiRules.Off } { provide { TickOrders } {
+        let world = World.new(Rules.new(), 561)
+        world.rules.time.attack_round_size = 100
+        world.rules.time.round_size = 100
+        let area = open_area(mut world)
+        let other = open_area(mut world, "ar0110")
+        let gone = put_member(mut world, area, at(400, 400))?
+        // one attacks him, one follows him, and one waits for him in the other area
+        let hunter = put_member(mut world, area, at(440, 400))?
+        let friend = put_walker(mut world, area, .Rabbit, at(400, 440))?
+        let far = put_member(mut world, other, at(400, 400))?
+        for id in [hunter, friend, far] {
+            let _ = world.modify_actor(id) { mut a =>
+                a.core.flags |= IF_ACTIVE
+                a.core.last.followed = gone.id
+                a.core.last.target = gone.id
+                a.core.last.target_persistent = gone.id
+                a.core.last.attacker = gone.id
+                a.core.last.hitter = gone.id
+            }
+            world.add_action(.Actor(id), Action { id: GO_ON_ATTACKING, int0: gone.id.to_i32() })
+        }
+        world.game.selected = [gone, hunter]
+        for id in [gone, hunter] { let _ = world.modify_actor(id) { mut a => a.motion.selected = 1 } }
+        world.game.current = .Some(area)
+        world.game.current_area = resource("ar0100")
+        world.launch(Projectile { caster: gone.id }, area, at(440, 400), .Object(gone.id))
+        let clock = CLOCK_START
+        for _ in 0..3 {
+            clock += 66
+            assert world.tick(clock)
+        }
+        assert world.area(area).get()?.run_queue.contains(gone)
+
+        assert world.remove_actor(gone)
+        for _ in 0..30 {
+            clock += 66
+            let _ = world.tick(clock)
+            assert_known(world, [gone.id])
+        }
+        // the queues of the last tick are those without him
+        assert world.area(area).get()?.run_queue == [hunter, friend]
+
+        assert world.remove_area(area)
+        for _ in 0..30 {
+            clock += 66
+            let _ = world.tick(clock)
+            assert_known(world, [gone.id, friend.id, area.id])
+        }
+        assert world.area(other).get()?.run_queue == [far] && world.actor(hunter).get()?.core.area == .None
+        assert world.game.core.ticks >= 60
+    } }
+}
+
 test "T562 actors without an area" {
     let world = World.new(Rules.new(), 562)
     let area = world.add_area(res("ar0100"))

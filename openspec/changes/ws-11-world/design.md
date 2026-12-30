@@ -2106,27 +2106,35 @@ The caller updates the pictures of the actors with `update_drawing` before `begi
 
 **Which known differences the traces reach**
 
-The defects do not come back, and C++ does not change. The test undoes them between two steps, as `step_like_cpp` of `fights_tests.blood` does, so the hashes stay useful. Read from the code, not run: the test coder confirms each row and writes the tick into it.
+The defects do not come back, and C++ does not change. The test undoes them between two steps, as `step_like_cpp` of `fights_tests.blood` does, so the hashes stay useful. The ticks are those of a run of both engines, whose lines were compared in full.
 
 | Numbers | T627 | T628 | How |
 |---|---|---|---|
-| D910, morale at a half and a quarter | no | yes, when the prey with 6 hit points is hit first, from tick 200 on | `morale_taken` and `add_morale` after each damage |
-| D921, sound of dying | no | yes, in the tick in which the prey dies, in draws and events | as `die_like_cpp` |
-| D922, attack with a line and a sound | no | if `protagon` has a line for the attack | the event and its draws are undone |
-| D842, an actor that a door pushes away | no | tick 640, only if B stands on a tile of the door | if a path differs, the old mark is set for C++ |
-| D845, a member in the lists of two areas | no | tick 1100, only if the area is loaded with the member's new name | the test writes the lines of the second list |
-| D976, D854 and D846, special spells and rests until healed | no | tick 1150. The rest is one without the check for wounds, and nobody is hurt | expected equal, as nobody has a spell. If not, the message is undone |
+| D910, morale at a half and a quarter | no | yes, tick 252: the first hit kills the prey, and its morale differs from then on | `morale_taken` and `add_morale` after each damage |
+| D921, sound of dying | no | not seen: the prey dies in tick 252 with the same draws and events in both | nothing to undo |
+| D922, attack with a line and a sound | no | not seen: the attack of tick 249 has neither a line nor a sound | nothing to undo |
+| D842, an actor that a door pushes away | no | not seen: the door opens in tick 640, and all places stay equal | nothing to undo |
+| D845, a member in the lists of two areas | no | not seen: from tick 1100 on both engines have each member in one list | nothing to undo |
+| D976, D854 and D846, special spells and rests until healed | no | not seen: the rest of tick 1150 is equal | nothing to undo |
 | D911, D923, D925, D926, D928: damage without hit points, reputation, attacks on the dead, percentages, negative healing | no | no: 60 and 6 hit points, the prey is an enemy, the attack ends with its death, no healing below 0 | |
 | D834, D915 to D920, D924, D927: backstab, invisible, left hand, kits | no | no: one sword, seen, no such class or feat | |
 | D830: marks and paths | no | no: the mode is "immediate" and no order adds a waypoint | |
 | D932, sounds of creatures that stand around | no | no: C++ would have ended | |
 | D844, D847, D878, D899: long times, drinks, charges | no | no | |
-| D960 to D998, projectiles | no | the hit of the sword only. It has no area, no trail and no touch, and no picture is drawn | if a tick differs, its number comes here |
+| D960 to D998, projectiles | no | the hit of the sword only. It has no area, no trail and no touch, and no picture is drawn | no tick differs |
 | D999, D1000 | no | no: no pictures; no exit is used, as `MovePCs` is called directly | |
 
 **Left over from stage 12.** Finding 1 (a pause, a dialog or a fade) needs a projectile in flight at that time. The only fade is that of the rest, after the fight. Point 16 (the ninth frame) needs pictures. Findings 2 and 3 and points 15 and 17 need animations made of others, flames, overlays or healing spells. If a tick differs because of one of them after all, the tick and the point come here, and the test stops its comparison there and goes on from the next equal state.
 
-**Would need the same fix in C++** before both engines give equal ticks without the steps above: D910, D921, D922, and D842 and D845 if they are reached. It is an open point in `proposal.md`, and the live comparison of WS-16 needs the answer.
+**What the traces showed**
+
+- T627 is equal to the end, also with `World.tick`. No point left over from stage 12 shows.
+- T628 differs from tick 249 on because of one defect of Blood: `combat_details` keeps the old `to_hit.base` after a change of `IE_TOHIT`. C++ takes it from the base stats before each attack (`SetBaseAPRandAB`, `Actor.cpp:6766`, called in `Actor.cpp:7015`), except in IWD2. With that corrected in a copy, all lines are equal. A small test of T680 has it alone.
+- The areas of the demo need only the folders of the demo (`demo_files`). `game_files` has creatures of other games.
+- The demo has no `effects.ids`, so C++ applies the cure of `ResetState` and the five cures of a death without an opcode. `trace_events` adds these.
+- `ar0110` comes back in tick 1100 with the script `CAV0END` of a region. Each of its turns draws one number (`GameScript::Update`), so T628 has the layer `DrawingScripts`. `demo_area` takes the scripts of areas, doors and containers away, as `Isolate` does.
+
+**Would need the same fix in C++** before both engines give equal ticks without the steps above: D910. These traces do not reach D921, D922, D842 and D845. It is an open point in `proposal.md`, and the live comparison of WS-16 needs the answer.
 
 - **T561** adds: an actor that others target, attack and follow is removed, then the area of others, and 30 ticks of `World.tick` run. No id that is gone appears in a queue.
 - **T564** adds 100 ticks of `ar0100` with `Recorded` and with the three layers `Off`. The expected calls are made from this list: for each tick `apply_all` for all actors from the last to the first, then the scripts of the game and of the area, then for each actor from the lowest `y` `clean_up` and the scripts of its slots if its turn has come (`ticks % SCRIPT_INTERVAL == id % SCRIPT_INTERVAL`), then doors, containers and regions. The time of the first call to `update_timer` has no effects.
