@@ -12,8 +12,10 @@
 ## Non-goals (for the first release)
 
 - New features or gameplay changes.
-- Platforms Blood cannot target: Vita, Amiga, SDL 1.2 builds. Android depends on
-  `ui.android` maturity (see [WS-17](ws-17-platforms-release.md)).
+- Platforms Blood cannot target: Vita, Amiga, SDL 1.2 builds. Android is open
+  (see [WS-17](ws-17-platforms-release.md)).
+- The enhanced editions beyond what the shared code gives them: there are no files to test them,
+  and WS-08 leaves out their movies (VLC).
 - Visual redesign of the original game GUI (see UI kit mapping below).
 
 ## Three phases
@@ -29,7 +31,7 @@ The C++ code is only the reference. It gives the oracle through files: vectors (
 (`GEMRB_TRACE`). FFI from Blood to third-party C libraries, such as SDL2, OpenAL, libvorbis, iconv and
 CPython, is not a bridge.
 
-### Phase A: leaf modules (waves 0–5)
+### Phase A: leaf modules (WS-00 to WS-09)
 
 Leaf modules (parsers, decoders, data structures) are ported first, as Blood packages that nothing in C++ calls.
 
@@ -43,7 +45,7 @@ Phase-A modules: Strings, MurmurHash, RNG, Geometry, Streams, VFS,
 2DA/IDS/INI/TLK, all image decoders, BIF/KEY/SAV, ACM/OGG/WAV, BIK/MVE decoders,
 CRE/ITM/SPL/EFF/STO/DLG/PRO/ARE/WED/WMP/GAM readers.
 
-### Phase B: core flip (waves 6–9)
+### Phase B: core flip (WS-10 to WS-16)
 
 `Interface`, `Game`, `Map`, `Actor`, `EffectQueue`, `GameScript` and the GUI
 share raw pointers and globals, so they are ported together:
@@ -54,10 +56,25 @@ share raw pointers and globals, so they are ported together:
    see [02-test-parity.md](02-test-parity.md#differential-oracle)).
 3. Switch the executable to the Blood engine when the full parity suite passes.
 
-During phase B the C++ engine stays shippable. Bug fixes in C++ get mirrored to
-Blood (track in each workstream file).
+During phase B the C++ engine stays shippable.
 
-### Phase C: GUI scripts and cleanup (waves 9–11)
+### Upstream
+
+Upstream GemRB goes on while the port runs. The fork has no remote for it yet, and its `master` stops
+at the commit named in [README.md](README.md).
+
+- The C++ tree is frozen at that commit until the gate of WS-15a. No upstream change is merged before
+  it, as each one can change committed vectors.
+- When a workstream is planned, its planner reads what upstream changed in the files of that
+  workstream (`git log <base>..upstream/master -- <files>`), and lists the fixes that matter in the
+  workstream file. They are ported after parity, not during it.
+- After the gate of WS-15a there is one sync: merge upstream into `master` and then into
+  `blood-migration`, regenerate the vectors, and port what changed. The base in `README.md` moves
+  with it.
+- A defect of the C++ code that the port finds is a report for upstream. It is written as a draft,
+  and the user decides whether it is sent.
+
+### Phase C: GUI scripts and cleanup (WS-15, WS-17)
 
 The user decided this order on 2026-12-29 (see [WS-15](ws-15-gui-scripts.md)):
 
@@ -152,12 +169,16 @@ every later workstream uses them.
 | Risk | Mitigation |
 |---|---|
 | Blood is pre-alpha; no compatibility before 1.0 | Pin `toolchain` in `workspace.blood`; upgrade on one dedicated feature branch with `share/migrations/UPGRADE.md` |
-| Ownership checker has known gaps | Run tests with `--asan` / `--guard` before each push |
+| Ownership checker has known gaps | Run tests with `--guard` in every gate |
 | `ui` on Linux needs Clang 19+, Vulkan, `wgpu-native` v29 in `/usr/local`, Wayland/XCB dev packages | Not needed while WS-09 uses SDL2, which has its `dummy` driver for tests |
 | No `dyn`, no generic trait methods | Enums + services, decided per workstream (see table above) |
 | Second-class closures | GUI and engine callbacks become message enums |
 | Python GUI scripts (42k lines) must be rewritten | Run them unchanged on the Blood engine first, then port per game; keep a script-call trace as oracle |
-| Scripts call the engine while the engine calls them, but Blood allows one mutable owner of `Engine` | Spike right after WS-10, before the API is ported (see [WS-15](ws-15-gui-scripts.md#calls-from-the-engine-to-scripts)) |
-| Actor/Effect/GameScript behavior is large and under-tested | Differential runs against the C++ engine with recorded inputs |
-| Windows support in Blood is experimental | Linux and macOS first; Windows after parity |
+| Scripts call the engine while the engine calls them, but Blood allows one mutable owner of `Engine`. No C code calls Blood yet | Spike before WS-12 starts (see [WS-15](ws-15-gui-scripts.md#spike)) |
+| Actor/Effect/GameScript behavior is large and under-tested | Differential runs against the C++ engine with recorded inputs. A switch for trace runs gives the defects of C++ that a game can reach, see [Known differences](02-test-parity.md#known-differences) |
+| Windows support in Blood is experimental, and there is no machine with macOS or Windows | Linux is the only target that is tested; see [WS-17](ws-17-platforms-release.md) |
+| The C++ reference is built with `-ffast-math`, and one vector file depends on link-time optimization | A pinned reference build, see [02-test-parity.md](02-test-parity.md#reference-build) |
+| Nobody has measured the speed of the whole engine in Blood | Targets and benchmarks, see [WS-16](ws-16-interface-core.md#performance-and-memory) |
+| The toolchain and the image come from the network at build time | An offline copy, see [WS-00](ws-00-bootstrap.md#development-box-follow-up) |
+| Upstream GemRB changes during the port | Frozen base and one sync, see [Upstream](#upstream) |
 | License: GemRB is GPL-2.0-or-later, Blood and its packages are MIT | Compatible; keep SPDX headers on ported files (REUSE.toml) |

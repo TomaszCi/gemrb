@@ -1,6 +1,6 @@
 # WS-10 GUI
 
-**Depends on:** WS-09, WS-06 (CHU) · **Unblocks:** 15 (its spike comes right after this), 16
+**Depends on:** WS-09, WS-06 (CHU) · **Unblocks:** 15a, 16
 
 ## Scope
 
@@ -9,6 +9,7 @@
 | `GUI/View`, `Window`, `WindowManager`, `Control`, `Button`, `Label`, `TextArea`, `TextEdit`, `ScrollBar`, `ScrollView`, `Slider`, `Progressbar`, `Tooltip`, `GUIAnimation`, `GUIFactory`, `Console`, `ViewInterfaces.h` | ~9k |
 | `GUI/TextSystem/*` (Font, GemMarkup, TextContainer) | ~2.5k |
 | `FontManager.*`, plugin `TTFImporter` | ~0.7k |
+| `Timer.*` (repeat and delay of controls, it had no owner) | 0.1k |
 | `GUI/GUIScriptInterface.*` (control handles for scripts) | small |
 
 `GameControl`, `MapControl`, `WorldMapControl` are in WS-16.
@@ -23,8 +24,12 @@
   `Msg.Control { window, control, event }`. WS-15 handles them, first with Python callables, later in Blood.
 - CHU controls: drawn from BAM/MOS sprites at CHU rects.
   Engine-own windows (Console, GemRB options): open, `ui.kit` needs `ui` as the host.
-- Fonts: BAM bitmap fonts drawn by the GemRB text system on a `Surface`;
-  TTF fonts: open without `ui`, e.g. FFI to FreeType.
+- Fonts: BAM bitmap fonts drawn by the GemRB text system on a `Surface`.
+- **TTF fonts: FreeType through FFI** and a small C file, as the plugin `TTFImporter` does. This is the
+  recommendation, and the user confirms it when this workstream is planned. `demo/override/fonts.2da` has only
+  TTF fonts (Lato-Bold, Eadui), so no text of the demo game shows without them, and every test with the demo
+  game in WS-15a and WS-16 needs them. With the same library, text can be compared with the C++ engine pixel
+  by pixel. `libfreetype-dev` is in the image. It is the first task of 10c.
 - `GemMarkup` (`[color=..]`, `[p]`, images inline) → own
   layout in `TextContainer` port.
 - Modal stack, focus, tooltip delay, drag & drop of items (inventory) must

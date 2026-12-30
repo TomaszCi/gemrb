@@ -23,7 +23,7 @@
 
 ## Tests
 
-New: parse every BCS/DLG in `demo/` and commercial installs (when present)
+New: parse every BCS/DLG in `demo/`, BG1 and BG2 (tag `game`)
 and compare parse trees (dump) with C++; trigger unit tests on a scripted test
 map; differential traces of demo scripted scenes.
 
@@ -31,3 +31,26 @@ map; differential traces of demo scripted scenes.
 
 Parser → object matching → triggers (by IDS range) → actions (by IDS range) →
 dialogs.
+
+## Inherited obligations
+
+Earlier workstreams left these to this one. The planner of this workstream reads the sources again, as the lists
+grow until WS-11 is merged, and gives each item a requirement or a reason why it is dropped:
+
+- `git grep -n 'shortcut:.*WS-13' -- blood` lists the places in the code that wait for this workstream. At the end
+  of the workstream it gives nothing.
+- The service `Scripts` of `gemrb.world` has only the layer `Scripts.Off`. This workstream writes the layer that
+  runs: `run`, `execute`, `compile`, `check` ("Interfaces to later workstreams" in [design.md](../../openspec/changes/ws-11-world/design.md)). `Action`, `Trigger`
+  and the queue of `ScriptCore` exist, and the parser fills them.
+- The differential ticks of WS-11 run without scripts ("Isolation" in [design.md](../../openspec/changes/ws-11-world/design.md)). This workstream turns them on, with
+  the scripts of the demo areas, which also draw random numbers.
+- From the code: the script of the dream after a rest (`world/rest.blood`), the classes 202 to 209 of spawns
+  (`world/spawns.blood`), the action `Interact` (`world/speech.blood`), waiting for the end of a sound
+  (`world/death.blood`), whether a song plays (`world/game_state.blood`), bags that scripts look into
+  (`world/stores.blood`), the actions that cast and use things with `cast_spell`, `finish_cast` and `use_item`,
+  and the action that travel gives to an actor.
+- From `gemrb.formats`: compiling the triggers and actions of dialogs, and the triggers of stores ("Game
+  formats" in [blood/AGENTS.md](../../blood/AGENTS.md)).
+- `SrcMgr`, ported by WS-12, for `Actions.cpp:1714` and `1732`.
+- At least one test with the tag `game`: every BCS and DLG file of BG1 and BG2 is parsed in both engines, and one
+  scripted scene of each runs as a trace.

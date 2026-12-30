@@ -1,6 +1,6 @@
 # WS-15 GUI scripts (Python first, then Blood)
 
-**Depends on:** WS-10, WS-11, WS-13, WS-14, WS-16 (see [Order](#order)) · **Unblocks:** 17
+**Depends on:** the spike on WS-00, WS-07 and WS-09; 15a on WS-10, WS-11, WS-13, WS-14, WS-16 (see [Order](#order)) · **Unblocks:** 17
 
 The user decided on 2026-12-29 to do this in two parts:
 
@@ -60,14 +60,40 @@ mutable owner of `Engine`, so this is the main risk of 15a. There are three kind
 So a nested call has to work: engine → Python → `GemRB` function → the same engine state. The spike has to show how,
 without undefined behavior, before the rest of 15a is designed.
 
+### Spike
+
+The spike runs **before WS-12 starts**, as its result can change how WS-12, WS-13 and WS-16 pass the state
+(`mut World` with services). It is a program outside of the engine and a report, in `migration/blood/python-spike/`,
+and no part of `gemrb.python` yet. So far the workspace only calls C from Blood (iconv, SDL2, OpenAL, libvorbisfile).
+No C code calls Blood, and `@c_fn` is not used anywhere, so this is new ground.
+
+What it has to show, each with a test that runs with `--guard`:
+
+| Check | Needs |
+|---|---|
+| CPython starts in a Blood program through FFI and a small C file, imports a module that Blood provides, and ends cleanly | WS-00 |
+| Python calls a Blood function through `@c_fn`, with numbers, text, a tuple and a dictionary as arguments and results | WS-00 |
+| A nested call: Blood, which holds the state as `mut`, calls Python, and Python calls a Blood function that reads and changes the same state | WS-00 |
+| A Python exception in a callback comes back to Blood with its traceback and ends nothing. An error of the Blood function becomes a Python exception | WS-00 |
+| Reference counts: a stored callable is kept by id and released when its control goes. After 100000 calls and releases the number of live Python objects and the memory of the process do not grow | WS-00 |
+| The GIL and threads: every call into CPython comes from the thread that started it, also when tasks of Blood run. The report says whether a task can change its thread, and what follows for `gemrb.python` | WS-00 |
+| Audio tasks: `run_music` and `run_ambients` of WS-07 with the layer `AudioBackend.Null` run while Python code runs, without a call into CPython from them | WS-07 |
+| A window: an event that `gemrb.host.Events` gives (SDL2 with the `dummy` driver) reaches a Python callable, and the callable changes what is drawn | WS-09 |
+| Speed: the time of one call from Python to Blood and back. Target, not measured: at most 1 µs for a call with two numbers, as scripts make thousands of calls for one window | WS-00 |
+
+The start window of `demo` from the unchanged `Start.py` is not a part of the spike. It needs `LoadWindow`, controls
+and fonts, so it is the first step of the API, after WS-10.
+
+If a check fails, stop and ask the user. The alternative is to start with 15b.
+
 ### Steps
 
-1. **Spike**, after WS-10: CPython runs in a Blood program, the start window of `demo` opens from the unchanged
-   `Start.py`, a click reaches Python, and a nested call reads and changes engine state.
-   If it fails, stop and ask the user. The alternative is to start with 15b.
+1. **Spike**, see above.
 2. **Oracle:** the trace of the C++ engine does not record `GemRB.*` calls yet. Add them (function, arguments, result)
    to `GEMRB_TRACE`, and record sessions of `demo` and, where the game files are available, of the other games.
 3. **API for `demo`:** the functions that `demo` and the shared scripts it imports call, until `demo` is playable.
+   The first of them open the start window from the unchanged `Start.py`. The loop of WS-16 gets its calls to the
+   scripts here: WS-16 itself runs without them.
 4. **API for the other games**, in the order bg1, bg2, iwd, iwd2, pst. The gate needs only bg1. A function that is not ported yet raises
    a Python error with its name, so that gaps are visible.
 
@@ -77,13 +103,19 @@ Proposed criteria. The user can change them, and **the user decides** whether th
 script is ported.
 
 - `demo`, automated: start, new game, walk, open inventory and map, save, load and quit, without a Python error.
+- BG1, automated on the machine with its files: a recorded session of the steps below replays without a Python
+  error, and the report lists which of the `GemRB` functions that the scripts of bg1 and the shared ones call
+  (`grep -rhoE '\bGemRB\.[A-Za-z_]+' gemrb/GUIScripts/bg1 gemrb/GUIScripts/*.py | sort -u`) the session reached.
+  `demo` alone reaches only a small part of them, and has no spell, store or effect.
 - `demo`: `RunTests` of `GUIScripts/demo/Tests.py` passes, and the `GemRB.*` call trace equals the one of the C++ engine.
 - BG1, by hand on a machine with the game files: create a character, enter the first area, talk, fight, level up,
   trade, rest, save and load.
 - `git diff` shows no change in `gemrb/GUIScripts` since the start of 15a.
 - Known faults are listed, and none of them loses data or blocks progress in the game.
 
-The other games do not block the gate. Each one has to run with Python before its own scripts are ported.
+The other games do not block the gate. Each one has to run with Python before its own scripts are ported. BG2 has
+files on the machine. For IWD, IWD2 and PST there are none, so "runs" cannot be shown for them: see
+[Game data on the machine](README.md#game-data-on-the-machine).
 
 ## 15b: port of the scripts to Blood
 
@@ -112,7 +144,8 @@ After step 1, each area and each game can go to a different person.
 
 ## Order
 
-- Step 1 of 15a needs only WS-10. Do it early, as it can change the design.
-- Steps 3 and 4 of 15a need WS-11, 13 and 14. They run together with WS-16, whose main loop calls the scripts.
-- The gate needs WS-16.
+- The spike needs WS-00, and WS-07 and WS-09 for one check each. All three are merged. It is done before WS-12 starts.
+- Steps 2 to 4 of 15a need WS-10, 11, 13, 14 and 16. WS-16 is finished first, with a main loop that calls no script,
+  and 15a adds these calls. So neither waits for the other.
+- The gate ends 15a.
 - 15b follows the gate, and WS-17 follows 15b.
