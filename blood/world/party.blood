@@ -47,8 +47,6 @@ const DEFAULT_SCRIPT: u64 = 7
 // the first line of a group of sounds (Verbal)
 const LEADER_SOUND: u64 = 6
 const BORED_SOUND: u64 = 8
-const SELECT_SOUND: u64 = 26
-const RARE_SELECT_SOUND: u64 = 63
 
 /// The rows of start.2da for the option "PlayMode".
 const PLAY_MODES: [str; 3] = ["NORMAL", "TUTORIAL", "EXPANSION"]
@@ -129,11 +127,11 @@ fn Actor.modify_personal(mut actor: Actor, f: |mut PersonalStats| -> ()) {
 }
 
 /// JoinParty: the place among the members.
-// shortcut: no row of buttons, until stage 8
 pub fn World.join_party(mut world: World, id: ActorId, flags: u32) -> Option<u64> needs { GuiRules, Effects, std.Log, gemrb.res.Resources } {
     if world.actor(id).is_none() { return .None }
     world.report(.Refresh(EF_PORTRAIT))
     let _ = world.modify_actor(id) { mut a => a.make_personal() }
+    if world.actor(id) is .Some(member) { world.init_buttons(id, world.active_class(member), false) }
     let _ = world.change_base(id, gemrb.ie.IE_EXPLORE, 1)
     if flags & JP_INITPOS != 0 { world.go_to_start(id) }
     if world.game.party.find_index({ member => member == id }) is .Some(place) { return .Some(place) }
@@ -142,9 +140,7 @@ pub fn World.join_party(mut world: World, id: ActorId, flags: u32) -> Option<u64
     if flags & JP_JOIN != 0 {
         let class = if world.rules.has(gemrb.ie.GFFlags.LEVELSLOT_PER_CLASS) { if world.actor(id) is .Some(a) { a.base[gemrb.ie.IE_CLASS.to_u64()] } else { 0 } } else { 0 }
         let _ = world.apply_kit(id, false, class, 0)
-        world.check_quick_weapons(id)
-        // C++ empties the quick slots without an item, and each change draws the buttons again
-        world.report(.Refresh(EF_ACTION))
+        world.check_quick_slots(id)
         let date = world.game.time
         let _ = world.modify_actor(id) { mut a => a.modify_personal() { mut p => p.join_date = date } }
         world.change_portrait(id)
@@ -215,10 +211,9 @@ fn World.go_to_start(mut world: World, id: ActorId) needs { std.Log, gemrb.res.R
         a.motion.destination = gemrb.geom.Point.new(values[0], values[1])
         a.core.position = a.motion.destination
         a.motion.home = a.motion.destination
-        a.motion.orientation = gemrb.geom.Orientation.from_index(values[2])
-        a.motion.new_orientation = a.motion.orientation
         a.motion.area_name = area
     }
+    world.turn(id, gemrb.geom.Orientation.from_index(values[2]))
 }
 
 /// SetupQuickSlot of a weapon: each one has a second slot, for the other hand. Nothing for those who have no quick slots.
@@ -266,28 +261,6 @@ fn Rules.equipped_slot(rules: Rules, equipped: i16) -> i32 {
     if number >= QUICK_WEAPONS.to_i32() { first } else { first + number * 2 }
 }
 
-/// ReinitQuickSlots for weapons: the fist takes the place of what is gone.
-// shortcut: the quick items and the places in the row of buttons come with stage 8
-fn World.check_quick_weapons(mut world: World, id: ActorId) needs { gemrb.res.Resources } {
-    let fist = world.rules.first_slot(FIST_SLOT)
-    let files = ItemFiles {}
-    for number in 0..QUICK_WEAPONS {
-        let .Some(actor) = world.actor(id) else { return }
-        if number >= std.num.max(actor.weapon_slots, 2).to_u64() {
-            // those who have only two weapons cannot use the others. With three C++ leaves the fourth as it is
-            if actor.weapon_slots <= 2 { world.set_quick_weapon(id, number, NO_QUICK_SLOT) }
-            continue
-        }
-        let .Some(personal) = actor.personal else { return }
-        let slot = (personal.quick.weapons.get(number) ?? NO_QUICK_SLOT).to_u64()
-        let is_filled = slot < actor.inventory.slots.len() && actor.inventory.slots[slot].is_some()
-        let ability = personal.quick.weapon_abilities.get(number) ?? NO_QUICK_SLOT
-        // arrows need their bow
-        if is_filled && world.rules.slot_effects(slot) == MISSILE_SLOT { is_filled = world.has_launcher(id, slot, ability.to_u64(), mut files) }
-        if !is_filled || ability == NO_QUICK_SLOT { world.set_quick_weapon(id, number, fist) }
-    }
-}
-
 /// SetPersistent
 fn World.keep_in_game(mut world: World, id: ActorId, slot: u8) {
     let is_set = true
@@ -297,6 +270,7 @@ fn World.keep_in_game(mut world: World, id: ActorId, slot: u8) {
         a.make_personal()
         if a.personal is .Some(personal) { is_set = (personal.quick.weapons.get(0) ?? NO_QUICK_SLOT) != NO_QUICK_SLOT }
     }
+    if world.actor(id) is .Some(actor) { world.init_buttons(id, world.active_class(actor), false) }
     if is_set { return }
     let step: u64 = if world.rules.has(gemrb.ie.GFFlags.HAS_WEAPON_SETS) { 2 } else { 1 }
     let first = world.rules.first_slot(MELEE_SLOT)
@@ -378,7 +352,6 @@ pub fn World.reverse_party(mut world: World) {
 }
 
 /// ConsolidateParty: closes the gaps between the slots.
-// shortcut: modal spells are not set until stage 8
 pub fn World.consolidate_party(mut world: World) needs { std.Log, gemrb.res.Resources, Effects, GuiRules } {
     let members = world.game.party.clone()
     for slot in 1..=members.len().to_i32() {
@@ -396,7 +369,15 @@ pub fn World.consolidate_party(mut world: World) needs { std.Log, gemrb.res.Reso
             if !has_moved { return }
         }
     }
-    for id in members { world.refresh_effects(id) }
+    for id in members {
+        world.refresh_effects(id)
+        let .Some(actor) = world.actor(id) else { continue }
+        let state = actor.modal.kind
+        // the Icewind Dales have several songs, and the chosen one is the first quick spell
+        let quick = if actor.personal is .Some(personal) { personal.quick.spells.get_cloned(0) ?? NO_NAME } else { NO_NAME }
+        let is_song = if world.spell(quick) is .Some(spell) { spell.data.kind == SONG_SPELL } else { false }
+        world.set_modal_spell(id, state, if is_song { quick } else { NO_NAME })
+    }
 }
 
 // selection
@@ -484,52 +465,6 @@ fn World.race_name(world: World, actor: Actor) -> str {
     for entry in world.rules.races { if to_bits(entry.id) == race { return entry.name.clone() } }
     ""
 }
-
-/// PlaySelectionSound
-// shortcut: without the sounds of 2DA and INI files for those who have no lines, until stage 8
-priv fn World.play_selection_sound(mut world: World, id: ActorId) needs { std.Log, gemrb.res.Resources } {
-    let .Some(actor) = world.actor(id) else { return }
-    if actor.stat(gemrb.ie.IE_STATE_ID) & gemrb.ie.STATE_SILENCED != 0 { return }
-    let is_member = actor.party_slot != 0
-    let has_sounds = if actor.personal is .Some(personal) { !personal.sound_set.is_empty() } else { false }
-    let frequency = world.control.options.get_cloned("Selection Sounds Frequency") ?? 0
-    // PST has a slider, which begins at 0 and has more steps
-    if world.rules.has(gemrb.ie.GFFlags.PST_STATE_FLAGS) { frequency = frequency.wrapping_add(1) } else if frequency > 2 { frequency = 5 }
-    let chance: i32 = match frequency { 1 => 0, 2 => 20, 3 => 50, 4 => 80, _ => 100 }
-    if chance == 0 || (chance < 100 && world.draw(1, 100) > chance) { return }
-    let rare = world.tables.misc_rule("RARE_SELECT_CHANCE")
-    let (sound, row) = if is_member && world.draw(1, 100) <= rare { (RARE_SELECT_SOUND, "RARE_SELECT_SOUNDS") } else {
-        (SELECT_SOUND, if has_sounds { "MC_SELECT_SOUNDS" } else { "SELECT_SOUNDS" })
-    }
-    let count = world.tables.vb_data(row)
-    let _ = world.speak(id, sound, count)
-}
-
-const DYING_SOUND: u64 = 19
-
-/// VerbalConstant: says one of the `count` lines from `first` on. False if there is none.
-// shortcut: without vcremap.2da and the files of sound sets, until stage 8
-fn World.speak(mut world: World, id: ActorId, first: u64, count: i32) -> bool {
-    let .Some(actor) = world.actor(id) else { return false }
-    if first != DYING_SOUND && actor.stat(gemrb.ie.IE_STATE_ID) & (gemrb.ie.STATE_CANTLISTEN | gemrb.ie.STATE_SILENCED) != 0 { return false }
-    if actor.personal is .Some(personal) { if !personal.sound_set.is_empty() { return false } }
-    let lines: Vec<u32> = []
-    for i in 0..std.num.max(count, 0).to_u64() {
-        let text = if first + i < actor.texts.len() { actor.texts[first + i] } else { NO_TEXT }
-        if text == NO_TEXT { break }
-        lines.push(text)
-    }
-    if lines.is_empty() { return false }
-    let text = lines[world.draw(0, lines.len().to_i32() - 1).to_u64()]
-    // the texts of Planescape are notes of its makers, and nobody sees them
-    if world.rules.has(gemrb.ie.GFFlags.ONSCREEN_TEXT) { return true }
-    world.report(.Message(Message { text: .Reference(text), color: world.rules.colors.get("WHITE"), speaker: .Some(.Actor(id)) }))
-    true
-}
-
-/// GetSoundFromFile and GetSoundFrom2DA: what somebody without lines is heard with.
-// shortcut: silent, until stage 8 has the sound sets
-fn World.creature_sound(mut _world: World, _id: ActorId, _which: u64) -> Option<gemrb.strings.ResRef> { .None }
 
 // other areas
 
@@ -663,12 +598,7 @@ fn World.move_between_areas(
     }
     world.set_position(id, to)
     world.set_stance(id, READY)
-    if orientation is .Some(face) {
-        let _ = world.modify_actor(id) { mut a =>
-            a.motion.orientation = face
-            a.motion.new_orientation = face
-        }
-    }
+    if orientation is .Some(face) { world.turn(id, face) }
     if in_party { world.control.screen_flags |= CENTER_ON_ACTOR }
 }
 

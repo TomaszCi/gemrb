@@ -1,0 +1,182 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace gemrb.world
+
+// The ticks of an actor after its scripts. fights_tests.blood runs the sections of T699, and speech_tests.blood has their words and steps.
+
+/// Ms of a tick in the vectors.
+const TICK_MS: u64 = 33
+
+/// Where the clock of the vectors begins.
+const CLOCK_START: u64 = 3600000
+
+/// UpdateDrawingState with the files that the world keeps.
+fn World.show_actor(mut world: World, id: ActorId, now: u64) needs { std.Log, gemrb.res.Resources } {
+    let kept = world.animation_files.take()
+    let files = if move kept is .Some(files) { files } else { AnimationFiles.load(mut world.tables) }
+    let _ = world.update_drawing(id, now, mut files)
+    world.animation_files = .Some(move files)
+}
+
+/// The clock of a section of T699, where it goes on with the time of the game.
+priv fn clock_of(world: World) -> u64 { CLOCK_START + world.game.time.to_u64() * TICK_MS }
+
+/// The fields of StateField for the ticks: false for the others.
+fn set_tick_field(mut world: World, id: ActorId, name: str, parts: [str]) -> bool needs { std.Log, gemrb.res.Resources } {
+    let now = clock_of(world)
+    let number = field_bits(parts, 0)
+    match name {
+        "drawn" => world.show_actor(id, now),
+        "trap" => {
+            let _ = world.modify_actor(id) { mut a =>
+                a.in_trap = number
+                a.core.flags |= IF_INTRAP
+            }
+        }
+        "talk" => {
+            let _ = world.modify_actor(id) { mut a =>
+                a.timers.talk_sound_left = number.to_u64()
+                a.timers.last_talk_check = now - field_bits(parts, 1).to_u64()
+            }
+        }
+        _ => return false,
+    }
+    true
+}
+
+priv fn frame_text(actor: Actor, parts: [StancePart]) -> str fails { NotFound } {
+    let .Some(animation) = actor.drawing.animation else { fail NotFound {} }
+    let .Some(part) = animation.sets[parts[0].set][parts[0].part] else { fail NotFound {} }
+    let shown = part.animation
+    let index = if shown.reversed { shown.frame_count() - 1 - shown.frame_index() } else { shown.frame_index() }
+    "$index${if shown.end_reached { "e" } else { "" }}"
+}
+
+/// LooksOf
+priv fn shown_text(world: World, id: ActorId) -> str fails { NotFound } {
+    let actor = world.actor(id).get()?
+    let text = "${actor.motion.stance}.${if actor.drawing.parts.is_empty() { "-" } else { frame_text(actor, actor.drawing.parts)? }}"
+    if !actor.drawing.shadow.is_empty() { text.push("s${frame_text(actor, actor.drawing.shadow)?}") }
+    if actor.motion.selected == 1 { text.push("*") }
+    let left = actor.timers.talk_sound_left
+    if left != 0 || actor.motion.circle_factor != 1.0 { text.push("t${left}x${(actor.motion.circle_factor * 100.0 + 0.5).to_i32()}") }
+    text
+}
+
+/// The steps `updates` and `moves` of StateStep.
+fn tick_step(mut world: World, id: ActorId, parts: [str]) -> str needs { Effects, std.Log, gemrb.res.Resources } fails { NotFound } {
+    let answers: Vec<str> = []
+    let before = ""
+    for i in 1..=field_int(parts, 2) {
+        world.game.time += 1
+        let now = clock_of(world)
+        if parts[0] == "moves" {
+            world.update_actor(id, now)
+            world.set_speed(id)
+            world.advance_actor(id, world.game.time)
+            let actor = world.actor(id).get()?
+            answers.push("${actor.figure.walk_scale} at ${point_text(actor.core.position)} ${actor.motion.stance}")
+            continue
+        }
+        let seeds = world.rng.clone()
+        world.update_actor(id, now)
+        if field_int(parts, 3) != 0 { world.show_actor(id, now) }
+        let count = draws(mut seeds, world.rng)
+        let looks = shown_text(world, id)?
+        if looks != before || count != 0 { answers.push("$i:$looks${if count != 0 { "+$count" } else { "" }}") }
+        before = looks
+    }
+    std.text.join(answers, if parts[0] == "moves" { "; " } else { " " })
+}
+
+/// Stances of WorldVectors.h.
+priv fn check_stances(game: str, seed: u64, files: gemrb.res.Manager) needs { std.sys.Fs, std.Log, std.test.Asserts } fails {
+    std.sys.IoError, std.Malformed, NotFound, AreaError
+} {
+    provide { gemrb.res.Live(files), Creatures.Files, Struck } {
+        let world = fight_world()?
+        // C++ is asked without resdata.ini for the sound of a hit
+        world.rules.hit_armors = .None
+        let who = put_creature(mut world, world.game.current.get()?, .Protagon, at(600, 900))?
+        let now = CLOCK_START
+        // loading showed the first picture at the start of the clock
+        world.show_actor(who, now)
+        world.rng = gemrb.rng.Rng.new(seed)
+        let _ = fight_events_text(mut world)
+        let lines = gemrb.testkit.Vectors.new(60)
+        let inputs = gemrb.testkit.Inputs.new(seed)
+        for n in 0..400 {
+            let seeds = world.rng.clone()
+            if n == 200 { let _ = world.join_party(who, JP_JOIN) }
+            let kind = inputs.pick(0, 8)
+            match kind {
+                0 | 1 => world.set_stance(who, inputs.pick(0, 18).to_u8()),
+                2 => world.turn(who, gemrb.geom.Orientation.from_index(inputs.pick(0, 15))),
+                3 => {
+                    let damage = inputs.pick(0, 30)
+                    world.get_hit(who, damage, inputs.pick(0, 3) == 0)
+                }
+                4 => world.play_selection_sound(who, inputs.pick(0, 1) != 0),
+                5 => {
+                    let line = inputs.pick(0, 50).to_u64()
+                    let _ = world.speak(who, line, inputs.pick(1, 3))
+                }
+                6 => world.play_walk_sound(who, now),
+                7 => world.play_armor_sound(who),
+                _ => {
+                    let sort = 1u32 << inputs.pick(0, 12).to_u32()
+                    let armor = inputs.pick(0, 4).to_u32()
+                    let _ = world.modify_actor(who) { mut a => a.modified[gemrb.ie.IE_ARMOR_TYPE.to_u64()] = armor }
+                    world.play_hit_sound(who, sort)
+                }
+            }
+            world.end_walk_sound(who, now, 0)
+            now += inputs.pick(0, 40).to_u64() * TICK_MS
+            for _ in 0..inputs.pick(1, 5) {
+                world.game.time += 1
+                let known = world.events.len()
+                world.update_actor(who, now)
+                world.end_walk_sound(who, now, known)
+                world.show_actor(who, now)
+            }
+            let actor = world.actor(who).get()?
+            let state = "${actor.motion.stance} ${actor.motion.orientation.index()} 0,0 0x0 next ${actor.timers.next_walk_sound}"
+            let count = draws(mut seeds, world.rng)
+            lines.line("$n $kind $state draws $count${fight_events_text(mut world)}")
+        }
+        lines.assert_equal("world.txt", "stances and sounds in $game")?
+    }
+}
+
+/// What the host does with the sound of a step. The vectors have no lengths of sounds, so it ends at once.
+/// `known`: the number of events before.
+priv fn World.end_walk_sound(mut world: World, id: ActorId, now: u64, known: u64) {
+    let is_heard = world.events[known..].any({ event => if event is .Sound(sound) { sound.channel.starts_with("WALKING") } else { false } })
+    if is_heard { let _ = world.modify_actor(id) { mut a => a.timers.next_walk_sound = now.to_u32() } }
+}
+
+test "T606 stances and sounds in the demo" {
+    provide { std.sys.Host, std.Log.Null } { gemrb.testkit.world.with_demo_game() { mut _world, files => check_stances("demo", 6060, files)? }? }
+}
+
+test "T606 stances and sounds in BG2" { provide { std.sys.Host, std.Log.Null } { check_stances("bg2", 6061, game_files("bg2")?)? } }
+
+test "T606 stances and sounds in Heart of Winter" { provide { std.sys.Host, std.Log.Null } { check_stances("how", 6062, game_files("how")?)? } }
+
+test "T606 stances and sounds in IWD2" { provide { std.sys.Host, std.Log.Null } { check_stances("iwd2", 6063, game_files("iwd2")?)? } }
+
+test "T606 stances and sounds in Planescape" { provide { std.sys.Host, std.Log.Null } { check_stances("pst", 6064, game_files("pst")?)? } }
+
+test "T699 updates of an actor in the demo" { provide { std.sys.Host, std.Log.Null } { check_state("updates of an actor in demo")? } }
+
+test "T699 updates of an actor in BG2" { provide { std.sys.Host, std.Log.Null } { check_state("updates of an actor in bg2")? } }
+
+test "T699 updates of an actor in IWD2" { provide { std.sys.Host, std.Log.Null } { check_state("updates of an actor in iwd2")? } }
+
+test "T699 speeds in BG2" { provide { std.sys.Host, std.Log.Null } { check_state("speeds in bg2")? } }
+
+test "T699 speeds in IWD2" { provide { std.sys.Host, std.Log.Null } { check_state("speeds in iwd2")? } }
+
+test "T699 speeds in Planescape" { provide { std.sys.Host, std.Log.Null } { check_state("speeds in pst")? } }

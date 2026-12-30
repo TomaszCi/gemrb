@@ -1,0 +1,389 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace gemrb.world
+
+// The words and steps of blood/e2e/WorldVectorsState.h, which that file explains, and the tests of what actors say and how they are heard. modal_tests.blood has
+// those of modal states, panic, forced and idle actions, stance_tests.blood has those of the ticks, and learning_tests.blood and personal_stats_tests.blood have those of what they learn and of their quick
+// slots, buttons and happiness. fights_tests.blood runs the sections.
+
+/// WearArmor
+priv fn wear_armor(mut world: World, id: ActorId, item: str) needs { Effects, GuiRules, std.Log, gemrb.res.Resources } fails { NotFound } {
+    let slot = slot_at(world, "a")?
+    if item == "-" {
+        let _ = world.take_item(id, slot, 0)
+        return
+    }
+    let made = world.make_item(gemrb.formats.CarriedItem { name: resource(item) }, 0)
+    let _ = world.modify_actor(id) { mut a => a.inventory.slots[slot] = .Some(made.clone()) }
+    world.weigh(id)
+    let _ = world.equip_item(id, slot)
+}
+
+/// The other area, for the word `elsewhere`.
+const ELSEWHERE: str = "ar0110"
+
+/// Loads it behind the one on the screen, which stays there.
+priv fn load_elsewhere(mut world: World) needs { std.Log, gemrb.res.Resources, Creatures, Effects, GuiRules } fails { AreaError, NotFound } {
+    let shown = world.game.current
+    let _ = demo_area(mut world, ELSEWHERE)?
+    world.game.current = shown
+}
+
+priv fn start_walk(mut world: World, id: ActorId, goal: gemrb.geom.Point) needs { std.Log, gemrb.res.Resources } {
+    let speed = world.calculate_speed(id)
+    let _ = world.modify_actor(id) { mut a => a.figure.walk_scale = speed }
+    world.walk_to(id, goal)
+}
+
+/// ModalLine
+priv fn modal_text(world: World, id: ActorId) -> str fails { NotFound } {
+    let m = world.actor(id).get()?.modal
+    "${modal_number(m.kind)} ${res_text(m.spell)} lingers ${res_text(m.lingering_spell)}*${m.lingering_rounds} first ${bit(m.first)} last ${m.last_applied}"
+}
+
+/// The numbers up to the last one that is not 0.
+priv fn numbers_text(values: [i32]) -> str {
+    let count = values.len()
+    while count > 0 && values[count - 1] == 0 { count -= 1 }
+    std.text.join([if values[i] < 0 { "${values[i]}" } else { number_text(values[i].to_u32()) } for i in 0..count], ".")
+}
+
+priv fn order_text(action: Action) -> str {
+    let objects = [if object is .Some(o) { "[${numbers_text(o.fields)}/${numbers_text(o.filters)}]" } else { "-" } for object in action.objects]
+    "${action.id}(${action.int0},${action.int1},${action.int2};${point_text(action.point)};${std.text.join(objects, ",")})${action.flags}"
+}
+
+/// Orders
+priv fn orders_text(world: World, id: ActorId) -> str fails { NotFound } {
+    let c = world.actor(id).get()?.core
+    let parts: Vec<str> = []
+    if c.current.action is .Some(running) { parts.push("[${order_text(running)}]") }
+    for action in c.actions { parts.push(order_text(action)) }
+    list_or_dash(parts, " ")
+}
+
+/// ObjectOf
+priv fn object_of(world: World, fight: Fight, letter: str) -> Option<ScriptableRef> fails { NotFound } {
+    if letter == "door" {
+        let area = world.game.current.get()?
+        return .Some(.Door(DoorId { area, id: world.area(area).get()?.doors.get_view(0).get()?.core.id }))
+    }
+    if other_person(fight, letter)? is .Some(other) { .Some(.Actor(other)) } else { .None }
+}
+
+/// StateField
+priv fn set_state_field(mut world: World, id: ActorId, name: str, parts: [str]) needs { Effects, GuiRules, std.Log, gemrb.res.Resources } fails { NotFound } {
+    let first = if ["voice", "wears", "bard", "quick"].any({ word => word == name }) { 0 } else { field_bits(parts, 0) }
+    match name {
+        "voice" => {
+            let folder = if parts.len() > 1 { parts[1].clone() } else { "" }
+            let _ = world.modify_actor(id) { mut a =>
+                a.make_personal()
+                a.modify_personal() { mut p =>
+                    p.sound_set = resource(parts[0])
+                    p.sound_folder = folder.clone()
+                }
+            }
+        }
+        "mute" => { let _ = world.modify_actor(id) { mut a => for i in 0..a.texts.len() { a.texts[i] = NO_TEXT } } }
+        "lines" => for i in first..first + field_bits(parts, 1) {
+            let _ = world.modify_actor(id) { mut a => a.texts[i.to_u64()] = 8000 + i }
+        }
+        "looks" => {
+            world.set_animation(id, first)
+            put_stats(mut world, id, [(gemrb.ie.IE_ANIMATION_ID, first)])
+        }
+        "ticks" => { let _ = world.modify_actor(id) { mut a => a.core.ticks = first } }
+        "wears" => wear_armor(mut world, id, parts[0])?,
+        "state" => {
+            let state = ModalState {
+                kind: MODALS[first.to_u64()], spell: field_name(parts, 1), lingering_spell: field_name(parts, 2), lingering_rounds: field_bits(parts, 3).to_u8(),
+                first: field_number(parts, 4, 1) != 0, last_applied: field_bits(parts, 5),
+            }
+            let _ = world.modify_actor(id) { mut a => a.modal = state }
+        }
+        "bard" => { let _ = world.modify_actor(id) { mut a => a.bard_song = resource(parts[0]) } }
+        "quick" => {
+            let _ = world.modify_actor(id) { mut a =>
+                a.make_personal()
+                a.modify_personal() { mut p => if p.quick.spells.is_empty() { p.quick.spells.push(resource(parts[0])) } else { p.quick.spells[0] = resource(parts[0]) } }
+            }
+        }
+        "selected" => { let _ = world.select_actor(id, first != 0, SELECT_QUIET) }
+        "does" => {
+            let order = Action { id: first.to_u16(), flags: if field_bits(parts, 1) != 0 { ACF_OVERRIDE } else { 0 } }
+            let _ = world.modify_actor(id) { mut a => a.core.current.action = .Some(order.clone()) }
+        }
+        "attacked" => { let _ = world.modify_actor(id) { mut a => a.timers.last_attack = first } }
+        "comment" => { let _ = world.modify_actor(id) { mut a => a.timers.next_comment = first } }
+        "checked" => { let _ = world.modify_actor(id) { mut a => a.timers.last_override_check = first } }
+        "goes" => start_walk(mut world, id, at(signed_of(first), field_int(parts, 1))),
+        "elsewhere" => {
+            let place = world.actor(id).get()?.core.position
+            let other = world.areas.find_index({ area => area.name == resource(ELSEWHERE) }).get()?
+            world.enter_area(id, AreaId { id: world.areas[other].core.id })
+            world.set_position(id, place, false)
+        }
+        // the listener is in the middle of the view
+        "listener" => {
+            let view = world.control.viewport
+            world.control.viewport = gemrb.geom.Region.new(signed_of(first) - view.w / 2, field_int(parts, 1) - view.h / 2, view.w, view.h)
+        }
+        "quickweapon" | "quickitem" | "button" | "happy" => {
+            let (slot, ability) = (field_bits(parts, 1).to_u16(), field_bits(parts, 2).to_u16())
+            let _ = world.modify_actor(id) { mut a =>
+                a.make_personal()
+                a.modify_personal() { mut p =>
+                    make_weapons(mut p.quick)
+                    make_items(mut p.quick)
+                    let i = first.to_u64()
+                    match name {
+                        "quickweapon" => {
+                            p.quick.weapons[i] = slot
+                            p.quick.weapon_abilities[i] = ability
+                        }
+                        "quickitem" => {
+                            p.quick.items[i] = slot
+                            p.quick.item_abilities[i] = ability
+                        }
+                        "button" => p.buttons[i] = slot.to_u8(),
+                        _ => p.happiness = signed_of(first).to_i16(),
+                    }
+                }
+            }
+        }
+        _ => if !set_tick_field(mut world, id, name, parts) { fail NotFound {} }
+    }
+}
+
+/// Who is to talk with whom, as in NewTalkers. Forgets it.
+priv fn talkers_text(mut world: World, fight: Fight) -> str fails { NotFound } {
+    let letters = fight.people.keys()
+    letters.sort()
+    let text = ""
+    for letter in letters {
+        let id = person_of(fight, letter)?
+        for other in letters { if world.actor(id).get()?.core.last.talker == person_of(fight, other)?.id { text.push(" $letter>$other") } }
+        let _ = world.modify_actor(id) { mut a => a.core.last.talker = 0 }
+    }
+    text
+}
+
+/// StateStep
+priv fn state_step(mut world: World, fight: Fight, id: ActorId, parts: [str]) -> str needs { Effects, GuiRules, std.Log, gemrb.res.Resources } fails { NotFound } {
+    let number = field_int(parts, 2)
+    match parts[0] {
+        "sound" => return if world.creature_sound(id, number.to_u64()) is .Some(name) { "1 ${res_text(name)}" } else { "0" },
+        "says" => return "${bit(world.speak(id, number.to_u64(), field_int(parts, 3)))}",
+        "choose" => world.play_selection_sound(id, number != 0),
+        "cries" => world.play_war_cry(id, number),
+        "interacts" => { let _ = world.interact(id, number) }
+        "meets" => {
+            let kind = world.party_comment(id, person_of(fight, parts[2])?)
+            return "$kind${talkers_text(mut world, fight)?}"
+        }
+        "banter" => {
+            let answered = world.start_banter()
+            return "${bit(answered)}${talkers_text(mut world, fight)?}"
+        }
+        "stands" => world.set_stance(id, number.to_u8()),
+        "turns" => world.face(id, at(number, field_int(parts, 3))),
+        "wears" => wear_armor(mut world, id, parts[2])?,
+        "expands" => world.set_expansion(0),
+        "walks" => {
+            start_walk(mut world, id, at(number, field_int(parts, 3)))
+            for _ in 0..field_int(parts, 4) {
+                world.game.time += 1
+                world.advance_actor(id, world.game.time)
+            }
+        }
+        // the port has no states above the last one. SetModal ignores them, and SetModalSpell takes the spell as it is, also an empty one.
+        "modal" => {
+            if number.to_u64() < MODALS.len() { world.set_modal(id, MODALS[number.to_u64()], field_int(parts, 3) != 0) }
+            return modal_text(world, id)?
+        }
+        "song" => {
+            let spell = field_name(parts, 3)
+            if number.to_u64() < MODALS.len() { world.set_modal_spell(id, MODALS[number.to_u64()], spell) } else { let _ = world.modify_actor(id) { mut a => a.modal.spell = spell } }
+            return modal_text(world, id)?
+        }
+        "consolidates" => {
+            world.consolidate_party()
+            return modal_text(world, id)?
+        }
+        "rounds" => {
+            let answer = ""
+            let before = modal_text(world, id)?
+            for _ in 0..number {
+                world.game.time += 1
+                world.update_modal_state(id, world.game.time)
+                let now = modal_text(world, id)?
+                if now != before { answer.push("${world.game.time}: $now, ") }
+                before = now
+            }
+            return "${answer}comment ${world.actor(id).get()?.timers.next_comment}"
+        }
+        "hide" => {
+            let core = world.actor(id).get()?.core.clone()
+            let light = world.light_level(core.area.get()?, core.position)
+            return "${bit(world.try_to_hide(id))} light $light"
+        }
+        "turned" => {
+            world.turn_undead(id, object_of(world, fight, parts[2])?.get()?, field_bits(parts, 3))
+            return orders_text(world, id)?
+        }
+        "device" => return "${bit(world.uses_magic_device(id, world.load_item(resource(parts[2])).get()?, field_int(parts, 3)))}",
+        "panics" => {
+            let modes: [PanicMode; 4] = [.None, .Berserk, .RunAway, .RandomWalk]
+            world.panic(id, object_of(world, fight, parts[2])?, modes[field_bits(parts, 3).to_u64()], field_int(parts, 4) != 0)
+            return "selected ${bit(world.actor(id).get()?.motion.selected == 1)} ${orders_text(world, id)?}"
+        }
+        "morale" => {
+            let _ = world.change_base(id, gemrb.ie.IE_MORALE, to_bits(number))
+            return orders_text(world, id)?
+        }
+        "forced" => {
+            let forced = provide { Scripts.Off } { world.override_actions(id) }
+            return "${bit(forced)} ${orders_text(world, id)?} checked ${world.actor(id).get()?.timers.last_override_check}"
+        }
+        "scripts" => {
+            provide { Scripts.Off } { world.run_scripts(.Actor(id)) }
+            let timers = world.actor(id).get()?.timers
+            return "${orders_text(world, id)?} checked ${timers.last_override_check} bored ${world.game.next_bored} comment ${timers.next_comment}"
+        }
+        "idles" => {
+            world.idle(id, number != 0)
+            return "comment ${world.actor(id).get()?.timers.next_comment}"
+        }
+        "updates" | "moves" => return tick_step(mut world, id, parts)?,
+        _ => return learning_step(mut world, id, parts)?,
+    }
+    "-"
+}
+
+priv fn check_state(section: str) needs { std.sys.Fs, std.Log, std.test.Asserts } fails { std.sys.IoError, std.Malformed, NotFound, AreaError } {
+    check_fights(section, [], "world.txt", true, "state")?
+}
+
+test "T690 sounds of creatures in BG1" { provide { std.sys.Host, std.Log.Null } { check_state("sounds of creatures in bg1")? } }
+
+test "T690 sounds of creatures in BG2" { provide { std.sys.Host, std.Log.Null } { check_state("sounds of creatures in bg2")? } }
+
+test "T690 sounds of creatures in Heart of Winter" { provide { std.sys.Host, std.Log.Null } { check_state("sounds of creatures in how")? } }
+
+test "T690 sounds of creatures in IWD2" { provide { std.sys.Host, std.Log.Null } { check_state("sounds of creatures in iwd2")? } }
+
+test "T690 sounds of creatures in Planescape" { provide { std.sys.Host, std.Log.Null } { check_state("sounds of creatures in pst")? } }
+
+/// The names of the sounds of one attack with this weapon.
+priv fn sounds_of_attack(game: str, weapon: str) -> (Vec<str>, i32) needs { std.sys.Fs, std.Log } fails { std.sys.IoError, NotFound, AreaError } {
+    provide { gemrb.res.Live(fight_files(game, "-", "state")?), Creatures.Files, Struck } {
+        let world = fight_world()?
+        let fight = Fight { game: game.clone(), people: Map.new() }
+        for word in "a+600,900 t+620,900 a%mute=1 t%mute=1 a@w0:$weapon/w0 t@w0:wdagger/w0 a.7=50".split(" ") { take_word(mut world, mut fight, word)? }
+        let kind = world.actor(person_of(fight, "a")?).get()?.weapons[0].item_type
+        let _ = world.take_events()
+        world.rng = gemrb.rng.Rng.new(5)
+        let _ = step_result(mut world, fight, "attack:a:t")?
+        let names: Vec<str> = []
+        for event in world.take_events() { if event is .Sound(sound) { if sound.channel == "SWINGS" { names.push(res_text(sound.name)) } } }
+        (names, world.tables.swing_count(kind))
+    }
+}
+
+/// The seed is that of the fifth case of its group in [sounds of creatures in bg2]. PlaySwingSound: without a row for the type of the weapon, the last sound is the first one again.
+test "T690 the sound of an attack with a weapon of an unknown type" {
+    provide { std.sys.Host, std.Log.Null } {
+        let (names, count) = sounds_of_attack("bg2", "sclaws")?
+        assert count == -2
+        assert names == ["N_ATT1", "N_JAB1", "N_ATT1"]
+    }
+}
+
+test "T691 voices in BG1" { provide { std.sys.Host, std.Log.Null } { check_state("voices in bg1")? } }
+
+test "T691 voices in BG2" { provide { std.sys.Host, std.Log.Null } { check_state("voices in bg2")? } }
+
+test "T691 voices in Heart of Winter" { provide { std.sys.Host, std.Log.Null } { check_state("voices in how")? } }
+
+test "T691 voices in IWD2" { provide { std.sys.Host, std.Log.Null } { check_state("voices in iwd2")? } }
+
+test "T691 voices in Planescape" { provide { std.sys.Host, std.Log.Null } { check_state("voices in pst")? } }
+
+test "T692 words between members in BG1" { provide { std.sys.Host, std.Log.Null } { check_state("words between members in bg1")? } }
+
+test "T692 words between members in BG2" { provide { std.sys.Host, std.Log.Null } { check_state("words between members in bg2")? } }
+
+test "T692 words between members in Heart of Winter" { provide { std.sys.Host, std.Log.Null } { check_state("words between members in how")? } }
+
+test "T692 words between members in Planescape" { provide { std.sys.Host, std.Log.Null } { check_state("words between members in pst")? } }
+
+test "T692 sounds of armor in BG2" { provide { std.sys.Host, std.Log.Null } { check_state("sounds of armor in bg2")? } }
+
+test "T692 sounds of armor in Heart of Winter" { provide { std.sys.Host, std.Log.Null } { check_state("sounds of armor in how")? } }
+
+test "T692 sounds of armor in IWD2" { provide { std.sys.Host, std.Log.Null } { check_state("sounds of armor in iwd2")? } }
+
+/// SetExpansion(0): the last member turns first.
+test "T692 the start of the expansion in BG2" { provide { std.sys.Host, std.Log.Null } { check_state("the start of the expansion in bg2")? } }
+
+test "T692 the start of the expansion in IWD2" { provide { std.sys.Host, std.Log.Null } { check_state("the start of the expansion in iwd2")? } }
+
+test "T692 no sounds of armor in Planescape" { provide { std.sys.Host, std.Log.Null } { check_state("sounds of armor in pst")? } }
+
+/// Read from C++ (VerbalConstant, PlaySelectionSound, DisplayStringCore): the vectors do not show which sounds move the circle. DS_CIRCLE changes to the
+/// other value there, so it is off for the sounds of a selection and on for all others.
+test "T606 whose voice it is" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { gemrb.res.Live(fight_files("bg2", "-", "state")?), Creatures.Files, Struck } {
+            let world = fight_world()?
+            let fight = Fight { game: "bg2", people: Map.new() }
+            for word in "a+600,900 b+700,900,p a%voice=NUM b%voice=NUM a%mute=1 b%mute=1".split(" ") { take_word(mut world, mut fight, word)? }
+            for (letter, preset) in [("a", SoundPreset.SpatialVoice), ("b", .EnvVoice)] {
+                let id = person_of(fight, letter)?
+                let _ = world.take_events()
+                assert world.speak(id, 26, 1)
+                world.play_selection_sound(id, true)
+                let voices: Vec<(Option<ActorId>, SoundPreset)> = []
+                for event in world.take_events() { if event is .Sound(sound) { voices.push((sound.speaker, sound.preset)) } }
+                assert voices.len() == 2
+                assert voices[0].0 == .Some(id) && voices[1].0.is_none()
+                assert voices[0].1 == preset && voices[1].1 == preset
+            }
+        }
+    }
+}
+
+/// SetAnimatedTalking: a shorter sound does not end the longer one.
+test "T606 how long somebody talks" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { gemrb.res.Live(fight_files("bg2", "-", "state")?), Creatures.Files, Struck } {
+            let world = fight_world()?
+            let id = put_creature(mut world, world.game.current.get()?, .Protagon, at(600, 900))?
+            for (length, now, left) in [(500u64, 1000u64, 500u64), (300, 1100, 500), (900, 1200, 900)] {
+                world.set_talking(id, length, now)
+                let timers = world.actor(id).get()?.timers
+                assert timers.talk_sound_left == left && timers.last_talk_check == now
+            }
+        }
+    }
+}
+
+/// C++ asks for the sound of a creature only if there is a line, and here it is for those who have none.
+test "T625 somebody without a line dies with a sound (D921)" {
+    provide { std.sys.Host, std.Log.Null } {
+        check_known("the sound of a death (D921)", [
+            (3, "$$H135[/color][/p]; ", "$$H135[/color][/p]; sound S_DIE 100 at 620,900,0; "),
+            (5, "sound S_DIE 100 at 620,900,0; ", ""),
+        ])?
+    }
+}
+
+/// C++ plays the sound of an attack also after a line, and here only without one.
+test "T625 an attack has a line or a sound (D922)" {
+    provide { std.sys.Host, std.Log.Null } {
+        check_known("an attack with a line and a sound (D922)", [(5, "sound S_JAB 100 at 600,900,0; ", "")])?
+    }
+}

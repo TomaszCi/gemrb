@@ -413,14 +413,33 @@ fn live_map(rows: [str], mode: PathMode = .Immediate, seed: u64 = 585) -> LiveMa
 
 /// Another drawing in the same world. The old area is gone, and the numbers of objects go on.
 fn LiveMap.redraw(mut live: LiveMap, rows: [str]) fails { BadDrawing, NotFound } {
+    live.open(rows)?
+    let drawn = live.drawing.actors.clone()
+    for actor in drawn { let _ = live.spawn(actor.circle_size, actor.mark == PathMapFlags.PC, actor.tile.center())? }
+}
+
+/// The area without the actors of the drawing.
+fn LiveMap.open(mut live: LiveMap, rows: [str]) fails { BadDrawing, NotFound } {
     let _ = live.world.remove_area(live.area)
     live.drawing = draw_map(rows, false)?
     live.area = live.world.add_area(gemrb.strings.ResRef.new(""))
     let index = live.index()?
     live.world.areas[index].terrain = live.drawing.terrain.clone()
     live.actors = []
+}
+
+/// A world with the tables of the game, and the drawn actors from their files.
+fn file_map(rows: [str], mode: PathMode = .Immediate) -> LiveMap needs {
+    std.Log, gemrb.res.Resources, Creatures, Effects, GuiRules
+} fails { BadDrawing, NotFound } {
+    let world = new_world(585)
+    world.load_game_tables()
+    world.paths.mode = mode
+    let live = LiveMap { world, area: AreaId { id: 0 }, drawing: draw_map(rows, false)? }
+    live.open(rows)?
     let drawn = live.drawing.actors.clone()
-    for actor in drawn { let _ = live.spawn(actor.circle_size, actor.mark == PathMapFlags.PC, actor.tile.center())? }
+    for actor in drawn { let _ = live.spawn_file(actor.circle_size, actor.mark == PathMapFlags.PC, actor.tile.center())? }
+    live
 }
 
 fn LiveMap.index(live: LiveMap) -> u64 fails { NotFound } {
@@ -447,6 +466,22 @@ fn LiveMap.spawn(mut live: LiveMap, circle_size: i32, in_party: bool, place: gem
     live.set_stat(id, gemrb.ie.IE_EA, if rabbit { gemrb.ie.EA_NEUTRAL } else { gemrb.ie.EA_PC })
     live.set_stat(id, gemrb.ie.IE_MOVEMENTRATE, if rabbit { 5 } else { 10 })
     live.set_speed(id)
+    live.world.set_position(id, place, false)
+    live.actors.push(id)
+    id
+}
+
+/// SpawnActor with the creatures of the demo, their scripts and all that loading them draws.
+fn LiveMap.spawn_file(mut live: LiveMap, circle_size: i32, in_party: bool, place: gemrb.geom.Point) -> ActorId needs {
+    std.Log, gemrb.res.Resources, Creatures, Effects, GuiRules
+} fails { NotFound } {
+    let id = Creatures.create(mut live.world, resource(if circle_size == 1 { "rabbit" } else { "protagon" })).get()?
+    if circle_size > 2 { let _ = live.world.change_base(id, gemrb.ie.IE_ANIMATION_ID, 0x9000 + circle_size.to_u32()) }
+    let _ = live.world.modify_actor(id) { mut a =>
+        a.party_slot = if in_party { 1 } else { 0 }
+        a.core.flags |= IF_ACTIVE
+    }
+    live.world.enter_area(id, live.area)
     live.world.set_position(id, place, false)
     live.actors.push(id)
     id
@@ -490,11 +525,14 @@ fn LiveMap.now(live: LiveMap) -> DrawnMap fails { NotFound } {
     DrawnMap { terrain: live.terrain()?, start: live.drawing.start, end: live.drawing.end }
 }
 
-/// TestGameLoop::RunFrame, with those parts of the tick of an area that move actors. Stage 13 has the whole tick.
-fn LiveMap.run_frame(mut live: LiveMap) needs { Scripts } fails { NotFound } {
-    live.world.game.core.ticks += 1
-    let tick = live.world.game.core.ticks
-    // from top to bottom, and nobody moves in an area without a member of the party
+/// For a world whose actors ask for files that it does not need.
+layer NoFiles: gemrb.res.Resources {
+    fn has(_name: str, _format: gemrb.res.Format, _silent: bool) -> bool { false }
+    fn find(_name: str, _format: gemrb.res.Format, _silent: bool) -> Option<gemrb.res.Resource> { .None }
+}
+
+/// The actors from top to bottom. Nobody, as nobody moves, in an area without a member of the party.
+priv fn LiveMap.order(live: LiveMap) -> Vec<ActorId> fails { NotFound } {
     let order: Vec<(i32, ActorId)> = []
     let has_party = false
     for id in live.world.area(live.area).get()?.actors {
@@ -502,20 +540,37 @@ fn LiveMap.run_frame(mut live: LiveMap) needs { Scripts } fails { NotFound } {
         order.push((who.core.position.y, id))
         if who.party_slot != 0 { has_party = true }
     }
-    if has_party {
-        order.sort_by_key { entry => entry.0 }
-        for entry in order {
-            let id = entry.1
-            live.world.update_scriptable(.Actor(id))
-            // PlayWalkSound of stage 11: only the figure of the protagon has steps in walksnd.2da of the demo
-            let steps = live.actor(id)?
-            if steps.motion.stance == WALKING && steps.motion.circle_size == 2 { let _ = live.world.rng.next() }
-            live.set_speed(id)
-            live.world.advance_actor(id, tick)
-        }
+    if !has_party { return [] }
+    order.sort_by_key { entry => entry.0 }
+    [entry.1 for entry in order]
+}
+
+/// TestGameLoop::RunFrame, with those parts of the tick of an area that move actors. Stage 13 has the whole tick.
+fn LiveMap.run_frame(mut live: LiveMap) needs { std.Log, gemrb.res.Resources, Scripts } fails { NotFound } {
+    live.world.game.core.ticks += 1
+    let tick = live.world.game.core.ticks
+    for id in live.order()? {
+        live.world.update_scriptable(.Actor(id))
+        live.set_speed(id)
+        live.world.advance_actor(id, tick)
     }
     live.world.search_paths(tick)
     live.world.game.time = 1
+}
+
+/// The same for creatures from files, with their whole tick in the order of Map::UpdateScripts. RunFrame draws nothing. `now` is in ms.
+fn LiveMap.run_live_frame(mut live: LiveMap, now: u64) needs { std.Log, gemrb.res.Resources, Effects, Scripts } fails { NotFound } {
+    live.world.game.core.ticks += 1
+    let tick = live.world.game.core.ticks
+    for id in live.order()? {
+        live.world.update_scriptable(.Actor(id))
+        live.world.update_actor(id, now)
+        live.world.set_speed(id)
+        live.world.advance_actor(id, tick)
+    }
+    live.world.search_paths(tick)
+    // set to 1, and then AdvanceTime(1)
+    live.world.game.time = 2
 }
 
 /// StoodClearOfWalls: the place is in a wall only if all four pixels around it are. Gives the place, or .None.
@@ -527,7 +582,7 @@ fn wall_around(terrain: Terrain, p: gemrb.geom.Point) -> Option<str> {
 }
 
 /// WalkUntilStopped: the number of frames, or the budget.
-fn LiveMap.walk_until_stopped(mut live: LiveMap, id: ActorId, budget: u32 = 200) -> u32 needs { Scripts, std.test.Asserts } fails { NotFound } {
+fn LiveMap.walk_until_stopped(mut live: LiveMap, id: ActorId, budget: u32 = 200) -> u32 needs { std.Log, gemrb.res.Resources, Scripts, std.test.Asserts } fails { NotFound } {
     let frames: u32 = 0
     while frames < budget && live.is_in_move(id)? {
         live.run_frame()?

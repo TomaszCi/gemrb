@@ -116,3 +116,72 @@ Actors SHALL keep modal states, skills, levels and stances as in C++.
 - **GIVEN** actors with several animations, sound sets as folder, table and INI, and armor
 - **WHEN** a Blood test changes stances, walks, is hit, is selected and speaks
 - **THEN** the stance, frames, region for drawing, name of each sound and its channel, and time until the next one are those of C++
+
+### Requirement: R310 Speech
+Actors SHALL be heard with the lines, sound sets, tables and files of C++, in the same order and with the same random draws.
+
+#### Scenario: T690 Sounds of creatures
+- **GIVEN** creatures without lines, with a sound table, another table for their animation, an INI file, blanks in it, and nothing
+- **WHEN** a Blood test asks for each kind of sound, and lets them attack, get hit, die and be selected
+- **THEN** the name of the sound, its channel, whether there is an answer at all and the random draws are those of C++
+- **AND** the sound of dying comes without a line (D921), and that of an attack only without a line (D922)
+
+#### Scenario: T691 Voices
+- **GIVEN** characters with the sound sets of each kind of game, in folders and not, with files for all, some and none of the lines, and a table that renumbers them
+- **WHEN** they speak in a Blood test, also silenced and dying
+- **THEN** the chosen line, its file and folder, the answer and the random draws are those of C++
+
+#### Scenario: T692 Words between members and armor
+- **GIVEN** members with a table of what they think of each other, actors with each kind of armor, and a party before the start of the expansion
+- **WHEN** a Blood test lets members comment on each other, changes stances and directions in and out of a fight, and brings the party to the start of the expansion
+- **THEN** insults, compliments, answers, the result, places, directions, the sounds of the armor in their order and the random draws are those of C++
+
+### Requirement: R311 Modal states and hiding
+Modal states SHALL begin, act in each round and end as in C++, and hiding, turning undead and magic devices SHALL succeed and fail as there.
+
+#### Scenario: T693 Rounds of modal states
+- **GIVEN** actors with each modal state, with neighbours, haste, slowness, a lingering song, and states that hold them
+- **WHEN** a Blood test runs several rounds, moves them, repeats a state and lets them rest and die
+- **THEN** the state, the spells with their targets, the messages, the lingering rounds and the time of the last round are those of C++
+
+#### Scenario: T694 Hiding, turning undead and magic devices
+- **GIVEN** thieves in light and shadow with and without armor and observers, undead and paladins before good and evil clerics, and thieves with wands and scrolls, also with a huge level
+- **WHEN** a Blood test lets them hide, turns the undead and uses the devices
+- **THEN** results, messages, effects, damage and random draws are those of C++, but for D931 and D933
+
+### Requirement: R312 Panic and forced actions
+Panic, charm, confusion, berserk and boredom SHALL give the actions of C++ at the same ticks.
+
+#### Scenario: T695 Panic, forced and idle actions
+- **GIVEN** actors in each of these states, with and without a target, an action, an attacker and an area on the screen
+- **WHEN** a Blood test makes them panic and runs their scripts for several rounds
+- **THEN** states, actions with their objects, lines, turned heads, the time of the next comment and random draws are those of C++, but for D932
+
+### Requirement: R313 Learning and quick slots
+Learning SHALL give the spells, reasons, messages and experience of C++, and quick slots and buttons SHALL follow the inventory and the class.
+
+#### Scenario: T696 Learning with experience
+- **GIVEN** characters who know a spell, are specialists, have a low intelligence or gain class abilities, and locks, traps and dreams
+- **WHEN** a Blood test teaches spells with each flag, adds and removes abilities, opens locks, disarms traps and lets the protagonist dream
+- **THEN** the result, the book, the messages, the experience of each member and the random draws are those of C++, but for D934
+
+#### Scenario: T697 Quick slots, buttons and feats
+- **GIVEN** members of each class with two to four weapons and quick items
+- **WHEN** a Blood test puts things into the slots and takes them out, changes the class and sets feats below and above their limits
+- **THEN** quick slots with their abilities, buttons, feats, stats and the number of refreshes are those of C++, but for D930
+
+### Requirement: R314 Reputation and happiness
+The reputation SHALL change the happiness of the members and the class abilities of paladins and rangers as in C++.
+
+#### Scenario: T698 Happiness and the fallen
+- **GIVEN** members of each alignment, paladins, rangers, a kit that is an exception, and the protagonist
+- **WHEN** the reputation or the alignment changes in a Blood test, and paladins and rangers die and are raised with a low reputation
+- **THEN** happiness, lines, who leaves the party, who falls, and their effects are those of C++, but for D935
+
+### Requirement: R315 Update of an actor
+In each tick an actor SHALL change stance, selection, talking, speed and modal state as in C++.
+
+#### Scenario: T699 Ticks of an actor
+- **GIVEN** actors in each stance, with and without pictures, in a trap, held, talking, in a dialog, running and hasted
+- **WHEN** a Blood test updates them for 60 ticks
+- **THEN** stance, frame, selection, speed, sounds of steps, messages and random draws of each tick are those of C++

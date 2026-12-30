@@ -918,7 +918,6 @@ static void PanicStart(VectorFile& file)
 			Gone(map, who);
 		}
 	}
-	// No test in Blood reads this section yet: stage 8 brings the panic itself.
 	Section s(file, "what a panic does", Section::ALL);
 	for (const auto& line : panics) s.Line("{}", line);
 }

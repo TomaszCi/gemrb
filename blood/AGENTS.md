@@ -458,3 +458,9 @@ and a package that uses it writes `Dep { name: "gemrb.host", caps: [.Env, .Fs], 
 | D139 | lights with equal sides take the distance of the wrong octant, so they have a dark band and a dark middle | the light fades from its middle to its edge |
 | D140 | a byte above 127 in a `keymap.ini` that is not UTF-8 is bound as a key | it is ignored |
 | D141 | a screenshot is opaque, and a size of 0 means the whole screen | `Surface.sprite` keeps the alpha, and a size of 0 gives an empty sprite |
+| D930 | the row of buttons of the last class that was asked for becomes the default row, so a class without a row of its own gets those of somebody else (`Actor.cpp:10030`) | the default row stays as it is |
+| D931 | a magic device whose ability is missing or has no effects reads outside of a list, and a skill of 0 ends the program (`Actor.cpp:9494` and `9499`) | the level is 0, and somebody without the skill tries with 0 |
+| D932 | the sounds of creatures that stand around divide by the time of the next comment, which ends the program if it is 0 (`Actor.cpp:3893`) | 0 counts as the first run |
+| D933 | hiding looks at the light of the area on the screen, also for somebody in another one, and ends the program without such an area, or in IWD2 without `crelight.2da` (`Actor.cpp:11186` and `11194`) | the light is that of the own area, and without the table the race changes nothing |
+| D934 | a dream that gives a power ends the program if nobody is in the party (`Game.cpp:1748`) | nobody learns it |
+| D935 | with a low reputation, members who are no paladins or rangers, or whose kit is an exception, keep their happiness, as the function ends before it (`Actor.cpp:916` and `922`). So nobody but the fallen gets unhappy at the lowest steps | everybody has the happiness of the table |

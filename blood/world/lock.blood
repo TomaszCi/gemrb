@@ -87,23 +87,20 @@ fn World.default_sound(mut world: World, index: u32, channel: str = "HITS", plac
 
 // skills
 
-/// GetSkill of IWD2: the bonus of dexterity is already in the stat. 0 for those who have to learn the skill first.
+/// GetSkill of IWD2: the bonus of dexterity is already in the stat. 0 for those who have to learn the skill first. As in C++, a stat below 0 stays so.
 fn World.skill_of(world: World, actor: Actor, stat: u32) -> i32 {
     for row in world.rules.skill_stats {
         if row[0] != stat.to_i32() { continue }
         if actor.base[stat.to_u64()] == 0 && row[2] == 0 { return 0 }
         let bonus = if row[1] == gemrb.ie.IE_DEX.to_i32() { 0 } else { half_bonus(actor.modified.get_cloned(row[1].to_u32().to_u64()) ?? 0) }
-        return std.num.max(actor.stat(stat).to_i32() + bonus, 0)
+        return signed_of((std.num.max(actor.stat(stat).to_i64() + bonus.to_i64(), 0) & 0xFFFFFFFF).to_u32())
     }
     -1
 }
 
 /// FaceTarget
 fn World.face(mut world: World, id: ActorId, p: gemrb.geom.Point) {
-    let _ = world.modify_actor(id) { mut a =>
-        a.motion.orientation = gemrb.geom.Orientation.facing(a.core.position, p)
-        a.motion.new_orientation = a.motion.orientation
-    }
+    if world.actor(id) is .Some(actor) { world.turn(id, gemrb.geom.Orientation.facing(actor.core.position, p)) }
 }
 
 // traps
@@ -119,7 +116,7 @@ pub fn World.trap_of(world: World, who: ScriptableRef) -> Option<view Trapped> {
     .None
 }
 
-priv fn World.modify_trap(mut world: World, who: ScriptableRef, f: |mut Trapped| -> ()) {
+fn World.modify_trap(mut world: World, who: ScriptableRef, f: |mut Trapped| -> ()) {
     match who {
         .Door(id) => world.modify_door(id) { mut door => f(mut door.trap) },
         .Container(id) => world.modify_container(id) { mut container => f(mut container.trap) },
@@ -224,8 +221,7 @@ pub fn World.detect_trap(mut world: World, who: ScriptableRef, skill: i32, id: A
 }
 
 /// TryDisarm. A trap that nobody has found cannot be disarmed, and one that stays goes off.
-// shortcut: no experience for traps and locks, until stage 8 calls share_experience, which needs `GuiRules` and `Resources`
-pub fn World.disarm_trap(mut world: World, who: ScriptableRef, id: ActorId) {
+pub fn World.disarm_trap(mut world: World, who: ScriptableRef, id: ActorId) needs { std.Log, gemrb.res.Resources, Effects, GuiRules } {
     let .Some(trap) = world.trap_of(who) else { return }
     let .Some(actor) = world.actor(id) else { return }
     if trap.trapped == 0 || trap.detected == 0 { return }
@@ -247,6 +243,7 @@ pub fn World.disarm_trap(mut world: World, who: ScriptableRef, id: ActorId) {
     world.tell_about(.Actor(id), id, if is_disarmed { DISARM_DONE } else { DISARM_FAILED })
     if is_disarmed {
         world.modify_trap(who) { mut t => t.trapped = 0 }
+        world.share_skill_experience(id, TRAP_EXPERIENCE)
         world.default_sound(DISARMED_SOUND)
     } else {
         let _ = world.trigger_trap(who, id.id)
@@ -331,7 +328,9 @@ const BEND_BARS: u64 = 2
 
 /// TryPickLock: true if the lock opens, which the caller then does. `own_text` is the one of the object for a lock that nobody
 /// can pick, and `fail_text` the usual one, a line of HCStrings.
-fn World.picks_lock(mut world: World, who: ScriptableRef, id: ActorId, difficulty: i32, own_text: u32, fail_text: u32) -> bool {
+fn World.picks_lock(mut world: World, who: ScriptableRef, id: ActorId, difficulty: i32, own_text: u32, fail_text: u32) -> bool needs {
+    std.Log, gemrb.res.Resources, Effects, GuiRules
+} {
     let .Some(actor) = world.actor(id) else { return false }
     let me: ScriptableRef = .Actor(id)
     if difficulty == IMPOSSIBLE {
@@ -356,5 +355,6 @@ fn World.picks_lock(mut world: World, who: ScriptableRef, id: ActorId, difficult
     if is_open { world.tell_about(me, id, LOCKPICK_DONE) } else { world.tell_about(me, id, LOCKPICK_FAILED, FT_ANY, "GOT_XP") }
     world.default_sound(if is_open { PICKED_SOUND } else { PICK_FAILED_SOUND })
     world.add_trigger(who, TriggerEntry { id: if is_open { UNLOCKED } else { PICK_HAS_FAILED }, parameter1: id.id })
+    if is_open { world.share_skill_experience(id, LOCK_EXPERIENCE) }
     is_open
 }

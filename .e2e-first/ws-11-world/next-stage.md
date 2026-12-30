@@ -10,7 +10,7 @@ Agreed with the user on 2026-12-28, after stage 6 took 7 hours. Tests before any
 
 ## Each stage
 
-1. Start the build of the C++ engine in the background at once, one time for the stage, with the options of `cpp_build` in `blood/check.sh`. They turn link-time optimization off.
+1. Start the build of the C++ engine in the background at once, one time for the stage, with the options of `cpp_build` in `blood/check.sh`. They keep link-time optimization on: without it, `world_ticks.txt` differs (tried in stage 8).
 2. Cut the stage into slices, for example loader, changes of stats, derived stats, levels.
 3. For each slice write the C++ generator first, compile only `blood_vectors` (one time per slice), and run its sections. Collect all mistakes of a run before the next compilation, as each one compiles all vectors again. Then write the Blood tests from this output. Values that are only read from C++ are the exception and are marked.
 4. The code of a slice starts when its tests fail for the right reason, while the tests of the next slice are written. Do not write the tests of all slices first: in stage 7 all 72 were
@@ -38,3 +38,9 @@ Added on 2026-12-30. In round 1 of the review of stage 7, 55 of 74 minutes were 
 - After a fix, run only the versions that survived, once, when all tests pass again. `mutants.py` needs passing tests.
 - Start the list in the background and read the code meanwhile. Do not wait with `sleep`.
 - The report says which rules were not tried.
+
+## Helpers of tests
+
+Added on 2026-12-30. In stage 8, 29 tests of the first three slices failed on correct code, all because of helpers and setups, and each time a run of all of `blood/world` was lost.
+In the fourth slice the test coder tried the tests against a throwaway version of the code in a copy, which found five such mistakes before the handover, and all tests passed on the first run of the port.
+Do that in each slice, and delete the copy afterwards.

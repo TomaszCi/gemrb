@@ -1,0 +1,103 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+/// What actors learn: spells and feats.
+namespace gemrb.world
+
+// How to learn a spell
+pub const LS_ADDXP: u32 = 1
+pub const LS_LEARN: u32 = 2
+pub const LS_STATS: u32 = 4
+pub const LS_MEMO: u32 = 8
+pub const LS_NOXP: u32 = 16
+
+// How that ended
+pub const LSR_OK: u32 = 0
+pub const LSR_KNOWN: u32 = 1
+pub const LSR_INVALID: u32 = 2
+pub const LSR_FAILED: u32 = 3
+
+// rows of xpbonus.2da (XP_*)
+const LOCK_EXPERIENCE: u64 = 0
+const TRAP_EXPERIENCE: u64 = 1
+const SPELL_EXPERIENCE: u64 = 2
+
+/// What a specialist gets for a spell of his school, and loses for the others.
+const SPECIALIST_BONUS: i32 = 15
+
+/// LearnSpell of an actor: one of `LSR_*`. `flags` are `LS_*`. `books` and `level` are for IWD2: None are the books of his classes and the level of the spell.
+pub fn World.teach_spell(
+    mut world: World, id: ActorId, name: gemrb.strings.ResRef, flags: u32, books: Option<u32> = .None, level: Option<u16> = .None,
+) -> u32 needs { std.Log, gemrb.res.Resources, Effects, GuiRules } {
+    let .Some(actor) = world.actor(id) else { return LSR_INVALID }
+    // a spell that is known and not memorized is learned again
+    if flags & LS_MEMO == 0 && actor.spellbook.has_spell(name) { return LSR_KNOWN }
+    let classes = books ?? books_of_classes(actor)
+    let (kit, intelligence) = (actor.stat(gemrb.ie.IE_KIT), signed_of(actor.stat(gemrb.ie.IE_INT)))
+    let is_specialist = !world.rules.has(gemrb.ie.GFFlags.RULES_3ED) && world.has_kit_row(actor, kit)
+    let .Some(spell) = world.spell(name) else { return LSR_INVALID }
+    let (is_innate, school) = (spell.data.kind == INNATE_SPELL, spell.data.primary_type)
+
+    if flags & LS_STATS != 0 && world.difficulty() > NORMAL_DIFFICULTY {
+        let roll = world.lucky_roll(id, 1, 100)
+        // the kits of the schools begin at 0x40
+        if is_specialist && school != 0 { if kit == 1u32 << ((school.to_u32() + 5) & 31) { roll += SPECIALIST_BONUS } else { roll -= SPECIALIST_BONUS } }
+        if roll > world.rules.learning_chance(intelligence) { return LSR_FAILED }
+    }
+
+    let learned = world.learn_spell(id, name, is_innate || flags & LS_MEMO != 0, classes, kit, level)
+    if learned == 0 { return LSR_INVALID }
+    if flags & LS_LEARN != 0 { world.tell_learned(id, name) }
+    if flags & LS_ADDXP != 0 && flags & LS_NOXP == 0 { world.share_experience(world.tables.xp_bonus(SPELL_EXPERIENCE, signed_of(learned)), SX_DIVIDE) }
+    LSR_OK
+}
+
+/// GetBookMask: a bit for the book of each class of IWD2.
+priv fn books_of_classes(actor: Actor) -> u32 {
+    let mask: u32 = 0
+    for i in 0..CLASS_MASKS { if actor.stat(LEVEL_SLOTS[i]) != 0 && CLASS_BOOKS[i] != NO_BOOK { mask |= 1u32 << CLASS_BOOKS[i].to_u32() } }
+    mask
+}
+
+/// GetKitIndex is not 0: the first row of kitlist.2da stands for no kit.
+priv fn World.has_kit_row(world: World, actor: Actor, kit: u32) -> bool {
+    if kit & KIT_MASK == KIT_BASE { return false }
+    if world.kit_place(kit, world.active_class(actor)) is .Some(i) { world.rules.kits[i].row != 0 } else { false }
+}
+
+/// The message about a new spell. Its token is the number of the name.
+fn World.tell_learned(mut world: World, id: ActorId, name: gemrb.strings.ResRef) needs { std.Log, gemrb.res.Resources } {
+    let .Some(spell) = world.spell(name) else { return }
+    let text = match spell.data.kind {
+        INNATE_SPELL => gemrb.ie.HCStrings.GotAbility,
+        SONG_SPELL => gemrb.ie.HCStrings.GotSong,
+        _ => gemrb.ie.HCStrings.GotSpell,
+    }
+    let tokens: Vec<Token> = [Token { name: "SPECIALABILITYNAME", value: "${spell.data.name}" }]
+    world.report(.Message(Message { text: .Constant(text), color: world.rules.colors.get("GOT_XP"), speaker: .Some(.Actor(id)), tokens }))
+}
+
+/// The party shares the experience for a lock or a trap that `id` has opened. `kind` is a row of xpbonus.2da.
+fn World.share_skill_experience(mut world: World, id: ActorId, kind: u64) needs { std.Log, gemrb.res.Resources, Effects, GuiRules } {
+    let .Some(actor) = world.actor(id) else { return }
+    let level = signed_of(world.xp_level(actor, true))
+    world.share_experience(world.tables.xp_bonus(kind, level), SX_DIVIDE)
+}
+
+/// SetFeat: whether he has it.
+pub fn World.set_feat(mut world: World, id: ActorId, feat: u32, on: bool) {
+    if feat >= gemrb.ie.Feat.count.to_u32() { return }
+    let (place, bit) = ((gemrb.ie.IE_FEATS1 + (feat >> 5)).to_u64(), 1u32 << (feat & 31))
+    let _ = world.modify_actor(id) { mut a => a.base[place] = if on { a.base[place] | bit } else { a.base[place] & ~bit } }
+}
+
+/// SetFeatValue: the level of a feat, at most the one of featreq.2da. `applies`: ApplyFeats runs.
+pub fn World.set_feat_value(mut world: World, id: ActorId, feat: u32, value: i32, applies: bool = true) needs { std.Log, gemrb.res.Resources, Effects, GuiRules } {
+    if feat >= gemrb.ie.Feat.count.to_u32() || world.actor(id).is_none() { return }
+    let level = std.num.clamp(value, 0, (world.rules.feat_limits.get_cloned(feat.to_u64()) ?? 0).to_i32())
+    world.set_feat(id, feat, level != 0)
+    let stat = world.rules.feat_stats.get_cloned(feat.to_u64()) ?? 0
+    if stat != 0 { let _ = world.change_base(id, stat, to_bits(level)) }
+    if applies { GuiRules.apply_feats(mut world, id) }
+}

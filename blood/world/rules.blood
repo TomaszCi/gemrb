@@ -189,6 +189,17 @@ pub struct KitRules {
 @derive(Eq)
 pub struct RaceRules { pub id: i32, pub name: str, pub favored_class: i32 }
 
+/// A row of modal.2da: the spell of each round, the numbers of its texts, and whether each round tells about itself.
+@derive(Copy)
+pub struct ModalRule {
+    pub spell: gemrb.strings.ResRef = gemrb.strings.ResRef.new("")
+    pub entering: u32 = 0
+    pub leaving: u32 = 0
+    pub failed: u32 = 0
+    pub aoe: u32 = 0
+    pub repeats: bool = false
+}
+
 pub struct Rules {
     priv features: Vec<bool>
     priv effect_names: Option<gemrb.formats.Symbols>
@@ -204,6 +215,8 @@ pub struct Rules {
     /// strmod.2da and strmodex.2da: a row for each strength, and for each extra strength of 18.
     pub strength: Vec<Vec<i32>> = []
     pub extra_strength: Vec<Vec<i32>> = []
+    /// intmod.2da: a row for each intelligence.
+    pub intelligence: Vec<Vec<i32>> = []
     /// GetStepTime: divided by the speed of an actor, it is the length of a step.
     pub step_time: i32 = 566
     /// Bits `AF_*` and `TF_*`, by the number of the action or trigger. What is not in the list has none.
@@ -222,10 +235,27 @@ pub struct Rules {
     pub damage_pictures: Vec<DamagePicture> = []
     /// The armor for the sounds of hits, by the number of the animation, in games with resdata.ini or sounds.ini.
     pub hit_armors: Option<Map<u32, i32>> = .None
+    /// resdata.ini or sounds.ini, with the sounds of creatures.
+    pub sound_files: Option<gemrb.formats.Ini> = .None
+    /// vcremap.2da: other numbers for verbal constants.
+    pub verbal_numbers: Map<u64, u64> = Map.new()
+    /// csound.2da: the letters of the files of sound sets, by verbal constant. 0 is none.
+    pub voice_letters: [u8; 100] = [0; 100]
+    /// modal.2da, by the number of the state.
+    pub modal_states: [ModalRule; 6] = [ModalRule {}; 6]
+    /// gemact.ids and action.ids: the numbers of actions by their names, in small letters and without what is in parentheses.
+    pub action_names: Map<str, u16> = Map.new()
+    /// The number of the filter `Nearest` in object.ids.
+    pub nearest: i32 = 0
     /// projectl.ids and gemprjtl.ids. The last number decides which numbers are too high.
     pub projectile_names: Map<u32, gemrb.strings.ResRef> = Map.new()
     /// featreq.2da: the stat with the level of a feat that can be taken more than once, else 0.
     pub feat_stats: Vec<u32> = []
+    /// featreq.2da: how often a feat can be taken.
+    pub feat_limits: Vec<u8> = []
+    /// The actions of the buttons (ACT_*) by class, from qslots.2da and qslot2.2da, and those of all other classes.
+    pub button_rows: Map<u32, [u8; 12]> = Map.new()
+    pub default_buttons: [u8; 12] = DEFAULT_BUTTONS
 }
 
 /// Rules without tables.
@@ -256,6 +286,8 @@ pub fn Rules.load(mut tables: gemrb.formats.Tables) -> Rules needs { std.Log, ge
     }
     if tables.load("strmod") is .Some(table) { rules.strength = ability_rows(table, highest.to_u64() + 1) }
     if tables.load("strmodex", true) is .Some(table) { rules.extra_strength = ability_rows(table, 101) }
+    if tables.load("intmod") is .Some(table) { rules.intelligence = ability_rows(table, highest.to_u64() + 1) }
+    rules.load_buttons(mut tables)
     rules.colors = tables.colors()
     if tables.load("skillsta", true) is .Some(table) { rules.skill_stats = skill_stats_of(table) }
     if tables.load("skilldex") is .Some(table) { rules.skill_dexterity = skill_dexterity_of(table) }
@@ -269,10 +301,43 @@ pub fn Rules.load(mut tables: gemrb.formats.Tables) -> Rules needs { std.Log, ge
     if rules.has(gemrb.ie.GFFlags.SOUNDS_INI) || rules.has(gemrb.ie.GFFlags.RESDATA_INI) {
         // these games go without the armor of the actor, also if the file is missing
         let armors: Map<u32, i32> = Map.new()
-        let kinds = if rules.has(gemrb.ie.GFFlags.RESDATA_INI) { move resdata } else { gemrb.formats.load_ini("sounds") }
-        if kinds is .Some(ini) { for section in ini.sections() { armors.insert(number_at(section.name(), 10), section.int("armor", 0)) } }
+        rules.sound_files = if rules.has(gemrb.ie.GFFlags.RESDATA_INI) { move resdata } else { gemrb.formats.load_ini("sounds") }
+        if rules.sound_files is .Some(ini) { for section in ini.sections() { armors.insert(number_at(section.name(), 10), section.int("armor", 0)) } }
         rules.hit_armors = .Some(armors)
     }
+    if tables.load("vcremap") is .Some(table) {
+        for row in 0..table.row_count() {
+            let (from, to) = (table.int(row, 0), table.uint(row, 1).to_u64())
+            if from >= 0 && from.to_u64() < VERBAL_CONSTANTS && to < VERBAL_CONSTANTS { rules.verbal_numbers.insert(from.to_u64(), to) }
+        }
+    }
+    if !rules.has(gemrb.ie.GFFlags.SOUNDFOLDERS) {
+        if tables.load("csound") is .Some(table) {
+            for number in 0..VERBAL_CONSTANTS {
+                let letters = std.bytes.of_str(table.field(number, 0))
+                let first = letters.get_cloned(0) ?? 0
+                rules.voice_letters[number] = match first { '*' => 0, '!' => letters.get_cloned(1) ?? 0, _ => first }
+            }
+        }
+    }
+    if tables.load("modal") is .Some(table) {
+        for row in 0..rules.modal_states.len() {
+            rules.modal_states[row] = ModalRule {
+                spell: gemrb.strings.ResRef.new(table.field(row, 0)), entering: table.uint(row, 2), leaving: table.uint(row, 3), failed: table.uint(row, 4),
+                aoe: table.uint(row, 5), repeats: table.uint(row, 6) != 0,
+            }
+        }
+    }
+    // the names of GemRB count more than those of the game, and the last ones of a file more than those before
+    for (file, silent) in [("action", false), ("gemact", true)] {
+        let .Some(names) = gemrb.formats.load_symbols(file, silent) else { continue }
+        for i in 0..names.len() {
+            let text = names.text_at(i)
+            let end = text.find("(") catch { NotFound {} => continue }
+            rules.action_names.insert(text[..end].clone(), (to_bits(names.value_at(i)) & 0xffff).to_u16())
+        }
+    }
+    if gemrb.formats.load_symbols("object") is .Some(names) { rules.nearest = names.value("nearest") ?? 0 }
     rules.items = ItemRules.load(mut tables)
     let .Some(stats) = gemrb.formats.load_symbols("stats") else { return rules }
     if tables.load("dmginfo") is .Some(table) {
@@ -306,7 +371,13 @@ pub fn Rules.load(mut tables: gemrb.formats.Tables) -> Rules needs { std.Log, ge
         }
     }
     if tables.load("featreq", true) is .Some(table) {
-        rules.feat_stats = [gemrb.formats.translate_stat(stats, table.field(row, 0)) & 0xff for row in 0..table.row_count()]
+        // the feats behind the last row have the default of the table for both
+        for row in 0..gemrb.ie.Feat.count.to_u64() {
+            let stat = gemrb.formats.translate_stat(stats, table.field(row, 0))
+            let limit = byte_of(table, row, 1)
+            rules.feat_stats.push(stat & 0xff)
+            rules.feat_limits.push(if stat != 0 { std.num.max(limit, 1) } else { limit })
+        }
     }
     rules
 }
@@ -323,6 +394,9 @@ pub fn Rules.strength_bonus(rules: Rules, column: u64, strength: i32, extra: i32
     if strength == 18 && !rules.has(gemrb.ie.GFFlags.RULES_3ED) { bonus += ability_field(rules.extra_strength, extra, column) }
     bonus
 }
+
+/// GetIntelligenceBonus: the chance to learn a spell, in percent.
+fn Rules.learning_chance(rules: Rules, intelligence: i32) -> i32 { ability_field(rules.intelligence, intelligence, 0) }
 
 /// The number of an effect that C++ finds by name.
 pub fn Rules.opcode(rules: Rules, name: str) -> Option<u32> {

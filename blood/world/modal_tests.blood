@@ -1,0 +1,235 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace gemrb.world
+
+// The tests of modal states, hiding, turning undead, magic devices, panic, forced and idle actions. speech_tests.blood has the words and steps of their sections.
+
+/// ModalAndSkills of WorldVectors.h.
+priv fn modal_lines(game: str, seed: u64) -> Vec<str> needs {
+    Creatures, Notes, Effects, GuiRules, std.Log, gemrb.res.Resources, std.test.Asserts
+} fails { AreaError, NotFound } {
+    let world = fight_world()?
+    let area = world.game.current.get()?
+    let time = world.rules.time
+    let inputs = gemrb.testkit.Inputs.new(seed)
+    world.rng = gemrb.rng.Rng.new(seed)
+    let wand = world.load_item(resource("wwand")).get()?
+    let undead_level = gemrb.ie.IE_TURNUNDEADLEVEL.to_u64()
+    // the last member must not leave
+    let _ = add_member(mut world, area, at(1500, 1000))?
+    let lines: Vec<str> = []
+    for n in 0u32..60 {
+        let (id, target) = make_pair(mut world, mut inputs, mut lines, game, n)?
+        let _ = world.join_party(id, JP_JOIN)
+        if inputs.pick(0, 1) != 0 {
+            let level = inputs.pick(1, 20).to_u32()
+            let _ = world.modify_actor(target) { mut a =>
+                a.base[gemrb.ie.IE_GENERAL.to_u64()] = 4
+                a.base[gemrb.ie.IE_LEVEL.to_u64()] = level
+            }
+        }
+        let text = ""
+        for stat in [
+            gemrb.ie.IE_PICKPOCKET, gemrb.ie.IE_LOCKPICKING, gemrb.ie.IE_STEALTH, gemrb.ie.IE_HIDEINSHADOWS, gemrb.ie.IE_TRAPS, gemrb.ie.IE_MAGICDEVICE,
+            gemrb.ie.IE_SEARCH, gemrb.ie.IE_DETECTILLUSIONS, gemrb.ie.IE_SETTRAPS, gemrb.ie.IE_TURNUNDEADLEVEL,
+        ] {
+            let value = inputs.pick(0, 150).to_u32()
+            let _ = world.modify_actor(id) { mut a => a.base[stat.to_u64()] = value }
+            text.push("$value,")
+        }
+        let _ = world.select_actor(id, inputs.pick(0, 1) != 0, SELECT_QUIET)
+        world.game.time = (if inputs.pick(0, 1) != 0 { 12 } else { 1 }) * time.hour_size
+        for one in [id, target] { world.refresh_effects(one) }
+        let other = world.actor(target).get()?.base.clone()
+        let selected = bit(world.actor(id).get()?.motion.selected == 1)
+        let kind = "general ${other[gemrb.ie.IE_GENERAL.to_u64()]} level ${other[gemrb.ie.IE_LEVEL.to_u64()]}"
+        lines.push("$n skills $text $kind selected $selected time ${world.game.time}${fight_events_text(mut world)}")
+        let before = world.rng.clone()
+        for _ in 0..8 {
+            let state = MODALS[inputs.pick(0, 5).to_u64()]
+            world.set_modal(id, state, inputs.pick(0, 1) != 0)
+            world.set_modal_spell(id, state, resource(""))
+            for _ in 0..3 * time.attack_round_size {
+                world.game.time += 1
+                world.update_modal_state(id, world.game.time)
+            }
+            let hidden = world.try_to_hide(id)
+            world.turn_undead(target, .Actor(id), world.actor(id).get()?.modified[undead_level])
+            let device = world.uses_magic_device(id, wand, inputs.pick(0, 1))
+            let (a, t) = (world.actor(id).get()?, world.actor(target).get()?)
+            let skills = [if i < world.rules.skill_stats.len() { world.skill_of(a, world.rules.skill_stats[i][0].to_u32()) } else { -1 } for i in 0u64..16]
+            let m = a.modal
+            let modal = "state ${modal_number(m.kind)} ${res_text(m.spell)} lingers ${m.lingering_rounds} ${res_text(m.lingering_spell)}"
+            let turned = "other ${hex_text(t.base[gemrb.ie.IE_STATE_ID.to_u64()])} ${queue_text(world, .Actor(target))}"
+            let rest = "device ${bit(device)} skills ${std.text.join(["$skill" for skill in skills], ",")} draws ${draws(mut before, world.rng)}"
+            lines.push("$n ${world.game.time} $modal hidden ${bit(hidden)} $turned $rest${fight_events_text(mut world)}")
+            before = world.rng.clone()
+            world.clear_triggers(.Actor(target))
+            world.stop(.Actor(target))
+        }
+        let _ = world.leave_party(id)
+        give_like_cpp(mut world, id)?
+        let _ = fight_events_text(mut world)
+        for one in [id, target] { let _ = world.remove_actor(one) }
+    }
+    lines
+}
+
+priv fn check_modal(game: str, seed: u64) needs { std.sys.Fs, std.Log, std.test.Asserts } fails { std.sys.IoError, std.Malformed, NotFound, AreaError } {
+    provide { gemrb.res.Live(game_files(game, PROCESS_FILES)?), Creatures.Files, Struck } { check_lines(modal_lines(game, seed)?, 60, "modal states in $game")? }
+}
+
+test "T604 modal states and skills in BG2" { provide { std.sys.Host, std.Log.Null } { check_modal("bg2", 6040)? } }
+
+test "T604 modal states and skills in Heart of Winter" { provide { std.sys.Host, std.Log.Null } { check_modal("how", 6041)? } }
+
+test "T604 modal states and skills in IWD2" { provide { std.sys.Host, std.Log.Null } { check_modal("iwd2", 6042)? } }
+
+test "T604 modal states and skills in Planescape" { provide { std.sys.Host, std.Log.Null } { check_modal("pst", 6043)? } }
+
+test "T693 rounds of modal states in BG2" { provide { std.sys.Host, std.Log.Null } { check_state("rounds of modal states in bg2")? } }
+
+test "T693 rounds of modal states in Heart of Winter" { provide { std.sys.Host, std.Log.Null } { check_state("rounds of modal states in how")? } }
+
+test "T693 rounds of modal states in IWD2" { provide { std.sys.Host, std.Log.Null } { check_state("rounds of modal states in iwd2")? } }
+
+test "T693 rounds of modal states in Planescape" { provide { std.sys.Host, std.Log.Null } { check_state("rounds of modal states in pst")? } }
+
+test "T694 hiding in BG2" { provide { std.sys.Host, std.Log.Null } { check_state("hiding in bg2")? } }
+
+test "T694 hiding in Heart of Winter" { provide { std.sys.Host, std.Log.Null } { check_state("hiding in how")? } }
+
+test "T694 hiding in IWD2" { provide { std.sys.Host, std.Log.Null } { check_state("hiding in iwd2")? } }
+
+test "T694 magic devices in IWD2" { provide { std.sys.Host, std.Log.Null } { check_state("magic devices in iwd2")? } }
+
+test "T694 turning undead in BG1" { provide { std.sys.Host, std.Log.Null } { check_state("turning undead in bg1")? } }
+
+test "T694 turning undead in BG2" { provide { std.sys.Host, std.Log.Null } { check_state("turning undead in bg2")? } }
+
+test "T694 turning undead in IWD2" { provide { std.sys.Host, std.Log.Null } { check_state("turning undead in iwd2")? } }
+
+test "T695 panics in BG2" { provide { std.sys.Host, std.Log.Null } { check_state("panics in bg2")? } }
+
+test "T695 panics in Heart of Winter" { provide { std.sys.Host, std.Log.Null } { check_state("panics in how")? } }
+
+test "T695 panics in IWD2" { provide { std.sys.Host, std.Log.Null } { check_state("panics in iwd2")? } }
+
+test "T695 forced actions in BG2" { provide { std.sys.Host, std.Log.Null } { check_state("forced actions in bg2")? } }
+
+test "T695 forced actions in BG2 EE" { provide { std.sys.Host, std.Log.Null } { check_state("forced actions in bg2ee")? } }
+
+test "T695 idle actors in BG2" { provide { std.sys.Host, std.Log.Null } { check_state("idle actors in bg2")? } }
+
+test "T695 idle actors in Heart of Winter" { provide { std.sys.Host, std.Log.Null } { check_state("idle actors in how")? } }
+
+test "T695 idle actors in IWD2" { provide { std.sys.Host, std.Log.Null } { check_state("idle actors in iwd2")? } }
+
+test "T695 idle actors in Planescape" { provide { std.sys.Host, std.Log.Null } { check_state("idle actors in pst")? } }
+
+/// The light is 100 there and 87 at this place of the area on the screen, so with a skill of 60 the limit is 30 and not 37 (Actor.cpp:11189). The 35 of the third
+/// case is the only roll between them. In IWD2 the light changes nothing for the race of this actor.
+test "T625 hiding in another area than the one on the screen (D933)" {
+    provide { std.sys.Host, std.Log.Null } {
+        let hidden = "hide:a = 1 light 100 | draws 1"
+        let failed = "hide:a = 0 light 100 | draws 1 | effect on #15 by #15 144(0,0)t0d6r-s-i0x0d0"
+        check_fights("hiding in another area than the one on the screen (D933)", [(32, hidden, failed)], "known_differences_world.txt", false, "state")?
+    }
+}
+
+/// A thief of level 5 without a bonus of the charisma, with 90 hit points at most.
+priv fn device_user(mut world: World, skill: u32, hit_points: u32) -> ActorId needs { Creatures, Notes, Effects, GuiRules, std.Log, gemrb.res.Resources } fails { NotFound } {
+    let fight = Fight { game: "iwd2", people: Map.new() }
+    let words = "a+600,900,p :EnableRollFeedback=1 a.1=90 a.0=$hit_points a.42=10 a.232=9 a.34=0 a.216=5 a.${gemrb.ie.IE_LEVELTHIEF}=5 a.${gemrb.ie.IE_MAGICDEVICE}=$skill"
+    for word in words.split(" ") { take_word(mut world, mut fight, word)? }
+    let id = person_of(fight, "a")?
+    let _ = world.take_events()
+    world.rng = gemrb.rng.Rng.new(1)
+    id
+}
+
+/// C++ ends the program without a skill, and reads outside of a list without an effect (Actor.cpp:9494 and 9499).
+test "T694 magic devices without a skill, an effect or an ability (D931)" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { gemrb.res.Live(fight_files("iwd2", "-", "state")?), Creatures.Files, Struck } {
+            let ground = fight_world()?
+            let whole = ground.load_item(resource("dwand")).get()?
+            let empty = whole.clone()
+            empty.abilities[0].effects = []
+            // the skill, the ability, whether the item has its effects, the level, whether it works
+            for (skill, header, has_effects, level, works) in [
+                (0u32, 0i32, true, 3i32, false), (0, 0, false, 0, false), (90, 0, false, 0, true), (90, 9, true, 0, true),
+            ] {
+                let world = ground.clone()
+                let id = device_user(mut world, skill, 90)?
+                let copy = world.clone()
+                let rolled = signed(skill) + copy.lucky_roll(id, 1, 20)
+                let answer = world.uses_magic_device(id, if has_effects { whole } else { empty }, header)
+                if answer != works { std.test.fail_msg("skill $skill, ability $header, effects $has_effects: works $answer") }
+                let told = world.take_events()
+                assert !told.is_empty() && told[0] == roll(id, 39304, [rolled, level + 20, level])
+                // a level of 0 has no dice
+                assert (world.actor(id).get()?.base[gemrb.ie.IE_HITPOINTS.to_u64()] < 90) == (level != 0)
+            }
+        }
+    }
+}
+
+/// Read from C++ (Actor.cpp:9502 to 9525, Interface::Roll), not made by it: `level + 20` and `dice * size / 2` overflow there, which has no defined result. These are
+/// the results if the numbers wrap around, and nothing else is claimed. More than 100 dice draw nothing: the
+/// other draws are for the check, the sound of the hit (PlayHitSound) and what he says about a wound (GetHit).
+test "T694 magic devices with a huge level (D931)" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { gemrb.res.Live(fight_files("iwd2", "-", "state")?), Creatures.Files, Struck } {
+            let ground = fight_world()?
+            let whole = ground.load_item(resource("dwand")).get()?
+            // the level, the level and 20, whether it works, the hit points, of which there are 50 before, and the draws
+            for (level, sum, works, hit_points, count) in [
+                // 6 times the level is 2 here, so it hurts by 1
+                (715827883u32, 715827903i32, false, 49u32, 3u64),
+                // 6 times the level is -126, and the half of it, -63, heals him. The highest hit points do not count before the first refresh (pcf_hitpoint)
+                (2147483627, 2147483647, false, 113, 2),
+                (2147483628, -2147483648, true, 50, 1), (2147483647, -2147483629, true, 50, 1), (2147483648, -2147483628, true, 50, 1),
+                // -1 has no dice
+                (4294967295, 19, false, 50, 1),
+            ] {
+                // wands have it in their power, and scrolls in their first parameter
+                for has_power in [true, false] {
+                    let item = whole.clone()
+                    item.abilities[0].effects[0].power = if has_power { level } else { 0 }
+                    item.abilities[0].effects[0].parameter1 = if has_power { 3 } else { level }
+                    let world = ground.clone()
+                    let id = device_user(mut world, 0, 50)?
+                    let copy = world.clone()
+                    let before = world.rng.clone()
+                    let rolled = copy.lucky_roll(id, 1, 20)
+                    let answer = world.uses_magic_device(id, item, 0)
+                    if answer != works { std.test.fail_msg("level $level, power $has_power: works $answer") }
+                    assert draws(mut before, world.rng) == count
+                    let told = world.take_events()
+                    assert !told.is_empty() && told[0] == roll(id, 39304, [rolled, sum, signed(level)])
+                    assert world.actor(id).get()?.base[gemrb.ie.IE_HITPOINTS.to_u64()] == hit_points
+                }
+            }
+        }
+    }
+}
+
+/// C++ divides by it, which ends the program (Actor.cpp:3893). Here it is a first run, where the time is added.
+test "T695 a creature without a time for its next comment (D932)" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { gemrb.res.Live(fight_files("how", "-", "state")?), Creatures.Files, Struck } {
+            let world = fight_world()?
+            let fight = Fight { game: "how", people: Map.new() }
+            for word in "t+620,900 t%comment=0 :Unseen=1".split(" ") { take_word(mut world, mut fight, word)? }
+            let id = person_of(fight, "t")?
+            let _ = world.take_events()
+            let before = world.rng.clone()
+            world.idle(id, false)
+            assert world.actor(id).get()?.timers.next_comment == world.game.time && world.game.time != 0
+            assert draws(mut before, world.rng) == 0 && world.take_events().is_empty()
+        }
+    }
+}
