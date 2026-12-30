@@ -169,6 +169,8 @@ A result that differs and is not on this list is a defect of the port.
 | D996 | the projectile of a spell for the dead follows its target, as the distance is compared with another number than the one that means none (`GSUtils.cpp:2050`, `Scriptable.cpp:1069`). One that does not follow gets no goal, so it stays at its start, and explodes there (`Projectile.cpp:845` to `849`) | it flies to the place where the target is at the launch, does not follow it afterwards, and still hits it on arrival |
 | D997 | a negative size of a tile in a PRO file makes the loops for fragments run until their numbers wrap around (`Projectile.cpp:1480`) | 0 or less is 64 |
 | D998 | sparks are removed if their area is updated twice within 33 ms (`Particles.cpp:247`, `Map.cpp:1101`) | they stay as they are until the time is over |
+| D999 | rain and snow end within moments after each new hour: if the roll says that it goes on raining, the mark for "asked in this hour" stays off, so C++ rolls again in each picture until the answer is no (`Game.cpp:1445`, `2387` to `2400`; to confirm in 2.13.3) | one roll in each hour, and what falls goes on if it says so |
+| D1000 | an actor that leaves an area through an exit still sets off the traps behind the exit in the list of the old area in the same tick, if its new place lies in one of them (`Map.cpp:584` to `592`; to confirm in 2.13.1) | whoever has left the area is skipped, as in the loop for the scripts (`Map.cpp:488`) |
 
 ## Out of scope
 
@@ -228,6 +230,15 @@ following under that preapproval. They were not asked one by one, so each lists 
 | Findings of review round 2 of stage 12 (rule of the user of 2026-12-30) | correct all; correct only high ones | only high ones are corrected, the rest is documented in `review-stage12-2.md` and stays open |
 | Traps of an area after loading (stage 12) | the state that waits, as the vectors have it; the new state | the new state. Only the mode for tests of C++ sets the other one |
 | The weather (stage 12) | here with the particles; stage 13 | stage 13, as `design.md` says. The particles are ready for it |
+| Size of stage 13 (decided by the planner under the approval of the user, as all rows of stage 13) | one slice; four | four: area, game, traces, checks. The traces have no new code, but can show defects in all files |
+| Ticks that differ because Blood corrected a defect (stage 13) | bring the defect back; compare only until there; undo it in the test | undo it in the test between two steps, as in stages 7 and 8. The table is in "Stage 13" of `design.md` |
+| Areas that nobody needs (stage 13) | drop them as `DelMap` does; leave it to WS-14 | WS-14, as they have to be saved first. The trace drops `ar0110` itself |
+| Where the queues of an area are (stage 13) | make them again for each question; keep them in `Area` | in `Area`: whoever rests in a picture is decided by the queues of the last tick |
+| Who asks for spawns and lets actors rest (stage 13) | the tick; the picture | the picture, as in C++. `begin_picture` needs more services for it, and three files of tests change |
+| Rain after a new hour (stage 13, D999) | copy it; correct `start_weather`; correct its caller | the caller, so that the vectors of `start_weather` stay |
+| List of the differences for T625 (stage 13) | `proposal.md`; `blood/AGENTS.md`; a list in the test | `blood/AGENTS.md`, as the change is archived later. The rows that are only here are copied there first |
+| Differences without a run of C++ (stage 13, T625) | add runs for all; name them in the test | named in the test, with a reason and the file of the Blood test. Many cannot run without an end of the program or a random answer |
+| How T626 knows that a section is used (stage 13) | count the calls while the tests run; read the sources | read the sources, as tests run apart from each other |
 | Games other than the demo | need installs; tables only | the tables of `gemrb/unhardcoded` for all games. No game files are committed |
 
 - **Branch:** `blood/ws-11-world`, from `blood-migration`. It is pushed when the checks pass, as `migration/blood/README.md` says, and merged only after an explicit yes.
@@ -240,3 +251,5 @@ following under that preapproval. They were not asked one by one, so each lists 
 - **Numbers of stage 8:** requirements R310 to R315, scenarios T690 to T699, differences D930 to D935. R316 to R319 and D936 to D949 stay free for it. T585, T586, T604 to T606 and T625 keep their numbers.
 - **Numbers of stage 10:** it runs at the same time as stage 9, on a branch of its own. New numbers of stage 10 start at R302, T670 and D900, as `blood-migration` took R300 and R301 for removing the bridge at the same time.
 - **Numbers of stage 12:** requirements R320 to R325, scenarios T710 to T719, differences D960 to D998. R326 to R329 stay free for it. T616 to T620 and T625 keep their numbers, and D838 to D840 get their Blood tests here.
+- **Numbers of stage 13:** requirements R326 to R328, scenarios T720 to T725, differences D999 and D1000. R329 stays free. T561, T564, T593 and T625 to T629 keep their numbers. T625, T626 and T628 have a new wording: differences without a run of C++, the third file, and corrections that a trace undoes.
+- **Open, for the user:** should D910, D921 and D922, and D842 and D845 if the trace reaches them, also be corrected in C++? Only then do both engines give equal ticks without help from the test. The live comparison of WS-16 needs an answer. Six unsure points of C++ are at the end of "Stage 13" in `design.md`.
