@@ -224,3 +224,5 @@ The first build and vector run went on beside the planner, so the second table a
 
 2026-12-30 20:14 UTC stage 13: started on TomaszCi/ws-11-stg13 from a7664fc0d, mode auto. Build of the C++ engine and planning start
 2026-12-30 20:28 UTC stage 13: planned (planner done 20:28). Four slices (area, game, traces, checks), new numbers R326 to R328, T720 to T725, D999 and D1000, 2.13 split into 2.13.1 to 2.13.12. The orchestrator checked D999 and D1000 against C++. The C++ engine was built at 20:22
+2026-12-30 20:29 UTC stage 13: the vector tests ran before any change. Slice 1 area: tests start
+2026-12-30 21:27 UTC stage 13: slice 1 area: 10 new tests fail for the right reason, 4590 more lines in world.txt and 8 in known_differences_world.txt, none changed. D1000 shows in the run, D1001 is new. Tried on a throwaway version, which is deleted. blood_vectors was compiled five times. Implementation starts

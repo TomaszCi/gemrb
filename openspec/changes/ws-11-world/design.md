@@ -2018,7 +2018,18 @@ Every place that names stage 13 is here, and every `shortcut:` near the tick. A 
 | `regions in a tick in <game>` | bg2, iwd2, pst | own regions of all three kinds and a portal, switched off or not; members and others who stand in, beside and between them; `lastExit` and the flags for exits; in a dialog; a trap that starts again. 4 ticks each. A line has `InTrap`, the flags, the triggers and ticks of each region, the area of each actor, draws, events | T722 |
 | a known difference: `a trap in the area that somebody has left (D1000)` | bg2 | an exit and behind it in the list a trap around the place of arrival. The triggers of the trap after one tick | T625 |
 
-**Not in any vector.** The order of the parts within one tick beyond draws and events: a Blood test with the layer `Recorded` has it, from the lines above. `ActorSpottedByPlayer` with avatars of a real game.
+**What the test coder of 2.13.1 changed or found.**
+
+- D1000 shows in the run: `a` stands at 1745,1777 of ar0110, and the trap around that place in ar0100 gets the triggers `36`, `55`, `4c` and `87` for him, plays its sound and marks him (`region 9`, `IF_INTRAP`). If nobody leaves, or if the trap is before the exit in the list, there are none.
+- The files come from the folder `projectiles/ticks`, which adds the action 351 `PauseGame` and, in `resdata.ini`, the numbers of the beasts. The cases with a portal are a group of their own with the folder `pictures`, as only that one has `ef03tpr3.bam`.
+- ar0100 is a master area already, so the word is `:Master=0` or `1`. The words and steps are explained at the top of `WorldVectorsTick.h`. The steps `seen`, `resume`, `dialog` and `puts` have a line with nothing but the step, or the Blood test would not know them.
+- `Game::beasts` has no value in C++ until a saved game of PST is read (`Game.h:236`), so the vectors clear it. It is empty in a new `World`, and then `spot_beast` changes nothing. Whoever starts a game of PST has to give it 260 entries.
+- `Game::LeaveParty` selects `PCs[0]` of an empty party if the last member goes (`Game.cpp:354`), which reads behind the end of the list. No case does that. `leave_party` of Blood selects nobody then.
+- `delete_actor` also takes `IF_CLEANUP` away from a member who stays as an NPC, as `SetMap(nullptr)` does (`Actor.cpp:5117`).
+- The channel `ACTIONS` plays at the height 100, all others at 0. `fight_events_text` prints that now.
+- The test coder tried the tests against a version of `tick.blood` that is thrown away. All ten passed, also with `--guard`.
+
+**Not in any vector.** What happens to the selection when the last member is removed after his death. The order of the parts within one tick beyond draws and events: a Blood test with the layer `Recorded` has it, from the lines above. `ActorSpottedByPlayer` with avatars of a real game.
 
 #### Slice 2: game
 

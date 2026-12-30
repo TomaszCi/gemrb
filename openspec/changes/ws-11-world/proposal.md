@@ -170,7 +170,8 @@ A result that differs and is not on this list is a defect of the port.
 | D997 | a negative size of a tile in a PRO file makes the loops for fragments run until their numbers wrap around (`Projectile.cpp:1480`) | 0 or less is 64 |
 | D998 | sparks are removed if their area is updated twice within 33 ms (`Particles.cpp:247`, `Map.cpp:1101`) | they stay as they are until the time is over |
 | D999 | rain and snow end within moments after each new hour: if the roll says that it goes on raining, the mark for "asked in this hour" stays off, so C++ rolls again in each picture until the answer is no (`Game.cpp:1445`, `2387` to `2400`; to confirm in 2.13.3) | one roll in each hour, and what falls goes on if it says so |
-| D1000 | an actor that leaves an area through an exit still sets off the traps behind the exit in the list of the old area in the same tick, if its new place lies in one of them (`Map.cpp:584` to `592`; to confirm in 2.13.1) | whoever has left the area is skipped, as in the loop for the scripts (`Map.cpp:488`) |
+| D1000 | an actor that leaves an area through an exit still sets off the traps behind the exit in the list of the old area in the same tick, if its new place lies in one of them (`Map.cpp:584` to `592`; seen in the run) | whoever has left the area is skipped, as in the loop for the scripts (`Map.cpp:488`) |
+| D1001 | when the last member leaves the party, `LeaveParty` selects `PCs[0]` of the empty list and reads behind its end (`Game.cpp:354`; read, not run) | nobody is selected |
 
 ## Out of scope
 
