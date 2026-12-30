@@ -50,8 +50,8 @@ grow until WS-11 is merged, and gives each item a requirement or a reason why it
   with their master (`world/stats.blood`), permanent changes of a modal spell (`world/modal.blood`), and the
   effect of the glow of a weapon.
 - Two defects of the opcodes for bonus slots (`fx_bonus_wizard_spells`, `fx_bonus_priest_spells`) and
-  `RestoreSpells` (`FXOpcodes.cpp:7259`, see [WS-11](ws-11-world.md#open-points)) are described in [design.md](../../openspec/changes/ws-11-world/design.md). The
-  rule of [Known differences](02-test-parity.md#known-differences) decides how they are ported.
+  `RestoreSpells` (`FXOpcodes.cpp:7259`, see [WS-11](ws-11-world.md#open-points)) are described in [design.md](../../openspec/changes/ws-11-world/design.md). They
+  are fixed and noted, not copied (see [Known differences](02-test-parity.md#known-differences)).
 - `SrcMgr.*` (lists of strings in `.src` files, 112 lines) had no owner. Its first user is an opcode
   (`FXOpcodes.cpp:4530`), so it is ported here, next to the tables of `gemrb.formats`. WS-13 uses it for two
   actions (`Actions.cpp:1714`, `1732`).

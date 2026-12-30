@@ -32,5 +32,5 @@ grow until WS-11 is merged, and gives each item a requirement or a reason why it
 - From the code: names that are not UTF-8 need the encoding of the game (`world/actor_loader.blood`).
 - `Test_SaveGame` needs the files of BG1 and is skipped without them, in C++ too. So its Blood port has the tag
   `game`, and the round trip of the demo game is the test that always runs.
-- Saved games must stay equal byte for byte. A [known difference](02-test-parity.md#known-differences) that
-  changes what is written is **reachable**, whatever else is said about it, and the user decides which result is saved.
+- Saved games must stay equal byte for byte. If fixing a defect of C++ changes what is written, ask the user
+  first, as old saved games and the C++ engine have to read it. See [Known differences](02-test-parity.md#known-differences).

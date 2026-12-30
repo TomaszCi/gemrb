@@ -63,7 +63,8 @@ During phase B the C++ engine stays shippable.
 Upstream GemRB goes on while the port runs. The fork has no remote for it yet, and its `master` stops
 at the commit named in [README.md](README.md).
 
-- The C++ tree is frozen at that commit until the gate of WS-15a. No upstream change is merged before
+- The C++ tree is frozen at that commit until the gate of WS-15a, except for the fixes of
+  [Known differences](02-test-parity.md#known-differences). No upstream change is merged before
   it, as each one can change committed vectors.
 - When a workstream is planned, its planner reads what upstream changed in the files of that
   workstream (`git log <base>..upstream/master -- <files>`), and lists the fixes that matter in the
@@ -175,7 +176,7 @@ every later workstream uses them.
 | Second-class closures | GUI and engine callbacks become message enums |
 | Python GUI scripts (42k lines) must be rewritten | Run them unchanged on the Blood engine first, then port per game; keep a script-call trace as oracle |
 | Scripts call the engine while the engine calls them, but Blood allows one mutable owner of `Engine`. No C code calls Blood yet | Spike before WS-12 starts (see [WS-15](ws-15-gui-scripts.md#spike)) |
-| Actor/Effect/GameScript behavior is large and under-tested | Differential runs against the C++ engine with recorded inputs. A switch for trace runs gives the defects of C++ that a game can reach, see [Known differences](02-test-parity.md#known-differences) |
+| Actor/Effect/GameScript behavior is large and under-tested | Differential runs against the C++ engine with recorded inputs. Defects of C++ are fixed and noted, never copied, see [Known differences](02-test-parity.md#known-differences) |
 | Windows support in Blood is experimental, and there is no machine with macOS or Windows | Linux is the only target that is tested; see [WS-17](ws-17-platforms-release.md) |
 | The C++ reference is built with `-ffast-math`, and one vector file depends on link-time optimization | A pinned reference build, see [02-test-parity.md](02-test-parity.md#reference-build) |
 | Nobody has measured the speed of the whole engine in Blood | Targets and benchmarks, see [WS-16](ws-16-interface-core.md#performance-and-memory) |

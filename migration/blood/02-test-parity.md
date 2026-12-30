@@ -82,8 +82,8 @@ GameScript, Interface), use the C++ engine as the oracle:
 2. **Recorded inputs**: a scripted input file (mouse/key events + seed) for the
    demo game and for BG1 and BG2, whose files are on the machine.
 3. Run both engines with the same seed and inputs; the traces must be equal.
-   First divergence = bug report with tick number. Trace runs turn on
-   the switch for the results of C++: see [Known differences](#known-differences).
+   First divergence = bug report with tick number. A defect that
+   makes them differ is fixed in both engines: see [Known differences](#known-differences).
 4. Use `verify.compare` for pure functions (parsers, stat formulas) with random
    input: the Blood implementation must agree with vectors from the C++ code.
 
@@ -92,38 +92,29 @@ records its draws.
 
 ## Known differences
 
-The C++ tree is the reference until WS-17 deletes it, and both engines have to play the same game
-until then. A difference between them has a number (`D<n>`), a line that a run of the C++ code
-wrote, and a test. `blood/AGENTS.md` lists them. Each one belongs to one of two classes:
+**A defect of the C++ code is fixed in Blood and noted. It is never copied**, also not behind a switch or
+for a trace. The user decided this on 2026-12-30. It holds for each result that is plainly wrong: against
+the rules of the game, the comment in the code or the data. In doubt whether something is a defect or
+meant that way, port it as it is, note it under "Open points" of the workstream file, and ask the user.
 
-| Class | Meaning | Blood |
-|---|---|---|
-| **invalid** | C++ crashes, ends the program, never ends, or reads memory that is not its own, so its result is not defined. Or the input is one that no file of a game and no step of a game can make: a file that is cut off, a number outside of its table, a table that is missing | may differ: it gives an error or a defined value |
-| **reachable** | C++ gives a defined result, and files of a game with the steps of a player or of a script can lead there | gives the correct result, as WS-11 decided. In trace runs only, a switch gives the result of C++ |
+The note is a number (`D<n>`) in the list of `blood/AGENTS.md`, with what C++ does and what Blood does, a
+line that a run of the C++ code wrote, if C++ can run it without undefined behavior, and a test of the
+correct result. It is also a draft of a report for upstream (see [Upstream](01-strategy.md#upstream)).
 
-A corrected rule that a fight or a script reaches changes the state and the order of the random draws.
-From its first use on, a trace of a whole game differs in every line. Unit tests can undo one difference
-in one place, a trace of a game cannot. So the rules of `gemrb.world` get one switch, `cpp_compat`:
+A fixed rule that a fight or a script reaches changes the state and the order of the random draws, so from its
+first use on a trace of a whole game differs from C++ in every line. For such a defect the reference gets the
+same fix: a commit of its own in the C++ code, which the user approves, with its vectors regenerated. Then both
+engines agree again. A defect that no trace reaches, such as a crash on a damaged file, needs no change
+in C++.
 
-- It is off in the game that players get. Only trace runs turn it on.
-- Each **reachable** difference has a test with the switch off (the correct result) and one with it on
-  (the result of C++).
-- A trace does not cover the corrected results. Those tests are the only check of them, so none is left out.
+Tasks, after stage 12 of WS-11 is merged (they change files outside of this folder):
 
-The alternative for a single difference is to fix the defect in the C++ code, in a commit of its own that
-the user approves, and to regenerate its vectors. Then both engines agree and need no switch. In both
-cases the defect is a report for upstream (see [Upstream](01-strategy.md#upstream)).
-
-In doubt, a difference is **reachable**. The class is written next to its number.
-
-Tasks, after stage 12 of WS-11 is merged and before the first trace with effects (WS-12). They change files
-outside of this folder:
-
-1. Give each difference its class, in `blood/AGENTS.md` and in the proposals that list them
+1. Mark in the list which differences a game can reach
    (`git grep -ohE '\bD[0-9]+\b' -- blood/AGENTS.md openspec | sort -u` gives the numbers).
-2. Add the switch, and put each **reachable** difference behind it, tests first. The helpers of tests that
-   undo a difference go away with them.
-3. From WS-12 on, a new **reachable** difference comes with the switch and both tests.
+2. Search for defects that were copied, and fix them, tests first: `git grep -n 'defect of C++' -- blood`, the
+   decisions in the proposals that keep an odd behavior of C++, and the short rest in
+   [WS-11](ws-11-world.md#open-points).
+3. Before the first trace with effects (WS-12), fix the reachable ones in the C++ code as well.
 
 ## Reference build
 
