@@ -7,7 +7,7 @@ Blood is pre-alpha: read `blood guide` and `blood guide std` instead of guessing
 
 | Command | Runs | Use it |
 |---|---|---|
-| `blood/check.sh` | the Blood checks | after every edit |
+| `blood/check.sh` | the Blood checks | before a commit that is not part of a stage, see [stage.md](../migration/blood/stage.md) |
 | `blood/check.sh full` | and the C++ build with its tests, the vectors and the traces | if the change touches C++, at the end of a round, and before the branch is pushed |
 
 Steps that do not need each other run at the same time. The tests are one run that uses all cores: `blood test` runs at the same time share their workers. Logs are in `build/blood-check/logs/`.

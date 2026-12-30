@@ -51,3 +51,11 @@ here, headless, null audio). Then differential traces on demo areas.
   - **Needed:** a decision on the order of books and levels, a D number, a run in `known_differences_world.txt`, a requirement with a scenario, and tests before the code.
     The opcode RestoreSpells (`FXOpcodes.cpp:7259`, WS-12) has the same defect if its type is neither 0 (mage) nor 1 (cleric).
   - **Found in:** `.e2e-first/ws-11-world/review-stage10-books-1.md`, finding 11.
+- **Left over from stage 12.** To be done later, as a task of its own (decided on 2026-12-30). The numbers are those of
+  `.e2e-first/ws-11-world/review-stage12-2.md`.
+  - Finding 1: a projectile jumps ahead after a pause, a dialog or a fade (D986 is only a part of it).
+  - Findings 2 and 3, mistakes of Blood: an inner animation that is over ends the outer one, and flames of speed 0 crawl.
+  - Points 15 to 17, defects of C++ that are copied: an overlay with a picture of its own stays, an attack has no hit if
+    the ninth frame is skipped, and a healing spell that fails counts as healing on a rest.
+  - Findings 5 and 6: tests for D994, D989 and D991, where 11 wrong versions survived. Before WS-12, as D994 changes the
+    random draws.

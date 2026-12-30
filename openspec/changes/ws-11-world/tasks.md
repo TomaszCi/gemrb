@@ -1,5 +1,5 @@
 Each stage has a test coder, then an implementation coder. It ends with green Blood tests (`blood check`, `blood lint`, `blood test --guard`) and a commit.
-Read `.e2e-first/ws-11-world/next-stage.md` before a stage starts: slices, C++ vectors first, and what to do once before that.
+Before a stage starts, read `migration/blood/stage.md` (how a stage runs) and `.e2e-first/ws-11-world/next-stage.md` (what this one needs).
 The files of each stage are in `design.md`. Which stages may run at the same time is in the table there.
 
 ## 1. Vectors of the C++ code

@@ -48,6 +48,17 @@ You are the orchestrator. One agent that writes or runs commands at a time. Agen
 the planner beside the build, and the reviewer of round 1 on finished slices while the last one is written.
 One exception: while the guarded run of a slice goes on in a copy of the repository, the test coder of the next slice
 may read and write, but builds and tests nothing until that run has ended.
+
+From WS-12 on, two agents may write at the same time (the user allowed it on 2026-12-30): the test coder of the next
+slice works in a second checkout, `git worktree add -b <branch>-next ../<ws>-next`, while the implementation coder
+finishes the current slice in the first.
+- Both checkouts are in the one container. Every build and test run of both, also the guarded one, goes through
+  `flock /tmp/gemrb-run.lock <command>`, so that only one runs at a time.
+- When the slice is done, the orchestrator commits it, merges the `-next` branch into the branch of the stage, runs
+  the affected tests once and removes the second checkout. The next implementation coder starts after that.
+- If a merge has conflicts in anything but stubs, go back to one checkout for the rest of the stage and say so in
+  the last message. Write the minutes that it saved or cost into `log.md`.
+
 Each task gets a new agent. Resume one only for the rest of its own task. A report that says a command still runs
 in the background is not a handover: wait for the next one.
 
@@ -60,12 +71,19 @@ need to read. One table of all that waits for stage `N` (`next-stage.md`, and "s
 `migration/blood`): each entry is done in a slice, or has a reason and who does it. Takes the next free R, T and D
 numbers after a grep. Splits the task in `tasks.md`.
 
+The planner also lists the defects in the C++ lines of each slice, before any test exists: each plainly wrong result
+with a D number and what Blood shall do, each unsure one as an open point. Signs are a comment that says something
+else than the code, a value that wraps, arguments in the wrong order, a reference where a copy is meant, a comparison
+that is never true, and state that is left for the next call. In stage 12 of WS-11 this came after the review and
+took 2 h 17 min.
+
 Then for each slice: test coder, implementation coder, next slice.
 
 **Test coder.**
 1. Generator first. Before the first compilation: fixed seeds for all random draws, the cases of the known
    differences, and a syntax check. One compilation of `blood_vectors` for the slice; a second one needs a reason in
-   the report. Run the sections with `only.py`.
+   the report. Run the sections with `only.py`. A defect that is found while writing goes to the orchestrator at once,
+   and the test asks for the corrected result from the start.
 2. Blood tests from that output. Values that are read from C++ and not run are marked.
 3. Try the tests on a throwaway port in a copy outside the repository, correct helpers and setups, delete the copy.
    The port is not handed over.
@@ -75,7 +93,8 @@ Tries no wrong versions: the reviewer does.
 
 **Implementation coder.** Ports from C++, except for the defects (Oracle). Changes no test, helper, vector or generator, not even in a copy: a test
 that looks wrong is reported with the C++ line, and the work goes on with the other failures. The orchestrator checks
-the claim against C++ and gives it to a new test coder. Ends when the affected tests pass.
+the claim against C++ and gives it to a new test coder. Writes no
+comment that an odd result is C++: it reports the line. Ends when the affected tests pass.
 
 **Reviewers.** Two rounds after the last slice unless the prompt gives another number, each with a new reviewer,
 written to `.e2e-first/<ws>/review-stage<N>-<round>.md`.
@@ -84,8 +103,12 @@ written to `.e2e-first/<ws>/review-stage<N>-<round>.md`.
 - Wrong versions only with `blood/e2e/mutants.py`, in one list, started in the background while the reviewer reads.
   At most 40 in round 1 and 15 in round 2. One for each rule whose mistake a player would notice or that changes
   the random draws. The report names the rules that were not tried.
-- After each round: a new test coder (tests fail first if they show a defect), a new implementation coder, then only
-  the survivors, once. After the last round the orchestrator checks the corrections against C++.
+- After round 1: a new test coder (tests fail first if they show a defect), a new implementation coder, then only
+  the survivors, once. The orchestrator checks the corrections against C++. Try each correction with the value 0, with
+  a nested case and through the caller that the game uses.
+- Round 2 reads while the gate runs. Its wrong versions run after the gate. Only **high** findings are corrected, and
+  then the full gate runs again. All others, and the wrong versions that survived, become rows under "Open points" of
+  the plan file of the workstream and one open task in `tasks.md`.
 
 ## Commands
 
@@ -94,6 +117,8 @@ The machine has 8 threads and 14 GB. One build or test run at a time, never a bu
 - `export BLOOD_JOBS=$(nproc)` before every `blood test`.
 - One `blood test` call with all affected files, without `--guard`. Never a loop with one file for each call. More
   than 8 files: the whole package once (`blood/world` takes 4 min).
+- Before a helper or the name of a step changes, `git grep` it in `blood/e2e/*.h` and in all `*_tests.blood`. Run the
+  tests of a new helper that copies a world once with `--guard`, as it can be 100 times as slow there.
 - Collect all failures of a run before the next run. No `blood/check.sh` while working.
 - With `--guard`: once at the end of a slice, by the orchestrator, in a copy of the repository outside of it, from the
   root of the copy (9 min). If it fails, a new implementation coder corrects it before the next slice gets code. Again
@@ -111,8 +136,12 @@ After each slice whose guarded run passed, after each review round and at the en
 
 ## End
 
-1. Gate: finish the C++ build alone, then `blood/check.sh full` once. Repeat only the step that failed, and the full
-   gate once more if code changed.
+1. After the last slice, before the wrong versions of round 1, run `vectors_e2e.py` once on everything. Single
+   sections do not show a wrong order or a step name that two sections use. Again after the corrections if a generator
+   changed.
+   Gate, after the corrections of round 1: finish the C++ build alone, then `blood/check.sh full` once. After a failure
+   repeat that step and the ones after it. The full gate runs again only if a `.blood` file, C++ code of the engine or a
+   committed vector changed.
 2. Tick the tasks. Add to `.e2e-first/<ws>/log.md` a line with the UTC time at the start and end of each phase, and
    at the end a table of the times.
 3. Replace `next-stage.md` with what stage `N+1` needs: what waits for it, and what this stage took per phase. A
