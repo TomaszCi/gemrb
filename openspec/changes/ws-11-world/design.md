@@ -2183,6 +2183,9 @@ Areas do not go before WS-14, so the orders use the two areas of the demo only.
 6. `ExitSpawn` runs in each tick for an area that stays loaded beside the current one, and `DelMap` skips the area behind one that goes. Both are for WS-14.
 7. The two overrides of a helpless state count in different ways: either one is enough in `Map.cpp:505` and `FXOpcodes.cpp:2454`, `Actor.cpp:840` and `4031` ask for both.
 8. An enemy that comes into view beside another one is marked as noticed without a pause (`Map.cpp:1686`), so it causes none later, until it is out of sight.
+9. `StartRainOrSnow` overwrites the bits of the weather before it asks for `WB_INCREASESTORM` (`Game.cpp:2402` to `2404`), so the near thunder of "already raining" only comes if the caller gives this bit, and no caller does.
+10. `DrawMap` lets the actors of the last tick rest, also one who has gone to another area since. His place is then looked up in the wrong area (`Map.cpp:1026`). It changes only `IF_TRIGGER_AP` and `IF_IDLE`.
+11. Blood only: `update_particles` says "drawn" also if it is too early for a step (D998), so with pictures less than 33 ms apart `WB_INCREASE_STORM` can go one picture earlier than in C++.
 
 **What is not tested, and why:** the texts of the log; the pixels, the main loop and the options of the window, which are WS-16; the order of more than 16 actors with the same `y`, which C++ does not fix; threads of the path finder, which are not ported.
 
