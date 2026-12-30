@@ -2163,6 +2163,8 @@ Areas do not go before WS-14, so the orders use the two areas of the demo only.
 4. A master area that is loaded during a tick moves the list, so the area that loaded it runs twice in this tick (`Game.cpp:1616`).
 5. Without any member the death window opens in each tick, as `EveryoneDead` asks for members before it asks for the mode, although the comment says "don't check it any more" (`Game.cpp:1661`). The window pauses the game, so a player sees it once.
 6. `ExitSpawn` runs in each tick for an area that stays loaded beside the current one, and `DelMap` skips the area behind one that goes. Both are for WS-14.
+7. The two overrides of a helpless state count in different ways: either one is enough in `Map.cpp:505` and `FXOpcodes.cpp:2454`, `Actor.cpp:840` and `4031` ask for both.
+8. An enemy that comes into view beside another one is marked as noticed without a pause (`Map.cpp:1686`), so it causes none later, until it is out of sight.
 
 **What is not tested, and why:** the texts of the log; the pixels, the main loop and the options of the window, which are WS-16; the order of more than 16 actors with the same `y`, which C++ does not fix; threads of the path finder, which are not ported.
 

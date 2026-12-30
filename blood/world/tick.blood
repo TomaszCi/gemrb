@@ -5,8 +5,188 @@
 /// One tick: who runs in an area, in which order, and what its regions do to them.
 namespace gemrb.world
 
+/// How far the count of `is_check_due` has to be ahead.
+const CHECK_INTERVAL: u32 = 3
+
 /// Map::UpdateScripts. `now` is in ms.
-fn World.update_area(mut _world: World, _id: AreaId, _now: u64) needs { std.Log, gemrb.res.Resources, Effects, GuiRules, Creatures, Scripts } {}
+fn World.update_area(mut world: World, id: AreaId, now: u64) needs { std.Log, gemrb.res.Resources, Effects, GuiRules, Creatures, Scripts } {
+    let .Some(before) = world.area(id) else { return }
+    let has_members = false
+    for actor in before.actors { if world.actor(actor) is .Some(a) { if a.party_slot != 0 { has_members = true } } }
+    world.update_queues(id)
+    let .Some(area) = world.area(id) else { return }
+    if !has_members && (!area.master || area.actors.is_empty()) { return }
+    if has_members { world.update_scriptable(.Area(id)) } else { world.process_actions(.Area(id)) }
+    // also if the script did it just now
+    if world.control.dialog_flags & DF_FREEZE_SCRIPTS != 0 { return }
+
+    if !world.is_time_stopped() { world.game.time_stopper = 0 }
+    let tick = world.game.core.ticks
+    for actor in world.queue_of(id) { if world.is_in_area(actor, id) { world.run_actor(actor, now, tick) } }
+    let .Some(map) = world.area(id) else { return }
+    let bodies = map.display_queue.clone()
+    let doors = [door.core.id for door in map.doors]
+    let containers = [container.core.id for container in map.containers]
+    for body in bodies { if world.actor(body).is_some() { Effects.clean_up(mut world, body) } }
+    for door in doors { world.update_scriptable(.Door(DoorId { area: id, id: door })) }
+    for container in containers { world.update_scriptable(.Container(ContainerId { area: id, id: container })) }
+    world.show_portals(id)
+    world.update_regions(id)
+    world.update_spawns(id)
+    world.update_queues(id)
+}
+
+priv fn World.queue_of(world: World, area: AreaId) -> Vec<ActorId> { if world.area(area) is .Some(map) { map.run_queue.clone() } else { [] } }
+
+priv fn World.is_in_area(world: World, id: ActorId, area: AreaId) -> bool { if world.actor(id) is .Some(actor) { actor.core.area == .Some(area) } else { false } }
+
+/// The turn of one actor.
+priv fn World.run_actor(mut world: World, id: ActorId, now: u64, tick: u32) needs { std.Log, gemrb.res.Resources, Effects, Scripts } {
+    if world.is_time_stopped_for(id) { return }
+    // before the check below, or nobody who is held could ever move again
+    Effects.clean_up(mut world, id)
+    if world.game.state_override_flag == 0 && world.game.state_override_time == 0 {
+        let .Some(actor) = world.actor(id) else { return }
+        // the kegs of IWD2 are helpless in their files
+        let is_keg = world.rules.has(gemrb.ie.GFFlags.RULES_3ED) && actor.stat(gemrb.ie.IE_RACE) == KEG
+        if actor.stat(gemrb.ie.IE_STATE_ID) & gemrb.ie.STATE_HELPLESS != 0 && !is_keg {
+            let _ = world.modify_actor(id) { mut a => a.core.flags &= ~IF_JUSTDIED }
+            return
+        }
+    }
+    world.update_scriptable(.Actor(id))
+    world.update_actor(id, now)
+    world.set_speed(id)
+    world.advance_actor(id, tick)
+}
 
 /// GenerateQueues and SortQueues: who runs and who is only shown. Those who are gone for good leave the area.
-fn World.update_queues(mut _world: World, _area: AreaId) needs { std.Log, gemrb.res.Resources, Effects, GuiRules } {}
+fn World.update_queues(mut world: World, area: AreaId) needs { std.Log, gemrb.res.Resources, Effects, GuiRules } {
+    let .Some(index) = world.find_area(area) else { return }
+    let time = world.game.time
+    let pauses = !world.areas[index].hostiles_visible
+    let sees_hostiles = false
+    let running: Vec<(i32, ActorId)> = []
+    let shown: Vec<(i32, ActorId)> = []
+    let actors = world.areas[index].actors.clone()
+    actors.reverse()
+    for id in actors {
+        if world.check_on_death(id) {
+            world.delete_actor(id)
+            continue
+        }
+        let .Some(actor) = world.actor(id) else { continue }
+        let (flags, stance, y) = (actor.core.flags, actor.motion.stance, actor.core.position.y)
+        let is_active = flags & IF_ACTIVE != 0
+        let is_scheduled = is_hour_of(actor.schedule, time)
+        let is_visible = world.areas[index].is_visible(actor.core.position)
+        let is_noticed = is_visible && actor.stat(gemrb.ie.IE_AVATARREMOVAL) == 0
+        let is_body = if is_active { stance == LYING && flags & IF_IDLE != 0 } else { stance == LYING || stance == DYING }
+        // the check counts, so it comes last
+        let wakes_up = !is_active && !is_body && is_scheduled && (is_visible || world.is_check_due(id))
+        if wakes_up {
+            let _ = world.modify_actor(id) { mut a => a.core.flags = (a.core.flags | IF_ACTIVE) & ~IF_IDLE }
+            if is_noticed { world.spot_beast(id) }
+        }
+        if is_noticed && (is_active || wakes_up) && world.notice_enemy(id, pauses) { sees_hostiles = true }
+        if is_body { shown.push((y, id)) } else if is_scheduled && (is_active || wakes_up) { running.push((y, id)) }
+    }
+    world.areas[index].hostiles_visible = sees_hostiles
+    world.areas[index].run_queue = in_order(move running)
+    world.areas[index].display_queue = in_order(move shown)
+}
+
+/// The lowest y first, and those with the same one in the order of the area. They come from its last actor to the first.
+priv fn in_order(move queue: Vec<(i32, ActorId)>) -> Vec<ActorId> {
+    queue.reverse()
+    queue.sort_by { a, b => a.0.cmp(b.0) }
+    [entry.1 for entry in queue]
+}
+
+/// ForceScriptCheck: those whom nobody sees run from time to time too.
+@overflow(wrap)
+priv fn World.is_check_due(mut world: World, id: ActorId) -> bool {
+    let is_due = false
+    let _ = world.modify_actor(id) { mut a =>
+        if a.timers.last_script_check == 0 { a.timers.last_script_check = a.core.ticks }
+        a.timers.last_script_check += 1
+        is_due = a.timers.last_script_check - a.core.ticks >= CHECK_INTERVAL
+        if is_due { a.timers.last_script_check = a.core.ticks }
+    }
+    is_due
+}
+
+/// HandleAutopauseForVisible: true for an enemy. IF_TRIGGER_AP keeps it from pausing the game again.
+priv fn World.notice_enemy(mut world: World, id: ActorId, pauses: bool) -> bool needs { std.Log, gemrb.res.Resources } {
+    let .Some(actor) = world.actor(id) else { return false }
+    let flags = actor.core.flags
+    if actor.stat(gemrb.ie.IE_EA) <= gemrb.ie.EA_EVILCUTOFF || flags & IF_STOPATTACK != 0 { return false }
+    if world.rules.has(gemrb.ie.GFFlags.RULES_3ED) && actor.stat(gemrb.ie.IE_MC_FLAGS) & gemrb.ie.MC_ENABLED != 0 { return false }
+    if pauses && flags & IF_TRIGGER_AP == 0 { world.auto_pause(id, AP_ENEMY) }
+    let _ = world.modify_actor(id) { mut a => a.core.flags |= IF_TRIGGER_AP }
+    true
+}
+
+/// ActorSpottedByPlayer: the bestiary of PST knows it from now on.
+priv fn World.spot_beast(mut world: World, id: ActorId) {
+    if !world.rules.has(gemrb.ie.GFFlags.HAS_BEASTS_INI) { return }
+    let .Some(actor) = world.actor(id) else { return }
+    let animation = actor.base[gemrb.ie.IE_ANIMATION_ID.to_u64()]
+    let row = if world.rules.has(gemrb.ie.GFFlags.ONE_BYTE_ANIMID) { animation & 0xff } else { animation }
+    let .Some(avatar) = world.rules.avatars.get_view(row.to_u64()) else { return }
+    let beast = avatar.bestiary
+    if beast >= 0 && beast.to_u64() < world.game.beasts.len() { world.game.beasts[beast.to_u64()] = 1 }
+}
+
+/// DeleteActor: a member of the party stays in the game as an NPC.
+priv fn World.delete_actor(mut world: World, id: ActorId) needs { std.Log, gemrb.res.Resources, Effects, GuiRules } {
+    world.stop(.Actor(id))
+    let _ = world.leave_party(id)
+    if !world.game.npcs.contains(id) {
+        let _ = world.remove_actor(id)
+        return
+    }
+    world.move_actor(id, .None) ?? ()
+    let _ = world.modify_actor(id) { mut a => a.core.flags &= ~IF_CLEANUP }
+}
+
+/// By index, as an exit can load another area.
+priv fn World.update_regions(mut world: World, area: AreaId) needs { std.Log, gemrb.res.Resources, Effects, GuiRules, Creatures, Scripts } {
+    let queue = world.queue_of(area)
+    let index: u64 = 0
+    loop {
+        let .Some(map) = world.area(area) else { return }
+        let .Some(entry) = map.regions.get_view(index) else { return }
+        index += 1
+        let id = RegionId { area, id: entry.core.id }
+        let (kind, sound, place) = (entry.kind, entry.trap.sound, entry.trap.launch)
+        if entry.flags & TRAP_DEACTIVATED != 0 && kind != .Travel { continue }
+        let is_entered = false
+        for actor in queue {
+            // an exit before this region may have taken the actor away
+            if kind == .Info || !world.is_in_area(actor, area) { continue }
+            if kind == .Travel {
+                world.try_exit(id, actor)
+            } else if world.enter_region(id, actor) {
+                is_entered = true
+                let _ = world.modify_actor(actor) { mut a =>
+                    a.in_trap = index.to_u32()
+                    a.core.flags |= IF_INTRAP
+                }
+            }
+        }
+        if is_entered && !sound.is_empty() { world.report(.Sound(Sound { name: sound, preset: .Spatial, channel: "ACTIONS", place: .Some(place) })) }
+        world.update_scriptable(.Region(id))
+    }
+}
+
+/// Only for those who are on the way to this exit (CannotPassEntrance).
+priv fn World.try_exit(mut world: World, exit: RegionId, id: ActorId) needs { std.Log, gemrb.res.Resources, Effects, GuiRules, Creatures, Scripts } {
+    let .Some(actor) = world.actor(id) else { return }
+    if actor.last_exit != exit.id || actor.core.flags & (IF_PST_WMAPPING | IF_USEEXIT) != IF_USEEXIT { return }
+    if world.control.dialog_flags & DF_IN_DIALOG != 0 {
+        world.report(.Message(Message { text: .Constant(gemrb.ie.HCStrings.DialogNoAreaMove), color: world.rules.colors.get("WHITE"), speaker: .Some(.Actor(id)) }))
+        return
+    }
+    if world.enter_region(exit, id) { world.use_exit(exit, id) }
+}
