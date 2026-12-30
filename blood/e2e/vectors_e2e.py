@@ -16,6 +16,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from itertools import zip_longest
 
 from core_tests import engine_folder
 
@@ -80,8 +81,13 @@ class VectorsTest(unittest.TestCase):
 	def compare(self, fresh, committed):
 		self.assertTrue(fresh)
 		self.assertEqual(sorted(fresh), sorted(committed))
+		# names each file that differs, not only the first one
 		for name, content in fresh.items():
-			self.assertEqual(content, committed[name], name)
+			with self.subTest(name):
+				lines = zip_longest(content.split(b"\n"), committed[name].split(b"\n"))
+				for number, (new, old) in enumerate(lines, 1):
+					if new != old:
+						self.fail(f"line {number}: {str(new)[:200]} is not {str(old)[:200]}")
 
 	def test_T59_vectors_are_current(self):
 		self.compare(self.fresh, read(VECTORS))

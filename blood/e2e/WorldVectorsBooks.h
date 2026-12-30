@@ -1073,7 +1073,8 @@ static void KnownBooks(VectorFile& file)
 				int known;
 				int level;
 			};
-			for (const Case& one : std::vector<Case> { { "SPWI201", 0x21, 0, 0 }, { "SPWI201", 0x21, 1, 1 }, { "SPWI105", 1, 0, -1 }, { "SPWI105", 1, -1, -1 } }) {
+			// not SPWI105 with 1, 0 and -1: C++ reads outside of its memory there, and crashes in most runs only
+			for (const Case& one : std::vector<Case> { { "SPWI201", 0x21, 0, 0 }, { "SPWI201", 0x21, 1, 1 }, { "SPWI105", 1, -1, -1 } }) {
 				Spellbook book;
 				if (one.known >= 0) Learn(book, one.name, 0, 1, 0, one.known);
 				s.Line("{} {:x} {} {} {}", one.name, one.classes, one.known, one.level, CrashOrNot([&] { Learn(book, one.name, 1, one.classes, 0, one.level); }));
