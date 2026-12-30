@@ -218,3 +218,117 @@ fn is_equipped_in(e: gemrb.formats.Effect, slot: Option<i32>) -> bool { is_equip
 pub fn EffectList.remove_equipping(mut list: EffectList, slot: Option<i32>) -> bool {
     list.expire { e => is_equipped_in(e, slot) }
 }
+
+/// What the protection of a target does with effects.
+@derive(Copy, Eq, Show)
+pub enum Immunity { Resisted, Hit, Bounced }
+
+/// SF_HOSTILE
+const FROM_HOSTILE_SPELL: u32 = 0x400
+
+/// FX_NO_RESIST_BYPASS_BOUNCE
+const CANNOT_BOUNCE: u32 = 4
+
+/// MagicAttack, a secondary type: these spells pierce most defences, as they have to end them.
+const MAGIC_ATTACK: u32 = 4
+
+// BNC_*, the bits of IE_BOUNCE
+const BOUNCE_PROJECTILE: u32 = 1
+const BOUNCE_LEVEL: u32 = 4
+const BOUNCE_SCHOOL: u32 = 8
+const BOUNCE_SECONDARY_TYPE: u32 = 0x10
+const BOUNCE_SPELL: u32 = 0x20
+const BOUNCE_LEVEL_DEC: u32 = 0x400
+const BOUNCE_SCHOOL_DEC: u32 = 0x800
+const BOUNCE_SECONDARY_TYPE_DEC: u32 = 0x1000
+const BOUNCE_SPELL_DEC: u32 = 0x2000
+
+/// HasHostileEffects
+pub fn EffectList.has_hostile(list: EffectList) -> bool { list.find { e => e.source_flags & FROM_HOSTILE_SPELL != 0 }.is_some() }
+
+/// CheckImmunity: only the first effect counts.
+pub fn World.check_immunity(mut world: World, effects: EffectList, target: ActorId) -> Immunity {
+    let .Some(actor) = world.actor(target) else { return .Hit }
+    let .Some(first) = effects.effects.get_view(0) else { return .Resisted }
+    if actor.immune_projectiles.get_cloned(first.effect.projectile.to_u64()) ?? false { return .Resisted }
+    let bounces = actor.stat(gemrb.ie.IE_BOUNCE)
+    // the list is out of the actor while its counters go down
+    let list = EffectList {}
+    let _ = world.modify_actor(target) { mut a => list = std.mem.replace(mut a.effects, EffectList {}) }
+    let answer = list.protect(world.rules, first.effect, first.caster == target.id, bounces)
+    let _ = world.modify_actor(target) { mut a =>
+        a.effects = std.mem.replace(mut list, EffectList {})
+        let overlays = a.modified[gemrb.ie.IE_SANCTUARY.to_u64()]
+        if answer == .Bounced && overlays & (1u32 << gemrb.ie.OV_BOUNCE) != 0 { a.modified[gemrb.ie.IE_SANCTUARY.to_u64()] = overlays | 1u32 << gemrb.ie.OV_BOUNCE2 }
+    }
+    answer
+}
+
+/// check_type: what these effects of an actor do with that one, and the counters of some of them go down. `is_own`: the actor has cast it.
+priv fn EffectList.protect(mut list: EffectList, rules: Rules, fx: gemrb.formats.Effect, is_own: bool, bounces: u32) -> Immunity {
+    let has_name = !fx.source_name.is_empty()
+    let has_level = fx.power != 0 && !is_own
+    let has_school = fx.primary_type != 0 && !is_own && fx.secondary_type != MAGIC_ATTACK
+    let has_type = fx.secondary_type != 0 && !is_own
+    let pierces = fx.secondary_type == MAGIC_ATTACK
+
+    if has_level && list.find_parameters(rules.effect_number("Protection:SpellLevel"), fx.power, 0).is_some() { return .Resisted }
+    if has_name {
+        if list.find_resource(rules.effect_number("Protection:Spell"), fx.source_name).is_some() { return .Resisted }
+        if list.find_resource(rules.effect_number("Protection:Spell2"), fx.source_name).is_some() { return .Resisted }
+    }
+    if list.find_parameter2(rules.effect_number("Protection:Projectile"), fx.projectile).is_some() { return .Resisted }
+    if has_school && list.find_parameter2(rules.effect_number("Protection:School"), fx.primary_type).is_some() { return .Resisted }
+    if has_type && list.find_parameter2(rules.effect_number("Protection:SecondaryType"), fx.secondary_type).is_some() { return .Resisted }
+
+    // those that count
+    let is_trapped = has_level && fx.resistance != CANNOT_BOUNCE && !pierces
+    if is_trapped {
+        let opcode = rules.effect_number("Protection:SpellLevelDec")
+        if list.find_parameter2(opcode, fx.power).is_some() && list.lower_parameter1(opcode, fx.power) { return .Resisted }
+    }
+    if has_name && list.count_down(list.find_resource(rules.effect_number("Protection:SpellDec"), fx.source_name)) { return .Resisted }
+    if has_school && list.count_down(list.find_parameter2(rules.effect_number("Protection:SchoolDec"), fx.primary_type)) { return .Resisted }
+    if has_type && list.count_down(list.find_parameter2(rules.effect_number("Protection:SecondaryTypeDec"), fx.secondary_type)) { return .Resisted }
+    if is_trapped {
+        let opcode = rules.effect_number("SpellTrap")
+        if list.find_parameters(opcode, 0, fx.power) is .Some(i) {
+            // the levels that it has taken
+            list.effects[i].effect.parameter3 = list.effects[i].effect.parameter3.wrapping_add(fx.power)
+            if list.lower_parameter1(opcode, fx.power) { return .Resisted }
+        }
+    }
+
+    if fx.resistance == CANNOT_BOUNCE || is_own { return .Hit }
+    if has_level && bounces & BOUNCE_LEVEL != 0 && list.find_parameters(rules.effect_number("Bounce:SpellLevel"), 0, fx.power).is_some() { return .Bounced }
+    if bounces & BOUNCE_PROJECTILE != 0 && list.find_parameter2(rules.effect_number("Bounce:Projectile"), fx.projectile).is_some() { return .Bounced }
+    if has_name && bounces & BOUNCE_SPELL != 0 && list.find_resource(rules.effect_number("Bounce:Spell"), fx.source_name).is_some() { return .Bounced }
+    if has_school && bounces & BOUNCE_SCHOOL != 0 && list.find_parameter2(rules.effect_number("Bounce:School"), fx.primary_type).is_some() { return .Bounced }
+    if has_type && bounces & BOUNCE_SECONDARY_TYPE != 0 && list.find_parameter2(rules.effect_number("Bounce:SecondaryType"), fx.secondary_type).is_some() {
+        return .Bounced
+    }
+    if has_level && bounces & BOUNCE_LEVEL_DEC != 0 && !pierces {
+        let opcode = rules.effect_number("Bounce:SpellLevelDec")
+        if list.find_parameters(opcode, 0, fx.power).is_some() && list.lower_parameter1(opcode, fx.power) { return .Bounced }
+    }
+    // C++ looks for the resource of the effect (D971)
+    if has_name && bounces & BOUNCE_SPELL_DEC != 0 && list.count_down(list.find_resource(rules.effect_number("Bounce:SpellDec"), fx.source_name)) { return .Bounced }
+    if has_school && bounces & BOUNCE_SCHOOL_DEC != 0 && list.count_down(list.find_parameter2(rules.effect_number("Bounce:SchoolDec"), fx.primary_type)) {
+        return .Bounced
+    }
+    if has_type && bounces & BOUNCE_SECONDARY_TYPE_DEC != 0 {
+        if list.count_down(list.find_parameter2(rules.effect_number("Bounce:SecondaryTypeDec"), fx.secondary_type)) { return .Bounced }
+    }
+    .Hit
+}
+
+/// The number of an effect, or one that no effect has.
+priv fn Rules.effect_number(rules: Rules, name: str) -> u32 { rules.opcode(name) ?? std.u32.MAX }
+
+/// DecreaseEffect: false if there is none, or if its counter is at 0.
+priv fn EffectList.count_down(mut list: EffectList, place: Option<u64>) -> bool {
+    let .Some(i) = place else { return false }
+    if list.effects[i].effect.parameter1 == 0 { return false }
+    list.effects[i].effect.parameter1 -= 1
+    true
+}

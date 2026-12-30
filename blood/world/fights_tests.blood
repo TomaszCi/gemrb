@@ -12,21 +12,21 @@ layer Struck: Effects, GuiRules, Notes {
     let notes: std.sync.Mutex<Vec<(u64, str, Option<ActorId>)>> = std.sync.Mutex.new([])
     fn apply_all(mut _world: World, _actor: ActorId) {}
     fn apply(mut world: World, effects: EffectList, target: ActorId, caster: Option<ScriptableRef>, _at: gemrb.geom.Point) {
-        let by = if caster is .Some(who) { if world.core(who) is .Some(core) { id_text(core.id) } else { "gone" } } else { "-" }
+        let by = if caster is .Some(who) { caster_text(world, who) } else { "-" }
         for one in effects.effects {
             let text = effects_text(EffectList { effects: [one.clone()] })
             notes.with { mut n => n.push((world.events.len(), "effect on ${id_text(target.id)} by $by $text", .Some(target))) }
         }
     }
     fn clean_up(mut _world: World, _actor: ActorId) {}
-    fn apply_spell(mut world: World, spell: gemrb.strings.ResRef, target: ActorId, caster: ActorId, level: i32) {
+    fn apply_spell(mut world: World, spell: gemrb.strings.ResRef, target: ActorId, caster: ScriptableRef, level: i32) {
         let name = if spell == resource(EMPTY_SPELL) { "*" } else { res_text(spell) }
-        let text = "spell $name on ${id_text(target.id)} by ${id_text(caster.id)} level $level"
+        let text = "spell $name on ${id_text(target.id)} by ${caster_text(world, caster)} level $level"
         notes.with { mut n => n.push((world.events.len(), text, .Some(target))) }
     }
-    fn apply_spell_at(mut world: World, spell: gemrb.strings.ResRef, _area: AreaId, at: gemrb.geom.Point, caster: ActorId, level: i32) {
-        let text = "spell ${res_text(spell)} at ${point_text(at)} by ${id_text(caster.id)} level $level"
-        notes.with { mut n => n.push((world.events.len(), text, .Some(caster))) }
+    fn apply_spell_at(mut world: World, spell: gemrb.strings.ResRef, _area: AreaId, at: gemrb.geom.Point, caster: ScriptableRef, level: i32) {
+        let text = "spell ${res_text(spell)} at ${point_text(at)} by ${caster_text(world, caster)} level $level"
+        notes.with { mut n => n.push((world.events.len(), text, actor_of(caster))) }
     }
     fn add_equipping(mut world: World, effects: EffectList, target: ActorId) {
         if effects.effects.is_empty() { return }
@@ -102,7 +102,7 @@ priv fn check_lines(lines: [str], head: u64, section: str) needs { std.sys.Fs, s
 }
 
 /// The lines of a fight that C++ may write over a head, where the vectors do not see them. Tests of their own look at them.
-const OVER_HEADS: [u32; 3] = [gemrb.ie.HCStrings.WeaponIneffective, gemrb.ie.HCStrings.CriticalHit, gemrb.ie.HCStrings.CriticalMiss]
+const OVER_HEADS: [u32; 4] = [gemrb.ie.HCStrings.WeaponIneffective, gemrb.ie.HCStrings.CriticalHit, gemrb.ie.HCStrings.CriticalMiss, gemrb.ie.HCStrings.Casts]
 
 /// Events of WorldVectors.h with the lines, sounds and windows of a fight. A pause shows in the facts of the game, and C++ writes nothing for the viewport and for
 /// a text over a head.
@@ -127,7 +127,7 @@ priv fn fight_events_text(mut world: World) -> str needs { Notes, std.Log, gemrb
                 let name = if sound.folder.is_empty() { res_text(sound.name) } else { "${sound.folder}/${res_text(sound.name)}" }
                 // ReadSoundChannelsTable asks only for the rows that are there, so the default of the table does not count
                 let volume = if world.tables.load("sndchann") is .Some(table) { if table.row_index(sound.channel).is_some() { table.int_named(sound.channel, "VOLUME") } else { 0 } } else { 100 }
-                parts.push("sound $name $volume${if sound.place is .Some(p) { " at ${point_text(p)},0" } else { "" }}")
+                parts.push("sound $name $volume${if sound.place is .Some(p) { " at ${point_text(p)},0" } else { "" }}${if sound.loops { " loop" } else { "" }}")
             }
             .Window(.Death) => parts.push("gui GUIWORLD.DeathWindowPlot()"),
             _ => parts.push(event_text(world, events[i])),
@@ -183,8 +183,14 @@ priv fn fight_message_text(world: World, message: Message) -> str needs { gemrb.
         .Reference(number) => "$$$number",
         .Text(text) => text.clone(),
     }
+    // a spell that is told with its target, and the text for a wild surge
+    if token_of(message, "SPELL") is .Some(spell) { text.push(" $$$spell") }
+    if token_of(message, "ENTRY") is .Some(entry) { text.push(" $$$entry") }
+    if token_of(message, "TARGET") is .Some(target) { text.push(" : ${speaker_text(world, ActorId { id: number_at(target, 10) }).1}") }
     let red = "[color=FF0000FF]"
     let value = token_of(message, "VALUE")
+    // C++ has no name for a region, and none at all for a door
+    if message.speaker is .Some(.Region(_)) { return "markup [color=C0C0C0FF]$$0 - [/color][p]$red$text[/color][/p]" }
     let .Some(.Actor(id)) = message.speaker else {
         if value is .Some(number) { return "markup [p]$red$text: $number[/color][/p]" }
         return "say ff0000ff $text"
@@ -204,6 +210,8 @@ struct Fight {
     game: str
     people: Map<str, ActorId>
     effect: Option<LiveEffect> = .None
+    /// In ms, for the steps of projectile_tests.blood. 0 in the other sections, where it goes on with the time of the game.
+    clock: u64 = 0
 }
 
 priv fn person_of(fight: Fight, letter: str) -> ActorId fails { NotFound } { fight.people.get(letter)? }
@@ -289,6 +297,16 @@ priv fn set_actor_field(mut world: World, fight: Fight, id: ActorId, name: str, 
         "modal" => {
             let _ = world.modify_actor(id) { mut a => a.modal.kind = MODALS[first.to_u64()] }
         }
+        "drawn" if fight.clock != 0 => world.show_actor(id, fight.clock),
+        "persistent" => {
+            let other = person_of(fight, parts[0])?.id
+            let _ = world.modify_actor(id) { mut a => a.core.last.target_persistent = other }
+        }
+        "waits" => {
+            let pro = projectile_for(mut world, .Some(id), first, parts[1..])
+            let _ = world.modify_actor(id) { mut a => a.attack_projectile = .Some(pro.clone()) }
+        }
+        "book" | "has" | "aura" | "spell" => set_cast_field(mut world, id, name, parts)?,
         _ => set_state_field(mut world, id, name, parts)?,
     }
 }
@@ -310,6 +328,13 @@ priv fn set_game_field(mut world: World, name: str, value: str) {
         "Bored" => world.game.next_bored = signed_of(number),
         "OverrideFlag" => world.game.state_override_flag = number,
         "OverrideTime" => world.game.state_override_time = number,
+        "TimeStop" => world.game.time_stop_end = world.game.time + number,
+        "AreaType" => world.areas[0].kind = number.to_u16(),
+        "AreaFlags" => world.areas[0].flags = number,
+        "Launch" => {
+            world.areas[0].doors[0].trap.launch = at(610, 870)
+            world.areas[0].regions[0].trap.launch = at(650, 930)
+        }
         _ => {
             if name == "Difficulty_Level" { world.control.difficulty = number.to_i32() }
             world.control.options.insert(name.replace("_", " "), number.to_i32())
@@ -521,17 +546,6 @@ priv fn changes_of(mut world: World, id: ActorId, before: Snapshot) -> Vec<str> 
     parts
 }
 
-/// The projectile of the dart has a file, area.pro, with a shaking of 16573 and PTF_TIMELESS. One that flies does not travel by its flags, so it has lost its target.
-// shortcut: only this file, until stage 12 reads the files of projectiles
-priv fn with_its_file(world: World, pro: Projectile, flies: bool) -> Projectile {
-    let one = pro.clone()
-    if res_text(one.name).lower() != "area" { return one }
-    if one.shake == 0 { one.shake = 16573 }
-    one.timeless = true
-    if flies && world.actor(ActorId { id: one.caster }) is .Some(a) { if one.target == a.core.last.target { one.target = 0 } }
-    one
-}
-
 /// A projectile that an attack made.
 priv fn projectile_text(pro: Projectile, place: str) -> str {
     let ways = "to ${number_or_dash(pro.target)} by ${number_or_dash(pro.caster)} shake ${pro.shake} timeless ${bit(pro.timeless)}"
@@ -564,6 +578,7 @@ priv fn step_result(mut world: World, fight: Fight, step: str) -> str needs { Ef
         world.game.time += field_bits(parts, 1)
         return "-"
     }
+    if cast_step(mut world, fight, parts)? is .Some(text) { return text }
     let id = person_of(fight, parts[1])?
     let answer = "-"
     match parts[0] {
@@ -665,11 +680,11 @@ priv fn step_line(mut world: World, fight: Fight, step: str, undoes: bool) -> st
     }
     for letter in letters {
         let id = person_of(fight, letter)?
-        if world.actor(id).get()?.attack_projectile is .Some(pro) { text.push(projectile_text(with_its_file(world, pro, false), "waits")) }
+        if world.actor(id).get()?.attack_projectile is .Some(pro) { text.push(projectile_text(pro, "waits")) }
         let _ = world.modify_actor(id) { mut a => a.attack_projectile = .None }
     }
     let index = world.find_area(area).get()?
-    for pro in world.areas[index].projectiles { text.push(projectile_text(with_its_file(world, pro, true), "flies")) }
+    for pro in world.areas[index].projectiles { text.push(projectile_text(pro, "flies")) }
     world.areas[index].projectiles = []
     "$text draws $count${fight_events_text(mut world)}"
 }
@@ -796,6 +811,37 @@ priv fn add_morale(mut world: World, id: ActorId, amount: i32) {
     }
 }
 
+/// The cases of a group in the lines from `first` to `end`: the number of steps.
+priv fn check_group(game: str, clock: u64, start: str, lines: [str], first: u64, end: u64, undoes: bool, mut wrong: Vec<str>) -> u64 needs {
+    Creatures, Notes, Effects, GuiRules, std.Log, gemrb.res.Resources, std.test.Asserts
+} fails { NotFound, AreaError } {
+    let ground = fight_world()?
+    if lines[first..end].any({ line => line.contains("%elsewhere") }) { load_elsewhere(mut ground)? }
+    let steps: u64 = 0
+    let seed: u64 = 0
+    let at_line = first
+    while at_line < end {
+        seed += 1
+        let words = if lines[at_line].len() > 2 { lines[at_line][2..].clone() } else { "" }
+        let world = ground.clone()
+        let fight = Fight { game: game.clone(), people: Map.new(), clock }
+        for word in "$start $words".split(" ") { if !word.is_empty() { take_word(mut world, mut fight, word)? } }
+        let _ = fight_events_text(mut world)
+        for (_, id) in fight.people.entries() { let _ = world.modify_actor(id) { mut a => a.core.triggers = [] } }
+        world.rng = gemrb.rng.Rng.new(seed)
+        at_line += 1
+        while at_line < end && !lines[at_line].starts_with(">") {
+            let (step, _) = halves(lines[at_line], " = ")
+            let want = lines[at_line]
+            let got = if is_flight_step(step) { flight_line(mut world, mut fight, step)? } else if is_picture_step(step) { picture_line(mut world, mut fight, step)? } else { step_line(mut world, fight, step, undoes)? }
+            steps += 1
+            if got != want { wrong.push("line ${at_line + 1}, $start $words:\n  got    $got\n  wanted $want") }
+            at_line += 1
+        }
+    }
+    steps
+}
+
 /// Runs the cases of a section and fails with the first lines that differ. `changes` are the known differences: the number of a line of the section, from 1, a text
 /// of it, and what the port has instead. `undoes`: with the corrections of `step_like_cpp`. `base`: the folder in tests/resources with the files.
 priv fn check_fights(section: str, changes: Vec<(u64, str, str)> = [], file: str = "world.txt", undoes: bool = true, base: str = "combat") needs {
@@ -803,6 +849,8 @@ priv fn check_fights(section: str, changes: Vec<(u64, str, str)> = [], file: str
 } fails { std.sys.IoError, std.Malformed, NotFound, AreaError } {
     // shortcut: the port does not tell that a voice is one or that it ends another one, until WS-16
     let lines = [line.replace(" speech ", " sound ").replace(" interrupt", "") for line in gemrb.testkit.section_lines(file, section)?]
+    // `Noted` does not tell a single effect from a list
+    if base == "projectiles" { lines = [without_caster(line) for line in lines] }
     for (number, from, to) in changes {
         // each of them has to be a difference
         assert lines[number - 1].count(from) == 1 && from != to
@@ -817,30 +865,12 @@ priv fn check_fights(section: str, changes: Vec<(u64, str, str)> = [], file: str
         let (_, start) = halves(lines[first], " | ")
         let end = first + 1
         while end < lines.len() && !lines[end].starts_with("== ") { end += 1 }
-        provide { gemrb.res.Live(fight_files(head[1], head[2], base)?), Creatures.Files, Struck } {
-            let ground = fight_world()?
-            if lines[first..end].any({ line => line.contains("%elsewhere") }) { load_elsewhere(mut ground)? }
-            let seed: u64 = 0
-            let at_line = first + 1
-            while at_line < end {
-                seed += 1
-                let words = if lines[at_line].len() > 2 { lines[at_line][2..].clone() } else { "" }
-                let world = ground.clone()
-                let fight = Fight { game: head[1].clone(), people: Map.new() }
-                for word in "$start $words".split(" ") { if !word.is_empty() { take_word(mut world, mut fight, word)? } }
-                let _ = fight_events_text(mut world)
-                for (_, id) in fight.people.entries() { let _ = world.modify_actor(id) { mut a => a.core.triggers = [] } }
-                world.rng = gemrb.rng.Rng.new(seed)
-                at_line += 1
-                while at_line < end && !lines[at_line].starts_with(">") {
-                    let (step, _) = halves(lines[at_line], " = ")
-                    let want = lines[at_line]
-                    let got = step_line(mut world, fight, step, undoes)?
-                    steps += 1
-                    if got != want { wrong.push("line ${at_line + 1}, $start $words:\n  got    $got\n  wanted $want") }
-                    at_line += 1
-                }
-            }
+        let files = fight_files(head[1], head[2], base)?
+        // projectiles apply whole lists of effects
+        if base == "projectiles" {
+            provide { gemrb.res.Live(files), Creatures.Files, Noted } { steps += check_group(head[1], CLOCK_START, start, lines, first + 1, end, undoes, mut wrong)? }
+        } else {
+            provide { gemrb.res.Live(files), Creatures.Files, Struck } { steps += check_group(head[1], 0, start, lines, first + 1, end, undoes, mut wrong)? }
         }
         first = end
     }

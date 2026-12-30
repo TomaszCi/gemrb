@@ -1,0 +1,414 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+/// Explosions, traps and walls of projectiles.
+namespace gemrb.world
+
+// bits of the flags of an area, with those of C++. projectile_server.blood has the others.
+const PAF_DELAYED: u32 = 8
+const PAF_SECONDARY: u32 = 0x10
+const PAF_TRIGGER_D: u32 = 0x2000
+const PAF_AFFECT_ONE: u32 = 0x8000
+
+// bits of area_flags
+const APF_TINT: u32 = 1
+const APF_FILL: u32 = 2
+const APF_SCATTER: u32 = 4
+const APF_VVCPAL: u32 = 8
+const APF_SPREAD: u32 = 0x10
+const APF_PALETTE: u32 = 0x20
+const APF_BOTH: u32 = 0x40
+const APF_MORE: u32 = 0x80
+const APF_SPELLFAIL: u32 = 0x100
+const APF_COUNT_HD: u32 = 0x400
+const APF_TILED: u32 = 0x1000
+const APF_PLAYONCE: u32 = 0x2000
+
+/// A bit of flags: the caster is not hit.
+const PSF_IGNORE_CENTER: u32 = 16
+
+/// A bit of travel_flags
+const PTF_TRANS: u32 = 0x80
+
+/// The frame of the travel picture from which on a trap with PAF_TRIGGER_D explodes.
+const TRIGGER_FRAME: u64 = 30
+
+/// The ticks between two looks of a wall for those who stand in it.
+const WALL_DELAY: i32 = 5
+
+/// The size of a tile of fragments if the file has none.
+const TILE: i32 = 64
+
+/// A cone of cold has other pictures than its file says.
+const COLD_CONE: str = "SPCCOLDL"
+
+/// GetNextTrap: the places in the list of those that wait for somebody, or of the others that have an area.
+pub fn World.traps_of(world: World, area: AreaId, waiting: bool) -> Vec<u64> {
+    let .Some(map) = world.area(area) else { return [] }
+    let found: Vec<u64> = []
+    for i in 0..map.projectiles.len() {
+        let is_waiting = map.projectiles[i].state == .AwaitingTrigger
+        if if waiting { is_waiting } else { !is_waiting && map.projectiles[i].data.area.is_some() } { found.push(i) }
+    }
+    found
+}
+
+/// CheckTrigger: the state after it.
+fn World.check_trigger(mut world: World, mut p: Projectile) -> ProjectileState {
+    let (.Some(area), .Some(shape)) = (p.area, p.data.area.clone()) else { return p.state }
+    if p.state == .AwaitingTrigger && shape.flags & PAF_TRIGGER_D != 0 {
+        if p.pictures[p.orientation.index().to_u64()] is .Some(picture) { if picture.frame_index() < TRIGGER_FRAME { return p.state } }
+    }
+    let is_wall = p.data.ext_flags & PEF_WALL != 0
+    // a wall uses only half of it, so its size is no matter here
+    let radius = if is_wall { shape.trigger_radius.to_u32() } else { shape.trigger_radius.to_u32() / 16 }
+    let actors = world.actors_near(area, p.position, world.target_flags(p, area), radius)
+    let is_met = if is_wall { actors.any { id => if world.actor(id) is .Some(actor) { p.is_in_wall(actor.core.position) } else { false } } } else {
+        !actors.is_empty()
+    }
+    if is_met {
+        if p.state != .AwaitingTrigger { return p.state }
+        p.extension_delay = if is_wall { WALL_DELAY } else { shape.delay.to_i32() }
+        return .Exploding
+    }
+    if p.state == .Exploding && shape.flags & PAF_DELAYED != 0 { .AwaitingTrigger } else { p.state }
+}
+
+/// UpdateChildren
+fn World.update_children(mut world: World, mut p: Projectile, now: u64) needs { std.Log, gemrb.res.Resources, Effects } {
+    let children = std.mem.replace(mut p.children, [])
+    for child in move children {
+        let one = child
+        world.update_projectile(mut one, now)
+        if one.state != .Expired { p.children.push(move one) }
+    }
+}
+
+/// GetNextExplosionState
+fn World.next_explosion(mut world: World, mut p: Projectile, now: u64) -> ProjectileState needs { std.Log, gemrb.res.Resources, Effects } {
+    let .Some(shape) = p.data.area.clone() else { return .Expired }
+    let (is_line, is_wall) = (p.data.ext_flags & PEF_LINE != 0, p.data.ext_flags & PEF_WALL != 0)
+    world.stop_missile(mut p)
+    world.update_children(mut p, now)
+
+    if p.extension_delay != 0 {
+        p.extension_delay -= 1
+        // who walks into a line is hit, too
+        if is_line && world.game.time % 5 == 0 { world.hit_whole_line(mut p) }
+        return p.state
+    }
+    if p.extension_explosions != 0 { p.extension_explosions -= 1 }
+    if is_line {
+        if p.target != 0 {
+            let target = p.target
+            world.aim(mut p, .Object(target))
+        }
+        world.hit_whole_line(mut p)
+    }
+    world.hit_area(mut p, shape)
+    if p.shake != 0 {
+        world.shake_screen(gemrb.geom.Point.new(p.shake, p.shake), p.shake)
+        p.shake = 0
+    }
+    if shape.flags & PAF_SECONDARY != 0 && shape.fragment_projectile != 0 {
+        // C++ never comes to the end of a tile below 0 (D997)
+        if shape.tile.x <= 0 { shape.tile.x = TILE }
+        if shape.tile.y <= 0 { shape.tile.y = TILE }
+        if shape.area_flags & APF_TILED != 0 { world.spawn_fragments(p, shape) } else { world.spawn_fragment(p, shape, p.position) }
+    }
+
+    let next = p.state
+    if p.state == .Exploding {
+        // walls have shown it at their start
+        if !is_wall { world.first_picture(p, shape) }
+        next = .ExplodingAgain
+    } else { world.play_explosion(shape.area_sound, p.position) }
+    if !shape.spread.is_empty() { world.spawn_children(mut p, shape, now) }
+
+    if is_wall {
+        p.extension_delay = WALL_DELAY
+        if p.duration < world.game.time { return .BurningDown }
+    } else if p.extension_explosions != 0 { p.extension_delay = shape.delay.to_i32() } else { return .BurningDown }
+    next
+}
+
+/// LineTarget. Without a way it hits nobody (D962).
+priv fn World.hit_whole_line(mut world: World, mut p: Projectile) needs { Effects } {
+    let count = p.path.nodes.len()
+    if count != 0 { world.hit_line(mut p, 0, count - 1) }
+}
+
+/// Interface::Roll
+@overflow(wrap)
+priv fn World.roll(mut world: World, dice: i32, sides: i32) -> i32 {
+    if sides < 1 { return 0 }
+    if dice > 100 { return dice * sides / 2 }
+    let sum: i32 = 0
+    for _ in 0..dice { sum += world.draw(1, sides) }
+    sum
+}
+
+/// SecondaryTarget: a projectile for each one in the area.
+priv fn World.hit_area(mut world: World, mut p: Projectile, shape: gemrb.formats.ProjectileArea) needs { std.Log, gemrb.res.Resources, Effects } {
+    let .Some(area) = p.area else { return }
+    let is_wall = p.data.ext_flags & PEF_WALL != 0
+    let fails = shape.area_flags & APF_SPELLFAIL != 0 && p.data.ext_flags & PEF_DEFSPELL == 0
+    let cone = Cone.new(shape.cone_width, p.orientation)
+    p.extension_targets = if shape.dice_count != 0 { world.roll(shape.dice_count.to_i32(), shape.dice_size.to_i32()) } else { 1 }
+
+    let owner = world.object_in(area, p.caster)
+    // more than those in a wall, as small sizes are rounded
+    let radius = (if is_wall { std.num.max(shape.explosion_radius, shape.trigger_radius) / 8 } else { shape.explosion_radius / 16 }).to_u32()
+    let time = world.game.time
+    let is_first = true
+    for target in world.actors_near(area, p.position, world.target_flags(p, area), radius) {
+        let .Some(actor) = world.actor(target) else { continue }
+        let place = actor.core.position
+        let level = signed_of(world.xp_level(actor, true))
+        if p.data.flags & PSF_IGNORE_CENTER != 0 && p.caster == target.id && shape.flags & PAF_INANIMATE == 0 { continue }
+        if world.fails_ids(p, target) { continue }
+        // a cone never hits its caster
+        if shape.flags & PAF_CONE != 0 && (p.caster == target.id || !cone.contains(p.position, place)) { continue }
+        if is_wall {
+            // its time ends it, not its count
+            p.extension_explosions += 1
+            if !p.is_in_wall(place) || p.is_hit_recently(target.id, time) { continue }
+            p.line_targets.insert(target.id, time)
+        }
+
+        let pro = world.make_projectile(shape.explosion_projectile.to_u32())
+        pro.data.speed = p.data.speed
+        world.show_stand_in(p)
+        // ProcessEffects: those that are not for the target of the spell go only once, and to nobody
+        let others = EffectList { effects: [one.clone() for one in p.effects.effects if !one.is_for_target()] }
+        if is_first && !others.effects.is_empty() { Effects.apply(mut world, others, ActorId { id: 0 }, owner, gemrb.geom.Point.new(-1, -1)) }
+        is_first = false
+        pro.effects = EffectList { effects: [one.clone() for one in p.effects.effects if one.is_for_target()] }
+        for one in mut pro.effects.effects { one.effect.source = p.position }
+        if !p.data.success_spell.is_empty() { pro.data.success_spell = p.data.success_spell }
+        pro.caster = p.caster
+        pro.level = p.level
+        // its way to the center stays if the target stands there
+        world.start_at(mut pro, area, p.position)
+        world.aim(mut pro, .Place(p.position))
+        world.launch(move pro, area, p.position, .Object(target.id))
+        fails = false
+
+        if shape.flags & PAF_AFFECT_ONE != 0 {
+            p.extension_targets -= if shape.area_flags & APF_COUNT_HD != 0 { level } else { 1 }
+            // C++ asks before it counts, and hits one more (D978)
+            if p.extension_targets <= 0 { break }
+        }
+    }
+    if fails { world.apply_default(p) }
+}
+
+/// ConeShape: a part of a circle in degrees, counter-clockwise from E. `offset` keeps it between 0 and 360.
+@derive(Copy)
+priv struct Cone { first: i32, last: i32, offset: i32 }
+
+/// SetupCone
+priv fn Cone.new(width: u16, facing: gemrb.geom.Orientation) -> Cone {
+    let size = width.to_i32()
+    let first = (facing.mathy().index().to_i32() * 45 - size) / 2
+    let offset: i32 = if first < 0 { -first } else if first + size > 360 { -(first - 360 + size) } else { 0 }
+    Cone { first: first + offset, last: first + offset + size, offset }
+}
+
+/// InCone, without the question for the caster
+priv fn Cone.contains(cone: Cone, from: gemrb.geom.Point, to: gemrb.geom.Point) -> bool {
+    let x = (to.x - from.x).to_f32()
+    let y = (from.y - to.y).to_f32()
+    let angle: i32 = if y != 0.0 {
+        ((std.f32.atan2(y, x) * 180.0).to_f64() / std.f64.PI).to_i32()
+    } else if x < 0.0 { 180 } else { 0 }
+    // C++ leaves those at the same height without the offset (D992)
+    angle = (angle % 360 + 360 + cone.offset) % 360
+    cone.first <= angle && angle <= cone.last
+}
+
+priv fn Projectile.is_in_wall(p: Projectile, place: gemrb.geom.Point) -> bool { if p.wall is .Some(wall) { wall.contains(place) } else { false } }
+
+/// SetupWall: a rectangle around the projectile, along its direction. None without a size (D975).
+fn Projectile.wall_around(p: Projectile, shape: gemrb.formats.ProjectileArea) -> Option<gemrb.geom.Polygon> {
+    let h = (shape.explosion_radius.to_f64() / 2.0).to_f32()
+    let w = (shape.trigger_radius.to_f64() / 2.0).to_f32()
+    // y goes down
+    let angle = (p.orientation.mathy().index().to_f64() * -22.5 * std.f64.PI / 180.0).to_f32()
+    let (cosine, sine) = (std.f32.cos(angle), std.f32.sin(angle))
+    // fits its picture better
+    let up: f32 = if p.name == gemrb.strings.ResRef.new("wofire") { -20.0 * std.f32.abs(cosine) } else { 0.0 }
+    let corners: Vec<gemrb.geom.Point> = []
+    for (a, b) in [(w, h), (w, -h), (-w, -h), (-w, h)] {
+        let x = (a * cosine + b * sine).to_i32()
+        let y = ((a * sine - b * cosine) * 0.75 + up).to_i32()
+        corners.push(p.position.add(gemrb.geom.Point.new(x, y)))
+    }
+    .Some(gemrb.geom.Polygon.new(corners) ?? { return .None })
+}
+
+/// SpawnFragments: one for each tile.
+@overflow(wrap)
+priv fn World.spawn_fragments(mut world: World, p: Projectile, shape: gemrb.formats.ProjectileArea) needs { std.Log, gemrb.res.Resources } {
+    let radius = shape.explosion_radius.to_i32()
+    let x = -radius
+    while x < radius {
+        let y = -radius
+        while y < radius {
+            if x * x + y * y < radius * radius { world.spawn_fragment(p, shape, p.position.add(gemrb.geom.Point.new(x, y))) }
+            y += shape.tile.y
+        }
+        x += shape.tile.x
+    }
+}
+
+/// SpawnFragment. C++ moves the explosion to the random place, too (D984).
+priv fn World.spawn_fragment(mut world: World, p: Projectile, shape: gemrb.formats.ProjectileArea, at: gemrb.geom.Point) needs {
+    std.Log
+    gemrb.res.Resources
+} {
+    let .Some(area) = p.area else { return }
+    let pro = world.make_projectile(shape.fragment_projectile.to_u32())
+    pro.caster = p.caster
+    pro.level = p.level
+    let place = at
+    if pro.data.ext_flags & PEF_RANDOM != 0 {
+        place.x += world.draw(-shape.tile.x / 2, shape.tile.x / 2)
+        place.y += world.draw(-shape.tile.y / 2, shape.tile.y / 2)
+    }
+    world.show_stand_in(p)
+    world.launch(move pro, area, place, .Place(place))
+}
+
+priv fn World.play_explosion(mut world: World, name: gemrb.strings.ResRef, place: gemrb.geom.Point) {
+    if !name.is_empty() { world.report(.Sound(Sound { name, preset: .Spatial, channel: "MISSILE", place: .Some(place) })) }
+}
+
+/// InitExplodingPhase1: the sound, and the animation in the center. C++ shows another one than the one that it has changed (D972).
+@overflow(wrap)
+fn World.first_picture(mut world: World, p: Projectile, shape: gemrb.formats.ProjectileArea) needs { std.Log, gemrb.res.Resources } {
+    world.play_explosion(shape.sound, p.position)
+    let .Some(area) = p.area else { return }
+    if shape.flags & PAF_VVC == 0 { return }
+    let found = world.load_compound(shape.vvc, false)
+    let .Some(cell) = move found else { return }
+    if !cell.is_single { return }
+    let taken = try cell.entries[0].single.pop()
+    let .Ok(single) = move taken else { return }
+    if shape.area_flags & APF_VVCPAL != 0 {
+        let color = (shape.explosion_color & 0xff).to_u8()
+        if shape.area_flags & APF_TINT != 0 { world.tint_cell(mut single, color) } else { world.color_cell(mut single, color) }
+    }
+    if p.data.ext_flags & PEF_TRAIL != 0 { single.set_orientation(p.orientation) }
+    single.set_position(p.position)
+    if p.data.ext_flags & PEF_WALL != 0 {
+        single.set_default_duration(p.duration - world.game.time)
+        single.set_sound(P_HOLD, shape.area_sound)
+    } else { single.play_once() }
+    single.set_blend()
+    cell.entries[0].single.push(move single)
+    cell.position = p.position
+    world.add_compound(area, move cell)
+
+    // the comet of BG2 has two of them
+    if shape.vvc != gemrb.strings.ResRef.new("SPCOMEX1") { return }
+    let other = world.load_scripted_animation(gemrb.strings.ResRef.new("SPCOMEX2"), false)
+    let .Some(second) = move other else { return }
+    second.set_position(p.position)
+    second.play_once()
+    second.set_blend()
+    world.add_compound(area, single_compound(move second, world.game.time))
+}
+
+/// SpawnChildren: the flames of an explosion.
+priv fn World.spawn_children(mut world: World, mut p: Projectile, shape: gemrb.formats.ProjectileArea, now: u64) needs { std.Log, gemrb.res.Resources, Effects } {
+    let flags = shape.area_flags
+    let count: u64 = 1
+    // a cone without a width is a line
+    if shape.flags & PAF_CONE == 0 || shape.cone_width != 0 {
+        count = (shape.explosion_radius.to_u64() + 15) / 16
+        if flags & APF_FILL != 0 { count *= 2 }
+        if flags & APF_SPREAD != 0 { count *= 2 }
+        if flags & APF_BOTH != 0 { count /= 2 }
+        if flags & APF_MORE != 0 { count *= 2 }
+    }
+    let is_first = true
+    if flags & APF_FILL != 0 {
+        p.children = []
+        if p.child_positions.len() == count { is_first = false } else { p.child_positions = [] }
+    }
+    for i in 0..count { world.spawn_child(mut p, shape, i, is_first, gemrb.geom.Point.new(0, 0), now) }
+    // only the first time they fly outward
+    if flags & APF_FILL != 0 {
+        let later = shape.clone()
+        later.area_flags |= APF_SCATTER
+        p.data.area = .Some(later)
+    }
+}
+
+/// SpawnChild
+@overflow(wrap)
+priv fn World.spawn_child(
+    mut world: World, mut p: Projectile, shape: gemrb.formats.ProjectileArea, index: u64, is_first: bool, offset: gemrb.geom.Point, now: u64,
+) needs { std.Log, gemrb.res.Resources, Effects } {
+    let .Some(area) = p.area else { return }
+    let flags = shape.area_flags
+    let image = if flags & APF_BOTH != 0 && world.draw(0, 1) != 0 { shape.secondary } else { shape.spread }
+    let is_cold = image == gemrb.strings.ResRef.new(COLD_CONE)
+    let pro = default_projectile()
+    pro.data.image = image
+    if p.data.ext_flags & PEF_TRAIL != 0 { pro.data.aim = p.data.aim }
+    if is_cold {
+        pro.data.aim = 5
+        if is_first {
+            let facing = gemrb.geom.Orientation.facing(p.position, p.destination)
+            for i in 1i32..=4 { world.spawn_child(mut p, shape, index, false, facing.offset(9 * i), now) }
+        }
+    }
+
+    let radius = shape.explosion_radius.to_i32()
+    if flags & APF_FILL != 0 { radius = world.draw(1, radius) }
+    let (width, start): (i32, i32) = if shape.flags & PAF_CONE != 0 {
+        (shape.cone_width.to_i32(), (p.orientation.index().to_i32() * 45 - shape.cone_width.to_i32()) / 2)
+    } else { (360, 0) }
+    let degrees = world.draw(1, if width != 0 { width } else { 90 }) + start
+    let angle = (degrees.to_f64() * std.f64.PI / 180.0).to_f32()
+    let goal = p.destination.add(gemrb.geom.Point.new((-(radius.to_f32() * std.f32.sin(angle))).to_i32(), (radius.to_f32() * std.f32.cos(angle)).to_i32()))
+
+    pro.data.speed = p.data.speed
+    pro.data.ext_flags = p.data.ext_flags & (PEF_HALFTRANS | PEF_CYCLE | PEF_RGB)
+    pro.data.pulse = p.data.pulse
+    pro.data.color_speed = p.data.color_speed
+    if flags & APF_FILL != 0 {
+        // it wraps around in C++ (D993)
+        pro.data.speed = std.num.max(pro.data.speed.to_i32() - world.draw(0, 7), 1).to_u16()
+        let delay = shape.delay.to_i32() * p.extension_explosions
+        if flags & APF_BOTH != 0 && delay != 0 { delay = world.draw(0, delay - 1) }
+        pro.extension_delay = delay + shape.delay.to_i32()
+        pro.data.ext_flags |= PEF_FREEZE
+        // a follower comes before the others have places, and keeps its own (D838)
+        if is_first { p.child_positions.push(goal) } else if p.child_positions.get_cloned(index) is .Some(known) { goal = known }
+    }
+    world.start_at(mut pro, area, if flags & APF_SCATTER != 0 { goal } else { p.position.add(offset) })
+    world.aim(mut pro, .Place(goal))
+
+    if flags & (APF_PALETTE | APF_TINT) != 0 {
+        pro.data.gradients = Vec.filled(7, (shape.explosion_color & 0xff).to_u8())
+        if flags & APF_PALETTE != 0 { pro.data.travel_flags |= PTF_COLOUR } else { pro.data.ext_flags |= PEF_TINT }
+    }
+    pro.data.travel_flags |= PTF_TRANS
+    if p.data.ext_flags & PEF_CYCLE == 0 || p.data.ext_flags & PEF_RANDOM != 0 { pro.data.ext_flags |= PEF_RANDOM }
+    world.update_projectile(mut pro, now)
+
+    if flags & APF_PLAYONCE != 0 && pro.pictures[0].is_some() {
+        for i in 0..pro.pictures.len() {
+            if pro.pictures[i] is .Some(picture) {
+                let own = picture.clone()
+                own.once = true
+                pro.pictures[i] = .Some(own)
+            }
+        }
+    }
+    p.children.push(move pro)
+}

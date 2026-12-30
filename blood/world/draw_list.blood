@@ -5,7 +5,7 @@
 /// The order in which the objects of an area are drawn, and the walls around them.
 namespace gemrb.world
 
-/// Numbers are positions in the lists of the area. `Scripted` are the animations of scripts and spells (stage 12).
+/// Numbers are positions in the lists of the area. `Scripted` are the animations of scripts and spells.
 @derive(Copy, Eq, Show)
 pub enum DrawnObject {
     Actor(ActorId)
@@ -40,6 +40,27 @@ const NOTHING_LEFT: i32 = 0x7fffffff
 @derive(Copy)
 priv struct QueuedActor { id: ActorId, y: i32, height: i32 }
 
+/// The start of a picture: moves the animations of `cells` and, if the time of the game went on, the sparks, in the order in which they are drawn. Those that end go away.
+pub fn World.begin_picture(mut world: World, area: AreaId, now: u64) needs { std.Log, gemrb.res.Resources } {
+    let .Some(index) = world.find_area(area) else { return }
+    let goes_on = world.game.time > world.last_picture
+    world.last_picture = world.game.time
+    let cells = std.mem.take(mut world.areas[index].cells)
+    let sparks = std.mem.take(mut world.areas[index].particles)
+    let (next_cell, next_spark) = (0u64, 0u64)
+    while next_cell < cells.len() || next_spark < sparks.len() {
+        let is_spark = next_spark < sparks.len() && (next_cell >= cells.len() || sparks[next_spark].area.maximum().y <= cells[next_cell].position.y)
+        if is_spark {
+            if !goes_on || world.update_particles(mut sparks[next_spark], now) { next_spark += 1 } else { let _ = sparks.try_remove(next_spark) }
+        } else if world.update_compound(mut cells[next_cell], now, []) {
+            cells[next_cell].stop_sounds(mut world.events)
+            let _ = cells.try_remove(next_cell)
+        } else { next_cell += 1 }
+    }
+    world.areas[index].cells = move cells
+    world.areas[index].particles = move sparks
+}
+
 /// DrawMap, which only reads the world: nothing is activated, moved or removed here.
 pub fn World.draw_list(world: World, area: AreaId, viewport: gemrb.geom.Region) -> Vec<DrawItem> {
     let .Some(map) = world.area(area) else { return [] }
@@ -55,7 +76,7 @@ pub fn World.draw_list(world: World, area: AreaId, viewport: gemrb.geom.Region) 
     // a picture over the whole area hides the piles
     let has_background = !map.background.is_empty() && map.background_duration >= world.game.time
     let piles = [i for i in 0..map.containers.len() if map.containers[i].kind == IE_CONTAINER_PILE && !has_background]
-    let (next_actor, next_projectile, next_particles) = (0u64, 0u64, 0u64)
+    let (next_actor, next_projectile, next_particles, next_cell) = (0u64, 0u64, 0u64, 0u64)
     let next_pile: u64 = 0
     loop {
         let actor_height = if next_actor < queue.len() { queue[next_actor].height } else { NOTHING_LEFT }
@@ -79,7 +100,8 @@ pub fn World.draw_list(world: World, area: AreaId, viewport: gemrb.geom.Region) 
         } else { NOTHING_LEFT }
         let projectile_height = if next_projectile < map.projectiles.len() { map.projectiles[next_projectile].drawing_height() } else { NOTHING_LEFT }
         let particles_height = if next_particles < map.particles.len() { map.particles[next_particles].area.maximum().y } else { NOTHING_LEFT }
-        let lowest = std.num.min(std.num.min(actor_height, animation_height), std.num.min(projectile_height, particles_height))
+        let cell_height = if next_cell < map.cells.len() { map.cells[next_cell].position.y } else { NOTHING_LEFT }
+        let lowest = std.num.min(std.num.min(std.num.min(actor_height, animation_height), std.num.min(projectile_height, particles_height)), cell_height)
         // of the same height, the first one in this order is drawn first
         if is_corpse {
             world.push_actor(mut items, map, queue[next_actor].id, viewport)
@@ -95,6 +117,9 @@ pub fn World.draw_list(world: World, area: AreaId, viewport: gemrb.geom.Region) 
         } else if lowest == animation_height {
             items.push(map.animation_item(animations[next_animation], viewport))
             next_animation += 1
+        } else if lowest == cell_height {
+            items.push(map.scripted_item(next_cell, viewport))
+            next_cell += 1
         } else {
             world.push_actor(mut items, map, queue[next_actor].id, viewport)
             next_actor += 1
@@ -140,6 +165,12 @@ priv fn Area.animation_item(area: Area, index: u64, viewport: gemrb.geom.Region)
     area.item(.Animation(index), animation.drawing_region(), gemrb.geom.Point.new(p.x, p.y + animation.data.height.to_i32()), viewport)
 }
 
+/// One that is made of others has no walls. C++ asks it all the same (D967).
+priv fn Area.scripted_item(area: Area, index: u64, viewport: gemrb.geom.Region) -> DrawItem {
+    let .Some(one) = area.cells[index].only_part() else { return DrawItem { object: .Scripted(index) } }
+    area.item(.Scripted(index), one.drawing_region(), gemrb.geom.Point.new(one.position.x + one.x_offset, one.position.y - one.z_offset + one.y_offset), viewport)
+}
+
 /// Outside of the viewport the walls do not matter.
 priv fn Area.item(area: Area, object: DrawnObject, box: gemrb.geom.Region, p: gemrb.geom.Point, viewport: gemrb.geom.Region) -> DrawItem {
     if !box.intersects(viewport) { return DrawItem { object } }
@@ -148,7 +179,7 @@ priv fn Area.item(area: Area, object: DrawnObject, box: gemrb.geom.Region, p: ge
 }
 
 /// GetHeight
-priv fn Projectile.drawing_height(projectile: Projectile) -> i32 {
+fn Projectile.drawing_height(projectile: Projectile) -> i32 {
     if projectile.data.flags & PSF_BACKGROUND != 0 { return 0 }
     // behind its target, but not behind everyone
     if projectile.data.ext_flags & PEF_BACKGROUND != 0 { return projectile.position.y - 50 }

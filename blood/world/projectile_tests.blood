@@ -1,0 +1,1498 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace gemrb.world
+
+// Projectiles from their files, their flight and what they hit. The words `persistent` and `waits` and the steps are those of blood/e2e/WorldVectorsProjectiles.h, which that file explains. fights_tests.blood runs the sections.
+
+/// Ms of a tick of projectiles in the vectors.
+const FLIGHT_MS: u64 = 66
+
+/// FX_TARGET_SELF
+const SELF_TARGET: u32 = 1
+
+const FLIGHT_STEPS: [str; 16] = [
+    "launch", "fly", "skip", "hit", "rolls", "starts", "goes", "shake", "timer", "attacks", "burn", "puts", "seed", "enters", "traps", "with",
+]
+
+/// What shows in the center of an explosion in the vectors. C++ leaves it at the corner of the area (D972), so its place has a test of its own.
+const CENTERS: [str; 7] = ["SPCENTER", "SPFIREPI", "SPBOOM", "WOFIREX", "FIREBAX", "SPCOMEX1", "SPCCOLDL"]
+
+priv fn is_flight_step(step: str) -> bool { FLIGHT_STEPS.any({ name => name == step.split(":")[0] }) }
+
+/// ProjectileKind
+priv fn projectile_kind_text(pro: Projectile) -> str {
+    let d = pro.data
+    let text = "${pro.kind} ${res_text(pro.name)} speed ${d.speed} ${hex_text(d.flags)} ${hex_text(d.ext_flags)} ${hex_text(d.travel_flags)} bam ${res_text(d.image)}"
+    if d.area is .Some(a) {
+        text.push(" area ${hex_text(a.flags)} ${a.trigger_radius}/${a.explosion_radius} delay ${a.delay} count ${a.explosion_count} pro ${a.explosion_projectile}/${a.fragment_projectile}")
+        text.push(" cone ${a.cone_width} ${hex_text(a.area_flags)} ${res_text(a.spread)} ${res_text(a.vvc)} ${res_text(a.secondary)} ${res_text(a.sound)} ${res_text(a.area_sound)}")
+    }
+    text
+}
+
+/// The states by the numbers of C++.
+const FLIGHT_STATES: [ProjectileState; 8] = [.New, .Travelling, .AwaitingTrigger, .Hit, .Exploding, .ExplodingAgain, .BurningDown, .Expired]
+
+/// FlightLine
+priv fn flight_text(p: Projectile) -> str {
+    let state = FLIGHT_STATES.find_index({ one => one == p.state }) ?? 0
+    let step = if p.path.nodes.is_empty() { 0 } else { p.path.step }
+    let counts = "c${p.path_counter} d${p.extension_delay} e${p.extension_explosions} a${p.extension_targets} t${p.tint & 0xFF} b${p.bend} k${p.shake}"
+    "${p.kind} ${res_text(p.name)} s$state ${point_text(p.position)},${p.height} o${p.orientation.index()} p$step/${p.path.nodes.len()} $counts to ${number_or_dash(p.target)}"
+}
+
+/// FlightsOf: takes the new animations away.
+priv fn flights_text(mut world: World, area: AreaId) -> str fails { NotFound } {
+    let index = world.find_area(area).get()?
+    let text = ""
+    for pro in world.areas[index].projectiles {
+        text.push("; ${flight_text(pro)}")
+        if pro.children.is_empty() { continue }
+        let lines = ""
+        for child in pro.children { lines.push("${flight_text(child)}\n") }
+        text.push(" +${pro.children.len()} ${gemrb.testkit.hex64(gemrb.testkit.hash_bytes(std.bytes.of_str(lines)))} ${flight_text(pro.children[0])}")
+    }
+    if !world.areas[index].cells.is_empty() { text.push("; cells") }
+    // the centers come first, as C++ has them at 0,0
+    let others = ""
+    for cell in world.areas[index].cells {
+        let name = res_text(cell.name)
+        if CENTERS.any({ center => center == name }) { text.push(" $name@0,0") } else { others.push(" $name@${point_text(cell.position)}") }
+    }
+    text.push(others)
+    world.areas[index].cells = []
+    text
+}
+
+/// TwoEffects
+priv fn two_effects() -> EffectList {
+    EffectList { effects: [
+        LiveEffect { effect: gemrb.formats.Effect { opcode: 12, parameter1: 5, parameter2: 2, target: PRESET_TARGET, timing: 1 } },
+        LiveEffect { effect: gemrb.formats.Effect { opcode: 17, parameter1: 3, parameter2: 1, target: SELF_TARGET, timing: 1 } },
+    ] }
+}
+
+/// ChangeProjectile
+priv fn change_projectile(mut pro: Projectile, changes: [str]) {
+    for change in changes {
+        let (name, value) = halves(change, "=")
+        let parts = value.split("/")
+        // names are no numbers
+        let first = if ["fail", "well", "goal", "image", "spread", "shadow", "palette"].any({ word => word == name }) { 0 } else { field_bits(parts, 0) }
+        match name {
+            "speed" => pro.data.speed = first.to_u16(),
+            "form" => pro.form = first.to_i32(),
+            "delay" => pro.extension_delay = first.to_i32(),
+            "shake" => pro.shake = first.to_i32(),
+            "level" => pro.level = first.to_i32(),
+            "ext" => pro.data.ext_flags |= first,
+            "travel" => {
+                pro.data.travel_flags |= first
+                if first & PTF_TIMELESS != 0 { pro.timeless = true }
+            }
+            "flags" => pro.data.flags |= first,
+            "ids" => {
+                pro.data.ids_type = first.to_u16()
+                pro.data.ids_value = field_bits(parts, 1).to_u16()
+                pro.data.ids_type2 = field_bits(parts, 2).to_u16()
+                pro.data.ids_value2 = field_bits(parts, 3).to_u16()
+            }
+            "area" => {
+                let shape = pro.data.area ?? gemrb.formats.ProjectileArea { tile: at(64, 64) }
+                shape.flags = first
+                shape.trigger_radius = field_bits(parts, 1).to_u16()
+                shape.explosion_radius = field_bits(parts, 2).to_u16()
+                shape.delay = field_bits(parts, 3).to_u16()
+                shape.explosion_count = field_bits(parts, 4).to_u8()
+                shape.cone_width = field_bits(parts, 5).to_u16()
+                shape.area_flags = field_bits(parts, 6)
+                pro.data.area = .Some(shape)
+            }
+            "dice" | "tile" | "parts" | "color" | "spread" => {
+                let .Some(shape) = pro.data.area else { continue }
+                match name {
+                    "dice" => {
+                        shape.dice_count = first.to_u16()
+                        shape.dice_size = field_bits(parts, 1).to_u16()
+                    }
+                    "tile" => shape.tile = at(field_int(parts, 0), field_int(parts, 1)),
+                    "parts" => {
+                        shape.explosion_projectile = first.to_u16()
+                        shape.fragment_projectile = field_bits(parts, 1).to_u16()
+                    }
+                    "color" => shape.explosion_color = first.to_u16(),
+                    _ => {
+                        shape.spread = field_name(parts, 0)
+                        shape.secondary = field_name(parts, 1)
+                        shape.vvc = field_name(parts, 2)
+                    }
+                }
+                pro.data.area = .Some(shape)
+            }
+            "image" => pro.data.image = field_name(parts, 0),
+            "figure" => {
+                let .Some(shape) = pro.data.area else { continue }
+                shape.fragment_animation = first.to_u16()
+                pro.data.area = .Some(shape)
+            }
+            "bend" => pro.bend = first.to_i32(),
+            "aim" => pro.data.aim = first.to_u8(),
+            "spark" => pro.data.spark_color = first,
+            "pulse" => {
+                pro.data.pulse = first
+                pro.data.color_speed = field_bits(parts, 1).to_u16()
+            }
+            "sequence" => pro.data.sequence = first.to_u8(),
+            "shadow" => {
+                pro.data.shadow = field_name(parts, 0)
+                pro.data.shadow_sequence = field_bits(parts, 1).to_u8()
+            }
+            "palette" => pro.data.palette = field_name(parts, 0),
+            "colors" => pro.data.gradients = [field_bits(parts, i).to_u8() for i in 0u64..7],
+            "light" => {
+                pro.data.light_z = first.to_u16()
+                pro.data.light_x = field_bits(parts, 1).to_u16()
+                pro.data.light_y = field_bits(parts, 2).to_u16()
+            }
+            "fail" => pro.data.failure_spell = resource(value),
+            "well" => pro.data.success_spell = resource(value),
+            "fx" => {
+                let list = two_effects()
+                for i in 0..list.effects.len() {
+                    list.effects[i].caster = pro.caster
+                    list.effects[i].effect.power = first
+                    list.effects[i].effect.primary_type = field_bits(parts, 1)
+                    list.effects[i].effect.secondary_type = field_bits(parts, 2)
+                    list.effects[i].effect.source_name = field_name(parts, 3)
+                    list.effects[i].effect.resource = field_name(parts, 4)
+                    list.effects[i].effect.resistance = field_bits(parts, 5)
+                    list.effects[i].effect.source_flags = field_bits(parts, 6)
+                    list.effects[i].effect.projectile = pro.kind.to_u32()
+                }
+                pro.effects = list
+            }
+            // `launch_step` does it after the start
+            _ => {}
+        }
+    }
+}
+
+/// ProjectileFor, with changes.
+priv fn projectile_for(mut world: World, caster: Option<ActorId>, number: u32, changes: [str]) -> Projectile needs { std.Log, gemrb.res.Resources } {
+    let pro = world.make_projectile(number)
+    pro.caster = if caster is .Some(id) { id.id } else { 0 }
+    pro.level = 7
+    change_projectile(mut pro, changes)
+    pro
+}
+
+priv fn dotted_point(text: str) -> gemrb.geom.Point {
+    let parts = text.split(".")
+    at(field_int(parts, 0), field_int(parts, 1))
+}
+
+/// SetTarget with a place for the only projectile.
+priv fn aim_first(mut world: World, area: AreaId, goal: gemrb.geom.Point) fails { NotFound } {
+    let index = world.find_area(area).get()?
+    let .Some(found) = world.areas[index].projectiles.get_view(0) else { return }
+    let pro: Projectile = found.to_owned()
+    world.aim(mut pro, .Place(goal))
+    world.areas[index].projectiles[0] = pro
+}
+
+// ---- what C++ does instead: its vectors stay as they are, and the rest of each line has to agree ----
+
+/// D983: C++ asks for the touch only if the target is of the wrong kind, and hits then, too. So one of the right kind gets no question here, and one of the wrong kind counts as right.
+priv fn touch_like_cpp(world: World, mut pro: Projectile, target: ActorId) {
+    if pro.data.ext_flags & PEF_TOUCH == 0 || world.actor(target).is_none() { return }
+    if world.fails_ids(pro, target) {
+        pro.data.ids_type = 0
+        pro.data.ids_value = 0
+        pro.data.ids_type2 = 0
+        pro.data.ext_flags &= ~(PEF_NOTIDS | PEF_BOTH | PEF_NOTIDS2)
+    } else { pro.data.ext_flags &= ~PEF_TOUCH }
+}
+
+/// D996: one that does not follow its target gets no goal in C++, so it stays at its start. `first`: the number of the first one to change.
+priv fn stay_like_cpp(mut world: World, area: AreaId, first: u32) fails { NotFound } {
+    let index = world.find_area(area).get()?
+    for i in 0..world.areas[index].projectiles.len() {
+        let pro: Projectile = world.areas[index].projectiles[i].clone()
+        if pro.number < first || pro.fake_target == 0 { continue }
+        let from = pro.origin
+        // one without a speed is at its goal already
+        world.start_at(mut pro, area, from)
+        pro.path = WalkPath {}
+        pro.orientation = gemrb.geom.Orientation.S
+        pro.new_orientation = pro.orientation
+        world.areas[index].projectiles[i] = pro
+    }
+}
+
+/// `update_projectiles` for the vectors.
+priv fn update_like_cpp(mut world: World, area: AreaId, now: u64) needs { Effects, std.Log, gemrb.res.Resources } fails { NotFound } {
+    let first_new = world.next_projectile
+    update_most_like_cpp(mut world, area, now)?
+    stay_like_cpp(mut world, area, first_new)?
+}
+
+/// All but D996.
+priv fn update_most_like_cpp(mut world: World, area: AreaId, now: u64) needs { Effects, std.Log, gemrb.res.Resources } fails { NotFound } {
+    let index = world.find_area(area).get()?
+    // D986: the clock of a projectile goes on while it stands still
+    if world.is_frozen() || world.is_time_stopped() {
+        let starts = [(pro.state == .New, pro.step_start, [child.step_start for child in pro.children]) for pro in world.areas[index].projectiles]
+        world.update_projectiles(area, now)
+        for i in 0..starts.len() {
+            // it starts also then
+            if starts[i].0 || (world.areas[index].projectiles[i].timeless && !world.is_frozen()) { continue }
+            world.areas[index].projectiles[i].step_start = starts[i].1
+            for k in 0..starts[i].2.len() { world.areas[index].projectiles[i].children[k].step_start = starts[i].2[k] }
+        }
+        return
+    }
+    raise_speeds(mut world.areas[index].projectiles)
+    let one_more = not_hit_in_cpp(world, area, now)?
+    let .Some((count, others)) = one_more else {
+        world.update_projectiles(area, now)
+        lower_speeds(mut world.areas[index].projectiles)
+        follow_fragments(mut world.areas[index].projectiles)
+        return
+    }
+    // it hits all but those
+    let places = [world.actor(id).get()?.core.position for id in others]
+    for id in others { put_core(mut world, id, FAR_AWAY) }
+    set_affect_one(mut world.areas[index].projectiles, false)
+    world.update_projectiles(area, now)
+    set_affect_one(mut world.areas[index].projectiles, true)
+    for i in 0..others.len() { put_core(mut world, others[i], places[i]) }
+    if world.areas[index].projectiles.find_index({ pro => pro.affects_one() }) is .Some(i) { world.areas[index].projectiles[i].extension_targets = count }
+    lower_speeds(mut world.areas[index].projectiles)
+}
+
+/// D984: the explosion goes to the random place of its new fragment.
+priv fn follow_fragments(mut flying: Vec<Projectile>) {
+    for i in 0..flying.len() {
+        let pro = flying[i]
+        let .Some(shape) = pro.data.area else { continue }
+        if shape.fragment_projectile == 0 || shape.area_flags & APF_TILED != 0 || pro.state == .Travelling { continue }
+        let number = shape.fragment_projectile.to_u32()
+        let fragments = flying.filter { one => one.kind == number && one.data.ext_flags & PEF_RANDOM != 0 && one.state == .Travelling && one.path.step == 0 }
+        if fragments.get_cloned(0) is .Some(fragment) { flying[i].position = fragment.origin }
+    }
+}
+
+/// More than all speeds.
+const RAISED: u16 = 20000
+
+/// D993: the speed of a child that fills an area wraps around in C++. So an explosion is fast for one step, and all that come out of it get their speed behind it.
+priv fn raise_speeds(mut flying: Vec<Projectile>) {
+    for i in 0..flying.len() {
+        let pro = flying[i]
+        let fills = pro.data.area is .Some(shape) && shape.area_flags & APF_FILL != 0
+        if fills && (pro.state == .Exploding || pro.state == .ExplodingAgain) && pro.data.speed > 0 && pro.data.speed < 8 { flying[i].data.speed += RAISED }
+    }
+}
+
+priv fn lower_speeds(mut flying: Vec<Projectile>) {
+    for i in 0..flying.len() {
+        for k in 0..flying[i].children.len() { lower_speed(mut flying[i].children[k]) }
+        lower_speed(mut flying[i])
+    }
+}
+
+priv fn lower_speed(mut pro: Projectile) {
+    if pro.data.speed <= RAISED - 8 || pro.data.speed >= RAISED + 8 { return }
+    pro.data.speed = pro.data.speed.wrapping_sub(RAISED)
+    if pro.data.speed != 0 { return }
+    // one without a speed is at its goal
+    pro.position = pro.destination
+    pro.path = WalkPath {}
+    pro.orientation = gemrb.geom.Orientation.S
+    pro.new_orientation = pro.orientation
+}
+
+const FAR_AWAY: gemrb.geom.Point = gemrb.geom.Point { x: 30000, y: 30000 }
+
+/// Marks the projectiles that were there before a try.
+const NOT_NEW: i32 = 1000
+
+/// Stands for PAF_AFFECT_ONE while an explosion is to hit all. PAF_* has nothing there.
+const WAS_AFFECT_ONE: u32 = 0x40000000
+
+priv fn Projectile.affects_one(pro: Projectile) -> bool { pro.data.area is .Some(shape) && shape.flags & PAF_AFFECT_ONE != 0 }
+
+/// Whether it hits those around it in the next step.
+priv fn Projectile.explodes_next(pro: Projectile) -> bool { (pro.state == .Exploding || pro.state == .ExplodingAgain) && pro.extension_delay == 0 }
+
+priv fn put_core(mut world: World, id: ActorId, place: gemrb.geom.Point) { let _ = world.modify_actor(id) { mut a => a.core.position = place } }
+
+/// Takes the flag away, or gives it back.
+priv fn set_affect_one(mut flying: Vec<Projectile>, is_on: bool) {
+    let (from, to) = if is_on { (WAS_AFFECT_ONE, PAF_AFFECT_ONE) } else { (PAF_AFFECT_ONE, WAS_AFFECT_ONE) }
+    for i in 0..flying.len() {
+        let .Some(shape) = flying[i].data.area.clone() else { continue }
+        if shape.flags & from == 0 { continue }
+        shape.flags = shape.flags & ~from | to
+        flying[i].data.area = .Some(shape)
+    }
+}
+
+/// How many the next step hits, and the count that is left.
+priv fn try_step(world: World, area: AreaId, now: u64, hits_all: bool, absent: [ActorId]) -> (u64, i32) needs { std.Log, gemrb.res.Resources } fails { NotFound } {
+    let copy = world.clone()
+    let index = copy.find_area(area).get()?
+    for i in 0..copy.areas[index].projectiles.len() { if !copy.areas[index].projectiles[i].affects_one() { copy.areas[index].projectiles[i].level = NOT_NEW } }
+    if hits_all { set_affect_one(mut copy.areas[index].projectiles, false) }
+    for id in absent { put_core(mut copy, id, FAR_AWAY) }
+    provide { Effects.Off } { copy.update_projectiles(area, now) }
+    let flying = copy.areas[index].projectiles
+    let hits: u64 = 0
+    let count: i32 = 0
+    for one in flying {
+        if one.data.area is .Some(shape) && shape.flags & (PAF_AFFECT_ONE | WAS_AFFECT_ONE) != 0 { count = one.extension_targets } else if one.level != NOT_NEW { hits += 1 }
+    }
+    (hits, count)
+}
+
+/// D978: with PAF_AFFECT_ONE a count of n hits n + 1 in C++. The count that is left, and those whom C++ does not reach. None if nothing explodes.
+priv fn not_hit_in_cpp(world: World, area: AreaId, now: u64) -> Option<(i32, Vec<ActorId>)> needs { std.Log, gemrb.res.Resources } fails { NotFound } {
+    let map = world.area(area).get()?
+    // each try copies the world
+    if !map.projectiles.any({ pro => pro.affects_one() && pro.explodes_next() }) { return .None }
+    // fragments fly also without a target
+    let fragments = try_step(world, area, now, true, map.actors)?.0
+    let (all, count) = try_step(world, area, now, false, [])?
+    let hits = all - fragments
+    if hits == 0 { return .None }
+    let place: u64 = 0
+    for i in 0..map.actors.len() {
+        let absent = [other for other in map.actors if other != map.actors[i]]
+        if try_step(world, area, now, true, absent)?.0 != fragments { place += 1 }
+        if place > hits { return .Some((count, map.actors[i + 1..].to_vec())) }
+    }
+    .Some((count, []))
+}
+
+/// Launch
+priv fn launch_step(mut world: World, fight: Fight, area: AreaId, parts: [str]) needs { Effects, std.Log, gemrb.res.Resources } fails { NotFound } {
+    let changes: Vec<str> = if parts.len() > 4 { parts[4].split(",") } else { [] }
+    let (caster, from) = if parts[1] == "door" {
+        let core = world.area(area).get()?.doors.get_view(0).get()?.core
+        (core.id, core.position)
+    } else if other_person(fight, parts[1])? is .Some(who) { (who.id, world.actor(who).get()?.core.position) } else { (0u32, at(600, 900)) }
+    let pro = world.make_projectile(field_bits(parts, 2))
+    pro.caster = caster
+    pro.level = 7
+    change_projectile(mut pro, changes)
+    let goal = parts[3]
+    let to: Target = if goal.starts_with("~") { .Unfollowed(person_of(fight, goal[1..])?.id) } else if goal.contains(".") { .Place(dotted_point(goal)) } else { .Object(person_of(fight, goal)?.id) }
+    match to {
+        .Object(id) | .Unfollowed(id) => touch_like_cpp(world, mut pro, ActorId { id }),
+        _ => {}
+    }
+    let number = world.next_projectile
+    world.launch(pro, area, from, to)
+    stay_like_cpp(mut world, area, number)?
+    for change in changes { if change.starts_with("goal=") { aim_first(mut world, area, dotted_point(change[5..]))? } }
+}
+
+/// StillFlies
+priv fn still_flies(world: World, area: AreaId) -> bool fails { NotFound } {
+    let flying = world.area(area).get()?.projectiles
+    !flying.is_empty() && !flying.any({ pro => pro.state == .AwaitingTrigger || pro.state == .Exploding || pro.state == .ExplodingAgain })
+}
+
+/// FlightTick
+priv fn flight_tick(mut world: World, mut fight: Fight, area: AreaId, ms: u64) needs { Effects, GuiRules, std.Log, gemrb.res.Resources } {
+    fight.clock += ms
+    world.game.time += 1
+    let _ = try update_like_cpp(mut world, area, fight.clock)
+}
+
+/// StartsOf
+priv fn starts_text(mut world: World, id: ActorId, area: AreaId, number: u32) -> str needs { Effects, std.Log, gemrb.res.Resources } fails { NotFound } {
+    let index = world.find_area(area).get()?
+    let parts: Vec<str> = []
+    for face in 0i32..16 {
+        turn(mut world, id, gemrb.geom.Orientation.from_index(face))
+        let pro = projectile_for(mut world, .Some(id), number, [])
+        let from = world.actor(id).get()?.core.position
+        world.launch(pro, area, from, .Place(at(100, 100)))
+        for one in world.areas[index].projectiles { parts.push("${point_text(one.position)},${one.height}") }
+        world.areas[index].projectiles = []
+    }
+    list_or_dash(parts, " ")
+}
+
+/// AttacksOf
+priv fn attacks_text(mut world: World, mut fight: Fight, id: ActorId, area: AreaId, ticks: i32) -> str needs { Effects, GuiRules, std.Log, gemrb.res.Resources } fails { NotFound } {
+    let answers: Vec<str> = []
+    let before = ""
+    for tick in 1..=ticks {
+        fight.clock += TICK_MS
+        world.game.time += 1
+        let seeds = world.rng.clone()
+        let known = world.area(area).get()?.projectiles.len()
+        world.update_actor(id, fight.clock)
+        let launched = if world.area(area).get()?.projectiles.len() == known { "" } else { flights_text(mut world, area)? }
+        world.show_actor(id, fight.clock)
+        let count = draws(mut seeds, world.rng)
+        let looks = shown_text(world, id)?
+        if looks != before || count != 0 || !launched.is_empty() { answers.push("$tick:$looks${if count != 0 { "+$count" } else { "" }}$launched") }
+        before = looks
+    }
+    std.text.join(answers, " ")
+}
+
+/// BurnsOf
+priv fn burns_text(mut world: World, mut fight: Fight, area: AreaId, ticks: u32) -> str needs {
+    Notes, Effects, GuiRules, std.Log, gemrb.res.Resources, std.test.Asserts
+} fails { NotFound } {
+    let text = ""
+    let quiet = ""
+    let tick: u32 = 0
+    while tick < ticks && !world.area(area).get()?.projectiles.is_empty() {
+        tick += 1
+        let seeds = world.rng.clone()
+        flight_tick(mut world, mut fight, area, FLIGHT_MS)
+        let count = draws(mut seeds, world.rng)
+        let flights = flights_text(mut world, area)?
+        let events = flight_events_text(mut world)
+        let line = "$tick$flights draws $count$events"
+        if count != 0 || events.contains("effects on") || events.contains("spell ") { text.push(" $line") } else { quiet.push("$line\n") }
+    }
+    "$tick ${gemrb.testkit.hex64(gemrb.testkit.hash_bytes(std.bytes.of_str(quiet)))}$text"
+}
+
+/// TrapsOf
+priv fn traps_text(world: World, area: AreaId) -> str {
+    let waiting = std.text.join([" $place" for place in world.traps_of(area, true)], "")
+    let others = std.text.join([" $place" for place in world.traps_of(area, false)], "")
+    "waiting$waiting others$others"
+}
+
+/// EntersOf: loads the area and moves these people there.
+priv fn enters_text(mut world: World, fight: Fight, name: str, letters: str) -> str needs {
+    Creatures, Notes, Effects, GuiRules, std.Log, gemrb.res.Resources, std.test.Asserts
+} fails { NotFound } {
+    let area = world.load_area(resource(name)) catch { AreaError { .. } => fail NotFound {} }
+    world.game.current = .Some(area)
+    let index = world.find_area(area).get()?
+    world.areas[index].fill_explored(true)
+    world.areas[index].visible = Vec.filled(world.areas[index].visible.len(), 0xffu8)
+    for letter in ["a", "b"] {
+        if !letters.contains(letter) { continue }
+        let id = person_of(fight, letter)?
+        let place = world.actor(id).get()?.core.position
+        world.move_actor(id, .Some(area))?
+        world.set_position(id, place, false)
+    }
+    let _ = fight_events_text(mut world)
+    world.rng = gemrb.rng.Rng.new(1)
+    let text = traps_text(world, area)
+    let flying = world.area(area).get()?.projectiles
+    for i in 0..flying.len() { text.push("; $i by ${number_or_dash(flying[i].caster)} level ${flying[i].level} ${all_effects_text(flying[i].effects)}") }
+    text
+}
+
+/// FlightStep: the line for a step.
+priv fn flight_line(mut world: World, mut fight: Fight, step: str) -> str needs {
+    Creatures, Notes, Effects, GuiRules, std.Log, gemrb.res.Resources, std.test.Asserts
+} fails { NotFound } {
+    let area = world.game.current.get()?
+    let parts = step.split(":")
+    let people = fight.people.clone()
+    let letters = people.keys()
+    letters.sort()
+    let before = [snapshot_of(world, person_of(fight, letter)?)? for letter in letters]
+    let seeds = world.rng.clone()
+    let answer = "-"
+    match parts[0] {
+        "launch" => launch_step(mut world, fight, area, parts)?,
+        "fly" => flight_tick(mut world, mut fight, area, field_number(parts, 1, 66).to_u64()),
+        "skip" => for _ in 0..field_int(parts, 1) { if still_flies(world, area)? { flight_tick(mut world, mut fight, area, FLIGHT_MS) } }
+        "hit" => {
+            launch_step(mut world, fight, area, parts)?
+            let ticks: u32 = 0
+            while ticks < 40 && still_flies(world, area)? {
+                flight_tick(mut world, mut fight, area, FLIGHT_MS)
+                ticks += 1
+            }
+            answer = "$ticks"
+        }
+        "rolls" => {
+            answer = ""
+            let start: Vec<str> = ["launch", parts[1].clone(), parts[2].clone(), parts[3].clone(), parts[5].clone()]
+            for _ in 0..field_int(parts, 4) {
+                launch_step(mut world, fight, area, start)?
+                for _ in 0i32..40 { if still_flies(world, area)? { flight_tick(mut world, mut fight, area, FLIGHT_MS) } }
+                answer.push(if fight_events_text(mut world).contains("WPRAY2") { "h" } else { "m" })
+            }
+        }
+        "burn" => {
+            answer = burns_text(mut world, mut fight, area, field_bits(parts, 1))?
+            // it has told the numbers
+            seeds = world.rng.clone()
+        }
+        "puts" => world.set_position(person_of(fight, parts[1])?, dotted_point(parts[2]), false),
+        "seed" => {
+            world.rng = gemrb.rng.Rng.new(field_bits(parts, 1).to_u64())
+            seeds = world.rng.clone()
+        }
+        "enters" => {
+            answer = enters_text(mut world, fight, parts[1], if parts.len() > 2 { parts[2].clone() } else { "" })?
+            seeds = world.rng.clone()
+            area = world.game.current.get()?
+        }
+        "traps" => answer = traps_text(world, area),
+        "with" => {
+            take_word(mut world, mut fight, parts[1])?
+            // C++ does not tell the trigger of a new creature here
+            for id in fight.people.values() { let _ = world.modify_actor(id) { mut a => a.core.triggers = [] } }
+        }
+        "starts" => answer = starts_text(mut world, person_of(fight, parts[1])?, area, field_bits(parts, 2))?,
+        "goes" => {
+            let id = person_of(fight, parts[1])?
+            // a member stays in the game
+            if world.game.party.contains(id) { world.move_actor(id, .None)? } else { let _ = world.remove_actor(id) }
+            let _ = fight.people.remove(parts[1])
+        }
+        "shake" => {
+            world.game.timer.start = fight.clock
+            world.shake_screen(at(field_int(parts, 1), field_int(parts, 1)), field_int(parts, 1))
+        }
+        "timer" => {
+            fight.clock += field_bits(parts, 1).to_u64()
+            let now = fight.clock
+            answer = "${bit(provide { Scripts.Off } { world.update_timer(now) })}"
+        }
+        _ => {
+            answer = attacks_text(mut world, mut fight, person_of(fight, parts[1])?, area, field_int(parts, 2))?
+            // it has told the numbers
+            seeds = world.rng.clone()
+        }
+    }
+    let count = draws(mut seeds, world.rng)
+    let changes = ""
+    for i in 0..letters.len() {
+        if !fight.people.contains(letters[i]) { continue }
+        let own = changes_of(mut world, person_of(fight, letters[i])?, before[i])?
+        if !own.is_empty() { changes.push(" ${letters[i]}[${std.text.join(own, "; ")}]") }
+    }
+    let flights = flights_text(mut world, area)?
+    "$step = $answer$flights |$changes draws $count${flight_events_text(mut world)}"
+}
+
+/// A sound that moves or stops is no event of the vectors.
+priv fn flight_events_text(mut world: World) -> str needs { Notes, std.Log, gemrb.res.Resources, std.test.Asserts } {
+    // the notes point into the list, so the places stay
+    for i in 0..world.events.len() { if world.events[i] is .ChangeSound(_) { world.events[i] = .Refresh(0) } }
+    fight_events_text(mut world)
+}
+
+priv fn check_flights(section: str, changes: Vec<(u64, str, str)> = []) needs { std.sys.Fs, std.Log, std.test.Asserts } fails { std.sys.IoError, std.Malformed, NotFound, AreaError } {
+    check_fights(section, changes, "world.txt", true, "projectiles")?
+}
+
+/// The demo has only its own files, with a projectl.ids that names nothing, and with creatures that draw numbers.
+priv fn numbered_files(game: str) -> gemrb.res.Manager needs { std.Log, std.sys.Fs } fails { std.sys.IoError } {
+    if game != "demo" { return game_files(game)? }
+    let manager = gemrb.res.Manager.new()
+    for dir in ["gemrb/override/shared", "gemrb/unhardcoded/shared", "demo/override"] { manager.add(dir, gemrb.res.Source.cached(dir)?) }
+    manager
+}
+
+/// ProjectileNumbers of WorldVectors.h.
+priv fn check_numbers(game: str, seed: u64) needs { std.sys.Fs, std.Log, std.test.Asserts } fails { std.sys.IoError, std.Malformed, NotFound, AreaError } {
+    provide { gemrb.res.Live(numbered_files(game)?), Creatures.Files, Noted } {
+        let world = vector_world(seed)?
+        let _ = fight_events_text(mut world)
+        // the draws of the area count too
+        let before = gemrb.rng.Rng.new(seed)
+        // the first line tells how many there are
+        let count = number_at(gemrb.testkit.section_lines("world.txt", "projectile numbers of $game")?[0][6..], 10)
+        let lines = gemrb.testkit.Vectors.new(100)
+        lines.line("count $count")
+        for i in 0..=count + 3 {
+            let number = if i == count + 3 { 65535 } else { i }
+            let pro = world.make_projectile(number)
+            let named = if world.make_projectile_named(pro.name) is .Some(other) { other.kind.to_i32() } else { -1 }
+            lines.line("$number is ${projectile_kind_text(pro)} by name $named")
+        }
+        lines.line("draws ${draws(mut before, world.rng)}${fight_events_text(mut world)}")
+        lines.assert_equal("world.txt", "projectile numbers of $game")?
+    }
+}
+
+test "T616 numbers of projectiles in BG1" { provide { std.sys.Host, std.Log.Null } { check_numbers("bg1", 616)? } }
+test "T616 numbers of projectiles in BG2" { provide { std.sys.Host, std.Log.Null } { check_numbers("bg2", 616)? } }
+test "T616 numbers of projectiles in the Enhanced Editions" {
+    provide { std.sys.Host, std.Log.Null } {
+        check_numbers("bg2ee", 616)?
+        check_numbers("bgee", 616)?
+    }
+}
+test "T616 numbers of projectiles in Heart of Winter" { provide { std.sys.Host, std.Log.Null } { check_numbers("how", 616)? } }
+test "T616 numbers of projectiles in IWD" { provide { std.sys.Host, std.Log.Null } { check_numbers("iwd", 616)? } }
+test "T616 numbers of projectiles in IWD2" { provide { std.sys.Host, std.Log.Null } { check_numbers("iwd2", 616)? } }
+test "T616 numbers of projectiles in Planescape" { provide { std.sys.Host, std.Log.Null } { check_numbers("pst", 616)? } }
+test "T616 numbers of projectiles in the demo" { provide { std.sys.Host, std.Log.Null } { check_numbers("demo", 616)? } }
+
+test "T616 a projectile without a number or a file" {
+    let one = default_projectile()
+    assert one.data.speed == 20 && one.data.flags == 2 && one.name.is_empty() && one.kind == 0 && one.data.area.is_none() && one.state == .New
+}
+
+/// What the projectiles of the vectors show themselves: the travel, the shadow, the flames, and the travel of those that they launch.
+const OWN_PICTURES: [str; 9] = ["travel", "shadow", "spmagmis", "spflames", "spccoldl", "spsecond", "spsmpuff", "hlymite", "spboom"]
+
+/// EveryAnimation for the vectors: their animations have 256 cycles, which a projectile counts as none, so it has no picture, but its trails and the center of its explosion have one.
+layer TrailAnimations(manager: view gemrb.res.Manager, bam: str): gemrb.res.Resources needs { std.Log, std.sys.Fs } {
+    fn has(name: str, format: gemrb.res.Format, silent: bool) -> bool { manager.has(name, format, silent) }
+    fn find(name: str, format: gemrb.res.Format, silent: bool) -> Option<gemrb.res.Resource> {
+        if format.extension != "bam" || name == "" { return manager.find(name, format, silent) }
+        if OWN_PICTURES.any({ picture => name.lower() == picture }) { return .None }
+        if (try gemrb.res.Resource.open(bam, "$name.bam")) is .Ok(file) { .Some(move file) } else { .None }
+    }
+}
+
+/// The bits of PEF_* for the cases of `Flights`.
+const FLIGHT_FLAGS: [u32; 27] = [
+    0, PEF_BOUNCE, PEF_CONTINUE, PEF_FREEZE, PEF_NO_TRAVEL, PEF_TRAIL, PEF_CURVE, PEF_RANDOM, PEF_PILLAR, PEF_HALFTRANS, PEF_TINT, PEF_ITERATION | PEF_CURVE, PEF_DEFSPELL, PEF_FALLING, PEF_INCOMING, PEF_LINE,
+    PEF_BACKGROUND, PEF_NO_TRAVEL | PEF_POP, PEF_FADE, PEF_TEXT, PEF_WANDERING, PEF_CYCLE, PEF_RGB, PEF_TOUCH, PEF_DELAY, PEF_FALLING | PEF_INCOMING, PEF_BOUNCE | PEF_CONTINUE,
+]
+
+/// Flights of WorldVectors.h.
+priv fn flights_made(seed: u64) -> gemrb.testkit.Vectors needs { Creatures, Notes, Effects, GuiRules, std.Log, gemrb.res.Resources, std.test.Asserts } fails { AreaError, NotFound } {
+    let world = vector_world(seed)?
+    let area = world.game.current.get()?
+    let index = world.find_area(area).get()?
+    world.rng = gemrb.rng.Rng.new(seed)
+    let _ = fight_events_text(mut world)
+    let lines = gemrb.testkit.Vectors.new(150)
+    let inputs = gemrb.testkit.Inputs.new(seed)
+    let now = CLOCK_START
+    for n in 0u64..270 {
+        let seeds = world.rng.clone()
+        let flag = FLIGHT_FLAGS[n % FLIGHT_FLAGS.len()]
+        let (x, y) = (inputs.pick(100, 1100), inputs.pick(100, 900))
+        let face = inputs.pick(0, 15)
+        let (dx, dy) = (inputs.pick(-400, 400), inputs.pick(-400, 400))
+        let goal = at(std.num.max(0, x + dx), std.num.max(0, y + dy))
+        let kind = inputs.pick(0, 4)
+        let step_x = if kind == 2 { inputs.pick(-9, 9) } else { 0 }
+        let step_y = if kind == 2 { inputs.pick(-9, 9) } else { 0 }
+        let last = if kind == 3 { inputs.pick(1, 15) } else { 0 }
+        let caster = put_creature(mut world, area, .Protagon, at(x, y))?
+        let target = put_creature(mut world, area, .Rabbit, goal)?
+        turn(mut world, caster, gemrb.geom.Orientation.from_index(face))
+        put_stats(mut world, target, [(gemrb.ie.IE_EA, gemrb.ie.EA_ENEMY)])
+
+        let is_iteration = flag & PEF_ITERATION != 0
+        let pro = default_projectile()
+        pro.name = resource(if is_iteration { "SPMAGMIS" } else { "TESTER" })
+        pro.kind = if is_iteration { 70 } else { 5 }
+        pro.data.ext_flags = flag
+        pro.data.speed = inputs.pick(3, 45).to_u16()
+        if inputs.pick(0, 11) == 0 { pro.data.speed = 0 }
+        pro.data.flags = if inputs.pick(0, 1) != 0 { 2 } else { 0 }
+        if inputs.pick(0, 3) == 0 { pro.data.flags |= 4 }
+        if inputs.pick(0, 7) == 0 { pro.data.flags |= PSF_BACKGROUND }
+        let some = inputs.pick(0, 1023)
+        pro.data.travel_flags = (some & inputs.pick(0, 1023) & ~64).to_u32()
+        pro.data.aim = [1u8, 5, 9, 16][inputs.pick(0, 3).to_u64()]
+        pro.range = inputs.pick(5, 60).to_u32()
+        pro.data.trail_images = [resource(""); 3].to_vec()
+        pro.data.trail_speeds = [0u16; 3].to_vec()
+        for i in 0u64..3 {
+            if inputs.pick(0, 2) == 0 { pro.data.trail_images[i] = resource("TRAIL${["A", "B", "C"][i]}") }
+            pro.data.trail_speeds[i] = inputs.pick(0, 6).to_u16()
+        }
+        pro.data.smoke_speed = inputs.pick(0, 5).to_u8()
+        pro.data.smoke_animation = 0x6000
+        pro.data.ids_type = inputs.pick(2, 8).to_u16()
+        if inputs.pick(0, 3) != 0 { pro.data.ids_type = 0 }
+        pro.data.ids_value = inputs.pick(0, 3).to_u16()
+        if inputs.pick(0, 2) == 0 { pro.data.failure_spell = resource("WPRAY1") }
+        if inputs.pick(0, 2) == 0 { pro.data.success_spell = resource("WPRAY2") }
+        if inputs.pick(0, 4) != 0 { pro.effects = two_effects() }
+        pro.shake = inputs.pick(0, 9)
+        let gradient = inputs.pick(0, 60).to_u8()
+        pro.data.gradients = [gradient; 7].to_vec()
+        pro.data.smoke_gradients = [gradient; 7].to_vec()
+        pro.data.image = resource("TRAVEL")
+        pro.data.shadow = resource("SHADOW")
+        pro.data.firing_sound = resource("FIRE")
+        pro.data.arrival_sound = resource("ARRIVE")
+        pro.data.text = 77
+        pro.caster = caster.id
+        pro.level = 7
+        let who = "caster ${id_text(caster.id)} ${x},${y} target ${id_text(target.id)} ${point_text(goal)}"
+        lines.line("$n made ${projectile_kind_text(pro)} $who kind $kind ${pro.data.ids_type}")
+        touch_like_cpp(world, mut pro, if kind == 0 { caster } else { target })
+        world.launch(pro, area, at(x, y), if kind == 0 { .Place(goal) } else if kind == 4 { .Unfollowed(target.id) } else { .Object(target.id) })
+        if kind == 4 { aim_first(mut world, area, goal)? }
+        for tick in 0i32..300 {
+            if world.areas[index].projectiles.is_empty() { break }
+            if kind == 2 {
+                let p = world.actor(target).get()?.core.position
+                world.set_position(target, at(std.num.max(0, p.x + step_x), std.num.max(0, p.y + step_y)), false)
+            }
+            if kind == 3 && tick == last { let _ = world.remove_actor(target) }
+            now += FLIGHT_MS
+            world.game.time += 1
+            update_like_cpp(mut world, area, now)?
+            let flights = flights_text(mut world, area)?
+            lines.line("$n $tick$flights draws ${draws(mut seeds, world.rng)}${flight_events_text(mut world)}")
+            seeds = world.rng.clone()
+        }
+        world.areas[index].projectiles = []
+        for id in [caster, target] { let _ = world.remove_actor(id) }
+    }
+    lines
+}
+
+test "T617 flights of projectiles with each flag" {
+    provide { std.sys.Host, std.Log.Null } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        write_vector_files(t.path())?
+        let manager = game_files("bg2", t.path())?
+        let lines = provide { TrailAnimations(manager, "${t.path()}/all.bam"), Creatures.Files, Noted } { flights_made(617)? }
+        lines.assert_equal("world.txt", "travel of projectiles")?
+    }
+}
+
+/// The bits of the flags of an area for the ten shapes of `Explosions`.
+const EXPLOSION_SHAPES: [u32; 10] = [0, PAF_CONE, 0, 0, PAF_TRIGGER, 0xC, 0x2004, 0x10, 0x10, 0x420]
+
+/// Those of these bits that `Explosions` draws, and those of area_flags.
+const DRAWN_AREA_BITS: u32 = 0x1 | PAF_INANIMATE | PAF_TARGET | PAF_LEV_MAGE | PAF_LEV_CLERIC | PAF_NO_WALL | PAF_DELAY | 0x8000
+const TILED: u32 = 0x1000
+
+/// Explosions of WorldVectors.h.
+priv fn explosions_made(seed: u64) -> gemrb.testkit.Vectors needs { Creatures, Notes, Effects, GuiRules, std.Log, gemrb.res.Resources, std.test.Asserts } fails { AreaError, NotFound } {
+    let world = vector_world(seed)?
+    let area = world.game.current.get()?
+    let index = world.find_area(area).get()?
+    world.rng = gemrb.rng.Rng.new(seed)
+    let _ = fight_events_text(mut world)
+    let lines = gemrb.testkit.Vectors.new(150)
+    let inputs = gemrb.testkit.Inputs.new(seed)
+    let others: Vec<u16> = []
+    for name in ["SPSMPUFF", "INVTRAV", "REDHOLY", "SPBOOM1"] { others.push(if world.make_projectile_named(resource(name)) is .Some(one) { one.kind } else { 0 }) }
+    let door = world.areas[index].doors[0].core.id
+    let now = CLOCK_START
+    for n in 0u64..120 {
+        let seeds = world.rng.clone()
+        let shape = n % 10
+        let is_trap = shape >= 4 && shape <= 6
+        let goal = at(inputs.pick(300, 900), inputs.pick(300, 700))
+        let kind = inputs.pick(0, 4)
+        let from = goal.add(at(inputs.pick(-200, 200), inputs.pick(-200, 200)))
+        let face = inputs.pick(0, 15)
+        let people: Vec<ActorId> = []
+        let places: Vec<gemrb.geom.Point> = []
+        let caster = if kind == 3 { door } else { 0 }
+        if kind < 3 {
+            let who = put_creature(mut world, area, .Protagon, from)?
+            put_stats(mut world, who, [(gemrb.ie.IE_EA, [gemrb.ie.EA_PC, gemrb.ie.EA_ENEMY, gemrb.ie.EA_NEUTRAL][kind.to_u64()])])
+            turn(mut world, who, gemrb.geom.Orientation.from_index(face))
+            people.push(who)
+            places.push(from)
+            caster = who.id
+        }
+        for _ in 0i32..8 {
+            let is_rabbit = inputs.pick(0, 1) != 0
+            let place = goal.add(at(inputs.pick(-200, 200), inputs.pick(-200, 200)))
+            let who = put_creature(mut world, area, if is_rabbit { .Rabbit } else { .Protagon }, place)?
+            put_stats(mut world, who, [(gemrb.ie.IE_EA, [gemrb.ie.EA_PC, gemrb.ie.EA_CHARMED, gemrb.ie.EA_NEUTRAL, gemrb.ie.EA_ENEMY][inputs.pick(0, 3).to_u64()])])
+            if inputs.pick(0, 7) == 0 { put_stats(mut world, who, [(gemrb.ie.IE_STATE_ID, gemrb.ie.STATE_DEAD)]) }
+            if is_trap { world.set_position(who, place.add(at(2000, 0)), false) }
+            people.push(who)
+            places.push(place)
+        }
+        let back = inputs.pick(5, 40)
+        let pro = default_projectile()
+        pro.name = resource("TESTER")
+        pro.kind = 5
+        let some = inputs.pick(0, 0xffff)
+        let own = gemrb.formats.ProjectileArea { flags: EXPLOSION_SHAPES[shape] | (some & inputs.pick(0, 0xffff)).to_u32() & DRAWN_AREA_BITS }
+        let more = inputs.pick(0, 0x3fff)
+        own.area_flags = (more & inputs.pick(0, 0x3fff)).to_u32() & ~TILED
+        if shape == 8 { own.area_flags |= TILED }
+        own.trigger_radius = inputs.pick(16, 250).to_u16()
+        own.explosion_radius = inputs.pick(16, 250).to_u16()
+        own.delay = inputs.pick(0, 12).to_u16()
+        own.explosion_count = inputs.pick(0, 5).to_u8()
+        own.cone_width = inputs.pick(0, 359).to_u16()
+        own.dice_count = inputs.pick(0, 2).to_u16()
+        own.dice_size = inputs.pick(1, 6).to_u16()
+        own.tile = at(inputs.pick(24, 64), inputs.pick(24, 64))
+        own.explosion_color = inputs.pick(0, 60).to_u16()
+        own.explosion_projectile = others[inputs.pick(0, 3).to_u64()]
+        own.fragment_projectile = others[inputs.pick(0, 3).to_u64()]
+        own.fragment_animation = 0x6000
+        own.explosion_kind = 0xff
+        let spread = inputs.pick(0, 2)
+        // APF_FILL
+        if spread != 0 { own.spread = resource(if spread == 2 && own.area_flags & 2 == 0 { "SPCCOLDL" } else { "SPFLAMES" }) }
+        own.secondary = resource("SPSECOND")
+        own.vvc = resource("SPCENTER")
+        own.sound = resource("BANG")
+        own.area_sound = resource("AGAIN")
+        pro.data.speed = inputs.pick(5, 40).to_u16()
+        // PSF_IGNORE_CENTER
+        pro.data.flags = if inputs.pick(0, 1) != 0 { PSF_FLYING | 16 } else { PSF_FLYING }
+        if inputs.pick(0, 3) == 0 { pro.data.ext_flags |= PEF_TRAIL }
+        if inputs.pick(0, 2) == 0 { pro.data.success_spell = resource("WPRAY2") }
+        if shape == 2 { pro.data.ext_flags |= PEF_LINE }
+        if shape == 3 { pro.data.ext_flags |= PEF_WALL }
+        let dice = "dice ${own.dice_count}d${own.dice_size} tile ${point_text(own.tile)}"
+        pro.data.area = .Some(own)
+        pro.data.aim = 9
+        pro.data.image = resource("TRAVEL")
+        pro.data.arrival_sound = resource("ARRIVE")
+        pro.effects = two_effects()
+        pro.caster = caster
+        pro.level = if caster != 0 { 7 } else { pro.level }
+        lines.line("$n made ${projectile_kind_text(pro)} caster ${number_or_dash(caster)} ${point_text(from)} goal ${point_text(goal)} $dice")
+        let text = ""
+        for who in people {
+            let actor = world.actor(who).get()?
+            text.push(" ${id_text(who.id)}:${point_text(actor.core.position)}:${actor.base[gemrb.ie.IE_EA.to_u64()]}:${actor.base[gemrb.ie.IE_STATE_ID.to_u64()]}")
+        }
+        lines.line("$n people back $back$text")
+        world.launch(pro, area, from, .Place(goal))
+        for tick in 0i32..200 {
+            if world.areas[index].projectiles.is_empty() { break }
+            if is_trap && tick == back { for i in 0..people.len() { world.set_position(people[i], places[i], false) } }
+            now += FLIGHT_MS
+            world.game.time += 1
+            update_like_cpp(mut world, area, now)?
+            let flights = flights_text(mut world, area)?
+            lines.line("$n $tick$flights draws ${draws(mut seeds, world.rng)}${flight_events_text(mut world)}")
+            seeds = world.rng.clone()
+        }
+        world.areas[index].projectiles = []
+        for id in people { let _ = world.remove_actor(id) }
+    }
+    lines
+}
+
+priv fn check_explosions(game: str, seed: u64) needs { std.sys.Env, std.sys.Fs, std.Log, std.test.Asserts } fails { std.sys.IoError, std.Malformed, NotFound, AreaError } {
+    let t = std.r#test.TempDir.with_prefix("gemrb")?
+    defer std.r#test.TempDir.close_quiet(move t)
+    write_vector_files(t.path())?
+    let manager = game_files(game, t.path())?
+    let lines = provide { TrailAnimations(manager, "${t.path()}/all.bam"), Creatures.Files, Noted } { explosions_made(seed)? }
+    lines.assert_equal("world.txt", "explosions in $game")?
+}
+
+test "T618 explosions of each shape in BG2" { provide { std.sys.Host, std.Log.Null } { check_explosions("bg2", 618)? } }
+test "T618 explosions of each shape in IWD2" { provide { std.sys.Host, std.Log.Null } { check_explosions("iwd2", 6181)? } }
+
+test "T625 a smoke without an animation clears only its own flag (D839)" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { gemrb.res.Live(game_files("bg2")?), Creatures.Files, Noted } {
+            let world = vector_world(839)?
+            let area = world.game.current.get()?
+            let index = world.find_area(area).get()?
+            for (animation, flags) in [(0x300u16, 0x8Au32), (0x7770, 0x88)] {
+                let pro = default_projectile()
+                pro.data.travel_flags = 0x8A
+                pro.data.smoke_animation = animation
+                world.launch(pro, area, at(600, 900), .Place(at(700, 900)))
+                world.update_projectiles(area, CLOCK_START + FLIGHT_MS)
+                let flying = world.areas[index].projectiles.get_cloned(0).get()?
+                assert flying.data.travel_flags == flags && flying.smoke.is_empty() == (animation == 0x7770)
+                world.areas[index].projectiles = []
+            }
+            let known = gemrb.testkit.section_lines("known_differences_world.txt", "a smoke without an animation (D839)")?
+            assert known == ["300 flags 8a", "7770 flags 2"]
+        }
+    }
+}
+
+test "T625 the projectile 0 makes no other one (D961)" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { gemrb.res.Live(fight_files("bg2", "itself", "projectiles")?), Creatures.Files, Noted } {
+            let world = vector_world(961)?
+            let area = world.game.current.get()?
+            let index = world.find_area(area).get()?
+            let target = put_creature(mut world, area, .Protagon, at(700, 900))?
+            for number in [12u32, 0] {
+                for goal in [Target.Place(at(700, 900)), .Object(target.id)] {
+                    let pro = world.make_projectile(number)
+                    assert res_text(pro.name).lower() == (if number == 0 { "itself" } else { "arrow" })
+                    world.launch(pro, area, at(600, 900), goal)
+                    world.update_projectiles(area, CLOCK_START + FLIGHT_MS)
+                    let flying = world.areas[index].projectiles
+                    assert flying.len() == 1 && flying[0].kind.to_u32() == number && flying[0].state == .Travelling
+                    world.areas[index].projectiles = []
+                }
+            }
+            let known = gemrb.testkit.section_lines("known_differences_world.txt", "a projectile with the number 0 that makes another one (D961)")?
+            assert known == ["12 place no crash", "12 actor no crash", "0 place no crash", "0 actor crash"]
+        }
+    }
+}
+
+test "T625 a counted bounce by name looks at the name of the spell (D971)" {
+    provide { std.sys.Host, std.Log.Null } {
+        let section = "a spell that is thrown back by name a number of times (D971)"
+        let lines = gemrb.testkit.section_lines("known_differences_world.txt", section)?
+        // The first case has both names. The next ones have the lines of it, with their own names, and the last one is never thrown back.
+        let changes: Vec<(u64, str, str)> = []
+        for (first, names, shown) in [(6u64, "/SOURCE/-/", "r-sSOURCE"), (10, "/SOURCE/OTHER/", "rOTHERsSOURCE"), (14, "/OTHER/SOURCE/", "rSOURCEsOTHER")] {
+            for i in 0u64..3 {
+                let like = lines[if first == 14 { 4 } else { 2 + i }].replace("/SOURCE/SOURCE/", names).replace("rSOURCEsSOURCE", shown)
+                if like != lines[first + i] { changes.push((first + i + 1, lines[first + i].clone(), like)) }
+            }
+        }
+        assert changes.len() == 6
+        check_fights(section, changes, "known_differences_world.txt", true, "projectiles")?
+    }
+}
+
+test "T625 trails are in the order of their places (D973)" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { gemrb.res.Live(fight_files("bg2", "-", "projectiles")?), Creatures.Files, Noted } {
+            let world = vector_world(973)?
+            let area = world.game.current.get()?
+            let index = world.find_area(area).get()?
+            for y in [300i32, 500, 400] {
+                let pro = world.make_projectile(233)
+                world.launch(pro, area, at(300, y), .Place(at(600, y)))
+            }
+            let differ: u64 = 0
+            let now = CLOCK_START
+            for line in gemrb.testkit.section_lines("known_differences_world.txt", "the order of the trails of projectiles (D973)")? {
+                now += FLIGHT_MS
+                world.game.time += 1
+                world.update_projectiles(area, now)
+                // C++ has the newest one first, and the place that decides is 0,0 for all. Here those further up go first.
+                let theirs: Vec<str> = [cell.replace(",0,0", "") for cell in line.split(" ")[1..]]
+                let wanted: Vec<str> = []
+                for y in ["300", "400", "500"] { for cell in theirs { if cell.ends_with(",$y") { wanted.push(cell.clone()) } } }
+                assert ["${res_text(cell.name)}@${point_text(cell.position)}" for cell in world.areas[index].cells] == wanted
+                if wanted != theirs { differ += 1 }
+            }
+            assert differ == 5
+        }
+    }
+}
+
+test "T710 flights of projectiles from files in BG2" { provide { std.sys.Host, std.Log.Null } { check_flights("flights of files in bg2")? } }
+test "T710 flights of projectiles from files in IWD2" { provide { std.sys.Host, std.Log.Null } { check_flights("flights of files in iwd2")? } }
+test "T710 flights of projectiles from files in Planescape" { provide { std.sys.Host, std.Log.Null } { check_flights("flights of files in pst")? } }
+test "T710 where projectiles start in BG2" { provide { std.sys.Host, std.Log.Null } { check_flights("starts of projectiles in bg2")? } }
+test "T710 where projectiles start in IWD2" { provide { std.sys.Host, std.Log.Null } { check_flights("starts of projectiles in iwd2")? } }
+test "T710 where projectiles start in Planescape" { provide { std.sys.Host, std.Log.Null } { check_flights("starts of projectiles in pst")? } }
+test "T711 what projectiles hit in BG2" { provide { std.sys.Host, std.Log.Null } { check_flights("hits of projectiles in bg2")? } }
+test "T711 what projectiles hit in IWD2" { provide { std.sys.Host, std.Log.Null } { check_flights("hits of projectiles in iwd2")? } }
+test "T712 projectiles while the time or the game stands still" {
+    provide { std.sys.Host, std.Log.Null } {
+        // the portraits are drawn again by the effects of the first real tick (RefreshEffects), which are WS-12
+        let changes: Vec<(u64, str, str)> = [(219u64, " | flags 4", ""), (239, " | flags 4", ""), (246, " | flags 4", "")]
+        check_flights("projectiles in stopped time in bg2", changes)?
+    }
+}
+test "T712 the projectile of an attack starts in BG2" { provide { std.sys.Host, std.Log.Null } { check_flights("launched attacks in bg2")? } }
+test "T712 the projectile of an attack starts in IWD2" { provide { std.sys.Host, std.Log.Null } { check_flights("launched attacks in iwd2")? } }
+
+test "T713 explosions of files in BG2" { provide { std.sys.Host, std.Log.Null } { check_flights("explosions of files in bg2")? } }
+test "T713 explosions of files in IWD2" { provide { std.sys.Host, std.Log.Null } { check_flights("explosions of files in iwd2")? } }
+test "T713 who and how many an explosion hits" { provide { std.sys.Host, std.Log.Null } { check_flights("counted targets in bg2")? } }
+test "T714 traps of an area in BG2" { provide { std.sys.Host, std.Log.Null } { check_flights("traps of areas in bg2")? } }
+test "T714 traps of an area in IWD2" { provide { std.sys.Host, std.Log.Null } { check_flights("traps of areas in iwd2")? } }
+
+/// The files of the vectors of projectiles, a world, and its area.
+priv fn explosion_world() -> (World, AreaId) needs { Creatures, GuiRules, Effects, std.Log, gemrb.res.Resources } fails { AreaError, NotFound } {
+    let world = vector_world(1)?
+    let area = world.game.current.get()?
+    (world, area)
+}
+
+priv fn only_projectile(world: World, area: AreaId) -> Projectile fails { NotFound } { world.area(area).get()?.projectiles.get_cloned(0).get()? }
+
+test "T713 the flames of APF_PLAYONCE play once" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { gemrb.res.Live(fight_files("bg2", "-", "projectiles")?), Creatures.Files, Noted } {
+            for (more, once) in [("0", false), ("0x2000", true)] {
+                let (world, area) = explosion_world()?
+                let pro = projectile_for(mut world, .None, 620, ["area=0/80/90/4/2/0/$more", "spread=SPFLAMES"])
+                world.launch(pro, area, at(690, 900), .Place(at(700, 900)))
+                for tick in 1u64..=20 {
+                    world.update_projectiles(area, CLOCK_START + tick * FLIGHT_MS)
+                    if !only_projectile(world, area)?.children.is_empty() { break }
+                }
+                let children = only_projectile(world, area)?.children
+                assert !children.is_empty()
+                for child in children {
+                    assert child.pictures.len() == 16
+                    // read from C++ (1660) and not run
+                    for picture in child.pictures { if picture is .Some(one) { assert one.once == once } }
+                }
+            }
+        }
+    }
+}
+
+test "T713 a trap that has exploded once goes on without anybody" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { gemrb.res.Live(fight_files("bg2", "-", "projectiles")?), Creatures.Files, Noted } {
+            let (world, area) = explosion_world()?
+            let who = put_creature(mut world, area, .Protagon, at(1000, 900))?
+            // PAF_TRIGGER and PAF_DELAYED
+            let pro = projectile_for(mut world, .None, 620, ["area=0xc/80/60/6/3"])
+            world.launch(pro, area, at(1000, 900), .Place(at(1000, 900)))
+            let now = CLOCK_START
+            for _ in 0i32..40 {
+                now += FLIGHT_MS
+                world.update_projectiles(area, now)
+                if only_projectile(world, area)?.state == .ExplodingAgain { break }
+            }
+            assert only_projectile(world, area)?.state == .ExplodingAgain
+            world.set_position(who, at(1500, 900), false)
+            // read from C++ (1004) and not run: only the state before the first explosion goes back
+            for _ in 0i32..40 {
+                now += FLIGHT_MS
+                world.update_projectiles(area, now)
+                assert !world.area(area).get()?.projectiles.any({ one => one.state == .AwaitingTrigger })
+            }
+            assert world.area(area).get()?.projectiles.is_empty()
+        }
+    }
+}
+
+test "T625 each projectile has an area of its own (D960)" {
+    provide { std.sys.Host, std.Log.Null } {
+        let section = "the second one of a kind shares its area (D960)"
+        let lines = gemrb.testkit.section_lines("known_differences_world.txt", section)?
+        // The second web is like the first one, and not as in C++. The other kinds never spread, so they are the same there, too.
+        assert lines[7] != lines[4]
+        lines[7] = lines[4].clone()
+        provide { gemrb.res.Live(fight_files("bg2", "-", "projectiles")?), Creatures.Files, Noted } {
+            let (_, start) = halves(lines[0], " | ")
+            let wrong: Vec<str> = []
+            let _ = check_group("bg2", CLOCK_START, start, lines, 1, 29, true, mut wrong)?
+            // each wall alone
+            let _ = check_group("bg2", CLOCK_START, start, lines, 33, lines.len(), true, mut wrong)?
+            if !wrong.is_empty() { std.test.fail_msg(std.text.join(wrong, "\n")) }
+
+            // both walls hit the one who stands in them, and in C++ only the last one does
+            let (world, area) = explosion_world()?
+            let fight = Fight { game: "bg2", people: Map.new(), clock: CLOCK_START }
+            for word in ["a+600,900,p", "a>4", "b+900,900", "c+900,600"] { take_word(mut world, mut fight, word)? }
+            for goal in ["900.900", "900.600"] { launch_step(mut world, fight, area, ["launch", "a", "622", goal.clone(), "fx=1"])? }
+            let _ = fight_events_text(mut world)
+            let burns = burns_text(mut world, mut fight, area, 30)?
+            for letter in ["b", "c"] { assert burns.contains("effects on ${id_text(person_of(fight, letter)?.id)} ") }
+        }
+    }
+}
+
+test "T625 a line without a way hits nobody (D962)" {
+    // C++ reads outside of its list, so there are no vectors
+    provide { std.sys.Host, std.Log.Null } {
+        provide { gemrb.res.Live(fight_files("bg2", "-", "projectiles")?), Creatures.Files, Noted } {
+            for (goal, hits) in [(at(600, 900), false), (at(800, 900), true)] {
+                let (world, area) = explosion_world()?
+                let _ = put_creature(mut world, area, .Protagon, at(640, 900))?
+                let pro = projectile_for(mut world, .None, 620, ["fx=1", "area=0/0/0/10/2", "ext=0x4000"])
+                world.launch(pro, area, at(600, 900), .Place(goal))
+                let _ = fight_events_text(mut world)
+                let fight = Fight { game: "bg2", people: Map.new(), clock: CLOCK_START }
+                let burns = burns_text(mut world, mut fight, area, 60)?
+                assert burns.contains("effects on") == hits
+                assert world.area(area).get()?.projectiles.is_empty()
+            }
+        }
+    }
+}
+
+test "T625 walls without an area or a size (D963, D975)" {
+    provide { std.sys.Host, std.Log.Null } {
+        let known = gemrb.testkit.section_lines("known_differences_world.txt", "walls without an area or a size (D963, D975)")?
+        assert known == ["12 0 no crash", "12 8000 crash", "98 0 crash"]
+        provide { gemrb.res.Live(fight_files("bg2", "-", "projectiles")?), Creatures.Files, Noted } {
+            // an arrow flies the same way with PEF_WALL
+            let ways: Vec<str> = []
+            for ext in ["0", "0x8000"] {
+                let (world, area) = explosion_world()?
+                let pro = projectile_for(mut world, .None, 12, ["ext=$ext"])
+                world.launch(pro, area, at(600, 900), .Place(at(700, 900)))
+                let fight = Fight { game: "bg2", people: Map.new(), clock: CLOCK_START }
+                ways.push(burns_text(mut world, mut fight, area, 60)?)
+            }
+            assert ways[0] == ways[1] && !ways[0].starts_with("60 ")
+
+            // The wall of fire of BG2 has no size, so it hits nobody. It is a line, too, but it is at its goal from the start.
+            let (world, area) = explosion_world()?
+            for x in [650i32, 700] { let _ = put_creature(mut world, area, .Protagon, at(x, 900))? }
+            let pro = projectile_for(mut world, .None, 98, ["fx=1"])
+            assert pro.data.ext_flags & (PEF_LINE | PEF_WALL) == PEF_LINE | PEF_WALL && pro.data.area.is_some()
+            world.launch(pro, area, at(600, 900), .Place(at(700, 900)))
+            let _ = fight_events_text(mut world)
+            let fight = Fight { game: "bg2", people: Map.new(), clock: CLOCK_START }
+            // 10 times its delay of 600
+            let burns = burns_text(mut world, mut fight, area, 6100)?
+            assert !burns.contains("effects on") && burns.starts_with("600")
+            assert world.area(area).get()?.projectiles.is_empty()
+        }
+    }
+}
+
+test "T625 the center of an explosion is at the explosion (D972)" {
+    provide { std.sys.Host, std.Log.Null } {
+        let known = gemrb.testkit.section_lines("known_differences_world.txt", "the center of an explosion (D972)")?
+        assert known == ["SPFIREPI 0,0", "shown 0,0 ffffffff 0", "SPCOMEX1 0,0", "shown 0,0 ffffffff 0", "SPCOMEX2 699,900", "shown 699,900 ffffffff 0"]
+        provide { gemrb.res.Live(fight_files("bg2", "-", "projectiles")?), Creatures.Files, Noted } {
+            for (name, others) in [("SPFIREPI", 0u64), ("SPCOMEX1", 1)] {
+                let (world, area) = explosion_world()?
+                let index = world.find_area(area).get()?
+                let pro = projectile_for(mut world, .None, 620, ["area=0x400/80/80/4/1/0/9", "color=3", "spread=-/-/$name", "ext=0x10"])
+                world.launch(pro, area, at(600, 900), .Place(at(700, 900)))
+                for tick in 1u64..=20 { world.update_projectiles(area, CLOCK_START + tick * FLIGHT_MS) }
+                let cells = world.areas[index].cells
+                assert cells.len() == 1 + others
+                for cell in cells {
+                    let single = cell.entries[0].single[0]
+                    assert cell.position == at(699, 900) && single.position == at(699, 900)
+                    // the second one has no color in C++ either
+                    let has_color = single.tint != gemrb.image.Color { r: 255, g: 255, b: 255, a: 255 }
+                    assert has_color == (res_text(cell.name) == name)
+                }
+            }
+        }
+    }
+}
+
+test "T625 a pillar with more cycles than directions (D974)" {
+    // C++ writes outside of its list, so there are no vectors
+    provide { std.sys.Host, std.Log.Null } {
+        provide { gemrb.res.Live(fight_files("bg2", "-", "projectiles")?), Creatures.Files, Noted } {
+            let (world, area) = explosion_world()?
+            let pro = projectile_for(mut world, .None, 12, ["ext=0x80", "image=PF03"])
+            world.launch(pro, area, at(600, 900), .Place(at(700, 900)))
+            world.update_projectiles(area, CLOCK_START + FLIGHT_MS)
+            let flying = only_projectile(world, area)?
+            assert flying.data.aim == 80 && flying.pictures.len() == 16 && !flying.pictures.any({ picture => picture.is_none() })
+        }
+    }
+}
+
+test "T625 the followers of a cone of cold that fills its area have places of their own (D838)" {
+    // the section of D838 has the crash of C++, so only the numbers of children come from its code
+    provide { std.sys.Host, std.Log.Null } {
+        provide { gemrb.res.Live(fight_files("bg2", "-", "projectiles")?), Creatures.Files, Noted } {
+            let (world, area) = explosion_world()?
+            let pro = projectile_for(mut world, .None, 620, ["area=0/80/100/4/2/0/2", "spread=SPCCOLDL"])
+            world.launch(pro, area, at(690, 900), .Place(at(700, 900)))
+            for tick in 1u64..=20 {
+                world.update_projectiles(area, CLOCK_START + tick * FLIGHT_MS)
+                if !only_projectile(world, area)?.children.is_empty() { break }
+            }
+            let children = only_projectile(world, area)?.children
+            // (100 + 15) / 16 * 2, and four followers for each
+            assert children.len() == 70
+            for child in children {
+                let way = child.destination.sub(at(700, 900))
+                assert way.x * way.x + way.y * way.y <= 101 * 101
+            }
+        }
+    }
+}
+
+// ---- T625, D978 to D998: `update_projectiles` itself, as `flight_tick` does what C++ does ----
+
+/// So many ticks from the time `now`, or until nothing flies. What happened, as in the vectors.
+priv fn flown(mut world: World, area: AreaId, ticks: u64, now: u64 = CLOCK_START) -> str needs {
+    Notes, Effects, std.Log, gemrb.res.Resources, std.test.Asserts
+} fails { NotFound } {
+    let _ = fight_events_text(mut world)
+    for tick in 1..=ticks {
+        if world.area(area).get()?.projectiles.is_empty() { break }
+        world.update_projectiles(area, now + tick * FLIGHT_MS)
+    }
+    fight_events_text(mut world)
+}
+
+/// Projectile.cpp:1279 to 1291. The section "counted targets in bg2" has one target more for each case with 0x8000.
+test "T625 an explosion with a count of targets hits no more than that (D978)" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { gemrb.res.Live(fight_files("bg2", "-", "projectiles")?), Creatures.Files, Noted } {
+            // dice, flags of areapro.2da, levels of the four targets, how many are hit. Without dice the count is 1.
+            for (dice, more, level, hits) in [
+                ("0/6", "0", 1u32, 1u64), ("1/1", "0", 1, 1), ("2/1", "0", 1, 2), ("3/1", "0", 1, 3), ("6/1", "0", 1, 4),
+                // by their levels: who uses the count up is still hit
+                ("1/1", "0x400", 3, 1), ("4/1", "0x400", 3, 2), ("6/1", "0x400", 3, 2),
+            ] {
+                let (world, area) = explosion_world()?
+                for x in [680i32, 690, 700, 710] {
+                    let id = put_creature(mut world, area, .Rabbit, at(x, 900))?
+                    let _ = world.modify_actor(id) { mut a => for stat in [gemrb.ie.IE_LEVEL, gemrb.ie.IE_CLASSLEVELSUM] { set_both(mut a, stat, level) } }
+                }
+                let pro = projectile_for(mut world, .None, 620, ["fx=1", "area=0x8000/80/80/3/1/0/$more", "dice=$dice"])
+                world.launch(pro, area, at(690, 900), .Place(at(700, 900)))
+                let count = flown(mut world, area, 60)?.split(" 12(5,2)").len() - 1
+                if count != hits { std.test.fail_msg("dice $dice flags $more level $level: $count hits and not $hits") }
+            }
+        }
+    }
+}
+
+/// Projectile.cpp:462. The sections "hits of projectiles in bg2" and "in iwd2" have the answers of C++.
+test "T625 a touch needs the right kind of target and a good roll (D983)" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { gemrb.res.Live(fight_files("bg2", "-", "projectiles")?), Creatures.Files, Noted } {
+            // The kind of the target, whether there is a caster, what the dice show, and whether it hits. 20 always hits, and 1 never does.
+            for (race, has_caster, dice, hits) in [
+                (3u32, true, 20i64, true), (3, true, 1, false), (4, true, 20, false), (4, true, 1, false), (3, false, 1, true), (4, false, 20, false),
+            ] {
+                let (world, area) = explosion_world()?
+                let caster = put_creature(mut world, area, .Protagon, at(600, 900))?
+                let target = put_creature(mut world, area, .Rabbit, at(640, 900))?
+                let _ = world.modify_actor(target) { mut a => set_both(mut a, gemrb.ie.IE_RACE, race) }
+                // PEF_TOUCH, and only for the race 3
+                let pro = projectile_for(mut world, if has_caster { .Some(caster) } else { .None }, 12, ["fx=1", "ext=0x1000000", "ids=4/3"])
+                world.launch(pro, area, at(600, 900), .Object(target.id))
+                let seed: u64 = 1
+                loop {
+                    let rng = gemrb.rng.Rng.new(seed)
+                    if (rng.between(1, 20) ?? 0) == dice { break }
+                    seed += 1
+                }
+                world.rng = gemrb.rng.Rng.new(seed)
+                let before = world.rng.clone()
+                let events = flown(mut world, area, 60)?
+                let name = "race $race caster $has_caster dice $dice"
+                if events.contains(" 12(5,2)") != hits { std.test.fail_msg("$name: ${if hits { "no hit" } else { "a hit" }}") }
+                // the wrong kind needs no roll
+                let count = draws(mut before, world.rng)
+                if !hits && count != bit(race == 3).to_u64() { std.test.fail_msg("$name: $count rolls") }
+            }
+        }
+    }
+}
+
+/// Projectile.cpp:1463 and 1773. In the last case of the section "counted targets in bg2" with a random fragment (parts=78/232) the explosion of C++ moves.
+test "T625 an explosion stays where it is when its fragment has a random place (D984)" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { gemrb.res.Live(fight_files("bg2", "-", "projectiles")?), Creatures.Files, Noted } {
+            let (world, area) = explosion_world()?
+            let pro = projectile_for(mut world, .None, 620, ["area=0x10/80/80/4/3", "parts=78/232", "tile=50/40"])
+            world.launch(pro, area, at(690, 900), .Place(at(700, 900)))
+            let place: Option<gemrb.geom.Point> = .None
+            let fragments: Vec<gemrb.geom.Point> = []
+            for tick in 1u64..=60 {
+                world.update_projectiles(area, CLOCK_START + tick * FLIGHT_MS)
+                for one in world.area(area).get()?.projectiles {
+                    if one.kind == 232 && !fragments.contains(one.origin) { fragments.push(one.origin) }
+                    if one.kind != 620 || (one.state != .Exploding && one.state != .ExplodingAgain) { continue }
+                    if place is .Some(first) { assert one.position == first } else { place = .Some(one.position) }
+                }
+            }
+            // each one has its own place, around the explosion
+            let .Some(center) = place else { fail NotFound {} }
+            assert fragments.len() == 3
+            for fragment in fragments { assert (fragment.x - center.x).abs() <= 25 && (fragment.y - center.y).abs() <= 20 }
+        }
+    }
+}
+
+/// Projectile.cpp:965
+test "T625 a line without an area hits all, also without its caster (D985)" {
+    provide { std.sys.Host, std.Log.Null } {
+        let section = "a line without an area whose caster is gone (D985)"
+        let lines = gemrb.testkit.section_lines("known_differences_world.txt", section)?
+        // Who goes away changes nothing. Without a caster from the start, the one who stands there is hit, too.
+        let (_, theirs) = halves(lines[17], " = ")
+        let (_, alive) = halves(lines[13], " = ")
+        let changes: Vec<(u64, str, str)> = [
+            (18u64, theirs, alive),
+            (21, "7 160237a510e46a1d", "7 669ab9a0a844e51e 2; 12 arrow s1 665,900,50 o12 p33/151 c32766 d0 e0 a0 t255 b0 k0 to - draws 0 | effects on #12 12(5,2)t1d0r-s-i0x0d0 17(3,1)t1d0r-s-i0x0d0 3; 12 arrow s1 731,900,50 o12 p66/151 c32765 d0 e0 a0 t255 b0 k0 to - draws 0 | effects on #13 12(5,2)t1d0r-s-i0x0d0 17(3,1)t1d0r-s-i0x0d0 4; 12 arrow s1 797,900,50 o12 p99/151 c32764 d0 e0 a0 t255 b0 k0 to - draws 0 | effects on #14 12(5,2)t1d0r-s-i0x0d0 17(3,1)t1d0r-s-i0x0d0"),
+        ]
+        check_fights(section, changes, "known_differences_world.txt", false, "projectiles")?
+    }
+}
+
+/// Projectile.cpp:744 to 753 and 1315 to 1323. The section "projectiles in stopped time in bg2" has the jumps of C++.
+test "T625 a projectile goes on from where it stood still (D986)" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { gemrb.res.Live(fight_files("bg2", "-", "projectiles")?), Creatures.Files, Noted } {
+            // an arrow on its way, and an explosion with flames
+            for (changes, before) in [("speed=20", 3u64), ("area=0/80/90/4/3,spread=SPFLAMES", 8)] {
+                let is_arrow = changes == "speed=20"
+                for is_paused in [true, false] {
+                    let ways: Vec<Vec<str>> = []
+                    for frozen in [0u64, 40] {
+                        let (world, area) = explosion_world()?
+                        let pro = projectile_for(mut world, .None, if is_arrow { 12 } else { 620 }, changes.split(","))
+                        world.launch(pro, area, at(600, 900), .Place(if is_arrow { at(900, 900) } else { at(610, 900) }))
+                        let now = CLOCK_START
+                        let way: Vec<str> = []
+                        for _ in 0..before {
+                            now += FLIGHT_MS
+                            world.update_projectiles(area, now)
+                        }
+                        if is_paused { world.control.dialog_flags = DF_FREEZE_SCRIPTS } else { world.game.time_stop_end = world.game.time + 100 }
+                        let still = flying_places(world, area)?
+                        for _ in 0..frozen {
+                            now += FLIGHT_MS
+                            world.update_projectiles(area, now)
+                            assert flying_places(world, area)? == still
+                        }
+                        world.control.dialog_flags = 0
+                        world.game.time_stop_end = 0
+                        for _ in 0i32..12 {
+                            now += FLIGHT_MS
+                            world.update_projectiles(area, now)
+                            way.push(flying_places(world, area)?)
+                        }
+                        ways.push(move way)
+                    }
+                    assert ways[0] == ways[1]
+                }
+            }
+        }
+    }
+}
+
+/// All that flies, with the flames of explosions.
+priv fn flying_places(world: World, area: AreaId) -> str fails { NotFound } {
+    let parts: Vec<str> = []
+    for one in world.area(area).get()?.projectiles {
+        parts.push(flight_text(one))
+        for child in one.children { parts.push(" ${flight_text(child)}") }
+    }
+    std.text.join(parts, "; ")
+}
+
+/// Projectile.cpp:667: the colors have to be one behind the other, as in a creature. A color has 12 places.
+test "T625 the colors of a smoke (D987)" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { gemrb.res.Live(fight_files("bg2", "-", "projectiles")?), Creatures.Files, Noted } {
+            let (world, area) = explosion_world()?
+            let pro = projectile_for(mut world, .None, 12, [])
+            pro.data.travel_flags |= PTF_SMOKE
+            pro.data.smoke_animation = 0x1200
+            pro.data.smoke_speed = 1
+            pro.data.smoke_gradients = [1u8, 2, 3, 4, 5, 6, 7]
+            world.launch(pro, area, at(600, 900), .Place(at(700, 900)))
+            for tick in 1u64..=3 { world.update_projectiles(area, CLOCK_START + tick * FLIGHT_MS) }
+            let cell = world.area(area).get()?.cells.get_cloned(0).get()?
+            let .Some(palette) = cell.entries[0].single[0].palette else { fail NotFound {} }
+            let .Some(files) = world.animation_files else { fail NotFound {} }
+            let lines: Vec<str> = []
+            for color in 1u8..=7 {
+                let wanted = gradient(files.gradients.short, color).to_owned()
+                let place: u64 = 0
+                while place < 244 && ![i for i in 0u64..12].all({ i => palette.color((place + i).to_u8()) == wanted[i] }) { place += 1 }
+                lines.push("$color at $place")
+            }
+            assert lines == ["1 at 4", "2 at 16", "3 at 28", "4 at 40", "5 at 52", "6 at 64", "7 at 76"]
+            let known = gemrb.testkit.section_lines("known_differences_world.txt", "the colors of a smoke (D987)")?
+            assert known == ["1 at 4", "2 at 36", "3 at 68", "4 at 100", "5 at 132", "6 at 164", "7 at 196"]
+        }
+    }
+}
+
+/// Projectile.cpp:1132 to 1141
+test "T625 a cone hits those at its height (D992)" {
+    provide { std.sys.Host, std.Log.Null } {
+        let section = "targets at the height of a cone (D992)"
+        let lines = gemrb.testkit.section_lines("known_differences_world.txt", section)?
+        // the first cone also hits the one at its height, and the second one no longer the one to the west
+        let west = "78 invtrav s1 700,962,50 o5 p0/35 c32767 d0 e0 a0 t255 b0 k0 to #17; "
+        let west_end = "78 invtrav s3 640,932,50 o5 p0/0 c32763 d0 e0 a0 t255 b0 k0 to #17; "
+        let (_, first) = halves(lines[3], " = ")
+        let (_, second) = halves(lines[6], " = ")
+        let changes: Vec<(u64, str, str)> = [
+            (4u64, first.clone(), first.replace(" to #15; 78 invtrav s1", " to #15; 78 invtrav s1 700,962,50 o11 p0/35 c32767 d0 e0 a0 t255 b0 k0 to #14; 78 invtrav s1")
+                .replace(" to #15; 78 invtrav s3", " to #15; 78 invtrav s3 760,932,50 o11 p0/0 c32763 d0 e0 a0 t255 b0 k0 to #14; 78 invtrav s3")
+                .replace("; effects on #13 ", "; effects on #14 12(5,2)t1d0r-s-i0x0d0; effects on #13 ").replace("f0f089cb50c5b05c", "befdcccd6b65fd8f")),
+            (7, second.clone(), second.replace(west, "").replace(west_end, "").replace("effects on #17 12(5,2)t1d0r-s-i0x0d0; ", "").replace("293390a0e0771575", "dec1937f7df59284")),
+        ]
+        check_fights(section, changes, "known_differences_world.txt", false, "projectiles")?
+    }
+}
+
+/// Projectile.cpp:1621. In the section "counted targets in bg2" the flames of the case with speed=3 are so fast that they end at once.
+test "T625 the flames of a slow projectile are slow (D993)" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { gemrb.res.Live(fight_files("bg2", "-", "projectiles")?), Creatures.Files, Noted } {
+            for speed in [1u16, 3, 7, 20] {
+                let (world, area) = explosion_world()?
+                // APF_FILL
+                let pro = projectile_for(mut world, .None, 620, ["area=0/80/90/4/3/0/2", "spread=SPFLAMES", "speed=$speed"])
+                world.launch(pro, area, at(699, 900), .Place(at(700, 900)))
+                for tick in 1u64..=80 {
+                    world.update_projectiles(area, CLOCK_START + tick * FLIGHT_MS)
+                    if !only_projectile(world, area)?.children.is_empty() { break }
+                }
+                let children = only_projectile(world, area)?.children
+                assert !children.is_empty()
+                let least = std.num.max(speed.to_i32() - 7, 1)
+                for child in children {
+                    let own = child.data.speed.to_i32()
+                    if own < least || own > speed.to_i32() { std.test.fail_msg("speed $speed: a flame has $own") }
+                }
+                // the draw is still there
+                if speed == 20 { assert children.any({ child => child.data.speed != children[0].data.speed }) }
+            }
+        }
+    }
+}
+
+/// Projectile.cpp:1480. C++ goes on until its numbers wrap around, so there are no vectors.
+test "T625 tiles without a size have 64 (D997)" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { gemrb.res.Live(fight_files("bg2", "-", "projectiles")?), Creatures.Files, Noted } {
+            let counts: Vec<u64> = []
+            for tile in ["64/64", "-1/64", "64/-20", "0/0", "-64/-64"] {
+                let (world, area) = explosion_world()?
+                // PAF_SECONDARY and APF_TILED
+                let pro = projectile_for(mut world, .None, 620, ["area=0x10/80/80/4/1/0/0x1000", "parts=78/43", "tile=$tile"])
+                world.launch(pro, area, at(690, 900), .Place(at(700, 900)))
+                let most: u64 = 0
+                for tick in 1u64..=20 {
+                    world.update_projectiles(area, CLOCK_START + tick * FLIGHT_MS)
+                    most = std.num.max(most, world.area(area).get()?.projectiles.filter({ one => one.kind == 43 }).len())
+                }
+                counts.push(most)
+            }
+            assert counts[0] > 1 && counts.all({ count => count == counts[0] })
+        }
+    }
+}
+
+/// ProjectileServer.cpp:155 to 185: the row of areapro.2da wins over the names in the file, and where it has a star those of the file stay.
+test "T710 a kind of explosion and names in the same file" {
+    provide { std.sys.Host, std.Log.Null } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        std.sys.Fs.write("${t.path()}/areapro.2da", table_bytes("*\n A B C D E F\n0 ROWA ROWB ROWC ROWD ROWE 3\n1 * * * * * 4\n"))?
+        for kind in 0u8..2 {
+            let data = std.sys.Fs.read("gemrb/tests/resources/projectiles/kind0.pro")?
+            // of the area at 0x200: the sound, the kind, the center, the two that spread and the second sound
+            for (place, name) in [(0x208u64, "OWND"), (0x21C, "OWNB"), (0x228, "OWNA"), (0x230, "OWNC"), (0x238, "OWNE")] {
+                for i in 0u64..4 { data[place + i] = name.byte(i) }
+            }
+            data[0x217] = kind
+            std.sys.Fs.write("${t.path()}/kind$kind.pro", data)?
+        }
+        provide { gemrb.res.Live(game_files("bg2", t.path(), "gemrb/tests/resources/projectiles")?), Creatures.Files, Noted } {
+            let (world, _) = explosion_world()?
+            for (number, start, flags) in [(600u32, "ROW", 3u32), (601, "OWN", 4)] {
+                let .Some(shape) = world.make_projectile(number).data.area else { fail NotFound {} }
+                assert [res_text(one) for one in [shape.spread, shape.vvc, shape.secondary, shape.sound, shape.area_sound]] == ["$start$letter" for letter in ["A", "B", "C", "D", "E"]]
+                assert shape.area_flags == flags && (shape.flags & PAF_VVC != 0) == (number == 600)
+            }
+        }
+    }
+}

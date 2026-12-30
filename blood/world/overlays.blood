@@ -1,0 +1,102 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+/// The pictures over an actor for what protects or holds him.
+namespace gemrb.world
+
+/// Entries of overlay.2da, and bits of IE_SANCTUARY.
+const OVERLAY_COUNT: u64 = 32
+
+/// Those that an effect of the Enhanced Editions can give another picture.
+const OVERLAY_EFFECTS: [(u32, str); 6] = [
+    (gemrb.ie.OV_SANCTUARY, "Overlay:Sanctuary"), (gemrb.ie.OV_ENTANGLE, "Overlay:Entangle"), (gemrb.ie.OV_MINORGLOBE, "Overlay:MinorGlobe"),
+    (gemrb.ie.OV_SHIELDGLOBE, "Overlay:ShieldGlobe"), (gemrb.ie.OV_WEB, "Overlay:Web"), (gemrb.ie.OV_GREASE, "Overlay:Grease"),
+]
+
+/// HC_INVISIBLE: also over somebody who is invisible.
+const SHOWS_INVISIBLE: i32 = 1
+
+/// pcf_sanctuary: `old` and `new` have a bit for each overlay.
+fn World.set_overlays(mut world: World, id: ActorId, old: u32, new: u32) needs { std.Log, gemrb.res.Resources } {
+    for which in 0..OVERLAY_COUNT {
+        let bit = 1u32 << which.to_u32()
+        if (old ^ new) & bit == 0 { continue }
+        if new & bit != 0 { world.show_overlay(id, which.to_u32()) } else { world.hide_overlay(id, which.to_u32()) }
+    }
+}
+
+/// SetOverlay: only the bit of IE_SANCTUARY. Its picture comes with the next refresh.
+pub fn World.set_overlay(mut world: World, id: ActorId, which: u32) needs { std.Log, gemrb.res.Resources, Effects, GuiRules } {
+    if which.to_u64() >= OVERLAY_COUNT { return }
+    let .Some(actor) = world.actor(id) else { return }
+    let bits = actor.stat(gemrb.ie.IE_SANCTUARY) | 1u32 << which
+    let _ = world.change_stat(id, gemrb.ie.IE_SANCTUARY, bits, false)
+}
+
+/// The reaction of stats that have one overlay each.
+fn World.switch_overlay(mut world: World, id: ActorId, which: u32, old: u32, new: u32) needs { std.Log, gemrb.res.Resources } {
+    if new != 0 { world.show_overlay(id, which) } else if old != 0 { world.hide_overlay(id, which) }
+}
+
+/// OverrideVVC
+priv fn World.overlay_name(mut world: World, id: ActorId, which: u32) -> gemrb.strings.ResRef needs { std.Log, gemrb.res.Resources } {
+    let name = gemrb.strings.ResRef.new("")
+    if world.tables.load("overlay") is .Some(table) { name = gemrb.strings.ResRef.new(table.field(which.to_u64(), 0)) }
+    let .Some(actor) = world.actor(id) else { return name }
+    for (overlay, effect) in OVERLAY_EFFECTS {
+        if overlay != which { continue }
+        let .Some(opcode) = world.rules.opcode(effect) else { continue }
+        let .Some(i) = actor.effects.find_parameter2(opcode, 1) else { continue }
+        let resource = actor.effects.effects[i].effect.resource
+        if !resource.is_empty() { name = resource }
+    }
+    // the sphere of the Icewind Dale games has two sizes
+    if which == gemrb.ie.OV_RESILIENT && actor.motion.circle_size > 2 { name = gemrb.strings.ResRef.new("ORSPHEB") }
+    name
+}
+
+/// handle_overlay. In C++ one that fades out counts as there, so that the new one is missing (D989).
+fn World.show_overlay(mut world: World, id: ActorId, which: u32) needs { std.Log, gemrb.res.Resources } {
+    let name = world.overlay_name(id, which)
+    let .Some(before) = world.actor(id) else { return }
+    if before.drawing.scripted.any({ one => one.name == name && one.phase != P_RELEASE }) { return }
+    let made = world.load_scripted_animation(name, false)
+    let .Some(found) = move made else { return }
+    let cell = move found
+    cell.set_blend()
+
+    let (under, flags) = if world.tables.load("overlay") is .Some(table) { (table.int(which.to_u64(), 1), table.int(which.to_u64(), 2)) } else { (0i32, 0i32) }
+    let .Some(actor) = world.actor(id) else { return }
+    if actor.party_slot == 0 && world.is_invisible(actor) && flags & SHOWS_INVISIBLE == 0 { return }
+    if under != 0 { cell.z_offset = -1 }
+    let _ = world.modify_actor(id) { mut a => a.add_scripted_animation(cell.clone()) }
+}
+
+/// RemoveVVCells: they play their end.
+fn World.hide_overlay(mut world: World, id: ActorId, which: u32) needs { std.Log, gemrb.res.Resources } {
+    let name = world.overlay_name(id, which)
+    let events: Vec<WorldEvent> = []
+    let _ = world.modify_actor(id) { mut a =>
+        for one in mut a.drawing.scripted { if one.name == name { one.set_phase(P_RELEASE, mut events) } }
+    }
+    for event in move events { world.report(move event) }
+}
+
+/// pcf_extstate: the seven eyes, whose direction tells how many there are.
+fn World.turn_eyes(mut world: World, id: ActorId, old: u32, new: u32) needs { std.Log, gemrb.res.Resources } {
+    if (old ^ new) & gemrb.ie.EXTSTATE_SEVEN_EYES == 0 { return }
+    let facing: gemrb.geom.Orientation = .NNW
+    let eye = gemrb.ie.EXTSTATE_EYE_MIND
+    while eye <= gemrb.ie.EXTSTATE_EYE_STONE {
+        if new & eye != 0 { facing = facing.previous() }
+        eye <<= 1
+    }
+    for which in [gemrb.ie.OV_SEVENEYES, gemrb.ie.OV_SEVENEYES2] {
+        let name = world.overlay_name(id, which)
+        let _ = world.modify_actor(id) { mut a =>
+            // an old one may still fade out
+            for one in mut a.drawing.scripted { if one.name == name { one.set_orientation(facing) } }
+        }
+    }
+}

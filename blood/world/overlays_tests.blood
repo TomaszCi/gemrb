@@ -1,0 +1,97 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace gemrb.world
+
+// What an actor wears over himself. The steps are those of projectile_drawing_tests.blood.
+
+/// The option with the bits of IE_SANCTUARY that the effects of an actor set, behind it his number. `Noted` of game_tests.blood asks for it.
+const GIVEN_OVERLAYS: str = "Overlays that the vectors give "
+
+/// OverlaysText
+priv fn overlays_text(mut world: World, mut fight: Fight, id: ActorId, ticks: i32) -> str needs { std.Log, gemrb.res.Resources } fails { NotFound } {
+    for _ in 0..ticks {
+        fight.clock += TICK_MS
+        world.game.time += 1
+        world.show_actor(id, fight.clock)
+    }
+    list_or_dash([cell_text(cell) for cell in world.actor(id).get()?.drawing.scripted], "; ")
+}
+
+/// D989: in C++ one that fades out counts as there, so it does not come back.
+priv fn refresh_like_cpp(mut world: World, id: ActorId) needs { Effects, GuiRules, std.Log, gemrb.res.Resources } fails { NotFound } {
+    let old = [cell.name for cell in world.actor(id).get()?.drawing.scripted if cell.phase == P_RELEASE]
+    let seeds = world.rng.clone()
+    world.refresh_effects(id)
+    let now = world.actor(id).get()?.drawing.scripted
+    let kept = [cell.clone() for cell in now if cell.phase == P_RELEASE || !old.any({ name => name == cell.name })]
+    if kept.len() == now.len() { return }
+    let _ = world.modify_actor(id) { mut a => a.drawing.scripted = kept.clone() }
+    world.rng = seeds
+}
+
+/// D988: the overlay of entangle stays on.
+priv fn check_overlays(game: str, line: u64, name: str) needs { std.sys.Fs, std.Log, std.test.Asserts } fails { std.sys.IoError, std.Malformed, NotFound, AreaError } {
+    check_flights("overlays in $game", [(line, "= $name 2 2", "= $name 0 0")])?
+}
+
+test "T719 overlays in BG2" { provide { std.sys.Host, std.Log.Null } { check_overlays("bg2", 124, "spentaci")? } }
+test "T719 overlays in BG2 EE" { provide { std.sys.Host, std.Log.Null } { check_overlays("bg2ee", 104, "spentaci")? } }
+test "T719 overlays in Heart of Winter" { provide { std.sys.Host, std.Log.Null } { check_overlays("how", 104, "entangc")? } }
+test "T719 overlays in IWD2" { provide { std.sys.Host, std.Log.Null } { check_overlays("iwd2", 104, "entangc")? } }
+
+/// Actor.cpp:2871, read and not run: each refresh compares with the base and not with the last value, so a picture that went away comes back while its bit is set.
+test "T719 overlays that come back" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { gemrb.res.Live(fight_files("bg2", "overlays", "projectiles")?), Creatures.Files, Noted } {
+            let world = fight_world()?
+            let fight = Fight { game: "bg2", people: Map.new(), clock: CLOCK_START }
+            take_word(mut world, mut fight, "a+600,900")?
+            let _ = fight_events_text(mut world)
+            let refresh = "wears:a:${gemrb.ie.IE_ENTANGLE}=0:1"
+            let _ = picture_line(mut world, mut fight, "given:a:1")?
+            assert picture_line(mut world, mut fight, refresh)?.contains(" = sanctry ")
+            world.reset_state(person_of(fight, "a")?)
+            assert picture_line(mut world, mut fight, "cells:a:40")?.contains(" = - ")
+            assert picture_line(mut world, mut fight, refresh)?.contains(" = sanctry ")
+        }
+    }
+}
+
+/// Actor.cpp, pcf_entangle. The last cases of the sections "overlays in ..." have the overlay of C++ in the phase of its end.
+test "T625 the overlay of entangle stays while its bit is set (D988)" {
+    provide { std.sys.Host, std.Log.Null } {
+        for game in ["bg2", "how", "iwd2"] {
+            provide { gemrb.res.Live(fight_files(game, "overlays", "projectiles")?), Creatures.Files, Noted } {
+                let world = fight_world()?
+                let id = put_creature(mut world, world.game.current.get()?, .Protagon, at(600, 900))?
+                let _ = world.modify_actor(id) { mut a => set_both(mut a, gemrb.ie.IE_ENTANGLE, 0) }
+                for (old, new, is_on) in [(0u32, 1u32, true), (1, 1, true), (1, 0, false), (0, 0, false), (1, 1, true)] {
+                    let _ = world.modify_actor(id) { mut a => a.base[gemrb.ie.IE_ENTANGLE.to_u64()] = new }
+                    world.react(id, gemrb.ie.IE_ENTANGLE, old, new)
+                    let phases = [cell.phase for cell in world.actor(id).get()?.drawing.scripted]
+                    if phases.any({ phase => phase != P_RELEASE }) != is_on { std.test.fail_msg("$game $old $new: $phases") }
+                }
+            }
+        }
+    }
+}
+
+/// Actor.cpp:9315. The sections "overlays in ..." have cases in which the picture of C++ is missing.
+test "T625 an overlay comes back while the old one fades out (D989)" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { gemrb.res.Live(fight_files("bg2", "overlays", "projectiles")?), Creatures.Files, Noted } {
+            let world = fight_world()?
+            let id = put_creature(mut world, world.game.current.get()?, .Protagon, at(600, 900))?
+            world.show_overlay(id, gemrb.ie.OV_ENTANGLE)
+            // a second one while it is there is not needed
+            world.show_overlay(id, gemrb.ie.OV_ENTANGLE)
+            assert world.actor(id).get()?.drawing.scripted.len() == 1
+            world.hide_overlay(id, gemrb.ie.OV_ENTANGLE)
+            assert world.actor(id).get()?.drawing.scripted.all { cell => cell.phase == P_RELEASE }
+            world.show_overlay(id, gemrb.ie.OV_ENTANGLE)
+            assert world.actor(id).get()?.drawing.scripted.filter({ cell => cell.phase != P_RELEASE }).len() == 1
+        }
+    }
+}

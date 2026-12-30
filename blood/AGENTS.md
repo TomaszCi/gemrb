@@ -69,7 +69,7 @@ service `Iconv`: call them inside `provide { gemrb.strings.Iconv } { ... }`, and
 
 ## Differences from C++
 
-The modules reproduce C++, including its oddities, except for these defects:
+The modules reproduce C++. Its defects are fixed, not copied, and listed here:
 
 | | C++ | Blood |
 |---|---|---|
@@ -464,3 +464,45 @@ and a package that uses it writes `Dep { name: "gemrb.host", caps: [.Env, .Fs], 
 | D933 | hiding looks at the light of the area on the screen, also for somebody in another one, and ends the program without such an area, or in IWD2 without `crelight.2da` (`Actor.cpp:11186` and `11194`) | the light is that of the own area, and without the table the race changes nothing |
 | D934 | a dream that gives a power ends the program if nobody is in the party (`Game.cpp:1748`) | nobody learns it |
 | D935 | with a low reputation, members who are no paladins or rangers, or whose kit is an exception, keep their happiness, as the function ends before it (`Actor.cpp:916` and `922`). So nobody but the fallen gets unhappy at the lowest steps | everybody has the happiness of the table |
+| D838 | a cone of cold that fills its area crashes | it fills the area |
+| D839 | smoke without an animation clears all travel flags except the one for smoke | clears only the flag for smoke |
+| D840 | a wild surge that rolls again fires nothing if the target is a place | fires the new spell at the place |
+| D960 | all projectiles of a kind share the data of their area, so a web that filled its area once makes all later webs scatter at once, and two walls share the place of the last one (`ProjectileServer.cpp:122`, `Projectile.cpp:1152` and `1711`) | each projectile has its own |
+| D961 | a projectile with the number 0 that makes the one below it makes itself again without an end (`Projectile.cpp:178`) | it makes none |
+| D962 | a line without a way, for example at the place of its caster, reads outside of a list (`Projectile.cpp:1051`) | it hits nobody |
+| D963 | a wall whose file has no area ends the program (`Projectile.cpp:253`) | it flies like any other projectile |
+| D964 | an area with dead magic lets everybody cast, as `CanCast` asks the wrong flags (`Scriptable.cpp:1110`) | nobody casts there, except for high level abilities |
+| D965 | these wild surges end the program or read behind the end of a list: a code without the number behind the point (it only reads), a table without the row, a roll again whose cast fails, and a random target when nobody counts as one (`Scriptable.cpp:1472`, `1512`, `1546` and `740`) | a missing number is 0, without a row or a target the cast goes on unchanged, and after a failed cast there is none |
+| D966 | casting a spell or using an item without an area ends the program (`Scriptable.cpp:1110`, `Actor.cpp:9574`) | nothing is cast or used |
+| D967 | an animation made of others ends the program if an entry is neither VEF nor 2DA but says so, or if it contains itself, a file that is cut off gives undefined entries (`VEFObject.cpp:97`, `147` and `204`), and one that is not single ends it in every picture, as its walls are asked of a null pointer (`Map.cpp:1088`, `1394`) | the entry shows what was found, one inside of itself ends, the file is logged and shows nothing, like one with a wrong signature, and one that is not single has no walls |
+| D968 | sparks with a color above 12 read outside of the colors, and a box without a size divides by zero (`Particles.cpp:158` and `283`) | they have the first color, and the box has no sparks |
+| D969 | the sparks of a projectile appear at the wrong place when the view is not at the corner of the area, as its position is taken away twice (`Projectile.cpp:1820` and `2019`) | they appear at the projectile |
+| D970 | a projectile that pops in and out, or a line, ends the program if its animation is missing (`Projectile.cpp:1850` and `1902`) | nothing is drawn |
+| D971 | a spell is thrown back by name a limited number of times only if its first effect has the name of the spell as its own resource (`EffectQueue.cpp:928`) | the name of the spell counts |
+| D972 | the animation in the center of an explosion is thrown away, and a new one without tint and direction shows at the corner of the area (`Projectile.cpp:1503`) | it shows at the explosion |
+| D973 | the trail of a projectile is drawn before everything else and has the light of the corner of the area, as only its picture knows the place (`Projectile.cpp:677`, `Map.cpp:1085`) | it has the order and the light of its place |
+| D974 | a pillar whose animation has more than 16 cycles writes behind the list of its pictures (`Projectile.cpp:91`) | it has the first 16 |
+| D975 | a wall without a size ends the program, also the wall of fire that GemRB brings for BG2, `spfirewl.pro` with the number 98 (`Projectile.cpp:1184`) | it hits nobody, and ends after its time |
+| D976 | a rest casts nothing and says that nobody is hurt until some spell was loaded, as only `GetSpecialSpell` reads `splspec.2da` (`Game.cpp:2079`, `GameData.cpp:724`) | the table is read when it is needed |
+| D977 | the tint of a projectile, a trail or the center of an explosion is the color 16 of a gradient of `Palette32`. That is MPALETTE in all games but PST, usually with 12 columns, so C++ reads the color 4 of the next row, and behind the end of the picture for the last ones (`Interface.h:653`, `Projectile.cpp:280`, `663` and `1518`) | it is the color 6 of the gradient, which C++ means for short rows |
+| D978 | an explosion with a count of targets hits one more, as the count is asked before it is lowered (`Projectile.cpp:1279` to `1291`) | it hits as many as the count says, and by levels the one who uses it up is still hit |
+| D979 | a wild surge that sets the kind of target or takes a random one applies the effects on the caster before the change and once more after it (`Scriptable.cpp:821` to `835`, `705` and `744`) | they are applied once, after the change |
+| D980 | after a wild surge to a random target the projectile still flies to the old one, and the message names that (`Scriptable.cpp:718` to `732` and `853`) | it flies to the new target, which the message names |
+| D981 | a wild surge that changes the saving throw does nothing, as the projectile has its effects already (`Scriptable.cpp:751` to `757`) | the effects of the projectile get the change |
+| D982 | each further projectile of a cast gets the bonus of a focus and the factor for the duration once more, as the effects of the spell are changed in place (`Spell.cpp:228` to `262`) | each one has them once |
+| D983 | a touch hits a target of the right kind without a roll, and one of the wrong kind with a good roll (`Projectile.cpp:462`) | the wrong kind is never hit, and the right kind needs the roll, except if the caster is no actor |
+| D984 | a fragment with a random place moves the explosion itself, as its place is given by reference (`Projectile.cpp:1463` and `1773`) | only the fragment has the random place |
+| D985 | a line or lightning without an area hits only neutrals if its caster is gone (`Projectile.cpp:965`) | it hits all, as with its caster |
+| D986 | the clock of a projectile goes on while the game is paused or the time stands still, so it jumps ahead afterwards (`Projectile.cpp:744` to `753` and `1315` to `1323`) | after a time stop it goes on from where it was, and so it does if it is updated while the game is frozen. After a pause, a dialog or a fade in which nothing updates it, it still jumps, as in C++ (open, `review-stage12-2.md`, finding 1) |
+| D987 | the seven colors of a smoke are 32 places apart in its palette, although each has 12 (`Projectile.cpp:667`) | they are 12 places apart |
+| D988 | the overlay of entangle is shown and taken away again if its bit stays on (`Actor.cpp`, `pcf_entangle`) | it is shown as long as the bit is on |
+| D989 | an overlay that starts again while the old one fades out is missing as long as the effect lasts (`Actor.cpp:9315`) | it comes back at once |
+| D990 | the parts of an animation made of others are drawn at the corner of the area (`VEFObject.cpp:160`) | they are drawn at the place of the whole, with the offsets of the table |
+| D991 | a part of such an animation gets its start and its end in the wrong order, and its length is multiplied by 15 although it is in ticks already (`VEFObject.cpp:71`, `75` and `116`), and one whose parts are all over, or that has none, stays in the area for ever | the length is the end less the start, in ticks, and the whole ends when no part is or will be shown. This also holds for one inside of another, which then ends the outer one too early (open, `review-stage12-2.md`, finding 2) |
+| D992 | a cone that crosses the direction 0 misses or wrongly hits those at exactly its height, as its offset does not count for them (`Projectile.cpp:1132` to `1141`) | the offset counts for all |
+| D993 | the flames of a slow projectile that fill its area can get a speed of about 65530, as up to 7 are taken away without a sign (`Projectile.cpp:1621`) | the speed is at least 1, also for a projectile of speed 0, whose flames should be there at once (open, `review-stage12-2.md`, finding 3) |
+| D994 | a wild mage has several levels in one cast: a second question gets no modifier, a roll of 0 is rolled again, and the end of the cast rolls and tells another one, which is left for the next cast (`Actor.cpp:5276` to `5301`, `Scriptable.cpp:956`, `1036` and `1402`) | one roll and at most one message for each cast, also if it is 0, which end with the cast |
+| D995 | one of the two bits for blending a projectile also sets the flag for both, which wins (`Projectile.cpp:1994` to `2002`) | each combination has only its own mode |
+| D996 | the projectile of a spell for the dead follows its target, as the distance is compared with another number than the one that means none (`GSUtils.cpp:2050`, `Scriptable.cpp:1069`). One that does not follow gets no goal, so it stays at its start, and explodes there (`Projectile.cpp:845` to `849`) | it flies to the place where the target is at the launch, does not follow it afterwards, and still hits it on arrival |
+| D997 | a negative size of a tile in a PRO file makes the loops for fragments run until their numbers wrap around (`Projectile.cpp:1480`) | 0 or less is 64 |
+| D998 | sparks are removed if their area is updated twice within 33 ms (`Particles.cpp:247`, `Map.cpp:1101`) | they stay as they are until the time is over |

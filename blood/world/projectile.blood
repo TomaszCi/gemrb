@@ -1,0 +1,919 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+/// The flight of projectiles and what they do at their target.
+namespace gemrb.world
+
+// the bits of ext_flags, with those of C++. draw_list.blood has PEF_BACKGROUND.
+const PEF_BOUNCE: u32 = 0x1
+const PEF_CONTINUE: u32 = 0x2
+const PEF_FREEZE: u32 = 0x4
+const PEF_NO_TRAVEL: u32 = 0x8
+const PEF_TRAIL: u32 = 0x10
+const PEF_CURVE: u32 = 0x20
+const PEF_RANDOM: u32 = 0x40
+const PEF_PILLAR: u32 = 0x80
+const PEF_HALFTRANS: u32 = 0x100
+const PEF_TINT: u32 = 0x200
+const PEF_ITERATION: u32 = 0x400
+const PEF_DEFSPELL: u32 = 0x800
+const PEF_FALLING: u32 = 0x1000
+const PEF_INCOMING: u32 = 0x2000
+const PEF_LINE: u32 = 0x4000
+const PEF_WALL: u32 = 0x8000
+const PEF_POP: u32 = 0x20000
+const PEF_UNPOP: u32 = 0x40000
+const PEF_FADE: u32 = 0x80000
+const PEF_TEXT: u32 = 0x100000
+const PEF_WANDERING: u32 = 0x200000
+const PEF_CYCLE: u32 = 0x400000
+const PEF_RGB: u32 = 0x800000
+const PEF_TOUCH: u32 = 0x1000000
+const PEF_NOTIDS: u32 = 0x2000000
+const PEF_NOTIDS2: u32 = 0x4000000
+const PEF_BOTH: u32 = 0x8000000
+const PEF_DELAY: u32 = 0x10000000
+
+// the bits of flags. draw_list.blood has PSF_BACKGROUND.
+const PSF_SPARKS: u32 = 1
+const PSF_FLYING: u32 = 2
+const PSF_LOOPING: u32 = 4
+const PSF_LOOPING2: u32 = 8
+
+// the bits of travel_flags. A stop of the time does not hold PTF_TIMELESS.
+const PTF_COLOUR: u32 = 1
+const PTF_SMOKE: u32 = 2
+const PTF_TINT: u32 = 8
+const PTF_SHADOW: u32 = 0x20
+const PTF_LIGHT: u32 = 0x40
+const PTF_TIMELESS: u32 = 0x4000
+
+/// ColorGray
+const GRAY: u32 = 0x808080FF
+
+/// The colors of a gradient of pal32.
+const PALETTE_ROW: u64 = 32
+
+// ProHeights
+const FLYING_HEIGHT: i32 = 50
+const NORMAL_HEIGHT: i32 = 0x23
+const DRAGON_HEIGHT: i32 = 0x90
+
+/// Where falling projectiles start.
+const FALL: i32 = 200
+
+/// How much a line ends before its target, about the width of its picture.
+const SCORCH_GAP: i32 = 48
+
+/// How long a line stays.
+const SCORCH_TIME: i32 = 100
+
+/// FX_TARGET_ORIGINAL
+const ORIGINAL_TARGET: u32 = 9
+
+/// Where the projectiles of big animations start, for the directions from S to N.
+const BIG_OFFSETS: [(i32, i32); 9] = [
+    (0xc, 0xa3), (-0x60, 0x97), (-0xb4, 0x73), (-0xe1, 0x3b), (-0xe9, 0), (-0xd4, -0x3a), (-0x9f, -0x65), (-0x5d, -0x80), (-0xd, -0x90),
+]
+
+/// Where a projectile goes: a place, an object, or the place where an object is at the launch. The last one still hits the object.
+@derive(Copy)
+pub enum Target {
+    Place(gemrb.geom.Point)
+    Object(u32)
+    Unfollowed(u32)
+}
+
+/// Map::AddProjectile
+pub fn World.launch(mut world: World, move projectile: Projectile, area: AreaId, from: gemrb.geom.Point, to: Target) {
+    let p = projectile
+    p.number = world.next_projectile
+    world.next_projectile += 1
+    world.start_at(mut p, area, from)
+    world.set_height(mut p)
+    world.aim(mut p, to)
+
+    let .Some(index) = world.find_area(area) else { return }
+    let height = p.drawing_height()
+    let place = world.areas[index].projectiles.find_index { other => other.drawing_height() >= height } ?? world.areas[index].projectiles.len()
+    world.areas[index].projectiles.insert(place, move p) ?? ()
+}
+
+/// MoveTo: the start of a flight.
+fn World.start_at(mut world: World, mut p: Projectile, area: AreaId, from: gemrb.geom.Point) {
+    p.area = .Some(area)
+    p.origin = from
+    p.position = from
+    p.destination = from
+    // each one of a row starts the next one, which would add the distance again
+    if p.data.ext_flags & PEF_ITERATION == 0 {
+        if world.actor_in(area, p.caster) is .Some(id) && world.actor(id) is .Some(caster) { p.position = from.add(world.start_offset(caster)) }
+    }
+}
+
+/// SetTarget: a new goal, with a new way if it is another one. The caster of a line turns to it. The projectile is not in the list of its area.
+fn World.aim(mut world: World, mut projectile: Projectile, to: Target) {
+    let .Some(area) = projectile.area else { return }
+    let id = match to {
+        .Place(goal) => {
+            projectile.target = 0
+            world.fly_to(mut projectile, goal)
+            return
+        }
+        .Unfollowed(id) => {
+            projectile.target = 0
+            projectile.fake_target = id
+            // C++ sets no goal, so that it stays at its start (D996)
+            let .Some(found) = world.actor_in(area, id) else { return }
+            let .Some(target) = world.actor(found) else { return }
+            let goal = target.core.position
+            world.fly_to(mut projectile, goal)
+            return
+        }
+        .Object(id) => id
+    }
+    projectile.target = id
+    let .Some(found) = world.actor_in(area, id) else {
+        projectile.state = .Expired
+        return
+    }
+    let .Some(target) = world.actor(found) else { return }
+    let goal = target.core.position
+    if projectile.data.ext_flags & PEF_CONTINUE != 0 {
+        // through the target, as far as the range goes
+        let start = projectile.origin
+        let angle = gemrb.geom.angle(goal, start)
+        let range = foot_towards(goal, start) * signed_of(projectile.range).to_f32()
+        let x = start.x.to_f32() + range * std.f32.cos(angle)
+        let y = start.y.to_f32() + range * std.f32.sin(angle)
+        projectile.target = 0
+        world.fly_to(mut projectile, gemrb.geom.Point.new(x.to_i32(), y.to_i32()))
+        return
+    }
+    if goal != projectile.destination {
+        world.fly_to(mut projectile, goal)
+        return
+    }
+    if projectile.data.ext_flags & PEF_LINE == 0 { return }
+    // the caster may have moved
+    let .Some(caster) = world.actor_in(area, projectile.caster) else { return }
+    let .Some(before) = world.actor(caster) else { return }
+    let from = before.core.position
+    let facing = gemrb.geom.Orientation.facing(from, goal)
+    if facing != before.motion.orientation { world.turn(caster, facing) }
+    let .Some(turned) = world.actor(caster) else { return }
+    let start = from.add(world.start_offset(turned))
+    if start != projectile.position {
+        projectile.position = start
+        world.fly_to(mut projectile, goal)
+    }
+}
+
+/// Map::UpdateProjectiles. `now` is in ms, as for `update_drawing`.
+pub fn World.update_projectiles(mut world: World, area: AreaId, now: u64) needs { std.Log, gemrb.res.Resources, Effects } {
+    let place: u64 = 0
+    while true {
+        let .Some(map) = world.area(area) else { return }
+        let .Some(next) = map.projectiles.get_view(place) else { return }
+        let number = next.number
+        world.update_in_list(area, number, now)
+        // others may have come before it. If it is gone, the next one is at this place.
+        let .Some((index, found)) = world.projectile_place(area, number) else { continue }
+        place = found
+        if world.areas[index].projectiles[found].state == .Expired {
+            let _ = world.areas[index].projectiles.try_remove(found)
+        } else { place += 1 }
+    }
+}
+
+priv fn World.projectile_place(world: World, area: AreaId, number: u32) -> Option<(u64, u64)> {
+    let .Some(index) = world.find_area(area) else { return .None }
+    let .Some(place) = world.areas[index].projectiles.find_index { one => one.number == number } else { return .None }
+    .Some((index, place))
+}
+
+/// Takes the projectile out of the list for its step. What stands there meanwhile has all that the order and the search for traps need.
+priv fn World.update_in_list(mut world: World, area: AreaId, number: u32, now: u64) needs { std.Log, gemrb.res.Resources, Effects } {
+    let .Some((index, place)) = world.projectile_place(area, number) else { return }
+    let stand_in = world.areas[index].projectiles[place].stand_in()
+    let p = std.mem.replace(mut world.areas[index].projectiles[place], move stand_in)
+    world.update_projectile(mut p, now)
+    // who took the stand-in away has ended the projectile
+    let .Some((now_index, now_place)) = world.projectile_place(area, number) else { return }
+    world.areas[now_index].projectiles[now_place] = move p
+}
+
+fn Projectile.stand_in(p: Projectile) -> Projectile {
+    let data = gemrb.formats.ProjectileFile { flags: p.data.flags, ext_flags: p.data.ext_flags, area: p.data.area.clone() }
+    Projectile { number: p.number, kind: p.kind, position: p.position, height: p.height, state: p.state, data }
+}
+
+/// For the calls that may launch others, whose order depends on this one. Children are in no list.
+fn World.show_stand_in(mut world: World, p: Projectile) {
+    let .Some(area) = p.area else { return }
+    let .Some((index, place)) = world.projectile_place(area, p.number) else { return }
+    world.areas[index].projectiles[place] = p.stand_in()
+}
+
+/// Projectile::Update, for one that is not in the list.
+fn World.update_projectile(mut world: World, mut p: Projectile, now: u64) needs { std.Log, gemrb.res.Resources, Effects } {
+    if p.state == .Expired { return }
+    if p.state == .New {
+        world.set_up(mut p, now)
+        p.state = .Travelling
+        return
+    }
+    let passed = now.wrapping_sub(p.last_update)
+    p.last_update = now
+    if world.is_frozen() || (world.is_time_stopped() && !p.timeless) {
+        p.stand_still(passed, now)
+        return
+    }
+    if p.target != 0 {
+        let target = p.target
+        world.aim(mut p, .Object(target))
+    }
+    match p.state {
+        .Travelling | .Hit => p.state = world.do_step(mut p, now)
+        .AwaitingTrigger => p.state = world.check_trigger(mut p)
+        .Exploding | .ExplodingAgain => {
+            p.state = world.check_trigger(mut p)
+            if p.state != .AwaitingTrigger { p.state = world.next_explosion(mut p, now) }
+        }
+        .BurningDown => {
+            world.update_children(mut p, now)
+            if p.children.is_empty() { p.state = .Expired }
+        }
+        .New | .Expired => {}
+    }
+}
+
+/// The clock of the flight waits, also for the children. In C++ it goes on, so that the projectile jumps ahead afterwards (D986).
+@overflow(wrap)
+priv fn Projectile.stand_still(mut p: Projectile, passed: u64, now: u64) {
+    p.step_start += passed
+    p.last_update = now
+    for child in mut p.children { child.stand_still(passed, now) }
+}
+
+// the start
+
+/// NextTarget
+priv fn World.fly_to(mut world: World, mut p: Projectile, goal: gemrb.geom.Point) {
+    p.path = WalkPath {}
+    p.destination = goal
+    if p.data.speed == 0 {
+        p.position = goal
+        return
+    }
+    let flags = p.data.ext_flags
+    p.orientation = gemrb.geom.Orientation.facing(p.position, goal)
+    p.new_orientation = p.orientation
+    if flags & PEF_NO_TRAVEL != 0 {
+        // it has to end after its time, whatever its target does
+        p.target = 0
+        p.destination = p.position
+        return
+    }
+    let is_line = flags & PEF_LINE != 0
+    let end = if is_line && p.data.area.is_none() { goal.sub(p.orientation.offset(SCORCH_GAP)) } else { goal }
+    let .Some(area) = p.area else { return }
+    let .Some(index) = world.find_area(area) else { return }
+    let step = if is_line { p.data.speed.to_i32() } else { 1 }
+    let nodes = world.areas[index].terrain.line_path(p.position, end, step, p.orientation, if flags & PEF_BOUNCE != 0 { .Rebound } else { .Pass })
+    p.path = WalkPath { nodes }
+}
+
+/// SetupZPos
+priv fn World.set_height(mut world: World, mut p: Projectile) {
+    let .Some(area) = p.area else { return }
+    if world.actor_in(area, p.caster) is .Some(caster) { p.height = if world.is_valid_target(caster, GA_BIGBAD) { DRAGON_HEIGHT } else { NORMAL_HEIGHT } }
+    if p.height != DRAGON_HEIGHT && p.data.flags & PSF_FLYING != 0 { p.height = FLYING_HEIGHT }
+}
+
+/// GetActorByGlobalID of an area
+priv fn World.actor_in(world: World, area: AreaId, id: u32) -> Option<ActorId> {
+    let .Some(actor) = world.actor(ActorId { id }) else { return .None }
+    if actor.core.area == .Some(area) { .Some(ActorId { id }) } else { .None }
+}
+
+/// GetScriptableByGlobalID of an area
+fn World.object_in(world: World, area: AreaId, id: u32) -> Option<ScriptableRef> {
+    let .Some(who) = world.find(id) else { return .None }
+    let is_here = match who {
+        .Actor(actor) => world.actor_in(area, actor.id).is_some()
+        .Door(door) => door.area == area
+        .Container(container) => container.area == area
+        .Region(entry) => entry.area == area
+        .Area(map) => map == area
+        .Game => false
+    }
+    if is_here { .Some(who) } else { .None }
+}
+
+/// GetStartOffset: from the place of the actor to the start of his projectiles.
+pub fn World.start_offset(world: World, actor: Actor) -> gemrb.geom.Point {
+    let none = gemrb.geom.Point.new(0, 0)
+    let .Some(animation) = actor.drawing.animation else { return none }
+    if world.rules.has(gemrb.ie.GFFlags.PST_STATE_FLAGS) { return none }
+    let facing = actor.motion.orientation
+    if world.is_target(actor, GA_BIGBAD, .None) {
+        let is_mirrored = facing.index() > 8
+        let (x, y) = BIG_OFFSETS[(if is_mirrored { facing.flipped() } else { facing }).index().to_u64()]
+        return gemrb.geom.Point.new(if is_mirrored { -x } else { x }, y)
+    }
+
+    // the ellipse around the actor. Each step cuts to whole numbers.
+    let width = 2 * std.num.max(1, (animation.avatar.circle_size.to_i32() - 1) * 8)
+    let height = (width.to_f32() * 0.6f32).to_i32()
+    width = (width.to_f32() * 1.1f32).to_i32()
+    height = (height.to_f32() * 1.1f32).to_i32()
+    let (a, b) = ((width * width).to_i64(), (height * height).to_i64())
+    let slant = 2 * std.f64.sqrt((a * b / std.num.max(1, a + b)).to_f64()).to_i32()
+    let (x, y): (i32, i32) = match facing {
+        .S | .SSW => (0, height / 2)
+        .SW | .WSW => (-slant, slant)
+        .W | .WNW => (-width * 2, 1)
+        .NW | .NNW => (-slant, -slant)
+        .N | .NNE => (0, -height * 2)
+        .NE | .ENE => (slant, -slant)
+        .E | .ESE => (width * 2, 1)
+        .SE | .SSE => (slant, slant)
+    }
+    gemrb.geom.Point.new(x, y)
+}
+
+/// Setup: the pictures, the sound, and where it starts.
+priv fn World.set_up(mut world: World, mut p: Projectile, now: u64) needs { std.Log, gemrb.res.Resources, Effects } {
+    let .Some(area) = p.area else { return }
+    p.tint = GRAY
+    p.step_start = now
+    p.last_update = now
+    let flags = p.data.ext_flags
+    let caster = world.actor_in(area, p.caster)
+    if caster is .Some(id) && flags & PEF_TEXT != 0 && p.data.text != NO_TEXT {
+        world.report(.Message(Message { text: .Reference(p.data.text), color: world.rules.colors.get("LIGHT_GREY"), speaker: .Some(.Actor(id)) }))
+    }
+    world.set_height(mut p)
+
+    if flags & (PEF_FALLING | PEF_INCOMING) != 0 {
+        // from the right, or from the left with both
+        let side = if flags & PEF_INCOMING == 0 { 0 } else if flags & PEF_FALLING != 0 { -FALL } else { FALL }
+        let goal = p.destination
+        p.position = goal.add(gemrb.geom.Point.new(side, -FALL))
+        world.fly_to(mut p, goal)
+    }
+    if p.data.area.clone() is .Some(shape) {
+        if flags & PEF_WALL != 0 {
+            p.orientation = if caster is .Some(id) && world.actor(id) is .Some(actor) { actor.motion.orientation } else {
+                gemrb.geom.Orientation.facing(p.position, p.destination)
+            }
+            p.new_orientation = p.orientation
+            p.position = p.destination
+            p.duration = world.game.time.wrapping_add(shape.delay.to_u32() * shape.explosion_count.to_u32())
+            world.first_picture(p, shape)
+            p.wall = p.wall_around(shape)
+        }
+        if shape.flags & PAF_CONE != 0 {
+            p.destination = p.position
+            p.data.ext_flags |= PEF_NO_TRAVEL
+        }
+        p.extension_delay = if shape.flags & PAF_DELAY != 0 { shape.delay.to_i32() } else { 0 }
+        p.extension_explosions = world.explosion_count(caster, shape)
+    }
+
+    if flags & PEF_TINT != 0 {
+        p.tint = world.static_tint(p.data.gradients.get_cloned(0) ?? 0).packed()
+        p.data.travel_flags &= ~PTF_TINT
+    }
+    p.pictures = world.load_pictures(mut p, p.data.image, p.data.sequence)
+    if p.data.travel_flags & PTF_SHADOW != 0 { p.shadows = world.load_pictures(mut p, p.data.shadow, p.data.shadow_sequence) }
+    if p.data.travel_flags & PTF_SMOKE != 0 {
+        p.data.smoke_animation &= 0xfff0
+        let wanted = p.data.smoke_animation.to_u32()
+        // C++ clears all other flags (D839)
+        if world.rules.avatars.find_index({ avatar => avatar.id == wanted }) is .Some(i) { p.smoke = world.rules.avatars[i].prefixes[0] } else {
+            p.data.travel_flags &= ~PTF_SMOKE
+        }
+    }
+    if p.data.ext_flags & PEF_NO_TRAVEL != 0 { p.stay_at_target() }
+
+    if p.data.travel_flags & PTF_COLOUR == 0 {
+        p.palette = if p.data.palette.is_empty() { .None } else { gemrb.image.load_palette(name_of(p.data.palette)) }
+    } else if p.pictures.any({ picture => if picture is .Some(one) { one.frame(0).is_some() } else { false } }) {
+        let colors: [u32; 7] = [0; 7]
+        for i in 0u64..7 { colors[i] = (p.data.gradients.get_cloned(i) ?? 0).to_u32() }
+        world.need_gradients()
+        if world.animation_files is .Some(files) { p.palette = .Some(doll_palette(files.gradients, colors, 0)) }
+    }
+    if p.data.travel_flags & PTF_LIGHT != 0 {
+        let size = gemrb.geom.Size { w: p.data.light_x.to_i32(), h: p.data.light_y.to_i32() }
+        p.light = .Some(CellLight { size, intensity: p.data.light_z.to_u8() })
+    }
+    let (sound, loops) = (p.data.firing_sound, p.data.flags & PSF_LOOPING != 0)
+    world.play_missile(mut p, sound, loops)
+    if p.data.ext_flags & PEF_ITERATION != 0 { world.launch_next(p, now) }
+}
+
+/// The part of Setup for a projectile that is at its target from the start, and stays as long as its pictures.
+priv fn Projectile.stay_at_target(mut p: Projectile) {
+    p.position = p.destination
+    let pops = p.data.ext_flags & PEF_POP != 0
+    let (travel, shadow) = (first_length(p.pictures), first_length(p.shadows))
+    if travel == 0 || (pops && shadow == 0) { return }
+    p.extension_delay = if pops { travel * 2 + shadow } else { travel }
+    if p.pictures[0] is .Some(picture) {
+        let own = picture.clone()
+        own.once = true
+        p.pictures[0] = .Some(own)
+    }
+    if !pops { return }
+    if p.shadows[0] is .Some(picture) {
+        let own = picture.clone()
+        own.once = true
+        p.shadows[0] = .Some(own)
+    }
+}
+
+/// The frames of the picture for the first direction. 0 without one.
+priv fn first_length(pictures: [Option<gemrb.image.Animation>]) -> i32 {
+    if pictures.len() == 0 { return 0 }
+    if pictures[0] is .Some(picture) { picture.frame_count().to_i32() } else { 0 }
+}
+
+/// CreateAnimations: one picture for each direction, or for each cycle of a pillar.
+priv fn World.load_pictures(mut world: World, mut p: Projectile, name: gemrb.strings.ResRef, sequence: u8) -> Vec<Option<gemrb.image.Animation>> needs {
+    std.Log
+    gemrb.res.Resources
+} {
+    let pictures: Vec<Option<gemrb.image.Animation>> = [.None for _ in 0..DIRECTIONS]
+    let rate = animation_rates(mut world.tables).get_cloned(name) ?? gemrb.image.DEFAULT_FPS
+    // out of the world, as each picture draws a number
+    let kept = world.animation_files.take()
+    let files = if move kept is .Some(found) { found } else { AnimationFiles.load(mut world.tables) }
+    if files.bam(name, false) is .Some(bam) { world.fill_pictures(mut p, bam, rate, sequence, mut pictures) }
+    world.animation_files = .Some(move files)
+    pictures
+}
+
+priv fn World.fill_pictures(
+    mut world: World, mut p: Projectile, bam: gemrb.image.Bam, rate: f32, sequence: u8, mut pictures: Vec<Option<gemrb.image.Animation>>,
+) {
+    let count = bam.cycle_count().to_u8()
+    if count == 0 { return }
+    let flags = p.data.ext_flags
+    let first = if flags & PEF_CYCLE != 0 && sequence == 0 { world.draw(0, count.to_i32() - 1).to_u64() } else { sequence.to_u64() }
+    let is_pillar = flags & PEF_PILLAR != 0
+    // some files want more directions than their animations have
+    p.data.aim = if is_pillar { count } else { std.num.min(p.data.aim, count) }
+
+    for i in 0..(if is_pillar { std.num.min(count.to_u64(), DIRECTIONS) } else { DIRECTIONS }) {
+        let facing = gemrb.geom.Orientation.from_index(i.to_i32())
+        let (cycle, mirrors_x, mirrors_y) = if is_pillar { (first + i, false, false) } else {
+            match p.data.aim {
+                // a quarter of the circle, not the half of `cycle_of_five`
+                5 => (std.num.min(i % 8, 8 - i % 8), i > 8, i > 4 && i < 12)
+                9 => (facing.cycle_of_nine().to_u64(), i > 8, false)
+                16 => (i, false, false)
+                _ => (first, false, false)
+            }
+        }
+        let .Some(picture) = bam.cycle(cycle, rate, mut world.rng) else { continue }
+        if flags & PEF_RANDOM == 0 { picture.set_frame(0) }
+        picture.mirror(mirrors_x, mirrors_y)
+        picture.pausable = true
+        pictures[i] = .Some(move picture)
+    }
+}
+
+priv fn World.need_gradients(mut world: World) needs { std.Log, gemrb.res.Resources } {
+    if world.animation_files.is_none() { world.animation_files = .Some(AnimationFiles.load(mut world.tables)) }
+}
+
+/// GetPalette32. Black without the file.
+priv fn World.long_gradient(mut world: World, index: u8) -> Vec<gemrb.image.Color> needs { std.Log, gemrb.res.Resources } {
+    world.need_gradients()
+    if world.animation_files is .Some(files) { if !files.gradients.long.is_empty() { return gradient(files.gradients.long, index).to_owned() } }
+    Vec.filled(PALETTE_ROW, gemrb.image.CLEAR)
+}
+
+/// The color in the middle of a gradient. The short rows have nothing at the place that C++ takes (D977).
+priv fn World.static_tint(mut world: World, index: u8) -> gemrb.image.Color needs { std.Log, gemrb.res.Resources } {
+    let row = world.long_gradient(index)
+    let middle = row[PALETTE_ROW / 2]
+    if middle.r == 0 && middle.g == 0 && middle.b == 0 { row[6] } else { middle }
+}
+
+/// CreateIteration: the projectile with the number below this one follows, as in magic missiles.
+priv fn World.launch_next(mut world: World, p: Projectile, now: u64) needs { std.Log, gemrb.res.Resources, Effects } {
+    // the one below 0 is 0 itself in C++, without an end (D961)
+    if p.kind == 0 { return }
+    let .Some(area) = p.area else { return }
+    let next = world.make_projectile(p.kind.to_u32() - 1)
+    if next.data.ext_flags & PEF_ITERATION == 0 { return }
+    next.effects = p.effects.clone()
+    for one in mut next.effects.effects { one.effect.source = p.position }
+    next.caster = p.caster
+    next.level = p.level
+    if p.data.ext_flags & PEF_CURVE != 0 {
+        next.bend = p.bend + 1
+        next.data.speed = p.data.speed
+    }
+    world.show_stand_in(p)
+    let number = world.next_projectile
+    world.launch(move next, area, p.position, if p.fake_target != 0 { .Unfollowed(p.fake_target) } else { .Object(p.target) })
+    // all of them start in the same tick
+    world.update_in_list(area, number, now)
+}
+
+/// CalculateExplosionCount
+priv fn World.explosion_count(world: World, caster: Option<ActorId>, shape: gemrb.formats.ProjectileArea) -> i32 {
+    let count: u32 = 0
+    if caster is .Some(id) && world.actor(id) is .Some(actor) {
+        if shape.flags & PAF_LEV_MAGE != 0 { count = world.class_level(actor, IS_MAGE) } else if shape.flags & PAF_LEV_CLERIC != 0 {
+            count = world.class_level(actor, IS_CLERIC)
+        }
+    }
+    if count != 0 { signed_of(count) } else { std.num.max(1, shape.explosion_count.to_i32()) }
+}
+
+// the flight
+
+/// DoStep: the state after it.
+priv fn World.do_step(mut world: World, mut p: Projectile, now: u64) -> ProjectileState needs { std.Log, gemrb.res.Resources, Effects } {
+    if p.path_counter != 0 { p.path_counter -= 1 } else { p.path = WalkPath {} }
+    let flags = p.data.ext_flags
+    let trails = std.num.min(p.data.trail_images.len(), p.data.trail_speeds.len())
+    // only the smoke has its colors without PEF_TINT
+    let colors: Vec<u8> = if flags & PEF_TINT != 0 { p.data.gradients.clone() } else { [] }
+
+    // those without a speed come once, at the start
+    if p.path_counter == 0x7ffe {
+        for i in 0..trails {
+            if p.data.trail_speeds[i] == 0 && !p.data.trail_images[i].is_empty() { p.extension_delay = world.add_trail(p, p.data.trail_images[i], colors) }
+        }
+    }
+    if p.path.nodes.is_empty() || p.position == p.destination {
+        p.path = WalkPath {}
+        return world.next_travel_state(mut p)
+    }
+
+    // the original divides by a speed of 0
+    let smoke_speed = p.data.smoke_speed.to_i32()
+    if p.data.travel_flags & PTF_SMOKE != 0 && smoke_speed != 0 && p.path_counter % smoke_speed == 0 { let _ = world.add_trail(p, p.smoke, p.data.smoke_gradients) }
+    for i in 0..trails {
+        let speed = p.data.trail_speeds[i].to_i32()
+        if speed != 0 && p.path_counter % speed == 0 { let _ = world.add_trail(p, p.data.trail_images[i], colors) }
+    }
+
+    if flags & PEF_LINE != 0 {
+        // it stays where it is, and explodes or fades
+        if p.data.area.is_some() { return world.end_travel(mut p) }
+        if flags & PEF_FREEZE == 0 && first_length(p.pictures) != 0 {
+            p.extension_delay = SCORCH_TIME
+            p.data.ext_flags |= PEF_FREEZE
+        }
+        return world.next_travel_state(mut p)
+    }
+
+    // each pixel has a node. C++ slows the flight down by the factor 2.
+    let step_time = 2 * std.num.max(1, (1000 / TICKS_PER_SECOND).to_u64() / p.data.speed.to_u64())
+    let (first, last) = (p.path.step, p.path.nodes.len() - 1)
+    let steps = std.num.min(now.wrapping_sub(p.step_start) / step_time, last - first)
+    let step = first + steps
+    p.step_start += steps * step_time
+    if flags & PEF_CONTINUE != 0 { world.hit_line(mut p, first, step) }
+
+    let node = p.path.nodes[step]
+    p.orientation = node.orientation
+    p.new_orientation = node.orientation
+    p.position = node.point
+    p.path.step = step
+    if p.sound != 0 { world.report(.ChangeSound(SoundChange { number: p.sound, order: .Move(p.position) })) }
+    if step == last {
+        p.path = WalkPath {}
+        return world.next_travel_state(mut p)
+    }
+    if p.data.flags & PSF_SPARKS != 0 { p.sparks = 1 }
+
+    let delta = now.wrapping_sub(p.step_start)
+    let next = p.path.nodes[step + 1].point
+    p.position = gemrb.geom.Point.new(part_way(node.point.x, next.x, delta, step_time), part_way(node.point.y, next.y, delta, step_time))
+    p.state
+}
+
+/// A part of the way, rounded towards the start.
+priv fn part_way(from: i32, to: i32, delta: u64, time: u64) -> i32 { (from.to_i64() + (to - from).to_i64() * delta.to_i64() / time.to_i64()).to_i32() }
+
+/// GetNextTravelState: it is at its goal, or stays there.
+priv fn World.next_travel_state(mut world: World, mut p: Projectile) -> ProjectileState needs { std.Log, gemrb.res.Resources, Effects } {
+    let .Some(area) = p.area else { return .Expired }
+    if p.target != 0 && world.actor_in(area, p.target).is_none() { return .Expired }
+    let flags = p.data.ext_flags
+    if p.state == .Travelling && flags & PEF_DELAY != 0 && p.extension_delay != 0 {
+        p.extension_delay -= 1
+        world.update_sound(mut p)
+        return p.state
+    }
+    if p.data.area.is_some() { return world.end_travel(mut p) }
+
+    if p.state == .Travelling {
+        if flags & PEF_DEFSPELL != 0 { world.apply_default(p) }
+        if !p.data.arrival_sound.is_empty() { world.stop_missile(mut p) }
+        world.payload(mut p)
+        return .Hit
+    }
+    // it does not go away on its own
+    if flags & PEF_FREEZE != 0 && p.extension_delay != 0 {
+        if p.extension_delay > 0 {
+            p.extension_delay -= 1
+            world.update_sound(mut p)
+        }
+        return p.state
+    }
+    if p.state == .Hit && p.extension_delay != 0 {
+        p.extension_delay -= 1
+        return p.state
+    }
+    if flags & PEF_FADE != 0 {
+        p.data.travel_flags &= ~PTF_TINT
+        let alpha = (p.tint & 0xff).wrapping_sub(1) & 0xff
+        p.tint = p.tint & ~0xffu32 | alpha
+        if alpha != 0 { return p.state }
+    }
+    world.end_travel(mut p)
+}
+
+/// EndTravel
+priv fn World.end_travel(mut world: World, mut p: Projectile) -> ProjectileState {
+    world.stop_missile(mut p)
+    world.update_sound(mut p)
+    let .Some(shape) = p.data.area else { return .Expired }
+    if shape.flags & PAF_TRIGGER != 0 { .AwaitingTrigger } else { .Exploding }
+}
+
+/// AddTrail: how long it is. `colors` are numbers of gradients, or empty.
+priv fn World.add_trail(mut world: World, p: Projectile, name: gemrb.strings.ResRef, colors: [u8]) -> i32 needs { std.Log, gemrb.res.Resources } {
+    let .Some(area) = p.area else { return 0 }
+    let found = world.load_compound(name, false)
+    let .Some(cell) = move found else { return 0 }
+    if !cell.is_single { return 0 }
+    let taken = try cell.entries[0].single.pop()
+    let .Ok(single) = move taken else { return 0 }
+    if colors.len() != 0 {
+        if p.data.ext_flags & PEF_TINT != 0 { world.tint_cell(mut single, colors[0]) } else {
+            // C++ leaves gaps between them (D987)
+            for i in 0..colors.len() { world.color_cell(mut single, colors[i], GRADIENT_START + i * GRADIENT_SIZE) }
+        }
+    }
+    single.set_orientation(p.orientation)
+    single.play_once()
+    single.set_blend()
+    single.set_position(p.position)
+    let length = signed_of(single.sequence_duration(TICKS_PER_SECOND))
+    cell.entries[0].single.push(move single)
+    // C++ leaves it at the corner of the area (D973)
+    cell.position = p.position
+    world.add_compound(area, move cell)
+    length
+}
+
+fn World.tint_cell(mut world: World, mut cell: ScriptedAnimation, color: u8) needs { std.Log, gemrb.res.Resources } {
+    cell.tint = world.static_tint(color)
+    cell.transparency |= BLIT_COLOR_MOD
+}
+
+/// SetPalette
+fn World.color_cell(mut world: World, mut cell: ScriptedAnimation, color: u8, start: u64 = GRADIENT_START) needs { std.Log, gemrb.res.Resources } {
+    world.need_gradients()
+    if world.animation_files is .Some(files) && !files.gradients.short.is_empty() {
+        cell.set_gradient(gradient(files.gradients.short, color).view_of(), world.translucent_shadows, start)
+    }
+}
+
+// the sound
+
+priv fn World.play_missile(mut world: World, mut p: Projectile, name: gemrb.strings.ResRef, loops: bool) {
+    p.sound = 0
+    if name.is_empty() { return }
+    world.sounds.last += 1
+    p.sound = world.sounds.last
+    world.report(.Sound(Sound { name, preset: .Spatial, channel: "MISSILE", place: .Some(p.position), loops, number: p.sound }))
+}
+
+/// StopSound
+fn World.stop_missile(mut world: World, mut p: Projectile) {
+    if p.sound != 0 { world.report(.ChangeSound(SoundChange { number: p.sound, order: .Stop })) }
+    p.sound = 0
+}
+
+/// UpdateSound
+priv fn World.update_sound(mut world: World, mut p: Projectile) {
+    if !p.second_sound { world.stop_missile(mut p) }
+    if p.sound != 0 && world.sounds.playing.contains(p.sound) { return }
+    let (sound, loops) = (p.data.arrival_sound, p.data.flags & PSF_LOOPING2 != 0)
+    world.play_missile(mut p, sound, loops)
+    p.second_sound = true
+}
+
+// the hit
+
+/// ApplyDefault: the spell with the name of the projectile, on its caster.
+fn World.apply_default(mut world: World, p: Projectile) needs { Effects } {
+    let .Some(area) = p.area else { return }
+    let .Some(caster) = world.actor_in(area, p.caster) else { return }
+    world.show_stand_in(p)
+    Effects.apply_spell(mut world, p.name, caster, .Actor(caster), p.level)
+}
+
+/// Payload: what happens to the target. The effects are used up.
+priv fn World.payload(mut world: World, mut p: Projectile) needs { std.Log, gemrb.res.Resources, Effects } {
+    if p.shake != 0 {
+        world.shake_screen(gemrb.geom.Point.new(p.shake, p.shake), p.shake)
+        p.shake = 0
+    }
+    let .Some(area) = p.area else { return }
+    let (failure, success) = (p.data.failure_spell, p.data.success_spell)
+    if p.effects.effects.is_empty() && success.is_empty() && (p.target != 0 || failure.is_empty()) { return }
+    let effects = std.mem.replace(mut p.effects, EffectList {})
+    // these hit on their way
+    if p.data.ext_flags & PEF_CONTINUE != 0 { return }
+
+    let fake = ActorId { id: p.fake_target }
+    let found: Option<ActorId> = if p.target != 0 { world.target_of(mut p, effects) } else if p.fake_target != 0 {
+        // he may be in another area
+        if world.actor(fake).is_some() { .Some(fake) } else { .None }
+    } else { world.actor_in(area, p.caster) }
+    let .Some(target) = found else { return }
+    let owner = world.object_in(area, p.caster) ?? .Actor(target)
+    world.show_stand_in(p)
+
+    // C++ asks for the touch only if the target is of the wrong kind, and hits then, too (D983)
+    if world.fails_ids(p, target) || !world.touches(p, target) {
+        if failure.is_empty() { return }
+        if p.target != 0 { Effects.apply_spell(mut world, failure, target, owner, p.level) } else {
+            Effects.apply_spell_at(mut world, failure, area, p.destination, .Actor(target), p.level)
+        }
+        return
+    }
+    if !success.is_empty() { Effects.apply_spell(mut world, success, target, owner, p.level) }
+    if p.data.ext_flags & PEF_RGB != 0 { world.flash(p, target) }
+    if effects.effects.is_empty() { return }
+    // ProcessEffects: those that are not for the target of the spell go first
+    let others = EffectList { effects: [one.clone() for one in effects.effects if !one.is_for_target()] }
+    if !others.effects.is_empty() { world.apply_list(others, target, owner) }
+    let own = EffectList { effects: [one.clone() for one in effects.effects if one.is_for_target()] }
+    Effects.apply(mut world, own, target, .Some(owner), p.destination)
+}
+
+fn LiveEffect.is_for_target(one: LiveEffect) -> bool { one.effect.target == PRESET_TARGET || one.effect.target == ORIGINAL_TARGET }
+
+/// ApplyEffectQueue: the target may resist them, or throw them back.
+fn World.apply_list(mut world: World, effects: EffectList, target: ActorId, owner: ScriptableRef) needs { Effects } {
+    let hit = match world.check_immunity(effects, target) {
+        .Resisted => return
+        .Hit => target
+        .Bounced => if owner is .Actor(caster) { caster } else { return }
+    }
+    Effects.apply(mut world, effects, hit, .Some(owner), gemrb.geom.Point.new(-1, -1))
+}
+
+/// SetColorMod of a projectile with PEF_RGB. The bytes of its color are ABGR.
+priv fn World.flash(mut world: World, p: Projectile, target: ActorId) {
+    let pulse = p.data.pulse
+    let color = from_abgr(pulse)
+    let speed = p.data.color_speed.to_i32()
+    let _ = world.modify_actor(target) { mut a => a.modify_animation() { mut animation => animation.change_color(0xff, .Add, speed, color, -1) } }
+}
+
+/// GetTarget: who gets the effects. The projectile turns to its caster if they are thrown back.
+priv fn World.target_of(mut world: World, mut p: Projectile, effects: EffectList) -> Option<ActorId> {
+    let .Some(area) = p.area else { return .None }
+    let .Some(target) = world.actor_in(area, p.target) else { return .None }
+    let caster = world.actor_in(area, p.caster)
+    if effects.effects.is_empty() || (caster == .Some(target) && !effects.has_hostile()) { return .Some(target) }
+    match world.check_immunity(effects, target) {
+        .Resisted => .None
+        .Hit => .Some(target)
+        .Bounced => {
+            if caster is .Some(id) { p.target = id.id }
+            caster
+        }
+    }
+}
+
+/// FailedIDS: the target is of the wrong kind.
+fn World.fails_ids(world: World, p: Projectile, target: ActorId) -> bool {
+    let flags = p.data.ext_flags
+    let fails = world.matches_ids(target, p.data.ids_type.to_u32(), p.data.ids_value.to_u32()) == (flags & PEF_NOTIDS != 0)
+    // with PEF_BOTH both have to fit, otherwise one of them
+    if fails == (flags & PEF_BOTH != 0) || (flags & PEF_BOTH == 0 && p.data.ids_type2 == 0) { return fails }
+    world.matches_ids(target, p.data.ids_type2.to_u32(), p.data.ids_value2.to_u32()) == (flags & PEF_NOTIDS2 != 0)
+}
+
+/// TouchAttack: whether the caster hits, if it needs a roll.
+@overflow(wrap)
+priv fn World.touches(mut world: World, p: Projectile, target: ActorId) -> bool needs { std.Log, gemrb.res.Resources } {
+    if p.data.ext_flags & PEF_TOUCH == 0 { return true }
+    let caster = ActorId { id: p.caster }
+    if world.actor(caster).is_none() { return true }
+    let sides = world.tables.misc_rule("ATTACK_ROLL_DICE_SIDES")
+    let roll = world.lucky_roll(caster, 1, sides)
+    if roll == 1 { return false }
+    if world.actor(caster) is .Some(attacker) && world.actor(target) is .Some(other) {
+        let is_protected = other.stat(gemrb.ie.IE_STATE_ID) & gemrb.ie.STATE_CRIT_PROT != 0
+        if !is_protected && roll >= sides - signed_of(attacker.stat(gemrb.ie.IE_CRITICALHITBONUS)) { return true }
+    }
+    // ITEM_AT_MELEE, and the even forms are ranged
+    let kind = if p.form == 1 { HAND_MELEE } else if p.form % 2 == 0 { HAND_RANGED } else { HAND_FIST }
+    let to_hit = world.to_hit(caster, kind, .Some(target))
+    let defense = world.defense(target, 0, WEAPON_BYPASS, .Some(caster))
+    if world.rules.has(gemrb.ie.GFFlags.REVERSE_TOHIT) { roll + defense >= to_hit } else { to_hit + roll >= defense }
+}
+
+/// LineTarget: hits those near the nodes from `first` to `last`.
+fn World.hit_line(mut world: World, mut p: Projectile, first: u64, last: u64) needs { Effects } {
+    if p.effects.effects.is_empty() { return }
+    let .Some(area) = p.area else { return }
+    let owner: Option<ScriptableRef> = if world.actor_in(area, p.caster) is .Some(id) { .Some(.Actor(id)) } else { .None }
+    let flags = world.target_flags(p, area)
+    let time = world.game.time
+    let begin = first
+    while begin <= last {
+        // the nodes with one direction
+        let orientation = p.path.nodes[begin].orientation
+        let end = begin
+        while end < last && p.path.nodes[end + 1].orientation == orientation { end += 1 }
+        let (from, to) = (p.path.nodes[begin].point, p.path.nodes[end].point)
+        // a target beside an end belongs to the part before it or after it
+        let goes_on_before = begin > 0 && p.path.nodes[begin - 1].orientation == orientation
+        let goes_on_after = end + 1 < p.path.nodes.len() && p.path.nodes[end + 1].orientation == orientation
+        for target in world.actors_in(area, gemrb.geom.Region.from_points(from, to), flags) {
+            if target.id == p.caster || p.is_hit_recently(target.id, time) { continue }
+            let .Some(actor) = world.actor(target) else { continue }
+            let place = actor.core.position
+            let (distance, part) = actor.distance_from_line(from, to)
+            if distance > 1 || (part < 0.0 && goes_on_before) || (part > 1.0 && goes_on_after) { continue }
+            if world.check_immunity(p.effects, target) != .Hit { continue }
+            if p.data.ext_flags & PEF_RGB != 0 { world.flash(p, target) }
+            world.show_stand_in(p)
+            Effects.apply(mut world, p.effects, target, owner, place)
+            p.line_targets.insert(target.id, time)
+        }
+        begin = end + 1
+    }
+}
+
+/// PersonalLineDistance, and which part of the line is nearest: below 0 before its start, and above 1 behind its end.
+priv fn Actor.distance_from_line(actor: Actor, from: gemrb.geom.Point, to: gemrb.geom.Point) -> (u32, f32) {
+    let (way, own) = (to.sub(from), actor.core.position.sub(from))
+    let length = way.x * way.x + way.y * way.y
+    if length == 0 { return (actor.distance_from(from), 0.0) }
+    let part = (own.x * way.x + own.y * way.y).to_f32() / length.to_f32()
+    let nearest = if part < 0.0 { from } else if part > 1.0 { to } else {
+        gemrb.geom.Point.new((from.x.to_f32() + way.x.to_f32() * part).to_i32(), (from.y.to_f32() + way.y.to_f32() * part).to_i32())
+    }
+    (actor.distance_from(nearest), part)
+}
+
+/// HasBeenHitRecently: only lines and walls remember it.
+@overflow(wrap)
+fn Projectile.is_hit_recently(p: Projectile, target: u32, time: u32) -> bool {
+    if p.data.ext_flags & (PEF_LINE | PEF_WALL) == 0 { return false }
+    let .Some(shape) = p.data.area else { return false }
+    let .Some(last) = p.line_targets.get_cloned(target) else { return false }
+    let delay = shape.delay.to_u32()
+    last + delay - (if p.data.ext_flags & PEF_LINE != 0 { delay / 2 } else { 0 }) > time
+}
+
+/// CalculateTargetFlag: whom the projectile can hit, as `GA_*`.
+fn World.target_flags(world: World, p: Projectile, area: AreaId) -> u32 {
+    let flags = GA_NO_DEAD | GA_NO_UNSCHEDULED
+    // without its caster C++ turns also a line without an area around (D985)
+    let .Some(shape) = p.data.area else { return flags }
+    if shape.flags & PAF_NO_WALL != 0 { flags |= GA_NO_LOS }
+    if shape.flags & PAF_INANIMATE != 0 { flags &= ~GA_NO_DEAD }
+    let wanted = shape.flags & PAF_TARGET
+    if wanted == 0 { return flags }
+    flags |= if wanted == PAF_ENEMY { GA_NO_NEUTRAL | GA_NO_ALLY } else if wanted == PAF_PARTY { GA_NO_ENEMY } else { GA_NO_NEUTRAL | GA_NO_ENEMY }
+    if shape.area_flags & APF_INVERT_TARGET != 0 { flags ^= GA_NO_ALLY | GA_NO_ENEMY }
+    let turned = flags ^ (GA_NO_ALLY | GA_NO_ENEMY)
+    let .Some(caster) = world.object_in(area, p.caster) else { return turned }
+    match caster {
+        .Actor(id) => {
+            let .Some(actor) = world.actor(id) else { return turned }
+            let allegiance = actor.stat(gemrb.ie.IE_EA)
+            if allegiance < gemrb.ie.EA_GOODCUTOFF { return flags }
+            // everybody is an enemy of neutrals
+            if allegiance > gemrb.ie.EA_GOODCUTOFF && allegiance < gemrb.ie.EA_EVILCUTOFF {
+                if wanted == PAF_ENEMY { return GA_NO_NEUTRAL | flags & GA_NO_LOS }
+                if wanted == PAF_TARGET { return GA_NO_ALLY | GA_NO_ENEMY | flags & GA_NO_LOS }
+            }
+            turned
+        }
+        // doors have no enemies, but traps do
+        .Door(_) => flags
+        _ => turned
+    }
+}

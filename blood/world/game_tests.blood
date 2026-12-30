@@ -13,19 +13,24 @@ priv service Notes {
 /// Writes down the calls of the GUI scripts and of effects.
 layer Noted: Effects, GuiRules, Notes {
     let notes: std.sync.Mutex<Vec<(u64, str, Option<ActorId>)>> = std.sync.Mutex.new([])
-    fn apply_all(mut _world: World, _actor: ActorId) {}
+    fn apply_all(mut world: World, actor: ActorId) {
+        let .Some(bits) = world.control.options.get_cloned("$GIVEN_OVERLAYS${actor.id}") else { return }
+        let _ = world.modify_actor(actor) { mut a => a.modified[gemrb.ie.IE_SANCTUARY.to_u64()] |= to_bits(bits) }
+    }
     fn apply(mut world: World, effects: EffectList, target: ActorId, _caster: Option<ScriptableRef>, _at: gemrb.geom.Point) {
         if effects.effects.is_empty() { return }
-        notes.with { mut n => n.push((world.events.len(), "effects on ${id_text(target.id)} ${effects_text(effects)}", .Some(target))) }
+        // the number 0 is nobody: the effects of an explosion that are for its caster
+        notes.with { mut n => n.push((world.events.len(), "effects on ${number_or_dash(target.id)} ${effects_text(effects)}", .Some(target))) }
     }
     fn clean_up(mut _world: World, _actor: ActorId) {}
-    fn apply_spell(mut world: World, spell: gemrb.strings.ResRef, target: ActorId, caster: ActorId, level: i32) {
-        let text = "spell ${res_text(spell)} on ${id_text(target.id)} by ${id_text(caster.id)} level $level"
+    fn apply_spell(mut world: World, spell: gemrb.strings.ResRef, target: ActorId, caster: ScriptableRef, level: i32) {
+        let text = "spell ${res_text(spell)} on ${id_text(target.id)} by ${caster_text(world, caster)} level $level"
         notes.with { mut n => n.push((world.events.len(), text, .Some(target))) }
+        if world.control.options.contains_str(SPELLS_HEAL) { heal_for_vectors(mut world, res_text(spell), if spell == resource("HSELF") { actor_of(caster) } else { .Some(target) }) }
     }
-    fn apply_spell_at(mut world: World, spell: gemrb.strings.ResRef, _area: AreaId, at: gemrb.geom.Point, caster: ActorId, level: i32) {
-        let text = "spell ${res_text(spell)} at ${point_text(at)} by ${id_text(caster.id)} level $level"
-        notes.with { mut n => n.push((world.events.len(), text, .Some(caster))) }
+    fn apply_spell_at(mut world: World, spell: gemrb.strings.ResRef, _area: AreaId, at: gemrb.geom.Point, caster: ScriptableRef, level: i32) {
+        let text = "spell ${res_text(spell)} at ${point_text(at)} by ${caster_text(world, caster)} level $level"
+        notes.with { mut n => n.push((world.events.len(), text, actor_of(caster))) }
     }
     fn add_equipping(mut world: World, effects: EffectList, target: ActorId) {
         if effects.effects.is_empty() { return }
@@ -48,6 +53,25 @@ layer Noted: Effects, GuiRules, Notes {
     }
     fn written() -> Vec<(u64, str, Option<ActorId>)> { notes.with { mut n => std.mem.take(mut n) } }
 }
+
+/// The option that lets the spells of `heal_for_vectors` heal, for the rests of casting_tests.blood.
+const SPELLS_HEAL: str = "Spells of the vectors heal"
+
+/// Heal of WorldVectorsProjectiles.h
+priv fn heal_for_vectors(mut world: World, spell: str, who: Option<ActorId>) {
+    let points: u32 = match spell { "HLIGHT" => 5, "HGREAT" => 12, "HALL" => 4, "HSELF" => 6, _ => 0 }
+    let .Some(id) = who else { return }
+    let _ = world.modify_actor(id) { mut a =>
+        if points != 0 && a.stat(gemrb.ie.IE_IMMUNITY) == 0 {
+            set_both(mut a, gemrb.ie.IE_HITPOINTS, std.num.min(a.stat(gemrb.ie.IE_MAXHITPOINTS), a.stat(gemrb.ie.IE_HITPOINTS) + points))
+        }
+    }
+}
+
+/// Who casts, as the vectors name him.
+fn caster_text(world: World, who: ScriptableRef) -> str { if world.core(who) is .Some(core) { id_text(core.id) } else { "gone" } }
+
+fn actor_of(who: ScriptableRef) -> Option<ActorId> { if who is .Actor(id) { .Some(id) } else { .None } }
 
 /// The base and the modified value.
 fn set_both(mut actor: Actor, stat: u32, value: u32) {

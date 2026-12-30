@@ -1,0 +1,288 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace gemrb.world
+
+// The steps for pictures of blood/e2e/WorldVectorsProjectiles.h, which that file explains, and drawn projectiles.
+
+const PICTURE_STEPS: [str; 11] = ["sparkle", "fade", "cell", "gate", "halts", "view", "draws", "given", "wears", "overlay", "cells"]
+
+/// `wears` with an item instead of stats is the step of `state_step`.
+priv fn is_picture_step(step: str) -> bool {
+    let name = step.split(":")[0].clone()
+    PICTURE_STEPS.any({ one => one == name }) && (name != "wears" || step.contains("="))
+}
+
+/// What BlitGameSpriteWithPalette gets.
+priv fn picture_text(part: CellPart) -> str {
+    let name = match part.picture {
+        .Frame(frame) => "${name_of(part.image).lower()}:${frame.sprite}${if frame.mirror_x { "x" } else { "" }}${if frame.mirror_y { "y" } else { "" }}",
+        // The vectors have the alpha of the pixel in the middle. That of the small light is 20 for a strength of 100, as CreateLight draws it (WS-16).
+        .Light(light) => "light${light.size.w}x${light.size.h}*${if light.size.w == light.size.h { light.intensity / 5 } else { light.intensity }}",
+    }
+    let palette = if part.palette.is_some() { palette_text(part.palette) } else { "own" }
+    "$name@${point_text(part.place)}/${hex_text(part.flags)}/${color_text(part.tint)}/$palette"
+}
+
+/// ViewText
+priv fn view_text(mut world: World, area: AreaId, corner: gemrb.geom.Point, now: u64) -> str needs { std.Log, gemrb.res.Resources } fails { NotFound } {
+    let index = world.find_area(area).get()?
+    world.show_portals(area)
+    picture_like_cpp(mut world, area, now)?
+    let size = world.areas[index].size()
+    let viewport = gemrb.geom.Region.new(corner.x, corner.y, size.w, size.h)
+    let calls: Vec<str> = []
+    let dots: Vec<str> = []
+    for item in world.draw_list(area, viewport) {
+        let parts: Vec<CellPart> = []
+        match item.object {
+            .Scripted(i) => {
+                let cell = world.areas[index].cells[i]
+                calls.push(if cell.is_single { "scripted ${point_text(cell.position)}${walls_text(world.areas[index], item)}" } else { "scripted compound" })
+                // D990: C++ draws the parts of the others at the corner of the area
+                parts = world.draw_compound(area, i, if cell.is_single { viewport } else { gemrb.geom.Region.new(corner.x + cell.position.x, corner.y + cell.position.y, size.w, size.h) })
+            }
+            .Projectile(i) => {
+                calls.push(drawn_text(world, item))
+                parts = world.draw_projectile(area, i, viewport, now)
+            }
+            .Particles(i) => {
+                calls.push(drawn_text(world, item))
+                for part in world.draw_particles(area, i, corner) { dots.push(spark_text(part)) }
+            }
+            _ => calls.push(drawn_text(world, item)),
+        }
+        for part in parts { calls.push(picture_text(part)) }
+    }
+    let map = world.areas[index]
+    "${list_or_dash(calls, "; ")} | drawn ${dots_text(dots)} | ${sparks_text(map)} | ${shown_cells_text(world.game.time, map)}"
+}
+
+/// DrawsText
+priv fn draws_text(mut world: World, mut fight: Fight, area: AreaId, ticks: i32, corner: gemrb.geom.Point) -> str needs {
+    Effects, GuiRules, std.Log, gemrb.res.Resources
+} fails { NotFound } {
+    let index = world.find_area(area).get()?
+    let viewport = gemrb.geom.Region.new(corner.x, corner.y, 640, 480)
+    let letters = fight.people.keys()
+    letters.sort()
+    let shown: Vec<str> = []
+    for _ in 0..ticks {
+        if world.areas[index].projectiles.is_empty() { break }
+        flight_tick(mut world, mut fight, area, FLIGHT_MS)
+        let parts: Vec<str> = []
+        for i in 0..world.areas[index].projectiles.len() {
+            let calls = [picture_text(part) for part in world.draw_projectile(area, i, viewport, fight.clock)]
+            let pro = world.areas[index].projectiles[i]
+            let state = FLIGHT_STATES.find_index({ one => one == pro.state }) ?? 0
+            let turned = if pro.data.ext_flags & PEF_UNPOP != 0 { "u" } else { "" }
+            parts.push("s$state$turned ${std.text.fmt_hex_u64(pro.tint.to_u64(), 8)} ${list_or_dash(calls, " ")}")
+        }
+        if !world.areas[index].particles.is_empty() { parts.push(sparks_text(world.areas[index])) }
+        world.areas[index].particles.clear()
+        for letter in letters {
+            let .Some(animation) = world.actor(person_of(fight, letter)?).get()?.drawing.animation else { continue }
+            let change = animation.change_of_all
+            let kind: u32 = match change.kind { .None => continue, .Add => 1, .Tint => 2, .Brighten => 3 }
+            parts.push("$letter flashes $kind ${change.speed} ${change.phase} ${color_text(change.color)}")
+        }
+        shown.push(list_or_dash(parts, "; "))
+    }
+    list_or_dash(shown, " / ")
+}
+
+/// PictureStep: the line for a step.
+priv fn picture_line(mut world: World, mut fight: Fight, step: str) -> str needs {
+    Notes, Effects, GuiRules, std.Log, gemrb.res.Resources, std.test.Asserts
+} fails { NotFound } {
+    let area = world.game.current.get()?
+    let index = world.find_area(area).get()?
+    let parts = step.split(":")
+    let seeds = world.rng.clone()
+    let answer = "-"
+    match parts[0] {
+        "sparkle" => {
+            world.sparkle(area, field_bits(parts, 1), field_bits(parts, 2), field_bits(parts, 3), dotted_point(parts[4]), field_bits(parts, 5), field_int(parts, 6))
+            answer = sparks_text(world.areas[index])
+        }
+        "fade" => {
+            world.fade_sparkle(area, dotted_point(parts[1]), field_int(parts, 2) != 0)
+            answer = sparks_text(world.areas[index])
+        }
+        "cell" => {
+            let made = world.load_compound(resource(parts[1]), field_int(parts, 3) != 0)
+            if move made is .Some(found) {
+                let cell = move found
+                let place = dotted_point(parts[2])
+                cell.position = place
+                if cell.is_single { cell.entries[0].single[0].set_position(place) }
+                world.add_compound(area, move cell)
+            }
+            answer = shown_cells_text(world.game.time, world.areas[index])
+        }
+        "gate" => {
+            world.areas[index].regions[0].kind = .Travel
+            world.areas[index].regions[0].trap.cursor = gemrb.ie.IE_CURSOR_PORTAL
+            world.areas[index].regions[0].trap.trapped = field_bits(parts, 1).to_u16()
+        }
+        "halts" => world.game.time_stop_end = world.game.time + field_bits(parts, 1),
+        "view" => {
+            world.game.time += field_bits(parts, 1, 1)
+            fight.clock += field_number(parts, 2, 66).to_u64()
+            answer = view_text(mut world, area, if parts.len() > 3 { dotted_point(parts[3]) } else { at(0, 0) }, fight.clock)?
+        }
+        "draws" => answer = draws_text(mut world, mut fight, area, field_int(parts, 1), if parts.len() > 2 { dotted_point(parts[2]) } else { at(0, 0) })?,
+        _ => {
+            let id = person_of(fight, parts[1])?
+            let ticks = 0i32
+            match parts[0] {
+                "given" => { let _ = world.control.options.insert("$GIVEN_OVERLAYS${id.id}", field_int(parts, 2)) }
+                "wears" => {
+                    ticks = field_int(parts, 3)
+                    for one in parts[2].split("+") {
+                        let (stat, value) = halves(one, "=")
+                        let _ = world.modify_actor(id) { mut a => a.base[number_at(stat, 10).to_u64()] = field_bits([value.clone()], 0) }
+                    }
+                    refresh_like_cpp(mut world, id)?
+                }
+                "overlay" => world.set_overlay(id, field_bits(parts, 2)),
+                _ => ticks = field_int(parts, 2),
+            }
+            answer = overlays_text(mut world, mut fight, id, ticks)?
+        }
+    }
+    "$step = $answer draws ${draws(mut seeds, world.rng)}${flight_events_text(mut world)}"
+}
+
+/// The gradients of BG2 have 12 colors and not 32. C++ takes the color 16, which is the color 4 of the next row, and the port the color 6 (D977): the number of the
+/// line, C++ and the port.
+const SHORT_TINTS: [(u64, str, str); 4] = [(111, "9f5960ff", "75408aff"), (114, "9f5960ff", "75408aff"), (126, "8b8b8bff", "b3958fff"), (279, "5f0d9fff", "29411eff")]
+
+/// Without the animation of its smoke, C++ also forgets that the projectile has a light and the color of the area (D839).
+const FORGOTTEN_FLAGS: (u64, str) = (
+    238,
+    "s1 ffff96ff light10x10*20@600,931/8/ffff96ff/own moves:0@600,881/3008/ffff96ff/own / s1 ffff96ff light10x10*20@618,921/8/ffff96ff/own moves:0@618,871/3008/ffff96ff/own",
+)
+
+/// D995: with one bit of PTF_TRANS_BLEND C++ also sets the flag for both, and with both all three: the number of the line, the flags of C++ and of the port.
+const ONE_BLEND_BIT: [(u64, str, str); 10] = [
+    (87, "288", "88"), (93, "308", "108"), (96, "388", "208"), (99, "3388", "3208"), (129, "288", "88"), (132, "288", "88"), (135, "288", "88"), (279, "3288", "3088"),
+    (283, "288", "88"), (287, "288", "88"),
+]
+
+test "T719 drawn projectiles" {
+    provide { std.sys.Host, std.Log.Null } {
+        let section = "drawn projectiles in bg2"
+        let lines = gemrb.testkit.section_lines("world.txt", section)?
+        let changes: Vec<(u64, str, str)> = []
+        for (number, from, to) in SHORT_TINTS {
+            let line = lines[number - 1]
+            assert line.contains(from)
+            changes.push((number, line.clone(), line.replace(from, to)))
+        }
+        for (number, from, to) in ONE_BLEND_BIT {
+            let line = lines[number - 1]
+            // the line 279 is above, too
+            let is_known = changes.find_index({ change => change.0 == number })
+            let want = (if is_known is .Some(i) { changes[i].2.clone() } else { line.clone() }).replace("/$from/", "/$to/")
+            assert want != line
+            if is_known is .Some(i) { changes[i] = (number, line.clone(), want) } else { changes.push((number, line.clone(), want)) }
+        }
+        changes.push((FORGOTTEN_FLAGS.0, "s1 808080ff moves:0@600,881/8/808080ff/own / s1 808080ff moves:0@618,871/8/808080ff/own", FORGOTTEN_FLAGS.1.clone()))
+        check_flights(section, changes)?
+    }
+}
+
+/// Interface.h:644 and Projectile.cpp:663 and 1518: trails and the center of an explosion have the same tint. The vectors have only its alpha, so the values are by hand:
+/// the color 6 of the row 30 of mpalette.
+test "T625 tints with short gradients (D977)" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { gemrb.res.Live(game_files("bg2", "gemrb/tests/resources/projectiles/pictures", "gemrb/tests/resources/projectiles")?), Creatures.Files, Noted } {
+            // APF_VVCPAL and APF_TINT with PAF_VVC
+            for (changes, trail) in [("ext=0x200,colors=30/0/0/0/0/0/0", "MOVES"), ("area=0x400/96/96/2/1/0/9,color=30,spread=//MOVES", "")] {
+                let world = vector_world(1)?
+                let area = world.game.current.get()?
+                let fight = Fight { game: "bg2", people: Map.new(), clock: CLOCK_START }
+                launch_step(mut world, fight, area, "launch:-:5:760.840:$changes".split(":"))?
+                let index = world.find_area(area).get()?
+                if trail != "" {
+                    world.areas[index].projectiles[0].data.trail_images = [resource(trail)]
+                    world.areas[index].projectiles[0].data.trail_speeds = [1]
+                }
+                for _ in 0i32..12 { flight_tick(mut world, mut fight, area, FLIGHT_MS) }
+                let tints: Vec<str> = []
+                for cell in world.areas[index].cells { for one in cell.entries[0].single { tints.push(color_text(one.tint)) } }
+                if tints.is_empty() || !tints.all({ tint => tint == "75408aff" }) { std.test.fail_msg("$changes: ${std.text.join(tints, " ")}") }
+            }
+        }
+    }
+}
+
+/// Projectile.cpp:1820 and 2019: C++ takes the corner of the view away, and once more when it draws the sparks.
+test "T625 sparks of a projectile in another part of the area (D969)" {
+    let section = "sparks of a projectile in another part of the area (D969)"
+    // the two cases of each kind, with the view at 0,0 and at 500,700, have to be the same
+    provide { std.sys.Host, std.Log.Null } {
+        check_fights(section, [
+            (10, "sparks 98,121", "sparks 598,821"), (10, "sparks 117,110", "sparks 617,810"), (10, "sparks 136,99", "sparks 636,799"),
+            (13, "; sparks 129,151 40x50 type 0 path 4 spawn 2 color 4 phase 0 until 36054", "; sparks 629,851 40x50 type 0 path 4 spawn 2 color 4 phase 0 until 36054"),
+            (13, "; sparks 129,151 40x50 type 0 path 4 spawn 2 color 4 phase 0 until 36055", "; sparks 629,851 40x50 type 0 path 4 spawn 2 color 4 phase 0 until 36055"),
+            (13, "; sparks 129,151 40x50 type 0 path 4 spawn 2 color 4 phase 0 until 36056", "; sparks 629,851 40x50 type 0 path 4 spawn 2 color 4 phase 0 until 36056"),
+            (13, "; sparks 129,151 40x50 type 0 path 4 spawn 2 color 4 phase 0 until 36057", "; sparks 629,851 40x50 type 0 path 4 spawn 2 color 4 phase 0 until 36057"),
+        ], "known_differences_world.txt", true, "projectiles")?
+    }
+}
+
+/// Projectile.cpp:1850 and 1902. The vectors have the flags and files that end the program.
+test "T625 drawn projectiles without their picture (D970)" {
+    provide { std.sys.Host, std.Log.Null } {
+        let lines = gemrb.testkit.section_lines("known_differences_world.txt", "drawn projectiles without their picture (D970)")?
+        assert lines.len() == 16 && [line.clone() for line in lines if line.ends_with(" crash") && !line.ends_with("no crash")].len() == 4
+        provide { gemrb.res.Live(game_files("bg2", "gemrb/tests/resources/projectiles/pictures", "gemrb/tests/resources/projectiles")?), Creatures.Files, Noted } {
+            for line in lines {
+                let words = line.split(" ")
+                let world = vector_world(1)?
+                let area = world.game.current.get()?
+                let fight = Fight { game: "bg2", people: Map.new(), clock: CLOCK_START }
+                let changes = "ext=0x${words[0]},travel=32,image=${words[1]},shadow=${words[2]}/0"
+                launch_step(mut world, fight, area, "launch:-:5:760.840:$changes".split(":"))?
+                let images: Vec<str> = []
+                for _ in 0i32..6 {
+                    flight_tick(mut world, mut fight, area, FLIGHT_MS)
+                    let index = world.find_area(area).get()?
+                    if world.areas[index].projectiles.is_empty() { break }
+                    for part in world.draw_projectile(area, 0, gemrb.geom.Region.new(0, 0, 640, 480), fight.clock) {
+                        let name = name_of(part.image).lower()
+                        if !images.contains(name) { images.push(name) }
+                    }
+                }
+                images.sort()
+                let flags = number_at(words[0], 16)
+                let want: Vec<str> = []
+                if words[1] == "MOVES" { want.push("moves") }
+                // one that pops shows only its picture, until the frames of that are over, and a line has no shadow
+                if words[2] == "SHADE" && flags & (PEF_POP | PEF_LINE) == 0 { want.push("shade") }
+                if images != want { std.test.fail_msg("$line: got $images") }
+            }
+        }
+    }
+}
+
+/// Projectile.cpp:1994 to 2002. The section "drawn projectiles in bg2" has the flags of C++.
+test "T625 the blend modes of a projectile exclude each other (D995)" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { gemrb.res.Live(game_files("bg2", "gemrb/tests/resources/projectiles/pictures", "gemrb/tests/resources/projectiles")?), Creatures.Files, Noted } {
+            for (travel, mode) in [(0u32, 0u32), (PTF_TRANS, BLIT_ONE_MINUS_DST), (PTF_BLEND, BLIT_DST), (PTF_TRANS_BLEND, BLIT_SRC)] {
+                let world = vector_world(1)?
+                let area = world.game.current.get()?
+                let pro = projectile_for(mut world, .None, 5, ["image=MOVES", "travel=$travel"])
+                world.launch(pro, area, at(600, 900), .Place(at(760, 840)))
+                for tick in 1u64..=3 { world.update_projectiles(area, CLOCK_START + tick * FLIGHT_MS) }
+                let parts = world.draw_projectile(area, 0, gemrb.geom.Region.new(0, 0, 1280, 960), CLOCK_START + 3 * FLIGHT_MS)
+                assert !parts.is_empty()
+                for part in parts { assert part.flags & (BLIT_ONE_MINUS_DST | BLIT_DST | BLIT_SRC) == mode }
+            }
+        }
+    }
+}

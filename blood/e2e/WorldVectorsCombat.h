@@ -44,6 +44,11 @@ static bool StateField(Actor* who, const std::string& name, const std::vector<st
 static void ForgetLetters();
 static bool StateGame(const std::string& name, int number);
 static bool StateStep(const Fight& fight, Actor* who, const std::vector<std::string>& parts, std::string& answer);
+// The same for WorldVectorsProjectiles.h
+static bool FlightField(const Fight& fight, Actor* who, const std::string& name, const std::vector<std::string>& parts);
+static bool FlightGame(const std::string& name, int number);
+static bool FlightStep(Section& s, Fight& fight, const std::string& step);
+static bool CastStep(const Fight& fight, const std::vector<std::string>& parts, std::string& answer);
 
 #define FIGHT_STAT(NAME) \
 	{ \
@@ -61,7 +66,9 @@ static const std::map<std::string, int> fightNames {
 	FIGHT_STAT(XPVALUE), FIGHT_STAT(XP), FIGHT_STAT(KIT), FIGHT_STAT(SUBRACE), FIGHT_STAT(ANIMALS), FIGHT_STAT(CONCENTRATION), FIGHT_STAT(FEAT_CLEAVE), FIGHT_STAT(SAVEVSDEATH), FIGHT_STAT(SAVEVSWANDS), FIGHT_STAT(SAVEVSPOLY), FIGHT_STAT(SAVEVSBREATH), FIGHT_STAT(SAVEVSSPELL),
 	FIGHT_STAT(MORALE), FIGHT_STAT(MORALEBREAK), FIGHT_STAT(GOLD), FIGHT_STAT(ARMOR_TYPE), FIGHT_STAT(NUMBEROFATTACKS), FIGHT_STAT(REPUTATION), FIGHT_STAT(ACPIERCINGMOD), FIGHT_STAT(ACSLASHINGMOD),
 	FIGHT_STAT(ANIMATION_ID), FIGHT_STAT(STEALTH), FIGHT_STAT(HIDEINSHADOWS), FIGHT_STAT(TRAPS), FIGHT_STAT(SEARCH), FIGHT_STAT(TURNUNDEADLEVEL), FIGHT_STAT(MAGICDEVICE), FIGHT_STAT(LEVELBARD), FIGHT_STAT(DISABLEDBUTTON), FIGHT_STAT(VISUALRANGE), FIGHT_STAT(EXISTANCEDELAY),
-	FIGHT_STAT(CHECKFORBERSERK), FIGHT_STAT(LOCKPICKING), FIGHT_STAT(MOVEMENTRATE), FIGHT_STAT(STREXTRA)
+	FIGHT_STAT(CHECKFORBERSERK), FIGHT_STAT(LOCKPICKING), FIGHT_STAT(MOVEMENTRATE), FIGHT_STAT(STREXTRA),
+	FIGHT_STAT(BOUNCE), FIGHT_STAT(SANCTUARY), FIGHT_STAT(SURGEMOD), FIGHT_STAT(FORCESURGE), FIGHT_STAT(CHAOSSHIELD), FIGHT_STAT(DEADMAGIC), FIGHT_STAT(SPELLFAILUREMAGE), FIGHT_STAT(SPELLFAILUREPRIEST), FIGHT_STAT(SPELLFAILUREINNATE),
+	FIGHT_STAT(AURACLEANSING), FIGHT_STAT(FEAT_ARMORED_ARCANA), FIGHT_STAT(SPELLDURATIONMODMAGE)
 };
 
 // The names of stats and hexadecimal values become numbers.
@@ -160,7 +167,7 @@ static void ActorField(const Fight& fight, Actor* who, const std::string& name, 
 		fight.map->RemoveActor(who);
 	} else if (name == "modal") {
 		(who->*Get(ModalOf())).State = Modal(std::stoi(value));
-	} else if (!StateField(who, name, parts)) {
+	} else if (!FlightField(fight, who, name, parts) && !StateField(who, name, parts)) {
 		fprintf(stderr, "no field: %s\n", name.c_str());
 		Fail(__LINE__);
 	}
@@ -183,7 +190,7 @@ static void GameField(const std::string& name, const std::string& value)
 		game->GetCurrentArea()->VisibleBitmap.fill(0);
 	} else if (name == "Feedback") {
 		core->SetFeedbackLevel(number);
-	} else if (!StateGame(name, number)) {
+	} else if (!StateGame(name, number) && !FlightGame(name, number)) {
 		std::string option = name;
 		std::replace(option.begin(), option.end(), '_', ' ');
 		core->GetDictionary().Set(option, number);
@@ -421,6 +428,8 @@ static std::string StepResult(Fight& fight, const std::string& step)
 		game->GameTime += ieDword(number(1));
 		return "-";
 	}
+	std::string answer;
+	if (CastStep(fight, parts, answer)) return answer;
 	Actor* who = PersonOf(fight, parts.at(1));
 	const auto other = [&](size_t i) { return i < parts.size() ? PersonOf(fight, parts[i]) : nullptr; };
 	if (name == "values") return ValuesOf(who, other(2), int(number(3)), ieDword(number(4)));
@@ -483,7 +492,6 @@ static std::string StepResult(Fight& fight, const std::string& step)
 		who->StopAttack();
 		return "-";
 	}
-	std::string answer;
 	if (StateStep(fight, who, parts, answer)) return answer;
 	fprintf(stderr, "no step: %s\n", step.c_str());
 	Fail(__LINE__);
@@ -494,6 +502,7 @@ static std::string StepResult(Fight& fight, const std::string& step)
 static void FightStep(Section& s, Fight& fight, const std::string& step, bool ends)
 {
 	if (ends) return s.Line("{} = {}", step, EndOf([&] { StepResult(fight, step); }));
+	if (FlightStep(s, fight, step)) return;
 	std::map<char, Snapshot> before;
 	for (const auto& one : fight.people) before.emplace(one.first, SnapshotOf(one.second));
 	const Facts game = GameFacts(fight);
@@ -562,7 +571,7 @@ static Files CombatFiles(const std::string& folder, const std::string& base = "c
 {
 	Files files;
 	for (const auto& part : FightFolders(base, folder)) {
-		for (const char* end : { ".2da", ".ids", ".itm", ".spl", ".eff", ".ini", ".bam" }) {
+		for (const char* end : { ".2da", ".ids", ".itm", ".spl", ".eff", ".ini", ".bam", ".pro", ".are", ".vef", ".vvc" }) {
 			for (const auto& path : FilesIn(part, end)) files[path.substr(path.rfind('/') + 1)] = ReadAll(RepoPath(path));
 		}
 	}

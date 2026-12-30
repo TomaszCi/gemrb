@@ -1,0 +1,204 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace gemrb.world
+
+// Sparks, alone and in an area.
+
+/// What the vectors note for Video::DrawPoint, DrawLine, DrawCircle and BlitGameSpriteWithPalette.
+priv fn spark_text(part: SparkPart) -> str {
+    match part {
+        .Point(p, color) => "${point_text(p)}:${color_text(color)}",
+        .Line(from, to, color) => "${point_text(from)}-${point_text(to)}:${color_text(color)}",
+        .Circle(p, color) => "${point_text(p)}/2:${color_text(color)}",
+        .Figure(picture) => picture_text(picture),
+    }
+}
+
+/// Number and hash of what is drawn, and the first one.
+priv fn dots_text(dots: [str]) -> str {
+    let text = ""
+    for dot in dots { text.push("$dot ") }
+    "${dots.len()} ${hash_text(std.bytes.of_str(text))} ${if dots.is_empty() { "-" } else { dots[0].clone() }}"
+}
+
+/// The hash of all states, the number of sparks alive, and the first of them.
+priv fn states_text(sparks: Particles) -> (str, u64, str) {
+    let states = ""
+    let count: u64 = 0
+    let first = "-"
+    for one in sparks.points {
+        let text = "${one.state}:${point_text(one.position)}"
+        states.push("$text ")
+        if one.state == -1 { continue }
+        if count == 0 { first = text }
+        count += 1
+    }
+    (hash_text(std.bytes.of_str(states)), count, first)
+}
+
+/// SparksText
+priv fn sparks_text(area: Area) -> str {
+    let parts: Vec<str> = []
+    for one in area.particles {
+        let (states, alive, _) = states_text(one)
+        let box = one.area
+        let kinds = "type ${one.kind} path ${one.path} spawn ${one.spawn} color ${one.color_index} phase ${one.phase} until ${one.time_to_live}"
+        parts.push("sparks ${box.x},${box.y} ${box.w}x${box.h} $kinds alive $alive/${one.points.len()} $states")
+    }
+    list_or_dash(parts, "; ")
+}
+
+/// Sparks of WorldVectors.h
+test "T620 particles" {
+    provide { std.sys.Host } {
+        gemrb.testkit.world.with_demo_game() { mut _world, files =>
+            provide { gemrb.res.Live(files), std.Log.Null } {
+                let world = World.new(Rules.new(), 620)
+                let area = open_area(mut world)
+                world.game.time = 36000
+                let now: u64 = 3600000
+                let inputs = gemrb.testkit.Inputs.new(620)
+                let lines = gemrb.testkit.Vectors.new(150)
+                for n in 0i32..120 {
+                    let size = inputs.pick(1, 60)
+                    let (x, y) = (inputs.pick(0, 500), inputs.pick(0, 500))
+                    let (w, h) = (inputs.pick(4, 120), inputs.pick(4, 24))
+                    let index = inputs.pick(0, 12)
+                    let own = inputs.pick(0, 4) == 0
+                    let live = inputs.pick(5, 60)
+                    // SP_SPAWN_NONE 0 and SP_SPAWN_SOME 2
+                    if inputs.pick(0, 3) == 0 && n % 3 != 2 { live = 0 }
+                    let sparks = Particles.new(size.to_u16())
+                    sparks.kind = (n % 4).to_u8()
+                    sparks.path = (n % 5).to_u8()
+                    sparks.spawn = (n % 3).to_u8()
+                    sparks.area = gemrb.geom.Region.new(x, y, w, h)
+                    sparks.color_index = index.to_u8()
+                    if own { sparks.color = 0x11223344 }
+                    sparks.owner = world.areas[0].core.id
+                    if live != 0 { sparks.time_to_live = world.game.time + live.to_u32() }
+                    sparks.phase = if n % 3 == 0 { 1 } else { 0 }
+                    let first = if n % 3 == 0 { inputs.pick(1, 60) } else { 0 }
+                    let seeds = world.rng.clone()
+                    if first != 0 { sparks.add(mut world.rng, first) }
+                    lines.line("$n made type ${n % 4} path ${n % 5} spawn ${n % 3} size $size at $x,$y ${w}x$h color $index own ${bit(own)} live $live first $first height ${y + h}")
+                    for step in 0u32..700 {
+                        // P_EMPTY
+                        if sparks.phase == 2 { break }
+                        now += 34
+                        world.game.time += step % 2
+                        let result = world.update_particles(mut sparks, now)
+                        let (states, count, alive) = states_text(sparks)
+                        world.areas[0].particles = [sparks.clone()]
+                        let dots = [spark_text(part) for part in world.draw_particles(area, 0, at(0, 0))]
+                        let shown = dots_text(dots).split(" ")
+                        lines.line("$n $step ${bit(result)} phase ${sparks.phase} last ${sparks.last_added} alive $count $states drawn ${shown[0]} ${shown[1]} $alive ${shown[2]} draws ${draws(mut seeds, world.rng)}")
+                        seeds = world.rng.clone()
+                    }
+                }
+                lines.assert_equal("world.txt", "particles")?
+            }
+        }?
+    }
+}
+
+test "T718 sparks in an area" {
+    provide { std.sys.Host, std.Log.Null } {
+        // D998: a picture after 32 ms shows them as they were, and in C++ they are gone
+        let line: u64 = 431
+        let (_, before) = halves(gemrb.testkit.section_lines("world.txt", "sparks in an area in bg2")?[line - 2], " = ")
+        check_flights("sparks in an area in bg2", [(line, "animation Swirl behind - before - | drawn 0 cbf29ce484222325 - | - | - draws 0", before)])?
+    }
+}
+
+/// InitSparks, Particles.cpp:19-58. The values are read from C++ and not run there: a program keeps the table of its first game, and in that of the demo all rows are the same.
+test "T718 colors of sparks" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { gemrb.res.Live(game_files("bg2", "gemrb/tests/resources/projectiles/colors")?) } {
+            // spark_color_indices
+            let rows = [12u32, 5, 0, 6, 1, 8, 2, 7, 9, 3, 4, 10, 11]
+            for color in 0u64..13 {
+                let row = rows[color]
+                let world = World.new(Rules.new(), 1)
+                let area = open_area(mut world)
+                world.sparkle(area, 0, color.to_u32(), 1, at(600, 900), 0, 0)
+                assert world.areas[0].particles.len() == 1
+                let shown: Vec<str> = []
+                for step in 1u64..80 {
+                    let sparks = world.areas[0].particles[0].clone()
+                    let _ = world.update_particles(mut sparks, step * 1000)
+                    world.areas[0].particles = [move sparks]
+                    for part in world.draw_particles(area, 0, at(0, 0)) {
+                        let .Point(_, c) = part else { continue }
+                        let text = color_text(c)
+                        if !shown.contains(text) { shown.push(move text) }
+                    }
+                }
+                let expected = [color_text(gemrb.image.Color { r: (row * 16 + 1).to_u8(), g: (column * 40 + 2).to_u8(), b: (250 - row * 10).to_u8(), a: 255 }) for column in 0u32..4]
+                // the last one is a dword, and ROW12 has none
+                expected.push(if row == 12 { "00000000" } else { color_text(gemrb.image.Color { r: row.to_u8(), g: row.to_u8(), b: 255, a: 128 }) })
+                assert shown == expected
+            }
+        }
+    }
+}
+
+/// Particles.cpp:158 and 283. C++ reads what lies behind its colors, and divides by 0, so there are no vectors.
+test "T625 sparks with an unknown color or without a box (D968)" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { gemrb.res.Live(game_files("bg2", "gemrb/tests/resources/projectiles/colors")?) } {
+            // ROW12, the first one in the order of C++
+            let first = gemrb.image.Color { r: 193, g: 2, b: 130, a: 255 }
+            for color in [0u32, 13, 14, 255] {
+                let world = World.new(Rules.new(), 1)
+                let area = open_area(mut world)
+                world.sparkle(area, 0, color, 1, at(600, 900), 0, 0)
+                assert world.areas[0].particles.len() == 1
+                let sparks = world.areas[0].particles[0].clone()
+                assert world.update_particles(mut sparks, 1000)
+                world.areas[0].particles = [move sparks]
+                let parts = world.draw_particles(area, 0, at(0, 0))
+                assert parts.len() == 4
+                for part in parts { assert part is .Point(_, shown) && shown == first }
+            }
+            for path in 0u8..5 {
+                for (w, h) in [(0i32, 0i32), (0, 20), (20, 0)] {
+                    let world = World.new(Rules.new(), 1)
+                    let sparks = Particles.new(10)
+                    sparks.path = path
+                    // P_GROW and SP_SPAWN_FULL
+                    sparks.phase = 0
+                    sparks.spawn = 1
+                    sparks.area = gemrb.geom.Region.new(600, 900, w, h)
+                    sparks.add(mut world.rng, 5)
+                    let _ = world.update_particles(mut sparks, 1000)
+                    let _ = world.update_particles(mut sparks, 2000)
+                    assert sparks.points.len() == 10 && sparks.points.all { one => one.state == -1 }
+                }
+            }
+        }
+    }
+}
+
+/// Particles.cpp:247. The section "sparks in an area in bg2" has the sparks of C++ gone after a picture of 32 ms.
+test "T625 sparks stay if a picture comes too early (D998)" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { gemrb.res.Live(game_files("bg2")?) } {
+            let world = World.new(Rules.new(), 1)
+            let area = open_area(mut world)
+            world.sparkle(area, 0, 1, 3, at(600, 900), 0, 0)
+            let states: Vec<str> = []
+            for now in [1000u64, 1001, 1032, 1033] {
+                world.game.time += 1
+                world.begin_picture(area, now)
+                assert world.areas[0].particles.len() == 1
+                let (state, _, _) = states_text(world.areas[0].particles[0])
+                states.push(state)
+            }
+            // they move only after 33 ms
+            assert states[1] == states[0] && states[2] == states[0] && states[3] != states[0]
+        }
+    }
+}

@@ -1,0 +1,97 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+/// ProjectileServer of C++: projectiles from their files.
+namespace gemrb.world
+
+// bits of the flags of an area, with those of C++
+const PAF_INANIMATE: u32 = 2
+const PAF_TRIGGER: u32 = 4
+const PAF_ENEMY: u32 = 0x40
+const PAF_PARTY: u32 = 0x80
+const PAF_TARGET: u32 = 0xC0
+const PAF_LEV_MAGE: u32 = 0x100
+const PAF_LEV_CLERIC: u32 = 0x200
+const PAF_VVC: u32 = 0x400
+const PAF_CONE: u32 = 0x800
+const PAF_NO_WALL: u32 = 0x1000
+const PAF_DELAY: u32 = 0x4000
+
+/// A bit of area_flags: an area that is for friends is for enemies, and the other way around.
+const APF_INVERT_TARGET: u32 = 0x800
+
+/// The kind of an explosion without a row in areapro.2da.
+const NO_EXPLOSION: u8 = 255
+
+/// C++ reads no more rows.
+const MAX_EXPLOSIONS: u64 = 254
+
+/// GetHighestProjectileNumber, without the one that C++ adds.
+priv fn Rules.last_projectile(rules: Rules) -> u32 {
+    let highest: u32 = 0
+    for key in rules.projectile_names.keys_view() { highest = std.num.max(highest, key) }
+    highest
+}
+
+/// GetProjectileByIndex. A number that is too high takes the first one.
+pub fn World.make_projectile(mut world: World, number: u32) -> Projectile needs { std.Log, gemrb.res.Resources } {
+    let known = if number > world.rules.last_projectile() { 0 } else { number }
+    let name = world.rules.projectile_names.get_cloned(known) ?? gemrb.strings.ResRef.new("")
+    if !world.projectile_files.contains(known) {
+        let read = world.read_projectile_file(name)
+        world.projectile_files.insert(known, move read)
+    }
+    let data = world.projectile_files.get_cloned(known) ?? default_projectile().data
+    let (shake, timeless) = (data.shake.to_i32(), data.travel_flags & PTF_TIMELESS != 0)
+    Projectile { data, name, kind: known.to_u16(), shake, timeless }
+}
+
+/// GetProjectileByName. Of several numbers with this name the highest one counts.
+pub fn World.make_projectile_named(mut world: World, name: gemrb.strings.ResRef) -> Option<Projectile> needs { std.Log, gemrb.res.Resources } {
+    let last = world.rules.last_projectile()
+    for i in 0..=last {
+        let number = last - i
+        // a number that no file names has an empty name
+        if (world.rules.projectile_names.get_cloned(number) ?? gemrb.strings.ResRef.new("")) == name { return .Some(world.make_projectile(number)) }
+    }
+    .None
+}
+
+/// CreateDefaultProjectile without a number
+pub fn default_projectile() -> Projectile {
+    Projectile { data: gemrb.formats.ProjectileFile { speed: 20, flags: PSF_FLYING, gradients: [0u8; 7].to_vec(), smoke_gradients: [0u8; 7].to_vec() } }
+}
+
+/// GetProjectile without the identifiers. A missing or broken file gives the values of `default_projectile`.
+priv fn World.read_projectile_file(mut world: World, name: gemrb.strings.ResRef) -> gemrb.formats.ProjectileFile needs { std.Log, gemrb.res.Resources } {
+    let found = gemrb.res.Resources.find(name_of(name), gemrb.res.ResType.Pro.format(), false)
+    let .Some(file) = move found else { return default_projectile().data }
+    defer gemrb.res.Resource.close(move file)
+    let data = gemrb.formats.read_projectile(file.reader()) catch {
+        gemrb.formats.BadFormat { .. } => {
+            gemrb.log.error("World", "Cannot decode the projectile ${name_of(name)}")
+            return default_projectile().data
+        }
+    }
+    data.normalize()
+    let .Some(area) = data.area.clone() else { return data }
+    if area.explosion_kind == NO_EXPLOSION { return data }
+    let row = area.explosion_kind.to_u64()
+    let .Some(table) = world.tables.load("areapro", true) else { return data }
+    if row >= std.num.min(table.row_count(), MAX_EXPLOSIONS) { return data }
+    // a star is an empty name
+    let fields = [gemrb.strings.ResRef.new(table.field(row, i)) for i in 0u64..5]
+    let names = [if is_star(field) { gemrb.strings.ResRef.new("") } else { field } for field in fields]
+    if !names[0].is_empty() { area.spread = names[0] }
+    if !names[1].is_empty() {
+        area.flags |= PAF_VVC
+        area.vvc = names[1]
+    }
+    if !names[2].is_empty() { area.secondary = names[2] }
+    if !names[3].is_empty() { area.sound = names[3] }
+    if !names[4].is_empty() { area.area_sound = names[4] }
+    area.area_flags = to_bits(table.int(row, 5))
+    data.area = .Some(area)
+    data
+}

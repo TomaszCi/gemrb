@@ -44,3 +44,33 @@ Added on 2026-12-30. In round 1 of the review of stage 7, 55 of 74 minutes were 
 Added on 2026-12-30. In stage 8, 29 tests of the first three slices failed on correct code, all because of helpers and setups, and each time a run of all of `blood/world` was lost.
 In the fourth slice the test coder tried the tests against a throwaway version of the code in a copy, which found five such mistakes before the handover, and all tests passed on the first run of the port.
 Do that in each slice, and delete the copy afterwards.
+
+## Lessons of stage 12
+
+Added on 2026-12-30.
+
+- Trying the tests on a throwaway version paid off: no expected result was wrong in the four slices. Only one helper was wrong (T692), as one of the 1202 tests outside of the affected files used it. Before a helper changes, search for all files that use it.
+- `blood_vectors` was compiled 3, 2 and 3 times in slices 2, 3 and 4 instead of once, as the generator had wrong names and setups. Check the syntax, and check the names of stats and files against the C++ code first.
+- A helper of a test that copies the world is cheap without `--guard` and up to 100 times as slow with it. The test coder runs new tests with such a helper once with `--guard`.
+- Defects of C++ are corrected and not copied since this stage. Ask for them in the plan already: the correction of 21 defects after the review took 2 h 17 min, as 21 finished tests had to change.
+- A correction can bring new mistakes: two of the six findings of round 2 are such. Try each correction with the value 0, with a nested case and through the caller that the game uses.
+
+## What stage 13 needs from stage 12
+
+- `show_portals` (`compound_animation.blood`) has no caller yet. Stage 13 calls it where the area is drawn or updated.
+- The weather, which uses `Particles`, belongs to stage 13.
+- The rule about defects in the briefs: a plainly wrong result is corrected, gets a D number, a run of C++ as a known difference and a test. What is unsure is ported and listed for the user.
+- Free numbers start at R326, T720 and D999. Search for them first.
+
+## What other work needs from stage 12
+
+- WS-12: `ImmuneToProjectile` never says yes in C++, as `RefreshEffects` empties the list (`Actor.cpp:2677`).
+- WS-13: walking to a dead target of a spell takes the answer "needs no distance" (D996). A cast at a region or a door does nothing at its end (`Scriptable.cpp:1298`).
+- WS-16: the palette of a `CellPart` does not count for pictures of 32 bits. A real pause needs `GlobalTimer::Freeze`, which Blood does not have.
+- Open findings of `review-stage12-2.md`: a projectile jumps ahead after a pause, a dialog or a fade (1), a nested animation ends the outer one (2), flames of speed 0 crawl (3), and missing tests for D994, D989 and D991 (5, 6).
+- Open points for the user: 1 to 11 in `review-stage12-1-defects.md`, 12 to 14 in `review-stage12-2.md`.
+
+## Gate, learned in stage 12
+
+- Run the whole world part of `blood_vectors` once after the last slice, not only single sections: a new step name took one of older sections, and new sections stood in another order than the generator writes them. Both came out only in the gate. `vectors_e2e.py` stops at the first file that differs, so a second mistake stays hidden.
+- Line 522 of `known_differences_world.txt` (`SPWI105 1 0 -1 crash`, D903, `WorldVectorsBooks.h:1076`) is not stable: C++ reads outside of its memory (`Spellbook.cpp:748`), and 8 of 200 runs did not crash. If only this line differs, run the step again. The case needs a check without a crash.

@@ -1,0 +1,262 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+/// VEFObject of C++: scripted animations that belong together, each with its time.
+namespace gemrb.world
+
+@derive(Copy, Eq, Show)
+pub enum CompoundKind {
+    Bam
+    Vvc
+    Vef
+    Table
+    /// A number that no file should have: it shows nothing.
+    Invalid
+}
+
+pub struct CompoundEntry {
+    pub name: gemrb.strings.ResRef = gemrb.strings.ResRef.new("")
+    pub start: u32 = 0
+    pub end: u32 = 0
+    pub kind: CompoundKind = .Vvc
+    /// From the place of the whole. Only tables have one.
+    pub offset: gemrb.geom.Point = gemrb.geom.Point.new(0, 0)
+    /// None or one.
+    pub single: Vec<ScriptedAnimation> = []
+    /// None or one.
+    pub inner: Vec<CompoundAnimation> = []
+}
+
+pub struct CompoundAnimation {
+    pub name: gemrb.strings.ResRef = gemrb.strings.ResRef.new("")
+    /// Decides the order in the area. That of a single animation is its own.
+    pub position: gemrb.geom.Point = gemrb.geom.Point.new(0, 0)
+    pub is_single: bool = false
+    pub entries: Vec<CompoundEntry> = []
+}
+
+/// How long an entry lasts that has no end.
+const WITHOUT_END: u32 = 0xffffffff
+
+/// The fields of an entry of a VEF file that nobody reads.
+const VEF_ENTRY_GAP: i64 = 196
+
+/// GetVEFObject
+pub fn World.load_compound(mut world: World, name: gemrb.strings.ResRef, pair: bool) -> Option<CompoundAnimation> needs { std.Log, gemrb.res.Resources } {
+    let file = world.load_vef(name)
+    if file.is_some() { return move file }
+    let table = world.load_compound_table(name)
+    if table.is_some() { return move table }
+    let made = world.load_scripted_animation(name, pair)
+    let .Some(single) = move made else { return .None }
+    .Some(single_compound(move single, world.game.time))
+}
+
+priv fn World.load_vef(world: World, name: gemrb.strings.ResRef) -> Option<CompoundAnimation> needs { std.Log, gemrb.res.Resources } {
+    let found = gemrb.res.Resources.find(name_of(name), gemrb.res.ResType.Vef.format(), true)
+    let .Some(file) = move found else { return .None }
+    defer gemrb.res.Resource.close(move file)
+    let entries = read_vef(file.reader(), world.game.time) catch {
+        gemrb.streams.OutOfBounds { .. } => {
+            gemrb.log.error("World", "Not a valid VEF file: ${name_of(name)}")
+            []
+        }
+    }
+    .Some(CompoundAnimation { name, entries })
+}
+
+/// Load2DA
+priv fn World.load_compound_table(mut world: World, name: gemrb.strings.ResRef) -> Option<CompoundAnimation> needs { std.Log, gemrb.res.Resources } {
+    if !gemrb.res.Resources.has(name_of(name), gemrb.res.ResType.TwoDa.format(), true) { return .None }
+    let time = world.game.time
+    let cell = CompoundAnimation { name }
+    let .Some(table) = world.tables.load(name_of(name)) else { return .Some(cell) }
+    let rows = table.row_count()
+    for i in 0..rows {
+        // the last row comes first
+        let row = rows - 1 - i
+        let entry = gemrb.strings.ResRef.new(table.field(row, 2))
+        let one = timed_entry(entry, to_bits(table.int(row, 3)), to_bits(table.int(row, 4)), .Vvc, time)
+        one.offset = gemrb.geom.Point.new(table.int(row, 0), table.int(row, 1))
+        cell.entries.push(move one)
+    }
+    .Some(cell)
+}
+
+/// VEFObject with one animation
+fn single_compound(move single: ScriptedAnimation, time: u32) -> CompoundAnimation {
+    let (name, position) = (single.name, single.position)
+    let entry = timed_entry(name, 0, single.duration, .Vvc, time)
+    entry.single.push(move single)
+    CompoundAnimation { name, position, is_single: true, entries: [entry] }
+}
+
+/// AddEntry
+@overflow(wrap)
+priv fn timed_entry(name: gemrb.strings.ResRef, start: u32, length: u32, kind: CompoundKind, time: u32) -> CompoundEntry {
+    let begin = time + start
+    CompoundEntry { name, start: begin, end: if length == WITHOUT_END { WITHOUT_END } else { begin + length }, kind }
+}
+
+/// LoadVEF: two lists of entries.
+priv fn read_vef(reader: gemrb.streams.Reader, time: u32) -> Vec<CompoundEntry> fails { gemrb.streams.OutOfBounds } {
+    let r = reader
+    if !r.read(8)?.eq(b"VEF V1.0") { fail gemrb.streams.OutOfBounds {} }
+    let lists = [(r.read_u32()?, r.read_u32()?), (r.read_u32()?, r.read_u32()?)]
+    let entries: Vec<CompoundEntry> = []
+    for (offset, count) in lists {
+        r.seek(offset.to_u64())?
+        for _ in 0..count {
+            let start = r.read_u32()?
+            r.skip(4)?
+            let length = r.read_u32()?
+            let kind: CompoundKind = match r.read_u32()? { 0 => .Bam, 1 => .Vvc, 2 => .Vef, 3 => .Table, _ => .Invalid }
+            let name = gemrb.strings.ResRef.from_bytes(r.read(8)?)
+            if r.read_u32()? != 0 { length = WITHOUT_END }
+            r.skip(VEF_ENTRY_GAP)?
+            entries.push(timed_entry(name, start, length, kind, time))
+        }
+    }
+    entries
+}
+
+/// Map::AddVVCell
+pub fn World.add_compound(mut world: World, area: AreaId, move cell: CompoundAnimation) {
+    let .Some(index) = world.find_area(area) else { return }
+    let y = cell.position.y
+    let place = world.areas[index].cells.find_index { other => other.position.y >= y } ?? world.areas[index].cells.len()
+    world.areas[index].cells.insert(place, move cell) ?? ()
+}
+
+/// GetSingleObject
+fn CompoundAnimation.only_part(cell: CompoundAnimation) -> Option<view ScriptedAnimation> {
+    if !cell.is_single || cell.entries.is_empty() { return .None }
+    cell.entries[0].single.get_view(0)
+}
+
+/// UpdateDrawingState. True at the end, which is the one of the first entry that ends, or if nothing more is to come (D991). `outer` are the names of those around it.
+fn World.update_compound(mut world: World, mut cell: CompoundAnimation, now: u64, outer: [gemrb.strings.ResRef]) -> bool needs { std.Log, gemrb.res.Resources } {
+    let time = world.game.time
+    let names = outer.to_vec()
+    names.push(cell.name)
+    for i in 0..cell.entries.len() {
+        if !cell.entries[i].is_shown(time) { continue }
+        if cell.entries[i].single.is_empty() && cell.entries[i].inner.is_empty() { world.fill_entry(mut cell.entries[i], names) }
+        if !cell.is_single {
+            // in C++ they stay at the corner of the area (D990)
+            let place = cell.position.add(cell.entries[i].offset)
+            for one in mut cell.entries[i].single { one.set_position(place) }
+            for one in mut cell.entries[i].inner { one.position = place }
+        }
+        // C++ goes by the kind, whatever was found (D967)
+        let has_ended = if !cell.entries[i].inner.is_empty() { world.update_compound(mut cell.entries[i].inner[0], now, names) } else if
+            !cell.entries[i].single.is_empty() {
+            let clock = CellClock { now, time, frozen: world.is_frozen(), time_stopped: world.is_time_stopped() }
+            let facing = cell.entries[i].single[0].orientation
+            cell.entries[i].single[0].update(facing, clock, mut world.sounds, mut world.events)
+        } else { true }
+        if has_ended { return true }
+    }
+    !cell.entries.any { entry => entry.start <= entry.end && time <= entry.end }
+}
+
+priv fn CompoundEntry.is_shown(entry: CompoundEntry, time: u32) -> bool { entry.start <= time && time <= entry.end }
+
+/// CreateObjectFromEntry
+@overflow(wrap)
+priv fn World.fill_entry(mut world: World, mut entry: CompoundEntry, outer: [gemrb.strings.ResRef]) needs { std.Log, gemrb.res.Resources } {
+    if entry.kind == .Invalid { return }
+    if entry.kind == .Table {
+        let table = world.load_compound_table(entry.name)
+        if move table is .Some(inner) {
+            entry.inner.push(move inner)
+            return
+        }
+    }
+    if entry.kind == .Table || entry.kind == .Vef {
+        // in C++ one inside of itself never ends (D967)
+        if outer.any({ name => name == entry.name }) { return }
+        let file = world.load_vef(entry.name)
+        if move file is .Some(inner) {
+            entry.inner.push(move inner)
+            return
+        }
+    }
+    let made = world.load_scripted_animation(entry.name, false)
+    let .Some(found) = move made else { return }
+    let single = move found
+    // C++ takes the end for the start, and ticks for seconds (D991)
+    if entry.end != WITHOUT_END { single.set_default_duration(entry.end - entry.start) }
+    entry.single.push(move single)
+}
+
+/// The destructor of C++
+fn CompoundAnimation.stop_sounds(mut cell: CompoundAnimation, mut events: Vec<WorldEvent>) {
+    for entry in mut cell.entries {
+        for one in mut entry.single { one.stop_sound(mut events) }
+        for one in mut entry.inner { one.stop_sounds(mut events) }
+    }
+}
+
+/// VEFObject::Draw with the light of the area, as DrawMap calls it. `index` is a place in `cells`.
+pub fn World.draw_compound(world: World, area: AreaId, index: u64, viewport: gemrb.geom.Region) -> Vec<CellPart> {
+    let .Some(map) = world.area(area) else { return [] }
+    let .Some(cell) = map.cells.get_view(index) else { return [] }
+    let light = map.light_at(cell.position)
+    light.a = 255
+    let (tint, flags) = world.globally_tinted(light, if world.is_time_stopped() { BLIT_GREY } else { 0 })
+    let parts: Vec<CellPart> = []
+    cell.push_parts(mut parts, viewport, tint, flags, world.game.time)
+    parts
+}
+
+priv fn CompoundAnimation.push_parts(
+    cell: CompoundAnimation, mut parts: Vec<CellPart>, viewport: gemrb.geom.Region, tint: gemrb.image.Color, flags: u32, time: u32,
+) {
+    for entry in cell.entries {
+        if !entry.is_shown(time) { continue }
+        for one in entry.single { for part in move one.draw(viewport, tint, 0, flags) { parts.push(move part) } }
+        for one in entry.inner { one.push_parts(mut parts, viewport, tint, flags, time) }
+    }
+}
+
+/// PORTAL_TRAVEL
+const PORTAL_TRAVEL: u16 = 2
+
+/// The picture of a portal, and the ticks that are left of it when the next one starts.
+const PORTAL_IMAGE: str = "EF03TPR3"
+const PORTAL_TIME: u32 = 15
+
+/// DrawPortal for each portal that is open.
+pub fn World.show_portals(mut world: World, area: AreaId) needs { std.Log, gemrb.res.Resources } {
+    let .Some(map) = world.area(area) else { return }
+    let places = [entry.core.position for entry in map.regions if world.is_portal(entry) && entry.trap.trapped & PORTAL_TRAVEL != 0]
+    let name = gemrb.strings.ResRef.new(PORTAL_IMAGE)
+    for place in places {
+        let left = world.time_left(area, name, place)
+        if left > PORTAL_TIME { continue }
+        let made = world.load_scripted_animation(name, false)
+        let .Some(found) = move made else { continue }
+        let single = move found
+        single.set_blend()
+        single.play_once()
+        single.set_position(place)
+        single.z_offset = signed_of(left)
+        world.add_compound(area, single_compound(move single, world.game.time))
+    }
+}
+
+/// HasVVCCell: the longest time that an animation with this name still has there.
+@overflow(wrap)
+priv fn World.time_left(world: World, area: AreaId, name: gemrb.strings.ResRef, place: gemrb.geom.Point) -> u32 {
+    let longest: u32 = 0
+    let .Some(map) = world.area(area) else { return longest }
+    for cell in map.cells {
+        if cell.position != place || cell.name != name { continue }
+        longest = if cell.only_part() is .Some(one) {
+            std.num.max(longest, one.sequence_duration(TICKS_PER_SECOND) - one.current_frame().to_u32())
+        } else { 1 }
+    }
+    longest
+}

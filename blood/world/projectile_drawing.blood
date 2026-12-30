@@ -1,0 +1,211 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+/// What DrawTravel, DrawChildren and DrawExplosion of C++ draw.
+namespace gemrb.world
+
+// bits of the flags of an area. explosion.blood has the others.
+const PAF_VISIBLE: u32 = 1
+const PAF_FRAGMENT: u32 = 0x20
+
+/// A bit of travel_flags. projectile.blood and explosion.blood have the others.
+const PTF_BLEND: u32 = 0x200
+
+/// Both together have a mode of their own.
+const PTF_TRANS_BLEND: u32 = PTF_TRANS | PTF_BLEND
+
+/// Draw, once for each picture: it moves the frames, turns a projectile that pops, and makes sparks.
+/// The palettes are not for pictures with 32 bits.
+pub fn World.draw_projectile(
+    mut world: World, area: AreaId, index: u64, viewport: gemrb.geom.Region, now: u64,
+) -> Vec<CellPart> needs { std.Log, gemrb.res.Resources } {
+    let .Some(map) = world.find_area(area) else { return [] }
+    if index >= world.areas[map].projectiles.len() { return [] }
+    // out of the list, as it changes together with the area
+    let stand_in = world.areas[map].projectiles[index].stand_in()
+    let p = std.mem.replace(mut world.areas[map].projectiles[index], move stand_in)
+    let parts: Vec<CellPart> = []
+    match p.state {
+        .AwaitingTrigger | .Exploding | .ExplodingAgain => if p.data.area.clone() is .Some(shape) {
+            if shape.flags & PAF_VISIBLE != 0 { world.draw_travel(mut p, area, viewport, now, mut parts) }
+            if p.state != .AwaitingTrigger {
+                world.draw_children(mut p, area, viewport, now, mut parts)
+                // C++ takes the corner of the viewport away (D969)
+                if shape.flags & PAF_FRAGMENT != 0 {
+                    world.sparkle(area, 0, shape.explosion_color.to_u32(), SPARKLE_EXPLOSION, p.position, shape.fragment_animation.to_u32(), p.height)
+                }
+            }
+        }
+        .Travelling | .Hit => world.draw_travel(mut p, area, viewport, now, mut parts),
+        .BurningDown => world.draw_children(mut p, area, viewport, now, mut parts),
+        .New | .Expired => {}
+    }
+    world.areas[map].projectiles[index] = move p
+    parts
+}
+
+/// DrawChildren, whatever their state is
+priv fn World.draw_children(mut world: World, mut p: Projectile, area: AreaId, viewport: gemrb.geom.Region, now: u64, mut parts: Vec<CellPart>) needs {
+    std.Log
+    gemrb.res.Resources
+} {
+    for child in mut p.children { world.draw_travel(mut child, area, viewport, now, mut parts) }
+}
+
+/// DrawTravel
+priv fn World.draw_travel(mut world: World, mut p: Projectile, area: AreaId, viewport: gemrb.geom.Region, now: u64, mut parts: Vec<CellPart>) needs {
+    std.Log
+    gemrb.res.Resources
+} {
+    let (ext, travel) = (p.data.ext_flags, p.data.travel_flags)
+    let flags: u32 = 0
+    if ext & PEF_HALFTRANS != 0 { flags |= BLIT_HALFTRANS }
+    if ext & PEF_TINT != 0 { flags |= BLIT_COLOR_MOD }
+    if travel & PTF_TINT != 0 {
+        if world.area(area) is .Some(map) {
+            let light = map.light_at(p.position)
+            light.a = 255
+            p.tint = light.packed()
+        }
+        flags |= BLIT_COLOR_MOD
+    }
+    let turned = p.orientation.turned_to(p.new_orientation)
+    let face = turned.index().to_u64()
+    if turned != p.orientation {
+        restart(mut p.pictures, face)
+        restart(mut p.shadows, face)
+    }
+    let place = p.position.sub(viewport.origin())
+    if p.bend != 0 && p.state == .Travelling && p.origin != p.destination { place = p.bent(place) }
+
+    let tint = unpacked(p.tint)
+    if travel & PTF_TINT != 0 {
+        let (own, both) = world.globally_tinted(tint, flags)
+        tint = own
+        flags = both
+    }
+    if p.light is .Some(light) {
+        parts.push(CellPart { picture: .Light(light), image: p.data.image, palette: .None, place, flags: BLIT_BLENDED, tint })
+    }
+    let clock = CellClock { now, time: world.game.time, frozen: world.is_frozen(), time_stopped: world.is_time_stopped() && !p.timeless }
+    if ext & PEF_POP != 0 {
+        p.draw_popping(face, place, flags, tint, clock, mut parts)
+        return
+    }
+    if ext & PEF_LINE != 0 {
+        // the global tint is not for lines
+        let frame = moved_frame(mut p.pictures, face, clock)
+        if clock.time_stopped { flags |= BLIT_GREY }
+        for node in p.path.nodes {
+            let at = node.point.sub(viewport.origin()).sub(gemrb.geom.Point.new(0, p.height))
+            p.push_part(mut parts, p.data.image, frame, at, flags, unpacked(p.tint))
+        }
+        return
+    }
+
+    // the shadow moves on also if the time stands still
+    let shadow = moved_frame(mut p.shadows, face, CellClock { now, time: clock.time, frozen: clock.frozen })
+    p.push_part(mut parts, p.data.shadow, shadow, place, flags, tint)
+    place.y -= p.height
+    // in C++ one bit is enough for the mode of both, which wins (D995)
+    flags |= match travel & PTF_TRANS_BLEND { 0 => 0, PTF_TRANS => BLIT_ONE_MINUS_DST, PTF_BLEND => BLIT_DST, _ => BLIT_SRC }
+    if ext & PEF_PILLAR != 0 {
+        // all pictures on top of each other
+        let top = place
+        for i in 0..p.data.aim.to_u64() {
+            let frame = moved_frame(mut p.pictures, i, CellClock { now, time: clock.time, frozen: clock.frozen })
+            p.push_part(mut parts, p.data.image, frame, top, flags, tint)
+            if frame is .Some(one) { top.y -= one.bounds.y }
+        }
+        place = top
+    } else {
+        let frame = moved_frame(mut p.pictures, face, clock)
+        p.push_part(mut parts, p.data.image, frame, place, if clock.time_stopped { flags | BLIT_GREY } else { flags }, tint)
+    }
+    if p.sparks != 0 {
+        // C++ takes the corner of the viewport away once more (D969)
+        world.sparkle(area, 0, p.data.spark_color, SPARKLE_EXPLOSION, place.add(viewport.origin()), 0, p.height)
+        p.sparks = 0
+    }
+}
+
+/// The part of Draw for a sprite. Without a frame C++ ends the program (D970).
+priv fn Projectile.push_part(
+    p: Projectile, mut parts: Vec<CellPart>, image: gemrb.strings.ResRef, frame: Option<gemrb.image.Frame>, place: gemrb.geom.Point, flags: u32,
+    tint: gemrb.image.Color,
+) {
+    let .Some(shown) = frame else { return }
+    let more = if flags & BLIT_COLOR_MOD != 0 { BLIT_BLENDED | BLIT_ALPHA_MOD } else { BLIT_BLENDED }
+    parts.push(CellPart { picture: .Frame(shown), image, palette: p.palette.clone(), place, flags: flags | more, tint })
+}
+
+/// NextFrame, or LastFrame while the time stands still. None without a picture.
+priv fn moved_frame(mut pictures: Vec<Option<gemrb.image.Animation>>, index: u64, clock: CellClock) -> Option<gemrb.image.Frame> needs { std.Log } {
+    if index >= pictures.len() { return .None }
+    let taken = pictures[index].take()
+    let .Some(found) = move taken else { return .None }
+    let picture = move found
+    let frame = if clock.time_stopped { picture.last_frame(clock.now, clock.frozen) } else { picture.next_frame(clock.now, clock.frozen) }
+    pictures[index] = .Some(move picture)
+    frame
+}
+
+priv fn has_ended(pictures: [Option<gemrb.image.Animation>]) -> bool {
+    if pictures.len() == 0 { return false }
+    if pictures[0] is .Some(picture) { picture.end_reached } else { false }
+}
+
+/// SetFrames: the picture begins its frame again.
+priv fn restart(mut pictures: Vec<Option<gemrb.image.Animation>>, index: u64) {
+    if index >= pictures.len() { return }
+    let taken = pictures[index].take()
+    let .Some(found) = move taken else { return }
+    let picture = move found
+    let now = picture.frame_index()
+    picture.set_frame(if picture.reversed { picture.frame_count() - now - 1 } else { now })
+    pictures[index] = .Some(move picture)
+}
+
+/// DrawPopping: the picture, the shadow as what stays, and the picture backwards.
+priv fn Projectile.draw_popping(
+    mut p: Projectile, face: u64, place: gemrb.geom.Point, flags: u32, tint: gemrb.image.Color, clock: CellClock, mut parts: Vec<CellPart>,
+) needs { std.Log } {
+    if clock.time_stopped {
+        let frame = moved_frame(mut p.pictures, face, clock)
+        p.push_part(mut parts, p.data.image, frame, place, flags | BLIT_GREY, tint)
+        return
+    }
+    if p.data.ext_flags & PEF_UNPOP != 0 {
+        let frame = moved_frame(mut p.shadows, 0, clock)
+        if has_ended(p.shadows) { p.data.ext_flags &= ~PEF_UNPOP }
+        p.push_part(mut parts, p.data.shadow, frame, place, flags, tint)
+        return
+    }
+    let frame = moved_frame(mut p.pictures, 0, clock)
+    if !has_ended(p.pictures) {
+        p.push_part(mut parts, p.data.image, frame, place, flags, tint)
+        return
+    }
+    let taken = p.pictures[0].take()
+    if move taken is .Some(found) {
+        let picture = move found
+        picture.reversed = true
+        picture.set_frame(0)
+        p.pictures[0] = .Some(move picture)
+    }
+    p.data.ext_flags |= PEF_UNPOP
+    let held = moved_frame(mut p.shadows, 0, clock)
+    p.push_part(mut parts, p.data.shadow, held, place, flags, tint)
+}
+
+/// BendPosition: an arc from the start to the goal.
+priv fn Projectile.bent(p: Projectile, place: gemrb.geom.Point) -> gemrb.geom.Point {
+    let whole = gemrb.geom.distance(p.origin, p.destination).to_f32()
+    let way = gemrb.geom.distance(p.origin, p.position).to_f32()
+    let angle = (std.num.min(way / whole, 1.0).to_f64() * std.f64.PI).to_f32()
+    let length = ((way * std.f32.sin(angle)).to_f64() * 0.3 * (p.bend / 2 + 1).to_f64()).to_f32()
+    if p.bend % 2 != 0 { length = -length }
+    let (x, y) = ((p.destination.x - p.origin.x).to_f32() / whole, (p.destination.y - p.origin.y).to_f32() / whole)
+    gemrb.geom.Point.new((place.x.to_f32() + y * length).to_i32(), (place.y.to_f32() - x * length).to_i32())
+}

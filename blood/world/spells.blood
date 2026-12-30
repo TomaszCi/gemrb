@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-/// Spells: their files, the effects that a cast gives, and the level, the distance, the time and the glow of a caster. Casting itself is stage 12.
+/// Spells: their files, the effects that a cast gives, and the level, the distance, the time and the glow of a caster. Casting itself is in casting.blood.
 namespace gemrb.world
 
 /// SF_*
@@ -20,6 +20,9 @@ const FOR_THE_DEAD: i32 = 64
 const TARGET_CREATURE: u8 = 1
 const TARGET_DEAD: u8 = 3
 const TARGET_AREA: u8 = 4
+
+/// The distance of a spell that needs none.
+const NO_DISTANCE: u32 = 0x7fffffff
 
 /// FX_TARGET_*
 const EFFECT_NOWHERE: u32 = 0
@@ -299,14 +302,22 @@ priv fn World.focus_bonus(world: World, actor: Actor, school: u16) -> u32 {
 }
 
 /// GetEffectBlock. Without an ability these are the effects of the spell itself. There are none if the spell has no such ability.
-@overflow(wrap)
 pub fn World.spell_effects(
     mut world: World, name: gemrb.strings.ResRef, ability: Option<u64>, level: i32, caster: Option<ScriptableRef>, at: gemrb.geom.Point, projectile: u32,
+) -> SpellEffects needs { std.Log, gemrb.res.Resources } {
+    let .Some(file) = world.spell(name) else { return SpellEffects {} }
+    let spell = file.to_owned()
+    world.effects_of(spell, ability, level, caster, at, projectile)
+}
+
+/// GetEffectBlock of a spell that may be changed. In C++ its effects keep what they get here, so that bonuses add up if it is asked again (D982).
+@overflow(wrap)
+pub fn World.effects_of(
+    mut world: World, spell: LoadedSpell, ability: Option<u64>, level: i32, caster: Option<ScriptableRef>, at: gemrb.geom.Point, projectile: u32,
 ) -> SpellEffects needs { std.Log, gemrb.res.Resources } {
     let block = SpellEffects {}
     let is_pst = world.rules.has(gemrb.ie.GFFlags.PST_STATE_FLAGS)
     let round = world.rules.time.round_seconds
-    let .Some(spell) = world.spell(name) else { return block }
     let (flags, kind, school, spell_level) = (spell.data.flags, spell.data.kind, spell.data.primary_type, spell.data.level)
     let is_simple = flags & SIMPLE_DURATION != 0
     let effects: Vec<gemrb.formats.Effect> = []
@@ -322,7 +333,7 @@ pub fn World.spell_effects(
         effects = spell.data.effects.clone()
     }
 
-    let fixed_duration = world.fixed_duration(name)
+    let fixed_duration = world.fixed_duration(spell.name)
     let damage = world.rules.opcode("Damage")
     let presets = world.rules.opcodes(PRESET_TARGET_EFFECTS)
     let (caster_id, percentage, bonus) = (0u32, 0u32, 0u32)
@@ -375,7 +386,7 @@ pub fn World.casting_distance(mut world: World, name: gemrb.strings.ResRef, cast
         gemrb.log.error("World", "The spell ${name_of(name)} has no ability for level $level")
         return 0
     }
-    if ability.target == TARGET_DEAD { 0x7fffffff } else { std.num.min(ability.range.to_u32(), limit) }
+    if ability.target == TARGET_DEAD { NO_DISTANCE } else { std.num.min(ability.range.to_u32(), limit) }
 }
 
 /// GetBaseCasterLevel. `kind` is IE_SPL_*, and `strict` leaves out the average for somebody without a class for it.
@@ -421,16 +432,28 @@ priv fn World.boon_bonus(world: World, actor: Actor) -> i32 {
     if number >= 263 && number <= 271 { 1 } else { 0 }
 }
 
-/// GetWildMod: 0 while an earlier roll counts, which the next cast ends.
+/// The level of a wild mage in this cast, or none before its roll.
+fn Actor.wild_roll(actor: Actor) -> Option<i32> { if actor.has_wild_roll { .Some(actor.wild_magic_modifier) } else { .None } }
+
+fn Actor.set_wild_roll(mut actor: Actor, roll: Option<i32>) {
+    actor.has_wild_roll = roll.is_some()
+    actor.wild_magic_modifier = roll ?? 0
+}
+
+/// The cast is over, whatever became of it.
+fn World.end_wild_roll(mut world: World, who: ScriptableRef) { if who is .Actor(id) { let _ = world.modify_actor(id) { mut a => a.set_wild_roll(.None) } } }
+
+/// GetWildMod: one roll for each cast. C++ gives 0 to the next question, rolls again after a 0, and forgets the roll before the cast ends (D994).
 priv fn World.roll_wild_modifier(mut world: World, id: ActorId, level: i32) -> i32 needs { std.Log, gemrb.res.Resources } {
     let .Some(actor) = world.actor(id) else { return 0 }
-    if actor.stat(gemrb.ie.IE_KIT) != KIT_WILD_MAGE || actor.wild_magic_modifier != 0 { return 0 }
+    if actor.stat(gemrb.ie.IE_KIT) != KIT_WILD_MAGE { return 0 }
+    if actor.wild_roll() is .Some(modifier) { return modifier }
     let columns = if world.tables.load("lvlmodwm", true) is .Some(table) { table.field_count(0) } else { 0 }
     if columns == 0 { return 0 }
     let column = (world.draw(1, columns.to_i32()) - 1).to_u64()
     let row = (std.num.clamp(level, 1, HIGHEST_CASTER_LEVEL) - 1).to_u64()
     let modifier = if world.tables.load("lvlmodwm", true) is .Some(table) { table.int(row, column) } else { 0 }
-    let _ = world.modify_actor(id) { mut a => a.wild_magic_modifier = modifier }
+    let _ = world.modify_actor(id) { mut a => a.set_wild_roll(.Some(modifier)) }
     if modifier != 0 && world.control.feedback & FT_STATES != 0 {
         world.report(.Message(Message {
             text: .Constant(if modifier > 0 { gemrb.ie.HCStrings.CasterLvlInc } else { gemrb.ie.HCStrings.CasterLvlDec }),
@@ -442,7 +465,7 @@ priv fn World.roll_wild_modifier(mut world: World, id: ActorId, level: i32) -> i
 
 // casts
 
-/// The ticks of a cast (SpellCast) at the level that `caster_level` gave, as each question there rolls again for a wild mage. A spell without abilities takes no time.
+/// The ticks of a cast (SpellCast) at the level that `caster_level` gave. A spell without abilities takes no time.
 @overflow(wrap)
 pub fn World.casting_time(mut world: World, name: gemrb.strings.ResRef, caster: ScriptableRef, level: i32) -> u32 needs {
     std.Log, gemrb.res.Resources
@@ -465,7 +488,6 @@ pub fn World.casting_time(mut world: World, name: gemrb.strings.ResRef, caster: 
 }
 
 /// AddCastingGlow: tells the sound, and gives the effect for the caster.
-// shortcut: nobody can stop the sound (castingSound), until stage 12 interrupts casts
 pub fn World.casting_glow(mut world: World, name: gemrb.strings.ResRef, caster: ActorId, ticks: u32, sex: u32) -> Option<LiveEffect> needs {
     std.Log, gemrb.res.Resources
 } {
@@ -490,7 +512,12 @@ pub fn World.casting_glow(mut world: World, name: gemrb.strings.ResRef, caster: 
         let is_bg1 = !world.rules.has(gemrb.ie.GFFlags.CASTING_SOUNDS) && !world.rules.has(gemrb.ie.GFFlags.CASTING_SOUNDS2)
         let number = std.num.min(sound & 0xff, 99)
         let file = if is_bg1 { "CAS_P$magic${std.num.min(sound, 9)}$voice" } else { "CHA_$voice$magic${if number < 10 { "0" } else { "" }}$number" }
-        world.report(.Sound(Sound { name: gemrb.strings.ResRef.new(file), preset: .SpatialVoice, channel: "CASTING", place: .Some(place), facing: .Some(facing) }))
+        world.sounds.last += 1
+        let playing = world.sounds.last
+        let _ = world.modify_actor(caster) { mut a => a.casting_sound = playing }
+        world.report(.Sound(Sound {
+            name: gemrb.strings.ResRef.new(file), preset: .SpatialVoice, channel: "CASTING", place: .Some(place), facing: .Some(facing), number: playing,
+        }))
     }
     let .Some(opcode) = world.rules.opcode("CastingGlow") else { return .None }
     .Some(LiveEffect { effect: gemrb.formats.Effect {

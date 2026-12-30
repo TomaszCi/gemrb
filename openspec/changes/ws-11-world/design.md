@@ -52,7 +52,7 @@ World
 | service `GuiRules`, layer `GuiRules.Off` | `can_level_up(world, actor) -> bool`, `apply_feats(mut world, actor)` | `LUCommon.CanLevelUp` and `ApplyFeats`, whose result the world needs at once | WS-15 |
 | list `World.events` of `WorldEvent` | `Message` (text or reference, color, speaker, tokens), `Sound` (name, preset, channel, place), `StopSound`, `Song`, `Refresh` (flags `EF_*`), `Window` (death, reform, load screen, clock, maze), `Pause`, `Fade`, `Viewport`, `Ambients`, `Movie` | `displaymsg`, audio, `SetEventFlag`, `RunFunction` without a result, `GameControl` | WS-10, WS-15, WS-16 |
 | data `World.control` | viewport, flags of the dialog, cutscene, frozen scripts, options of the player, difficulty | questions to `GameControl`, the dictionary and `core->HasFeedback` | WS-16 sets it |
-| draw lists | `Area.draw_list(viewport) -> Vec<DrawItem>` with kind, id, box, tint, flags and covering walls; `Actor.draw_parts`, `Projectile.draw_parts`, `Particles.points` | everything named `Draw*` | WS-16 draws it |
+| draw lists | `Area.draw_list(viewport) -> Vec<DrawItem>` with kind, id, box, tint, flags and covering walls; `Actor.draw_parts`, `draw_projectile`, `draw_particles`, `draw_compound` | everything named `Draw*` | WS-16 draws it |
 | data `EffectList` | `add`, `remove_*`, `find_*`, `bonus_*`, `sum_damage_reduction`, `is_immune_to_weapon` | questions and removal that need no opcode | WS-12 extends it |
 
 `Off` layers: effects are neither applied nor removed, an action ends at once, no script or trigger is true, nobody can level up. The numbers of opcodes that C++ finds by
@@ -167,7 +167,7 @@ change of them to the orchestrator, who applies it between two stages. Tests are
 | 4 | 11 animations (11h) | `avatars`, `character_animation`, `colors`, `scripted_animation`, `actor_drawing` | 4, 5 |
 | 5 | 7 combat (11e) | `combat`, `attack`, `damage`, `death` | 6, 9 |
 | 5 | 8 state (11e) | `modal`, `skills`, `learning`, `speech`, `stance`, `personal_stats` | 6, 9, 10, 11 |
-| 6 | 12 projectiles (11i) | `projectile`, `projectile_server`, `explosion`, `casting`, `item_use`, `particles` | 7, 8 |
+| 6 | 12 projectiles (11i) | `projectile`, `projectile_server`, `explosion`, `casting`, `item_use`, `particles`, `compound_animation`, `overlays` | 7, 8 |
 | 7 | 13 tick | `tick`, `tick_tests`, `vector_sections_tests` | 12 |
 
 Some scenarios need a later stage. The test coder writes them in the stage given here: contents of containers in T588 with 9, creatures of T585, T590, T591 and T597 with 6,
@@ -1590,7 +1590,7 @@ All `World` functions with a name need `{files}`. A `view` of `World.spell` borr
 **For T619 (stage 12)**
 
 - C++ asks for the level of a wild mage more than once for each cast. `SpellCast` asks at the start and sets the modifier back to 0 at its end (`Scriptable.cpp:1402`), and `CastSpellEnd` and `CastSpellPointEnd` ask again for the projectile if no level was given (`:956`, `:1036`).
-  So the projectile can have another level than the time and the effects of the spell itself, and there is one more random draw. Stage 12 follows this, or gives it a D number.
+  So the projectile can have another level than the time and the effects of the spell itself, and there is one more random draw. Stage 12 corrects this: there is one roll for each cast (D994).
 
 - The text `pro -` in the lines of `[spells in ...]` is fixed in the test, as C++ finds no file for these projectiles. `[other casts]` compares the numbers of the projectiles.
 - The lines `time` of `[spells in ...]` are compared completely, but `draws 176` (11 for each of 16 casts) and `flags 8` (EF_ACTION) are fixed texts in the test, as they belong to the cast.
@@ -1646,3 +1646,275 @@ A `kind` is the number of a book. `Option` arguments are filters, and `.None` me
 - `Actor::LearnSpell` with its messages, experience and checks: stage 8. Here is `Spellbook::LearnSpell`.
 - The projectile itself, with the damage that C++ adds to projectile 108: stage 12. Here are its number, range, form and effects.
 - Casting: stage 12. Here is the time of a cast, with `IE_MENTALSPEED` and the effect that limits it, and the sound and effect of the glow.
+
+### Stage 12
+
+Four slices, in this order: **projectile**, **explosion**, **casting**, **pictures**. Each can be built and tested alone, and each uses the ones before it.
+Everything is `pub` in `gemrb.world` unless it says `priv` or "package", functions are methods of `World`, `mut` is `mut world`, `{files}` stands for `std.Log, gemrb.res.Resources` and `{all}` for `{files}, Effects, GuiRules`.
+Test coders may add names, and write them here. The signatures were not compiled: the test coder of a slice writes them as stubs first. Numbers without a file are lines of `Projectile.cpp` in slices 1, 2 and 4, and of `Scriptable.cpp` in slice 3.
+
+For one slice: the test coder writes all C++ sections of the slice, `blood_vectors` is compiled once, then come the Blood tests, tried against a throwaway version in a copy, then the implementation. The next slice starts when these are green.
+
+**Where stage 12 ends**
+
+| To | Through | What crosses |
+|---|---|---|
+| WS-12, effects | `Effects.apply` | a list with its target, its caster and the place: `AddAllEffects`, `ApplyEffectQueue`, `ApplyEffect`. Resistance to magic, saving throws and the opcodes themselves are behind it |
+| WS-12, effects | `Effects.apply_spell`, `apply_spell_at` | a spell by name. `caster` becomes a `ScriptableRef` in both, as doors and regions cast too (`Payload`, 465 and 474). WS-12 builds `apply_spell_at` from `launch_spell_at` of slice 3 |
+| WS-13, scripts | `cast_spell`, `finish_cast`, `use_item` and the like | the actions `Spell*` and `UseItem*` (`GSUtils.cpp:2276` to `2526`, `Actions.cpp:6888`) call them and wait the ticks that they return. Triggers go to `add_trigger` |
+| WS-16, pixels | `draw_projectile`, `draw_compound`, `draw_particles` | parts with picture, place, flags and tint. Blending, stencils and `ApplyGlobalTint` stay there |
+| stage 13, tick | `update_projectiles`, `show_portals` | who calls them in the tick of an area. `update_timer` calls the first one already here |
+
+`EffectList.check_immunity` only asks for effects by the name of their opcode and counts them down, so it is here and not in WS-12.
+
+**What earlier stages left**
+
+Every place that names stage 12 is here. A row without a slice says who takes it instead.
+
+| Place | What C++ does | Slice, or why not |
+|---|---|---|
+| `stance.blood:9`, lines 1024 and 1258: launch of `attack_projectile` | `Actor.cpp:7941` to `7958` | 1 |
+| `timer.blood:32`, line 94: projectiles do not move | `GlobalTimer.cpp:159` and `172` | 1 |
+| `fights_tests.blood:525` `with_its_file`, lines 856 and 973: `data` from the PRO file | `GetProjectileByIndex` | 1: the helper goes |
+| `attack.blood:487`: a miss is pushed to the end of the list | `Map::AddProjectile` | 1: `launch` |
+| `area_loader.blood:182`: areas without traps | `AREImporter.cpp:1341` | 2 |
+| `rest.blood:453`: spells of a rest | `Game.cpp:2074` | 3 |
+| `spells.blood:468`: nobody stops the sound of a cast | `Spell.cpp:125`, `Movable.cpp:66` | 3 |
+| lines 978, 1008 and 1333: `UseItem` for anything but weapons, with magic device and aura | `Actor.cpp:9529`, `9862` | 3 |
+| line 1590: the level of a wild mage is asked for again | 956, 1036 | 3: one roll for each cast (D994) |
+| line 1647: damage of projectile 108 | `Spell.cpp:304` | 3 |
+| `Actor.wild_surge` has fields that nobody fills | `HandleHardcodedSurge`, 1495 | 3 |
+| `Interface::ApplySpellPoint` makes a projectile | `Interface.cpp:3675` | 3: `launch_spell_at`. The layer that calls it is WS-12 |
+| `attack.blood:108`, `stat_changes.blood:138`, `stats.blood:351`, lines 815 and 1023: overlays, sanctuary, seven eyes | `Actor.cpp:1121` to `1443`, 2871, 9298, 10383 | 4 |
+| line 1398: `VEFObject` is in no table, `DrawnObject.Scripted` has no list | `VEFObject.cpp` | loading in 1, as trails need it; the rest in 4 |
+| `draw_list_tests.blood:53`: sparks end while they are drawn | `Map.cpp:1101` | 4 |
+| line 68: `DrawPortal` | `Map.cpp:401` | 4 |
+| line 1023: `STATE_INVIS2` | `IsInvisibleTo`, `Actor.cpp:11525` | done: `is_invisible_to` of stage 7 has the kinds 1, 2 and 4 |
+| line 713: `HasWeather`, `GetWeather`, the part of `DrawWeather` without pixels | `Game.cpp:2359` | stage 13, as that line says. It calls `Particles.update` of slice 4 |
+| `GetTrapLimit`, `Cleanup` and `PointInRadius` for the opcodes of traps and of removing a projectile | `FXOpcodes.cpp:7081`, `7487` | WS-12, the only caller. `World.traps_of` of slice 2 counts |
+| other effects that add animations to an area, `CreateVisualEffect` | `GSUtils.cpp:965` | WS-12 and WS-13, with `add_compound` |
+
+#### Slice 1: projectile
+
+**`projectile_server.blood`** (T616)
+
+- `make_projectile(mut, number: u32) -> Projectile needs {files}` (`GetProjectileByIndex`, `ProjectileServer.cpp:108`, `127` to `194`). A number above the highest one gives 0. It reads the PRO file, calls `ProjectileFile.normalize`, and fills spread, center, second spread and both sounds from the row `explosion_kind` of `areapro.2da`, whose flags replace `area_flags`.
+  Kind 255, and a kind behind the last row, change nothing. A center from the table also sets `PAF_VVC`. `shake`, `timeless` and `height` come from the file.
+- `make_projectile_named(mut, name: ResRef) -> Option<Projectile> needs {files}` (94): the highest number with this name wins, and the number 0 is a found one.
+- `default_projectile() -> Projectile` (78): speed 20 and `PSF_FLYING`, as in `Projectile.h`. A file that is missing or broken gives it, with name and number. The defaults of `ProjectileFile` are 0 and stay so for the format.
+- `World.projectile_files: Map<u32, ProjectileFile>` keeps what was read. A copy is handed out, so no projectile shares its area with another one (D960).
+
+**`projectile.blood`** (T617, T710, T711, T712)
+
+- `launch(mut, move projectile, area: AreaId, from: Point, to: Target) needs {files}, Effects` (`Map.cpp:2454` to `2478`, without the time: nothing in it reads the clock, and `use_weapon_on` has none), with `enum Target { Place(Point), Object(u32), Unfollowed(u32) }`. Order: `move_to` (893), height (`SetupZPos`, 2029), `aim` (835 to 891), then into the list before the first one whose height is not lower.
+  A target that is gone makes it `.Expired`, but it is still in the list until the next update.
+- `aim(mut, mut p: Projectile, to: Target)`, package (835 to 891), for a projectile that is not in the list. The tests give one that is not followed a new goal with it, as T617 and `goal=` do.
+  `.Unfollowed` flies to the place where the target is at that moment, keeps `target` 0 and hits `fake_target` on arrival. C++ sets no goal there (845 to 849). Without the target in the area nothing else changes, so it stays at its start (D996).
+- `update_projectiles(mut, area: AreaId, now: u64) needs {all}` (`Map.cpp:1587`): front to back. One that is added behind the current one while this runs moves in the same tick, one before it does not.
+- `priv update_projectile(mut, mut p: Projectile, now: u64) needs {all}` (`Update`, 1303; `World.step` is taken by `movement.blood`) works on a projectile that is not in the list, so it serves children too. `update_projectiles` takes the current one out and leaves a stand-in with `number`, `kind`, `position`, `height`, `state` and both flags, which is written again before each call that can launch another one. Then it looks for the stand-in by `number`, as its index can have moved. If it is gone, so is the projectile.
+- `priv set_up(mut, mut p, now)` (215 to 338) in the order of C++, as `CreateAnimations` (45) and each cycle draw numbers: text, height, falling and incoming, wall, cone, delay and count, tint, travel pictures, shadow, smoke, no travel, palette, light, sound, iteration.
+  - The iteration (176) makes the number below, with the effects, the speed and `bend + 1`, launches it and updates it once at once. The number 0 has none (D961).
+  - Smoke without an avatar clears only its own flag (D839). Its seven colors begin at 4, 16, 28, 40, 52, 64 and 76 of the palette (D987).
+- `priv do_step(mut, mut p, now)` (681 to 792). The counter goes down first, and at 0 the path ends. A pixel takes `2 * max(1, ms_of_a_tick / speed)` ms, both divided as whole numbers. The place between two nodes is moved by `delta * way / time`, rounded towards the start in both directions.
+  `step_start` moves on in each update while the game is frozen or the time stands still, also that of the children, so the projectile goes on from where it was (D986). Time without an update, as in a pause, a dialog or a fade, is not covered (`review-stage12-2.md`, finding 1).
+- `priv next_state` (555), `priv end_travel` (633), `priv payload(mut, mut p)` (411 to 493), `priv effects_for(p, first: bool) -> (EffectList, EffectList)` (`ProcessEffects`, 495: those for the target, and those that go at once through `Effects.apply`).
+  The second ones ask `check_immunity` a second time before that, with this list alone (`ApplyEffectQueue`, `Interface.cpp:3716`): it can lower a counter again, and -1 gives them to the caster, or to nobody if he is no actor. `Effects.apply` does not ask.
+- `priv hit_line` of slice 2 is needed here already, for `PEF_CONTINUE` (770) in T617 and in the lightning of T710, with the flags of `target_flags` without an area.
+- `priv fails_ids(p, target: ActorId) -> bool` (388) with `matches_ids`. A target of the wrong kind is never hit, and needs no roll. One of the right kind is asked with `priv touches(mut, p, target) -> bool` (`TouchAttack`, `Actor.cpp:11887`): true without `PEF_TOUCH` or without a caster who is an actor, else one `lucky_roll` of the caster, 1 misses (D983).
+- `priv target_of(mut, mut p) -> Option<ActorId>` (340): an answer of -1 turns the projectile to its caster, and the payload hits him in the same tick.
+- `World.start_offset(actor: Actor) -> Point` (2107 to 2256): nothing in PST and without a figure. Big animations (`GA_BIGBAD`) have the table of 9 directions, mirrored for the others. `ellipse.w * 0.6`, `* 1.1` and `sqrt` are cut to whole numbers in this order.
+- `Projectile.drawing_height` stays in `draw_list.blood`, and becomes package.
+- In `effects.blood`: `EffectList.has_hostile() -> bool` (`EffectQueue.cpp:2343`) and `World.check_immunity(mut, effects: EffectList, target: ActorId) -> Immunity needs Resources` (2280 to 2307 and 777 to 962), `enum Immunity { Resisted, Hit, Bounced }`. Only the first effect of the list is asked. The order of the questions counts, as some lower a counter. An empty list is `Resisted`.
+  A counted bounce by name compares the name of the spell (D971).
+
+**`compound_animation.blood`** (T718), the loading only:
+`CompoundAnimation { name: ResRef, position: Point, is_single: bool, entries: Vec<CompoundEntry> }`, `CompoundEntry { name, start: u32, end: u32, kind: CompoundKind, single: Vec<ScriptedAnimation>, inner: Vec<CompoundAnimation> }`, `load_compound(mut, name, pair: bool) -> Option<CompoundAnimation> needs {files}` (`GameData.cpp:259`): VEF, then 2DA, then VVC or BAM, and
+`add_compound(mut, area: AreaId, move cell: CompoundAnimation)` (`Map.cpp:2509`): before those with the same or a higher `position.y`. `Area.cells: Vec<CompoundAnimation>`.
+`priv add_trail(mut, p, name, gradients: Option<[u8]>) -> i32` (650) uses only a single one and answers its length.
+
+**Fields.** `Projectile` gets `number: u32` (from `World.next_projectile`), `pictures`, `shadows: Vec<Option<gemrb.image.Animation>>`, `smoke: ResRef`, `sound: u32` (a number of `PlayingSounds`), `second_sound: bool` (`PSF_SOUND2`), `wall: Option<gemrb.geom.Polygon>`, `palette`, `light: Option<CellLight>`. All have defaults.
+
+**Who else changes.** `use_weapon_on` starts from `make_projectile` and clears `PSF_FLYING` (`Actor.cpp:9927`); a miss goes to `launch`, `.Object(target)`. `update_actor` launches `attack_projectile` after `count_talk` and before the stance (`Actor.cpp:7942`): at frame 8, or at half of 8 frames or fewer, and at once without a picture, at `last.target_persistent`.
+`update_timer` calls `update_projectiles` while the screen shakes, and after `apply_all`. All layers of `Effects` in tests take `caster: ScriptableRef`.
+
+**Older tests that change.** `fights_tests` without `with_its_file`; `attack_tests.blood:37` and `38`; tests that count the draws of a miss, as `launch` can draw none but the first update does. The committed vector decides.
+With the stubs of 2.12.1 these older tests fail or change: `T602 rounds in BG2` and `T681 attacks with special results in BG2`, as the projectile of the dart has a file, `area.pro`, whose values `use_weapon_on` does not read yet. `T564 services that record` now writes the caster of a spell as a `ScriptableRef`.
+`fight_events_text` prints ` loop` for a sound that loops, as `WorldVectors.h` does.
+
+**Tests of this slice.** `projectile_tests.blood` has the steps of `WorldVectorsProjectiles.h`, whose head explains the words, and `check_flights(section, changes)`. Slice 2 adds its sections there: `check_group` of `fights_tests.blood` gives each case with a step of `FLIGHT_STEPS` to `flight_line`, and `flights_text` has the children and cells. The files are in `gemrb/tests/resources/projectiles`, made by `make.py`. In `counted/effects.ids` are two names, `Protection:SpellDec` and `Bounce:SpellDec`, that no game has.
+In `projectiles in stopped time in bg2` three lines have `flags 4` from `RefreshEffects`, which is WS-12.
+
+**Not in any vector.** The palette and the tint without its alpha. The colors of `PEF_RGB` (`SetColorMod`) and the light of `set_up` are in `drawn projectiles in bg2` (slice 4). The immunity to projectiles by number: `RefreshEffects` empties `projectileImmunity` (`Actor.cpp:2677`), so `ImmuneToProjectile` never says yes, and `AddProjectileImmunity` writes outside of the list. WS-12 decides about it with the opcode.
+
+**Vectors.** `[projectile numbers of ...]` is T616. `[travel of projectiles]` is T617: 27 flags one at a time, five kinds of targets, made by hand. It never reads a PRO file, has no immunity, no stopped time, no two flags together and no start of a big animal. New sections:
+
+| Section | Games | Inputs and what a line has | Scenario |
+|---|---|---|---|
+| `flights of files in <game>` | bg2, iwd2, pst | PRO files of a magic missile, an arrow, a lightning, a scorcher, a dimension door and a comet, launched by number; at a point, at an actor, at one that is not followed; lines as in `Flights` | T710 |
+| `starts of projectiles in <game>` | bg2, iwd2, pst | 16 directions, circles 1 to 7, a big animal, no figure; place and height after the launch | T710 |
+| `hits of projectiles in <game>` | bg2, iwd2 | one case for each question of `check_type`, with the counters 0, 1 and 2; own spells, level 0, `MagicAttack`; `PEF_TOUCH` with the rolls 1 to 20 and forms 1 to 4; two kinds of IDS with all flags; result, targets, counters, effects, draws | T711 |
+| `projectiles in stopped time in bg2` | bg2 | frozen, a stop of the time with and without `PTF_TIMELESS`, a shaking screen, `PEF_DELAY` with trails, 20 ms and 200 ms between two updates | T712 |
+| `launched attacks in <game>` | bg2, iwd2 | 3, 8, 9 and 12 frames, no picture; a target that is gone or changed; two projectiles of the same height; list, draws, events | T712 |
+
+#### Slice 2: explosion
+
+**`explosion.blood`** (T618, T713, T714)
+
+- `priv check_trigger(world, mut p, radius: u32)` (969). `priv target_flags(world, p) -> u32` (908 to 966): a caster that is a door has no enemies, any other caster that is no actor, or none at all, turns allies and enemies around, if the area asks for one of them (D985).
+- `priv next_explosion(mut, mut p, now)` (1715 to 1806). Order in one explosion: children move, delay, count, line, `hit_area`, shake, fragments, first picture or later sound, new children, next delay.
+- `priv hit_area(mut, mut p, now)` (`SecondaryTarget`, 1189 to 1301): the dice first, also without `PAF_AFFECT_ONE`. For each target of `actors_near` in its order one projectile `explosion_projectile` is launched. Effects that are neither for the target nor preset go only with the first one.
+  Nobody is their target: `Effects.apply(ActorId { id: 0 }, caster, -1,-1)`, without `check_immunity`. The layer `Noted` writes `-` for it.
+  The new projectile gets its way before `launch`, from its start at the caster offset to the center (1273 and 1274). `launch` keeps that way if the target stands exactly in the center, so it flies there and does not hit at once.
+  With `PAF_AFFECT_ONE` the count is lowered after each target and then asked, so a count of 1 hits one target (D978). Nobody hit, `APF_SPELLFAIL` and no `PEF_DEFSPELL`: the spell with the name of the projectile hits its caster.
+- `priv hit_line(mut, mut p, nodes)` (1039 to 1100), with `line_targets` as the time of the last hit. An empty path hits nobody (D962), and `do_step` empties the path of a line that is at its goal. `priv is_hit_recently` (1018): sums without a sign.
+- `Cone.new(width: u16, facing: Orientation)`, `Cone.contains(from: Point, to: Point) -> bool` (1102 to 1149). The angle is cut to a whole number before the remainder, and the offset counts for 0 and 180, too (D992).
+- `priv wall_around(p) -> Option<Polygon>` (1152): `wofire` is moved by 20. A projectile without an area has no wall and does not explode (D963). Without a size there is no polygon, and nobody is in it (D975).
+- `priv first_picture(mut, p)` (1490 to 1557): the animation that got place, palette and tint is the one that the area gets (D972). `SPCOMEX1` brings `SPCOMEX2`.
+- `priv spawn_children(mut, mut p, now)` (1675) and `priv spawn_child(mut, mut p, index, first: bool, offset: Point, now)` (1560). Draws: the flip for `APF_BOTH`; the four followers of `SPCCOLDL`, each with all its draws; `draw(1, radius)` for `APF_FILL`; the angle; `draw(0, 7)` for the speed; the delay; then the draws of the pictures.
+  The speed is at least 1 after its draw (D993). A follower that fills the area takes a place of its own (D838). `APF_SCATTER` is set after the first time, for this projectile only (D960).
+- `priv spawn_fragments(mut, mut p, now)` (1463 to 1488). The random place of `PEF_RANDOM` is that of the fragment, and the explosion stays where it is (D984). A tile of 0 or less is 64 (D997).
+- `traps_of(world, area: AreaId, waiting: bool) -> Vec<u64>` (`Map.cpp:851`): positions of those that wait for somebody, or of the others that have an area.
+
+**`area_loader.blood`**: `priv load_trap(mut, area, entry: AreaTrap) needs {files}, Effects` (`AREImporter.cpp:1341` to `1395`), after the notes. The number is `kind - 1`, so 0 gives the projectile 0. The level is that of the thief of the member `owner + 1`, or else that of the experience. It starts as `.New`: the state 3 of C++ is only for `UseAsLibrary`.
+**`blood/formats/area.blood`**: a trap whose effects have a wrong size does not refuse the area any more. `AreaTrap.is_broken` is true then, its effects are empty, and `load_trap` leaves it out, as `GetTrap` does (`AREImporter.cpp:1357`). Places outside of the file are still refused.
+
+**Vectors.** `[explosions in bg2]` and `[explosions in iwd2]` are T618, with ten shapes, one projectile at a time and made by hand. All lines were printed once: `SPCENTER` comes 24 times, each time at `0,0` (D972), so `flights_text` writes `0,0` for the names in `CENTERS`, and puts them first. The test of D972 has the real place. New sections:
+
+| Section | Games | Inputs and what a line has | Scenario |
+|---|---|---|---|
+| `explosions of files in <game>` | bg2, iwd2 | each of the 19 kinds of `areapro.2da` (`KIND0` to `KIND18`, the numbers 600 to 618), then the PRO files with an area that GemRB brings: cones, clouds, web, grease, glyph, walls in six directions; at people and where nobody is | T713 |
+| `counted targets in bg2` | bg2 | one plain projectile, `PLAIN`, with other values for each case: levels of a mage and a cleric, targets by dice and by level, the allegiance of the caster, cones, the flags of the flames, centers, fragments, traps that are taken back, walls in 16 directions whose victims leave and come back, lines | T713 |
+| `traps of areas in <game>` | bg2, iwd2 | `trapped.are` with 7 traps: two with owners, 0, one above the highest, an owner that is not there, a wrong size of the effects, a cloud; the list after loading, then somebody walks in | T714 |
+
+The steps `burn`, `puts`, `seed`, `enters`, `traps` and `with` are new. `burn` writes the ticks with draws, hits or spells, and a hash of all others. To see a tick that only the hash covers, print the line in `burns_text` and run the same case in C++ with more `fly`.
+`mpalette.png` in the folder of the files is a copy of `demo/override/pal16.png`, which the vectors have for every game. Without it tinted flames have no color.
+
+#### Slice 3: casting
+
+**`casting.blood`** (T619, T715, T716)
+
+- `can_cast(mut, who: ScriptableRef, name: ResRef, verbose: bool = true) -> bool needs {files}` (1099 to 1178). Order: file, dead magic of the area, indoors, then only for actors silence, own dead magic, failure, concentration. `lucky_roll(id, 1, 100, 0, 0)` is drawn for every actor who comes this far. Kinds of spells other than 1, 2 and 4 always fail.
+  Dead magic asks `area.flags` (D964). Without an area there is no cast (D966).
+- `cast_spell(mut, who, target: ScriptableRef, deplete: bool, instant: bool, unchecked: bool, level: i32 = 0) -> Option<u32> needs {all}` (1301) and `cast_spell_at(mut, who, at: Point, deplete, instant, unchecked, level) -> Option<u32> needs {all}` (1264). The spell is `core.spell.name`. The answer is the ticks to wait, `.None` for -1.
+  A region as target gives only its place. A spell on oneself does not end the invisibility, but one at a point does.
+- `finish_cast(mut, who, level: i32 = 0, keeps_stance: bool = false) needs {all}` (1021) and `finish_cast_at(...)` (941). The level is asked for before the header, so a cast that ended meanwhile still draws for a wild mage. The roll of the level is over after both, whatever became of the cast (D994). The projectile of a spell without a distance (0x7fffffff) is launched as `.Unfollowed`, so it flies to the place of the target and does not follow it (D996). `last.trigger` is put back after the triggers.
+- `cast_directly(mut, who, target: ScriptableRef, name, level: i32, keeps_stance: bool, deplete: bool) needs {all}` (1241) and `cast_directly_at(mut, who, at, name, level, keeps_stance, deplete)` (1219): targets and header come back, the name of the spell does not. The opcodes put that back themselves.
+- `priv begin_cast(mut, who, instant, target: Option<ActorId>, level) -> u32` (`SpellCast`, 1346 to 1409): `caster_level` once, `casting_time`, the glow, the effects of the spell itself on the target or the caster. The roll of a wild mage stays until the end of the cast, also if it is 0 (`Actor.has_wild_roll`), and casts inside of a surge keep it (D994). A cast that fails ends it.
+- `priv check_wild_surge(mut, who) -> bool` (1425 to 1493) and `priv apply_surge(mut, id, code: str, ...) -> bool` (1495 to 1607). `draw(1, 100)` for every actor outside of a cutscene. In the code `3`, a place is a target like an actor (D840). D965 has the broken codes.
+- `priv create_projectile(mut, who, name, target: Option<u32>, level, unfollowed: bool)` (797 to 879) with `priv modify_projectile` (696 to 795), on a copy of the `LoadedSpell`. A wall of a kind that is there already is dropped without a word. Without a projectile nothing more happens, not even the message.
+  A surge that sets the kind of target or takes a random one fetches the projectile only after that, so the effects on the caster are applied once (D979). `ADDTYPE` and a change of the projectile alone keep the first fetch. A random target is that of the projectile and of the message, too (D980). The change of the saving throw goes to the effects of the projectile (D981).
+- `spell_projectile(mut, spell: LoadedSpell, caster: ScriptableRef, ability: u64, level: i32, at: Point) -> Option<Projectile> needs {files}, Effects` (`Spell.cpp:291`), with the damage of projectile 108. For it `spells.blood` gets `effects_of(mut, spell: LoadedSpell, ability, level, caster, at, projectile) -> SpellEffects`, and `spell_effects` calls that with the spell from the file. It leaves the effects of the spell as they are, so a second question gives the same bonuses and durations (D982).
+- `launch_spell_at(mut, name, area: AreaId, at: Point, caster: ScriptableRef, level: i32, now: u64) needs {files}, Effects` (`Interface.cpp:3675`): for the layer of WS-12.
+- `is_aura_polluted(mut, who) -> bool` (1626), `priv check_spellcraft` (1182), `priv check_concentration` (`Actor.cpp:11625`, IWD2 only: it rolls only if an enemy is near), `spell_failure(world, actor, arcane: bool) -> i32 needs Resources` (`Actor.cpp:2339`).
+- `cure_invisibility(mut, id)` and `cure_sanctuary(mut, id)`, both `needs {files}, Effects`, package (`Actor.cpp:10965`, `10994`), come out of `reset_state`, which calls them.
+- The sound of a cast: `casting_glow` gives its `Sound` a number, `Actor.casting_sound: u32` keeps it, and `set_stance` reports `ChangeSound(Stop)` when somebody leaves `CONJURE` for another stance (`Movable.cpp:66`).
+
+**`item_use.blood`** (T717)
+
+- `use_item(mut, id, slot: u64, which: i32, target: ScriptableRef, flags: u32, now: u64) -> bool needs {all}` (`Actor.cpp:9862`), with the bits `UI_*`, and `use_item_at(mut, id, slot, which, at: Point, flags, now) -> bool needs {all}` (9529). A target that is no actor goes to the second one. The order differs: with an actor the aura is asked before the item, at a place after it.
+  Weapons in an attack stay in `use_weapon_on`: only `PerformAttack` uses numbers below 0. The charge goes also if there is no projectile. `UI_FAKE` ends with true after the charge. `PSF_FLYING` is cleared only by `use_item`.
+
+**`rest.blood`**: `cast_on_rest(mut, immediate: bool) -> bool needs {all}` (`Game.cpp:2074` to `2227`) replaces `is_healing_needed`. `immediate` is `until_healed` of `rest_once`. The immediate one heals through `Effects.apply_spell` and looks at the hit points after it, the other one casts and guesses. `special_spells` go from the last row to the first, members by the hit points they miss, and equal ones keep any order in C++ (`std::sort`): here the order of the party.
+
+**Older tests that change.** None: the rests of `rest_tests` and the sounds of `T602` stay as they are.
+
+**Vectors.** `[casting in bg2|how|iwd2|pst]` is T619, `[casts of wild mages]` and `[other casts]` belong to stage 10. All 7 spells there have the projectile 0. State 3 sets the flag in the wrong field of the area (D964), so the test sets `area.flags`. Surges there never have a code, and D840 has a section of its own. New sections:
+
+| Section | Games | Inputs and what a line has | Scenario |
+|---|---|---|---|
+| `wild surges in bg2` | bg2 | each code 0 to 8 and `+`, at an actor, a place and oneself, with projectiles from files, chaos shield 1 and 2, spells of the table that exist and do not, a cutscene, `SF_HLA`, a spell that tames | T715 |
+| `casts in special places in <game>` | bg2, how, iwd2, pst | indoors, walls twice, hostile spells under a sanctuary, invisible casters, armor with failure and `ArmoredArcana`, deaf, doors and regions with a launch point, two members in a fight with autopause, `STATE_EE_DUPL` in pst, projectile 108 in how, direct casts at both kinds of targets | T716 |
+| `healing on a rest in <game>` | bg2, iwd2 | three members with 0 to 3 healing spells, one for all, one that is no healing, a dead one; both ways; books, hit points, projectiles, draws | T716 |
+| `things that are used in <game>` | bg2, iwd2, pst | a potion, a wand, a scroll, a thing without an ability, one without a file, one used up for the day; aura, alacrity, stunned, each bit of `UI_*`; result, slot, projectile, aura, draws, events | T717 |
+
+The steps `casts`, `ends`, `direct`, `uses`, `applies`, `aura`, `fails` and `rests` and the words `%book`, `%has`, `%aura`, `%spell`, `:AreaType`, `:AreaFlags` and `:Launch` are new. `casting_tests.blood` has them, and `item_use_tests.blood` only its sections.
+A spell heals only during `rests`: `Noted.apply_spell` in `game_tests.blood` looks for an option that the step sets.
+
+What the tests need of the messages, and what the vectors showed:
+
+- A cast is told as `Constant(ActionCast)` with the tokens `SPELL` (the number of the name) and `TARGET` (the id of an actor). An innate spell with a target, and any spell without one, is `Reference` of the name with `TARGET`, which without a target is the caster.
+  A wild surge is `Constant(WildSurge)` with `ENTRY` (the text of the row). A spell that a member recognizes is `Constant(Casts)` with `SPELL` and `over_head` of the enemy, so WS-16 makes the text above the head of it.
+- `core.spell.header` is -1 in C++ before the first cast, and 0 in `scriptable_core.blood`. The default has to become -1.
+- In C++ `create_projectile` never gets `unfollowed`: `GetSpellDistance` compares with 0xff000000 (`GSUtils.cpp:2050`), so `CastSpellEnd` never sees 0x7fffffff, also for a spell at the dead. Here it does (D996). The question itself stays, as `casting_distance` rolls again for a wild mage.
+- An effect that `ADDTYPE` applies to the caster has the slot 0xffff, and the bonus of a focus once (D982). The own effects of a door or a region go to `ActorId { id: 0 }`, like those of an explosion.
+- A message of a region has the name of a region, and one of a door none.
+- `last.trigger` is read after `create_projectile` and before `send_trigger_to_all`, as `see_spell_cast` may set it to the caster.
+
+#### Slice 4: pictures
+
+**`particles.blood`** (T620, T718)
+
+- `Particles.new(count: u16) -> Particles`, `Particles.add(mut, rng, count: i32)` (`Particles.cpp:206`), `World.update_particles(mut world: World, mut sparks: Particles, now: u64) -> bool` (237): false if nothing was drawn. When empty, it does nothing and answers false. Less than 33 ms after the last one it does nothing and answers true, so the sparks stay (D998). A box without width or height adds nothing (D968).
+- `sparkle(mut, area: AreaId, ticks: u32, color: u32, kind: u32, at: Point, animation: u32, height: i32)` (`Map.cpp:3309`): before the first one whose lower edge is not above the place. `fade_sparkle(mut, area, at, forced: bool)` (3294) finds the first one whose region begins at this very place.
+- `draw_particles(mut, area: AreaId, index: u64, at: Point) -> Vec<SparkPart> needs {files}` (`Particles.cpp:123`), `enum SparkPart { Point(Point, Color), Line(Point, Point, Color), Circle(Point, Color), Figure(CellPart) }`. It changes the world only for figures: these load a set of `Particles.figure` for each direction when it is first drawn, which draws random numbers. The direction is the number of the spark `& 15`.
+  Colors are from `sprklclr.2da`, rows in the order of `spark_color_indices`. A color above 12 is the first one (D968). A row that is missing gives `00000000`, but a color at or above the number of rows stays `000000ff` (colors 0 and 12 with the table of the demo). C++ keeps the table of the first game of a program, so only a Blood test has other colors (`projectiles/colors`).
+
+**`compound_animation.blood`** (T718)
+
+- `update_compound(mut, mut cell, ...) -> bool`, package (`VEFObject.cpp:122`): true if it ended. An entry outside of its time is skipped, the first entry that ends, ends all, and one whose time is over stays without a picture. An entry is loaded when its time comes: 2DA, VEF, then VVC or BAM. The length given to it is `end - start` in ticks, and none without an end (D991): C++ gives both in the wrong order (116) and multiplies them by 15, although the length is compared with ticks (75). The whole also ends when no entry is or will be shown.
+  D967 has the entries that end the program. A file with a wrong signature is logged and has no entries, so it shows nothing and goes away at once (D991). One that is cut off does the same here.
+- `draw_compound(world, area: AreaId, index: u64, viewport) -> Vec<CellPart>` (160), with the light at `position` (alpha 255), the global tint, and gray while the time stands still (`Map.cpp:1080` to `1094`). An entry is drawn at the position of the whole and its own offset, which only tables have (`CompoundEntry.offset`, D990).
+- `show_portals(mut, area: AreaId) needs {files}` (`Map.cpp:401` and `568`): for each portal of PST that is open, `EF03TPR3`, a new one when the longest has 15 frames or fewer left. `z_offset` is what is left.
+  Nothing calls it yet: in C++ it is the loop over the regions in `Map::UpdateScripts`, and Blood has no such loop. Stage 13 (the tick of an area) has to call it once for each tick, before the regions run their scripts.
+
+**`projectile_drawing.blood`** (T719)
+
+- `draw_projectile(mut, area: AreaId, index: u64, viewport: Region, now: u64) -> Vec<CellPart> needs {files}` (1409 to 2022), once for each picture: C++ moves the frames, the turn of a popping projectile, the light of the area and the sparks while it draws, and a trap with `PAF_TRIGGER_D` waits for its frame 30. Without this call such a trap never goes off.
+  `CellPart` of `scripted_animation.blood` has all that is needed. Popping and lines without a picture have no part (D970). Sparks go to the place in the area, not on the screen (D969). One bit of `PTF_TRANS_BLEND` gives only the mode of this bit, and both give only `SRC` (D995).
+  The sparks that it adds may change the numbers of the `.Particles` items of a `draw_list` that was made before. WS-16 has to find them again if it draws them behind a projectile in the same picture.
+- The tint of a gradient with only 12 colors is its color 6 (D977). `set_up` has that already, but `tint_cell` of slice 1 takes the color 16 there, so trails and the center of an explosion get `00000000` with such a picture. The implementation of this slice corrects `tint_cell`.
+- `draw_list` gets the items `.Scripted`, at the height `position.y`, after animations and before actors of the same height (`SelectObject`, `Map.cpp:136` to `141`), with the walls of a single one. It still only reads. `begin_picture(mut, area, now) needs {files}`, in `draw_list.blood`, updates `cells` and, if the time of the game went on, `particles`, and removes those that ended (`Map.cpp:1074`, `1101`).
+  Both go in the order of drawing, which decides who draws which random number: the lower height first, and sparks before animations at the same height. The world needs a field with the time of the last picture (`oldGameTime`, one for all areas) for "went on".
+
+**`overlays.blood`** (T719)
+
+- `set_overlays(mut, id, old: u32, new: u32) needs {files}`, package (`pcf_sanctuary`, `Actor.cpp:1367`), `set_overlay(mut, id, which: u32) needs {all}` (10383), `priv show_overlay(mut, id, which: u64)` (1322), `priv overlay_name(mut, actor, which) -> ResRef` (1289: an effect of the Enhanced Editions, and `ORSPHEB` for a circle above 2).
+  An overlay that is fading out does not count as there, so it comes back at once (D989). `IE_ENTANGLE` shows its overlay as long as the bit is on (D988).
+- `react` (`stat_changes.blood:138`) gets `IE_SANCTUARY`, `IE_ENTANGLE`, `IE_WEB`, `IE_GREASE`, `IE_SHIELDGLOBE`, `IE_MINORGLOBE`, `IE_BOUNCE` (1353 to 1443) and `IE_EXTSTATE_ID` for the seven eyes (1121): each eye turns the two overlays 22 and 23 by one direction, from `NNW` on.
+  `refresh_effects` calls `set_overlays(base, modified)` after the reactions (2871), and `cure_sanctuary` takes the picture away before its effect.
+
+**Vectors.** `[particles]` is T620. The pictures are files in `projectiles/pictures` and `projectiles/overlays`, `LONG` with 40 frames, each with a name in the vectors, so `everyAnimation` is off. New sections:
+
+| Section | Games | Inputs and what a line has | Scenario |
+|---|---|---|---|
+| `sparks in an area in bg2` | bg2 | `Sparkle` of each type, order in the list, `FadeSparkle` both ways, the same time of the game twice | T718 |
+| `compound animations in bg2` | bg2 | VEF with two lists, 2DA, one in the other, late and endless entries, an entry that ends first; 60 ticks | T718 |
+| `portals in pst` | pst | open, shut and opened again, 60 ticks | T718 |
+| `overlays in <game>` | bg2, bg2ee, how, iwd2 | each bit of the sanctuary on, off and on again, each stat, invisible, in the party, a big circle, 0 to 7 eyes; names, phases, order | T719 |
+| `drawn projectiles in bg2` | bg2 | each flag of travel and `PEF_*` that `DrawTravel` asks, bend 0 to 3, stopped time, a trap with `PAF_TRIGGER_D` and `LONG`, children; what `BlitGameSpriteWithPalette` got; the view at `0,0`, and once elsewhere for D969 | T719 |
+
+#### For all slices
+
+**New header.** `blood/e2e/WorldVectorsProjectiles.h`, included in `WorldVectors.h` behind `WorldVectorsState.h`, with one function `ProjectileVectors(file)` that `WorldVectors` calls behind `StateVectors(file)` and before `Joined(file)`, with a table `kinds` as there (`WorldVectorsState.h`, `StateVectors`). `KnownProjectiles(file)` writes the differences behind `KnownState`.
+Files are in a new folder `gemrb/tests/resources/projectiles/`. The committed sections do not change: after each compile `git diff` of `world.txt` and `known_differences_world.txt` has only new lines at the end. The seed of a case is its number in its group, from 1. Sections print all lines (`Section::ALL`), so that a wrong line can be found.
+
+**Traps for the generator**
+
+- `ProjectileServer` and `areapro.2da`, the table of overlays, the colors of sparks and the numbers of effects are `static`. Another version needs a process of its own (`InChild`).
+- `ProjectileExtension` is shared (D960): a second case with the same number in one process sees `APF_SCATTER` and the wall of the first one. Each case needs `ReturnCopy` with an extension of its own, except for D960. Of the four kinds in that section only the web (`KIND5`, 605) differs in the second run; the kinds 0, 1 and 11 are the same in both.
+- `Projectile::Update` uses the stub clock, 66 ms for each tick. `path` is empty until the target is set.
+- `UseAsLibrary` puts the traps of an area into the state 3. The generator sets them back to 0.
+- Without a call of `Draw` no frame moves: `PAF_TRIGGER_D`, `PEF_POP` and sparks need it.
+- The demo has `projectl.ids` and `sprklclr.2da` (`demo/override`), but no PRO file of a real spell: `make.py` in the new folder writes them from the fields that the table above names. No files of a game are committed.
+- `AddAllEffects` of the harness only notes what it gets, so counters of immunity change in `check_type` alone.
+- Cases of D961, D963, D965, D966, D967, D970 and D975 end the program: only with `CrashOrNot`. D962 and D968 read undefined memory and get no run.
+
+**Differences.** D960 to D998, see `proposal.md`. D976 is in the sections `healing on a rest in <game>`. D960, D961, D963 to D967, D969 to D973 and D975 get a section in `known_differences_world.txt` (T625); D962, D968 and D974 have a Blood test only. D977 is in `drawn projectiles in bg2`, and its trails have a Blood test. D978 to D998 came from the review. Most are in the sections above, and the tests list the lines that differ or do what C++ does between two steps (`*_like_cpp`). D982, D985, D987 and D992 have a section in `known_differences_world.txt`, and D997 has a Blood test only. D838, D839 and D840 are there already, and get their test here.
+
+**What is not tested, and why:** the texts of the log; the pixels, which are WS-16; opcodes, which are WS-12; the light of a projectile beyond its size, as nothing here draws it.
+
+**What stays a shortcut**
+
+- WS-12: a layer of `Effects` that applies, `apply_spell_at` with `launch_spell_at`, the limit of traps.
+- WS-13: the actions that cast and use things, and whether the target may be seen (`GSUtils.cpp:2323`).
+- WS-14: traps in a saved area.
+- WS-16: whether a sound still plays: `UpdateSound` (535) asks for it, and without a host each question starts the next sound, as in the vectors.
+- Stage 13: the tick of an area, the weather, and how often `begin_picture` is called.
+
+**Forty rules for wrong versions.** At most 40 for each round of review, chosen from rules that a player notices or that change a draw:
+
+1. A number above the highest gives 0. 2. The table of explosions wins over the file. 3. `launch` puts one of the same height first. 4. One added behind the current one moves in the same tick. 5. The iteration has `bend + 1`. 6. The time for a pixel is doubled. 7. A stopped time holds all but `timeless`. 8. A target that is gone ends the flight. 9. The wrong kind of target is never hit, the right kind needs the roll (D983). 10. A roll of 1 misses.
+11. A bounce hits the caster. 12. Own spells are not resisted. 13. A counter at 0 protects no more. 14. An attack flies at frame 8. 15. Eight frames or fewer: at the half.
+16. A neutral caster has other enemies. 17. Dice are drawn without `PAF_AFFECT_ONE`. 18. A count of n hits n (D978). 19. A cone leaves out its caster. 20. A wall hits again only after its delay. 21. A revoked trap waits again. 22. The own effects go with the first target only. 23. Scatter begins after the first time. 24. The draw for the speed is 0 to 7. 25. A trap of an area has the number less 1.
+26. Dead magic lets `SF_HLA` through. 27. Failure at exactly the roll. 28. Concentration rolls only with an enemy near. 29. The aura is dirty also after a refused cast. 30. A surge at 5 and not at 6. 31. A chaos shield loses 1. 32. The code `7` stays on the level. 33. A second wall is dropped. 34. A spell on oneself keeps the invisibility. 35. A failed device costs the charge. 36. `UI_NOCHARGE` keeps it. 37. The rest casts the strongest healing on the one who misses most.
+38. Particles stand still for 33 ms. 39. An overlay goes with its bit. 40. A popping projectile plays backwards at the end.
