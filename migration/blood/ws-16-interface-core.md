@@ -41,9 +41,9 @@ The benchmarks below.
 ## Performance and memory
 
 Nothing measures the whole engine yet: the benchmarks so far are movies and the path finder. WS-09 draws
-each frame in software, and tests with `--guard` are many times slower than a release build, so the speed of
-a release build is not known. The numbers are **targets, not measurements**. They are proposals for the
-user, on the development machine, with a release build and `blood bench`:
+each frame in software, and tests with `--guard` say nothing about a release build, so the speed of
+a release build is not known. The numbers are **targets, not measurements**. The user
+accepted them on 2026-12-30. They hold on the development machine, with a release build and `blood bench`:
 
 | Benchmark | Target | When |
 |---|---|---|

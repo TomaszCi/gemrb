@@ -196,5 +196,5 @@ from the merge of that workstream on:
 | the same with the GUI scripts, and the `GemRB.*` call trace | WS-15a | – |
 | benchmarks against the [budgets](#budgets) | WS-16 | run alone, before the user is notified |
 
-`blood test --asan` is not a gate: `--guard` replaced it when the image had no `compiler-rt`. Whether
-it comes back when the image has it is open, as a guarded run already takes most of the time of the gate.
+`blood test --asan` is not a gate: `--guard` replaced it when the image had no `compiler-rt`. The
+user confirmed this on 2026-12-30.

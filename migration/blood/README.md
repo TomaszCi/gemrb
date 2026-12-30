@@ -24,6 +24,7 @@ upstream changes are taken.
 | [00-architecture.md](00-architecture.md) | Current GemRB architecture and main concepts |
 | [01-strategy.md](01-strategy.md) | Migration strategy, no C++/Blood bridge, UI kit mapping, risks |
 | [02-test-parity.md](02-test-parity.md) | Existing tests and how they gate each workstream |
+| [stage.md](stage.md) | How an agent runs one stage of a workstream, and the prompt that starts it |
 | `ws-NN-*.md` | One file per workstream: scope, inputs, deliverables, acceptance tests |
 
 ## Size of the work
@@ -168,7 +169,8 @@ toolchain upgrades and changes to this plan.
    git switch -c blood/ws-01-foundations origin/blood-migration
    ```
    For an Orca workspace, pass `--base-branch blood-migration`.
-3. **Push, notify, wait:** when the checks pass, push the feature branch and
+3. **Push, notify, wait:** push the feature branch after each slice of a stage, as a copy of
+   the work ([stage.md](stage.md#push)). When the checks pass, push it and
    tell the user the scope of the change:
    - branch name and commits (`git log --oneline origin/blood-migration..HEAD`),
    - files changed (`git diff --stat origin/blood-migration...HEAD`),

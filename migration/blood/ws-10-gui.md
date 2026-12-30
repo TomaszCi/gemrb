@@ -25,8 +25,8 @@
 - CHU controls: drawn from BAM/MOS sprites at CHU rects.
   Engine-own windows (Console, GemRB options): open, `ui.kit` needs `ui` as the host.
 - Fonts: BAM bitmap fonts drawn by the GemRB text system on a `Surface`.
-- **TTF fonts: FreeType through FFI** and a small C file, as the plugin `TTFImporter` does. This is the
-  recommendation, and the user confirms it when this workstream is planned. `demo/override/fonts.2da` has only
+- **TTF fonts: FreeType through FFI** and a small C file, as the plugin `TTFImporter` does. The user
+  confirmed this on 2026-12-30. `demo/override/fonts.2da` has only
   TTF fonts (Lato-Bold, Eadui), so no text of the demo game shows without them, and every test with the demo
   game in WS-15a and WS-16 needs them. With the same library, text can be compared with the C++ engine pixel
   by pixel. `libfreetype-dev` is in the image. It is the first task of 10c.

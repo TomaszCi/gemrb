@@ -93,9 +93,6 @@ container, see [Order of work](README.md#order-of-work-on-one-machine).
   [Reference build](02-test-parity.md#reference-build).
 - [ ] **More than one game:** the recipe `blood-dev-box-game` mounts one folder at `/game`. Let it mount BG1 and
   BG2, see [Game data on the machine](README.md#game-data-on-the-machine).
-- [ ] **Work that is not pushed:** a stage runs for hours in the container before its branch is pushed. Push
-  a branch for work in progress at the end of each slice, so that the only copy is not in the container.
-  The prompts of the stages forbid a push today, so the user has to allow it.
 
 ## Worker task
 
