@@ -1,6 +1,6 @@
 # WS-16 Interface, main loop, game controls
 
-**Depends on:** WS-10, WS-11, WS-13 (and 07, 09) · **Unblocks:** 15a (gate), 17
+**Depends on:** WS-07, WS-09, WS-10, WS-11, WS-13 (and WS-12 through it), WS-14 · **Unblocks:** 15a, 17
 
 ## Scope
 
@@ -12,6 +12,8 @@
 | `GUI/MapControl.*`, `GUI/WorldMapControl.*` | ~1k |
 | `DisplayMessage.*`, `GameData.*` (rest), `Calendar` wiring, `KeyMap` binding | ~2k |
 
+`ScriptEngine.*` and every call of a GUI script are in [WS-15a](ws-15-gui-scripts.md).
+
 ## Design notes
 
 - `Interface` is split, not ported: config → `gemrb.app.Config`
@@ -22,12 +24,56 @@
 - `HandleFlags` (deferred actions: load game, quit, change window) → `Cmds`.
 - `GameControl`: area viewport input (selection, formation, targeting cursors)
   and drawing; uses the `Surface` of WS-09.
-- The loop calls the Python GUI scripts through `gemrb.python` between updates. Some calls have to happen during
-  an update, see [WS-15](ws-15-gui-scripts.md#calls-from-the-engine-to-scripts). Build it together with 15a.
+- **No GUI scripts here.** The loop has the places where scripts are called, between updates and during an
+  update (see [WS-15](ws-15-gui-scripts.md#calls-from-the-engine-to-scripts)), behind a service whose layer
+  `Off` does nothing, like `GuiRules.Off` of WS-11. WS-15a writes the layer for Python. So this workstream
+  ends without WS-15a: it starts a game by loading it directly, as `with_demo_game` does, and takes recorded
+  input. The start through `Start.py` and the windows of the scripts are WS-15a.
 - Keep command-line flags and `GemRB.cfg` keys compatible.
 
 ## Tests
 
-`Test_Game` (1) and live fixtures re-pointed at the Blood engine; demo smoke run
-headless; differential trace on demo session; config parse tests from
-`GemRB.cfg.sample.in` and `demo/tester.cfg`.
+`Test_Game` (1) and live fixtures re-pointed at the Blood engine; the executable loads the demo game
+without a window and runs ticks; differential trace of a recorded demo session, with clicks in the area
+and without windows of the scripts; config parse tests from `GemRB.cfg.sample.in` and `demo/tester.cfg`.
+The benchmarks below.
+
+## Performance and memory
+
+Nothing measures the whole engine yet: the benchmarks so far are movies and the path finder. WS-09 draws
+each frame in software, and tests with `--guard` say nothing about a release build, so the speed of
+a release build is not known. The numbers are **targets, not measurements**. The user
+accepted them on 2026-12-30. They hold on the development machine, with a release build and `blood bench`:
+
+| Benchmark | Target | When |
+|---|---|---|
+| one frame of an area at 1920×1080: tiles, 50 actors, fog, as `gemrb.host` draws them | median at most 16 ms | before WS-12 starts, beside the spike of WS-15, as it needs only WS-09 and fixtures |
+| one tick of the game in an area with 30 actors, with scripts and effects | median at most 5 ms | when the loop runs |
+| the demo game for 20000 ticks with a window | memory at the end at most a tenth above that after 2000 ticks, and at most 1 GB | when the loop runs |
+| loading the demo game until the first frame | at most 3 s | when the loop runs |
+
+If the frame misses its target by far, stop and ask the user before WS-12 starts: the ways out
+(drawing only what changed, textures of SDL2 for sprites) change `gemrb.host`.
+
+## Inherited obligations
+
+Earlier workstreams left these to this one. The planner of this workstream reads the sources again, as the lists
+grow until WS-11 is merged, and gives each item a requirement or a reason why it is dropped:
+
+- `git grep -n 'shortcut:.*WS-16' -- blood` lists the places in the code that wait for this workstream. At the end
+  of the workstream it gives nothing.
+- From WS-11 ("Interfaces to later workstreams" in [design.md](../../openspec/changes/ws-11-world/design.md)): take the list `World.events` each tick
+  (messages, sounds, songs, windows, pauses, fades, the viewport, movies), set `World.control`, and draw the draw
+  lists (`Area.draw_list`, `Actor.draw_parts`, the parts of projectiles, compound animations and particles),
+  with stencils, the global tint and the weather.
+- From WS-07 ([ws-07-audio.md](ws-07-audio.md), "Audio" in [blood/AGENTS.md](../../blood/AGENTS.md)): start the tasks of music and ambients, choose
+  the device, give the listener, the hours and what is visible, call `update_occlusion` for each frame, and write
+  a layer of `Resources` that a task can use, as `run_ambients` cannot run with `gemrb.res.Live`.
+- From WS-08 and WS-09: play a movie when the world asks for it, with subtitles, and present the surfaces.
+- From the code: the length of a tick from "Maximum Frame Rate" (`world/timer.blood`), the option
+  `SaveAsOriginal` (`world/party.blood`), texts in the middle of the screen for games with `ONSCREEN_TEXT`
+  (`world/journal.blood`, `world/inventory.blood`), texts over heads (`world/stance.blood`, `world/stats.blood`),
+  the listener and whether a sound still plays (`world/modal.blood`), and two caches to measure
+  (`world/stats.blood`).
+- `Bitmap.*` and the functions of `Core.cpp` are named in no workstream file, and need nothing: the fog of WS-09
+  and WS-11 replaced the first, and the second are in `gemrb.world`.

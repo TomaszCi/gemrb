@@ -16,3 +16,21 @@
 `saveDiffer.sh` + `iediff`). Port as a Blood test that reads the same ini,
 loads `tests/resources/saves/0 - <game>`, saves, and calls the same diff script.
 Add: load → save → load round trip for the demo game, run locally (no install needed).
+
+## Inherited obligations
+
+Earlier workstreams left these to this one. The planner of this workstream reads the sources again, as the lists
+grow until WS-11 is merged, and gives each item a requirement or a reason why it is dropped:
+
+- `git grep -n 'shortcut:.*WS-14' -- blood` lists the places in the code that wait for this workstream. At the end
+  of the workstream it gives nothing.
+- From `gemrb.formats`: collecting the live state for a save, and its SAV archive ("Game formats" in [blood/AGENTS.md](../../blood/AGENTS.md)).
+  The TOH and TOT files of custom strings ([WS-04](ws-04-text-tables.md)).
+- From WS-11 ("Boundaries" in [design.md](../../openspec/changes/ws-11-world/design.md)): when an area is unloaded (`Game::DelMap`, `MAX_MAPS_LOADED`), the familiar
+  who comes to the protagonist, saved areas (`SaveGameAREExtractor`), traps in a saved area, and
+  `CheckForReplacementActor` with `npclevel.2da` (`world/game.blood`, `world/party.blood`).
+- From the code: names that are not UTF-8 need the encoding of the game (`world/actor_loader.blood`).
+- `Test_SaveGame` needs the files of BG1 and is skipped without them, in C++ too. So its Blood port has the tag
+  `game`, and the round trip of the demo game is the test that always runs.
+- Saved games must stay equal byte for byte. If fixing a defect of C++ changes what is written, ask the user
+  first, as old saved games and the C++ engine have to read it. See [Known differences](02-test-parity.md#known-differences).

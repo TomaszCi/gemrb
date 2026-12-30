@@ -1,0 +1,124 @@
+# How to run one stage
+
+For every stage of a workstream that runs with the `e2e-first` skill.
+A workspace can start from an old commit, so read this file with `git fetch origin` and
+`git show origin/blood-migration:migration/blood/stage.md`.
+
+`<ws>` is the change (`ws-11-world`), `N` the stage. What only stage `N` needs is in `.e2e-first/<ws>/next-stage.md`,
+written by the stage before. If rules differ: the user's prompt, then this file, then `blood/AGENTS.md`, then the skill.
+
+The prompt that starts a stage:
+
+```
+/e2e-first stage 13 of ws-11-world. First `git fetch origin`, then read
+`git show origin/blood-migration:migration/blood/stage.md` and follow it. auto.
+```
+
+## Mode `auto`
+
+Only when the user's prompt has the word `auto`. Without it, ask as the skill says.
+
+- Ask nothing. The user has approved the requirements, the plan, spec findings and corrections of tests. In doubt
+  take the recommended option and record it under Decisions in `proposal.md`.
+- Do not end your turn while work is left. If something blocks you, finish all that does not depend on it, then report.
+- Not covered, in any mode: merging and archiving (the user does both after the verification), and a rule of a plan file that says "ask the user".
+
+## Start
+
+1. Branch from `origin/blood-migration`, named as the prompt says or `TomaszCi/ws-<nn>-stg-<N>`. An existing
+   branch of that name without commits of its own moves there. With commits: add `b` to the name.
+2. The stages that the table of stages in `design.md` names under "After" are ticked in `tasks.md`. If not, stop.
+3. Start the C++ build in the background (`cpp_build` in `blood/check.sh`, same options), once for the stage. When it
+   is done, run the oracle on the untouched state (`vectors_e2e.py`) before any generator changes.
+
+## Oracle
+
+The plan file of the workstream names it under "Tests": vectors of C++ (WS-11 to 14, 16), pictures (WS-10), traces
+of calls (WS-15). It comes from C++, before the Blood tests. No committed line of it changes to make a test pass
+(`git diff --numstat` shows 0 deletions). No new section or test for what an existing one covers.
+
+A defect of C++ is fixed in Blood and noted with a D number, never copied, also not behind a switch. Unsure whether
+it is a defect or meant: port it as it is and note it as an open point for the user. The fix in Blood never waits.
+The same fix in the C++ code, where a trace needs it, does wait for the user: list it as an open point. Details are in `migration/blood/02-test-parity.md`, "Known differences". Every role reports
+what it found of both kinds, and the last message lists them.
+
+## Roles
+
+You are the orchestrator. One agent that writes or runs commands at a time. Agents that only read may run beside it:
+the planner beside the build, and the reviewer of round 1 on finished slices while the last one is written.
+One exception: while the guarded run of a slice goes on in a copy of the repository, the test coder of the next slice
+may read and write, but builds and tests nothing until that run has ended.
+Each task gets a new agent. Resume one only for the rest of its own task. A report that says a command still runs
+in the background is not a handover: wait for the next one.
+
+A brief holds only: role, slice and task number, state (what passes, stubs, tests that fail and why), what is special,
+and "read `migration/blood/stage.md`, the parts Oracle, your role, Commands". Do not copy rules into it.
+
+**Planner.** Adds "Stage N" to `design.md`: 3 or 4 slices. For each: signatures, C++ lines, the sections of the
+oracle that cover it already, new ones only for rules these do not reach, and the files and line ranges its coders
+need to read. One table of all that waits for stage `N` (`next-stage.md`, and "stage N" in `blood/`, the change and
+`migration/blood`): each entry is done in a slice, or has a reason and who does it. Takes the next free R, T and D
+numbers after a grep. Splits the task in `tasks.md`.
+
+Then for each slice: test coder, implementation coder, next slice.
+
+**Test coder.**
+1. Generator first. Before the first compilation: fixed seeds for all random draws, the cases of the known
+   differences, and a syntax check. One compilation of `blood_vectors` for the slice; a second one needs a reason in
+   the report. Run the sections with `only.py`.
+2. Blood tests from that output. Values that are read from C++ and not run are marked.
+3. Try the tests on a throwaway port in a copy outside the repository, correct helpers and setups, delete the copy.
+   The port is not handed over.
+4. In the repository the new tests fail on an assertion, and the older ones pass.
+
+Tries no wrong versions: the reviewer does.
+
+**Implementation coder.** Ports from C++, except for the defects (Oracle). Changes no test, helper, vector or generator, not even in a copy: a test
+that looks wrong is reported with the C++ line, and the work goes on with the other failures. The orchestrator checks
+the claim against C++ and gives it to a new test coder. Ends when the affected tests pass.
+
+**Reviewers.** Two rounds after the last slice unless the prompt gives another number, each with a new reviewer,
+written to `.e2e-first/<ws>/review-stage<N>-<round>.md`.
+- Round 1: the whole stage. Round 2: the corrections of round 1, the code they touch, and the rules that round 1
+  names as not tried. No wrong version twice.
+- Wrong versions only with `blood/e2e/mutants.py`, in one list, started in the background while the reviewer reads.
+  At most 40 in round 1 and 15 in round 2. One for each rule whose mistake a player would notice or that changes
+  the random draws. The report names the rules that were not tried.
+- After each round: a new test coder (tests fail first if they show a defect), a new implementation coder, then only
+  the survivors, once. After the last round the orchestrator checks the corrections against C++.
+
+## Commands
+
+The machine has 8 threads and 14 GB. One build or test run at a time, never a build beside tests.
+
+- `export BLOOD_JOBS=$(nproc)` before every `blood test`.
+- One `blood test` call with all affected files, without `--guard`. Never a loop with one file for each call. More
+  than 8 files: the whole package once (`blood/world` takes 4 min).
+- Collect all failures of a run before the next run. No `blood/check.sh` while working.
+- With `--guard`: once at the end of a slice, by the orchestrator, in a copy of the repository outside of it, from the
+  root of the copy (9 min). If it fails, a new implementation coder corrects it before the next slice gets code. Again
+  only if code changed since.
+- A command of more than a minute runs in the background with its output in a file. Wait for the notification:
+  no `sleep`, no `tail --pid`. Read only the failures.
+- Read `blood/AGENTS.md` up to "Differences from C++", from there on only the rows of your D numbers. Read
+  `design.md` by the line ranges of your slice.
+
+## Push
+
+After each slice whose guarded run passed, after each review round and at the end: commit, and push the branch of the stage
+(`git push -u origin <branch>`), so that the container never has the only copy. Never push to `blood-migration` or
+`master`, and never with `--force`. If a push fails, go on and say so in the last message.
+
+## End
+
+1. Gate: finish the C++ build alone, then `blood/check.sh full` once. Repeat only the step that failed, and the full
+   gate once more if code changed.
+2. Tick the tasks. Add to `.e2e-first/<ws>/log.md` a line with the UTC time at the start and end of each phase, and
+   at the end a table of the times.
+3. Replace `next-stage.md` with what stage `N+1` needs: what waits for it, and what this stage took per phase. A
+   lesson for all stages goes into this file instead.
+4. Commit on the branch and push it (Push).
+5. Last message: what was built, the results of the gate, decisions taken for the user, open points, the time for
+   each phase and kind of work (model, build, tests, wrong versions, waiting), and the same of the stage before.
+
+Not to be cut: values from C++, wrong versions, the independent review, and the memory guard in the gate.

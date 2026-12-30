@@ -51,8 +51,8 @@ Fixtures used by the live tests: `LiveGameFixture.h` loads `demo/tester.cfg`
 4. Live-game fixtures become a test helper `with_demo_game(fn)` that boots the
    Blood engine on `demo/` once per test file, with no window
    (`SDL_VIDEODRIVER=dummy`) and a null audio layer.
-5. Never weaken an assertion. If behavior must change, fix it in C++ first, in a
-   separate commit, so both suites agree.
+5. Never weaken an assertion. Where Blood may give
+   another result than C++ is settled in [Known differences](#known-differences), and nowhere else.
 
 ## Gaps and new tests
 
@@ -80,14 +80,86 @@ GameScript, Interface), use the C++ engine as the oracle:
    writes a trace per AI tick: actor positions, stats hash, action queues,
    globals, effect list hash, RNG calls.
 2. **Recorded inputs**: a scripted input file (mouse/key events + seed) for the
-   demo game and, where available, local commercial game installs.
+   demo game and for BG1 and BG2, whose files are on the machine.
 3. Run both engines with the same seed and inputs; the traces must be equal.
-   First divergence = bug report with tick number.
+   First divergence = bug report with tick number. A defect that
+   makes them differ is fixed in both engines: see [Known differences](#known-differences).
 4. Use `verify.compare` for pure functions (parsers, stat formulas) with random
    input: the Blood implementation must agree with vectors from the C++ code.
 
 RNG must be bit-identical between engines: WS-01 ports `RNG` first and the trace
 records its draws.
+
+## Known differences
+
+**A defect of the C++ code is fixed in Blood and noted. It is never copied**, also not behind a switch or
+for a trace. The user decided this on 2026-12-30. It holds for each result that is plainly wrong: against
+the rules of the game, the comment in the code or the data. In doubt whether something is a defect or
+meant that way, port it as it is, note it under "Open points" of the workstream file, and ask the user.
+
+The note is a number (`D<n>`) in the list of `blood/AGENTS.md`, with what C++ does and what Blood does, a
+line that a run of the C++ code wrote, if C++ can run it without undefined behavior, and a test of the
+correct result. It is also a draft of a report for upstream (see [Upstream](01-strategy.md#upstream)).
+
+A fixed rule that a fight or a script reaches changes the state and the order of the random draws, so from its
+first use on a trace of a whole game differs from C++ in every line. For such a defect the reference gets the
+same fix: a commit of its own in the C++ code, which the user approves, with its vectors regenerated. Then both
+engines agree again. A defect that no trace reaches, such as a crash on a damaged file, needs no change
+in C++.
+
+Tasks, after stage 12 of WS-11 is merged (they change files outside of this folder):
+
+1. Mark in the list which differences a game can reach
+   (`git grep -ohE '\bD[0-9]+\b' -- blood/AGENTS.md openspec | sort -u` gives the numbers).
+2. Search for defects that were copied, and fix them, tests first: `git grep -n 'defect of C++' -- blood`, the
+   decisions in the proposals that keep an odd behavior of C++, and the short rest in
+   [WS-11](ws-11-world.md#open-points).
+3. Before the first trace with effects (WS-12), fix the reachable ones in the C++ code as well.
+
+## Reference build
+
+The vectors and traces are only as stable as the build of the C++ code that writes them. Today:
+
+- `cmake/Helpers.cmake` adds `-ffast-math` to every build, so results with floating point depend
+  on how the compiler arranges the code.
+- A build without link-time optimization gives other hashes for long walks in `world_ticks.txt`
+  than the committed ones (seen in stage 8 of WS-11, the cause is open). So `blood/check.sh`
+  builds with it.
+- The image is built from `debian:trixie` without fixed versions, so a new image can bring another
+  compiler.
+
+Tasks, none of them done:
+
+1. Fix the image: the digest of the base image, and the versions of the compiler and of the libraries
+   that the C++ build links. Keep an offline copy
+   ([WS-00](ws-00-bootstrap.md#development-box-follow-up)).
+2. Try a reference build without `-ffast-math`, by an option of the build folder and without a
+   change of the C++ tree, with and without link-time optimization. It is **not proven** that this
+   removes the difference of the walks. If both builds then agree, this is the reference build. If
+   not, find the cause before more vectors with floating point are added.
+3. Regenerate all vectors once with the reference build, **only with the user's approval**, as
+   committed lines can change, and compare Blood again.
+4. Write the compiler, its version and the flags into the first line of each vector file, and let
+   `vectors_e2e.py` fail with a clear message if the build at hand has others.
+
+The generator of random numbers has the same limit: `RNG.h` draws through
+`std::uniform_int_distribution` and `std::bernoulli_distribution`, whose results belong to the
+C++ library. The vectors hold for the library of the image.
+
+## Budgets
+
+Speed and memory are tested against targets. The numbers are **targets, not measurements**, and the
+first run of each benchmark may show that a target has to change. That is a decision of the user.
+
+| What | Target or test | Where |
+|---|---|---|
+| a search of the path finder, memory over 20000 ticks | T572, T629 | WS-11 |
+| a movie of 640×480 | see [WS-08](ws-08-movies.md) | WS-08, measured |
+| one frame of an area | see [WS-16](ws-16-interface-core.md#performance-and-memory) | before WS-12, with the code of WS-09 |
+| one tick of the game, memory of the process | see [WS-16](ws-16-interface-core.md#performance-and-memory) | WS-16 |
+| a call from Python and back | see [WS-15](ws-15-gui-scripts.md#spike) | spike |
+
+Benchmarks run with `blood bench`, alone on the machine, and not as a part of `blood/check.sh`.
 
 ## Local gates
 
@@ -95,16 +167,34 @@ No CI is involved. Run the gates locally in `blood-dev-box` and report the resul
 to the user with the pushed branch (see
 [Branch workflow](README.md#branch-workflow)).
 
-`blood/check.sh full` runs the first five gates, with `--guard` in place of `--asan` and the trace
-tests as the demo smoke run. See "Checks" in [blood/AGENTS.md](../../blood/AGENTS.md) for the
-shorter runs to use while working.
+`blood/check.sh full` is the gate. The table says what it runs today. See "Checks" in
+[blood/AGENTS.md](../../blood/AGENTS.md) for the shorter runs to use while working. One gate runs at a
+time, see [Order of work](README.md#order-of-work-on-one-machine).
 
-| Gate | When |
-|---|---|
-| `blood check && blood lint` | before every feature branch push |
-| `blood test` (native) | before every feature branch push |
-| `blood test --asan` | before notifying the user |
-| C++ `make test` | before every feature branch push, until WS-17 deletes C++ |
-| Demo smoke (C++ and Blood executables) | before every feature branch push |
-| Differential trace (demo game) | before every feature branch push, from wave 6 |
-| Save-game round trip with `iediff` | before notifying the user, on machines with game installs |
+| Gate | In `check.sh` | When |
+|---|---|---|
+| no bridge to C++ (`git grep`), `blood check`, `blood lint`, `blood/ie/generate.py --check` | both modes | before every feature branch push |
+| `blood test --guard` without the tag `slow`, then the `slow` tests without the guard | both modes | before every feature branch push |
+| `slow` tests with `--guard` | `full` | before every feature branch push |
+| C++ build with `GEMRB_TRACE=ON`, and `blood_vectors` | `full` | before every feature branch push, until WS-17 deletes C++ |
+| committed vectors equal those of the C++ build (`vectors_e2e.py`) | `full` | the same |
+| C++ GoogleTest and the trace tests of the C++ engine (`ctest` under `xvfb-run`) | `full` | the same |
+| window of the Blood host (`host_e2e.py` under `xvfb-run`) | `full` | the same |
+| tests of the tools (`test_generate.py`, `test_mutants.py`) | `full` | the same |
+
+Gates that do not exist yet. The workstream named adds each one to `check.sh full`, and it is active
+from the merge of that workstream on:
+
+| Gate | Added by | Needs |
+|---|---|---|
+| ticks of the demo areas with direct orders, both engines (T627, T628) | WS-11, stage 13 | – |
+| ticks of the demo areas with effects, then with scripts, both engines | WS-12, WS-13 | – |
+| tests with the tag `game`: files and ticks of BG1 and BG2, both engines | WS-12 and each later one | game files, see [README.md](README.md#game-data-on-the-machine). Run before the user is notified |
+| save-game round trip with `iediff` (`Test_SaveGame`) | WS-14 | the files of BG1. Without them C++ skips the test today |
+| the Blood executable starts the demo game without a window and runs ticks | WS-16 | – |
+| differential trace of a recorded demo session, C++ and Blood executables | WS-16 | – |
+| the same with the GUI scripts, and the `GemRB.*` call trace | WS-15a | – |
+| benchmarks against the [budgets](#budgets) | WS-16 | run alone, before the user is notified |
+
+`blood test --asan` is not a gate: `--guard` replaced it when the image had no `compiler-rt`. The
+user confirmed this on 2026-12-30.
