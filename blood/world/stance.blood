@@ -1,0 +1,103 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+/// What an actor does in each tick after its scripts.
+namespace gemrb.world
+
+/// UpdateActorState. `now` is in ms, as for `update_drawing`.
+// shortcut: `attack_projectile` stays with the actor and does not start (Actor.cpp:7942), until stage 12 has the flight
+// shortcut: the option "HP Over Head" shows nothing, until WS-16 has texts over a head
+pub fn World.update_actor(mut world: World, id: ActorId, now: u64) needs { std.Log, gemrb.res.Resources, Effects } {
+    let .Some(trapped) = world.actor(id) else { return }
+    let in_trap = trapped.in_trap
+    let is_held = trapped.stat(gemrb.ie.IE_CASTERHOLD) != 0
+    if in_trap != 0 { world.clear_trap(id, in_trap - 1) }
+    if !is_held && !world.is_valid_target(id, GA_SELECT | GA_NO_ENEMY | GA_NO_NEUTRAL) { let _ = world.select_actor(id, false, SELECT_NORMAL) }
+    world.count_talk(id, now)
+
+    let .Some(actor) = world.actor(id) else { return }
+    let stance = actor.motion.stance
+    match actor.drawing.has_ended() {
+        .None => {
+            let switches = if actor.drawing.animation is .Some(animation) { animation.auto_switch } else { false }
+            if switches { let _ = world.end_of_stance(id) } else { world.set_stance(id, AWAKE) }
+        }
+        .Some(true) => { if world.end_of_stance(id) { let _ = world.modify_actor(id) { mut a => a.restart_stance() } } }
+        .Some(false) => {
+            let is_paused = world.control.dialog_flags & (DF_IN_DIALOG | DF_FREEZE_SCRIPTS) != 0
+            if !is_paused && stance == WALKING && (world.control.options.get_cloned("Footsteps") ?? 1) != 0 { world.play_walk_sound(id, now) }
+        }
+    }
+    world.update_modal_state(id, world.game.time)
+}
+
+/// The time that is left for talking, and the pulse of the circle.
+priv fn World.count_talk(mut world: World, id: ActorId, now: u64) {
+    let is_talking = false
+    let _ = world.modify_actor(id) { mut a =>
+        let left = a.timers.talk_sound_left
+        if left != 0 {
+            is_talking = true
+            let passed = std.u64.wrapping_sub(now, a.timers.last_talk_check)
+            a.timers.last_talk_check = now
+            a.timers.talk_sound_left = if passed >= left { 0 } else { left - passed }
+        }
+    }
+    if is_talking { world.update_circle(id) }
+}
+
+/// Whether the first part is at its end. Nothing if no picture is shown.
+priv fn ActorDrawing.has_ended(drawing: ActorDrawing) -> Option<bool> {
+    let .Some(first) = drawing.parts.get_view(0) else { return .None }
+    let .Some(animation) = drawing.animation else { return .None }
+    let .Some(set) = animation.sets.get_view(first.set) else { return .None }
+    let .Some(place) = set.get_view(first.part) else { return .None }
+    if place is .Some(part) { .Some(part.animation.end_reached) } else { .None }
+}
+
+/// The first part and the first shadow begin again, for the next time that the stance is shown.
+priv fn Actor.restart_stance(mut actor: Actor) {
+    let places: Vec<(u64, u64)> = []
+    for entries in [actor.drawing.parts.view_of(), actor.drawing.shadow.view_of()] {
+        if entries.len() != 0 { places.push((entries[0].set, entries[0].part)) }
+    }
+    actor.modify_animation() { mut animation =>
+        for (set, number) in places {
+            let taken = std.mem.replace(mut animation.sets[set][number], .None)
+            let .Some(found) = move taken else { continue }
+            let part = move found
+            part.animation.set_frame(0)
+            animation.sets[set][number] = .Some(move part)
+        }
+    }
+}
+
+/// HandleActorStance: whether another stance follows.
+priv fn World.end_of_stance(mut world: World, id: ActorId) -> bool {
+    let .Some(actor) = world.actor(id) else { return false }
+    let stance = actor.motion.stance
+    let attack_stance = actor.figure.attack_stance
+    let is_idle = actor.core.current.action.is_none() && actor.core.actions.is_empty()
+    if actor.drawing.animation is .Some(animation) && animation.auto_switch {
+        world.set_stance(id, animation.next_stance)
+        let _ = world.modify_actor(id) { mut a => a.modify_animation() { mut own => own.auto_switch = false } }
+        return true
+    }
+    // drawn for every stance, as in C++
+    let roll = world.draw(0, 24)
+    let next = match stance {
+        AWAKE if roll == 0 => TURNING_HEAD,
+        READY if is_idle => AWAKE,
+        ATTACKING | JABBING | SLASHING | BACKSLASHING | SHOOTING => attack_stance,
+        _ => return false,
+    }
+    world.set_stance(id, next)
+    true
+}
+
+/// SetSpeed
+pub fn World.set_speed(mut world: World, id: ActorId) needs { std.Log, gemrb.res.Resources } {
+    let speed = world.calculate_speed(id)
+    let _ = world.modify_actor(id) { mut a => a.figure.walk_scale = speed }
+}

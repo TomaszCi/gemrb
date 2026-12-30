@@ -1,0 +1,307 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace gemrb.world
+
+// The tests of what actors learn, and of the experience for locks and traps. speech_tests.blood has the words and the other steps of their sections.
+
+/// The steps of WorldVectorsState.h for slice 3 of stage 8.
+priv fn learning_step(mut world: World, id: ActorId, parts: [str]) -> str needs { Effects, GuiRules, std.Log, gemrb.res.Resources } fails { NotFound } {
+    let number = field_int(parts, 2)
+    match parts[0] {
+        "learns" => {
+            // -1 is for the books of his classes and the level of the spell
+            let (books, level) = (field_int_or(parts, 4, -1), field_int_or(parts, 5, -1))
+            let learned = teach_like_cpp(
+                mut world, id, field_name(parts, 2), field_bits(parts, 3), if books == -1 { .None } else { .Some(to_bits(books)) }, if level == -1 { .None } else { .Some(level.to_u16()) },
+            )?
+            return "$learned ${book_of_actor(world, id)?}"
+        }
+        "clab" => {
+            // ApplyClab
+            let (table, levels, remove) = (field_name(parts, 2), field_int(parts, 3), field_int(parts, 4))
+            if remove != 2 && levels != 0 { world.use_abilities(id, table, levels, true) }
+            if remove != 1 && levels != 0 { world.use_abilities(id, table, levels, false) }
+            return book_of_actor(world, id)?
+        }
+        "picks" | "bashes" | "disarms" => return opened_text(mut world, id, parts[0], parts[2] == "door", field_bits(parts, 3))?,
+        "dreams" => {
+            world.show_text_dream()
+            return "${res_text(world.game.text_screen)} ${book_of_actor(world, id)?}"
+        }
+        "shows" => {}
+        "slots" => world.check_quick_slots(id),
+        "buttons" => {
+            world.init_buttons(id, to_bits(number), field_int(parts, 3) != 0)
+            return buttons_text(world, id)?
+        }
+        "sets" | "reputes" => {
+            if parts[0] == "sets" { let _ = world.change_base(id, to_bits(number), field_bits(parts, 3)) } else { world.set_reputation(to_bits(number), 10) }
+            let a = world.actor(id).get()?
+            return "place ${a.party_slot} happy ${if a.personal is .Some(p) { p.happiness } else { 0 }} buttons ${buttons_text(world, id)?}"
+        }
+        "feat" | "featbit" => {
+            let on = field_int(parts, 3)
+            if parts[0] == "feat" { world.set_feat_value(id, to_bits(number), on, field_int(parts, 4) != 0) } else { world.set_feat(id, to_bits(number), on != 0) }
+            return feat_text(world, id, to_bits(number))?
+        }
+        _ => fail NotFound {},
+    }
+    all_quick_text(world, id)?
+}
+
+/// BookOfActor
+priv fn book_of_actor(world: World, id: ActorId) -> str fails { NotFound } {
+    let text = book_of(world, id)?
+    if !world.rules.has(gemrb.ie.GFFlags.RULES_3ED) { return text }
+    std.text.join([part.clone() for part in text.split(" ") if !part.ends_with(":+")], " ")
+}
+
+priv fn field_int_or(fields: [str], i: u64, otherwise: i64) -> i32 { signed_of(field_bits(fields, i, otherwise)) }
+
+/// GetFeat
+priv fn feat_text(world: World, id: ActorId, feat: u32) -> str fails { NotFound } {
+    let a = world.actor(id).get()?
+    if feat >= FEATS { "-1" } else { "${world.feat_level(a, feat)}" }
+}
+
+/// Feat::count
+const FEATS: u32 = 96
+
+/// OpenedText
+priv fn opened_text(mut world: World, id: ActorId, way: str, is_door: bool, difficulty: u32) -> str needs { Effects, GuiRules, std.Log, gemrb.res.Resources } fails { NotFound } {
+    let area = world.game.current.get()?
+    let map = world.area(area).get()?
+    let door = DoorId { area, id: map.doors.get_view(0).get()?.core.id }
+    let chest = ContainerId { area, id: map.containers.get_view(0).get()?.core.id }
+    let object: ScriptableRef = if is_door { .Door(door) } else { .Container(chest) }
+    let is_trap = way == "disarms"
+    world.modify_trap(object) { mut trap =>
+        trap.trapped = if is_trap { 1 } else { 0 }
+        trap.detected = trap.trapped
+        trap.removal = difficulty.to_u16()
+    }
+    world.modify_door(door) { mut one => one.lock_difficulty = difficulty }
+    world.modify_container(chest) { mut one => one.lock_difficulty = difficulty.to_u16() }
+    world.set_door_locked(door, !is_trap, false)
+    world.set_container_locked(chest, !is_trap)
+    let _ = world.take_events()
+    world.clear_triggers(object)
+    match way {
+        "picks" => if is_door { world.pick_door_lock(door, id) } else { world.pick_container_lock(chest, id) }
+        "bashes" => if is_door { world.bash_door(door, id) } else { world.bash_container(chest, id) }
+        _ => world.disarm_trap(object, id),
+    }
+    let is_locked = if is_door { world.door(door).get()?.flags & DOOR_LOCKED != 0 } else { world.container(chest).get()?.flags & CONT_LOCKED != 0 }
+    let core = world.core(object).get()?
+    "locked ${bit(is_locked)} trapped ${world.trap_of(object).get()?.trapped} ${core_triggers_text(core)}"
+}
+
+/// ButtonsText
+priv fn buttons_text(world: World, id: ActorId) -> str fails { NotFound } {
+    let .Some(personal) = world.actor(id).get()?.personal else { fail NotFound {} }
+    std.text.join(["$button" for button in personal.buttons], ",")
+}
+
+/// QuickText
+priv fn all_quick_text(world: World, id: ActorId) -> str fails { NotFound } {
+    let .Some(personal) = world.actor(id).get()?.personal else { fail NotFound {} }
+    let quick = personal.quick.clone()
+    make_items(mut quick)
+    let items = std.text.join(["${quick.items[i]}/${quick.item_abilities[i]}" for i in 0u64..QUICK_ITEMS], " ")
+    "${quick_text(world, id)?} items $items buttons ${buttons_text(world, id)?}"
+}
+
+const LEARNED: [str; 9] = ["WMAGIC1", "WMAGIC2", "WMAGIC3", "WPRAY1", "WPRAY2", "WINNATE", "WSONG", "WPOINT", "NOSPELL"]
+
+/// Learning of WorldVectors.h.
+priv fn learning_lines(game: str, seed: u64) -> Vec<str> needs {
+    Creatures, Notes, Effects, GuiRules, std.Log, gemrb.res.Resources, std.test.Asserts
+} fails { AreaError, NotFound } {
+    let world = fight_world()?
+    let area = world.game.current.get()?
+    let inputs = gemrb.testkit.Inputs.new(seed)
+    world.rng = gemrb.rng.Rng.new(seed)
+    // the last member must not leave
+    let _ = add_member(mut world, area, at(700, 1000))?
+    let level_stats = [
+        gemrb.ie.IE_LEVELFIGHTER, gemrb.ie.IE_LEVELMAGE, gemrb.ie.IE_LEVELTHIEF, gemrb.ie.IE_LEVELBARBARIAN, gemrb.ie.IE_LEVELBARD, gemrb.ie.IE_LEVELCLERIC,
+        gemrb.ie.IE_LEVELDRUID, gemrb.ie.IE_LEVELMONK, gemrb.ie.IE_LEVELPALADIN, gemrb.ie.IE_LEVELRANGER, gemrb.ie.IE_LEVELSORCERER,
+    ]
+    let lines: Vec<str> = []
+    for n in 0u32..150 {
+        let id = put_creature(mut world, area, .Protagon, at(600, 900))?
+        make_person(mut inputs, mut world, id, n, game)?
+        world.create_derived_stats(id)
+        world.refresh_effects(id)
+        let _ = world.join_party(id, JP_JOIN)
+        let joined = world.actor(id).get()?
+        let person = person_text(joined)
+        lines.push("$n $person${fight_events_text(mut world)}")
+        let before = world.rng.clone()
+        for step in 0..10 {
+            let base = world.actor(id).get()?.base.clone()
+            let kind = inputs.pick(0, 7)
+            let answer = "0"
+            match kind {
+                0 => {
+                    let amount = inputs.pick(0, 200000)
+                    world.add_experience(id, amount, inputs.pick(0, 1) != 0)
+                }
+                1 => {
+                    let own = level_stats[inputs.pick(0, 10).to_u64()]
+                    let _ = world.change_base(id, if game == "iwd2" { own } else { gemrb.ie.IE_LEVEL }, inputs.pick(1, 20).to_u32())
+                }
+                2 => answer = "${bit(world.apply_kit(id, inputs.pick(0, 1) != 0, base[gemrb.ie.IE_CLASS.to_u64()], 0))}",
+                3 => {
+                    let feat = inputs.pick(0, 30).to_u32()
+                    world.set_feat_value(id, feat, inputs.pick(0, 5))
+                    answer = feat_text(world, id, feat)?
+                }
+                4 => {
+                    let level = inputs.pick(1, 20)
+                    let only_removes = inputs.pick(0, 1) != 0
+                    world.use_abilities(id, resource("CLABFI01"), level, true)
+                    if !only_removes { world.use_abilities(id, resource("CLABFI01"), level, false) }
+                }
+                _ => {
+                    let spell = resource(LEARNED[inputs.pick(0, 8).to_u64()])
+                    let flags = inputs.pick(0, 15).to_u32()
+                    set_game_field(mut world, "Difficulty_Level", "${inputs.pick(0, 4)}")
+                    answer = "${teach_like_cpp(mut world, id, spell, flags)?}"
+                }
+            }
+            let a = world.actor(id).get()?
+            let book = a.spellbook
+            let known = [
+                "$i:${book.known_count(.Some(i), .None)}/${book.memorized_count(.Some(i), .None, false)}" for i in 0..world.rules.books().count
+            ]
+            let count = draws(mut before, world.rng)
+            before = world.rng.clone()
+            lines.push("$n $step $kind $answer ${changed_text(base, a.base)} ${std.text.join(known, ",")} draws $count${fight_events_text(mut world)}")
+        }
+        let _ = world.leave_party(id)
+        give_like_cpp(mut world, id)?
+        let _ = fight_events_text(mut world)
+        let _ = world.remove_actor(id)
+    }
+    lines
+}
+
+/// D906: C++ gives the book of the paladins of IWD2 a slot for each spell that he learns, and then an innate ability can be memorized there at once.
+/// D908: C++ asks with the level of the file whether he knows a spell of IWD2, so one that the lists put at another level stands in the book once more each time.
+priv fn teach_like_cpp(
+    mut world: World, id: ActorId, name: gemrb.strings.ResRef, flags: u32, books: Option<u32> = .None, level: Option<u16> = .None,
+) -> u32 needs { Effects, GuiRules, std.Log, gemrb.res.Resources } fails { NotFound } {
+    if !world.rules.has(gemrb.ie.GFFlags.HAS_SPELLLIST) { return world.teach_spell(id, name, flags, books, level) }
+    let rules = world.rules.books()
+    let before = world.actor(id).get()?.spellbook.clone()
+    let again = world.place_of_second(id, name, books, level)
+    // he forgets the ones that C++ does not find, and has them back behind the step
+    if again is .Some((book, page)) { let _ = world.modify_actor(id) { mut a => a.spellbook.books[book][page].known.retain { k => k.name != name } } }
+    let answer = world.teach_spell(id, name, flags, books, level)
+    if again is .Some((book, page)) {
+        let _ = world.modify_actor(id) { mut a =>
+            let known = before.books[book][page].known.clone()
+            for k in a.spellbook.books[book][page].known { if k.name == name { known.push(k) } }
+            a.spellbook.books[book][page].known = known
+        }
+    }
+    let _ = world.modify_actor(id) { mut a =>
+        for i in 0..a.spellbook.level_count(PALADIN_BOOK) {
+            let place: (Option<u64>, Option<u64>) = (.Some(PALADIN_BOOK), .Some(i))
+            if a.spellbook.known_count(place.0, place.1) == before.known_count(place.0, place.1) { continue }
+            a.spellbook.set_slots(rules, PALADIN_BOOK, i, a.spellbook.slots(PALADIN_BOOK, i, false).to_i32() + 1)
+            let is_memorized = a.spellbook.memorized_count(place.0, place.1, false) != before.memorized_count(place.0, place.1, false)
+            if flags & LS_MEMO != 0 && !is_memorized { let _ = a.spellbook.memorize(rules, gemrb.formats.KnownSpell { name, kind: 3, level: i.to_u16() }, true) }
+        }
+    }
+    answer
+}
+
+/// The book and the level of a known spell that C++ does not find there (D908).
+priv fn World.place_of_second(mut world: World, id: ActorId, name: gemrb.strings.ResRef, books: Option<u32>, level: Option<u16>) -> Option<(u64, u64)> needs {
+    std.Log, gemrb.res.Resources
+} {
+    let .Some(actor) = world.actor(id) else { return .None }
+    let (classes, kit, known) = (books ?? books_of_classes(actor), actor.stat(gemrb.ie.IE_KIT), actor.spellbook.clone())
+    // one book is taken as it is, with the level that was asked for
+    if count_bits(classes) == 1 { return .None }
+    let .Some(spell) = world.spell(name) else { return .None }
+    let asked = level ?? spell.data.level.wrapping_sub(1).to_u16()
+    // C++ takes level 0 for all levels
+    if level.is_none() && spell.data.level == 0 { return .None }
+    let (book, found) = world.book_of_spell(name, asked, classes, kit)
+    let is_known_here = known.knows(name, .Some(book), .Some(found))
+    if is_known_here && !known.knows(name, .Some(book), .Some(asked)) { .Some((book, found.to_u64())) } else { .None }
+}
+
+const PALADIN_BOOK: u64 = 3
+
+/// D848: C++ reads the limits of experience of IWD2 by the number of a class, and has them by its place in `isclassnames`. So each class has here the limit that it has there.
+const LIMITS_LIKE_CPP: str = "2DA V1.0\n0\n VALUE\nBARBARIAN 2000000\nBARD 2022000\nCLERIC 2021000\nDRUID 2020000\nFIGHTER 2007000\nMONK 2003000\nPALADIN 2004000\nRANGER 2019000\nROGUE 2002000\nSORCERER 2001000\nWIZARD 2018000\n"
+
+priv fn check_learning(game: str, seed: u64) needs {
+    std.sys.Env, std.sys.Fs, std.Log, std.test.Asserts
+} fails { std.sys.IoError, std.Malformed, NotFound, AreaError } {
+    let t = std.r#test.TempDir.with_prefix("gemrb")?
+    defer std.r#test.TempDir.close_quiet(move t)
+    if game == "iwd2" { std.sys.Fs.write("${t.path()}/xpcap.2da", std.bytes.of_str(LIMITS_LIKE_CPP))? }
+    provide { gemrb.res.Live(game_files(game, PROCESS_FILES, t.path())?), Creatures.Files, Struck } {
+        check_lines(learning_lines(game, seed)?, 60, "learning in $game")?
+    }
+}
+
+test "T605 experience, levels, kits, feats and spells in BG2" { provide { std.sys.Host, std.Log.Null } { check_learning("bg2", 6050)? } }
+
+test "T605 experience, levels, kits, feats and spells in Heart of Winter" { provide { std.sys.Host, std.Log.Null } { check_learning("how", 6051)? } }
+
+test "T605 experience, levels, kits, feats and spells in IWD2" { provide { std.sys.Host, std.Log.Null } { check_learning("iwd2", 6052)? } }
+
+test "T605 experience, levels, kits, feats and spells in Planescape" { provide { std.sys.Host, std.Log.Null } { check_learning("pst", 6053)? } }
+
+test "T696 learned spells in BG2" { provide { std.sys.Host, std.Log.Null } { check_state("learned spells in bg2")? } }
+
+test "T696 learned spells in Heart of Winter" { provide { std.sys.Host, std.Log.Null } { check_state("learned spells in how")? } }
+
+test "T696 learned spells in IWD2" { provide { std.sys.Host, std.Log.Null } { check_state("learned spells in iwd2")? } }
+
+test "T696 class abilities that are told in BG2" { provide { std.sys.Host, std.Log.Null } { check_state("class abilities that are told in bg2")? } }
+
+test "T696 class abilities that are told in IWD2" { provide { std.sys.Host, std.Log.Null } { check_state("class abilities that are told in iwd2")? } }
+
+test "T696 experience for locks and traps in BG2" { provide { std.sys.Host, std.Log.Null } { check_state("experience for locks and traps in bg2")? } }
+
+test "T696 experience for locks and traps in Heart of Winter" { provide { std.sys.Host, std.Log.Null } { check_state("experience for locks and traps in how")? } }
+
+test "T696 experience for locks and traps in IWD2" { provide { std.sys.Host, std.Log.Null } { check_state("experience for locks and traps in iwd2")? } }
+
+test "T696 dreams that teach in BG2" { provide { std.sys.Host, std.Log.Null } { check_state("dreams that teach in bg2")? } }
+
+test "T697 levels of feats in IWD2" { provide { std.sys.Host, std.Log.Null } { check_state("levels of feats in iwd2")? } }
+
+/// C++ ends the program, as nobody is there who could learn it (Game.cpp:1748).
+test "T696 a dream that gives a power while nobody is in the party (D934)" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { gemrb.res.Live(fight_files("bg2", "learning", "state")?), Creatures.Files, Struck } {
+            // with a member it is learned after the same number of the dice
+            for has_member in [true, false] {
+                let world = fight_world()?
+                let fight = Fight { game: "bg2", people: Map.new() }
+                let start = if has_member { "a+600,900,p" } else { "a+600,900" }
+                for word in "$start :Reputation=100 g.CHAPTER=2 g.DREAM=1".split(" ") { take_word(mut world, mut fight, word)? }
+                let id = person_of(fight, "a")?
+                let name = variable("DREAM")
+                let _ = world.take_events()
+                world.rng = gemrb.rng.Rng.new(1)
+                for _ in 0..50 { if world.game.core.locals.get_cloned(name) == .Some(1) { world.show_text_dream() } }
+                assert world.game.core.locals.get_cloned(name) == .Some(2)
+                let events = world.take_events()
+                assert events.contains(.Refresh(EF_TEXT_SCREEN))
+                assert events.any({ event => event is .Message(_) }) == has_member
+                assert world.actor(id).get()?.spellbook.has_spell(resource("LINNATE")) == has_member
+            }
+        }
+    }
+}

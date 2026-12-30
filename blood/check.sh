@@ -96,10 +96,11 @@ if [ "$mode" != full ]; then
 	exit 0
 fi
 
-# Without link-time optimization: with it, linking blood_vectors took 44 to 60 s after each edit.
-# CMake keeps it in the cache of older build folders, so USE_LTO=OFF is not enough.
+# With link-time optimization, although linking blood_vectors takes 44 to 60 s after each edit: without
+# it, long walks in world_ticks.txt differ. CMake keeps it off in the cache of build folders that had no
+# optimization, so both options are given.
 cpp_build() {
-	build cpp -DGEMRB_TRACE=ON -DUSE_LTO=OFF -DCMAKE_INTERPROCEDURAL_OPTIMIZATION=OFF || return 1
+	build cpp -DGEMRB_TRACE=ON -DUSE_LTO=ON -DCMAKE_INTERPROCEDURAL_OPTIMIZATION=ON || return 1
 	cmake --build "$builds/cpp" --target blood_vectors
 }
 

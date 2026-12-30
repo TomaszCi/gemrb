@@ -544,7 +544,7 @@ The tests in `blood/world/scripting_tests.blood` compile only with these names, 
 - `figure.bounds` is the region in the area where the actor was drawn, as in the draw list. While it is empty, nobody sees the actor, and a neutral one without START_ACTIVE runs no scripts.
 - Constants, all `u32`: `ACF_OVERRIDE` 1, `AF_SCRIPTLEVEL` 64, `AF_DLG_INSTANT` 4096, `AF_SCR_INSTANT` 8192, `AF_IWD2_OVERRIDE` 16384, `TF_SAVED` 2 (4 is `TF_ADDED`), `DF_IN_DIALOG` 1, `DF_POSTPONE_SCRIPTS` 256,
   `SCREEN_CUTSCENE` 4, `CS_PARTY_AI` 1, `EF_PORTRAIT` 4.
-- Not tested here: `OverrideActions`, `IdleActions` and `nextBored` (stage 8), `SetCircleSize` after an actor can be selected again (stage 6), Edwin, who runs scripts while he cannot be selected.
+- Not tested here: `OverrideActions`, `IdleActions` and `nextBored` (done in stage 8, T695), `SetCircleSize` after an actor can be selected again (stage 6), Edwin, who runs scripts while he cannot be selected.
 
 **Changes of the files of earlier stages, for the orchestrator**
 
@@ -594,7 +594,7 @@ The tests in `blood/world/scripting_tests.blood` compile only with these names, 
 - The number of a roll to bash a lock has no sign in C++, so a sum below 0 breaks each lock but those of 100. This stays, with a test.
 - D842: `Map::JumpActors` (`Map.cpp:1984`) moves an actor and leaves `SMPos` behind, so until the actor moves again C++ paints its mark on the old tile when a neighbour leaves,
   and finds it there. Blood uses the new tile. As in C++, the push itself only takes the mark off. "T587 doors of the games" keeps the old tiles itself (`OldTiles` in `door_tests.blood`) for the comparison.
-- For later stages: experience for locks and traps (8, `share_experience`), the contents that an area file gives to containers, keys in bags and filling up stacks when piles come together (9).
+- Left to later stages: the experience for locks and traps (done in stage 8 with `share_skill_experience` of `learning.blood`, T696), the contents that an area file gives to containers, keys in bags and filling up stacks when piles come together (9).
   Removing the key from an actor does not update its weight and IE_ENCUMBRANCE yet (9). Turning an actor does not play the sound of its armor yet (8, `SetOrientation`).
 - Left out of `Movable.cpp` and `Scriptable.cpp`, for the stage in brackets: `HandleAnkhegStance` with its wait of 15 ticks (11, which knows the type of the animation), `ModalStateCheck` in a step (8),
   the sound of casting that ends with the stance CONJURE (12, in `set_stance`), `GetNextFace` (8, `Actor.cpp:8440`; 12, `Projectile.cpp:1950`), `GetMostLikelyPosition` (WS-13, `GSUtils.cpp`),
@@ -812,7 +812,7 @@ Everything is `pub` in `gemrb.world`, functions are methods of `World`, `{files}
 - `set_animation` makes `drawing.animation` with its colors, equipment and a locked palette, clears `parts` and `shadow`, and calls `update_circle`. The movement rate comes from the number of real walk pictures, and an actor without `drawing.animation` explores nothing.
 - `World.animation_files` is new: every change of a stat can reach `SetAnimationID`, which needs the pictures. The first animation loads them. Drawing takes its files as a parameter, so WS-16 should hand it this field, or both keep the pictures.
 - `calculate_speed` with RESDATA_INI uses the walk and run scale of the avatar. The repository has no `resdata.ini`, so in the vectors all scales and speeds of pst are 0.
-- Open: the pulse of the circle and the speed per tick (stage 8), two weapons, ranged weapons, their colors and effects of equipment (stage 9), overlays and the seven eyes (stage 12).
+- Open: overlays and the seven eyes (stage 12). Done since then: the pulse of the circle and the speed per tick (stage 8, T699), two weapons, ranged weapons, their colors and effects of equipment (stage 9).
 
 ### Stage 7
 
@@ -978,6 +978,298 @@ What the run showed, and the tests now ask for:
 - Stage 12: `UseItem` for anything but weapons, the launch and flight of projectiles, the PRO file, and the check for the aura, which attacks do not have.
 - WS-12: `Damage` from the opcode, all effects that are only listed, copies of actors with things and effects. WS-13: the actions that call `perform_attack`, and the wait after the sound of `death.2da`, whose length the world does not know.
 - WS-16: `GetSoundLength`, text over a head in PST as an event, and pictures of a personal critical hit of PST. C++ asks for fewer than -10 hit points before the blow, which a living actor never has, so `crits.2da` never shows there either.
+
+### Stage 8
+
+Four slices, in this order: **speech**, **modal**, **learning**, **stance**. Each can be built and tested alone, and each uses the ones before it. Every slice has a test file `<name>_tests.blood` in `blood/world/`.
+Everything is `pub` in `gemrb.world` unless it says `priv` or "package", functions are methods of `World`, `mut` is `mut world`, `{files}` stands for `std.Log, gemrb.res.Resources` and `{all}` for `{files}, Effects, GuiRules`.
+Test coders may add names, and write them here. The signatures were not compiled: the test coder of a slice writes them as stubs first. The numbers without a file are lines of `Actor.cpp`.
+
+For one slice: the test coder writes all C++ sections of the slice, `blood_vectors` is compiled once, then come the Blood tests, then the implementation. The tests of the next slice start when these are green.
+
+**What earlier stages left**
+
+Every place that names stage 8 is here. A row without a slice says who takes it instead.
+
+| Place | What C++ does | Slice, or why not |
+|---|---|---|
+| `party.blood:489` `play_selection_sound` without the sounds of files; `design.md` "Stage 7", `creature_sound` | `PlaySelectionSound`, 3747; `GetSoundFromFile`, 8910 | 1 |
+| `party.blood:511` `speak` without `vcremap.2da` and sound sets | `VerbalConstant`, 3579 | 1 |
+| `party.blood:531` `creature_sound` gives `.None` | `GetSoundFrom2DA`, 8925; `GetSoundFromINI`, 8993 | 1 |
+| `attack.blood`, `play_swing_sounds`: the sound after a swing count of -2 (`review-stage7-1.md:73`) | `PlaySwingSound`, 4958 | 1: the code repeats `common` already, and is heard as soon as `creature_sound` answers. T690 tests it |
+| tests of D921 and D922 (`review-stage7-1.md:95`, `proposal.md:163`) | 5652, 4992 | 1: T690 and T625 |
+| `WorldVectorsCombat.h:554`, `IsRenumbered` leaves out cases that `vcremap.2da` renumbers | 3582 | 1: the committed sections do not change. The new sections of slice 1 have these cases |
+| `movement.blood`, `set_stance` and `lock.blood`, `face`, without the sound of the armor (`review-stage4-1.md:163`) | `Movable.cpp:88` to `105`, `PlayArmorSound`, 11843 | 1 |
+| `timer.blood:212` nobody answers to a banter | `GetPartyComment`, 3712 | 1 for the lines. The dialog of `I_DIALOG` is an event for WS-13 |
+| `rest.blood:409` `lie_down`, `attack.blood` `reset_state`, `death.blood` `die` write `modal.kind` themselves (line 899) | `SetModal`, 6584 | 2: all three call `set_modal(id, .None)` |
+| `party.blood:381` `consolidate_party` without modal spells (line 88) | `Game.cpp:322` to `335` | 2 |
+| `Game::ResetPartyCommentTimes` (line 91, `log.md:48`) | `Game.cpp:2539` | 2: `delay_party_comments` |
+| `stat_changes.blood:354`, `stat_changes_tests.blood:469`, `WorldVectors6.h:921`: only the draw for the kind of a panic | `pcf_morale`, 846; `Panic`, 4067 | 2 |
+| `attack.blood:437` magical devices never fail (lines 977 and 1042) | `TryUsingMagicDevice`, 9484 | 2, for attacks. `UseItem` and `UseItemPoint` for other things are stage 12 |
+| line 547: `OverrideActions`, `IdleActions`, `nextBored` | 4025, 3847, `Scriptable.cpp:328` to `368` | 2 |
+| `movement_tests.blood:1310` stands in for the spell that finds traps | `UpdateModalState`, 8014 | 2 brings the function, 4 takes the stand-in away |
+| `rest_tests.blood:137` leaves out the spell of each tick | 8014 | 2 |
+| `levels.blood:484` `FA_` and `FS_` do not tell the name; line 1354, `Actor::LearnSpell` | `LearnSpell`, 6432 | 3 |
+| `lock.blood:227` no experience for locks and traps (line 712, `review-stage5-2.md:34`; line 597, which is corrected) | `Highlightable.cpp:171` to `210` and `270` to `317` | 3 |
+| `rest.blood:567` the protagonist learns nothing from a dream | `Game.cpp:1737` to `1756` | 3 |
+| `party.blood:132` and `stat_changes.blood:138` no row of buttons | `InitButtons`, 10021; `pcf_class`, 1046 | 3 as data. The row on the screen (`GetActionButtonRow`, 9131) is WS-15 |
+| `party.blood:270` and `death.blood:308` quick items | `ReinitQuickSlots`, 6020 | 3 |
+| `journal.blood:98` and `stat_changes.blood:138` paladins do not fall, nobody is happy | `pcf_reputation`, 905; `UpdateHappiness`, 870 | 3 |
+| `WorldVectors6.h:1375`, `review-stage9-2.md:13`, `review-stage6-2.md:32`: quick slots of the first area | 9408 | 3: only the test is missing. The comment in the header is out of date and is corrected |
+| `review-stage10-books-1.md:70` `in_order` sorts the names of "kits" | `ApplyClab`, 535 | 3: with `world.texts` set the lines are compared as they are |
+| line 815: pulse of the circle, speed in each tick; `review-merge-6-11.md:104` running is not faster | `UpdateActorState`, 7919; `Actor.h:718`, `Map.cpp:528` | 4 |
+| line 1245: `play_walk_sound` from the updates of actors | 7993 | 4 |
+| `log.md:74`: after a change of equipment `parts[0]` has no picture until the next update | 7961 | 4: no part counts as `anim.empty()` |
+| line 815, overlays and the seven eyes; line 1248, `STATE_INVIS2` | | stage 12, as those lines say |
+| launch of `attack_projectile` in the update (7942) | `Map::AddProjectile` | stage 12, which has the flight. The place is marked with a `shortcut:` in `update_actor` |
+| hit points over the head (7934), length of sounds, place of the listener, option `Subtitles`, `DS_QUEUE` | | WS-16: the world reports data only. See "What stays a shortcut" |
+| `CommandActor` (3813), `SetSoundFolder` (9233) | | WS-15: only the GUI calls them |
+| `CheckForReplacementActor` | | WS-14, as the table "Boundaries" says |
+
+#### Slice 1: speech
+
+**`speech.blood`** (T606 without `region`, T690, T691, T692, T625 for D921 and D922). `speak`, `creature_sound`, `play_selection_sound` and their constants move here from `party.blood`. Names and places of the calls stay.
+
+- `speak(mut, id, first: u64, count: i32, circle: bool = true) -> bool needs Resources`, package (`VerbalConstant`, 3579 to 3613). In this order:
+  1. `first` becomes `rules.verbal_numbers.get(first) ?? first`. The question for `DYING_SOUND` is asked of the new number.
+  2. Anything but dying is silent with `STATE_CANTLISTEN | STATE_SILENCED` in the modified state.
+  3. With a sound set: for `count - 1` down to 0 the name of `first + i` is made by `voice_name`, and the first one whose file exists as WAV or OGG ends the search. Then `draw(0, i)` picks a line at or below it, and this one is played even if it has no file.
+     The search renumbers a second time (`GetVerbalConstantSound` with `resolved` false, 9111), the sound that is played does not. Both stay as in C++.
+     Somebody without an area gets the answer true and the draw, but nothing is reported. Without `MC_EXPORTABLE` a line of the actor is said instead of the voice, and an empty name of a sound falls back to that line.
+  4. Without a sound set: the lines from `first` on without a gap, and `draw(0, n - 1)` only if there is one (3564). This is what `speak` does now.
+  5. `circle` decides about `Sound.speaker`. `VerbalConstant` turns the flag over (`flags ^= ... DS_CIRCLE`, 3585), so `play_selection_sound` (3781) and `play_war_cry` (3802), which pass it, have no circle, and all others have one.
+- `priv voice_name(actor: Actor, number: u64, resolved: bool) -> ResRef` (9080 to 9113): the set `main` has the 13 suffixes of the table there and no others, so another number leaves the name of the set itself (9260): `MAIN.wav` counts as a found file, draws, and plays nothing. Then the letters of `rules.voice_letters`, and else two digits. The folder is that of `GetSoundFolder(1, ...)`, 9260: only with `SOUNDFOLDERS`.
+- `creature_sound(mut, id, which: u64) -> Option<ResRef> needs {files}`, package (`GetSoundFromFile`, 8910). `.Some("")` is a found row with nothing in it, and `.None` no answer. Callers treat an empty name as silence, but it is not `.None` for the comparison `own != common` in `play_swing_sounds`.
+  - Table (8925 to 8989): the file is the prefix of the animation, or that of `anisndex.2da` for the row `0x{:4X}` of the modified animation. The rows are attack 0, damage 8, dying 10, battle cry 34, dialog and select to select 7 36, attack 4 16, attack 1 22, attack 2 24, attack 3 26. Another number answers `.None` without a draw, and so does a missing table. `draw(0, columns - 1)` picks the column.
+  - INI (8993 to 9078): the base animation, only its low byte with `ONE_BYTE_ANIMID`. The keys are in the function. One of `n` values is drawn with `draw(1, n) - 1`, blanks count, and a key without a value answers `.None`.
+  - The first sound of an attack never comes from the INI: `PlaySwingSound` (4958) asks `GetSoundFrom2DA(sound, Attack0)` itself, also in games with `SOUNDS_INI` and without a question for the state. So `play_swing_sounds` needs the function for the table alone, and not `creature_sound(ATTACK_SOUND)`. The section for how shows it: the row of the table is heard, and the key `att1` never.
+- `play_selection_sound(mut, id, force: bool = false) needs {files}`, package (3747 to 3796): if nobody spoke, the sound of `SELECT_SOUND` from `creature_sound`, preset `EnvVoice`, on the channel of the member. Somebody outside of the party has the channel before `CHAR0`, which is `DIALOG`.
+- `play_war_cry(mut, id, count: i32) needs {files}` (3798 to 3810), with the option `Attack Sounds`. Nothing calls it before WS-13 (`GSUtils.cpp:1597`). It is here because T606 names the sounds of a creature.
+- `interact(mut, id, kind: i32) -> bool needs Resources`, package (`Interact`, 3516 to 3553) and `party_comment(mut, id, target: ActorId) -> u32 needs {files}`, package (`GetPartyComment` with `CheckInteract`, 3663 to 3744). The answer is one of `I_NONE` to `I_DIALOG`.
+  - The field of `interact.2da` in the row of the speaker and the column of the target: with more than one letter `draw(1, (length + 1) / 2) - 1` picks the letter at twice that number, and a digit 1 to 3 behind it is the slot in bits 8 to 15.
+  - A slot that is given draws nothing, and else one of 3 lines is drawn. The other one answers only to exactly `I_COMPLIMENT` or `I_INSULT`, so not if a slot was given.
+  - The place behind the last letter is the end of the text, and a `*` there is no digit either. `value[x + 1] - '0'` is negative for both (3681), so the number of the line is out of range: the letter is drawn, nothing is said, nobody answers, and the result of `GetPartyComment` is still true. The port stays silent too (cases `LAST` and `BLANKS`).
+  - `I_DIALOG` sets `last_talker` and reports nothing more: the action `Interact([-1])` waits for WS-13 with a `shortcut:`. The same holds for `RANDOM_BANTER_DIALOGS`, where `HandleInteractV1` (3705) makes the action.
+- `start_banter` (`timer.blood:197`), now package for the tests, goes on with the loop of `Game.cpp:2579` to `2626` and returns whether somebody answered.
+- `priv play_armor_sound(mut, id)`, without a capability (11843 to 11861), with `armor_sound` (11808 to 11841). Conditions in this order: the ticks of the actor are not 0, not silenced, the option for footsteps or a member of the party, not in PST, no fight. Preset `Spatial`, channel `ARMOR`.
+  - `set_stance` calls it at its very end, after the draw for the kind of attack. `face` calls it only if the direction is another one.
+    `face` and the step go through `World.turn` (`SetOrientation`, `Movable.cpp:95`). `move_between_areas` uses it too, because `MoveBetweenAreasCore` turns the actor after it has set the stance (`GSUtils.cpp:1431`). A stance outside of the list makes no sound (`Movable.cpp:61`).
+    Each step of a walk calls it as well, because `Movable::DoStep` calls `SetOrientation` (`Movable.cpp:525`). The steps `walks` of the section have these sounds.
+  - Draws: `draw(0, max)` with 6, or 8 for the code `4`; with `SOUNDS_INI` `draw(0, max - 1)`. A code of `1`, no armor, and the figures of mages draw nothing.
+  - So that `set_stance` and `face` need no files, the letter of the armor (the first of the animation type) is in the new field `Figure.armor: u8 = '1'`. A text would not do: an item without letters has the code 0, which is heard as `ARM_0` with a draw, and no item has the code `1`.
+    `equip` writes it before it calls `put_on`, and the branch `WORN_SLOT` of `take_off` sets it back, both only for `armor_slot()`: `GetArmorCode` reads that slot alone (11798), and rings, belts and boots are worn too. C++ reads the item in the slot, equipped or not. Actors from files get it, as they equip their things.
+- `set_talking(mut, id, length: u64, now: u64)` (`SetAnimatedTalking`, 11779): for the host, when it knows the length of a sound.
+
+**Fields.** `Sound` (`events.blood:57`) gets `folder: str = ""`, for sound sets in folders, and `speaker: Option<ActorId> = .None`: whose voice it is, so that the host can call `set_talking`. `SoundPreset` gets what is missing of `EnvVoice` and `SpatialVoice`. `Rules` gets
+`verbal_numbers: Map<u64, u64>` from `vcremap.2da` (2150 to 2165), `voice_letters: [u8; 100]` (0 is none) from `csound.2da` (1817 to 1836, only without `SOUNDFOLDERS`; `*` is none and `!` takes the second letter), and `sound_files: Option<Ini>`, which `Rules` already reads at `rules.blood:269` and throws away.
+All have defaults, so constructors and fixtures stay as they are.
+
+**Who else changes.** All callers of `speak` have `{files}` already (`attack` 173, 375, 397, `damage` 373, `death` 65, 478, 482, `inventory` 1040, `party` 367, 505, `stat_changes` 326, `stats` 702, `timer` 237, 253). `cry` (`damage.blood:385`), `play_swing_sounds` and `react_to_death` need `{files}` where they do not have it yet.
+
+**Older tests that change.** Tests of stages 5 to 7 that compare all events now also have the sounds of `creature_sound` and the armor. The test coder runs them after the stubs and lists each that changes here. A committed vector of C++ is right, so a line that a test filtered out before is compared from now on. The draws of `set_stance` do not change for actors with 0 ticks or in PST.
+Result after the stubs: no older test had to change. The 312 tests of attack, combat, damage, death, fights, timer, party, locks, movement, inventory, equipment, stats, events and rest pass, and the committed sections of `world.txt` before slice 1 have no sound of an armor. "T592 comments on the area" keeps its lines, because the demo has no `interact.2da`. If one of them fails with the implementation, the committed vector decides.
+
+**Vectors.** `[stances and sounds in demo|bg2|how|iwd2|pst]` has sounds of steps and hits, but its actors have 0 ticks, so it has no sound of armor, and no sound sets. Slice 4 reads it. New sections:
+
+| Section | Games | Inputs and what a line has | Scenario |
+|---|---|---|---|
+| `sounds of creatures in <game>` | bg1, bg2, how, iwd2, pst | each number of the rows above and 5 others, with a table, a row of `anisndex.2da`, an INI, blanks and nothing; answer, name, draws; selections, war cries and attacks | T690 |
+| `voices in <game>` | bg1, bg2, how, iwd2, pst | sets `main`, one with letters, one with numbers, one in a folder; files for all, some and no lines; `vcremap.2da`; silenced and dying; answer, sounds, messages, draws | T691 |
+| `words between members in <game>` | bg1, bg2, how, pst | each letter of `interact.2da` with and without a slot, `Interact` with each kind, banters; bg1 has `RANDOM_BANTER_DIALOGS`; result, lines, draws | T692 |
+| `sounds of armor in <game>` | bg2, how, iwd2, pst | armor with the letters 1 to 4 and none, figures of mages, ticks 0 and 1, option, fight, silenced; for `SetStance`, `SetOrientation` and walks; pst has no sound | T692 |
+| `the start of the expansion in <game>` | bg2, iwd2 | `SetExpansion(0)` with three members, each with another armor, who turn or look there already; a slot that is not the place in the party, ticks 0, silenced, a fight; places, directions, sounds from the last member to the first, draws | T692 |
+
+They use the words of the fights of stage 7, with more words and steps at the top of `WorldVectorsState.h` and with the files in `gemrb/tests/resources/state/`. Folders called `voices` have the sound sets. `sndchann.2da` there gives each channel its own volume, so a line shows the channel.
+The vectors do not show the preset, whose voice it is, `DS_QUEUE` (the lines have ` interrupt`, which the tests take out) and whether a sound is speech (` speech ` is compared as ` sound `). The first two have a test that is read from C++ (T606), the others wait for WS-16.
+
+#### Slice 2: modal
+
+**`modal.blood`** (T604, T693, T694, T695)
+
+- `set_modal(mut, id, state: Modal, force: bool = true)`, without a capability (6584 to 6641). Order: `first` becomes true if the state changes; with `.None` the effect `ModalStateCheck` and all effects of its source go; a battle song that ends with the feat Lingering Song sets `lingering_spell` and 2 rounds. A selected actor tells the end of the old state with `FT_MISC`, reports `EF_ACTION` unless both states are `.None`, and turns a repeated state off unless `force` is true. Somebody who is not selected only gets the state.
+- `set_modal_spell(mut, id, state: Modal, spell: ResRef)` (6643 to 6658). An empty spell means the song of the bard for `.BattleSong`, and else that of the table.
+- `update_modal_state(mut, id, time: u32) needs {files}, Effects` (8002 to 8087), once per tick. Order:
+  1. Nothing if `last_applied` is `time`.
+  2. The part of the round is `(time - last_applied) % adjusted_time(attack_round_size)`, without a sign.
+  3. `detect` for members with `AUTOSEARCH_HIDDEN`: in each tick with the rules of the third edition, and else when the part is a multiple of the ticks per second.
+  4. The end of an attack: with a target, and a `last_attack` that is not 0 and before `time - 1`, `stop_attack` if the target is gone, dead, or walks with a figure of `IE_ANI_TWO_PIECE`. `last_attack` becomes 0 in any case.
+  5. Nothing more without a state and lingering rounds, or if the part is not 0.
+  6. A lingering spell is applied first, and with the `aoe` of the state of NOW, which is that of `.None` after the end of a song. Then nothing more without a state.
+  7. Held, confused, dead, helpless, in panic, berserk or asleep: nothing, and `last_applied` stays.
+  8. `last_applied` becomes `time`. An empty spell becomes `*`. `*` is not checked and tells nothing.
+  9. A check that succeeds applies the spell and tells it, for those who belong to the party in a wide sense, if the row says so for each round or if it is the first time. A check that fails tells that, and the state is `.None` without `set_modal`.
+  10. `delay_party_comments`, also after a `*`.
+- `priv apply_modal(mut, id, spell: ResRef) needs Effects` (8089): `aoe` 1 at the place of the actor, 2 on all within half of the visual range (`actors_near`), and else the actor.
+- `priv modal_check(mut, id) -> bool needs {files}, Effects` (`ModalSpellSkillCheck`, 11052). `<= 0` is asked of numbers without a sign, so a negative skill succeeds. It stays, as the vectors have it.
+- `try_to_hide(mut, id) -> bool needs {files}, Effects` (11142 to 11211), `priv stay_hidden(mut, id) -> bool needs gemrb.res.Resources, Effects` (`TryToHideIWD2`, 11214 to 11282), `priv is_watched(id) -> bool` (`SeeAnyOne`, 11110, whose only call at 11169 has both arguments true), `priv hide_failed(mut, id, reason: i32, skill, roll, difficulty) needs Effects` (11079).
+  - Somebody who is seen and is no shadowdancer gets the effect of a failure, and in IWD2 its message, but goes on: C++ does not return at 11181.
+  - A roll of 1 fails without the third edition. `chance` and `roll` have no sign. In IWD2 the roll and the check for the first time use `crelight.2da`, and `roll` grows by 1.
+  - The light is that of the own area (D933).
+- `turn_undead(mut, id, cleric: ScriptableRef, level: u32) needs {all}` (5414 to 5480). The draw for the level comes after the check of sight. The limits are the rules `TURN_PANIC_LVL_MOD` and `TURN_DEATH_LVL_MOD`. An evil cleric makes a paladin panic with the spell `panic`, and without that spell with `panic`. For undead he makes an effect that controls them, by the first of the names `ControlCreature` and `ControlUndead2` (`Actor.cpp:233` and `238`) that `effects.ids` has: the first in the games of BG and the second in IWD2. Heart of Winter has only `ControlUndead`, which C++ does not look for, and Planescape has none, so undead die there as those of the others do.
+- `panic(mut, id, attacker: Option<ScriptableRef>, mode: PanicMode, tells: bool = false) needs {all}` (4067 to 4118). `settle_morale` calls it with `last.attacker` and `tells`, in the place of the shortcut and with the number of the draw as the mode.
+  - A state of panic without an action, or with one of the actions 184, 85, 124 and 29, which are literal numbers as in C++ (4070), means that nothing happens. A member is no longer selected. The state is set, and `IE_CHECKFORBERSERK` of the base becomes 3 for a berserk.
+  - Without an attacker who is an actor, running away becomes a random walk. The action is `RunAwayFrom` with `IWD_MAP_DIMENSIONS`, and else `RunAwayFromNoInterrupt`.
+  - Without a number for the action nothing goes to the queue and the current action stays, but the state is set. `[what a panic does]` shows it for `Berserk`.
+- `priv named_action(name: str, number: i32 = 0, object: Option<ObjectSelector> = .None) -> Option<Action>`: the action by its name in the new `Rules.action_names: Map<str, u16>`, from `action.ids` first and then `gemact.ids`, whose numbers win, in small letters up to the parenthesis. This way the callers of `change_base` do not need `Scripts` only for a panic. The confused run away from `Nearest` (4010). The number of this object filter comes from `object.ids` in the same way: `Rules.nearest`, read when the rules load.
+- `override_actions(mut, id) -> bool needs Scripts`, package (4025 to 4065), with the charm of 3965 and the confusion of 3996. The checks are in this order: charm, berserk, confusion once per round, feeblemind. Feeblemind adds `NoAction()` and still returns false. Forced actions call `stop` first (3956).
+- `idle(mut, id, busy: bool) needs {files}`, package (3847 to 3884) and `priv play_existence_sound(mut, id) needs {files}` (3886 to 3954). `busy` is whether there is an action after the scripts.
+  The sound is reported with its `speaker`. The place of the listener is the middle of `world.control.viewport`, where C++ puts it (`GameControl.cpp:1756`), until WS-16 has it, and without texts of the game no sound plays from a line.
+- `uses_magic_device(mut, id, item: Item, header: i32) -> bool needs {all}` (9448 to 9526). `header` is -1 or -2 for a weapon, as in `ability_number`. `use_weapon_on` (`attack.blood:437`) calls it before anything else, and a failure ends the blow there, as `UseItem` does at 9893 to 9896: the existing `charge_item`, the wait of the aura for a round, and false. Order: the roll, `ROLL14`, the message, then the damage of `level` dice of 6 without an attacker.
+- Changes of existing functions: `armor_penalty(id, with_feats: bool = true)`, which hiding asks without the feats (`GetArmorSkillPenalty(0)`, from 11423); the new `choose_line(mut, id, first, count) -> u32` of `speech.blood` (`GetVerbalConstant`), taken out of `speak` for the draws of an existence sound; and `skill_of`, which gives a stat below 0 as it is, because `GetSkill` (10447) reads it without a sign and so does not raise it to 0.
+- `delay_party_comments(mut)` (`Game.cpp:2539`) and `priv adjusted_time(actor: Actor, time: u32) -> u32` (11742: half with the effect of haste 0 or 1, double when slowed).
+
+**`services.blood`:** `Effects` gets `apply_spell_at(mut world: World, spell: ResRef, area: AreaId, at: Point, caster: ActorId, level: i32)` (`ApplySpellPoint`). All layers need it: `Effects.Off`, `Equipping` (`item_spells_tests:17`), `Struck` (`fights_tests:11`), `Noted` (`game_tests:14`), `Hastened` (`equipment_tests:618`), `Recorded` (`services_tests:10`), `Undoing`, `Enchanted` and `Womanly` (`stats_tests:139`, `725`, `881`) and `Kept` (`items_tests:438`).
+
+**Fields.** `Rules.modal_states: [ModalRule; 6]` with `ModalRule { spell: ResRef, entering: u32, leaving: u32, failed: u32, aoe: u32, repeats: bool }` from `modal.2da` (`ReadModalStates`, 1634). In PST the texts of stealth move by the character (`PersonalizePSTString`, 6570). `Actor.panic` is never set in C++ either and stays unused.
+
+**Calls from existing code**
+
+| Place | Call |
+|---|---|
+| `rest.blood` `lie_down`, `attack.blood` `reset_state`, `death.blood` `die` | `set_modal(id, .None)` in the place of the direct write. `lie_down` passes `force` false, as `Game.cpp:1919` does |
+| `movement.blood`, `step`, after the check for a step of 0 and before the search for a free way | with the effect `ModalStateCheck`: `set_modal(id, .None)` (`Movable.cpp:420`) |
+| `party.blood`, `consolidate_party`, for each member after his `refresh_effects` (`Game.cpp:322` to `335`) | `set_modal_spell` with the first quick spell if it is a song, and else with nothing |
+| `scripting.blood`, `run_scripts`, after the checks | the counter of boredom goes to 0, only the first script without the AI of the party, then `override_actions`, whose true clears the triggers and ends (`Scriptable.cpp:328` to `345`) |
+| `scripting.blood`, `run_scripts`, at the end | `idle` (`Scriptable.cpp:365`). It also runs after a script that ended |
+
+`idle` needs `{files}`, so `update_scriptable`, `tick_scripts` and `run_scripts` need `{files}, Scripts` from now on. In the tests this reaches `LiveMap.run_frame`, `walk_until_stopped`, `Bump.walk` and `settles`, `walks`, and three tests of `scripting_tests.blood`. The 26 places with `provide { Scripts.Off }` in `movement_tests.blood` get the layer `NoFiles` of `drawn_maps_tests.blood`, which has no files.
+
+**Older tests that change**
+
+- `T599 the start of a panic` (`stat_changes_tests.blood`) also compares each whole line of `[what a panic does]`, with `Struck`, and no longer only whether a number was drawn.
+- `T593 the counter of the combat` (`rest_tests.blood`): the area does not tick before stage 13, so the test calls `update_modal_state` for the member in each tick, and the filter `without_events(["spell "])` is gone. The lines are those of `[counters of the game]`.
+- `T564 services that record` (`services_tests.blood`) also calls `apply_spell_at`.
+- `movement_tests.blood` and four tests of `scripting_tests.blood` provide `NoFiles`, and `script_ticks` gets its files from the caller. Their expectations are the same.
+- No test of the damage left out the panic of the morale, so none of them changes. `T583 ticks of scripts` counts random numbers, so the stand-ins of the tests have a time for their first comment, as each new actor of C++ does (`Actor.cpp:265`).
+- The stand-in `searchers` of the walks (`movement_tests.blood`) stays until the tick of an actor calls `update_modal_state`.
+
+**Vectors.** `[modal states in bg2|how|iwd2|pst]` is T604. It has no feat, no lingering, no area of effect and no light that differs. `[what a panic does]` covers the reaction to the morale. New sections:
+
+| Section | Games | Inputs and what a line has | Scenario |
+|---|---|---|---|
+| `rounds of modal states in <game>` | bg2 (with a group of bg2ee, as only the enhanced editions have `ModalStateCheck`), how, iwd2, pst | lingering songs, each `aoe` with neighbours, `ModalStateCheck`, held and confused, haste and slow, selected or not, the same state twice with and without `force`, the end of an attack; state, spell, rounds, events, draws in each tick that changes something | T693 |
+| `hiding in <game>` | bg2, how, iwd2 | light, armor, disabled button, enemies who see, hear, are blind or deaf, walking, shadowdancer, invisible before | T694 |
+| `magic devices in iwd2` | iwd2 | thieves, bards, useless second classes, wands and scrolls, skills and levels; answer, texts, hit points, draws | T694 |
+| `turning undead in <game>` | bg1, bg2, iwd2 | undead and paladins, good and evil clerics, seen or not, levels at both limits, with and without the spell `panic` | T694 |
+| `panics in <game>` | bg2, how, iwd2 | each mode, attackers of each kind, dead, in panic with and without an action, members | T695 |
+| `forced actions in <game>` | bg2, bg2ee | charms by number, berserk with and without a target, confusion over 3 rounds, feeblemind, the flags of an override; actions with objects, draws | T695 |
+| `idle actors in <game>` | bg2, how, iwd2, pst | members and others, in a fight, in a cutscene, in another area, delays of -1, 0 and a number, under the fog | T695 |
+
+The words and steps of these sections are explained in `blood/e2e/WorldVectorsState.h`, and `speech_tests.blood` has them in Blood. The tests are in `modal_tests.blood`. The numbers in `gemrb/tests/resources/state/orders/*.ids` are made up where the file says so: the engine finds actions by their names, so they only have to agree on both sides. The time of the first comment is random when a creature is made, so the cases set it with `a%comment=100`.
+
+#### Slice 3: learning
+
+**`learning.blood`** (T605, T696, T697)
+
+- `teach_spell(mut, id, name: ResRef, flags: u32, books: Option<u32> = .None, level: Option<u16> = .None) -> u32 needs {all}` (`Actor::LearnSpell`, 6432 to 6503), with `LS_*` and `LSR_*` as constants. It calls the existing `learn_spell`, which is `Spellbook::LearnSpell`. The order is:
+  a spell that is memorized and not cast yet (`LSR_KNOWN`, not with `LS_MEMO`; `HaveSpell`, `Spellbook.cpp:280`, so a spell that is only known is learned again), a missing file, the roll for the intelligence with `LS_STATS` above the normal difficulty and with 15 for the school of a specialist, learning, the message with `LS_LEARN` only if it worked, and the experience of `xpbonus.2da` with `LS_ADDXP` and without `LS_NOXP`, for the whole party.
+- `tell_learned(mut, id, name: ResRef) needs {files}`: the message `GotAbility`, `GotSong` or `GotSpell` by the kind of the spell, with the number of its name in the token `SPECIALABILITYNAME`. `teach_spell` and `use_ability` (`levels.blood:485`, for `FA_` and `FS_`) call it, so that `apply_kit` keeps its signature. For a known song C++ says nothing.
+- `disarm_trap(mut, who, id) needs {all}`, `picks_lock(...) -> bool needs {all}` and `breaks_lock` as it is: after the sound and the trigger `share_experience` with `XP_LOCKPICK`, and for a trap with `XP_DISARM` between the message and the sound. The callers are `container.blood:61`, `67` and `door.blood:213`, `219`, and the tests `container_tests:72`, `door_tests:196` to `849` and `region_tests:55`, `229`, `362`.
+- `share_skill_experience(mut, id, kind: u64) needs {all}`: the experience for a lock or a trap. `Rules` gets `intelligence` from `intmod.2da` and `learning_chance(intelligence: i32) -> i32` (`GetIntelligenceBonus`, `Interface.cpp:3987`).
+- `show_text_dream(mut) needs {all}` (`rest.blood:568`, `Game.cpp:1737` to `1756`): the protagonist learns `GOOD_POWER` from a reputation of 100 on, and else `BAD_POWER` (D934 without a protagonist).
+- `set_feat(mut, id, feat: u32, on: bool)` and `set_feat_value(mut, id, feat: u32, value: i32, applies: bool = true) needs {all}` (10044 to 10074). `Rules` gets `feat_limits: Vec<u8>` from the second column of `featreq.2da`, which is at least 1 for a feat with a stat (1885 to 1887). Both lists have all 96 feats: those behind the last row have the default of the table, as in C++.
+
+**`personal_stats.blood`** (T697, T698)
+
+- `init_buttons(mut, id, class: u32, forced: bool)` (10021 to 10042, D930): the row of `qslots.2da` or of `qslot2.2da`, and else the default row (of IWD2 14, 16 and 28 in the first three, which `iwd2/Start.py:28` sets), into the new field `PersonalStats.buttons: [u8; 12]`, whose first number is 0xff if there is no row yet. `NO_ACTION` is 100. `load_character` fills the other nine from `quick.buttons` and leaves the first one at 0xff, so the next `init_buttons` makes a new row (`CREImporter.cpp:682`). No reader of saved games fills the world yet: WS-14 does it, with the first three as `GAMImporter.cpp:414` has them.
+  The rows are in `Rules.button_rows` and `Rules.default_buttons`.
+  `keep_in_game` calls it before the quick weapons (`SetPersistent`, 5795), `join_party` after it (`Game.cpp:440`), and the reaction to a class (`pcf_class`, 1046), forced except in IWD2.
+- `check_quick_slots(mut, id) needs gemrb.res.Resources`: `check_quick_weapons` with a new name and the items (6020 to 6127). The buttons are walked from the last to the first, with those of IWD2 translated by `button_of` (`IWD2GemrbQslot`, 9173). A weapon button checks its weapon there and again below. `make_items` fills the lists of the quick items up to 5 before the first check, as `PCStatsStruct` has them: 0xffff in the first place and 0 in the others.
+  An empty slot always writes the quick item and reports `EF_ACTION`, a filled one only if the slot or the ability is another one. The third and fourth weapon of those with two go away only if their button is not at its place.
+- `reputation_changed`, part of `react`: `IE_REPUTATION` with another value (908), also in a first refresh, which runs all reactions, a member, and at most ten times `REPUTATION_FALL_CUT_OFF` makes a ranger or a paladin fall (`remove_ranger_hood` and `remove_paladin_hood`, `Actions.cpp:4076` to `4104`), unless `fallen.2da` has 0 for the kit. Then `update_happiness` for everybody (D935).
+- `priv update_happiness(mut, id) needs {all}` (870 to 902), also for `IE_ALIGNMENT` (1445): a member in a game with `HAPPINESS` whose value from `happy.2da` changes. The line is said only with ticks above 0. At -300 he leaves the party, unless he has the effect `IgnoreReputationBreakingPoint` or is the protagonist. `set_reputation` needs no change, as it goes through `change_base`. It has a copy of the party, so a member may leave in the loop.
+
+**Vectors.** `[learning in bg2|how|iwd2|pst]` is T605. New sections:
+
+| Section | Games | Inputs and what a line has | Scenario |
+|---|---|---|---|
+| `learned spells in <game>` | bg2, how, iwd2 | each flag, difficulties, intelligence, specialists, kinds of spells, missing files; answer, book, experience of all, texts, draws | T696 |
+| `class abilities that are told in <game>` | bg2, iwd2 | `GA_`, `FA_`, `FS_`, known and new songs, removing | T696 |
+| `experience for locks and traps in <game>` | bg2, how, iwd2 | locks that open and do not, traps, members and others; order of the events | T696 |
+| `dreams that teach in bg2` | bg2 | reputation 99 and 100, with and without the spells | T696 |
+| `quick slots in <game>` | bg2, how, iwd2, pst | items put into and taken out of quick slots, with and without a change, 2, 3 and 4 weapons, things that are gone after a death; slots, abilities, whether `EF_ACTION` is reported (the events have no number) | T697 |
+| `buttons of classes in <game>` | bg2, how, iwd2, pst | each class with and without a row, forced or not. One process for each case, as C++ keeps the last row (D930) | T697 |
+| `levels of feats in iwd2` | iwd2 | values below 0 and above the limit, with and without a stat | T697 |
+| `happiness in <game>` | bg2 (with a group of bg2ee, as only the enhanced editions have `IgnoreReputationBreakingPoint`), pst, which has no happiness | each step of the reputation and alignment, ticks 0 and 1, the effect, the protagonist | T698 |
+| `the fallen in bg2` | bg2 | rangers, paladins, kits with a row in `fallen.2da`, at the limit and above; kit, flags, effects, texts | T698 |
+| `the fallen who are raised in bg2` | bg2 | a paladin and a ranger with a reputation of 60, fallen already and not: death, resurrection and two refreshes, of which the first runs all reactions to the stats, and then a reputation of 59; stats, flags, effects, texts, draws | T698 |
+
+`[first area with quick slots]` has its test already, T591 in `party_tests.blood`. `in_order` of "kits" is gone since stage 10, and T600 in `levels_tests.blood` compares these lines as they are.
+
+The words and steps are explained in `blood/e2e/WorldVectorsState.h`. `learning_tests.blood` has the steps and the tests of T605, T696, D934 and the feats, `personal_stats_tests.blood` those of T697, T698, D930 and D935. The actor of IWD2 has made-up numbers of slots in all pages of his book, so the lines leave out the pages without a spell. The loop of the feats ends with the 75 rows of `featreq.2da`: behind them C++ reads the default of the table (4) as a stat and as a limit.
+
+**Older tests that change**
+
+- The first sentence of T600 "abilities with a name of their own" changes: the messages `GotSpell` and `GotSong` come before the two spells (`Actor.cpp:560` to `574`). `T603` in IWD2 was made without `SetDefaultActions` of `Start.py`, so the buttons were not translated and `EF_ACTION` came from the quick items (`Actor.cpp:9187`): the test has to undo that. `T587` and `T588` in `door_tests`, `container_tests` and `region_tests` provide `NoFiles` and `Struck` for `pick_door_lock`, `pick_container_lock` and `disarm_trap`, which need the files and the effects now.
+- `use_abilities`, `modify_trap`, `add_experience` and `show_text_dream` are no longer private to their file, as the new tests call them.
+
+#### Slice 4: stance
+
+**`stance.blood`** (T606, T585 with live creatures, T586, T699)
+
+- `update_actor(mut, id, now: u64) needs {files}, Effects` (`UpdateActorState`, 7904 to 8000). `now` is in ms, as for `update_drawing`. Order: `clear_trap` for somebody in a trap; no longer selected if he cannot be a target, but not with `IE_CASTERHOLD`; the time that is left for talking, with `update_circle`; the launch of a projectile (stage 12); then the stance and the sound of steps; at last `update_modal_state` with the time of the game, in every branch.
+  - Without a part in `drawing.parts`: `end_of_stance` if `auto_switch` is set, and else the stance `AWAKE`. Nothing more but the modal state.
+  - The end of the first part is asked with `end_reached`. If `end_of_stance` is true, the first part and the first shadow start again at frame 0. If it is false, `end_reached` stays, so a new number is drawn in each tick.
+  - Not at the end: `play_walk_sound` with the option, in `WALKING`, and without `DF_IN_DIALOG` and `DF_FREEZE_SCRIPTS`.
+- `priv end_of_stance(mut, id) -> bool` (8880 to 8908): `next_stance` of the animation first, without a draw. Then ALWAYS `draw(0, 24)`, also in stances where it does not count. 0 turns the head of an `AWAKE` actor. `READY` without any action becomes `AWAKE`, and the five stances of attacks become `figure.attack_stance`.
+- `set_speed(mut, id) needs {files}` (`Actor.h:718`): `figure.walk_scale = calculate_speed(id)`, in each tick after `update_actor` and before the step (`Map.cpp:526` to `528`). Running is faster only in PST, as only `resdata.ini` has a scale for it (`RESDATA_INI`, `Actor.cpp:5360` to `5412`). In the other games it is another stance at the same speed.
+
+**Tests with live creatures.** `drawn_maps_tests.blood` gets `LiveMap.spawn_file` `run_live_frame(mut live, now: u64) needs {files}, Effects, Scripts` and `file_map(rows, mode)`: `update_scriptable`, `update_actor`, `set_speed`, `advance_actor`, for the actors from top to bottom (`Map.cpp:526` to `540`).
+It does not call `update_drawing`: `TestGameLoop::RunFrame` calls only `Map::UpdateScripts`, and the main loop draws after the scripts (`Interface.cpp:1064`, then `1071`, down to `Map.cpp:1028`). The hashes of `[walks immediate]` and `[walks queued]` prove this order without drawing.
+T586 uses it, and its stand-ins go: `searchers`, the 6 and 9 numbers for loading, and the number for the sound of a step. In T585 there is a second version, with creatures from files, of the tests `DrawnMapCarriesARealActor`, `EveryDrawnSizeHasACreature`, `WalksToItsDestination`, `LeavesNoStaleFootprintWhereItStarted` and `ABumpableCrowdInAChokepointIsBumped`. Drawn maps have no sounds of steps, so these look at the speed, the selection and the modal state. The others keep `run_frame`, whose question is the path and not the creature. The order of the whole tick is stage 13.
+
+**Vectors.** `[stances and sounds in demo|bg2|how|iwd2|pst]` is T606, `[walks immediate]` and `[walks queued]` of `world_ticks.txt` are T586. New sections:
+
+| Section | Games | Inputs and what a line has | Scenario |
+|---|---|---|---|
+| `updates of an actor in <game>` | demo, bg2, iwd2 | 60 ticks for each stance, with and without pictures, a next stance, an action in the queue, traps, held, talking, not to be selected, in a dialog; stance, frame, end, selection, circle, events, draws | T699 |
+| `speeds in <game>` | bg2, iwd2, pst | walking and running, haste, load, for 5 ticks each; speed, place and stance | T699 |
+
+The fields `drawn`, `trap` and `talk`, the word `:Frozen=1` and the steps `updates` and `moves` are explained in `blood/e2e/WorldVectorsState.h`, and `stance_tests.blood` has them. The pictures are in `gemrb/tests/resources/state/looks/`. The clock is the stub of the vectors and goes on by 33 ms with each tick, so the lines have the time that is left for talking.
+
+**Older tests that change**
+
+- `run_frame` draws no number for the sound of a step any more. T585 with stand-ins passes without it.
+- `fight_events_text` gives the volume 0 to a channel without a row in `sndchann.2da`, as `ReadSoundChannelsTable` (`Interface.cpp:972`) sets only the rows that are there. `[stances and sounds in demo]` has `sound FIRE 0`.
+
+#### For all slices
+
+**New header.** `blood/e2e/WorldVectorsState.h`, included in `WorldVectors.h` behind `WorldVectorsCombat.h`, with one function `StateVectors(file)` that `WorldVectors` calls behind `CombatVectors(file)` and before `Joined(file)`. It has the table `kinds` of `CombatVectors` (`WorldVectorsCombat.h:1612`): title, games, function. `KnownState` writes the differences behind `KnownCombat`.
+Files are in a new folder `gemrb/tests/resources/state/`, with a folder in it for each other version of a table, as in `combat/`. The committed sections do not change: after each compile `git diff` of `world.txt` and `known_differences_world.txt` has only new lines at the end. The seed of a case is its number in its group, from 1.
+
+**Traps for the generator**
+
+- C++ keeps tables and rules in `static` variables: `reputationFallCutOff`, `turnPanicLevelMod`, `turnDeathLevelMod`, the numbers of effects, `avPrefix`, `DefaultButtons`, `VCMap`, `csound`. Another version of a table needs a process of its own (`InChild`).
+- A new actor draws a number for `nextComment` (265), and loading its figure draws more. The seed is set after the actor is there.
+- An actor has 0 ticks until `Update` ran. With 0 there is no sound of armor and no line about happiness.
+- `area->GetActorByGlobalID` at 8023 and `GetCurrentArea()` at 11186 need an area. `core->GetGame()->GetCurrentArea()` is not the area of the actor in a drawn map, so `idle` does nothing there, and in Blood `game.current` stays unset for these worlds.
+- The demo has `csound.2da` and `action.ids`, but no `interact.2da`, `happy.2da`, `crelight.2da`, `xpbonus.2da`, sound sets or spell `panic`, and its `action.ids` has no `Berserk`. `fallen.2da` is in no game of the engine. `happy.2da`, `interact.2da`, `crelight.2da`, `wwand.itm` and `wsong.spl` are in `gemrb/tests/resources/world`, `xpbonus.2da` in `tables`.
+- `ForceOverrideAction` stops the program if a name is missing in `action.ids` (3959). The fixture needs `Attack`, `AttackReevaluate`, `Berserk`, `NoAction`, `RandomWalk`, `RunAwayFrom`, `RunAwayFromNoInterrupt` and the one of `gemact.ids` for the Enhanced Editions. In Blood a missing name gives no action.
+- `TryUsingMagicDevice` stops the program with a skill of 0 and reads outside of a list without effects (9494, 9499). These cases go only into the Blood test (D931). So does a huge level, for which C++ overflows (9510 and 9525): the numbers wrap around, and the values of that test are read from C++.
+- `GetMilliseconds` in 7920 is the stub clock of the vectors, not the real one. The field `talk` sets `lastTalkTimeCheckAt` from it.
+- Where a section does not set the option `Subtitles`, lines of `VerbalConstant` give no text in the vectors, while `speak` reports a `Message`. `is_unseen_line` of `fights_tests.blood` takes it out.
+
+**Differences.** D930 to D935, see `proposal.md`. Each that a run can show gets a section in `known_differences_world.txt` (T625): D930, D933 with an actor who hides in another area than the one on the screen, and D935. D931, D932, D934 and the rest of D933 end the program in C++, so they have a Blood test only.
+
+**What is not tested, and why:** the texts of the log; the exact place of the listener, which is WS-16; `play_war_cry` in a script, which is WS-13; the texts of PST for each character beyond two of them, as it is one table.
+
+**What stays a shortcut**
+
+- Stage 12: the launch of `attack_projectile`, `UseItem` and `UseItemPoint` with a magic device, overlays, sanctuary.
+- WS-12: `set_modal` ends no permanent changes of the spell that the effect of the state made (`RemoveAllEffects`), as no effect needs it yet.
+- Stage 13: who calls `update_actor` and `set_speed` in the tick of an area.
+- WS-13: the action of a banter with a dialog, scripts that call `set_modal`, `play_war_cry` and `turn_undead`.
+- WS-15: `CommandActor`, the row of buttons on the screen, `SetSoundFolder`.
+- WS-16: hit points over a head, the place of the listener, the length of sounds, the sound of a line in `dialog.tlk`, `Subtitles`, and `DS_QUEUE`: C++ lets a line wait for the one before, and here all are reported at once with their `speaker`.
+
+**Forty rules for wrong versions.** At most 40 at the end, chosen from rules that a player notices or that change a draw:
+
+1. `speak` renumbers the first line. 2. The search in a sound set is from the last line down. 3. The draw in a sound set is from 0 to the found line. 4. Dying is said by the silenced. 5. The column of a sound table is drawn also for `*`. 6. A missing row draws nothing. 7. `anisndex.2da` wins over the prefix.
+8. A swing count of -2 repeats the common sound. 9. The slot of `interact.2da` draws no line. 10. A target answers only without a slot. 11. The armor is silent in a fight. 12. `face` in the same direction is silent. 13. The code `4` has 8 sounds.
+14. The same state twice turns it off for a selected actor without `force`. 15. A lingering song has 2 rounds. 16. The lingering spell comes before the check for held actors. 17. `last_applied` stays for a held actor. 18. Haste halves the round. 19. `detect` in each tick only in the third edition. 20. A failed check ends the state. 21. The first round tells it, the others only with `repeats`.
+22. A roll of 1 cannot hide. 23. Being seen does not end the try. 24. Moving is needed for the check of noise. 25. A target of `turn_undead` out of sight draws nothing. 26. `turn_undead` kills at the limit and not above it. 27. A magic device needs `level + 20`. 28. Its damage has `level` dice.
+29. A panic without an attacker is a random walk. 30. A second panic does nothing. 31. Confusion forces an action once per round. 32. Feeblemind goes on with the scripts. 33. A busy member does not turn the head.
+34. A specialist gets 15 and others lose 15. 35. No message if nothing was learned. 36. A lock gives experience once. 37. An empty quick slot is written always, a filled one only after a change. 38. A paladin falls at the limit itself. 39. At -300 the protagonist stays. 40. `end_of_stance` draws in every stance without a next one.
 
 ### Stage 9
 

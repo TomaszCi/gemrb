@@ -1,0 +1,593 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+/// Modal states such as songs and stealth, hiding, turning undead, panic, and what actors do when nobody orders them.
+namespace gemrb.world
+
+const FT_CASTING: u32 = 64
+
+// verbal constants
+const PANIC_SOUND: u64 = 1
+const HIDING_SOUND: u64 = 70
+
+/// trigger_turnedby
+const TURNED: u16 = 0x8
+
+/// VOODOO_EXISTENCE_DELAY_DEFAULT
+const EXISTENCE_DELAY: u32 = 300
+
+/// ref_lightness: the light that changes nothing for somebody who hides.
+const USUAL_LIGHT: i32 = 43
+
+/// The kit of the shadowdancers, without the bit for all kits.
+const SHADOWDANCER: u32 = 0x21
+
+/// AttackReevaluate, the same in all games.
+const REEVALUATED_ATTACK: u16 = 134
+
+/// More dice than that give their average.
+const MOST_DICE: i32 = 100
+
+// texts (ieStrRef::ROLL* and MD_*)
+const NOT_HEARD_ROLL: u32 = 112
+const DEVICE_FAILED: u32 = 24197
+const DEVICE_WORKS: u32 = 24198
+const NOT_SEEN_ROLL: u32 = 28379
+const HEARD_ROLL: u32 = 39297
+const SEEN_ROLL: u32 = 39298
+const HIDDEN_ROLL: u32 = 39299
+const HIDING_FAILED_ROLL: u32 = 39300
+const DEVICE_ROLL: u32 = 39304
+
+// messages
+
+/// DisplayStringName and DisplayConstantStringName in white.
+priv fn World.tell_with_name(mut world: World, id: ActorId, move text: MessageText) {
+    world.report(.Message(Message { text, color: world.rules.colors.get("WHITE"), speaker: .Some(.Actor(id)) }))
+}
+
+/// One of the texts of a modal state. In PST each character has his own for stealth, which come behind the first one (PersonalizePSTString).
+priv fn World.tell_modal(mut world: World, id: ActorId, text: u32) {
+    if world.control.feedback & FT_MISC == 0 || text == NO_TEXT { return }
+    let .Some(actor) = world.actor(id) else { return }
+    let own = text
+    if actor.modal.kind == .Stealth && world.rules.has(gemrb.ie.GFFlags.PST_STATE_FLAGS) {
+        let offsets: Vec<u32> = [0, 7, 5, 6, 4, 3, 2, 1]
+        own += offsets.get_cloned(actor.stat(gemrb.ie.IE_SPECIFIC).wrapping_sub(2).to_u64()) ?? 8
+    }
+    world.tell_with_name(id, .Reference(own))
+}
+
+// states
+
+priv fn Rules.modal_rule(rules: Rules, state: Modal) -> ModalRule {
+    rules.modal_states[match state { .None => 0u64, .BattleSong => 1, .DetectTraps => 2, .Stealth => 3, .TurnUndead => 4, .ShamanDance => 5 }]
+}
+
+/// SetModal. With `force`, the state stays on if it is the one that the actor already has.
+// shortcut: the permanent changes of the spell with the effect stay (RemoveAllEffects), until WS-12 has effects that need it
+pub fn World.set_modal(mut world: World, id: ActorId, state: Modal, force: bool = true) {
+    let .Some(actor) = world.actor(id) else { return }
+    let old = actor.modal
+    let is_selected = actor.motion.selected == 1
+    let lingers = old.kind == .BattleSong && state != .BattleSong && actor.has_feat(gemrb.ie.Feat.LingeringSong.to_u32())
+    let ending: Option<u32> = if old.kind != state && state == .None { world.rules.opcode("ModalStateCheck") } else { .None }
+    let _ = world.modify_actor(id) { mut a =>
+        if old.kind != state { a.modal.first = true }
+        if ending is .Some(opcode) && a.effects.find_opcode(opcode) is .Some(i) {
+            let source = a.effects.effects[i].effect.source_name
+            a.effects.remove_source(source)
+        }
+        if lingers {
+            a.modal.lingering_spell = old.spell
+            a.modal.lingering_rounds = 2
+        }
+    }
+    if is_selected {
+        if old.kind != .None { world.tell_modal(id, world.rules.modal_rule(old.kind).leaving) }
+        if old.kind != state || state != .None { world.report(.Refresh(EF_ACTION)) }
+    }
+    let new = if is_selected && !force && old.kind == state { Modal.None } else { state }
+    let _ = world.modify_actor(id) { mut a => a.modal.kind = new }
+}
+
+/// SetModalSpell. An empty spell stands for the one of the state.
+pub fn World.set_modal_spell(mut world: World, id: ActorId, state: Modal, spell: gemrb.strings.ResRef) {
+    let usual = world.rules.modal_rule(state).spell
+    let _ = world.modify_actor(id) { mut a =>
+        a.modal.spell = if !spell.is_empty() { spell } else if state == .BattleSong && !a.bard_song.is_empty() { a.bard_song } else { usual }
+    }
+}
+
+/// GetAdjustedTime: time runs faster for somebody with haste, but not with the kind that only walks faster.
+priv fn World.adjusted_time(world: World, actor: Actor, time: u32) -> u32 {
+    if world.rules.opcode("State:Hasted") is .Some(haste) {
+        if actor.effects.find_parameter2(haste, 0).is_some() || actor.effects.find_parameter2(haste, 1).is_some() { return time / 2 }
+    }
+    if world.rules.opcode("State:Slowed") is .Some(slowness) { if actor.effects.find_opcode(slowness).is_some() { return time * 2 } }
+    time
+}
+
+/// UpdateModalState, once per tick.
+pub fn World.update_modal_state(mut world: World, id: ActorId, time: u32) needs { std.Log, gemrb.res.Resources, Effects } {
+    let .Some(actor) = world.actor(id) else { return }
+    let last = actor.modal.last_applied
+    if last == time { return }
+    // C++ divides by zero without the table of times
+    let part = time.wrapping_sub(last) % std.num.max(world.adjusted_time(actor, world.rules.time.attack_round_size), 1)
+    if actor.party_slot != 0 && world.rules.has(gemrb.ie.GFFlags.AUTOSEARCH_HIDDEN) && (world.rules.has(gemrb.ie.GFFlags.RULES_3ED) || part % TICKS_PER_SECOND == 0) {
+        Effects.apply_spell(mut world, gemrb.strings.ResRef.new("detect"), id, id, 0)
+    }
+    world.leave_attack(id, time)
+
+    let .Some(now) = world.actor(id) else { return }
+    if part != 0 { return }
+    let state = now.stat(gemrb.ie.IE_STATE_ID)
+    if now.modal.lingering_rounds != 0 && !now.modal.lingering_spell.is_empty() {
+        let lingering = now.modal.lingering_spell
+        let _ = world.modify_actor(id) { mut a => a.modal.lingering_rounds -= 1 }
+        world.apply_modal(id, lingering)
+    }
+    let .Some(able) = world.actor(id) else { return }
+    if able.modal.kind == .None || world.is_immobile(able) { return }
+    let disabled = gemrb.ie.STATE_CONFUSED | gemrb.ie.STATE_DEAD | gemrb.ie.STATE_HELPLESS | gemrb.ie.STATE_PANIC | gemrb.ie.STATE_BERSERK | gemrb.ie.STATE_SLEEP
+    if state & disabled != 0 { return }
+
+    let (spell, rule) = (able.modal.spell, world.rules.modal_rule(able.modal.kind))
+    let _ = world.modify_actor(id) { mut a =>
+        a.modal.last_applied = time
+        if spell.is_empty() { a.modal.spell = gemrb.strings.ResRef.new("*") }
+    }
+    if !spell.is_empty() && !is_star(spell) {
+        if world.modal_check(id) {
+            world.apply_modal(id, spell)
+            let tells = false
+            let _ = world.modify_actor(id) { mut a =>
+                tells = (rule.repeats || a.modal.first) && a.is_with_party()
+                a.modal.first = false
+            }
+            if tells { world.tell_modal(id, rule.entering) }
+        } else {
+            if world.actor(id) is .Some(failed) { if failed.is_with_party() { world.tell_modal(id, rule.failed) } }
+            let _ = world.modify_actor(id) { mut a => a.modal.kind = .None }
+        }
+    }
+    world.delay_party_comments()
+}
+
+/// The part of UpdateModalState for somebody who attacked before the last tick.
+priv fn World.leave_attack(mut world: World, id: ActorId, time: u32) needs { std.Log, gemrb.res.Resources } {
+    let .Some(actor) = world.actor(id) else { return }
+    let last = actor.timers.last_attack
+    if actor.core.last.target == 0 || last == 0 || last >= time.wrapping_sub(1) { return }
+    let is_lost = true
+    if world.actor(ActorId { id: actor.core.last.target }) is .Some(target) {
+        is_lost = target.core.area != actor.core.area || target.stat(gemrb.ie.IE_STATE_ID) & gemrb.ie.STATE_DEAD != 0 || target.is_underground()
+    }
+    if is_lost { world.stop_attack(id) }
+    let _ = world.modify_actor(id) { mut a => a.timers.last_attack = 0 }
+}
+
+/// ApplyModal: the area is that of the state of now, also for a song that lingers.
+priv fn World.apply_modal(mut world: World, id: ActorId, spell: gemrb.strings.ResRef) needs { Effects } {
+    let .Some(actor) = world.actor(id) else { return }
+    let (area, place) = (actor.core.area, actor.core.position)
+    match world.rules.modal_rule(actor.modal.kind).aoe {
+        1 => { if area is .Some(home) { Effects.apply_spell_at(mut world, spell, home, place, id, 0) } }
+        2 => {
+            let .Some(home) = area else { return }
+            for other in world.actors_near(home, place, GA_NO_LOS | GA_NO_DEAD | GA_NO_UNSCHEDULED, world.visual_range(.Actor(id)) / 2) {
+                Effects.apply_spell(mut world, spell, other, id, 0)
+            }
+        }
+        _ => Effects.apply_spell(mut world, spell, id, id, 0),
+    }
+}
+
+/// ModalSpellSkillCheck. C++ asks for `<= 0` without a sign, so a skill below 0 is enough.
+priv fn World.modal_check(mut world: World, id: ActorId) -> bool needs { std.Log, gemrb.res.Resources, Effects } {
+    let .Some(actor) = world.actor(id) else { return false }
+    match actor.modal.kind {
+        .None => false,
+        .BattleSong => {
+            if world.class_level(actor, IS_BARD) == 0 { return false }
+            if !world.is_silenced(actor) { return true }
+            world.tell_with_name(id, .Constant(gemrb.ie.HCStrings.BardSongSilenced))
+            false
+        }
+        .DetectTraps => actor.stat(gemrb.ie.IE_TRAPS) != 0,
+        .Stealth => world.try_to_hide(id),
+        .TurnUndead => actor.stat(gemrb.ie.IE_TURNUNDEADLEVEL) != 0,
+        .ShamanDance => true,
+    }
+}
+
+/// ResetPartyCommentTimes
+pub fn World.delay_party_comments(mut world: World) { for id in world.game.party.clone() { world.delay_comment(id) } }
+
+// hiding
+
+/// TryToHide
+pub fn World.try_to_hide(mut world: World, id: ActorId) -> bool needs { std.Log, gemrb.res.Resources, Effects } {
+    let .Some(actor) = world.actor(id) else { return false }
+    let is_iwd2 = world.rules.has(gemrb.ie.GFFlags.RULES_3ED)
+    // the button of ACT_STEALTH
+    if actor.stat(gemrb.ie.IE_DISABLEDBUTTON) & 1 != 0 {
+        world.hide_failed(id)
+        return false
+    }
+    let was_hidden = world.is_invisible(actor)
+    if is_iwd2 && was_hidden { return world.stay_hidden(id) }
+
+    let roll = to_bits(world.lucky_roll(id, 1, if is_iwd2 { 20 } else { 100 }, world.hiding_penalty(id)))
+    if !is_iwd2 && roll == 1 {
+        world.hide_failed(id)
+        return false
+    }
+    let .Some(hider) = world.actor(id) else { return false }
+    let skill = hider.stat(gemrb.ie.IE_STEALTH)
+    if world.rules.has(gemrb.ie.GFFlags.HAS_HIDE_IN_SHADOWS) { skill = skill.wrapping_add(hider.stat(gemrb.ie.IE_HIDEINSHADOWS)) / 2 }
+    let is_shadowdancer = world.class_level(hider, IS_THIEF) != 0 && base_of(hider, gemrb.ie.IE_KIT.to_u64()) & ~KIT_BASE == SHADOWDANCER
+    let light = if hider.core.area is .Some(area) { signed_of(world.light_level(area, hider.core.position)) } else { 0 }
+    let race = world.race_name(hider)
+    // as in C++, he goes on all the same
+    if world.is_watched(id) && !is_shadowdancer { world.hide_failed(id, 1) }
+
+    let chance = to_bits(100 - (light - USUAL_LIGHT) * 100 / (100 - USUAL_LIGHT) / 2).wrapping_mul(skill) / 100
+    if is_iwd2 {
+        let factor = if world.tables.load("crelight", true) is .Some(table) { table.int_named(race, "LIGHTMOD") } else { 0 }
+        chance = skill.wrapping_sub(to_bits(light.wrapping_mul(factor)).wrapping_mul(skill) / 10000).wrapping_add(10)
+        skill = chance
+        roll = roll.wrapping_add(1)
+    }
+    if roll > chance {
+        world.hide_failed(id, 0, signed_of(skill), signed_of(roll))
+        return false
+    }
+    if !was_hidden { let _ = world.speak(id, HIDING_SOUND, 1) }
+    if is_iwd2 { world.tell_roll(id, HIDDEN_ROLL, [signed_of(skill), signed_of(roll), world.dexterity_bonus(id)]) }
+    true
+}
+
+/// GetArmorSkillPenalty(0): also for those who have learned to wear it.
+priv fn World.hiding_penalty(world: World, id: ActorId) -> i32 needs { gemrb.res.Resources } {
+    let (armor, shield) = world.armor_penalty(id, false)
+    -(armor + shield)
+}
+
+priv fn World.dexterity_bonus(world: World, id: ActorId) -> i32 { if world.actor(id) is .Some(actor) { half_bonus(actor.stat(gemrb.ie.IE_DEX)) } else { 0 } }
+
+/// HideFailed. `reason`: 0 is the roll, 1 somebody who sees him, 2 somebody who hears him, and -1 tells nothing.
+priv fn World.hide_failed(mut world: World, id: ActorId, reason: i32 = -1, skill: i32 = 0, roll: i32 = 0, difficulty: i32 = 0) needs { Effects } {
+    world.cause(id, id, "DisableButton", 0, 0, 0, world.rules.time.round_seconds)
+    if !world.rules.has(gemrb.ie.GFFlags.RULES_3ED) { return }
+    match reason {
+        0 => world.tell_roll(id, HIDING_FAILED_ROLL, [skill, roll, world.dexterity_bonus(id)]),
+        1 => world.tell_roll(id, SEEN_ROLL, [skill, difficulty, roll]),
+        2 => world.tell_roll(id, HEARD_ROLL, [skill, difficulty, roll]),
+        _ => {}
+    }
+}
+
+/// TryToHideIWD2: whether somebody who is hidden stays so. Those who are near look first, and then they listen if he moves.
+priv fn World.stay_hidden(mut world: World, id: ActorId) -> bool needs { gemrb.res.Resources, Effects } {
+    let .Some(actor) = world.actor(id) else { return false }
+    let allegiance = actor.safe_stat(gemrb.ie.IE_EA)
+    let flags = GA_NO_DEAD | GA_NO_NEUTRAL | GA_NO_SELF | GA_NO_UNSCHEDULED
+    if allegiance >= signed_of(gemrb.ie.EA_EVILCUTOFF) { flags |= GA_NO_ENEMY } else if allegiance <= signed_of(gemrb.ie.EA_GOODCUTOFF) { flags |= GA_NO_ALLY }
+    let (place, moves) = (actor.core.position, actor.is_in_move())
+    let (hiding, silence) = (world.skill_of(actor, gemrb.ie.IE_HIDEINSHADOWS), world.skill_of(actor, gemrb.ie.IE_STEALTH))
+    let others = if actor.core.area is .Some(area) { world.actors_near(area, place, flags, world.visual_range(.Actor(id)) / 2, .Some(id)) } else { [] }
+    let roll = world.lucky_roll(id, 1, 20, world.hiding_penalty(id))
+    for listens in [false, true] {
+        if listens && !moves { break }
+        let skill = if listens { silence } else { hiding }
+        for other in others {
+            let .Some(guard) = world.actor(other) else { continue }
+            let state = guard.stat(gemrb.ie.IE_STATE_ID)
+            let notices = if listens { !guard.has_spell_state(gemrb.ie.SS_DEAF) && state & gemrb.ie.STATE_CANTLISTEN == 0 } else {
+                state & gemrb.ie.STATE_CANTSEE == 0 && is_within_feet(guard.core.position, place, (world.visual_range(.Actor(other)) / 2).to_i32())
+            }
+            if !notices { continue }
+            let difficulty = signed_of(guard.stat(gemrb.ie.IE_CLASSLEVELSUM).wrapping_add(guard.stat(gemrb.ie.IE_SEARCH))).wrapping_add(half_bonus(guard.stat(gemrb.ie.IE_WIS)))
+            // without a sign, as in C++
+            if to_bits(skill) < to_bits(roll.wrapping_add(difficulty)) {
+                world.hide_failed(id, if listens { 2 } else { 1 }, skill, roll, difficulty)
+                return false
+            }
+            world.tell_roll(id, if listens { NOT_HEARD_ROLL } else { NOT_SEEN_ROLL }, [skill, difficulty, roll])
+        }
+    }
+    true
+}
+
+/// SeeAnyOne(true, true), the only way that C++ calls it: an enemy sees the actor.
+priv fn World.is_watched(world: World, id: ActorId) -> bool {
+    let .Some(actor) = world.actor(id) else { return false }
+    let .Some(area) = actor.core.area else { return false }
+    let allegiance = actor.safe_stat(gemrb.ie.IE_EA)
+    let friends = if allegiance >= signed_of(gemrb.ie.EA_EVILCUTOFF) { GA_NO_ENEMY } else if allegiance <= signed_of(gemrb.ie.EA_GOODCUTOFF) { GA_NO_ALLY } else {
+        // neutral ones have no enemies
+        return false
+    }
+    let place = actor.core.position
+    let flags = GA_NO_DEAD | GA_NO_UNSCHEDULED | GA_NO_SELF | GA_NO_NEUTRAL | friends
+    world.actors_near(area, place, flags, world.visual_range(.Game) / 2, .Some(id)).any { other =>
+        if world.actor(other) is .Some(guard) { is_within_feet(guard.core.position, place, (world.visual_range(.Actor(other)) / 2).to_i32()) } else { false }
+    }
+}
+
+// turning undead
+
+/// CanSee with the range and GA_NO_DEAD.
+priv fn World.can_see_actor(world: World, viewer: ScriptableRef, id: ActorId) -> bool {
+    let .Some(core) = world.core(viewer) else { return false }
+    let .Some(actor) = world.actor(id) else { return false }
+    let .Some(home) = actor.core.area else { return false }
+    let .Some(area) = world.area(home) else { return false }
+    let asking: Option<ActorId> = if viewer is .Actor(who) { .Some(who) } else { .None }
+    if core.area != .Some(home) || !world.is_target(actor, GA_NO_DEAD, asking) { return false }
+    if !is_within_feet(actor.core.position, core.position, world.visual_range(viewer).to_i32()) { return false }
+    // things see through walls, but not in IWD2
+    (asking.is_none() && !world.rules.has(gemrb.ie.GFFlags.RULES_3ED)) || area.terrain.can_see(actor.core.position, core.position)
+}
+
+/// Turn: a cleric or a paladin of this level turns the actor.
+pub fn World.turn_undead(mut world: World, id: ActorId, cleric: ScriptableRef, level: u32) needs { std.Log, gemrb.res.Resources, Effects, GuiRules } {
+    if level == 0 || !world.can_see_actor(cleric, id) { return }
+    let .Some(actor) = world.actor(id) else { return }
+    let evil: Option<ActorId> = if cleric is .Actor(who) && world.matches_ids(who, 8, gemrb.ie.AL_EVIL) { .Some(who) } else { .None }
+    let (own_level, is_undead, paladin_level) = (world.xp_level(actor, true), actor.stat(gemrb.ie.IE_GENERAL) == gemrb.ie.GEN_UNDEAD, world.class_level(actor, IS_PALADIN))
+    let power = level.wrapping_add(to_bits(world.draw(0, 3)))
+    let .Some(source) = world.core(cleric) else { return }
+    let turned = TriggerEntry { id: TURNED, parameter1: source.id }
+    let deadly = to_bits(world.tables.misc_rule("TURN_DEATH_LVL_MOD"))
+    if !is_undead {
+        let .Some(who) = evil else { return }
+        if paladin_level == 0 { return }
+        world.add_trigger(.Actor(id), turned)
+        if power < paladin_level.wrapping_add(deadly) { return }
+        if gemrb.res.Resources.has("panic", gemrb.res.ResType.Spl.format(), false) {
+            Effects.apply_spell(mut world, gemrb.strings.ResRef.new("panic"), id, who, signed_of(paladin_level))
+        } else { world.panic(id, .Some(cleric), .RunAway) }
+        return
+    }
+
+    world.add_trigger(.Actor(id), turned)
+    if power >= own_level.wrapping_add(deadly) {
+        if evil is .Some(who) {
+            // Heart of Winter only has ControlUndead, which C++ does not look for
+            for name in ["ControlCreature", "ControlUndead2"] {
+                let .Some(opcode) = world.rules.opcode(name) else { continue }
+                let effect = gemrb.formats.Effect {
+                    opcode, parameter1: gemrb.ie.GEN_UNDEAD, parameter2: 3, timing: 0, duration: world.rules.time.round_seconds * 10, target: PRESET_TARGET,
+                }
+                Effects.apply(mut world, EffectList { effects: [LiveEffect { effect, caster: who.id }] }, id, .Some(cleric), gemrb.geom.Point.new(-1, -1))
+                return
+            }
+        }
+        world.die(id, .Some(cleric))
+    } else if power >= own_level.wrapping_add(to_bits(world.tables.misc_rule("TURN_PANIC_LVL_MOD"))) { world.panic(id, .Some(cleric), .RunAway) }
+}
+
+// panic and forced actions
+
+/// GenerateAction for an action with at most one number and one object, by its name in small letters. None if the game does not have it.
+priv fn World.named_action(world: World, name: str, number: i32 = 0, object: Option<ObjectSelector> = .None) -> Option<Action> {
+    let .Some(id) = world.rules.action_names.get_cloned(name) else {
+        return .None
+    }
+    // the first object is for ActionOverride
+    .Some(Action { id, int0: number, objects: [.None, object.clone(), .None] })
+}
+
+/// Panic
+pub fn World.panic(mut world: World, id: ActorId, attacker: Option<ScriptableRef>, mode: PanicMode, tells: bool = false) needs {
+    std.Log, gemrb.res.Resources, Effects, GuiRules
+} {
+    let .Some(actor) = world.actor(id) else { return }
+    let state = actor.stat(gemrb.ie.IE_STATE_ID)
+    if state & gemrb.ie.STATE_DEAD != 0 || actor.core.flags & IF_REALLYDIED != 0 { return }
+    if state & gemrb.ie.STATE_PANIC != 0 {
+        let .Some(running) = actor.core.current.action else { return }
+        // the actions of a panic, by the numbers of C++
+        if running.id == 184 || running.id == 85 || running.id == 124 || running.id == 29 { return }
+    }
+    if actor.party_slot != 0 { let _ = world.select_actor(id, false, SELECT_NORMAL) }
+    if tells {
+        let more: u32 = match mode { .None => 0, .Berserk => 1, .RunAway => 2, .RandomWalk => 3 }
+        world.tell_with_name(id, .Constant(gemrb.ie.HCStrings.MoraleBerserk + more - 1))
+    }
+    let count = world.tables.vb_data("SPECIAL_COUNT")
+    let _ = world.speak(id, PANIC_SOUND, count)
+
+    let action: Option<Action> = .None
+    match mode {
+        .None => return,
+        .Berserk => {
+            action = world.named_action("berserk")
+            let _ = world.modify_actor(id) { mut a => a.base[gemrb.ie.IE_CHECKFORBERSERK.to_u64()] = 3 }
+        }
+        .RunAway | .RandomWalk => {
+            if mode == .RunAway && attacker is .Some(.Actor(enemy)) {
+                let who = ObjectSelector {}
+                who.fields[0] = -1
+                who.fields[1] = signed_of(enemy.id)
+                // the scripts of trolls in the Icewind Dales do not work with one that nothing interrupts
+                let name = if world.rules.has(gemrb.ie.GFFlags.IWD_MAP_DIMENSIONS) { "runawayfrom" } else { "runawayfromnointerrupt" }
+                action = world.named_action(name, 300, .Some(who))
+                if action is .Some(run) { action = .Some(Action { point: gemrb.geom.Point.new(-1, -1), ..run.clone() }) }
+            } else { action = world.named_action("randomwalk") }
+            world.change_base_bits(id, gemrb.ie.IE_STATE_ID, gemrb.ie.STATE_PANIC, true)
+        }
+    }
+    if action is .Some(next) {
+        world.release_action(.Actor(id))
+        world.add_action_in_front(.Actor(id), next.clone())
+    }
+}
+
+/// ForceOverrideAction: nothing else counts any more.
+priv fn World.force_action(mut world: World, id: ActorId, action: Option<Action>) needs { Scripts } {
+    world.stop(.Actor(id))
+    if action is .Some(next) { world.add_action(.Actor(id), next.clone()) }
+}
+
+/// OverrideActions: true if the actor does something else than his scripts want.
+fn World.override_actions(mut world: World, id: ActorId) -> bool needs { Scripts } {
+    if world.game.state_override_flag != 0 && world.game.state_override_time != 0 { return false }
+    if world.is_dire_charmed(id) {
+        let enemies = ObjectSelector {}
+        enemies.fields[0] = signed_of(gemrb.ie.EA_GOODCUTOFF)
+        world.force_action(id, world.named_action("attackreevaluate", 10, .Some(enemies)))
+        return true
+    }
+
+    let .Some(actor) = world.actor(id) else { return false }
+    let state = actor.stat(gemrb.ie.IE_STATE_ID)
+    let (time, last_check) = (world.game.time, actor.timers.last_override_check)
+    let has_waited = time.wrapping_sub(last_check) > world.adjusted_time(actor, world.rules.time.attack_round_size)
+    if state & gemrb.ie.STATE_BERSERK != 0 {
+        let is_idle = actor.stat(gemrb.ie.IE_CHECKFORBERSERK) != 0 && actor.core.last.target == 0
+        let _ = world.modify_actor(id) { mut a =>
+            let left = a.base[gemrb.ie.IE_CHECKFORBERSERK.to_u64()]
+            a.base[gemrb.ie.IE_CHECKFORBERSERK.to_u64()] = left.saturating_sub(1)
+        }
+        if is_idle {
+            world.force_action(id, world.named_action("berserk"))
+            return true
+        }
+    }
+    if has_waited && state & gemrb.ie.STATE_CONFUSED != 0 {
+        let action = match world.draw(1, 3) {
+            1 => world.named_action("attack", 0, .Some(ObjectSelector {})),
+            2 => if world.rules.has(gemrb.ie.GFFlags.HAS_EE_EFFECTS) {
+                let nearest = ObjectSelector {}
+                nearest.filters[0] = world.rules.nearest
+                world.named_action("runawayfromnointerruptnoleavearea", 99999999, .Some(nearest))
+            } else { world.named_action("randomwalk") },
+            _ => world.named_action("noaction"),
+        }
+        world.force_action(id, action)
+        let _ = world.modify_actor(id) { mut a => a.timers.last_override_check = time }
+        return true
+    }
+    // the scripts run all the same
+    if state & gemrb.ie.STATE_FEEBLE != 0 { world.force_action(id, world.named_action("noaction")) }
+    false
+}
+
+/// CheckCharmOverride: somebody under the charm of an enemy that makes him fight, and who does not do it yet.
+priv fn World.is_dire_charmed(world: World, id: ActorId) -> bool {
+    let .Some(actor) = world.actor(id) else { return false }
+    if actor.stat(gemrb.ie.IE_STATE_ID) & gemrb.ie.STATE_CHARMED == 0 || base_of(actor, gemrb.ie.IE_EA.to_u64()) > gemrb.ie.EA_GOODCUTOFF { return false }
+    if actor.stat(gemrb.ie.IE_EA) != gemrb.ie.EA_CHARMEDPC { return false }
+    if actor.core.current.action is .Some(running) { if running.id == REEVALUATED_ATTACK { return false } }
+    let .Some(opcode) = world.rules.opcode("State:Charmed") else { return false }
+    let .Some(i) = actor.effects.find_opcode(opcode) else { return false }
+    let kind = actor.effects.effects[i].effect.parameter2
+    kind == 2 || kind == 3 || kind == 5 || kind == 1002 || kind == 1003 || kind == 1005
+}
+
+// nothing to do
+
+/// IdleActions. `busy`: he has an action after his scripts ran.
+fn World.idle(mut world: World, id: ActorId, busy: bool) needs { std.Log, gemrb.res.Resources } {
+    let .Some(actor) = world.actor(id) else { return }
+    if actor.core.area.is_none() { return }
+    if world.game.combat_counter != 0 {
+        world.delay_comment(id)
+        return
+    }
+    if actor.core.area != world.game.current { return }
+    if world.is_in_cutscene() {
+        world.delay_comment(id)
+        return
+    }
+    if actor.party_slot == 0 {
+        world.play_existence_sound(id)
+        return
+    }
+    if busy || actor.is_in_move() || world.is_immobile(actor) { return }
+    let stance = actor.motion.stance
+    if world.draw(0, 24) == 0 && stance == AWAKE { world.set_stance(id, TURNING_HEAD) }
+}
+
+/// PlayExistenceSounds: creatures that nobody can take along are heard from time to time.
+// shortcut: the listener is in the middle of the view, and a line of the game has no sound, until WS-16 knows both
+priv fn World.play_existence_sound(mut world: World, id: ActorId) needs { std.Log, gemrb.res.Resources } {
+    let .Some(actor) = world.actor(id) else { return }
+    if actor.is_kept() { return }
+    let time = world.game.time
+    let next = actor.timers.next_comment
+    // C++ divides by a time of 0 (D932)
+    if next == 0 || time / next > 1 {
+        next = next.wrapping_add(time)
+        let _ = world.modify_actor(id) { mut a => a.timers.next_comment = next }
+    }
+    if next >= time { return }
+
+    let .Some(silent) = world.actor(id) else { return }
+    let delay = silent.stat(gemrb.ie.IE_EXISTANCEDELAY)
+    if delay == std.u32.MAX { return }
+    if delay == 0 { delay = EXISTENCE_DELAY }
+    let place = silent.core.position
+    let view = world.control.viewport
+    let listener = gemrb.geom.Point.new(view.x + view.w / 2, view.y + view.h / 2)
+    if !world.is_immobile(silent) && is_within_feet(place, listener, world.hearing_distance(id)) {
+        let sees = if silent.core.area is .Some(home) && world.area(home) is .Some(area) { area.is_visible(place) } else { false }
+        let sound: Option<gemrb.strings.ResRef> = .None
+        if world.rules.has(gemrb.ie.GFFlags.RESDATA_INI) { sound = world.creature_sound(id, FIDGET_SOUND) } else if world.rules.has(gemrb.ie.GFFlags.SOUNDS_INI) {
+            // only from the fog, where they give enemies away
+            if !sees { sound = world.creature_sound(id, FIDGET_SOUND) }
+        } else { let _ = world.choose_line(id, FIDGET_SOUND, 5) }
+        if sound is .Some(name) {
+            if !name.is_empty() { world.report(.Sound(Sound { name, preset: .SpatialVoice, channel: "CHARACT0", place: .Some(place), speaker: .Some(id) })) }
+        }
+    }
+    let wait = world.rng.between((delay / 4).to_i64(), (delay.wrapping_mul(7) / 4).to_i64()) ?? 0
+    let _ = world.modify_actor(id) { mut a => a.timers.next_comment = time.wrapping_add(wait.to_u32()) }
+}
+
+// magic devices
+
+/// RequiresUMD: thieves and bards need the skill in IWD2 if one of their classes cannot use the thing.
+priv fn World.needs_device_skill(world: World, actor: Actor, item: gemrb.formats.Item) -> bool {
+    if !world.rules.has(gemrb.ie.GFFlags.RULES_3ED) || (item.kind != WAND_KIND && item.kind != SCROLL_KIND) { return false }
+    if world.class_level(actor, IS_THIEF) == 0 && world.class_level(actor, IS_BARD) == 0 { return false }
+    let left = base_of(actor, gemrb.ie.IE_CLASSLEVELSUM.to_u64())
+    for i in 0..CLASS_MASKS {
+        if left == 0 { break }
+        let level = world.class_level(actor, i)
+        if level == 0 { continue }
+        left = left.wrapping_sub(level)
+        if item.usability & (1u32 << (world.rules.levels.ids[i].wrapping_sub(1) & 31)) == 0 { return false }
+    }
+    true
+}
+
+/// TryUsingMagicDevice. `header` is the number of an ability, or -1 and -2 for the weapons as in `ability_number`.
+pub fn World.uses_magic_device(mut world: World, id: ActorId, item: gemrb.formats.Item, header: i32) -> bool needs {
+    std.Log, gemrb.res.Resources, Effects, GuiRules
+} {
+    let .Some(actor) = world.actor(id) else { return true }
+    if !world.needs_device_skill(actor, item) { return true }
+    let result = world.skill_of(actor, gemrb.ie.IE_MAGICDEVICE) + world.lucky_roll(id, 1, 20)
+    // without an effect the level is 0 (D931)
+    let level: i32 = 0
+    if item.ability_number(header) is .Some(number) && item.abilities[number].effects.get_view(0) is .Some(effect) {
+        // wands have the level in their power, and scrolls cast a spell with it
+        level = signed_of(if effect.power != 0 { effect.power } else { effect.parameter1 })
+    }
+    // the file can have any number
+    let needed = level.wrapping_add(20)
+    let works = result >= needed
+    world.tell_roll(id, DEVICE_ROLL, [result, needed, level])
+    if world.control.feedback & FT_CASTING != 0 { world.tell_with_name(id, .Reference(if works { DEVICE_WORKS } else { DEVICE_FAILED })) }
+    if works { return true }
+    let amount: i32 = 0
+    if level > MOST_DICE { amount = level.wrapping_mul(6) / 2 } else { for _ in 0..level { amount += world.roll_die(6) } }
+    let _ = world.damage(id, Blow { amount, kind: gemrb.ie.DAMAGE_MAGIC })
+    false
+}

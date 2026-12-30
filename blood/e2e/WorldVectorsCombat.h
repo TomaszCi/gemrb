@@ -39,6 +39,12 @@ struct Fight {
 	std::unique_ptr<Effect> effect;
 };
 
+// The words and steps of WorldVectorsState.h, which that file explains. False if the name is none of them.
+static bool StateField(Actor* who, const std::string& name, const std::vector<std::string>& parts);
+static void ForgetLetters();
+static bool StateGame(const std::string& name, int number);
+static bool StateStep(const Fight& fight, Actor* who, const std::vector<std::string>& parts, std::string& answer);
+
 #define FIGHT_STAT(NAME) \
 	{ \
 #NAME, IE_##NAME \
@@ -53,7 +59,9 @@ static const std::map<std::string, int> fightNames {
 	FIGHT_STAT(EXTSTATE_ID), FIGHT_STAT(MC_FLAGS), FIGHT_STAT(AVATARREMOVAL), FIGHT_STAT(DONOTJUMP), FIGHT_STAT(HELD), FIGHT_STAT(CASTERHOLD), FIGHT_STAT(SEEINVISIBLE), FIGHT_STAT(MIRRORIMAGES), FIGHT_STAT(STONESKINS), FIGHT_STAT(STONESKINSGOLEM), FIGHT_STAT(IMMUNITY),
 	FIGHT_STAT(RESISTFIRE), FIGHT_STAT(RESISTCOLD), FIGHT_STAT(RESISTACID), FIGHT_STAT(RESISTMAGIC), FIGHT_STAT(RESISTSLASHING), FIGHT_STAT(RESISTCRUSHING), FIGHT_STAT(RESISTPIERCING), FIGHT_STAT(RESISTMISSILE), FIGHT_STAT(MINHITPOINTS), FIGHT_STAT(DISABLECHUNKING),
 	FIGHT_STAT(XPVALUE), FIGHT_STAT(XP), FIGHT_STAT(KIT), FIGHT_STAT(SUBRACE), FIGHT_STAT(ANIMALS), FIGHT_STAT(CONCENTRATION), FIGHT_STAT(FEAT_CLEAVE), FIGHT_STAT(SAVEVSDEATH), FIGHT_STAT(SAVEVSWANDS), FIGHT_STAT(SAVEVSPOLY), FIGHT_STAT(SAVEVSBREATH), FIGHT_STAT(SAVEVSSPELL),
-	FIGHT_STAT(MORALE), FIGHT_STAT(MORALEBREAK), FIGHT_STAT(GOLD), FIGHT_STAT(ARMOR_TYPE), FIGHT_STAT(NUMBEROFATTACKS), FIGHT_STAT(REPUTATION), FIGHT_STAT(ACPIERCINGMOD), FIGHT_STAT(ACSLASHINGMOD)
+	FIGHT_STAT(MORALE), FIGHT_STAT(MORALEBREAK), FIGHT_STAT(GOLD), FIGHT_STAT(ARMOR_TYPE), FIGHT_STAT(NUMBEROFATTACKS), FIGHT_STAT(REPUTATION), FIGHT_STAT(ACPIERCINGMOD), FIGHT_STAT(ACSLASHINGMOD),
+	FIGHT_STAT(ANIMATION_ID), FIGHT_STAT(STEALTH), FIGHT_STAT(HIDEINSHADOWS), FIGHT_STAT(TRAPS), FIGHT_STAT(SEARCH), FIGHT_STAT(TURNUNDEADLEVEL), FIGHT_STAT(MAGICDEVICE), FIGHT_STAT(LEVELBARD), FIGHT_STAT(DISABLEDBUTTON), FIGHT_STAT(VISUALRANGE), FIGHT_STAT(EXISTANCEDELAY),
+	FIGHT_STAT(CHECKFORBERSERK), FIGHT_STAT(LOCKPICKING), FIGHT_STAT(MOVEMENTRATE), FIGHT_STAT(STREXTRA)
 };
 
 // The names of stats and hexadecimal values become numbers.
@@ -106,6 +114,8 @@ static void ActorField(const Fight& fight, Actor* who, const std::string& name, 
 		who->objects.LastTarget = id(value);
 	} else if (name == "hitter") {
 		who->objects.LastHitter = id(value);
+	} else if (name == "attacker") {
+		who->objects.LastAttacker = id(value);
 	} else if (name == "cast") {
 		// he casts this spell at somebody
 		who->objects.LastSpellTarget = id(parts[0]);
@@ -150,7 +160,7 @@ static void ActorField(const Fight& fight, Actor* who, const std::string& name, 
 		fight.map->RemoveActor(who);
 	} else if (name == "modal") {
 		(who->*Get(ModalOf())).State = Modal(std::stoi(value));
-	} else {
+	} else if (!StateField(who, name, parts)) {
 		fprintf(stderr, "no field: %s\n", name.c_str());
 		Fail(__LINE__);
 	}
@@ -173,7 +183,7 @@ static void GameField(const std::string& name, const std::string& value)
 		game->GetCurrentArea()->VisibleBitmap.fill(0);
 	} else if (name == "Feedback") {
 		core->SetFeedbackLevel(number);
-	} else {
+	} else if (!StateGame(name, number)) {
 		std::string option = name;
 		std::replace(option.begin(), option.end(), '_', ' ');
 		core->GetDictionary().Set(option, number);
@@ -473,6 +483,8 @@ static std::string StepResult(Fight& fight, const std::string& step)
 		who->StopAttack();
 		return "-";
 	}
+	std::string answer;
+	if (StateStep(fight, who, parts, answer)) return answer;
 	fprintf(stderr, "no step: %s\n", step.c_str());
 	Fail(__LINE__);
 	return "";
@@ -538,20 +550,26 @@ struct FightGroup {
 	std::vector<std::string> cases;
 };
 
-static Files CombatFiles(const std::string& folder)
+// "base": the folder of the group is in tests/resources/<base>
+static std::vector<std::string> FightFolders(const std::string& base, const std::string& folder)
+{
+	std::vector<std::string> parts { "gemrb/tests/resources/" + base };
+	if (folder != "-") parts.push_back(parts[0] + "/" + folder);
+	return parts;
+}
+
+static Files CombatFiles(const std::string& folder, const std::string& base = "combat")
 {
 	Files files;
-	std::vector<std::string> parts { "gemrb/tests/resources/combat" };
-	if (folder != "-") parts.push_back("gemrb/tests/resources/combat/" + folder);
-	for (const auto& part : parts) {
-		for (const char* end : { ".2da", ".ids", ".itm", ".eff" }) {
+	for (const auto& part : FightFolders(base, folder)) {
+		for (const char* end : { ".2da", ".ids", ".itm", ".spl", ".eff", ".ini", ".bam" }) {
 			for (const auto& path : FilesIn(part, end)) files[path.substr(path.rfind('/') + 1)] = ReadAll(RepoPath(path));
 		}
 	}
 	return files;
 }
 
-// Whether a line is asked for by the number of another one in the game (vcremap.2da), which the port has from stage 8 on
+// Whether a line is asked for by the number of another one in the game (vcremap.2da), which the port has from stage 8 on. WorldVectorsState.h has cases for it.
 static bool IsRenumbered(const std::string& game, const std::string& words)
 {
 	const size_t says = words.find("%says=");
@@ -559,15 +577,21 @@ static bool IsRenumbered(const std::string& game, const std::string& words)
 	return game == "how" || game == "iwd2" || (game != "bg2" && words[says + 6] == '6');
 }
 
-static void Fights(Section& s, const std::vector<FightGroup>& groups, bool ends = false)
+static void Fights(Section& s, const std::vector<FightGroup>& groups, bool ends = false, const std::string& base = "combat")
 {
 	for (const FightGroup& group : groups) {
-		InGame(group.game, CombatFiles(group.folder), [&](Map* map) {
+		if (base == "state") ForgetLetters();
+		InGame(group.game, CombatFiles(group.folder, base), [&](Map* map) {
+			for (const auto& part : FightFolders(base, group.folder)) {
+				if (DirExists(RepoPath(part + "/voices"))) gamedata->AddSource(RepoPath(part + "/voices"), "Voices", PLUGIN_RESOURCE_DIRECTORY);
+			}
+			// here, because loading it in a child sometimes never ended
+			if (std::any_of(group.cases.begin(), group.cases.end(), [](const std::string& one) { return one.find("%elsewhere") != std::string::npos; })) Isolate(core->GetGame()->GetMap(ResRef("ar0110"), false));
 			const std::string start = InNumbers(group.start);
 			s.Line("== {} {} | {}", group.game, group.folder, start);
 			int number = 0;
 			for (const std::string& one : group.cases) {
-				if (IsRenumbered(group.game, one)) continue;
+				if (base == "combat" && IsRenumbered(group.game, one)) continue;
 				++number;
 				const size_t bar = one.find('|');
 				const std::string words = InNumbers(one.substr(0, bar));

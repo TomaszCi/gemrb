@@ -1,0 +1,367 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+/// What actors say, and how they are heard.
+namespace gemrb.world
+
+/// The kinds of a comment in interact.2da.
+const I_NONE: u32 = 0
+const I_INSULT: u32 = 1
+const I_COMPLIMENT: u32 = 2
+const I_SPECIAL: u32 = 3
+const I_INSULT_RESP: u32 = 4
+const I_COMPL_RESP: u32 = 5
+const I_DIALOG: u32 = 6
+
+// the first line of a group of sounds (Verbal)
+const BATTLE_CRY: u64 = 9
+const DAMAGED_SOUND: u64 = 18
+const DYING_SOUND: u64 = 19
+const SELECT_SOUND: u64 = 26
+const INSULT_SOUND: u64 = 44
+const COMPLIMENT_SOUND: u64 = 47
+const SPECIAL_SOUND: u64 = 50
+const COMPLIMENT_ANSWER_SOUND: u64 = 55
+const INSULT_ANSWER_SOUND: u64 = 58
+const DIALOG_SOUND: u64 = 62
+const RARE_SELECT_SOUND: u64 = 63
+const FIDGET_SOUND: u64 = 69
+const LAST_SELECT_SOUND: u64 = 98
+/// Only the tables have it, for every attack.
+const ATTACK_SOUND: u64 = 99
+
+/// Verbal::count
+const VERBAL_CONSTANTS: u64 = 100
+
+/// What the files of the sound set "main" of BG1 end with.
+const MAIN_FILES: [(u64, str); 13] = [
+    (9, "03"), (6, "08"), (7, "09"), (8, "10"), (20, "11"), (26, "17"), (27, "18"), (28, "19"), (32, "20"), (33, "21"), (34, "22"), (18, "38"), (19, "39"),
+]
+
+/// The code of GetArmorCode for those who make no sound.
+const QUIET_ARMOR: u8 = '1'
+
+// lines
+
+/// VerbalConstant: says one of the `count` lines from `first` on. False if there is none. `circle`: the circle around the actor moves with the voice.
+fn World.speak(mut world: World, id: ActorId, first: u64, count: i32, circle: bool = true) -> bool needs { gemrb.res.Resources } {
+    let .Some(actor) = world.actor(id) else { return false }
+    let start = world.rules.verbal_numbers.get_cloned(first) ?? first
+    if start != DYING_SOUND && actor.stat(gemrb.ie.IE_STATE_ID) & (gemrb.ie.STATE_CANTLISTEN | gemrb.ie.STATE_SILENCED) != 0 { return false }
+    if actor.has_sound_set() {
+        for i in 0..count {
+            let last = count - 1 - i
+            if !world.has_voice(actor, start + last.to_u64()) { continue }
+            // this one is not looked for, so it can be silent
+            let line = start + world.draw(0, last).to_u64()
+            world.play_voice(id, line, circle)
+            return true
+        }
+        return false
+    }
+    let text = world.choose_line(id, start, count)
+    if text == NO_TEXT { return false }
+    world.show_line(id, text)
+    true
+}
+
+/// GetVerbalConstant: the text of one of the `count` lines from `first` on, or `NO_TEXT`. Those behind a missing one do not count.
+fn World.choose_line(mut world: World, id: ActorId, first: u64, count: i32) -> u32 {
+    let .Some(actor) = world.actor(id) else { return NO_TEXT }
+    let lines: Vec<u32> = []
+    for i in 0..std.num.max(count, 0).to_u64() {
+        let text = actor.line(first + i)
+        if text == NO_TEXT { break }
+        lines.push(text)
+    }
+    if lines.is_empty() { NO_TEXT } else { lines[world.draw(0, lines.len().to_i32() - 1).to_u64()] }
+}
+
+/// The text of a verbal constant, or `NO_TEXT`.
+priv fn Actor.line(actor: Actor, number: u64) -> u32 { if number < actor.texts.len() { actor.texts[number] } else { NO_TEXT } }
+
+priv fn Actor.has_sound_set(actor: Actor) -> bool { if actor.personal is .Some(personal) { !personal.sound_set.is_empty() } else { false } }
+
+/// The part of DisplayStringCore for the text.
+priv fn World.show_line(mut world: World, id: ActorId, text: u32) {
+    // the texts of Planescape are notes of its makers, and nobody sees them
+    if world.rules.has(gemrb.ie.GFFlags.ONSCREEN_TEXT) { return }
+    world.report(.Message(Message { text: .Reference(text), color: world.rules.colors.get("WHITE"), speaker: .Some(.Actor(id)) }))
+}
+
+/// GetVerbalConstantSound for an actor with a sound set: an empty name if the set "main" has no such file. `resolved`: the number is one of the game already.
+priv fn World.voice_name(world: World, actor: Actor, number: u64, resolved: bool) -> gemrb.strings.ResRef {
+    let .Some(personal) = actor.personal else { return NO_NAME }
+    let set = personal.sound_set
+    let name = set.to_bytes()
+    if set == gemrb.strings.ResRef.new("main") {
+        for (known, ending) in MAIN_FILES {
+            if known == number {
+                name.append_copy(std.bytes.of_str(ending))
+                return gemrb.strings.ResRef.from_bytes(name)
+            }
+        }
+        return NO_NAME
+    }
+    let letter = if number < VERBAL_CONSTANTS { world.rules.voice_letters[number] } else { 0 }
+    if letter != 0 {
+        name.push(letter)
+        return gemrb.strings.ResRef.from_bytes(name)
+    }
+    let file = if resolved { number } else { world.rules.verbal_numbers.get_cloned(number) ?? number }
+    name.append_copy(std.bytes.of_str("${if file < 10 { "0" } else { "" }}$file"))
+    gemrb.strings.ResRef.from_bytes(name)
+}
+
+/// True if the sound set has a file for this verbal constant.
+priv fn World.has_voice(world: World, actor: Actor, number: u64) -> bool needs { gemrb.res.Resources } {
+    let .Some(personal) = actor.personal else { return false }
+    // C++ gives the number to the table a second time
+    let name = world.voice_name(actor, number, false)
+    // GetSoundFolder takes the name of the set for an empty name
+    let path = name_of(if name.is_empty() { personal.sound_set } else { name })
+    if world.rules.has(gemrb.ie.GFFlags.SOUNDFOLDERS) && !personal.sound_folder.is_empty() { path = "${personal.sound_folder}/$path" }
+    gemrb.res.Resources.has(path, gemrb.res.ResType.Wav.format(), true) || gemrb.res.Resources.has(path, gemrb.res.ResType.Ogg.format(), true)
+}
+
+/// DisplayStringCoreVC for an actor with a sound set.
+priv fn World.play_voice(mut world: World, id: ActorId, number: u64, circle: bool) {
+    let .Some(actor) = world.actor(id) else { return }
+    if actor.core.area.is_none() { return }
+    let .Some(personal) = actor.personal else { return }
+    let text = actor.line(number)
+    if text != NO_TEXT && actor.stat(gemrb.ie.IE_MC_FLAGS) & gemrb.ie.MC_EXPORTABLE == 0 {
+        world.show_line(id, text)
+        return
+    }
+    let name = world.voice_name(actor, number, true)
+    let folder = personal.sound_folder.clone()
+    if name.is_empty() {
+        if folder.is_empty() && text != NO_TEXT { world.show_line(id, text) }
+        return
+    }
+    let is_member = actor.party_slot != 0
+    let channel = if !is_member && actor.stat(gemrb.ie.IE_EA) >= gemrb.ie.EA_EVILCUTOFF { "MONSTER" } else { voice_channel(actor) }
+    let is_near = !is_member && !world.is_in_cutscene() && world.control.dialog_flags & DF_IN_DIALOG == 0
+    let place = actor.core.position
+    world.report(.Sound(Sound {
+        name, folder, channel, preset: if is_near { .SpatialVoice } else { .EnvVoice }, place: if is_near { .Some(place) } else { .None },
+        speaker: if circle { .Some(id) } else { .None },
+    }))
+}
+
+/// The channel of the member. The one before the first member is that of dialogs.
+priv fn voice_channel(actor: Actor) -> str { if actor.party_slot != 0 { "CHARACT${actor.party_slot - 1}" } else { "DIALOG" } }
+
+/// SetAnimatedTalking: for the host, which knows how long a sound is. Both times are milliseconds.
+pub fn World.set_talking(mut world: World, id: ActorId, length: u64, now: u64) {
+    let _ = world.modify_actor(id) { mut a =>
+        a.timers.talk_sound_left = std.num.max(a.timers.talk_sound_left, length)
+        a.timers.last_talk_check = now
+    }
+}
+
+/// PlaySelectionSound
+fn World.play_selection_sound(mut world: World, id: ActorId, force: bool = false) needs { std.Log, gemrb.res.Resources } {
+    let .Some(actor) = world.actor(id) else { return }
+    if actor.stat(gemrb.ie.IE_STATE_ID) & gemrb.ie.STATE_SILENCED != 0 { return }
+    let is_member = actor.party_slot != 0
+    let has_sounds = actor.has_sound_set()
+    let channel = voice_channel(actor)
+    let frequency = world.control.options.get_cloned("Selection Sounds Frequency") ?? 0
+    // PST has a slider, which begins at 0 and has more steps
+    if world.rules.has(gemrb.ie.GFFlags.PST_STATE_FLAGS) { frequency = frequency.wrapping_add(1) } else if frequency > 2 { frequency = 5 }
+    let chance: i32 = if force { 100 } else { match frequency { 1 => 0, 2 => 20, 3 => 50, 4 => 80, _ => 100 } }
+    if chance == 0 || (chance < 100 && world.draw(1, 100) > chance) { return }
+    let rare = world.tables.misc_rule("RARE_SELECT_CHANCE")
+    let (sound, row) = if is_member && world.draw(1, 100) <= rare { (RARE_SELECT_SOUND, "RARE_SELECT_SOUNDS") } else {
+        (SELECT_SOUND, if has_sounds { "MC_SELECT_SOUNDS" } else { "SELECT_SOUNDS" })
+    }
+    let count = world.tables.vb_data(row)
+    if world.speak(id, sound, count, false) { return }
+    if world.creature_sound(id, SELECT_SOUND) is .Some(name) { if !name.is_empty() { world.report(.Sound(Sound { name, preset: .EnvVoice, channel })) } }
+}
+
+/// PlayWarCry
+fn World.play_war_cry(mut world: World, id: ActorId, count: i32) needs { std.Log, gemrb.res.Resources } {
+    if (world.control.options.get_cloned("Attack Sounds") ?? 1) == 0 { return }
+    let .Some(actor) = world.actor(id) else { return }
+    if actor.stat(gemrb.ie.IE_STATE_ID) & gemrb.ie.STATE_SILENCED != 0 { return }
+    let (is_member, place) = (actor.party_slot != 0, actor.core.position)
+    if !world.speak(id, BATTLE_CRY, count, false) && !is_member { world.cry(id, BATTLE_CRY, place) }
+}
+
+// sounds of creatures
+
+/// GetSoundFromFile: what a creature is heard with, by verbal constant. An empty name is a sound that nobody hears.
+fn World.creature_sound(mut world: World, id: ActorId, which: u64) -> Option<gemrb.strings.ResRef> needs { std.Log, gemrb.res.Resources } {
+    let .Some(actor) = world.actor(id) else { return .None }
+    if which != DYING_SOUND && actor.stat(gemrb.ie.IE_STATE_ID) & gemrb.ie.STATE_CANTLISTEN != 0 { return .None }
+    if world.rules.has(gemrb.ie.GFFlags.RESDATA_INI) || world.rules.has(gemrb.ie.GFFlags.SOUNDS_INI) { return world.sound_of_ini(id, which) }
+    world.sound_of_table(id, which)
+}
+
+/// GetSoundFrom2DA
+fn World.sound_of_table(mut world: World, id: ActorId, which: u64) -> Option<gemrb.strings.ResRef> needs { std.Log, gemrb.res.Resources } {
+    let .Some(actor) = world.actor(id) else { return .None }
+    let .Some(animation) = actor.drawing.animation else { return .None }
+    let file = animation.file_start()
+    let number = actor.stat(gemrb.ie.IE_ANIMATION_ID)
+    // C++ fills a shorter number up with spaces, so no row has its name
+    if number >= 0x1000 && world.tables.load("anisndex", true) is .Some(table) {
+        let other = gemrb.strings.ResRef.new(table.field_named("0x${std.text.fmt_hex_u64(number.to_u64(), 1)}", "File"))
+        if !is_star(other) { file = other }
+    }
+    let row: u64 = match which {
+        ATTACK_SOUND => 0,
+        DAMAGED_SOUND => 8,
+        DYING_SOUND => 10,
+        BATTLE_CRY => 34,
+        DIALOG_SOUND | LAST_SELECT_SOUND | 26 | 27 | 28 | 29 | 30 | 31 => 36,
+        // SHOOT, ATTACK_SLASH, ATTACK_BACKSLASH and ATTACK_JAB
+        17 => 16,
+        14 => 22,
+        15 => 24,
+        16 => 26,
+        _ => return .None,
+    }
+    let count = if world.tables.load(name_of(file)) is .Some(table) { table.field_count(row) } else { return .None }
+    // C++ also draws for a row that is not there
+    let column = world.draw(0, count.to_i32() - 1)
+    let .Some(table) = world.tables.load(name_of(file)) else { return .None }
+    .Some(heard_name(table.field(row, std.num.max(column, 0).to_u64())))
+}
+
+/// GetSoundFromINI
+priv fn World.sound_of_ini(mut world: World, id: ActorId, which: u64) -> Option<gemrb.strings.ResRef> {
+    let .Some(actor) = world.actor(id) else { return .None }
+    let is_iwd = world.rules.has(gemrb.ie.GFFlags.SOUNDS_INI)
+    let number = actor.base[gemrb.ie.IE_ANIMATION_ID.to_u64()]
+    if world.rules.has(gemrb.ie.GFFlags.ONE_BYTE_ANIMID) { number &= 0xff }
+    let section = "$number"
+    if is_iwd {
+        let .Some(animation) = actor.drawing.animation else { return .None }
+        section = name_of(animation.file_start())
+    }
+    let (iwd_key, pst_key) = match which {
+        ATTACK_SOUND => if world.rules.has(gemrb.ie.GFFlags.HAS_EE_EFFECTS) { return .None } else { ("att1", "at1sound") },
+        DAMAGED_SOUND => ("damage", "hitsound"),
+        DYING_SOUND => ("death", "dfbsound"),
+        SELECT_SOUND => ("selected", ""),
+        FIDGET_SOUND => ("fidget", if world.game.combat_counter != 0 { "cf1sound" } else { "sf1sound" }),
+        BATTLE_CRY => ("btlcry", ""),
+        14 | 15 | 16 | 17 => ("att2", "at2sound"),
+        _ => return .None,
+    }
+    let .Some(ini) = world.rules.sound_files else { return .None }
+    let .Some(value) = ini.text(section, if is_iwd { iwd_key } else { pst_key }) else { return .None }
+    // blanks count, so that a creature is heard less often
+    let names = gemrb.strings.split(value)
+    if names.is_empty() { return .None }
+    let choice = world.roll_die(names.len().to_i32()) - 1
+    .Some(heard_name(names[choice.to_u64()]))
+}
+
+priv fn heard_name(field: str) -> gemrb.strings.ResRef {
+    let name = gemrb.strings.ResRef.new(field)
+    if is_star(name) || name == gemrb.strings.ResRef.new("nosound") { NO_NAME } else { name }
+}
+
+// sounds of armor
+
+/// GetArmorCode without the question for the animation. An item without letters has the code 0, which is heard.
+fn armor_code(file: gemrb.formats.Item) -> u8 { if (file.animation.get_cloned(1) ?? 0) == 'W' { QUIET_ARMOR } else { file.animation.get_cloned(0) ?? 0 } }
+
+/// PlayArmorSound
+fn World.play_armor_sound(mut world: World, id: ActorId) {
+    let .Some(actor) = world.actor(id) else { return }
+    // not while the actor is loaded
+    if actor.core.ticks == 0 || actor.stat(gemrb.ie.IE_STATE_ID) & gemrb.ie.STATE_SILENCED != 0 { return }
+    if actor.party_slot == 0 && (world.control.options.get_cloned("Footsteps") ?? 1) == 0 { return }
+    if world.rules.has(gemrb.ie.GFFlags.PST_STATE_FLAGS) || world.game.combat_counter != 0 { return }
+    let place = actor.core.position
+    if world.armor_sound(id) is .Some(name) { world.report(.Sound(Sound { name, preset: .Spatial, channel: "ARMOR", place: .Some(place) })) }
+}
+
+/// GetArmorSound
+priv fn World.armor_sound(mut world: World, id: ActorId) -> Option<gemrb.strings.ResRef> {
+    let .Some(actor) = world.actor(id) else { return .None }
+    let code = actor.figure.armor
+    // mages are silent
+    if actor.base[gemrb.ie.IE_ANIMATION_ID.to_u64()] & 0xF00 == 0x200 || code == QUIET_ARMOR { return .None }
+    let count: i32 = if code == '4' { 8 } else { 6 }
+    if world.rules.has(gemrb.ie.GFFlags.SOUNDS_INI) {
+        let kind = match code { '2' => "LTHR", '3' => "CHAIN", _ => "PLATE" }
+        return .Some(gemrb.strings.ResRef.new("A_$kind${world.draw(0, count - 1) + 1}"))
+    }
+    let name = std.bytes.of_str("ARM_0")
+    let choice = world.draw(0, count)
+    if code != 0 {
+        name.push(code)
+        // the last one has no letter
+        if choice < count { name.push('a' + choice.to_u8()) }
+    }
+    .Some(gemrb.strings.ResRef.from_bytes(name))
+}
+
+// words between members
+
+/// Interact: true if something was said. `kind`: `I_*`, with the number of a line from 1 to 3 in the bits 8 to 15.
+fn World.interact(mut world: World, id: ActorId, kind: i32) -> bool needs { gemrb.res.Resources } {
+    let bits = to_bits(kind)
+    let first = match bits & 0xff {
+        I_INSULT => INSULT_SOUND,
+        I_COMPLIMENT => COMPLIMENT_SOUND,
+        I_SPECIAL => SPECIAL_SOUND,
+        I_INSULT_RESP => INSULT_ANSWER_SOUND,
+        I_COMPL_RESP => COMPLIMENT_ANSWER_SOUND,
+        _ => return false,
+    }
+    let line = ((bits >> 8) & 0xff).to_u64()
+    if line != 0 { world.speak(id, first + line - 1, 1) } else { world.speak(id, first, 3) }
+}
+
+/// CheckInteract: the kind of a comment as `interact` takes it.
+priv fn World.comment_kind(mut world: World, speaker: gemrb.strings.VarName, target: gemrb.strings.VarName) -> i32 needs { std.Log, gemrb.res.Resources } {
+    let field = if world.tables.load("interact") is .Some(table) { table.field_named(speaker.to_str() ?? "", target.to_str() ?? "").to_owned() } else { "" }
+    if field.is_empty() { return I_NONE.to_i32() }
+    let place: u64 = 0
+    let line: i32 = 0
+    if field.len() > 1 {
+        place = (world.roll_die((field.len().to_i32() + 1) / 2) - 1).to_u64() * 2
+        // the end of the text and a star give a line that nobody has, as in C++
+        let zero: u8 = '0'
+        let digit = if place + 1 < field.len() { field.byte(place + 1) } else { 0 }
+        line = digit.to_i32() - zero.to_i32()
+        if line > 3 { line = 0 }
+    }
+    let kind = match field.byte(place) {
+        '*' => return I_DIALOG.to_i32(),
+        's' => I_SPECIAL,
+        'c' => I_COMPLIMENT,
+        'i' => I_INSULT,
+        'I' => I_INSULT_RESP,
+        'C' => I_COMPL_RESP,
+        _ => return I_NONE.to_i32(),
+    }
+    line * 256 + kind.to_i32()
+}
+
+/// GetPartyComment: the kind of what `id` says to `target`, without the number of the line.
+// shortcut: a dialog only sets `last.talker`, until WS-13 has the action Interact
+fn World.party_comment(mut world: World, id: ActorId, target: ActorId) -> u32 needs { std.Log, gemrb.res.Resources } {
+    let .Some(actor) = world.actor(id) else { return I_NONE }
+    let .Some(other) = world.actor(target) else { return I_NONE }
+    let (speaker, listener) = (actor.core.name, other.core.name)
+    let kind = if world.rules.has(gemrb.ie.GFFlags.RANDOM_BANTER_DIALOGS) { I_DIALOG.to_i32() } else { world.comment_kind(speaker, listener) }
+    if kind == I_DIALOG.to_i32() {
+        let _ = world.modify_actor(id) { mut a => a.core.last.talker = target.id }
+        return I_DIALOG
+    }
+    let _ = world.interact(id, kind)
+    // nobody answers to a line with a number
+    if kind == I_COMPLIMENT.to_i32() { let _ = world.interact(target, I_COMPL_RESP.to_i32()) }
+    if kind == I_INSULT.to_i32() { let _ = world.interact(target, I_INSULT_RESP.to_i32()) }
+    to_bits(kind) & 0xff
+}

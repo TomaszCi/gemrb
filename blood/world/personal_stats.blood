@@ -1,0 +1,233 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+/// The quick slots, the row of buttons and the happiness of characters.
+namespace gemrb.world
+
+/// ACT_NONE: a button without an action.
+pub const NO_ACTION: u8 = 100
+
+// other actions of buttons (ACT_*)
+const STEALTH_BUTTON: u32 = 0
+const CAST_BUTTON: u32 = 2
+const TURN_BUTTON: u32 = 6
+const DEFEND_BUTTON: u8 = 14
+const FIRST_WEAPON_BUTTON: u8 = 16
+const OFFHAND_BUTTON: u8 = 28
+/// ACT_IWDQITEM: the first of the quick items with numbers that follow each other.
+const FIRST_ITEM_BUTTON: u8 = 60
+
+/// ACT_QSLOT1 to ACT_QSLOT5
+const ITEM_BUTTONS: [u8; 5] = [9, 11, 12, 10, 31]
+
+/// The row of those whose class has none.
+const DEFAULT_BUTTONS: [u8; 12] = [7, 16, 17, 3, 4, 5, 2, 8, 9, 11, 12, 13]
+
+/// The buttons in front that nobody can change.
+const FIXED_BUTTONS: u64 = 3
+
+/// The first 32 actions of IWD2.
+const IWD2_BUTTONS: [u8; 32] = [0, 0, 20, 2, 22, 25, 0, 14, 15, 23, 13, 0, 1, 24, 8, 21, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+
+// lines about the reputation (Verbal), and the values of happy.2da that say them
+const HAPPY_SOUND: u64 = 2
+const UNHAPPY_SOUND: u64 = 3
+const VERY_UNHAPPY_SOUND: u64 = 4
+const LEAVING_SOUND: u64 = 5
+const BREAKING_POINT: i32 = -300
+
+/// The places of the quick items, of which only PST uses more than three.
+const QUICK_ITEMS: u64 = 5
+
+/// The quick items as PCStatsStruct has them before the first check: only the first one is empty, and the others have the number 0.
+fn make_items(mut quick: gemrb.formats.QuickSlots) {
+    while quick.items.len() < QUICK_ITEMS { quick.items.push(if quick.items.is_empty() { NO_QUICK_SLOT } else { 0 }) }
+    while quick.item_abilities.len() < QUICK_ITEMS { quick.item_abilities.push(if quick.item_abilities.is_empty() { NO_QUICK_SLOT } else { 0 }) }
+}
+
+// buttons
+
+fn Rules.load_buttons(mut rules: Rules, mut tables: gemrb.formats.Tables) needs { std.Log, gemrb.res.Resources } {
+    // Start.py of IWD2 sets these (SetDefaultActions)
+    if rules.has(gemrb.ie.GFFlags.RULES_3ED) {
+        rules.default_buttons[0] = DEFEND_BUTTON
+        rules.default_buttons[1] = FIRST_WEAPON_BUTTON
+        rules.default_buttons[2] = OFFHAND_BUTTON
+    }
+    let row = rules.default_buttons
+    if tables.load("qslots") is .Some(table) {
+        for class in 1..std.num.max(rules.classes.len(), 1) {
+            for i in FIXED_BUTTONS..row.len() { row[i] = byte_of(table, class - 1, i - FIXED_BUTTONS) }
+            rules.button_rows.insert(class.to_u32(), row)
+        }
+    }
+    let .Some(others) = tables.load("qslot2", true) else { return }
+    for i in 0..others.row_count() {
+        let class = byte_of(others, i, 0).to_u32()
+        // the first row counts
+        if class.to_u64() < rules.classes.len() || rules.button_rows.contains(class) { continue }
+        for j in 0..row.len() { row[j] = byte_of(others, i, j + 1) }
+        rules.button_rows.insert(class, row)
+    }
+}
+
+fn byte_of(table: gemrb.formats.Table, row: u64, column: u64) -> u8 { std.num.min(table.uint(row, column), 0xff).to_u8() }
+
+/// InitButtons: the row of a class. Without `forced` only for somebody who has none.
+pub fn World.init_buttons(mut world: World, id: ActorId, class: u32, forced: bool) {
+    let row = world.rules.button_rows.get_cloned(class) ?? world.rules.default_buttons
+    let _ = world.modify_actor(id) { mut a => a.modify_personal() { mut p => if forced || p.buttons[0] == 0xff { p.buttons = row } } }
+}
+
+/// The part of pcf_class for the buttons. Players of IWD2 choose theirs, so they stay.
+fn World.settle_buttons(mut world: World, id: ActorId) {
+    let .Some(actor) = world.actor(id) else { return }
+    let is_iwd2 = actor.version == .Iwd2
+    let is_new = actor.core.ticks == 0
+    world.init_buttons(id, world.active_class(actor), !is_iwd2)
+    if !is_iwd2 || !is_new { return }
+    let row = world.rules.default_buttons
+    let _ = world.modify_actor(id) { mut a => a.modify_personal() { mut p => for i in 0..FIXED_BUTTONS { p.buttons[i] = row[i] } } }
+}
+
+/// IWD2GemrbQslot: IWD2 has other numbers for the actions.
+priv fn Rules.button_of(rules: Rules, place: u64, button: u8) -> u8 {
+    if !rules.has(gemrb.ie.GFFlags.RULES_3ED) || place < FIXED_BUTTONS || button == NO_ACTION { return button }
+    if button == 119 { return 26 }
+    let kind: u8 = if button >= 110 { 80 } else if button >= 90 { 70 } else if button >= 80 { FIRST_ITEM_BUTTON } else if button >= 70 { 50 } else if button >= 50 { 40 } else {
+        return if button < 32 { IWD2_BUTTONS[button.to_u64()] } else { button }
+    }
+    kind + button % 10
+}
+
+// quick slots
+
+/// GetQuickSlot: the slot of the first quick item.
+priv fn Rules.quick_item_slot(rules: Rules) -> u16 {
+    if rules.slots.find_index({ slot => slot.kind & HOLDS_ITEMS != 0 && slot.kind & HOLDS_ALL == 0 }) is .Some(slot) { slot.to_u16() } else { NO_QUICK_SLOT }
+}
+
+/// ReinitQuickSlots: the fist takes the place of a weapon that is gone, and the quick items are what is in their slots.
+fn World.check_quick_slots(mut world: World, id: ActorId) needs { gemrb.res.Resources } {
+    let _ = world.modify_actor(id) { mut a => a.modify_personal() { mut p => make_items(mut p.quick) } }
+    let .Some(actor) = world.actor(id) else { return }
+    let .Some(personal) = actor.personal else { return }
+    let (buttons, weapon_slots) = (personal.buttons, std.num.max(actor.weapon_slots, 2).to_u64())
+    let files = ItemFiles {}
+    for i in 0..buttons.len() {
+        let place = buttons.len() - 1 - i
+        let button = world.rules.button_of(place, buttons[place])
+        if button >= FIRST_WEAPON_BUTTON && button < FIRST_WEAPON_BUTTON + 4 { world.check_quick_weapon(id, (button - FIRST_WEAPON_BUTTON).to_u64(), mut files) }
+        if button >= FIRST_ITEM_BUTTON && button < FIRST_ITEM_BUTTON + 5 { world.check_quick_item(id, (button - FIRST_ITEM_BUTTON).to_u64()) }
+        if ITEM_BUTTONS.find_index({ other => other == button }) is .Some(number) { world.check_quick_item(id, number) }
+    }
+    for number in 0..weapon_slots { world.check_quick_weapon(id, number, mut files) }
+    // those who have only two weapons cannot use the others. With three C++ leaves the fourth as it is
+    if weapon_slots > 2 { return }
+    for number in 2..QUICK_WEAPONS {
+        // C++ takes a button at its usual place for a weapon that can be used
+        if buttons[number + 1] != FIRST_WEAPON_BUTTON + number.to_u8() { world.set_quick_weapon(id, number, NO_QUICK_SLOT) }
+    }
+}
+
+/// CheckWeaponQuickSlot
+priv fn World.check_quick_weapon(mut world: World, id: ActorId, number: u64, mut files: ItemFiles) needs { gemrb.res.Resources } {
+    let .Some(actor) = world.actor(id) else { return }
+    let .Some(personal) = actor.personal else { return }
+    let slot = (personal.quick.weapons.get(number) ?? NO_QUICK_SLOT).to_u64()
+    let is_filled = slot < actor.inventory.slots.len() && actor.inventory.slots[slot].is_some()
+    let ability = personal.quick.weapon_abilities.get(number) ?? NO_QUICK_SLOT
+    // arrows need their bow
+    if is_filled && world.rules.slot_effects(slot) == MISSILE_SLOT { is_filled = world.has_launcher(id, slot, ability.to_u64(), mut files) }
+    if !is_filled || ability == NO_QUICK_SLOT { world.set_quick_weapon(id, number, world.rules.first_slot(FIST_SLOT)) }
+}
+
+/// The part of ReinitQuickSlots for one item. C++ writes an empty slot each time, and draws the buttons again.
+priv fn World.check_quick_item(mut world: World, id: ActorId, number: u64) {
+    let .Some(actor) = world.actor(id) else { return }
+    let .Some(personal) = actor.personal else { return }
+    let slot = world.rules.quick_item_slot().wrapping_add(number.to_u16())
+    let ability: u16 = 0
+    if world.carried(id, slot.to_u64()).is_none() {
+        slot = NO_QUICK_SLOT
+        ability = NO_QUICK_SLOT
+    } else if personal.quick.items[number] == slot && personal.quick.item_abilities[number] != NO_QUICK_SLOT { return }
+    let _ = world.modify_actor(id) { mut a =>
+        a.modify_personal() { mut p =>
+            p.quick.items[number] = slot
+            p.quick.item_abilities[number] = ability
+        }
+    }
+    world.report(.Refresh(EF_ACTION))
+}
+
+// reputation
+
+/// pcf_reputation: rangers and paladins can fall.
+fn World.reputation_changed(mut world: World, id: ActorId, new: u32) needs { std.Log, gemrb.res.Resources, Effects, GuiRules } {
+    let limit = to_bits(world.tables.misc_rule("REPUTATION_FALL_CUT_OFF").wrapping_mul(10))
+    let .Some(actor) = world.actor(id) else { return }
+    if actor.party_slot != 0 && new <= limit {
+        let is_ranger = world.class_level(actor, IS_RANGER) != 0
+        let can_fall = is_ranger || world.class_level(actor, IS_PALADIN) != 0
+        let kit = world.kit_name(actor.stat(gemrb.ie.IE_KIT))
+        if can_fall && world.tables.load("fallen", true) is .Some(table) { can_fall = table.int_named(kit, "FALLEN") != 0 }
+        if can_fall { if is_ranger { world.remove_ranger_hood(id) } else { world.remove_paladin_hood(id) } }
+    }
+    world.update_happiness(id)
+}
+
+/// RemoveRangerHood
+pub fn World.remove_ranger_hood(mut world: World, id: ActorId) needs { std.Log, gemrb.res.Resources, Effects, GuiRules } {
+    world.remove_hood(id, IS_RANGER, gemrb.ie.MC_FALLEN_RANGER, STEALTH_BUTTON, gemrb.ie.HCStrings.RangerFall)
+}
+
+/// RemovePaladinHood
+pub fn World.remove_paladin_hood(mut world: World, id: ActorId) needs { std.Log, gemrb.res.Resources, Effects, GuiRules } {
+    world.remove_hood(id, IS_PALADIN, gemrb.ie.MC_FALLEN_PALADIN, TURN_BUTTON, gemrb.ie.HCStrings.PaladinFall)
+}
+
+/// The abilities of the class (ISCLASS) go, and two buttons with them.
+priv fn World.remove_hood(mut world: World, id: ActorId, class: u64, flag: u32, button: u32, text: u32) needs { std.Log, gemrb.res.Resources, Effects, GuiRules } {
+    let _ = world.apply_kit(id, true, world.rules.levels.ids[class], 0)
+    let .Some(actor) = world.actor(id) else { return }
+    let _ = world.change_base(id, gemrb.ie.IE_MC_FLAGS, base_of(actor, gemrb.ie.IE_MC_FLAGS.to_u64()) | flag)
+    if world.rules.opcode("DisableButton") is .Some(opcode) {
+        for parameter2 in [button, CAST_BUTTON] {
+            let _ = world.modify_actor(id) { mut a => a.effects.add(LiveEffect { effect: gemrb.formats.Effect { opcode, parameter2, timing: 1 } }) }
+        }
+    }
+    let .Some(fallen) = world.actor(id) else { return }
+    if fallen.party_slot == 0 || world.control.feedback & FT_STATES == 0 { return }
+    world.report(.Message(Message { text: .Constant(text), color: world.rules.colors.get("GOT_XP"), speaker: .Some(.Actor(id)) }))
+}
+
+/// UpdateHappiness: a member says what he thinks of the reputation, and leaves if it is too much for him.
+fn World.update_happiness(mut world: World, id: ActorId) needs { std.Log, gemrb.res.Resources, Effects, GuiRules } {
+    let .Some(actor) = world.actor(id) else { return }
+    if actor.party_slot == 0 || !world.rules.has(gemrb.ie.GFFlags.HAPPINESS) { return }
+    let .Some(personal) = actor.personal else { return }
+    let (old, is_new) = (personal.happiness, actor.core.ticks == 0)
+    // GetHappiness: without an alignment he is neutral
+    let alignment = actor.stat(gemrb.ie.IE_ALIGNMENT) & gemrb.ie.AL_GE_MASK
+    if alignment == 0 { alignment = gemrb.ie.AL_GE_NEUTRAL }
+    let row = std.num.clamp(world.game.reputation, 10, 200) / 10 - 1
+    let value = if world.tables.load("happy", true) is .Some(table) { table.int(row.to_u64(), (alignment - 1).to_u64()) } else { 0 }
+    let new = std.num.clamp(value, -32768, 32767).to_i16()
+    if new == old { return }
+    let _ = world.modify_actor(id) { mut a => a.modify_personal() { mut p => p.happiness = new } }
+    if is_new { return }
+    let line: Option<u64> = match value {
+        80 => .Some(HAPPY_SOUND),
+        -80 => .Some(UNHAPPY_SOUND),
+        -160 => .Some(VERY_UNHAPPY_SOUND),
+        BREAKING_POINT => .Some(LEAVING_SOUND),
+        _ => .None,
+    }
+    if line is .Some(first) { let _ = world.speak(id, first, 1) }
+    if value != BREAKING_POINT || world.party_member(0, false) == .Some(id) { return }
+    let .Some(member) = world.actor(id) else { return }
+    let stays = if world.rules.opcode("IgnoreReputationBreakingPoint") is .Some(opcode) { member.effects.find_opcode(opcode).is_some() } else { false }
+    if !stays { let _ = world.leave_party(id) }
+}
