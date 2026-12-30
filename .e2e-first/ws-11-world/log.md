@@ -167,3 +167,57 @@
 2026-12-30 stage 8: tests for the review findings: three new sections (106 lines), 4 tests fail for findings 1, 3 and 4
 2026-12-30 stage 8: findings 1, 3, 4 and 6 fixed, 1019 of 1019 tests of blood/world with --guard. The orchestrator compared the corrections with C++, no second round. The gate starts
 2026-12-30 stage 8: gate: the C++ build alone (60 s), then blood/check.sh full once: exit 0 after 1155 s. 1508 of 1508 tests with --guard, 8 of 8 slow ones with and without it, vectors 6 of 6, CTest 8 of 8, host 1 of 1. Hashes written. Waits for the user's verification, not pushed
+2026-12-30 09:05 UTC stage 12: started on TomaszCi/ws-11-stg-12 from 92ebddc04. The user approved requirements, plan, spec findings and corrections of tests in advance. Build of the C++ engine and planning start
+2026-12-30 09:18 UTC stage 12: planned. Four slices (projectile, explosion, casting, pictures), new numbers R320 to R325, T710 to T719 and D960 to D973, 2.12 split into 2.12.1 to 2.12.12
+2026-12-30 09:21 UTC stage 12: the C++ engine is built and the vector tests ran before any change. Slice 1 projectile: tests start
+2026-12-30 10:02 UTC stage 12: slice 1 projectile: 25 new tests fail for the right reason, 2 older ones wait for the PRO file (T602, T681), 2398 more lines in world.txt and 30 in known_differences_world.txt, none changed. All passed on a throwaway version, which is deleted. Implementation starts
+2026-12-30 10:27 UTC stage 12: slice 1 projectile implemented, all 1044 tests of blood/world pass with --guard on the first full run (8 min 41 s), no test was wrong. Slice 2 explosion: tests start
+2026-12-30 11:12 UTC stage 12: slice 2 explosion: 15 tests fail for the right reason, more sections in world.txt, none changed, D974 and D975 are new. Tried on a throwaway version, which is deleted. blood_vectors was compiled three times. Implementation starts
+2026-12-30 11:28 UTC stage 12: slice 2 explosion implemented, all 1163 tests of blood/world and blood/formats pass with --guard on the first full run, no test was wrong. Slice 3 casting: tests start
+2026-12-30 12:36 UTC stage 12: slice 3 casting: 23 new tests fail for the right reason, 1171 older ones pass, more sections in world.txt, none changed, D976 is new. Tried on a throwaway version, which is deleted. blood_vectors was compiled two times. Implementation starts
+2026-12-30 12:58 UTC stage 12: slice 3 casting implemented, all 1186 tests of blood/world and blood/formats pass with --guard on the first full run, no test was wrong. Slice 4 pictures: tests start
+2026-12-30 13:22 UTC stage 12: slice 4 pictures: generator, fixtures, stubs and tests are written, not run yet. The test coder stopped early and was resumed for the rest of the same task
+2026-12-30 14:01 UTC stage 12: slice 4 pictures: 16 new tests and the two of T581 fail for the right reason, more sections in world.txt, none changed, D977 is new and shows a defect of slice 1 (tint_cell). Tried on a throwaway version, which is deleted. blood_vectors was compiled three times. Implementation starts
+2026-12-30 14:30 UTC stage 12: slice 4 pictures implemented, 1198 of 1202 tests with --guard. The 4 failures (T692) are a mistake of a test helper: the step wears of the armor goes to the helper for pictures (WorldVectorsProjectiles.h:680, WorldVectorsState.h:338). A fresh test coder corrects it
+2026-12-30 14:32 UTC stage 12: the helper is corrected, the T692 tests and the affected files pass without --guard, so all 1202 tests passed at least once on this code. Review round 1 starts
+2026-12-30 14:38 UTC stage 12: new rule of the user: defects of C++ are fixed in Blood and get a D number, unsure ones are ported and listed. blood/AGENTS.md and the briefs say so. The orchestrator checks the odd behavior of stage 12 against C++ while review round 1 runs
+2026-12-30 14:46 UTC stage 12: check of the odd behavior against C++ done while the review runs: 17 defects (D978 to D994) and 7 open points, see review-stage12-1-defects.md. They are corrected with the findings of round 1
+2026-12-30 14:53 UTC stage 12: review round 1: 14 findings, 40 wrong versions, 38 caught, 1 equivalent, p2 survived, see review-stage12-1.md. The orchestrator checks the new ones against C++
+2026-12-30 14:53 UTC stage 12: the findings of round 1 are checked, D995 to D998 are new, 10 points stay open for the user. Tests for the corrections of round 1 start
+2026-12-30 16:22 UTC stage 12: tests for the corrections of round 1 are ready: 21 new tests (D978 to D998) and 21 adapted ones fail for the right reason, 46 new lines of known differences, none changed, p2 has a test. Tried on a throwaway version, which is deleted. Implementation of the corrections starts
+2026-12-30 16:51 UTC stage 12: D978 to D998 corrected, 129 of 129 in the affected files. Run with --guard: 1222 of 1224, two T618 tests run into the 180 s limit because of a slow new helper; both pass with a higher limit. D996 needs a goal at the place of the target as well. A fresh test coder does both
+2026-12-30 16:58 UTC stage 12: test for the goal of D996 ready, 5 of 77 fail for that reason; the slow helper is corrected, 36 s instead of 305 and 458 s with --guard. Implementation of the goal starts
+2026-12-30 17:10 UTC stage 12: D996 done, 1225 of 1225 with --guard in blood/world and blood/formats. The survivor p2 runs once
+2026-12-30 17:11 UTC stage 12: p2 is caught, round 1 is closed. Review round 2 starts
+2026-12-30 17:22 UTC stage 12: new rule of the user: of round 2 only high findings are corrected, the rest is documented. So far 1 medium and 3 low, the wrong versions still run
+2026-12-30 17:27 UTC stage 12: review round 2: 6 findings (2 medium, 4 low, none high), 15 wrong versions, 4 caught, 11 survived. Nothing is corrected but the documents, the rest stays open in review-stage12-2.md. Gate: C++ build starts
+2026-12-30 17:51 UTC stage 12: gate: 1611 tests with --guard and 8 slow ones pass, also with the guard, the vectors differ only in the order of three new sections of known_differences_world.txt. They are moved, no committed line changes. The failed step and the ones after it run again
+2026-12-30 18:01 UTC stage 12: gate: the order of known_differences_world.txt is right now, the C++ tests, the host test and 130 affected Blood tests pass. The vectors still fail: PictureStep of WorldVectorsProjectiles.h takes the step wears of the armor in the four sections sounds of armor, as the helper of T692 did. A fresh test coder corrects the generator
+2026-12-30 18:10 UTC stage 12: the generator is corrected (wears without = is not for pictures), world.txt and world_ticks.txt are the same as the committed ones. Line 522 of known_differences_world.txt (D903, stage 10) came out as no crash once: C++ reads outside of its memory there, 192 of 200 runs crash. It stays as it is. Full gate again
+2026-12-30 18:33 UTC stage 12: gate: the C++ build alone (52 s), then blood/check.sh full: exit 0 after 22 min. 1611 of 1611 tests with --guard, 8 of 8 slow ones with and without it, vectors 6 of 6, CTest 8 of 8, host 1 of 1. Hashes written
+
+Times of stage 12, 2026-12-30, from the times in the transcripts, in minutes:
+
+| Phase | From, UTC | To | Minutes |
+|---|---|---|---|
+| Plan, first C++ build and vector run | 09:05 | 09:21 | 16 |
+| Four slices, vectors and tests | 09:21 | 14:01 | 217 (41, 45, 68, 63) |
+| Four slices, implementation | 10:02 | 14:30 | 92 (25, 16, 22, 29) |
+| Correction of a wrong test helper | 14:30 | 14:33 | 3 |
+| Review, round 1 | 14:33 | 14:54 | 21 |
+| Corrections of round 1, D978 to D998 | 14:54 | 17:11 | 137 (tests 95, implementation 41, p2 1) |
+| Review, round 2 | 17:11 | 17:28 | 17 |
+| Gate | 17:28 | 18:33 | 65 (first run 23, repeated steps 10, generator 10, second run 22) |
+| All | 09:05 | 18:33 | 568 |
+
+| Kind of work | Minutes, about |
+|---|---|
+| Model | 199 |
+| Blood tests, also in the gate | 192 |
+| Scripts and other tools, not told apart | 75 |
+| Vectors | 39 |
+| Wrong versions | 28 |
+| C++ builds | 24 |
+| Commands that only wait, mostly for tests | 24 |
+
+The first build and vector run went on beside the planner, so the second table adds up to 13 minutes more.

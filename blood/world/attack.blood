@@ -104,9 +104,8 @@ pub fn World.init_round(mut world: World, id: ActorId, time: u32) needs { std.Lo
     if is_ending { world.auto_pause(id, AP_END_OF_ROUND) }
 }
 
-/// ResetState: an attacker shows himself.
-// shortcut: the picture of the sanctuary stays for a tick (pcf_sanctuary), until stage 12 has overlays
-pub fn World.reset_state(mut world: World, id: ActorId) needs { std.Log, gemrb.res.Resources, Effects } {
+/// CureInvisibility
+fn World.cure_invisibility(mut world: World, id: ActorId) needs { std.Log, gemrb.res.Resources, Effects } {
     let state = gemrb.ie.IE_STATE_ID
     let invisible = world.rules.invisible_state()
     let .Some(actor) = world.actor(id) else { return }
@@ -123,13 +122,27 @@ pub fn World.reset_state(mut world: World, id: ActorId) needs { std.Log, gemrb.r
             }
         }
     }
+}
+
+/// CureSanctuary: its picture goes at once.
+fn World.cure_sanctuary(mut world: World, id: ActorId) needs { std.Log, gemrb.res.Resources, Effects } {
+    if world.actor(id) is .Some(actor) {
+        let bits = actor.stat(gemrb.ie.IE_SANCTUARY)
+        world.set_overlays(id, bits, bits & ~(1u32 << gemrb.ie.OV_SANCTUARY))
+    }
     world.cause(id, id, "Cure:Sanctuary")
+}
+
+/// ResetState: an attacker shows himself.
+pub fn World.reset_state(mut world: World, id: ActorId) needs { std.Log, gemrb.res.Resources, Effects } {
+    world.cure_invisibility(id)
+    world.cure_sanctuary(id)
     world.set_modal(id, .None)
     world.delay_comment(id)
 }
 
 /// RegisterFavorite. The order of C++, which keeps the most used one in front.
-priv fn count_favourite(mut favourites: [Favourite; 4], name: gemrb.strings.ResRef) {
+fn count_favourite(mut favourites: [Favourite; 4], name: gemrb.strings.ResRef) {
     let (place, least) = (0u64, favourites[0].count)
     for i in 0u64..4 {
         if favourites[i].name == name {
@@ -213,7 +226,7 @@ priv fn World.cast_on_critical(mut world: World, id: ActorId, target: ActorId, w
     let .Some(effect) = world.weapon_effect(id, weapon, name) else { return }
     let .Some(actor) = world.actor(id) else { return }
     let level = signed_of(world.xp_level(actor, false))
-    Effects.apply_spell(mut world, effect.resource, target, id, level)
+    Effects.apply_spell(mut world, effect.resource, target, .Actor(id), level)
 }
 
 priv fn World.has_effect(world: World, id: ActorId, name: str, parameter2: u32) -> bool {
@@ -400,13 +413,6 @@ priv fn World.swing(
     let _ = world.use_weapon_on(id, target, left, .Some(WeaponBlow { damage: done, critical }))
 }
 
-/// GetProjectileByIndex. A number that is too high takes the first one.
-priv fn Rules.projectile_name(rules: Rules, number: u32) -> gemrb.strings.ResRef {
-    let highest: u32 = 0
-    for key in rules.projectile_names.keys() { highest = std.num.max(highest, key) }
-    rules.projectile_names.get_cloned(if number > highest { 0 } else { number }) ?? gemrb.strings.ResRef.new("")
-}
-
 /// GetEffect: none if the file is missing or broken.
 priv fn effect_from_file(name: gemrb.strings.ResRef, power: u32) -> Option<LiveEffect> needs { std.Log, gemrb.res.Resources } {
     if name.is_empty() { return .None }
@@ -474,17 +480,15 @@ pub fn World.use_weapon_on(mut world: World, id: ActorId, target: ActorId, left:
     let .Some(shape) = made else { return false }
 
     let level = world.tables.misc_rule("ITEM_CASTERLEVEL")
-    let projectile = Projectile {
-        name: world.rules.projectile_name(shape.number), kind: shape.number.to_u16(), form: shape.form.to_i32(), range: shape.range, caster: id.id, level,
-    }
+    let projectile = world.make_projectile(shape.number)
+    projectile.form = shape.form.to_i32()
+    projectile.range = shape.range
+    projectile.caster = id.id
+    projectile.level = level
+    projectile.data.flags &= ~PSF_FLYING
     let .Some(hit) = blow else {
         world.face(id, to)
-        projectile.target = target.id
-        projectile.area = area
-        projectile.origin = from
-        projectile.position = from
-        projectile.destination = from
-        if area is .Some(place) { if world.find_area(place) is .Some(index) { world.areas[index].projectiles.push(projectile) } }
+        if area is .Some(place) { world.launch(projectile, place, from, .Object(target.id)) }
         return true
     }
 
@@ -503,7 +507,7 @@ pub fn World.use_weapon_on(mut world: World, id: ActorId, target: ActorId, left:
         }
     }
     projectile.effects = effects
-    projectile.timeless = !is_ranged
+    if !is_ranged { projectile.timeless = true }
     if hit.critical && someone_of_us && (world.control.options.get_cloned("Critical Hit Screen Shake") ?? 1) != 0 { projectile.shake = 10 }
     let _ = world.modify_actor(id) { mut a => a.attack_projectile = .Some(projectile.clone()) }
     true

@@ -1,0 +1,891 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace gemrb.world
+
+// Casts, wild surges and the spells of a rest. The words `book`, `has`, `aura` and `spell` and the steps are those of blood/e2e/WorldVectorsProjectiles.h, which
+// that file explains. fights_tests.blood runs the sections. item_use_tests.blood has the items.
+
+// ---- words and steps ----
+
+/// The last parts of FlightField
+fn set_cast_field(mut world: World, id: ActorId, name: str, parts: [str]) needs { std.Log, gemrb.res.Resources } fails { NotFound } {
+    match name {
+        "book" => for one in parts {
+            let (spell, times) = halves(one, "/")
+            learn_for_vectors(mut world, id, resource(spell), field_int([times], 0))?
+        }
+        "has" => {
+            let slot = slot_at(world, parts[0])?
+            // PST has no table for a thing without a file, so it makes none there
+            if world.new_item(resource(parts[1]), [field_int(parts, 2), field_int(parts, 3), 0]) is .Some(item) {
+                let _ = world.modify_actor(id) { mut a => a.inventory.slots[slot] = .Some(item.clone()) }
+            }
+            world.weigh(id)
+        }
+        "aura" => { let _ = world.modify_core(.Actor(id)) { mut c => c.aura_ticks = field_bits(parts, 0) } }
+        _ => { let _ = world.modify_core(.Actor(id)) { mut c => c.spell.name = resource(parts[0]) } }
+    }
+}
+
+const INNATE_PAGE: u16 = 2
+
+/// Knows the spell and has it in the book so many times. `slots`: 0 leaves those of the creature, and an innate ability brings one.
+priv fn learn_for_vectors(mut world: World, id: ActorId, name: gemrb.strings.ResRef, times: i32, slots: i32 = 9) needs { std.Log, gemrb.res.Resources } fails { NotFound } {
+    let rules = world.rules.books()
+    let (level, kind) = {
+        let data = world.spell(name).get()?.data
+        ((data.level - 1).to_u16(), match data.kind { PRIEST => 0u16, INNATE => 2, _ => 1 })
+    }
+    let page = gemrb.formats.KnownSpell { name, level, kind }
+    let is_ordered = world.rules.has(gemrb.ie.GFFlags.ORDERED_KNOWN_SPELLS)
+    let _ = world.modify_actor(id) { mut a =>
+        // the book of the creature may have slots
+        if slots != 0 || level.to_u64() >= a.spellbook.level_count(kind.to_u64()) { a.spellbook.set_slots(rules, kind.to_u64(), level.to_u64(), slots) }
+        if slots == 0 && kind == INNATE_PAGE { a.spellbook.set_slots(rules, kind.to_u64(), level.to_u64(), a.spellbook.slots(kind.to_u64(), level.to_u64(), false).to_i32() + 1) }
+        let known = a.spellbook.books[kind.to_u64()][level.to_u64()].known.len()
+        // BG2 has the last name first
+        a.spellbook.books[kind.to_u64()][level.to_u64()].known.insert(if is_ordered { 0 } else { known }, page) ?? ()
+        for _ in 0..times { let _ = a.spellbook.memorize(rules, page, true) }
+    }
+}
+
+/// ObjectNamed
+priv fn object_named(world: World, fight: Fight, name: str) -> ScriptableRef fails { NotFound } {
+    let area = world.areas[0]
+    let here = AreaId { id: area.core.id }
+    match name {
+        "door" => .Door(DoorId { area: here, id: area.doors[0].core.id }),
+        "region" => .Region(RegionId { area: here, id: area.regions[0].core.id }),
+        _ => .Actor(person_of(fight, name)?),
+    }
+}
+
+/// CastText
+priv fn cast_state_text(world: World, fight: Fight, who: ScriptableRef) -> str fails { NotFound } {
+    let core = world.core(who).get()?
+    let text = "is ${res_text(core.spell.name)}/${core.spell.header} to ${number_or_dash(core.last.spell_target)} at ${point_text(core.last.target_position)} aura ${core.aura_ticks}"
+    let actor: Option<view Actor> = if who is .Actor(id) { world.actor(id) } else { .None }
+    if actor is .Some(a) { text.push(" surge ${surge_changes_text(a.wild_surge)}") }
+    let letters = fight.people.keys()
+    letters.sort()
+    for letter in letters {
+        let last = world.actor(person_of(fight, letter)?).get()?.core.last
+        if last.trigger != 0 { text.push(" $letter saw ${id_text(last.trigger)}") }
+        if last.spell_on_me != 0xFFFFFFFF { text.push(" on $letter ${last.spell_on_me}") }
+    }
+    if actor is .Some(a) && a.personal is .Some(personal) {
+        let first = personal.favourite_spells[0]
+        text.push(" favourite ${res_text(first.name)}*${first.count}")
+    }
+    for pro in world.areas[0].projectiles {
+        text.push("; ${pro.kind} from ${point_text(pro.position)} to ${point_text(pro.destination)} speed ${pro.data.speed} level ${pro.level}")
+        for one in pro.effects.effects {
+            let e = one.effect
+            let half = if e.save_for_half != 0 { " half" } else { "" }
+            text.push(" ${e.opcode}:${e.dice_thrown}d${e.dice_sides} save ${hex_text(e.save_type)}+${signed(e.save_bonus)}$half target ${e.target} slot ${e.slot}")
+        }
+    }
+    text
+}
+
+priv fn surge_changes_text(surge: WildSurge) -> str {
+    "${surge.castings}/${surge.projectile}/${surge.speed}/${surge.saving_throw}/${surge.target_change}/${surge.target_type}"
+}
+
+/// "effect on #1 by #2 ..." is one of the caster in the vectors. Here it is "effects on #1 ...".
+priv fn without_caster(line: str) -> str {
+    let parts = line.split("effect on ")
+    let text = parts[0].clone()
+    for i in 1..parts.len() {
+        let words = parts[i].split(" ")
+        text.push("effects on ${words[0]} ${std.text.join([words[k].clone() for k in 3..words.len()], " ")}")
+    }
+    text
+}
+
+priv fn has_letter(parts: [str], i: u64, letter: str) -> bool { i < parts.len() && parts[i].contains(letter) }
+
+/// The other way: what `World.cause` gives has no source, and is always one effect of the actor itself.
+priv fn with_caster(events: str) -> str {
+    let parts: Vec<str> = []
+    for part in events.split("; ") {
+        let words = part.split("effects on ")
+        if words.len() == 2 && part.ends_with("t1d0r-s-i0x0d0") {
+            let (who, effect) = halves(words[1], " ")
+            parts.push("${words[0]}effect on $who by $who $effect")
+        } else { parts.push(part.clone()) }
+    }
+    std.text.join(parts, "; ")
+}
+
+/// CastStep. None if it is no step of this file.
+fn cast_step(mut world: World, fight: Fight, parts: [str]) -> Option<str> needs { Effects, GuiRules, std.Log, gemrb.res.Resources } fails { NotFound } {
+    if parts[0] == "rests" {
+        world.control.options.insert(SPELLS_HEAL.clone(), 1)
+        let answer = "${bit(world.cast_on_rest(field_bits(parts, 1) != 0))}"
+        let _ = world.control.options.remove(SPELLS_HEAL)
+        let letters = fight.people.keys()
+        letters.sort()
+        for letter in letters {
+            let a = world.actor(person_of(fight, letter)?).get()?
+            if a.party_slot == 0 { continue }
+            let counts = ["${a.spellbook.count_spell(resource(name), .None, true)}" for name in ["HLIGHT", "HGREAT", "HALL", "HREST", "HSELF"]]
+            answer.push(" $letter ${std.text.join(counts, " ")}")
+        }
+        return .Some(answer)
+    }
+    if parts[0] == "applies" {
+        let caster = object_named(world, fight, parts[2])?
+        world.launch_spell_at(resource(parts[1]), AreaId { id: world.areas[0].core.id }, dotted_point(parts[3]), caster, field_int(parts, 4), fight.clock)
+        return .Some(cast_state_text(world, fight, caster)?)
+    }
+    if !["casts", "ends", "direct", "uses", "aura", "fails"].any({ name => name == parts[0] }) { return .None }
+    let who = object_named(world, fight, parts[1])?
+    let result = "-"
+    match parts[0] {
+        "casts" => {
+            let _ = world.modify_core(who) { mut c => c.spell.name = resource(parts[2]) }
+            let (deplete, instant, unchecked, level) = (has_letter(parts, 4, "d"), has_letter(parts, 4, "i"), has_letter(parts, 4, "u"), field_int(parts, 5))
+            let ticks = if parts[3].contains(".") { world.cast_spell_at(who, dotted_point(parts[3]), deplete, instant, unchecked, level) } else {
+                let target = object_named(world, fight, parts[3])?
+                world.cast_spell(who, target, deplete, instant, unchecked, level)
+            }
+            result = if ticks is .Some(count) { "$count" } else { "-1" }
+        }
+        "ends" => {
+            let aims = world.core(who).get()?.last.spell_target != 0
+            if has_letter(parts, 3, "o") || (aims && !has_letter(parts, 3, "p")) { world.finish_cast(who, field_int(parts, 2), has_letter(parts, 3, "k")) } else { world.finish_cast_at(who, field_int(parts, 2), has_letter(parts, 3, "k")) }
+        }
+        "direct" => {
+            let (name, level, keeps, deplete) = (resource(parts[2]), field_int(parts, 4), has_letter(parts, 5, "k"), has_letter(parts, 5, "d"))
+            if parts[3].contains(".") { world.cast_directly_at(who, dotted_point(parts[3]), name, level, keeps, deplete) } else {
+                let target = object_named(world, fight, parts[3])?
+                world.cast_directly(who, target, name, level, keeps, deplete)
+            }
+        }
+        "uses" => {
+            let id = person_of(fight, parts[1])?
+            let (slot, which, flags) = (slot_at(world, parts[2])?, field_int(parts, 3), field_bits(parts, 5))
+            let is_used = if parts[4].contains(".") { world.use_item_at(id, slot, which, dotted_point(parts[4]), flags, fight.clock) } else {
+                let target = object_named(world, fight, parts[4])?
+                world.use_item(id, slot, which, target, flags, fight.clock)
+            }
+            result = "${bit(is_used)}"
+        }
+        "aura" => result = "${bit(world.is_aura_polluted(who))}",
+        _ => {
+            let a = world.actor(person_of(fight, parts[1])?).get()?
+            result = "${world.spell_failure(a, true)} ${world.spell_failure(a, false)}"
+        }
+    }
+    .Some("$result ${cast_state_text(world, fight, who)?}")
+}
+
+// ---- T619 ----
+
+/// Casting of WorldVectors.h.
+priv fn casting_lines(game: str, seed: u64) -> gemrb.testkit.Vectors needs {
+    Creatures, Notes, Effects, GuiRules, std.Log, gemrb.res.Resources, std.test.Asserts
+} fails { AreaError, NotFound } {
+    let world = vector_world(seed)?
+    world.control.options.insert("Bored Timeout", 0)
+    let area = world.game.current.get()?
+    let door: ScriptableRef = .Door(DoorId { area, id: world.areas[0].doors[0].core.id })
+    let trap: ScriptableRef = .Region(RegionId { area, id: world.areas[0].regions[0].core.id })
+    // C++ tells a door its state as it loads it: trigger_harmlessopened or trigger_harmlessclosed
+    world.add_trigger(door, TriggerEntry { id: if game == "pst" { 0x9d } else { 0x9e } })
+    let _ = fight_events_text(mut world)
+    let inputs = gemrb.testkit.Inputs.new(seed)
+    world.rng = gemrb.rng.Rng.new(seed)
+    let lines = gemrb.testkit.Vectors.new(120)
+    for n in 0u32..300 {
+        let id = put_creature(mut world, area, .Protagon, at(600, 900))?
+        make_person(mut inputs, mut world, id, n, game)?
+        let x = inputs.pick(-300, 300)
+        let y = inputs.pick(-300, 300)
+        let other = put_creature(mut world, area, .Rabbit, at(600 + x, 900 + y))?
+        let name = resource(["WMAGIC1", "WMAGIC2", "WMAGIC3", "WPRAY1", "WPRAY2", "WINNATE", "WPOINT"][inputs.pick(0, 6).to_u64()])
+        let is_known = inputs.pick(0, 3) != 0
+        let state = inputs.pick(0, 11)
+        let failure = if state == 2 { inputs.pick(0, 100) } else { 0 }
+        let surge = if state == 5 { inputs.pick(-20, 60) } else { 0 }
+        let force = if state == 5 { inputs.pick(0, 1) } else { 0 }
+        let speed = if state == 6 { inputs.pick(-5, 12) } else { 0 }
+        // the others have no table
+        if game != "bg2" && (state == 5 || state == 9) { state = 0 }
+        let target = inputs.pick(0, 3)
+        let instant = inputs.pick(0, 2) == 0
+        let deplete = inputs.pick(0, 1) != 0
+        let unchecked = inputs.pick(0, 4) == 0
+        let level = inputs.pick(0, 24)
+        if level > 20 { level = 0 }
+        let has_aura = inputs.pick(0, 3) == 0
+        if is_known { learn_for_vectors(mut world, id, name, 1, 0)? }
+        let _ = world.modify_actor(id) { mut a => a.base[gemrb.ie.IE_EA.to_u64()] = gemrb.ie.EA_PC }
+        let _ = world.modify_actor(other) { mut a => a.base[gemrb.ie.IE_EA.to_u64()] = gemrb.ie.EA_ENEMY }
+        world.create_derived_stats(id)
+        world.refresh_effects(id)
+        world.refresh_effects(other)
+
+        let before = world.areas[0].flags
+        let wizard: Option<ActorId> = .None
+        match state {
+            1 => { let _ = world.modify_actor(id) { mut a => a.modified[gemrb.ie.IE_STATE_ID.to_u64()] |= gemrb.ie.STATE_SILENCED } }
+            2 => for stat in [gemrb.ie.IE_SPELLFAILUREMAGE, gemrb.ie.IE_SPELLFAILUREPRIEST, gemrb.ie.IE_SPELLFAILUREINNATE] { set_stat(mut world, id, stat, failure) }
+            // C++ looks for the bit in other flags, which the vectors set (D964)
+            3 => world.areas[0].flags |= AF_DEADMAGIC,
+            4 => set_stat(mut world, id, gemrb.ie.IE_DEADMAGIC, 1),
+            5 => {
+                set_stat(mut world, id, gemrb.ie.IE_SURGEMOD, surge)
+                set_stat(mut world, id, gemrb.ie.IE_FORCESURGE, force)
+            }
+            6 => set_stat(mut world, id, gemrb.ie.IE_MENTALSPEED, speed),
+            7 => set_stat(mut world, id, gemrb.ie.IE_AURACLEANSING, 1),
+            8 => world.set_position(other, at(610, 900), false),
+            9 => {
+                set_stat(mut world, id, gemrb.ie.IE_FORCESURGE, 1)
+                set_stat(mut world, id, gemrb.ie.IE_CHAOSSHIELD, 1)
+            }
+            10 => {
+                let helper = put_creature(mut world, area, .Protagon, at(640, 900))?
+                let _ = world.modify_actor(id) { mut a => set_both(mut a, gemrb.ie.IE_EA, gemrb.ie.EA_ENEMY) }
+                let _ = world.modify_actor(helper) { mut a =>
+                    set_both(mut a, gemrb.ie.IE_EA, gemrb.ie.EA_PC)
+                    a.modified[gemrb.ie.IE_SPELLCRAFT.to_u64()] = 30
+                }
+                wizard = .Some(helper)
+            }
+            _ => {}
+        }
+        let who = match n % 11 { 9 => door, 10 => trap, _ => ScriptableRef.Actor(id) }
+        let _ = world.modify_core(who) { mut c =>
+            if has_aura { c.aura_ticks = 50 }
+        }
+        let _ = fight_events_text(mut world)
+        let seeds = world.rng.clone()
+
+        let is_polluted = world.is_aura_polluted(who)
+        let _ = world.modify_core(who) { mut c => c.spell.name = name }
+        let aim = if target == 2 { who } else { ScriptableRef.Actor(other) }
+        let there = world.actor(other).get()?.core.position
+        let spot = there.add(at(30, 20))
+        let ticks = if target != 0 { world.cast_spell(who, aim, deplete, instant, unchecked, level) } else { world.cast_spell_at(who, spot, deplete, instant, unchecked, level) }
+        let person = {
+            let a = world.actor(id).get()?
+            person_text(a)
+        }
+        let start = "$n cast $person ${res_text(name)} by ${id_text(world.core(who).get()?.id)} ${n % 11} state $state/$failure/$surge/$force/$speed"
+        let how = "known ${bit(is_known)} target $target ${point_text(there)} once ${bit(instant)} deplete ${bit(deplete)} unchecked ${bit(unchecked)} level $level aura ${bit(has_aura)} polluted ${bit(is_polluted)}"
+        let time = if ticks is .Some(count) { "$count" } else { "-1" }
+        let count = draws(mut seeds, world.rng)
+        lines.line("$start $how time $time ${caster_state(world, who)?} draws $count${with_caster(fight_events_text(mut world))}")
+        if ticks is .Some(passed) {
+            world.game.time = world.game.time.wrapping_add(passed)
+            if target == 3 { let _ = world.modify_actor(other) { mut a => set_both(mut a, gemrb.ie.IE_STATE_ID, gemrb.ie.STATE_DEAD) } }
+            if target != 0 { world.finish_cast(who, level, false) } else { world.finish_cast_at(who, level, false) }
+        }
+        let flights = ""
+        for pro in world.areas[0].projectiles {
+            let way = "at ${point_text(pro.position)} goal ${point_text(pro.destination)} to ${number_or_dash(pro.target)}"
+            flights.push(" pro ${projectile_kind_text(pro)} $way ${if pro.effects.effects.is_empty() { "-" } else { effects_text(pro.effects) }}")
+        }
+        let core = world.core(who).get()?
+        let left = bit(world.actor(id).get()?.spellbook.has_spell(name))
+        let seen = "triggers ${core_triggers_text(core)} and ${core_triggers_text(world.actor(other).get()?.core)}"
+        let end = "$n end ${res_text(core.spell.name)}/${core.spell.header} stance ${stance_or_none(world, who)} left $left $seen surge ${surge_or_none(world, who)}$flights"
+        let later = draws(mut seeds, world.rng)
+        lines.line("$end draws $later${with_caster(fight_events_text(mut world))}")
+
+        let _ = world.modify_core(who) { mut c =>
+            c.triggers = []
+            c.aura_ticks = 0
+        }
+        world.areas[0].flags = before
+        world.areas[0].projectiles = []
+        let _ = world.remove_actor(id)
+        let _ = world.remove_actor(other)
+        if wizard is .Some(helper) { let _ = world.remove_actor(helper) }
+    }
+    lines
+}
+
+priv fn set_stat(mut world: World, id: ActorId, stat: u32, value: i32) { let _ = world.modify_actor(id) { mut a => a.modified[stat.to_u64()] = to_bits(value) } }
+
+priv fn stance_or_none(world: World, who: ScriptableRef) -> i32 { if who is .Actor(id) && world.actor(id) is .Some(a) { a.motion.stance.to_i32() } else { -1 } }
+
+priv fn surge_or_none(world: World, who: ScriptableRef) -> str { if who is .Actor(id) && world.actor(id) is .Some(a) { surge_changes_text(a.wild_surge) } else { "-" } }
+
+priv fn caster_state(world: World, who: ScriptableRef) -> str fails { NotFound } {
+    let core = world.core(who).get()?
+    let aim = "to ${number_or_dash(core.last.spell_target)} at ${point_text(core.last.target_position)}"
+    "is ${res_text(core.spell.name)}/${core.spell.header} $aim stance ${stance_or_none(world, who)} aura ${core.aura_ticks} surge ${surge_or_none(world, who)}"
+}
+
+priv fn check_casting(game: str, seed: u64) needs { std.sys.Fs, std.Log, std.test.Asserts } fails { std.sys.IoError, std.Malformed, NotFound, AreaError } {
+    let lines = provide { gemrb.res.Live(game_files(game)?), Creatures.Files, Noted } { casting_lines(game, seed)? }
+    lines.assert_equal("world.txt", "casting in $game")?
+}
+
+test "T619 casting in BG2" { provide { std.sys.Host, std.Log.Null } { check_casting("bg2", 619)? } }
+test "T619 casting in Heart of Winter" { provide { std.sys.Host, std.Log.Null } { check_casting("how", 6190)? } }
+test "T619 casting in IWD2" { provide { std.sys.Host, std.Log.Null } { check_casting("iwd2", 6191)? } }
+test "T619 casting in Planescape" { provide { std.sys.Host, std.Log.Null } { check_casting("pst", 6192)? } }
+
+// ---- T715 and T716 ----
+
+/// What C++ does in another way in a cast with a surge. `gone`: which of the effects on the caster come only there, counted from 0 (D979). `targets`: the numbers of those to whom the
+/// projectiles fly (D980). `save`: the change of the saving throw (D981).
+priv struct SurgeChange { line: u64, gone: Vec<u64> = [], targets: Vec<u32> = [], save: str = "" }
+
+/// The four in these sections, by their number.
+priv fn place_of_number(id: u32) -> str { ["600,900", "700,900", "600,1000", "700,1000"][(id - 12).to_u64()].clone() }
+
+priv fn SurgeChange.applied(change: SurgeChange, line: str) -> str {
+    let text = line.clone()
+    if !change.gone.is_empty() {
+        // the events are the last part of a line
+        let parts = text.split(" | ")
+        let last = parts.len() - 1
+        let count: u64 = 0
+        let once: Vec<str> = []
+        for event in parts[last].split("; ") {
+            // one effect on the caster, and not the one of the start of a cast
+            if event.starts_with("effects on #") && event.split(" ").len() == 4 && event.contains(" 17(") && !event.contains(" 17(1,0)") {
+                count += 1
+                if change.gone.contains(count - 1) { continue }
+            }
+            once.push(event.clone())
+        }
+        parts[last] = std.text.join(once, "; ")
+        text = std.text.join(parts, " | ")
+    }
+    let old = text.split(" by #")[0].split(" to #")
+    let number = number_at(old[old.len() - 1], 10)
+    for target in change.targets {
+        text = replace_first(text, " to ${place_of_number(number)} speed", " to ${place_of_number(target)}  speed")
+        text = replace_first(text, " to #$number by", " to #$target  by")
+    }
+    if change.save != "" { text = replace_first(text, "+0 target", "+${change.save} target") }
+    text.replace("  ", " ")
+}
+
+priv fn replace_first(text: str, from: str, to: str) -> str {
+    let (before, after) = halves(text, from)
+    if after == "" { text.clone() } else { "$before$to$after" }
+}
+
+test "T715 wild surges" {
+    provide { std.sys.Host, std.Log.Null } {
+        let lines = [without_caster(line) for line in gemrb.testkit.section_lines("world.txt", "wild surges in bg2")?]
+        let differ: Vec<SurgeChange> = [SurgeChange { line, gone: [0] } for line in [77u64, 81, 85, 89, 93, 105, 117, 297]]
+        for (line, target) in [(97u64, 13u32), (101, 14), (109, 14), (113, 15), (121, 15), (216, 14), (220, 14), (293, 15), (301, 15), (305, 15)] {
+            differ.push(SurgeChange { line, gone: [0], targets: [target] })
+        }
+        for line in [184u64, 188] { differ.push(SurgeChange { line, gone: [0, 1], targets: [15, 14] }) }
+        for line in [284u64, 288] { differ.push(SurgeChange { line, gone: [1] }) }
+        for line in [276u64, 280] { differ.push(SurgeChange { line, targets: [14] }) }
+        for line in [125u64, 129, 133] { differ.push(SurgeChange { line, save: "-20" }) }
+        for line in [137u64, 141, 145, 192, 196, 268, 272, 412] { differ.push(SurgeChange { line, save: "4" }) }
+        check_flights("wild surges in bg2", [(change.line, lines[change.line - 1].clone(), change.applied(lines[change.line - 1])) for change in differ])?
+    }
+}
+
+/// D996: C++ follows the target of a spell for the dead.
+priv fn unfollowed(target: str) -> Vec<(u64, str, str)> { [(34, " to $target by", " to - by")] }
+
+test "T716 casts in special places in BG2" { provide { std.sys.Host, std.Log.Null } { 
+    let told = "markup [color=5593ACFF]$$1 - [/color][p][color=FF0000FF]$$H139[/color][/p]"
+    let lines = [without_caster(line) for line in gemrb.testkit.section_lines("world.txt", "casts in special places in bg2")?]
+    let changes = unfollowed("#13")
+    // D994: the end of a cast has the level of its start, and the next cast has its own
+    changes.push((234, " draws 1 | $told; ", " draws 0 | "))
+    changes.push((239, lines[238].clone(), lines[238].replace(" level 7 ", " level 8 ").replace(" draws 13 | ", " draws 12 | ").replace("x0d0; $told; ", "x0d0; ")))
+    changes.push((242, " draws 0", " draws 1 | $told"))
+    check_flights("casts in special places in bg2", changes)?
+ } }
+test "T716 casts in special places in Heart of Winter" { provide { std.sys.Host, std.Log.Null } { check_flights("casts in special places in how", unfollowed("#13"))? } }
+test "T716 casts in special places in IWD2" { provide { std.sys.Host, std.Log.Null } { check_flights("casts in special places in iwd2", unfollowed("#14"))? } }
+test "T716 casts in special places in Planescape" { provide { std.sys.Host, std.Log.Null } { check_flights("casts in special places in pst", unfollowed("#14"))? } }
+
+/// D976: C++ has no special spells until it loads the first spell, so in the first two cases it does not see that somebody is hurt.
+priv fn spells_not_loaded() -> Vec<(u64, str, str)> { [(3, "= 0 a", "= 1 a"), (5, "= 0 a", "= 1 a")] }
+
+test "T716 healing on a rest in BG2" { provide { std.sys.Host, std.Log.Null } { check_flights("healing on a rest in bg2", spells_not_loaded())? } }
+test "T716 healing on a rest in IWD2" { provide { std.sys.Host, std.Log.Null } { check_flights("healing on a rest in iwd2", spells_not_loaded())? } }
+
+// ---- rules that no vector reaches: only read from C++, not run ----
+
+/// Who stands at 600,900 in the folder `casting`, and a rabbit at 700,900.
+priv fn casting_world() -> (World, AreaId, ActorId, ActorId) needs { Creatures, Notes, Effects, GuiRules, std.Log, gemrb.res.Resources } fails { AreaError, NotFound } {
+    let world = vector_world(1)?
+    let area = world.game.current.get()?
+    let id = add_member(mut world, area, at(600, 900))?
+    let other = put_creature(mut world, area, .Rabbit, at(700, 900))?
+    let _ = game_events_text(mut world)
+    (world, area, id, other)
+}
+
+/// Movable::SetStance stops the sound of a cast when its caster leaves the stance of the end.
+test "T716 the sound of a cast ends with the stance" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { gemrb.res.Live(fight_files("bg2", "casting", "projectiles")?), Creatures.Files, Noted } {
+            let (world, _, id, other) = casting_world()?
+            let _ = world.modify_core(.Actor(id)) { mut c => c.spell.name = resource("SPWI301") }
+            assert world.cast_spell(.Actor(id), .Actor(other), false, false, true, 5) == .Some(36)
+            let numbers: Vec<u32> = []
+            for event in world.take_events() { if event is .Sound(sound) && sound.channel == "CASTING" { numbers.push(sound.number) } }
+            assert numbers.len() == 1 && numbers[0] != 0 && world.actor(id).get()?.casting_sound == numbers[0]
+            // from the stance of the cast to that of its end, and from there to the same one
+            for _ in 0..2 { world.set_stance(id, 3) }
+            assert world.take_events().filter({ event => event is .ChangeSound(_) }).is_empty()
+            world.set_stance(id, 7)
+            let stops = world.take_events().filter { event => event is .ChangeSound(_) }
+            assert stops == [.ChangeSound(SoundChange { number: numbers[0], order: .Stop })]
+            assert world.actor(id).get()?.casting_sound == 0
+        }
+    }
+}
+
+/// SpellcraftCheck: the first member who knows enough tells the spell of an enemy, above the head of that one.
+test "T716 a member recognizes the spell of an enemy" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { gemrb.res.Live(fight_files("iwd2", "casting", "projectiles")?), Creatures.Files, Noted } {
+            // skill, whose spell, and whether it is told. The spell has the level 3, and the roll is from 1 to 20.
+            for (skill, allegiance, is_told) in [(40u32, gemrb.ie.EA_ENEMY, true), (40, gemrb.ie.EA_NEUTRAL, true), (40, gemrb.ie.EA_CONTROLLABLE, false), (0, gemrb.ie.EA_ENEMY, false)] {
+                let (world, _, member, other) = casting_world()?
+                let _ = world.modify_actor(member) { mut a => set_both(mut a, gemrb.ie.IE_SPELLCRAFT, skill) }
+                let _ = world.modify_actor(other) { mut a =>
+                    set_both(mut a, gemrb.ie.IE_EA, allegiance)
+                    // how far away he is seen
+                    set_both(mut a, gemrb.ie.IE_VISUALRANGE, 28)
+                }
+                let _ = world.modify_core(.Actor(other)) { mut c => c.spell.name = resource("SPWI301") }
+                assert world.cast_spell(.Actor(other), .Actor(member), false, false, true, 5).is_some()
+                let told = [message.clone() for event in world.take_events() if event is .Message(message) && message.over_head.is_some()]
+                assert told.len() == bit(is_told).to_u64()
+                if is_told {
+                    assert told[0].over_head == .Some(.Actor(other)) && told[0].text == .Constant(gemrb.ie.HCStrings.Casts)
+                    assert token_of(told[0], "SPELL") == .Some("9001")
+                }
+            }
+        }
+    }
+}
+
+/// CastSpellEnd puts the last trigger back, but only as it is after the projectile. By then a spell with a number has told its own caster (SeeSpellCast).
+test "T716 the last trigger of a caster" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { gemrb.res.Live(fight_files("bg2", "casting", "projectiles")?), Creatures.Files, Noted } {
+            for is_place in [false, true] {
+                for (name, has_number) in [("SPWI301", true), ("CBARE", false)] {
+                    let (world, _, id, other) = casting_world()?
+                    // the demo has no svtriobj.ids. trigger_spellcast is saved, TF_SAVED is 2
+                    world.rules.trigger_flags = Vec.filled(400, 0)
+                    world.rules.trigger_flags[0x91] = 2
+                    let _ = world.modify_core(.Actor(id)) { mut c => c.last.trigger = 777 }
+                    if is_place { world.cast_directly_at(.Actor(id), at(700, 900), resource(name), 5, false, false) } else {
+                        world.cast_directly(.Actor(id), .Actor(other), resource(name), 5, false, false)
+                    }
+                    assert world.core(.Actor(other)).get()?.last.trigger == id.id
+                    assert world.core(.Actor(id)).get()?.last.trigger == if has_number { id.id } else { 777 }
+                }
+            }
+        }
+    }
+}
+
+/// A rest heals at once if it goes on until all are healed, and with projectiles otherwise.
+test "T716 a rest casts the spells" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { gemrb.res.Live(fight_files("bg2", "casting", "projectiles")?), Scripts.Off, Creatures.Files, Noted } {
+            for option in [0i32, 1] {
+                let (world, area, id, _) = casting_world()?
+                learn_for_vectors(mut world, id, resource("HLIGHT"), 1)?
+                let _ = world.modify_actor(id) { mut a =>
+                    set_both(mut a, gemrb.ie.IE_HITPOINTS, 5)
+                    set_both(mut a, gemrb.ie.IE_MAXHITPOINTS, 20)
+                }
+                world.control.options.insert("Heal Party on Rest", option)
+                assert !world.rest_party(0, .None, 1)
+                let applied = Notes.written().filter { note => note.1.starts_with("spell HLIGHT on ") }
+                let launched = world.area(area).get()?.projectiles.len()
+                if option == 0 { assert applied.is_empty() && launched == 1 } else { assert !applied.is_empty() && launched == 0 }
+            }
+        }
+    }
+}
+
+// ---- T625 ----
+
+test "T625 nobody casts in an area without magic (D964)" {
+    let refused = "-1 is -/-1 to - at -1,-1 aura 100"
+    let nothing = "- is -/-1 to - at -1,-1 aura 100"
+    let actor = " surge 0/0/0/0/0/0 favourite -*0"
+    let failed = "[p][color=FF0000FF]$$H145[/color][/p]"
+    provide { std.sys.Host, std.Log.Null } {
+        let lines = [without_caster(line) for line in gemrb.testkit.section_lines("known_differences_world.txt", "a cast in an area without magic (D964)")?]
+        check_fights("a cast in an area without magic (D964)", [
+            (3, halves(lines[2], " = ").1, "$refused$actor | a[stance 7] draws 0 | markup [color=5593ACFF]$$1 - [/color]$failed"),
+            (4, halves(lines[3], " = ").1, "$nothing$actor | draws 0"),
+            (9, halves(lines[8], " = ").1, "$refused | draws 0 | say ff0000ff $$H145"),
+            (10, halves(lines[9], " = ").1, "$nothing | draws 0"),
+        ], "known_differences_world.txt", false, "projectiles")?
+    }
+}
+
+/// With a cast that fails nothing is cast. Without anybody who counts as a target the cast goes on unchanged.
+test "T625 wild surges that end the program (D965)" {
+    provide { std.sys.Host, std.Log.Null } {
+        let failed = "- is -/-1 to - at -1,-1 aura 0 surge 0/0/0/0/0/0 favourite -*0 | a[stance 7] draws 2"
+        let texts = "markup [color=5593ACFF]$$1 - [/color][p][color=FF0000FF]$$H147 $$5008[/color][/p]; markup [color=5593ACFF]$$1 - [/color][p][color=FF0000FF]$$H146[/color][/p]"
+        // the same as a cast without a surge, but for the text of the surge
+        let state = "- is -/-1 to - at -1,-1 aura 0 surge 0/0/0/0/0/0 on c 2301 favourite -*0"
+        let changes = "a[stance 3; triggers 91(#12,2301),91(#12,2301)] c[triggers 91(#12,2301),a1(#12,2301)]"
+        let flight = "by #12 shake 0 timeless 0 effects 12(0,524288,0,0)v0p0t1d0r-sSPWI301c#12] draws 11"
+        let pro = "speed 20 level 5 12:3d6 save 1+0 target 2 slot 65535"
+        let name = "markup [color=5593ACFF]$$1 - [/color][p][color=FF0000FF]"
+        let events = "$name$$H147 $$5009[/color][/p]; sound DONE 100 at 600,900,0; effects on #12 160(0,0)t1d0r-s-i0x0d0; effects on #12 17(3,1)t1d0r-sSPWI301i65535x0d0"
+        let at_actor = "$state; 620 from 600,931 to 640,900 $pro | $changes flies[plain 620 to #13 $flight | $events; $name$$H56 $$9001 : $$1[/color][/p]; flags 8"
+        let at_place = "$state; 620 from 600,931 to 700,900 $pro | $changes flies[plain 620 to - $flight | $events; $name$$9001 : $$1[/color][/p]; flags 8"
+        check_fights("wild surges that end the program (D965)", [(3, "crash", "$failed | $texts"), (5, "crash", "$failed | $texts"), (7, "crash", at_actor), (9, "crash", at_place)], "known_differences_world.txt", false, "projectiles")?
+    }
+}
+
+/// Codes without the number behind the point, which read behind the end of a list in C++, and rolls that have no row.
+test "T625 wild surges without a number or a row (D965)" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { gemrb.res.Live(fight_files("bg2", "broken", "projectiles")?), Creatures.Files, Noted } {
+            for row in 1i64..=12 {
+                // of the rows 8 and 9 there are vectors
+                if row == 8 || row == 9 { continue }
+                let (world, area, id, other) = casting_world()?
+                let rng = gemrb.rng.Rng.new(7)
+                world.rng = rng.clone()
+                let roll = rng.between(1, 100) ?? 0
+                let _ = world.modify_actor(id) { mut a =>
+                    a.modified[gemrb.ie.IE_FORCESURGE.to_u64()] = 7
+                    a.modified[gemrb.ie.IE_SURGEMOD.to_u64()] = to_bits((row - roll).to_i32())
+                }
+                world.cast_directly(.Actor(id), .Actor(other), resource("SPWI301"), 5, true, false)
+                let pro = only_projectile(world, area)?
+                assert world.area(area).get()?.projectiles.len() == 1
+                assert pro.kind == 620 && pro.target == other.id && pro.data.speed == 20 && pro.level == 5
+                let entries: Vec<str> = []
+                for event in world.take_events() {
+                    if event is .Message(message) && message.text == .Constant(gemrb.ie.HCStrings.WildSurge) { entries.push(token_of(message, "ENTRY") ?? "?") }
+                }
+                assert entries == if row <= 9 { ["${5000 + row}"] } else { [] }
+            }
+        }
+    }
+}
+
+test "T625 casts and items without an area (D966)" {
+    provide { std.sys.Host, std.Log.Null } {
+        let cast = "-1 is -/-1 to - at -1,-1 aura 100 surge 0/0/0/0/0/0 favourite -*0 | a[stance 7] draws 0"
+        let used = "0 is -/-1 to - at -1,-1 aura 0 surge 0/0/0/0/0/0 favourite -*0 | draws 0"
+        check_fights("casts and items without an area (D966)", [(3, "crash", cast.clone()), (5, "crash", cast), (7, "crash", used.clone()), (9, "crash", used)], "known_differences_world.txt", false, "projectiles")?
+    }
+}
+
+test "T625 a wild surge that rolls again casts at a place, too (D840)" {
+    provide { std.sys.Host, std.Log.Null } {
+        let known = gemrb.testkit.section_lines("known_differences_world.txt", "a wild surge that rolls again, for a place (D840)")?
+        assert known == ["at an actor, projectiles 1 1 1 2 1 1 1 1 0 1 1 1", "at a place, projectiles 0 0 0 0 0 0 0 0 0 0 0 0"]
+        // Rows of that section have files of games, so here they are those of the folder `casting`: 15 rolls twice more, 16 once. An actor is as in
+        // the vectors of T715, and a place has to be the same.
+        provide { gemrb.res.Live(fight_files("bg2", "casting", "projectiles")?), Creatures.Files, Noted } {
+            for row in [15i64, 16] {
+                let most: u64 = 0
+                for seed in 1u64..=12 {
+                    let counts: Vec<u64> = []
+                    for is_place in [false, true] {
+                        let (world, area, id, other) = casting_world()?
+                        let rng = gemrb.rng.Rng.new(seed)
+                        world.rng = rng.clone()
+                        let roll = rng.between(1, 100) ?? 0
+                        let _ = world.modify_actor(id) { mut a =>
+                            a.modified[gemrb.ie.IE_FORCESURGE.to_u64()] = 7
+                            a.modified[gemrb.ie.IE_SURGEMOD.to_u64()] = to_bits((row - roll).to_i32())
+                        }
+                        if is_place { world.cast_directly_at(.Actor(id), at(700, 950), resource("SPWI301"), 5, true, false) } else {
+                            world.cast_directly(.Actor(id), .Actor(other), resource("SPWI301"), 5, true, false)
+                        }
+                        let flying = world.area(area).get()?.projectiles
+                        counts.push(flying.len())
+                        if is_place && flying.len() != 0 { assert flying[0].target == 0 && flying[0].destination != at(600, 900) }
+                    }
+                    assert counts[0] == counts[1]
+                    most = std.num.max(most, counts[1])
+                }
+                assert most > 1
+            }
+        }
+    }
+}
+
+/// D979 to D982: SPWI301 with this row of wildmag.2da of the folder `casting`, at the rabbit or at 700,950. Its effects are 12 for the target and 17 for the caster.
+priv fn surge_cast(row: i64, seed: u64, at_place: bool = false) -> SurgeCast needs {
+    Creatures, Notes, Effects, GuiRules, std.Log, gemrb.res.Resources, std.test.Asserts
+} fails { AreaError, NotFound } {
+    let (world, area, id, other) = casting_world()?
+    let third = put_creature(mut world, area, .Rabbit, at(600, 1000))?
+    let _ = fight_events_text(mut world)
+    let rng = gemrb.rng.Rng.new(seed)
+    world.rng = rng.clone()
+    let roll = rng.between(1, 100) ?? 0
+    let _ = world.modify_actor(id) { mut a =>
+        a.modified[gemrb.ie.IE_FORCESURGE.to_u64()] = 7
+        a.modified[gemrb.ie.IE_SURGEMOD.to_u64()] = to_bits((row - roll).to_i32())
+    }
+    if at_place { world.cast_directly_at(.Actor(id), at(700, 950), resource("SPWI301"), 5, true, false) } else {
+        world.cast_directly(.Actor(id), .Actor(other), resource("SPWI301"), 5, true, false)
+    }
+    let told = ""
+    for event in world.take_events() { if event is .Message(message) && message.text == .Constant(gemrb.ie.HCStrings.ActionCast) { told = token_of(message, "TARGET") ?? "" } }
+    let on_caster = Notes.written().filter { note => note.1.starts_with("effects on ${id_text(id.id)} ") }.map { note => note.1.clone() }
+    let pro = only_projectile(world, area)?
+    SurgeCast { pro, on_caster: std.text.join(on_caster, "; "), told, others: [other.id, third.id], struck: [one for one in [id, other, third] if world.actor(one).get()?.core.triggers.any({ entry => entry.id == SPELL_CAST_ON_ME })] }
+}
+
+priv struct SurgeCast {
+    pro: Projectile
+    /// What was applied to the caster.
+    on_caster: str
+    /// The target in the message.
+    told: str
+    others: Vec<u32>
+    /// Who has the trigger of the target.
+    struck: Vec<ActorId>
+}
+
+/// Scriptable.cpp:821 to 835. The section "wild surges in bg2" has the effect 17 on the caster of C++ once more in the rows 7 and 8.
+test "T625 a surge that changes the target applies the effects on the caster once (D979)" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { gemrb.res.Live(fight_files("bg2", "casting", "projectiles")?), Creatures.Files, Noted } {
+            for at_place in [false, true] {
+                // The row, how often the effects 17 and 12 come to the caster, and how many effects the projectile has. 5 is 2.1, which keeps what the caster got before
+                // the change and gives it again, 7 is 4.1 (all go to the caster), 8 is 5 (all go to the target) and 12 changes only the speed.
+                for (row, own, others, flying) in [(5i64, 2u64, 1u64, 1u64), (7, 1, 1, 0), (8, 0, 0, 2), (12, 1, 0, 1)] {
+                    let cast = surge_cast(row, 3, at_place)?
+                    let (first, second) = (cast.on_caster.split(" 17(3,1)").len() - 1, cast.on_caster.split("12(0,524288)").len() - 1)
+                    if first != own || second != others || cast.pro.effects.effects.len() != flying {
+                        std.test.fail_msg("row $row at a place $at_place: $first and $second, ${cast.pro.effects.effects.len()} fly: ${cast.on_caster}")
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Scriptable.cpp:718 to 732 and 853. The row 8 of the section "wild surges in bg2" has the projectile of C++ at the old target.
+test "T625 a surge to a random target sends the projectile there (D980)" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { gemrb.res.Live(fight_files("bg2", "casting", "projectiles")?), Creatures.Files, Noted } {
+            let found: Vec<u32> = []
+            for seed in 1u64..=12 {
+                let cast = surge_cast(8, seed)?
+                assert cast.others.contains(cast.pro.target)
+                assert cast.pro.destination == if cast.pro.target == cast.others[0] { at(700, 900) } else { at(600, 1000) }
+                assert cast.told == "${cast.pro.target}" && [one.id for one in cast.struck] == [cast.pro.target]
+                if !found.contains(cast.pro.target) { found.push(cast.pro.target) }
+            }
+            assert found.len() == 2
+        }
+    }
+}
+
+/// Scriptable.cpp:751 to 757. The rows 9 and 10 of the section "wild surges in bg2" change nothing in C++.
+test "T625 a surge changes the saving throws (D981)" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { gemrb.res.Live(fight_files("bg2", "casting", "projectiles")?), Creatures.Files, Noted } {
+            for (row, bonus) in [(9i64, -20i32), (10, 4), (12, 0)] {
+                for at_place in [false, true] {
+                    let effects = surge_cast(row, 3, at_place)?.pro.effects.effects
+                    assert effects.len() == 1 && effects[0].effect.opcode == 12 && signed_of(effects[0].effect.save_bonus) == bonus
+                }
+            }
+        }
+    }
+}
+
+/// Spell.cpp:228 to 262. The folder has a bonus of 2 for the caster and durations of 150 percent.
+test "T625 each projectile of a cast has the bonus of a focus once (D982)" {
+    provide { std.sys.Host, std.Log.Null } {
+        let section = "a focus that counts again in one cast (D982)"
+        let lines = [without_caster(line) for line in gemrb.testkit.section_lines("known_differences_world.txt", section)?]
+        // 2 more and 150 percent each time, and in the first case the three effects on the caster are the same
+        let (_, first) = halves(lines[3], " = ")
+        let (_, second) = halves(lines[6], " = ")
+        let own = "effects on #12 17(3,1)t0d150r-sSPWI301i65535x0d0"
+        let changes: Vec<(u64, str, str)> = [
+            (4u64, first.clone(), first.replace("save 1+6", "save 1+2").replace("save 1+4", "save 1+2").replace("d337r", "d150r").replace("d225r", "d150r").replace("$own; $own; $own;", "$own *3;")),
+            (7, second.clone(), second.replace("save 1+4", "save 1+2").replace("d225r", "d150r")),
+        ]
+        check_fights(section, changes, "known_differences_world.txt", false, "projectiles")?
+    }
+}
+
+/// A mage of the level 5 whose rolls are -2, 0 or 3, and a rabbit.
+priv fn wild_world(seed: u64) -> (World, AreaId, ActorId, ActorId) needs { Creatures, Notes, Effects, GuiRules, std.Log, gemrb.res.Resources } fails { AreaError, NotFound } {
+    let (world, area, id, other) = casting_world()?
+    let _ = world.modify_actor(id) { mut a =>
+        for (stat, value) in [(gemrb.ie.IE_CLASS, 1u32), (gemrb.ie.IE_LEVEL, 5), (gemrb.ie.IE_LEVELMAGE, 5), (gemrb.ie.IE_CLASSLEVELSUM, 5), (gemrb.ie.IE_KIT, KIT_OF_WILD_MAGE)] { set_both(mut a, stat, value) }
+    }
+    world.rng = gemrb.rng.Rng.new(seed)
+    (move world, area, id, other)
+}
+
+/// The modifiers in the messages about the level.
+priv fn told_levels(mut world: World) -> Vec<i32> {
+    let found: Vec<i32> = []
+    for event in world.take_events() {
+        if event is .Message(message) && token_of(message, "LEVELDIF") is .Some(text) {
+            let value = number_at(text, 10).to_i32()
+            found.push(if message.text == .Constant(gemrb.ie.HCStrings.CasterLvlInc) { value } else { -value })
+        }
+    }
+    found
+}
+
+/// Actor.cpp:5276 to 5301, Scriptable.cpp:956, 1036, 1402 and 1529. The sections "levels of wild mages", "casts of wild mages" and "casts in special places in bg2" have
+/// the levels of C++.
+test "T625 a wild mage has one level for each cast (D994)" {
+    provide { std.sys.Host, std.Log.Null } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        for entry in std.sys.Fs.list("gemrb/tests/resources/projectiles/casting")? {
+            std.sys.Fs.write("${t.path()}/${entry.name}", std.sys.Fs.read("gemrb/tests/resources/projectiles/casting/${entry.name}")?)?
+        }
+        std.sys.Fs.write("${t.path()}/lvlmodwm.2da", table_bytes("0\n 1 2 3\n1 -2 0 3\n2 -2 0 3\n3 -2 0 3\n4 -2 0 3\n5 -2 0 3\n"))?
+        provide { gemrb.res.Live(game_files("bg2", t.path(), "gemrb/tests/resources/projectiles")?), Creatures.Files, Noted } {
+            let levels: Vec<i32> = []
+            for seed in 1u64..=12 {
+                // each question in a cast has the roll of the first one
+                let (world, area, id, other) = wild_world(seed)?
+                let level = world.caster_level(id, WIZARD)
+                let modifier = level - 5
+                if !levels.contains(modifier) { levels.push(modifier) }
+                let before = world.rng.clone()
+                for _ in 0..2 { assert world.caster_level(id, WIZARD) == level && draws(mut before, world.rng) == 0 }
+                assert told_levels(mut world) == if modifier == 0 { [] } else { [modifier] }
+
+                // also the projectile at the end, and then the roll is over
+                for _ in 0..2 {
+                    let _ = world.modify_core(.Actor(id)) { mut c => c.spell.name = resource("SPWI301") }
+                    assert world.cast_spell(.Actor(id), .Actor(other), false, false, true).is_some()
+                    let _ = world.casting_distance(resource("SPWI301"), .Actor(id))
+                    world.finish_cast(.Actor(id))
+                    let told = told_levels(mut world)
+                    assert told.len() <= 1
+                    let pro = only_projectile(world, area)?
+                    let own = 5 + if level != 0 && told.is_empty() { modifier } else { told.get_cloned(0) ?? 0 }
+                    if pro.level != own { std.test.fail_msg("seed $seed: level ${pro.level} and not $own") }
+                    world.areas[0].projectiles = []
+                    assert world.actor(id).get()?.wild_magic_modifier == 0
+                    // the next cast has only its own message
+                    level = 0
+                }
+
+                // a cast that fails, and the end of one that is already over
+                for is_over in [false, true] {
+                    let (other_world, _, mage, target) = wild_world(seed)?
+                    if is_over { other_world.finish_cast(.Actor(mage)) } else {
+                        let _ = other_world.modify_actor(mage) { mut a => set_both(mut a, gemrb.ie.IE_SPELLFAILUREMAGE, 1000) }
+                        let _ = other_world.caster_level(mage, WIZARD)
+                        let _ = other_world.modify_core(.Actor(mage)) { mut c => c.spell.name = resource("SPWI301") }
+                        assert other_world.cast_spell(.Actor(mage), .Actor(target), false, false, false).is_none()
+                    }
+                    let _ = other_world.take_events()
+                    // the next question rolls
+                    let start = other_world.rng.clone()
+                    let _ = other_world.caster_level(mage, WIZARD)
+                    assert draws(mut start, other_world.rng) == 1
+                }
+            }
+            assert levels.len() == 3
+
+            // the row 15 rolls the surge twice more, and all casts have the level of the first
+            let most: u64 = 0
+            for seed in 1u64..=12 {
+                let (world, area, id, other) = wild_world(seed)?
+                let rng = world.rng.clone()
+                let roll = rng.between(1, 100) ?? 0
+                let _ = world.modify_actor(id) { mut a =>
+                    a.modified[gemrb.ie.IE_FORCESURGE.to_u64()] = 7
+                    a.modified[gemrb.ie.IE_SURGEMOD.to_u64()] = to_bits((15 - roll).to_i32())
+                }
+                world.cast_directly(.Actor(id), .Actor(other), resource("SPWI301"), 0, true, false)
+                let told = told_levels(mut world)
+                let flying = world.area(area).get()?.projectiles
+                most = std.num.max(most, flying.len())
+                let own = 5 + (told.get_cloned(0) ?? 0)
+                if told.len() > 1 || flying.any({ pro => pro.level != own }) {
+                    std.test.fail_msg("seed $seed: ${told.len()} messages, levels ${std.text.join(["${pro.level}" for pro in flying], " ")}")
+                }
+            }
+            assert most > 1
+        }
+    }
+}
+
+/// GSUtils.cpp:2050 and Scriptable.cpp:1069. The projectile of CDEAD in the sections "casts in special places in ..." follows its target in C++.
+test "T625 the projectile of a spell for the dead does not follow its target (D996)" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { gemrb.res.Live(fight_files("bg2", "casting", "projectiles")?), Creatures.Files, Noted } {
+            for (name, follows) in [("CDEAD", false), ("SPWI301", true)] {
+                let (world, area, id, other) = casting_world()?
+                assert (world.casting_distance(resource(name), .Actor(id)) == 0x7fffffff) != follows
+                world.cast_directly(.Actor(id), .Actor(other), resource(name), 5, false, false)
+                let pro = only_projectile(world, area)?
+                assert pro.target == (if follows { other.id } else { 0 }) && pro.fake_target == if follows { 0 } else { other.id }
+                // he is hit all the same
+                let _ = fight_events_text(mut world)
+                let events = flown(mut world, area, 80)?
+                assert events.contains(" on ${id_text(other.id)} ")
+            }
+        }
+    }
+}
+
+/// Projectile.cpp:839 to 849 sets no goal, so that such a projectile stays at its start in C++, as the cases with "~" in "flights of files in bg2" have it. The comment
+/// in CastSpellEnd (Scriptable.cpp:1068) wants the place of the target.
+test "T625 the projectile of a spell for the dead flies to the place of its target (D996)" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { gemrb.res.Live(fight_files("bg2", "casting", "projectiles")?), Creatures.Files, Noted } {
+            for (moves, explodes) in [(false, false), (true, false), (false, true), (true, true)] {
+                let (world, area, id, other) = casting_world()?
+                world.cast_directly(.Actor(id), .Actor(other), resource("CDEAD"), 5, false, false)
+                // small enough that nobody else is in it
+                if explodes { change_projectile(mut world.areas[0].projectiles[0], ["area=0/48/48/3/1"]) }
+                if only_projectile(world, area)?.destination != at(700, 900) { std.test.fail_msg("it flies to ${point_text(only_projectile(world, area)?.destination)}") }
+                // the start and a part of the way
+                let _ = fight_events_text(mut world)
+                for tick in 1u64..=2 { world.update_projectiles(area, CLOCK_START + tick * FLIGHT_MS) }
+                let place = only_projectile(world, area)?.position
+                assert place.x > 600 && place.x < 700
+                if moves { world.set_position(other, at(700, 1100), false) }
+                let last = place
+                for tick in 3u64..=60 {
+                    world.update_projectiles(area, CLOCK_START + tick * FLIGHT_MS)
+                    let .Some(pro) = world.area(area).get()?.projectiles.find({ one => one.kind == 630 }) else { continue }
+                    assert pro.destination == at(700, 900)
+                    last = pro.position
+                }
+                // one pixel short, as each flight
+                assert std.num.max(700 - last.x, last.x - 700) <= 1 && std.num.max(900 - last.y, last.y - 900) <= 1
+                let events = fight_events_text(mut world)
+                // the one that explodes hits who stands there
+                assert events.contains(" on ${id_text(other.id)} ") == (!moves || !explodes)
+                assert !events.contains(" on ${id_text(id.id)} ")
+            }
+            // without the target it stays
+            let (world, area, _, _) = casting_world()?
+            world.launch(default_projectile(), area, at(600, 900), .Unfollowed(999))
+            let pro = only_projectile(world, area)?
+            assert pro.destination == at(600, 900) && pro.path.nodes.is_empty() && pro.state == .New
+        }
+    }
+}

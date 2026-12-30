@@ -1,0 +1,201 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace gemrb.world
+
+// Animations that are made of others, and portals. The steps are those of projectile_drawing_tests.blood.
+
+/// CellText
+priv fn cell_text(cell: ScriptedAnimation) -> str {
+    let twin = if cell.twin.is_empty() { "" } else { " twin ${cell_line(cell.twin[0])}" }
+    "${name_of(cell.name).lower()} ${cell_line(cell)} z${cell.z_offset} lasts ${cell.duration}$twin"
+}
+
+/// CompoundText
+priv fn compound_text(time: u32, cell: CompoundAnimation) -> str {
+    let parts: Vec<str> = []
+    for entry in cell.entries {
+        if entry.name == resource(KEEPER) { continue }
+        let loaded = ""
+        for one in entry.single { loaded = ": ${cell_text(one)}" }
+        for one in entry.inner { loaded = ": ${compound_text(time, one)}" }
+        // the only number without a meaning in these files is 7
+        let kind: u32 = match entry.kind { .Bam => 0, .Vvc => 1, .Vef => 2, .Table => 3, .Invalid => 7 }
+        let end = if entry.end == 0xFFFFFFFF { "-" } else { "${signed_of(entry.end.wrapping_sub(time))}" }
+        parts.push("${name_of(entry.name).lower()} $kind ${signed_of(entry.start.wrapping_sub(time))}..$end$loaded")
+    }
+    "${name_of(cell.name).lower()}[${list_or_dash(parts, ", ")}]"
+}
+
+/// An entry of the vectors that shows nothing and never ends.
+const KEEPER: str = "KEEPER"
+
+/// D991: C++ takes the end of a part for its start, and the whole stays when all parts are over. So it makes the parts here, and another entry stays. D990: no part has a place.
+/// The sparks before a cell come first, so all numbers are drawn in the order of C++.
+priv fn picture_like_cpp(mut world: World, area: AreaId, now: u64) needs { std.Log, gemrb.res.Resources } fails { NotFound } {
+    let index = world.find_area(area).get()?
+    let last_picture = world.last_picture
+    let cells = std.mem.take(mut world.areas[index].cells)
+    let sparks = std.mem.take(mut world.areas[index].particles)
+    let shown_cells: Vec<CompoundAnimation> = []
+    let shown_sparks: Vec<Particles> = []
+    loop {
+        while !sparks.is_empty() && (cells.is_empty() || sparks[0].area.maximum().y <= cells[0].position.y) { world.areas[index].particles.push(sparks.remove(0)?) }
+        world.last_picture = last_picture
+        world.begin_picture(area, now)
+        for spark in world.areas[index].particles { shown_sparks.push(spark.clone()) }
+        world.areas[index].particles = []
+        if cells.is_empty() { break }
+        let cell = cells.remove(0)?
+        if cell.is_single { keep_like_cpp(mut cell) } else { fill_like_cpp(mut world, mut cell, []) }
+        world.areas[index].cells = []
+        world.areas[index].cells.push(move cell)
+        world.last_picture = last_picture
+        world.begin_picture(area, now)
+        for shown in std.mem.take(mut world.areas[index].cells) { shown_cells.push(shown.clone()) }
+    }
+    world.areas[index].cells = move shown_cells
+    world.areas[index].particles = move shown_sparks
+}
+
+priv fn keep_like_cpp(mut cell: CompoundAnimation) {
+    if cell.entries.any({ entry => entry.name == resource(KEEPER) }) { return }
+    cell.entries.push(CompoundEntry { name: resource(KEEPER), start: WITHOUT_END, end: WITHOUT_END })
+}
+
+@overflow(wrap)
+priv fn fill_like_cpp(mut world: World, mut cell: CompoundAnimation, outer: [gemrb.strings.ResRef]) needs { std.Log, gemrb.res.Resources } {
+    let time = world.game.time
+    let names = outer.to_vec()
+    names.push(cell.name)
+    keep_like_cpp(mut cell)
+    for i in 0..cell.entries.len() {
+        cell.entries[i].offset = at(0, 0)
+        let (name, start, end) = (cell.entries[i].name, cell.entries[i].start, cell.entries[i].end)
+        if start > time || end < time { continue }
+        if cell.entries[i].single.is_empty() && cell.entries[i].inner.is_empty() {
+            let is_compound = cell.entries[i].kind == .Vef || cell.entries[i].kind == .Table
+            if cell.entries[i].kind == .Invalid || (is_compound && names.any({ one => one == name })) { continue }
+            let file = if is_compound { world.load_compound(name, false) } else { Option<CompoundAnimation>.None }
+            let made = if is_compound { Option<ScriptedAnimation>.None } else { world.load_scripted_animation(name, false) }
+            if move file is .Some(inner) { cell.entries[i].inner.push(move inner) }
+            if move made is .Some(found) {
+                let one = move found
+                one.set_default_duration(TICKS_PER_SECOND * (start - end))
+                cell.entries[i].single.push(move one)
+            }
+        }
+        if !cell.entries[i].inner.is_empty() { fill_like_cpp(mut world, mut cell.entries[i].inner[0], names) }
+    }
+}
+
+/// CellsText
+priv fn shown_cells_text(time: u32, area: Area) -> str {
+    list_or_dash(["cell ${point_text(cell.position)} ${compound_text(time, cell)}" for cell in area.cells], "; ")
+}
+
+test "T718 animations that are made of others" { provide { std.sys.Host, std.Log.Null } { check_flights("compound animations in bg2")? } }
+
+test "T718 portals" { provide { std.sys.Host, std.Log.Null } { check_flights("portals in pst")? } }
+
+/// What two pictures of 66 ms draw for the only animation of the area.
+priv fn shown_images(mut world: World, area: AreaId) -> Vec<str> needs { std.Log, gemrb.res.Resources } {
+    for i in 1u64..=4 {
+        world.game.time += 1
+        world.begin_picture(area, CLOCK_START + i * FLIGHT_MS)
+    }
+    if world.areas[0].cells.is_empty() { return [] }
+    [name_of(part.image).lower() for part in world.draw_compound(area, 0, gemrb.geom.Region.new(0, 0, 1280, 960))]
+}
+
+/// VEFObject.cpp:97, 147 and 204. The vectors have which of these files end the program.
+test "T625 animations that are made of the wrong files (D967)" {
+    let crashes: Vec<str> = []
+    let entries: Vec<(str, u64)> = []
+    provide { std.sys.Host } {
+        for line in gemrb.testkit.section_lines("known_differences_world.txt", "animations that are made of the wrong files (D967)")? {
+            let words = line.split(" ")
+            if words[1] == "crash" { crashes.push(words[0].clone()) } else { entries.push((words[0].clone(), number_at(words[4], 10).to_u64())) }
+        }
+    }
+    assert crashes == ["SAYSVEF", "SAYSTAB", "ITSELF"]
+    provide { std.sys.Host, std.Log.Null } {
+        provide { gemrb.res.Live(game_files("bg2", "gemrb/tests/resources/projectiles/pictures")?) } {
+            for (name, count) in entries { assert added_compound(name)?.0.areas[0].cells[0].entries.len() == count }
+            // the entry shows what was found
+            for name in ["SAYSVEF", "SAYSTAB"] {
+                let (world, area) = added_compound(name)?
+                assert shown_images(mut world, area) == ["loop"]
+            }
+            // one inside of itself ends, and so does the whole
+            let (world, area) = added_compound("ITSELF")?
+            assert shown_images(mut world, area) == [] && world.areas[0].cells.is_empty()
+            // a file of another kind, or one that is cut off, has no entries: it shows nothing and goes away (D991)
+            for name in ["WRONG", "CUT"] {
+                let (world, area) = added_compound(name)?
+                assert world.areas[0].cells[0].entries.is_empty()
+                assert shown_images(mut world, area) == [] && world.areas[0].cells.is_empty()
+            }
+            // one that is not single has no walls around it, for which C++ ends the program in every picture
+            let (world, area) = added_compound("BOTH")?
+            put_wall(mut world, 0, 0, 1280, 960, [0])?
+            let items = world.draw_list(area, gemrb.geom.Region.new(0, 0, 1280, 960))
+            assert items.len() == 1 && items[0].object == .Scripted(0) && items[0].covering.is_empty() && items[0].covered.is_empty()
+        }
+    }
+}
+
+/// An area with only this animation, at 600,900.
+priv fn added_compound(name: str) -> (World, AreaId) needs { std.Log, gemrb.res.Resources } fails { NotFound } {
+    let world = World.new(Rules.new(), 1)
+    world.game.time = 36000
+    let area = open_area(mut world)
+    let made = world.load_compound(resource(name), false)
+    let .Some(found) = move made else { fail NotFound {} }
+    let cell = move found
+    cell.position = at(600, 900)
+    world.add_compound(area, move cell)
+    (move world, area)
+}
+
+/// The places of what is drawn, in their order, so many ticks after the start.
+priv fn places_after(name: str, ticks: u32) -> Option<Vec<str>> needs { std.Log, gemrb.res.Resources } fails { NotFound } {
+    let (world, area) = added_compound(name)?
+    for i in 1..=ticks.to_u64() {
+        world.game.time += 1
+        world.begin_picture(area, CLOCK_START + i * FLIGHT_MS)
+    }
+    if world.areas[0].cells.is_empty() { return .None }
+    let places = ["${name_of(part.image).lower()}@${point_text(part.place)}" for part in world.draw_compound(area, 0, gemrb.geom.Region.new(0, 0, 1280, 960))]
+    places.sort()
+    .Some(places)
+}
+
+/// VEFObject.cpp:160. The section "compound animations in bg2" has all parts of C++ around 0,0.
+test "T625 the parts of an animation have their places (D990)" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { gemrb.res.Live(game_files("bg2", "gemrb/tests/resources/projectiles/pictures")?) } {
+            // ROWS.2DA at 600,900: LOOP 5,6 further, ONCE 7,8 further, where the file of ONCE adds 3,-9, and AGAIN without an offset
+            let places = places_after("ROWS", 10)?
+            assert places == .Some(["loop@605,906", "phases@600,900", "phases@610,899"])
+        }
+    }
+}
+
+/// VEFObject.cpp:71 and 116. In the section "compound animations in bg2" the parts of C++ last too long or not at all, and the whole stays.
+test "T625 the parts of an animation have their times (D991)" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { gemrb.res.Live(game_files("bg2", "gemrb/tests/resources/projectiles/pictures")?) } {
+            // LOOP starts at once, AGAIN after 2 ticks and ONCE after 4, each with its first picture 2 ticks later
+            for (ticks, count) in [(3u32, 1u64), (5, 2), (8, 3), (15, 3)] {
+                let .Some(places) = places_after("ROWS", ticks)? else { fail NotFound {} }
+                if places.len() != count { std.test.fail_msg("$ticks: ${std.text.join(places, " ")}") }
+            }
+            // the last end is at 44
+            assert places_after("ROWS", 46)?.is_none()
+            // one that has no parts
+            for name in ["EMPTY", "WRONG"] { assert places_after(name, 1)?.is_none() }
+        }
+    }
+}

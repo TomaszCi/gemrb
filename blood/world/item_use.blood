@@ -1,0 +1,88 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+/// Using the ability of an item, except for the weapon of an attack.
+namespace gemrb.world
+
+// UI_*
+const UI_SILENT: u32 = 1
+const UI_MISS: u32 = 2
+const UI_FAKE: u32 = 8
+const UI_NOAURA: u32 = 16
+const UI_NOCHARGE: u32 = 32
+
+/// UseItem. `flags`: the bits UI_*.
+pub fn World.use_item(
+    mut world: World, id: ActorId, slot: u64, which: i32, target: ScriptableRef, flags: u32, now: u64,
+) -> bool needs { std.Log, gemrb.res.Resources, Effects, GuiRules } {
+    let .Some(core) = world.core(target) else { return false }
+    let at = core.position
+    let .Actor(other) = target else { return world.use_item_at(id, slot, which, at, flags, now) }
+    // the aura is asked before the item, and at a place after it
+    if !world.can_use_items(id, flags) { return false }
+    let .Some(pro) = world.item_in_use(id, slot, which, at, flags) else { return false }
+    pro.data.flags &= ~PSF_FLYING
+    if flags & UI_FAKE == 0 { world.launch_item(id, pro, at, .Object(other.id)) }
+    true
+}
+
+/// UseItemPoint
+pub fn World.use_item_at(
+    mut world: World, id: ActorId, slot: u64, which: i32, at: gemrb.geom.Point, flags: u32, _now: u64,
+) -> bool needs { std.Log, gemrb.res.Resources, Effects, GuiRules } {
+    if world.carried(id, slot).is_none() || !world.can_use_items(id, flags) { return false }
+    let .Some(pro) = world.item_in_use(id, slot, which, at, flags) else { return false }
+    world.launch_item(id, pro, at, .Place(at))
+    true
+}
+
+priv fn World.can_use_items(mut world: World, id: ActorId, flags: u32) -> bool {
+    let .Some(actor) = world.actor(id) else { return false }
+    // C++ ends the program without an area (D966)
+    if actor.core.area.is_none() || world.is_immobile(actor) { return false }
+    // only one thing in a round
+    flags & UI_NOAURA != 0 || !world.is_aura_polluted(.Actor(id))
+}
+
+/// What UseItem and UseItemPoint have in common: the charge goes, also without a projectile.
+priv fn World.item_in_use(mut world: World, id: ActorId, slot: u64, which: i32, at: gemrb.geom.Point, flags: u32) -> Option<Projectile> needs {
+    std.Log, gemrb.res.Resources, Effects, GuiRules
+} {
+    let .Some(entry) = world.carried(id, slot) else { return .None }
+    let (name, usages) = (entry.item.name, entry.item.usages.clone())
+    let .Some(file) = world.load_item(name) else {
+        gemrb.log.warning("Actor", "Invalid quick slot item: ${name_of(name)}!")
+        return .None
+    }
+    let (silent, expend) = (flags & UI_SILENT != 0, flags & UI_NOCHARGE == 0)
+    let round = world.rules.time.attack_round_size
+    if !world.uses_magic_device(id, file, which) {
+        world.charge_item(id, slot, which, silent, expend)
+        let _ = world.modify_actor(id) { mut a => a.core.aura_ticks = round }
+        return .None
+    }
+    if file.use_charge(mut usages, which, false) == GONE_FOR_THE_DAY { return .None }
+
+    let made = item_projectile(file, which)
+    let effects = EffectList {}
+    if flags & UI_MISS == 0 && made is .Some(shape) { effects = world.item_effects(id, name, file, file.ability_number(which), slot.to_i32(), shape.number, at) }
+    world.charge_item(id, slot, which, silent, expend)
+    if flags & UI_NOAURA == 0 { let _ = world.modify_actor(id) { mut a => a.core.aura_ticks = round } }
+    world.delay_comment(id)
+    let .Some(shape) = made else { return .None }
+    let pro = world.make_projectile(shape.number)
+    pro.form = shape.form.to_i32()
+    pro.range = shape.range
+    pro.caster = id.id
+    pro.level = world.tables.misc_rule("ITEM_CASTERLEVEL")
+    pro.effects = effects
+    .Some(pro)
+}
+
+priv fn World.launch_item(mut world: World, id: ActorId, pro: Projectile, at: gemrb.geom.Point, target: Target) {
+    let .Some(actor) = world.actor(id) else { return }
+    let (from, home) = (actor.core.position, actor.core.area)
+    world.face(id, at)
+    if home is .Some(area) { world.launch(pro.clone(), area, from, target) }
+}

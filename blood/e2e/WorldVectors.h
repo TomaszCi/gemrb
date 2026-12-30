@@ -303,6 +303,8 @@ struct WaitingDamage {
 static std::vector<WaitingDamage> waitingDamage;
 // Gets the effects that are applied, for the sections that show more of them than the events do.
 static std::function<void(const Actor*, const EffectQueue&)> appliedEffects;
+// The same for the spells
+static std::function<void(const ResRef&, Actor*, Actor*)> appliedSpell;
 // RemoveEquippingEffects does its work, although the recording is on
 static bool endsEquipping = false;
 
@@ -338,11 +340,15 @@ void Interface::ApplySpell(const ResRef& spell, Actor* target, Scriptable* caste
 {
 	if (!recording) return Original<void (*)(const Interface*, const ResRef&, Actor*, Scriptable*, int)>("_ZNK5GemRB9Interface10ApplySpellERKNS_15FixedSizeStringILm8EXadL_Z11strncasecmpEEEEPNS_5ActorEPNS_10ScriptableEi")(this, spell, target, caster, level);
 	Seen("spell {} on {} by {} level {}", Text(spell), ObjectId(target), ObjectId(caster), level);
+	if (appliedSpell) appliedSpell(spell, target, Scriptable::As<Actor>(caster));
 }
+
+// ApplySpellPoint does its work, although the recording is on
+static bool launchesAtPoint = false;
 
 void Interface::ApplySpellPoint(const ResRef& spell, Map* area, const Point& pos, Scriptable* caster, int level) const
 {
-	if (!recording) return Original<void (*)(const Interface*, const ResRef&, Map*, const Point&, Scriptable*, int)>("_ZNK5GemRB9Interface15ApplySpellPointERKNS_15FixedSizeStringILm8EXadL_Z11strncasecmpEEEEPNS_3MapERKNS_5PointEPNS_10ScriptableEi")(this, spell, area, pos, caster, level);
+	if (!recording || launchesAtPoint) return Original<void (*)(const Interface*, const ResRef&, Map*, const Point&, Scriptable*, int)>("_ZNK5GemRB9Interface15ApplySpellPointERKNS_15FixedSizeStringILm8EXadL_Z11strncasecmpEEEEPNS_3MapERKNS_5PointEPNS_10ScriptableEi")(this, spell, area, pos, caster, level);
 	Seen("spell {} at {} by {} level {}", Text(spell), ::Str(pos), ObjectId(caster), level);
 }
 
@@ -1597,6 +1603,22 @@ static std::string WallNumbers(const Region& box, const Point& place)
 	return text;
 }
 
+// While it is set, the parts of an actor go there and nothing is drawn.
+static std::vector<std::string>* partsDrawn = nullptr;
+// The same for points, lines and circles.
+static std::vector<std::string>* sparksDrawn = nullptr;
+// "file:number" of the pictures that AddPictures made
+static std::map<const Sprite2D*, std::string> spriteNames;
+// For WorldVectorsProjectiles.h: the parts of projectiles and animations go to `drawn` too, those of sparks to `sparksDrawn`, and every picture has a name.
+static bool showsPictures = false;
+
+static void DrawInto(std::vector<std::string>* place, const std::function<void()>& draw)
+{
+	partsDrawn = place;
+	draw();
+	partsDrawn = nullptr;
+}
+
 namespace GemRB {
 
 BlitFlags Map::SetDrawingStencilForScriptable(const Scriptable* object, const Region&)
@@ -1613,6 +1635,11 @@ BlitFlags Map::SetDrawingStencilForAreaAnimation(const AreaAnimation* a, const R
 
 BlitFlags Map::SetDrawingStencilForScriptedAnimation(const ScriptedAnimation* a, const Region&, int)
 {
+	if (!a) {
+		// C++ ends here, see D967
+		drawn->push_back("scripted compound");
+		return BlitFlags::NONE;
+	}
 	drawn->push_back(fmt::format("scripted {}{}", ::Str(a->Pos), WallNumbers(a->DrawingRegion(), Point(a->Pos.x + a->XOffset, a->Pos.y - a->ZOffset + a->YOffset))));
 	return BlitFlags::NONE;
 }
@@ -1632,9 +1659,25 @@ void TileMap::DrawOverlays(const Region&, bool, BlitFlags) {}
 void GameControl::DrawTargetReticles() const {}
 void AreaAnimation::Draw(const Region&, Color, BlitFlags) const {}
 void Container::Draw(bool, const Region&, Color, BlitFlags) const {}
-void Projectile::Draw(const Region&, BlitFlags) {}
-void VEFObject::Draw(const Region&, const Color&, int, BlitFlags) const {}
-void Particles::Draw(Point) { drawn->push_back(fmt::format("spark {}", GetHeight())); }
+void Projectile::Draw(const Region& view, BlitFlags flags)
+{
+	if (showsPictures) DrawInto(drawn, [&] { Original<void (*)(Projectile*, const Region&, BlitFlags)>("_ZN5GemRB10Projectile4DrawERKNS_6RegionENS_9BlitFlagsE")(this, view, flags); });
+}
+void VEFObject::Draw(const Region& view, const Color& tint, int height, BlitFlags flags) const
+{
+	const auto draw = [&] { Original<void (*)(const VEFObject*, const Region&, const Color&, int, BlitFlags)>("_ZNK5GemRB9VEFObject4DrawERKNS_6RegionERKNS_5ColorEiNS_9BlitFlagsE")(this, view, tint, height, flags); };
+	// one inside of another one is there already
+	if (showsPictures && partsDrawn) {
+		draw();
+	} else if (showsPictures) {
+		DrawInto(drawn, draw);
+	}
+}
+void Particles::Draw(Point p)
+{
+	drawn->push_back(fmt::format("spark {}", GetHeight()));
+	if (showsPictures) DrawInto(sparksDrawn, [&] { Original<void (*)(Particles*, Point)>("_ZN5GemRB9Particles4DrawENS_5PointE")(this, p); });
+}
 
 }
 
@@ -4070,6 +4113,8 @@ static void SpellAnswers(VectorFile& file, const std::string& game, uint64_t see
 
 // ---- animations (T613 to T615) ----
 
+static std::string Lower(std::string text);
+
 // The files of the animations are not in the repository. While this is on, every name that is not empty has 256 cycles of three frames, and a cycle knows where it comes from.
 static bool everyAnimation = false;
 static std::map<const Animation*, std::pair<ResRef, int>> animationNames;
@@ -4080,7 +4125,12 @@ namespace GemRB {
 Factory::object_t GameData::GetFactoryResource(const ResRef& name, SClass_ID type, bool silent)
 {
 	if (!everyAnimation || type != IE_BAM_CLASS_ID || name.IsEmpty()) {
-		return Original<Factory::object_t (*)(GameData*, const ResRef&, SClass_ID, bool)>("_ZN5GemRB8GameData18GetFactoryResourceERKNS_15FixedSizeStringILm8EXadL_Z11strncasecmpEEEEmb")(this, name, type, silent);
+		const auto object = Original<Factory::object_t (*)(GameData*, const ResRef&, SClass_ID, bool)>("_ZN5GemRB8GameData18GetFactoryResourceERKNS_15FixedSizeStringILm8EXadL_Z11strncasecmpEEEEmb")(this, name, type, silent);
+		if (showsPictures && object && type == IE_BAM_CLASS_ID) {
+			const auto bam = std::static_pointer_cast<AnimationFactory>(object);
+			for (AnimationFactory::index_t i = 0; i < bam->GetFrameCount(); ++i) spriteNames[bam->GetFrameWithoutCycle(i).get()] = fmt::format("{}:{}", Lower(Text(name)), i);
+		}
+		return object;
 	}
 	static ResRefMap<Factory::object_t> known;
 	auto& found = known[name];
@@ -4090,6 +4140,21 @@ Factory::object_t GameData::GetFactoryResource(const ResRef& name, SClass_ID typ
 		found = std::make_shared<AnimationFactory>(name, std::vector<Holder<Sprite2D>> { frame }, std::vector<AnimationFactory::CycleEntry>(256, { 3, 0 }), std::vector<Animation::index_t> { 0, 0, 0 });
 	}
 	return found;
+}
+
+// It puts copies in place of the pictures, which get their names. They stay, so that no other one has the same address later.
+void Animation::MirrorAnimation(BlitFlags flags)
+{
+	std::vector<std::string> names;
+	if (showsPictures) {
+		for (index_t i = 0; i < GetFrameCount(); ++i) names.push_back(spriteNames[GetFrame(i).get()]);
+	}
+	Original<void (*)(Animation*, BlitFlags)>("_ZN5GemRB9Animation15MirrorAnimationENS_9BlitFlagsE")(this, flags);
+	static std::vector<Holder<Sprite2D>> copies;
+	for (size_t i = 0; i < names.size(); ++i) {
+		copies.push_back(GetFrame(index_t(i)));
+		spriteNames[copies.back().get()] = names[i];
+	}
 }
 
 Holder<Animation> AnimationFactory::GetCycle(index_t cycle) const noexcept
@@ -4800,8 +4865,6 @@ static void Casting(VectorFile& file, const std::string& game, int seed)
 OPEN(PointsOfSparks, &Particles::points, std::vector<Element> Particles::*);
 OPEN(LastSpark, &Particles::last_insert, ieWord Particles::*);
 
-static std::vector<std::string>* sparksDrawn = nullptr;
-
 namespace GemRB {
 
 // They only note what is drawn while sparksDrawn is set, as the vectors of the host draw with them.
@@ -5439,15 +5502,20 @@ OPEN(AnimsOf, &Actor::anims, std::unique_ptr<CharAnimations> Actor::*);
 OPEN(TablesOf, &GameData::tables, ResRefMap<AutoTable> GameData::*);
 OPEN(SourceOf, &PlaybackHandle::source, Holder<SoundSourceHandle> PlaybackHandle::*);
 
-// While it is set, the parts of an actor go there and nothing is drawn.
-static std::vector<std::string>* partsDrawn = nullptr;
-// "file:number" of the pictures that AddPictures made
-static std::map<const Sprite2D*, std::string> spriteNames;
+// With "x" and "y" for a mirrored one. One without a name is a round light: its size and the alpha in its middle.
+static std::string PictureName(const Sprite2D* picture)
+{
+	if (!picture) return "none";
+	const auto name = spriteNames.find(picture);
+	if (name == spriteNames.end()) return fmt::format("light{}x{}*{}", picture->Frame.w, picture->Frame.h, picture->GetPixel(Point(picture->Frame.w / 2, picture->Frame.h / 2)).a);
+	return fmt::format("{}{}{}", name->second, picture->renderFlags & BlitFlags::MIRRORX ? "x" : "", picture->renderFlags & BlitFlags::MIRRORY ? "y" : "");
+}
 
 namespace GemRB {
 
 void Video::BlitGameSpriteWithPalette(const Holder<Sprite2D>& spr, const Holder<Palette>& pal, const Point& p, BlitFlags flags, Color tint)
 {
+	if (partsDrawn && showsPictures) return partsDrawn->push_back(fmt::format("{}@{}/{:x}/{:08x}/{}", PictureName(spr.get()), ::Str(p), uint32_t(flags), tint.Packed(), pal ? fmt::format("{:016x}", PaletteHash(pal)) : "own"));
 	if (partsDrawn) return partsDrawn->push_back(fmt::format("{}@{}/{:x}/{:08x}/{}", spriteNames.at(spr.get()), ::Str(p), uint32_t(flags), tint.Packed(), pal ? std::to_string(pal->GetColorAt(1).a) : "own"));
 	Original<void (*)(Video*, const Holder<Sprite2D>&, const Holder<Palette>&, const Point&, BlitFlags, Color)>("_ZN5GemRB5Video25BlitGameSpriteWithPaletteERKSt10shared_ptrINS_8Sprite2DEERKS1_INS_7PaletteEERKNS_5PointENS_9BlitFlagsENS_5ColorE")(this, spr, pal, p, flags, tint);
 }
@@ -6316,6 +6384,7 @@ static void KnownStageEleven(VectorFile& file)
 #include "WorldVectorsBooks.h"
 #include "WorldVectorsCombat.h"
 #include "WorldVectorsState.h"
+#include "WorldVectorsProjectiles.h"
 
 static void WorldVectors()
 {
@@ -6435,6 +6504,7 @@ static void WorldVectors()
 		BookVectors(file);
 		CombatVectors(file);
 		StateVectors(file);
+		ProjectileVectors(file);
 		Joined(file);
 	}
 	{
@@ -6456,6 +6526,7 @@ static void WorldVectors()
 		KnownBooks(file);
 		KnownCombat(file);
 		KnownState(file);
+		KnownProjectiles(file);
 		Joined(file);
 	}
 	StageFiveVectors();

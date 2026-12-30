@@ -1,0 +1,289 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+/// Particles of C++: the sparks of spells and projectiles.
+namespace gemrb.world
+
+/// Something to draw for a spark, with places in the viewport.
+pub enum SparkPart {
+    Point(gemrb.geom.Point, gemrb.image.Color)
+    Line(gemrb.geom.Point, gemrb.geom.Point, gemrb.image.Color)
+    /// Its radius is 2.
+    Circle(gemrb.geom.Point, gemrb.image.Color)
+    Figure(CellPart)
+}
+
+// phases
+const P_GROW: u8 = 0
+const P_FADE: u8 = 1
+const P_EMPTY: u8 = 2
+
+// kinds: a point is 0
+const SP_TYPE_LINE: u8 = 1
+const SP_TYPE_CIRCLE: u8 = 2
+const SP_TYPE_BITMAP: u8 = 3
+
+// ways: a fall is 0
+const SP_PATH_FALL: u8 = 0
+const SP_PATH_FOUNT: u8 = 1
+const SP_PATH_FLIT: u8 = 2
+const SP_PATH_RAIN: u8 = 3
+const SP_PATH_EXPL: u8 = 4
+
+const SP_SPAWN_NONE: u8 = 0
+const SP_SPAWN_FULL: u8 = 1
+const SP_SPAWN_SOME: u8 = 2
+
+// kinds of `sparkle`
+const SPARKLE_PUFF: u32 = 1
+const SPARKLE_EXPLOSION: u32 = 2
+const SPARKLE_SHOWER: u32 = 3
+
+/// MAX_SPARK_PHASE: the colors of a spark, from its end to its start.
+const SPARK_PHASES: i32 = 5
+
+/// spark_color_indices: the rows of sprklclr.2da by color.
+const SPARK_ROWS: [u64; 13] = [12, 5, 0, 6, 1, 8, 2, 7, 9, 3, 4, 10, 11]
+
+/// The ms between two steps.
+const SPARK_STEP: u64 = 33
+
+/// The longest line of a drop.
+const DROP_LENGTH: i32 = 10
+
+const SPARKLE_WIDTH: i32 = 40
+const SPARKLE_HEIGHT: i32 = 30
+
+pub fn Particles.new(count: u16) -> Particles { Particles { points: Vec.filled(count.to_u64(), Particle {}), last_added: count } }
+
+/// AddParticles
+pub fn Particles.add(mut sparks: Particles, mut rng: gemrb.rng.Rng, count: i32) {
+    let (w, h) = (sparks.area.w, sparks.area.h)
+    // C++ divides by its size (D968)
+    if w <= 0 || h <= 0 { return }
+    for _ in 0..count {
+        let p = gemrb.geom.Point.new(0, 0)
+        match sparks.path {
+            SP_PATH_EXPL => {
+                p.x = w / 2 + pick(mut rng, w / 2) + w / 4
+                p.y = h / 2 + (sparks.last_added & 7).to_i32()
+            }
+            SP_PATH_RAIN | SP_PATH_FLIT => {
+                p.x = pick(mut rng, w)
+                p.y = pick(mut rng, h)
+            }
+            SP_PATH_FOUNT => {
+                p.x = pick(mut rng, w / 2) + w / 4
+                p.y = pick(mut rng, h / 2)
+            }
+            _ => {
+                p.x = pick(mut rng, w)
+                p.y = pick(mut rng, h / 2)
+            }
+        }
+        if !sparks.add_one(mut rng, p) { return }
+    }
+}
+
+/// From 1 on.
+priv fn pick(mut rng: gemrb.rng.Rng, highest: i32) -> i32 { (rng.between(1, highest.to_i64()) ?? 0).to_i32() }
+
+/// AddNew, but true if there was a place.
+priv fn Particles.add_one(mut sparks: Particles, mut rng: gemrb.rng.Rng, position: gemrb.geom.Point) -> bool {
+    let h = sparks.area.h
+    let state = match sparks.path {
+        SP_PATH_EXPL => h + (sparks.last_added % 15).to_i32(),
+        SP_PATH_RAIN | SP_PATH_FLIT => {
+            let sum: i32 = SPARK_PHASES
+            for _ in 0i32..3 { sum += pick(mut rng, 5) }
+            sum << 4
+        }
+        SP_PATH_FOUNT => SPARK_PHASES + 2 * h,
+        _ => (SPARK_PHASES + h) << 4,
+    }
+    // backwards from the last one, then from the end
+    let (last, size) = (sparks.last_added.to_u64(), sparks.points.len())
+    for n in 0..size {
+        let i = if n < last { last - 1 - n } else { size - 1 - (n - last) }
+        if sparks.points[i].state != -1 { continue }
+        sparks.points[i] = Particle { state, position }
+        sparks.last_added = i.to_u16()
+        return true
+    }
+    false
+}
+
+/// Update. `now` is in ms. False if nothing was drawn, and then DrawMap takes them away. C++ says so also if it is too early for a step (D998).
+pub fn World.update_particles(mut world: World, mut sparks: Particles, now: u64) -> bool {
+    if sparks.phase == P_EMPTY { return false }
+    if now.wrapping_sub(sparks.last_update) < SPARK_STEP { return true }
+    sparks.last_update = now
+    if sparks.time_to_live != 0 && sparks.time_to_live < world.game.time {
+        sparks.spawn = SP_SPAWN_NONE
+        sparks.phase = P_FADE
+    }
+    let size = sparks.points.len().to_i32()
+    let grow: i32 = match sparks.spawn { SP_SPAWN_NONE => 0, SP_SPAWN_FULL => size, _ => size / 10 }
+    if sparks.spawn == SP_SPAWN_FULL { sparks.spawn = SP_SPAWN_NONE }
+
+    let is_drawn = false
+    let (w, h) = (sparks.area.w, sparks.area.h)
+    for i in 0..size {
+        let one = sparks.points[i.to_u64()]
+        if one.state == -1 { continue }
+        is_drawn = true
+        if one.state == 0 { grow += 1 }
+        one.state -= 1
+        let fall = 3 + (i >> 2 & 3)
+        match sparks.path {
+            SP_PATH_FALL => one.position.y = (one.position.y + fall) % h,
+            SP_PATH_RAIN => {
+                one.position.x = (one.position.x + w + (i & 1)) % w
+                one.position.y = (one.position.y + fall) % h
+            }
+            SP_PATH_FLIT => if one.state > SPARK_PHASES << 4 {
+                one.position.x = (one.position.x + world.draw(1, 3) + w - 2) % w
+                one.position.y += (i & 3) + 1
+            }
+            SP_PATH_EXPL => one.position.y += 1,
+            SP_PATH_FOUNT => if one.state > SPARK_PHASES {
+                if one.state & 7 == 7 { one.position.x += (i & 3) - 1 }
+                one.position.y += if one.state < SPARK_PHASES + h { 2 } else { -2 }
+            }
+            _ => {}
+        }
+        sparks.points[i.to_u64()] = one
+    }
+    if sparks.phase == P_GROW {
+        sparks.add(mut world.rng, grow)
+        is_drawn = true
+    }
+    if !is_drawn { sparks.phase = P_EMPTY }
+    is_drawn
+}
+
+/// Sparkle: `animation` is the one of the figures, 0 for none, and `height` 0 stands for 30.
+pub fn World.sparkle(
+    mut world: World, area: AreaId, ticks: u32, color: u32, kind: u32, at: gemrb.geom.Point, animation: u32, height: i32,
+) needs { std.Log } {
+    let .Some(index) = world.find_area(area) else { return }
+    let h = if height == 0 { SPARKLE_HEIGHT } else { height }
+    let soon = world.game.time.wrapping_add(to_bits(h))
+    // the original engine ignores the high word
+    let (path, spawn, count, end): (u8, u8, u16, u32) = match kind & 0xffff {
+        SPARKLE_SHOWER => (SP_PATH_FALL, SP_SPAWN_FULL, 100, ticks),
+        SPARKLE_PUFF => (SP_PATH_FOUNT, SP_SPAWN_SOME, 40, soon),
+        SPARKLE_EXPLOSION => (SP_PATH_EXPL, SP_SPAWN_SOME, 10, soon),
+        _ => (SP_PATH_FLIT, SP_SPAWN_SOME, 100, ticks),
+    }
+    let sparks = Particles.new(count)
+    sparks.owner = world.areas[index].core.id
+    sparks.area = gemrb.geom.Region.new(at.x - SPARKLE_WIDTH / 2, at.y - h, SPARKLE_WIDTH, h)
+    sparks.time_to_live = end
+    if animation != 0 {
+        sparks.kind = SP_TYPE_BITMAP
+        sparks.figure = CharacterAnimation.new(world.rules, animation, 0)
+    }
+    sparks.path = path
+    sparks.spawn = spawn
+    sparks.color_index = (color & 0xff).to_u8()
+    sparks.phase = P_GROW
+    let place = world.areas[index].particles.find_index { other => other.area.maximum().y >= at.y } ?? world.areas[index].particles.len()
+    world.areas[index].particles.insert(place, move sparks) ?? ()
+}
+
+/// FadeSparkle: the first ones whose box begins there. They are gone at once if it is `forced`.
+pub fn World.fade_sparkle(mut world: World, area: AreaId, at: gemrb.geom.Point, forced: bool) {
+    let .Some(index) = world.find_area(area) else { return }
+    let .Some(place) = world.areas[index].particles.find_index { one => one.area.origin() == at } else { return }
+    world.areas[index].particles[place].phase = if forced { P_EMPTY } else { P_FADE }
+}
+
+/// Draw. `at` is the corner of the viewport. Figures load their animation here.
+pub fn World.draw_particles(mut world: World, area: AreaId, index: u64, at: gemrb.geom.Point) -> Vec<SparkPart> needs { std.Log, gemrb.res.Resources } {
+    let .Some(map) = world.find_area(area) else { return [] }
+    if index >= world.areas[map].particles.len() { return [] }
+    let figure = world.areas[map].particles[index].figure.take()
+    let sparks = world.areas[map].particles[index].clone()
+    let corner = if sparks.owner != 0 { at.sub(sparks.area.origin()) } else { at }
+    let colors = if sparks.color != 0 { [unpacked(sparks.color); 5] } else { world.spark_colors(sparks.color_index) }
+    let parts: Vec<SparkPart> = []
+    for n in 0..sparks.points.len() {
+        let i = sparks.points.len() - 1 - n
+        let one = sparks.points[i]
+        if one.state == -1 { continue }
+        let state = if sparks.path == SP_PATH_FLIT || sparks.path == SP_PATH_RAIN { one.state >> 4 } else { one.state }
+        let is_young = state >= SPARK_PHASES
+        let color = colors[(if is_young { 0 } else { SPARK_PHASES - state - 1 }).to_u64()]
+        let place = one.position.sub(corner)
+        match sparks.kind {
+            SP_TYPE_BITMAP => if world.figure_part(mut figure, i, place, color) is .Some(part) { parts.push(.Figure(part)) }
+            SP_TYPE_CIRCLE => parts.push(.Circle(place, color)),
+            SP_TYPE_LINE => {
+                // drops grow and shrink again
+                let from_middle = state - SPARK_PHASES - DROP_LENGTH
+                let length = if is_young { DROP_LENGTH - std.num.max(from_middle, -from_middle) } else { 0 }
+                let side = if length > 3 { (i & 1).to_i32() } else { 0 }
+                if length != 0 { parts.push(.Line(place, place.add(gemrb.geom.Point.new(side, length)), color)) }
+            }
+            _ => parts.push(.Point(place, color)),
+        }
+    }
+    world.areas[map].particles[index].figure = move figure
+    parts
+}
+
+/// The figure of a spark. Its direction is the number of the spark.
+priv fn World.figure_part(
+    mut world: World, mut figure: Option<CharacterAnimation>, number: u64, place: gemrb.geom.Point, color: gemrb.image.Color,
+) -> Option<CellPart> needs { std.Log, gemrb.res.Resources } {
+    let taken = figure.take()
+    let .Some(found) = move taken else { return .None }
+    let animation = move found
+    let kept = world.animation_files.take()
+    let files = if move kept is .Some(known) { known } else { AnimationFiles.load(mut world.tables) }
+    let facing = gemrb.geom.Orientation.from_index((number & 15).to_i32())
+    let set = animation.animation(CASTING, facing, mut files, mut world.rng) catch { MissingStance { .. } => .None }
+    let made: Option<CellPart> = .None
+    if set is .Some(index) && animation.sets[index][0] is .Some(part) && part.animation.current_frame() is .Some(frame) {
+        let palette: Option<gemrb.image.Palette> = if animation.part_palette(0) is .Some(own) { .Some(own.to_owned()) } else { .None }
+        let (tint, flags) = world.globally_tinted(color, 0)
+        made = .Some(CellPart { picture: .Frame(frame), image: part.file, palette, place, flags, tint })
+    }
+    world.animation_files = .Some(move files)
+    figure = .Some(move animation)
+    made
+}
+
+/// InitSparks: the colors of a kind of sparks, from the start to the end.
+priv fn World.spark_colors(mut world: World, kind: u8) -> [gemrb.image.Color; 5] needs { std.Log, gemrb.res.Resources } {
+    // C++ reads behind its colors (D968)
+    let index = if kind.to_u64() < SPARK_ROWS.len() { kind.to_u64() } else { 0 }
+    let .Some(table) = world.tables.load("sprklclr") else { return [gemrb.image.CLEAR; 5] }
+    let colors = [gemrb.image.Color { r: 0, g: 0, b: 0, a: 255 }; 5]
+    if index >= table.row_count() { return colors }
+    for i in 0u64..5 { colors[i] = spark_color(table.field(SPARK_ROWS[index], i)) }
+    colors
+}
+
+/// TranslateColor: RGB(1,2,3), or a number with the bytes ABGR.
+priv fn spark_color(text: str) -> gemrb.image.Color {
+    if !has_prefix(text, "RGB(") { return from_abgr(number_at(text, 0)) }
+    let color = gemrb.image.Color { r: 0, g: 0, b: 0, a: 255 }
+    let values = [(number_at(value, 10) & 0xff).to_u8() for value in text.replace("(", ",").split(",")]
+    color.r = values.get_cloned(1) ?? 0
+    color.g = values.get_cloned(2) ?? 0
+    color.b = values.get_cloned(3) ?? 0
+    color
+}
+
+/// Color::FromABGR
+fn from_abgr(bits: u32) -> gemrb.image.Color {
+    gemrb.image.Color { r: (bits & 0xff).to_u8(), g: (bits >> 8 & 0xff).to_u8(), b: (bits >> 16 & 0xff).to_u8(), a: (bits >> 24).to_u8() }
+}
+
+/// The color of `Color.packed`.
+fn unpacked(bits: u32) -> gemrb.image.Color {
+    gemrb.image.Color { r: (bits >> 24).to_u8(), g: (bits >> 16 & 0xff).to_u8(), b: (bits >> 8 & 0xff).to_u8(), a: (bits & 0xff).to_u8() }
+}

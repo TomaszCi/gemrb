@@ -395,7 +395,7 @@ priv fn World.rest_once(mut world: World, checks: u32, hit_points: i32, until_he
         world.lie_down(members[i], healed)
         if i == 0 {
             if until_healed { world.silence_healing() }
-            result.needs_healing = world.is_healing_needed()
+            result.needs_healing = world.cast_on_rest(until_healed)
         }
         world.wake_up(members[i], result)
     }
@@ -449,15 +449,148 @@ priv fn World.detox_of(mut world: World, id: ActorId, hours: i32) -> i32 needs {
     if rate == 0 { 0 } else { hours * HOUR_SECONDS.to_i32() / rate }
 }
 
-/// CastOnRest: whether someone needs healing after the spells for a rest.
-// shortcut: nobody casts them until stage 12, so each rest heals only as many hit points as it does alone
-priv fn World.is_healing_needed(mut world: World) -> bool needs { std.Log, gemrb.res.Resources } {
-    if world.tables.special_spells().is_empty() { return false }
-    world.living_members().any { id =>
-        if world.actor(id) is .Some(actor) {
-            actor.stat(gemrb.ie.IE_MAXHITPOINTS).wrapping_sub(actor.stat(gemrb.ie.IE_HITPOINTS)).to_i32() > 0
-        } else { false }
+/// The bits of SpecialSpell for a rest.
+const CAST_ON_REST: i32 = 8
+const HEALS_ALL: i32 = 16
+
+/// A member and the hit points that it misses (Injured).
+@derive(Copy)
+priv struct Injured { missing: i32, id: ActorId }
+
+/// HealingResource
+@derive(Copy)
+priv struct RestSpell { name: gemrb.strings.ResRef, caster: ActorId, healing: i32, count: u64 }
+
+/// MissingHP
+@overflow(wrap)
+priv fn World.missing_hit_points(world: World, id: ActorId) -> i32 {
+    if world.actor(id) is .Some(actor) { signed_of(actor.stat(gemrb.ie.IE_MAXHITPOINTS) - actor.stat(gemrb.ie.IE_HITPOINTS)) } else { 0 }
+}
+
+/// Those who miss most are last.
+priv fn sort_injured(mut party: Vec<Injured>) { party.sort_by { a, b => a.missing.cmp(b.missing) } }
+
+priv fn most_missing(party: [Injured]) -> i32 { party[party.len() - 1].missing }
+
+/// CastOnRestHealingAmount: a guess.
+priv fn World.rest_healing(world: World, id: ActorId, spell: gemrb.formats.SpecialSpell) -> i32 {
+    if spell.bonus_limit <= 0 { return spell.amount }
+    let level = if world.actor(id) is .Some(actor) { world.any_caster_level(actor) } else { 0 }
+    spell.amount.wrapping_add(std.num.min(level, spell.bonus_limit))
+}
+
+/// ApplyRestSpell: whether it has helped.
+priv fn World.apply_rest_spell(mut world: World, caster: ActorId, target: ActorId, name: gemrb.strings.ResRef) -> bool needs { std.Log, gemrb.res.Resources, Effects } {
+    let .Some(spell) = world.spell(name) else { return false }
+    let level = world.caster_level(caster, spell.data.kind)
+    let before = world.missing_hit_points(target)
+    Effects.apply_spell(mut world, name, target, .Actor(caster), level)
+    world.missing_hit_points(target) < before
+}
+
+priv fn World.has_ready(world: World, id: ActorId, name: gemrb.strings.ResRef) -> bool {
+    if world.actor(id) is .Some(actor) { actor.spellbook.has_spell(name) } else { false }
+}
+
+/// HaveSpell with HS_DEPLETE
+priv fn World.spend_spell(mut world: World, id: ActorId, name: gemrb.strings.ResRef) -> bool {
+    let had = false
+    let _ = world.modify_actor(id) { mut a => had = a.spellbook.cast(name) }
+    had
+}
+
+/// CastOnRest: the members cast their spells for a rest. Whether someone still needs healing. `immediate`: the spells heal at once, and not with projectiles.
+@overflow(wrap)
+fn World.cast_on_rest(mut world: World, immediate: bool) -> bool needs { std.Log, gemrb.res.Resources, Effects, GuiRules } {
+    // C++ has them only after the first spell was loaded (D976)
+    let specials = world.tables.special_spells()
+    let party = [Injured { missing: world.missing_hit_points(id), id } for id in world.living_members()]
+    if specials.is_empty() || party.is_empty() { return false }
+    let size = party.len()
+    sort_injured(mut party)
+
+    let healing: Vec<RestSpell> = []
+    let others: Vec<RestSpell> = []
+    specials.reverse()
+    for special in specials {
+        if special.flags & CAST_ON_REST == 0 { continue }
+        let name = special.name
+        for i in 0..size {
+            let heals_all = special.flags & HEALS_ALL != 0
+            if heals_all && most_missing(party) <= 0 { break }
+            let .Some(caster) = world.party_member(size - 1 - i, true) else { continue }
+            if !heals_all {
+                if !world.has_ready(caster, name) { continue }
+                let one = RestSpell { name, caster, healing: world.rest_healing(caster, special), count: 0 }
+                // the first book that has it
+                if world.actor(caster) is .Some(actor) {
+                    for book in 0..actor.spellbook.books.len() { if one.count == 0 { one.count = actor.spellbook.count_spell(name, .Some(book), true) } }
+                }
+                if one.healing > 0 { healing.push(one) } else { others.push(one) }
+                continue
+            }
+            while world.has_ready(caster, name) && most_missing(party) > 0 {
+                if immediate { let _ = world.spend_spell(caster, name) } else { world.cast_directly(.Actor(caster), .Actor(caster), name, 0, true, true) }
+                let helped = false
+                for k in 0..size {
+                    if immediate {
+                        if world.apply_rest_spell(caster, party[k].id, name) { helped = true }
+                        party[k].missing = world.missing_hit_points(party[k].id)
+                    } else { party[k].missing -= world.rest_healing(caster, special) }
+                }
+                sort_injured(mut party)
+                if immediate {
+                    world.end_wild_roll(.Actor(caster))
+                    if !helped { break }
+                }
+            }
+        }
     }
+
+    healing.sort_by { a, b => a.healing.cmp(b.healing) }
+    let last = size - 1
+    while immediate && !healing.is_empty() && most_missing(party) > 0 {
+        // a weaker spell can help if a strong one does not
+        let helped = false
+        let left = healing.len()
+        while left > 0 && !helped {
+            left -= 1
+            let one = healing[left]
+            // the slots of a sorcerer are for all his spells
+            let had = world.spend_spell(one.caster, one.name)
+            helped = had && world.apply_rest_spell(one.caster, party[last].id, one.name)
+            world.end_wild_roll(.Actor(one.caster))
+            healing[left].count -= 1
+            if !had || healing[left].count == 0 { let _ = healing.try_remove(left) }
+        }
+        if !helped { party[last].missing = 0 }
+        // some spells heal their caster instead
+        for k in 0..size { if party[k].missing > 0 { party[k].missing = world.missing_hit_points(party[k].id) } }
+        sort_injured(mut party)
+    }
+    while !immediate && !healing.is_empty() && most_missing(party) > 0 {
+        let strongest = healing.len() - 1
+        let one = healing[strongest]
+        world.cast_directly(.Actor(one.caster), .Actor(party[last].id), one.name, 0, true, true)
+        party[last].missing -= one.healing
+        sort_injured(mut party)
+        healing[strongest].count -= 1
+        if healing[strongest].count == 0 { let _ = healing.try_remove(strongest) }
+    }
+
+    // everybody gets something of the others
+    let next: u64 = 0
+    while !others.is_empty() {
+        let place = others.len() - 1
+        let one = others[place]
+        world.cast_directly(.Actor(one.caster), .Actor(party[next].id), one.name, 0, true, true)
+        others[place].count -= 1
+        if others[place].count == 0 { let _ = others.try_remove(place) }
+        next = (next + 1) % size
+    }
+    if immediate { for k in 0..size { party[k].missing = world.missing_hit_points(party[k].id) } }
+    sort_injured(mut party)
+    most_missing(party) > 0
 }
 
 priv fn World.hit_points_of_party(world: World) -> Vec<u32> {

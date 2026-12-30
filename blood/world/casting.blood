@@ -1,0 +1,730 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+/// Casting: whether somebody can cast, the beginning and the end of a cast, wild surges and the projectiles of a spell.
+namespace gemrb.world
+
+/// SF_*, the flags of a spell
+const BREAKS_SANCTUARY: u32 = 0x200
+const NOT_INDOORS: u32 = 0x2000
+const HIGH_LEVEL_ABILITY: u32 = 0x4000
+const IS_TRIGGER: u32 = 0x8000
+const IGNORES_SILENCE: u32 = 0x2000000
+
+/// WSTC_*, what a wild surge does with the targets
+const SET_TARGET_TYPE: u32 = 1
+const ADD_TARGET_TYPE: u32 = 2
+const RANDOM_TARGET: u32 = 3
+
+// values of IE_FORCESURGE: only the next cast, and one inside of another surge
+const NEXT_SURGE: u32 = 1
+const NESTED_SURGE: u32 = 7
+
+/// AUTOPAUSE::SPELLCAST
+const AP_SPELL_CAST: u32 = 9
+
+/// trigger_spellcastonme
+const SPELL_CAST_ON_ME: u16 = 0xa1
+
+// texts (ieStrRef::ROLL*)
+const CONCENTRATED_ROLL: u32 = 39257
+const DISTRACTED_ROLL: u32 = 39258
+const OTHER_DISTRACTED_ROLL: u32 = 39265
+const SPELLCRAFT_ROLL: u32 = 39306
+const SPELL_FAILURE_ROLL: u32 = 40955
+
+/// spell_suffices, in the order of the thousands
+const SPELL_PREFIXES: [str; 5] = ["SPIT", "SPPR", "SPWI", "SPIN", "SPCL"]
+
+/// The projectile of the scorcher of IWD, whose damage is in no file.
+const SCORCHER: u32 = 108
+
+/// ResolveSpellNumber
+fn number_of_spell(name: gemrb.strings.ResRef) -> u32 {
+    let text = name_of(name)
+    for i in 0u64..5 {
+        if !has_prefix(text, SPELL_PREFIXES[i]) { continue }
+        let number = number_at(text[4..], 10)
+        return if number == 0 { NO_SPELL } else { number.wrapping_add(i.to_u32() * 1000) }
+    }
+    NO_SPELL
+}
+
+/// DisplayConstantStringName
+priv fn World.tell_caster(mut world: World, who: ScriptableRef, text: u32, color: str = "WHITE") {
+    world.report(.Message(Message { text: .Constant(text), color: world.rules.colors.get(color), speaker: .Some(who) }))
+}
+
+// conditions
+
+/// CanCast
+pub fn World.can_cast(mut world: World, who: ScriptableRef, name: gemrb.strings.ResRef, verbose: bool = true) -> bool needs {
+    std.Log, gemrb.res.Resources
+} {
+    let .Some(spell) = world.spell(name) else {
+        let _ = world.modify_core(who) { mut c => c.spell.header = -1 }
+        gemrb.log.error("World", "Spell not found, aborting cast!")
+        return false
+    }
+    let (flags, kind) = (spell.data.flags, spell.data.kind)
+    // C++ ends the program without an area (D966)
+    let .Some(core) = world.core(who) else { return false }
+    let .Some(place) = core.area else { return false }
+    let .Some(area) = world.area(place) else { return false }
+    // C++ looks for the bit in other flags (D964)
+    let is_dead = area.flags & AF_DEADMAGIC != 0
+    let is_outdoors = area.kind & AT_OUTDOOR != 0
+    let ignores_dead_magic = flags & HIGH_LEVEL_ABILITY != 0
+    if is_dead && !ignores_dead_magic {
+        world.tell_caster(who, gemrb.ie.HCStrings.DeadmagicFail)
+        return false
+    }
+    if flags & NOT_INDOORS != 0 && !is_outdoors {
+        world.tell_caster(who, gemrb.ie.HCStrings.IndoorFail)
+        return false
+    }
+
+    let .Actor(id) = who else { return true }
+    let .Some(actor) = world.actor(id) else { return false }
+    let has_dead_magic = actor.stat(gemrb.ie.IE_DEADMAGIC) != 0
+    if world.is_silenced(actor) && flags & IGNORES_SILENCE == 0 && world.tables.special_spell(name_of(name)) & NEEDS_NO_VOICE == 0 {
+        gemrb.log.warning("World", "Tried to cast while silenced!")
+        return false
+    }
+    if has_dead_magic && !ignores_dead_magic {
+        world.tell_caster(who, gemrb.ie.HCStrings.DeadmagicFail)
+        return false
+    }
+
+    let roll = to_bits(world.lucky_roll(id, 1, 100, 0, 0))
+    let .Some(caster) = world.actor(id) else { return false }
+    let chance = match kind {
+        PRIEST_SPELL => to_bits(world.spell_failure(caster, false)),
+        WIZARD_SPELL => to_bits(world.spell_failure(caster, true)),
+        INNATE_SPELL => caster.stat(gemrb.ie.IE_SPELLFAILUREINNATE),
+        _ => 1000,
+    }
+    if verbose && chance != 0 && world.rules.has(gemrb.ie.GFFlags.RULES_3ED) { world.tell_roll(id, SPELL_FAILURE_ROLL, [signed_of(roll), signed_of(chance)]) }
+    if chance >= roll {
+        world.tell_caster(who, gemrb.ie.HCStrings.MiscastMagic)
+        return false
+    }
+    world.check_concentration(id)
+}
+
+/// ConcentrationCheck: only in IWD2, and it rolls only with an enemy near.
+@overflow(wrap)
+priv fn World.check_concentration(mut world: World, id: ActorId) -> bool needs { std.Log, gemrb.res.Resources } {
+    if !world.rules.has(gemrb.ie.GFFlags.RULES_3ED) { return true }
+    let .Some(actor) = world.actor(id) else { return true }
+    if actor.stat(gemrb.ie.IE_SPECFLAGS) & gemrb.ie.SPECF_DRIVEN != 0 { return true }
+    let .Some(area) = actor.core.area else { return true }
+    let who = GA_NO_DEAD | GA_NO_NEUTRAL | GA_NO_ALLY | GA_NO_SELF | GA_NO_UNSCHEDULED | GA_NO_HIDDEN
+    if world.actors_near(area, actor.core.position, who, 5, .Some(id)).is_empty() { return true }
+
+    let in_party = actor.party_slot != 0
+    let skill = world.skill_of(actor, gemrb.ie.IE_CONCENTRATION)
+    let bonus: i32 = if actor.has_feat(gemrb.ie.Feat.CombatCasting.to_u32()) { 4 } else { 0 }
+    // the spell of the cast, which need not be the one that `can_cast` asks for
+    let name = actor.core.spell.name
+    let result = world.lucky_roll(id, 1, 20, 0) + skill
+    let .Some(spell) = world.spell(name) else { return true }
+    let needed = 15 + signed_of(spell.data.level)
+    let works = result + bonus >= needed
+    if in_party { world.tell_roll(id, if works { CONCENTRATED_ROLL } else { DISTRACTED_ROLL }, [result, needed, bonus]) } else if !works {
+        world.tell_roll(id, OTHER_DISTRACTED_ROLL, [])
+    }
+    works
+}
+
+/// GetSpellFailure
+@overflow(wrap)
+pub fn World.spell_failure(world: World, actor: Actor, arcane: bool) -> i32 needs { gemrb.res.Resources } {
+    let failure = signed_of(actor.stat(if arcane { gemrb.ie.IE_SPELLFAILUREMAGE } else { gemrb.ie.IE_SPELLFAILUREPRIEST }))
+    if actor.has_spell_state(gemrb.ie.SS_DOMINATION) { failure += 100 }
+    if actor.has_spell_state(gemrb.ie.SS_DEAF) { failure += if world.rules.has(gemrb.ie.GFFlags.RULES_3ED) { 20 } else { 50 } }
+    if !arcane { return failure }
+    let (armor, shield) = world.armor_failure(ActorId { id: actor.core.id })
+    failure + std.num.max(armor + shield - world.feat_level(actor, gemrb.ie.Feat.ArmoredArcana.to_u32()), 0) * 5
+}
+
+/// AuraPolluted
+pub fn World.is_aura_polluted(mut world: World, who: ScriptableRef) -> bool {
+    let .Actor(id) = who else { return false }
+    let .Some(actor) = world.actor(id) else { return false }
+    if actor.core.aura_ticks == 0 { return false }
+    if actor.stat(gemrb.ie.IE_AURACLEANSING) == 0 { return true }
+    let _ = world.modify_core(who) { mut c => c.aura_ticks = 0 }
+    if world.control.feedback & FT_STATES != 0 { world.tell_caster(who, gemrb.ie.HCStrings.AuraCleansed) }
+    false
+}
+
+/// SpellcraftCheck: the first member who knows enough recognizes the spell of somebody else.
+@overflow(wrap)
+priv fn World.check_spellcraft(mut world: World, id: ActorId) needs { std.Log, gemrb.res.Resources } {
+    if !world.rules.has(gemrb.ie.GFFlags.RULES_3ED) { return }
+    let .Some(caster) = world.actor(id) else { return }
+    if caster.stat(gemrb.ie.IE_EA) <= gemrb.ie.EA_CONTROLLABLE { return }
+    let .Some(area) = caster.core.area else { return }
+    let (place, name) = (caster.core.position, caster.core.spell.name)
+    let .Some(spell) = world.spell(name) else { return }
+    let (needed, text) = (signed_of(spell.data.level) + 15, spell.data.name)
+    let who = GA_NO_DEAD | GA_NO_ENEMY | GA_NO_SELF | GA_NO_UNSCHEDULED
+    for other in world.actors_near(area, place, who, world.visual_range(.Actor(id)), .Some(id)) {
+        let .Some(actor) = world.actor(other) else { continue }
+        if actor.stat(gemrb.ie.IE_EA) > gemrb.ie.EA_CONTROLLABLE || world.skill_of(actor, gemrb.ie.IE_SPELLCRAFT) <= 0 { continue }
+        let (skill, bonus) = (signed_of(actor.stat(gemrb.ie.IE_SPELLCRAFT)), half_bonus(actor.stat(gemrb.ie.IE_INT)))
+        let result = world.roll_die(20) + skill + bonus
+        if result <= needed { continue }
+        world.report(.Message(Message {
+            text: .Constant(gemrb.ie.HCStrings.Casts), color: world.rules.colors.get("WHITE"), over_head: .Some(.Actor(id)),
+            tokens: [Token { name: "SPELL", value: "$text" }],
+        }))
+        world.tell_roll(other, SPELLCRAFT_ROLL, [result, needed, bonus])
+        return
+    }
+}
+
+// the beginning of a cast
+
+/// CastSpell: the ticks until the end of the cast, or none if it fails. The spell is `core.spell.name`.
+pub fn World.cast_spell(
+    mut world: World, who: ScriptableRef, target: ScriptableRef, deplete: bool, instant: bool, unchecked: bool, level: i32 = 0,
+) -> Option<u32> needs { std.Log, gemrb.res.Resources, Effects, GuiRules } {
+    let at = if world.core(target) is .Some(core) { core.position } else { return .None }
+    world.start_cast(who, .Some(target), at, deplete, instant, unchecked, level)
+}
+
+/// CastSpellPoint
+pub fn World.cast_spell_at(
+    mut world: World, who: ScriptableRef, at: gemrb.geom.Point, deplete: bool, instant: bool, unchecked: bool, level: i32 = 0,
+) -> Option<u32> needs { std.Log, gemrb.res.Resources, Effects, GuiRules } { world.start_cast(who, .None, at, deplete, instant, unchecked, level) }
+
+priv fn World.start_cast(
+    mut world: World, who: ScriptableRef, target: Option<ScriptableRef>, at: gemrb.geom.Point, deplete: bool, instant: bool, unchecked: bool, level: i32,
+) -> Option<u32> needs { std.Log, gemrb.res.Resources, Effects, GuiRules } {
+    let _ = world.modify_core(who) { mut c =>
+        c.last.spell_target = 0
+        c.last.target_position = NOWHERE
+    }
+    let .Some(core) = world.core(who) else { return .None }
+    let name = core.spell.name
+    // HandleCastingStance
+    if who is .Actor(id) {
+        let is_ready = !deplete
+        if deplete { let _ = world.modify_actor(id) { mut a => is_ready = a.spellbook.cast(name) } }
+        // IWD2 does not care
+        if !is_ready && !world.rules.has(gemrb.ie.GFFlags.RULES_3ED) {
+            world.end_wild_roll(who)
+            world.set_stance(id, READY)
+            gemrb.log.error("World", "Spell ${name_of(name)} not known or memorized, aborting cast!")
+            return .None
+        }
+        if !instant { world.set_stance(id, CASTING) }
+    }
+    if !instant && !unchecked {
+        let round = world.rules.time.attack_round_size
+        let _ = world.modify_core(who) { mut c => c.aura_ticks = round }
+    }
+    if !unchecked && !world.can_cast(who, name) {
+        let _ = world.modify_core(who) { mut c => c.spell.name = NO_NAME }
+        world.end_wild_roll(who)
+        if who is .Actor(id) { world.set_stance(id, READY) }
+        return .None
+    }
+
+    // a region has only its place
+    let number = match target {
+        .Some(.Actor(id)) => id.id,
+        .Some(.Container(id)) => id.id,
+        .Some(.Door(id)) => id.id,
+        _ => 0,
+    }
+    let _ = world.modify_core(who) { mut c =>
+        c.last.target_position = at
+        c.last.spell_target = number
+    }
+    if !world.check_wild_surge(who) {
+        world.end_wild_roll(who)
+        return .None
+    }
+    let ticks = world.begin_cast(who, instant, if target is .Some(.Actor(id)) { .Some(id) } else { .None }, level)
+    if !instant && ticks != 0 && who is .Actor(id) {
+        world.check_spellcraft(id)
+        // spells on oneself keep the invisibility
+        if target != .Some(who) { world.cure_invisibility(id) }
+    }
+    .Some(ticks)
+}
+
+/// SpellCast: the glow and the effects of the spell itself. The ticks until its end.
+priv fn World.begin_cast(mut world: World, who: ScriptableRef, instant: bool, target: Option<ActorId>, level: i32) -> u32 needs {
+    std.Log, gemrb.res.Resources, Effects
+} {
+    let .Some(core) = world.core(who) else { return 0 }
+    let (name, place) = (core.spell.name, core.position)
+    let .Some(spell) = world.spell(name) else { return 0 }
+    let kind = spell.data.kind
+    let used = level
+    let header: i32 = 0
+    if who is .Actor(id) {
+        if used == 0 { used = world.caster_level(id, kind) }
+        header = -1
+        if world.spell(name) is .Some(known) && known.ability_index(used) is .Some(index) { header = index.to_i32() }
+    }
+    let _ = world.modify_core(who) { mut c => c.spell.header = header }
+    let ticks = if instant { 0 } else { world.casting_time(name, who, used) }
+
+    if who is .Actor(id) {
+        let .Some(actor) = world.actor(id) else { return ticks }
+        if !instant && actor.stat(gemrb.ie.IE_AVATARREMOVAL) == 0 {
+            // GetCGGender
+            let sex = actor.stat(gemrb.ie.IE_SEX)
+            if sex == gemrb.ie.SEX_ILLUSION && world.actor(ActorId { id: actor.stat(gemrb.ie.IE_PUPPETMASTERID) }) is .Some(master) { sex = master.stat(gemrb.ie.IE_SEX) }
+            if world.casting_glow(name, id, ticks, sex) is .Some(glow) {
+                Effects.apply(mut world, EffectList { effects: [glow.clone()] }, id, .Some(who), gemrb.geom.Point.new(0, 0))
+            }
+        }
+        let block = world.spell_effects(name, .None, used, .Some(who), place, 0)
+        if !block.caster.effects.is_empty() { world.apply_list(block.caster, id, who) }
+        let goal = target ?? id
+        let goal_at = if world.actor(goal) is .Some(other) { other.core.position } else { NOWHERE }
+        if !block.projectile.effects.is_empty() { Effects.apply(mut world, block.projectile, goal, .Some(who), goal_at) }
+
+        let forced = world.rules.opcode("ForceSurgeModifier")
+        let _ = world.modify_actor(id) { mut a =>
+            if a.stat(gemrb.ie.IE_FORCESURGE) == NEXT_SURGE && forced is .Some(opcode) { a.effects.remove_parameter2(opcode, NEXT_SURGE) }
+        }
+        world.delay_comment(id)
+    }
+    world.report(.Refresh(EF_ACTION))
+    ticks
+}
+
+// wild surges
+
+/// CheckWildSurge: false if nothing is cast.
+@overflow(wrap)
+priv fn World.check_wild_surge(mut world: World, who: ScriptableRef) -> bool needs { std.Log, gemrb.res.Resources, Effects, GuiRules } {
+    let .Actor(id) = who else { return true }
+    if world.is_in_cutscene() { return true }
+    let roll = world.roll_die(100)
+    let .Some(caster) = world.actor(id) else { return false }
+    let (bonus, force, shield) = (caster.stat(gemrb.ie.IE_SURGEMOD), caster.stat(gemrb.ie.IE_FORCESURGE), caster.stat(gemrb.ie.IE_CHAOSSHIELD))
+    if (roll > 5 || bonus == 0) && force == 0 { return true }
+    let name = caster.core.spell.name
+    let .Some(spell) = world.spell(name) else { return true }
+    let kind = spell.data.kind
+    if spell.data.flags & (HIGH_LEVEL_ABILITY | IS_TRIGGER) != 0 || world.is_taming_spell(name) { return true }
+
+    let check = roll + signed_of(bonus)
+    if force != NESTED_SURGE { check += world.caster_level(id, kind) }
+    if shield != 0 {
+        check = 0
+        if world.rules.opcode("ChaosShieldModifier") is .Some(opcode) { let _ = world.modify_actor(id) { mut a => let _ = a.effects.lower_parameter1(opcode, 1) } }
+        world.tell_caster(who, gemrb.ie.HCStrings.ChaosShield, "LIGHT_GREY")
+    }
+    if check <= 0 || check >= 100 { return true }
+    // C++ ends the program without the row (D965)
+    let .Some(surge) = world.tables.surge_spell((check - 1).to_u64()) else { return true }
+    world.report(.Message(Message {
+        text: .Constant(gemrb.ie.HCStrings.WildSurge), color: world.rules.colors.get("WHITE"), speaker: .Some(who),
+        tokens: [Token { name: "ENTRY", value: "${surge.message}" }],
+    }))
+    if !gemrb.res.Resources.has(name_of(surge.spell), gemrb.res.ResType.Spl.format(), false) { return world.apply_surge(id, name_of(surge.spell), name) }
+    let _ = world.modify_core(who) { mut c => c.spell.name = surge.spell }
+    true
+}
+
+/// HandleHardcodedSurge: `code` is a digit, a digit with a number behind a point, or a plus and a spell. False if nothing is cast.
+priv fn World.apply_surge(mut world: World, id: ActorId, code: str, name: gemrb.strings.ResRef) -> bool needs {
+    std.Log, gemrb.res.Resources, Effects, GuiRules
+} {
+    let .Some(spell) = world.spell(name) else { return true }
+    let (kind, spell_level) = (spell.data.kind, spell.data.level)
+    let level = world.caster_level(id, kind)
+    let parts = code.split(".")
+    // C++ reads behind the end of a list without the number (D965)
+    let number = if parts.len() > 1 { gemrb.formats.parse_decimal(parts[1]) } else { 0 }
+    let first: u8 = if code.is_empty() { 0 } else { code.byte(0) }
+    let who: ScriptableRef = .Actor(id)
+    match first {
+        // cast this one first
+        '+' => Effects.apply_spell(mut world, gemrb.strings.ResRef.new(code[1..]), id, who, level)
+        '0' => { let _ = world.modify_actor(id) { mut a => a.wild_surge.castings = to_bits(number) } }
+        '1' => { let _ = world.modify_actor(id) { mut a => a.wild_surge.projectile = to_bits(number) } }
+        '2' | '4' => {
+            let _ = world.modify_actor(id) { mut a =>
+                a.wild_surge.target_type = to_bits(number)
+                a.wild_surge.target_change = if first == '2' { ADD_TARGET_TYPE } else { SET_TARGET_TYPE }
+            }
+        }
+        '3' => { return world.surge_again(id, number, level) }
+        '5' => { let _ = world.modify_actor(id) { mut a => a.wild_surge.target_change = RANDOM_TARGET } }
+        '6' => { let _ = world.modify_actor(id) { mut a => a.wild_surge.saving_throw = number } }
+        // any spell of the same level
+        '7' => {
+            let .Some(caster) = world.actor(id) else { return true }
+            let place = std.u32.wrapping_sub(spell_level, 1).to_u64()
+            let counts = [caster.spellbook.known_count(.Some(book), .Some(place)) for book in 0..caster.spellbook.books.len()]
+            let .Some(book) = counts.find_index { count => count != 0 } else { return true }
+            let index = (world.roll_die(counts[book].to_i32()) - 1).to_u64()
+            let _ = world.modify_actor(id) { mut a => a.core.spell.name = a.spellbook.books[book][place].known[index].name }
+        }
+        '8' => { let _ = world.modify_actor(id) { mut a => a.wild_surge.speed = to_bits(number) } }
+        _ => {
+            let _ = world.modify_core(who) { mut c =>
+                c.spell.header = -1
+                c.spell.name = NO_NAME
+            }
+            gemrb.log.error("World", "New spell not found, aborting cast mid-surge!")
+            world.set_stance(id, READY)
+            return false
+        }
+    }
+    true
+}
+
+/// The code 3: the surge is rolled again, and each time a spell is cast.
+priv fn World.surge_again(mut world: World, id: ActorId, times: i32, level: i32) -> bool needs { std.Log, gemrb.res.Resources, Effects, GuiRules } {
+    let .Some(caster) = world.actor(id) else { return false }
+    // the casts in it have the level of this one, and each of them ends it
+    let (name, force, roll) = (caster.core.spell.name, caster.stat(gemrb.ie.IE_FORCESURGE), caster.wild_roll())
+    let goal = ActorId { id: caster.core.last.spell_target }
+    // C++ forgets the place, so that nothing is cast there (D840)
+    let place = caster.core.last.target_position
+    let is_actor = world.actor(goal).is_some()
+    let who: ScriptableRef = .Actor(id)
+    let _ = world.modify_actor(id) { mut a => a.modified[gemrb.ie.IE_FORCESURGE.to_u64()] = NESTED_SURGE }
+    for _ in 0..times {
+        let _ = if is_actor { world.cast_spell(who, .Actor(goal), false, true, false, level) } else { world.cast_spell_at(who, place, false, true, false, level) }
+        let _ = world.modify_actor(id) { mut a =>
+            name = a.core.spell.name
+            a.set_wild_roll(roll)
+        }
+        if is_actor { world.finish_cast(who, level, true) } else { world.finish_cast_at(who, level, true) }
+        // the end has taken it away
+        let _ = world.modify_actor(id) { mut a =>
+            a.core.spell.name = name
+            a.set_wild_roll(roll)
+        }
+    }
+    let _ = world.modify_actor(id) { mut a => a.modified[gemrb.ie.IE_FORCESURGE.to_u64()] = force }
+    // C++ ends the program if the last one failed (D965)
+    !name.is_empty()
+}
+
+// the end of a cast
+
+/// CastSpellEnd
+pub fn World.finish_cast(mut world: World, who: ScriptableRef, level: i32 = 0, keeps_stance: bool = false) needs {
+    std.Log, gemrb.res.Resources, Effects, GuiRules
+} {
+    world.end_cast(who, level, keeps_stance, false)
+    world.end_wild_roll(who)
+}
+
+/// CastSpellPointEnd
+pub fn World.finish_cast_at(mut world: World, who: ScriptableRef, level: i32 = 0, keeps_stance: bool = false) needs {
+    std.Log, gemrb.res.Resources, Effects, GuiRules
+} {
+    world.end_cast(who, level, keeps_stance, true)
+    world.end_wild_roll(who)
+}
+
+/// ResetCastingState
+priv fn World.forget_cast(mut world: World, who: ScriptableRef) {
+    let _ = world.modify_core(who) { mut c =>
+        c.spell.header = -1
+        c.spell.name = NO_NAME
+        c.last.target_position = NOWHERE
+        c.last.spell_target = 0
+    }
+    if who is .Actor(id) { let _ = world.modify_actor(id) { mut a => a.wild_surge = WildSurge {} } }
+}
+
+priv fn World.end_cast(mut world: World, who: ScriptableRef, level: i32, keeps_stance: bool, at_place: bool) needs {
+    std.Log, gemrb.res.Resources, Effects, GuiRules
+} {
+    let .Some(before) = world.core(who) else { return }
+    let name = before.spell.name
+    let .Some(spell) = world.spell(name) else { return }
+    let (kind, sound) = (spell.data.kind, spell.data.completion_sound)
+    let used = level
+    if who is .Actor(id) {
+        if !keeps_stance { world.set_stance(id, CONJURING) }
+        // also for a cast that is over, which draws a number for a wild mage
+        if used == 0 { used = world.caster_level(id, kind) }
+    } else if used == 0 { used = 1 }
+
+    let .Some(core) = world.core(who) else { return }
+    let (header, target, at, place, number) = (core.spell.header, core.last.spell_target, core.last.target_position, core.position, core.id)
+    if header == -1 {
+        let _ = world.modify_core(who) { mut c => if at_place { c.last.target_position = NOWHERE } else { c.last.spell_target = 0 } }
+        return
+    }
+    if if at_place { at == NOWHERE } else { target == 0 } {
+        let _ = world.modify_core(who) { mut c => c.spell.header = -1 }
+        return
+    }
+    let .Some(area) = core.area else {
+        gemrb.log.error("World", "The caster of ${name_of(name)} is in no area")
+        world.forget_cast(who)
+        return
+    }
+
+    if !keeps_stance {
+        if who is .Actor(id) { let _ = world.modify_actor(id) { mut a => a.modify_personal() { mut p => count_favourite(mut p.favourite_spells, name) } } }
+        if !sound.is_empty() { world.report(.Sound(Sound { name: sound, preset: .Spatial, channel: "MISSILE", place: .Some(place) })) }
+    }
+    // C++ compares the distance with a wrong number, so that each projectile follows its target (D996)
+    let follows = at_place || world.casting_distance(name, who) != NO_DISTANCE
+    world.create_projectile(who, area, name, if at_place { .None } else { .Some(target) }, follows, used)
+
+    let .Some(after) = world.core(who) else { return }
+    // a surge can have changed the target
+    let (last_trigger, goal, goal_at) = (after.last.trigger, after.last.spell_target, after.last.target_position)
+    let spell_number = number_of_spell(name)
+    let trigger = match kind { WIZARD_SPELL => SPELL_CAST, PRIEST_SPELL => PRIEST_SPELL_CAST, _ => INNATE_CAST }
+    world.send_trigger_to_all(who, TriggerEntry { id: trigger, parameter1: number, parameter2: spell_number })
+    let hit = if at_place { world.object_at(area, goal_at, GA_NO_UNSCHEDULED | GA_NO_HIDDEN) } else { world.object_in(area, goal) }
+    if hit is .Some(other) {
+        world.add_trigger(other, TriggerEntry { id: SPELL_CAST_ON_ME, parameter1: number, parameter2: spell_number })
+        let _ = world.modify_core(other) { mut c => c.last.spell_on_me = spell_number }
+    }
+    // scripts of BG2 rely on it
+    let _ = world.modify_core(who) { mut c => c.last.trigger = last_trigger }
+    world.forget_cast(who)
+}
+
+/// DirectlyCastSpell
+pub fn World.cast_directly(
+    mut world: World, who: ScriptableRef, target: ScriptableRef, name: gemrb.strings.ResRef, level: i32, keeps_stance: bool, deplete: bool,
+) needs { std.Log, gemrb.res.Resources, Effects, GuiRules } {
+    let .Some(before) = world.start_directly(who, name) else { return }
+    let _ = world.cast_spell(who, target, deplete, true, true, level)
+    world.finish_cast(who, level, keeps_stance)
+    world.end_directly(who, before)
+}
+
+/// DirectlyCastSpellPoint
+pub fn World.cast_directly_at(
+    mut world: World, who: ScriptableRef, at: gemrb.geom.Point, name: gemrb.strings.ResRef, level: i32, keeps_stance: bool, deplete: bool,
+) needs { std.Log, gemrb.res.Resources, Effects, GuiRules } {
+    let .Some(before) = world.start_directly(who, name) else { return }
+    let _ = world.cast_spell_at(who, at, deplete, true, true, level)
+    world.finish_cast_at(who, level, keeps_stance)
+    world.end_directly(who, before)
+}
+
+/// The targets, the ability and the level of a cast that a direct one must not disturb.
+@derive(Copy)
+priv struct OtherCast { position: gemrb.geom.Point, target: u32, header: i32, wild_roll: Option<i32> = .None }
+
+priv fn World.start_directly(mut world: World, who: ScriptableRef, name: gemrb.strings.ResRef) -> Option<OtherCast> needs { gemrb.res.Resources } {
+    if !gemrb.res.Resources.has(name_of(name), gemrb.res.ResType.Spl.format(), false) { return .None }
+    let .Some(core) = world.core(who) else { return .None }
+    let before = OtherCast { position: core.last.target_position, target: core.last.spell_target, header: core.spell.header }
+    // without another cast, a roll is that of this one
+    let is_casting = core.spell.header != -1 || core.spell.name != NO_NAME
+    if is_casting && who is .Actor(id) {
+        let _ = world.modify_actor(id) { mut a =>
+            before.wild_roll = a.wild_roll()
+            a.set_wild_roll(.None)
+        }
+    }
+    let _ = world.modify_core(who) { mut c => c.spell.name = name }
+    .Some(before)
+}
+
+priv fn World.end_directly(mut world: World, who: ScriptableRef, before: OtherCast) {
+    let _ = world.modify_core(who) { mut c =>
+        c.last.target_position = before.position
+        c.last.spell_target = before.target
+        c.spell.header = before.header
+    }
+    if who is .Actor(id) { let _ = world.modify_actor(id) { mut a => a.set_wild_roll(before.wild_roll) } }
+}
+
+// projectiles
+
+/// GetProjectile of a spell, with its caster.
+pub fn World.spell_projectile(
+    mut world: World, spell: LoadedSpell, caster: ScriptableRef, ability: u64, level: i32, at: gemrb.geom.Point,
+) -> Option<Projectile> needs { std.Log, gemrb.res.Resources, Effects } {
+    let .Some(chosen) = spell.ability(ability) else {
+        gemrb.log.error("World", "The spell ${name_of(spell.name)} has no ability $ability")
+        return .None
+    }
+    let (number, form, has_effects) = (chosen.projectile.to_u32(), chosen.form.to_i32(), !chosen.effects.is_empty())
+    let p = world.make_projectile(number)
+    if has_effects {
+        let block = world.effects_of(spell, .Some(ability), level, .Some(caster), at, number)
+        let own = if caster is .Actor(id) { id } else { ActorId { id: 0 } }
+        if !block.caster.effects.is_empty() { world.apply_list(block.caster, own, caster) }
+        p.effects = block.projectile
+    }
+    if number == SCORCHER && p.data.area.is_some() && p.data.ext_flags & PEF_LINE != 0 && world.rules.opcode("Damage") is .Some(opcode) {
+        if p.effects.find_opcode(opcode).is_none() {
+            p.effects.add(LiveEffect { effect: gemrb.formats.Effect {
+                opcode, target: EFFECT_PRESET, parameter2: gemrb.ie.DAMAGE_FIRE << 16, timing: 1, probability_max: 100, dice_thrown: 3, dice_sides: 6,
+                save_type: if world.rules.has(gemrb.ie.GFFlags.RULES_3ED) { 8 } else { 1 }, save_for_half: 1, position: NOWHERE,
+            } })
+        }
+    }
+    p.range = world.casting_distance(spell.name, caster)
+    p.form = form
+    p.level = level
+    if world.core(caster) is .Some(core) { p.caster = core.id }
+    .Some(p)
+}
+
+/// ApplySpellPoint
+pub fn World.launch_spell_at(
+    mut world: World, name: gemrb.strings.ResRef, area: AreaId, at: gemrb.geom.Point, caster: ScriptableRef, level: i32, _now: u64,
+) needs { std.Log, gemrb.res.Resources, Effects } {
+    let .Some(file) = world.spell(name) else { return }
+    let spell = file.to_owned()
+    let .Some(ability) = spell.ability_index(level) else { return }
+    let .Some(pro) = world.spell_projectile(spell, caster, ability, level, at) else { return }
+    let from = if world.core(caster) is .Some(core) { core.position } else { return }
+    world.launch(pro.clone(), area, from, .Place(at))
+}
+
+/// Where the projectiles of this object start. Those of traps and doors have a place of their own.
+priv fn World.launch_place(world: World, who: ScriptableRef) -> gemrb.geom.Point {
+    match who {
+        .Door(id) => { if world.door(id) is .Some(door) { return door.trap.launch } }
+        .Region(id) => { if world.region(id) is .Some(entry) && entry.kind != .Travel { return entry.trap.launch } }
+        _ => {}
+    }
+    if world.core(who) is .Some(core) { core.position } else { NOWHERE }
+}
+
+/// CreateProjectile: `target` is none for a cast at a place.
+priv fn World.create_projectile(
+    mut world: World, who: ScriptableRef, area: AreaId, name: gemrb.strings.ResRef, target: Option<u32>, follows: bool, level: i32,
+) needs {
+    std.Log, gemrb.res.Resources, Effects
+} {
+    let .Some(file) = world.spell(name) else { return }
+    let spell = file.to_owned()
+    let caster: Option<ActorId> = if who is .Actor(id) { .Some(id) } else { .None }
+    let count: u32 = 1
+    if caster is .Some(id) {
+        if spell.data.flags & (HOSTILE | BREAKS_SANCTUARY) != 0 { world.cure_sanctuary(id) }
+        if world.actor(id) is .Some(actor) {
+            count = std.num.max(1, actor.wild_surge.castings)
+            // Enoll Eva's duplication
+            if world.rules.has(gemrb.ie.GFFlags.PST_STATE_FLAGS) && actor.stat(gemrb.ie.IE_STATE_ID) & gemrb.ie.STATE_EE_DUPL != 0 { count = 2 }
+        }
+    }
+    let from = world.launch_place(who)
+    let aimed = target
+
+    for _ in 0..count {
+        let .Some(core) = world.core(who) else { return }
+        let (header, at) = (core.spell.header.to_u64(), core.last.target_position)
+        let surge = if caster is .Some(id) && world.actor(id) is .Some(actor) { actor.wild_surge } else { WildSurge {} }
+        let made = if caster is .Some(id) { world.surge_projectile(spell, id, area, target, header, level, at, surge) } else {
+            world.spell_projectile(spell, who, header, level, at)
+        }
+        let .Some(pro) = made else { return }
+        // the games drop a second wall of a kind without a word
+        if pro.data.ext_flags & PEF_WALL != 0 && world.area(area) is .Some(map) && map.projectiles.any({ other => other.kind == pro.kind }) { continue }
+        let .Some(now) = world.core(who) else { return }
+        // C++ still flies to the old target, and names it (D980)
+        if target.is_some() && surge.target_change == RANDOM_TARGET { aimed = .Some(now.last.spell_target) }
+        let goal: Target = if aimed is .Some(id) { if follows { .Object(id) } else { .Unfollowed(id) } } else { .Place(now.last.target_position) }
+        world.launch(pro.clone(), area, from, goal)
+    }
+
+    let number = number_of_spell(name)
+    if number != NO_SPELL {
+        world.see_spell_cast(who, number)
+        // in IWD2 enemies have to be recognized
+        if caster is .Some(id) && world.actor(id) is .Some(actor) {
+            if !world.rules.has(gemrb.ie.GFFlags.RULES_3ED) || actor.stat(gemrb.ie.IE_EA) <= gemrb.ie.EA_CONTROLLABLE { world.tell_cast(id, spell, aimed) }
+        }
+    }
+    if caster is .Some(id) && world.game.combat_counter != 0 && world.actor(id) is .Some(actor) && actor.is_with_party() { world.auto_pause(id, AP_SPELL_CAST) }
+}
+
+/// DisplaySpellCastMessage
+priv fn World.tell_cast(mut world: World, id: ActorId, spell: LoadedSpell, target: Option<u32>) {
+    if world.control.feedback & FT_CASTING == 0 || spell.data.name == NO_TEXT { return }
+    let other = ActorId { id: target ?? 0 }
+    let has_target = world.actor(other).is_some()
+    let tokens: Vec<Token> = [Token { name: "TARGET", value: "${if has_target { other.id } else { id.id }}" }]
+    let is_named = has_target && spell.data.kind != INNATE_SPELL
+    if is_named { tokens.push(Token { name: "SPELL", value: "${spell.data.name}" }) }
+    world.report(.Message(Message {
+        text: if is_named { .Constant(gemrb.ie.HCStrings.ActionCast) } else { .Reference(spell.data.name) }, color: world.rules.colors.get("WHITE"),
+        speaker: .Some(.Actor(id)), tokens,
+    }))
+}
+
+/// Effects on the caster go to the target.
+priv fn turn_outwards(mut effects: Vec<gemrb.formats.Effect>) { for effect in mut effects { if effect.target == EFFECT_SELF { effect.target = EFFECT_PRESET } } }
+
+/// GetProjectile and ModifyProjectile: the projectile of an actor, with what a wild surge changes. One that sets the kind of target or takes a random one fetches it only
+/// afterwards. C++ does it before that, too, so that the effects on the caster come twice (D979).
+@overflow(wrap)
+priv fn World.surge_projectile(
+    mut world: World, file: LoadedSpell, id: ActorId, area: AreaId, target: Option<u32>, header: u64, level: i32, at: gemrb.geom.Point, surge: WildSurge,
+) -> Option<Projectile> needs { std.Log, gemrb.res.Resources, Effects } {
+    let who: ScriptableRef = .Actor(id)
+    let place = if file.data.flags & SIMPLE_DURATION != 0 { 0 } else { header }
+    if place >= file.data.abilities.len() { return world.spell_projectile(file, who, header, level, at) }
+    // each projectile starts from the file (D982)
+    let spell = file.clone()
+    // C++ changes them after the projectile got its own (D981)
+    for effect in mut spell.data.abilities[place].effects { effect.save_bonus += to_bits(surge.saving_throw) }
+
+    let made: Option<Projectile> = .None
+    if surge.target_change != SET_TARGET_TYPE && surge.target_change != RANDOM_TARGET {
+        made = world.spell_projectile(spell, who, header, level, at)
+        if made.is_none() { return .None }
+    }
+    match surge.target_change {
+        SET_TARGET_TYPE => for effect in mut spell.data.abilities[place].effects { effect.target = surge.target_type }
+        ADD_TARGET_TYPE => {
+            let number = spell.data.abilities[place].projectile.to_u32()
+            for one in world.effects_of(spell, .Some(header), level, .Some(who), at, number).projectile.effects {
+                world.apply_list(EffectList { effects: [one.clone()] }, id, who)
+            }
+            for effect in mut spell.data.abilities[place].effects { if effect.target == EFFECT_SELF { effect.target = surge.target_type } }
+        }
+        RANDOM_TARGET => {
+            let people = world.unkept_actors(area)
+            let count = people.len().to_i32()
+            // C++ ends the program if nobody counts (D965)
+            if count != 0 {
+                let chosen = people[(world.roll_die(count) - 1).to_u64()]
+                while count > 1 && chosen == id { chosen = people[(world.roll_die(count) - 1).to_u64()] }
+                let goal = if world.actor(chosen) is .Some(actor) { actor.core.position } else { NOWHERE }
+                let _ = world.modify_core(who) { mut c =>
+                    if target.is_some() { c.last.spell_target = chosen.id }
+                    c.last.target_position = goal
+                }
+                turn_outwards(mut spell.data.abilities[place].effects)
+            }
+        }
+        _ => {}
+    }
+    let goal = if world.core(who) is .Some(core) { core.last.target_position } else { NOWHERE }
+    if surge.target_change != 0 { made = world.spell_projectile(spell, who, header, level, goal) }
+
+    if surge.projectile != 0 {
+        spell.data.abilities[place].projectile = (surge.projectile & 0xffff).to_u16()
+        turn_outwards(mut spell.data.abilities[place].effects)
+        made = world.spell_projectile(spell, who, header, level, goal)
+    }
+    if surge.speed != 0 && made is .Some(pro) {
+        let own = pro.clone()
+        own.data.speed = std.num.max((pro.data.speed.to_u32() * surge.speed / 100) & 0xffff, 1).to_u16()
+        made = .Some(own)
+    }
+    made
+}
