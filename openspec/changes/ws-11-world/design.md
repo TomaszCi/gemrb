@@ -2074,6 +2074,24 @@ The caller updates the pictures of the actors with `update_drawing` before `begi
 | `weather in <game>` | bg2 | `DrawWeather`, pictures 33 and 100 ms apart: chances 0, 1, 50, 99 and 100 for rain, snow and lightning; four kinds of areas; the option; frozen; `WB_INCREASESTORM`; the end of the rain. A case has at most one new hour, and only without rain or snow, so D999 is not in it. A line has the bits, phase, kind, path, color, box, the number of points that fall, draws, events | T725 |
 | a known difference: `rain and a new hour (D999)` | bg2 | rain at 90 percent, a new hour, 60 pictures: bits and draws of each | T625 |
 
+**What the test coder of 2.13.3 changed or found.**
+
+- D999 shows in the run. With a chance of 90 percent the rain lasts 3 pictures with the mark for "asked" on. After the new hour the mark stays off, two pictures roll and get rain again, the third gets none, and the rain is over for the rest of the 60 pictures. With snow bits and without the mark C++ rolls in each picture too, so no case of `weather` has that.
+- `InCutSceneMode()` counts a dialog as well (`Interface.cpp`), so `change_map` does not center in a dialog either. `is_in_cutscene` has both.
+- `change_map` with `forced` or in another area centers in any case but a cutscene, also if `CENTER_ON_ACTOR` was off before. In a cutscene it centers only if the flag was on already.
+- `update_timer` has to call `refresh_effects(id)` for each actor, not `Effects.apply_all`: `UpdateEffects` of C++ is `RefreshEffects` (`Map.cpp:1583`). `apply_all` alone leaves out what the stats do with each tick, and the event 4 (`EF_PORTRAIT`) that the vectors have at 36002. `timer.blood` is from before `refresh_effects`. T712 took this event out of three lines as a matter of WS-12, and does not any more. WS-12 has only what is inside of `apply_all`.
+- The game has a script in PST, `baldur.bcs` of GemRB, that draws one random number each time it runs. The tests give the game this script, and `TickOrders` draws for it. So `update_scripts` has to run the scripts of `.Game` before the areas.
+- The creature of the picture test has no picture of a body, so the test takes the picture first and the stance after it. `hibernate` asks `drawing.parts`.
+- The first call of `update_timer` runs the scripts at once and without `advance_time`: ticks 1, time as before, real time as before.
+- `freeze_timer` before the first tick counts from 0, so the first call already counts for `real_time`, and a fade or movement that has begun ends there.
+- The view does not move if the actor stands exactly at its corner: `MoveViewportTo` compares his place with the corner before it centers (`GameControl.cpp:1782`). Blood centers. No case has that.
+- Members are not selected by joining, so the groups of `frames of the game` say `a%selected=1 b%selected=1`. In the second group one member stays in ar0100, or C++ unloads that area (`DelMap`, WS-14).
+- `:Queued=1` is the way of the paths with a request and an answer: C++ then calls the search itself at the end of a frame. In the folder `ticks` only `b` can walk to 560,980 (bg2). The avatars of PST do not walk there.
+- An area that becomes the current one takes the locks of the ambient sounds. A child process inherits them locked, as the thread of these sounds never sleeps while the clock stands still, and it hung in most runs. `FreeAmbients` of `WorldVectors5.h` renews all three, for each case of `Ticks` and in `Apart`.
+- `NIDSpecial3` (72) is an action of the layer `TickOrders`, for a fight that goes on.
+- C++ says nothing about ambient sounds and fades, so the test takes these events away. The window of the death has another name in the shared text of the events.
+- The test coder tried the tests against a version of the slice that is thrown away. All passed, also with `--guard`.
+
 **Not in any vector.** `check_spawns` and the visible actors of `hibernate` in `DrawMap`, which needs a window. A Blood test has them, from the lines above.
 
 #### Slice 3: traces

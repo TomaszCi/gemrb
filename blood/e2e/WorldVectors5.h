@@ -63,6 +63,18 @@ static void SetBoth(Actor* who, int stat, ieDword value)
 }
 
 OPEN(AmbientLock, &AmbientMgr::mutex, std::recursive_mutex AmbientMgr::*);
+OPEN(AmbientListLock, &AmbientMgr::ambientsMutex, std::mutex AmbientMgr::*);
+OPEN(AmbientCall, &AmbientMgr::cond, std::condition_variable_any AmbientMgr::*);
+
+// For a child process. The clock stands still, so the thread of the ambient sounds never sleeps, and mostly holds its lock. The thread is not here, but the locked locks are, and loading or changing an area would wait for them.
+static void FreeAmbients()
+{
+	auto& ambients = core->GetAmbientManager();
+	new (&(ambients.*Get(AmbientLock()))) std::recursive_mutex;
+	new (&(ambients.*Get(AmbientListLock()))) std::mutex;
+	// it has a lock of its own
+	new (&(ambients.*Get(AmbientCall()))) std::condition_variable_any;
+}
 
 // Runs in a process of its own that writes its lines itself, for what C++ keeps in static variables or cannot take back. A line "FAILED" stands for a crash.
 static void Apart(Section& s, const std::function<void()>& run)
@@ -71,8 +83,7 @@ static void Apart(Section& s, const std::function<void()>& run)
 	const pid_t child = fork();
 	if (child == 0) {
 		alarm(60);
-		// The clock stands still, so the thread of the ambient sounds never sleeps, and mostly holds its lock. The thread is not here, but the locked lock is, and loading an area would wait for it.
-		new (&(core->GetAmbientManager().*Get(AmbientLock()))) std::recursive_mutex;
+		FreeAmbients();
 		run();
 		fflush(nullptr);
 		_Exit(0);

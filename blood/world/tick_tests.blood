@@ -2,16 +2,22 @@
 //
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-// One tick of an area. The sections, their words and their lines are those of blood/e2e/WorldVectorsTick.h, which explains them, and the functions here have the
+// One tick of an area, the frames of the game and the weather. The sections, their words and their lines are those of blood/e2e/WorldVectorsTick.h, which explains them, and the functions here have the
 // names of those there.
 namespace gemrb.world
 
 const PAUSE_GAME: u16 = 351
 const LEAVE_AREA: u16 = 91
+/// NIDSpecial3, an attack on the target that is set already.
+const GO_ON_ATTACKING: u16 = 72
 
 /// The actions of the sections, until WS-13 has the real ones.
 priv layer TickOrders: Scripts needs { Creatures, GuiRules, Effects, std.Log, gemrb.res.Resources } {
-    fn run(mut _world: World, _who: ScriptableRef, _slot: u64, _continuing: bool) -> ScriptResult { .Unmatched }
+    /// Only what the script of the game does to the random numbers in PST.
+    fn run(mut world: World, who: ScriptableRef, _slot: u64, _continuing: bool) -> ScriptResult {
+        if who == .Game { let _ = world.draw(0, 1) }
+        .Unmatched
+    }
     fn execute(mut world: World, who: ScriptableRef, action: Action) {
         // ExecuteAction: who sleeps does nothing
         let sleeps = if who is .Actor(id) { if world.actor(id) is .Some(a) { a.stat(gemrb.ie.IE_STATE_ID) & gemrb.ie.STATE_SLEEP != 0 } else { false } } else { false }
@@ -37,6 +43,14 @@ priv layer TickOrders: Scripts needs { Creatures, GuiRules, Effects, std.Log, ge
                     let _ = world.modify_core(who) { mut c => c.wait = 1 }
                 }
                 LEAVE_AREA => if who is .Actor(id) { go_away(mut world, id, action) }
+                GO_ON_ATTACKING => if who is .Actor(id) {
+                    // AttackCore for somebody within reach
+                    let target = ActorId { id: action.int0.to_u32() }
+                    let place = if world.actor(target) is .Some(other) { other.core.position } else { action.point }
+                    world.face(id, place)
+                    world.perform_attack(id, world.game.time)
+                    ends = false
+                }
                 _ => {}
             }
         }
@@ -152,6 +166,31 @@ priv fn take_tick_word(mut world: World, mut fight: Fight, word: str) needs { Cr
             world.areas[index].hostiles_visible = true
             return
         }
+        ":View" => {
+            let parts = value.split(",")
+            world.control.viewport = gemrb.geom.Region.new(field_int(parts, 0), field_int(parts, 1), field_int(parts, 2), field_int(parts, 3))
+            return
+        }
+        ":Centers" => {
+            world.control.screen_flags = if number != 0 { world.control.screen_flags | CENTER_ON_ACTOR } else { world.control.screen_flags & ~CENTER_ON_ACTOR }
+            return
+        }
+        ":Size" => {
+            world.game.party_size = number.to_u64()
+            return
+        }
+        ":Queued" => {
+            world.paths.mode = .Queued
+            return
+        }
+        ":Chances" => {
+            set_chances(mut world.areas[index], value.split(","))
+            return
+        }
+        ":Bits" => {
+            world.game.weather_bits = number.to_u16()
+            return
+        }
         _ => {}
     }
     if word[1..2] != "%" { return take_word(mut world, mut fight, word)? }
@@ -172,9 +211,34 @@ priv fn take_tick_word(mut world: World, mut fight: Fight, word: str) needs { Cr
                 a.last_exit = exit
             }
         }
+        "aims" => {
+            let parts = value.split(",")
+            let place = at(field_int(parts, 0), field_int(parts, 1))
+            let _ = world.modify_actor(id) { mut a => a.core.last.target_position = place }
+        }
+        "waits" => { let _ = world.modify_actor(id) { mut a => a.core.wait = number.to_u64() } }
+        "attacks" => {
+            let target = person_of(fight, value)?.id
+            let time = world.game.time
+            let _ = world.modify_actor(id) { mut a =>
+                a.core.last.target = target
+                a.core.last.target_persistent = target
+                a.timers.round_start = time
+                a.attacks_left = 0
+                a.attacks_per_round = 1
+            }
+            world.add_action(.Actor(id), Action { id: GO_ON_ATTACKING, int0: target.to_i32() })
+        }
         "acts" => world.add_action(.Actor(id), order_in(value)),
         _ => take_word(mut world, mut fight, word)?,
     }
+}
+
+/// SetChances
+priv fn set_chances(mut area: Area, percent: [str]) {
+    area.rain = field_bits(percent, 0).to_u16()
+    area.snow = field_bits(percent, 1).to_u16()
+    area.lightning = field_bits(percent, 2).to_u16()
 }
 
 priv fn show_columns(mut area: Area, bits: u32) { area.visible = Vec.filled(area.visible.len(), bits.to_u8()) }
@@ -283,10 +347,99 @@ priv fn tick_events_text(mut world: World) -> str needs { Notes, std.Log, gemrb.
     fight_events_text(mut world)
 }
 
+/// FrameText
+priv fn game_frame_text(world: World) -> str {
+    let g = world.game
+    let v = world.control.viewport
+    let areas = std.text.join(["${res_text(area.name)}*${area.core.ticks}" for area in world.areas], ",")
+    let state = "centers ${bit(world.control.screen_flags & CENTER_ON_ACTOR != 0)} moves ${bit(g.timer.is_viewport_moving())} fades ${bit(g.timer.is_fading())} fight ${g.combat_counter}"
+    "time ${g.time} real ${g.real_time} ticks ${g.core.ticks} areas $areas in ${res_text(g.current_area)} master ${res_text(g.last_master_area)} view ${v.x},${v.y} ${v.w}x${v.h} $state"
+}
+
+/// WeatherText
+priv fn weather_text(world: World) -> str {
+    let w = world.game.weather
+    let (states, alive, _) = states_text(w)
+    let color = std.text.fmt_hex_u64(w.color.to_u64(), 8)
+    let kinds = "phase ${w.phase} type ${w.kind} path ${w.path} spawn ${w.spawn} color ${w.color_index} $color"
+    "bits ${hex_text(world.game.weather_bits.to_u32())} $kinds box ${w.area.x},${w.area.y} ${w.area.w}x${w.area.h} alive $alive/${w.points.len()} $states"
+}
+
+/// Only the letters of the actors, as in TickChanges.
+priv fn people_facts(world: World, fight: Fight) -> Vec<(str, Vec<(str, str)>)> fails { NotFound } {
+    [entry.clone() for entry in all_tick_facts(world, fight)? if entry.0.len() == 1]
+}
+
+/// Events of a step of the game. C++ says nothing about the ambient sounds and a fade, and the window of the death is that of the whole party here.
+priv fn game_step_events(mut world: World) -> str needs { Notes, std.Log, gemrb.res.Resources, std.test.Asserts } {
+    world.events.retain { event => !(event is .Ambients(_)) && !(event is .Fade(_)) }
+    tick_events_text(mut world).replace("GUIWORLD.DeathWindowPlot()", "GUIWORLD.DeathWindow()").replace("window WorldWindow.Reform", "gui PartyReform.OpenReformPartyWindow()")
+}
+
+/// GameStep: none if this is a step of an area.
+priv fn game_step_line(mut world: World, mut fight: Fight, step: str, mut before: Vec<(str, Vec<(str, str)>)>) -> Option<str> needs {
+    Creatures, Notes, Effects, GuiRules, Scripts, std.Log, gemrb.res.Resources, std.test.Asserts
+} fails { NotFound } {
+    let parts = step.split(":")
+    let seeds = world.rng.clone()
+    let answer = ""
+    match parts[0] {
+        "freeze" => world.control.dialog_flags |= DF_FREEZE_SCRIPTS,
+        "chances" => {
+            let index = world.find_area(world.game.current.get()?).get()?
+            set_chances(mut world.areas[index], parts[1..])
+        }
+        "black" => world.fade_to_black(field_bits(parts, 1).to_u64()),
+        "clear" => world.fade_from_black(field_bits(parts, 1).to_u64()),
+        "shake" => world.shake_screen(dotted_point(parts[1]), field_int(parts, 2)),
+        "moves" => world.move_viewport(dotted_point(parts[1]), field_int(parts, 2)),
+        "frame" => {
+            fight.clock += field_bits(parts, 1).to_u64()
+            let _ = world.tick(fight.clock)
+            let after = people_facts(world, fight)?
+            answer = "${game_frame_text(world)} |${tick_changes(before, after)}"
+            before = after
+        }
+        "rests" => {
+            let id = person_of(fight, parts[1])?
+            let actor = world.actor(id).get()?.clone()
+            let rests = actor.may_rest(world)
+            // hibernate of the port gives the flag
+            if rests { let _ = world.modify_actor(id) { mut a => a.core.flags |= IF_IDLE } }
+            let after = people_facts(world, fight)?
+            answer = "${bit(rests)} |${tick_changes(before, after)}"
+            before = after
+        }
+        "picture" => {
+            for _ in 0..field_bits(parts, 2, 1) {
+                fight.clock += field_bits(parts, 1).to_u64()
+                world.advance_weather(fight.clock)
+            }
+            answer = weather_text(world)
+        }
+        "time" => {
+            world.advance_time(field_bits(parts, 1))
+            answer = weather_text(world)
+        }
+        "storm" => {
+            world.start_weather(false, field_bits(parts, 1).to_u16())
+            answer = weather_text(world)
+        }
+        _ => return .None,
+    }
+    if answer == "" {
+        let _ = world.take_events()
+        return .Some(step.clone())
+    }
+    let drawn = draws(mut seeds, world.rng)
+    .Some("$step = $answer draws $drawn${game_step_events(mut world)}")
+}
+
 /// TickStep
 priv fn tick_line(mut world: World, mut fight: Fight, step: str, mut before: Vec<(str, Vec<(str, str)>)>) -> str needs {
     Creatures, Notes, Effects, GuiRules, Scripts, std.Log, gemrb.res.Resources, std.test.Asserts
 } fails { NotFound } {
+    if game_step_line(mut world, mut fight, step, mut before)? is .Some(line) { return line.clone() }
     let area = world.game.current.get()?
     let index = world.find_area(area).get()?
     let parts = step.split(":")
@@ -339,6 +492,10 @@ priv fn check_tick_group(start: str, lines: [str], first: u64, end: u64, mut wro
     let ground = fight_world()?
     ground.game.beasts = Vec.filled(260, 0)
     ground.control.screen_flags |= CENTER_ON_ACTOR
+    ground.game.current_area = resource("ar0100")
+    ground.game.last_master_area = resource("ar0100")
+    // the only game whose script is part of GemRB
+    if ground.rules.has(gemrb.ie.GFFlags.PST_STATE_FLAGS) { ground.game.core.scripts[0] = resource("baldur") }
     if start.contains(":Elsewhere") {
         load_elsewhere(mut ground)?
         let other = ground.areas.find_index({ area => area.name == resource(ELSEWHERE) }).get()?
@@ -414,6 +571,14 @@ test "T722 regions in a tick in IWD2" { provide { std.sys.Host, std.Log.Null } {
 
 test "T722 regions in a tick in Planescape" { provide { std.sys.Host, std.Log.Null } { check_ticks("regions in a tick in pst")? } }
 
+test "T723 frames of the game in BG2" { provide { std.sys.Host, std.Log.Null } { check_ticks("frames of the game in bg2")? } }
+
+test "T723 frames of the game in Planescape" { provide { std.sys.Host, std.Log.Null } { check_ticks("frames of the game in pst")? } }
+
+test "T724 actors that rest in BG2" { provide { std.sys.Host, std.Log.Null } { check_ticks("actors that rest in bg2")? } }
+
+test "T724 actors that rest in IWD2" { provide { std.sys.Host, std.Log.Null } { check_ticks("actors that rest in iwd2")? } }
+
 test "T625 who has left an area sets off no trap there (D1000)" {
     provide { std.sys.Host, std.Log.Null } {
         // only the first case differs: the trap has no new triggers, and a is in none
@@ -478,5 +643,71 @@ test "T721 the order within one tick of an area" {
             for who in things { want.push("run $who 0 false") }
             assert Calls.taken() == want
         }
+    }
+}
+
+// Read from Map.cpp:913 and 1026 to 1049, not run: DrawMap needs a window for the pictures of the actors.
+test "T724 a picture lets the unseen rest and brings the creatures of the file" {
+    provide { std.sys.Host } {
+        gemrb.testkit.world.with_demo_game() { mut _world, files =>
+            provide { gemrb.res.Live(files), std.Log.Null, Creatures.Files, Noted } {
+                let ground = vector_world(1)?
+                let area = ground.game.current.get()?
+                for id in ground.areas[0].actors.clone() { assert ground.remove_actor(id) }
+                // flags besides IF_ACTIVE and IF_TRIGGER_AP, in view, explored, has a picture, IE_DONOTJUMP, stays as he is
+                let cases: Vec<(u32, bool, bool, bool, u32, bool)> = [
+                    (0u32, true, true, true, 0u32, true), (0, false, true, true, 0, false), (0, false, false, true, 0, false), (0, true, false, true, 0, false),
+                    (0, true, true, false, 0, false),
+                    // birds are always in view, but not in a part that nobody has explored
+                    (0, false, true, true, 1, true), (0, false, true, true, 2, true), (0, false, false, true, 2, false), (0, false, true, true, 4, false),
+                    // the dead who still run
+                    (IF_REALLYDIED, true, true, true, 0, false), (IF_REALLYDIED, false, true, true, 0, false),
+                ]
+                for body in [false, true] {
+                    for (flags, in_view, explored, has_picture, flies, stays) in cases {
+                        let world = ground.clone()
+                        let id = put_creature(mut world, area, .Protagon, at(600, 900))?
+                        let busy = put_creature(mut world, area, .Protagon, at(640, 900))?
+                        let active = if body { 0u32 } else { IF_ACTIVE }
+                        for who in [id, busy] {
+                            // before the stance, as this creature has no picture of a body
+                            if has_picture { world.show_actor(who, CLOCK_START) } else { let _ = world.modify_actor(who) { mut a => a.drawing.parts = [] } }
+                            let _ = world.modify_actor(who) { mut a =>
+                                a.core.flags = (a.core.flags & ~(IF_ACTIVE | IF_IDLE)) | active | IF_TRIGGER_AP | flags
+                                a.motion.stance = if body { 9 } else { AWAKE }
+                            }
+                            put_stats(mut world, who, [(gemrb.ie.IE_DONOTJUMP, flies)])
+                        }
+                        // a wait keeps him from resting
+                        let _ = world.modify_actor(busy) { mut a => a.core.wait = 5 }
+                        world.areas[0].fill_explored(explored)
+                        world.areas[0].visible = Vec.filled(world.areas[0].visible.len(), if in_view { 0xffu8 } else { 0u8 })
+                        if body { world.areas[0].display_queue = [id, busy] } else { world.areas[0].run_queue = [id, busy] }
+                        let before = [world.actor(who).get()?.core.flags for who in [id, busy]]
+                        world.begin_picture(area, CLOCK_START)
+                        // the dead count as visible, and a body does not run
+                        let rests = !stays && !(body && flags != 0)
+                        let case = "body $body flags $flags view $in_view explored $explored picture $has_picture flies $flies"
+                        let want: Vec<u32> = if rests { [(before[0] & ~IF_TRIGGER_AP) | IF_IDLE, before[1] & ~IF_TRIGGER_AP] } else { before.clone() }
+                        let got = [world.actor(who).get()?.core.flags for who in [id, busy]]
+                        if got != want { std.test.fail_msg("$case: got $got, C++ has $want") }
+                    }
+                }
+
+                // one who is in no queue is not drawn
+                let world = ground.clone()
+                let id = put_creature(mut world, area, .Protagon, at(600, 900))?
+                let flags = world.actor(id).get()?.core.flags
+                world.begin_picture(area, CLOCK_START)
+                assert world.actor(id).get()?.core.flags == flags
+
+                let text = "[spawn_main]\nevents=e\n[e]\ncritters=first\ninterval=15\n[first]\ncre_file=rabbit\nspec_qty=9\ncreate_qty=1\nignore_can_see=1\nspawn_point=[400.900:3]\n"
+                let reader = gemrb.streams.Reader.new(std.bytes.of_str(text))
+                world.enter_spawns(area, gemrb.formats.SpawnFile.parse(gemrb.formats.Ini.parse(mut reader, "ar0100"), "ar0100", 2))?
+                let count = world.areas[0].actors.len()
+                world.begin_picture(area, CLOCK_START + 33)
+                assert world.areas[0].actors.len() == count + 1
+            }
+        }?
     }
 }

@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-// The vectors for one tick of an area: its queues (T720), who runs (T721), its regions (T722), and T625 for D1000. WorldVectors.h includes this file behind WorldVectorsProjectiles.h.
+// The vectors for one tick of an area: its queues (T720), who runs (T721), its regions (T722), for the frames of the game (T723), actors that rest (T724) and the weather (T725), and T625 for D999 and D1000. WorldVectors.h includes this file behind WorldVectorsProjectiles.h.
 //
 // The sections have the groups, cases and words of WorldVectorsCombat.h, with the files of tests/resources/projectiles. Its folder "ticks" has the action 351 PauseGame, and the numbers of the creatures that the player has seen. More words:
 //   :Seen=n                each byte of the bitmap of what the party sees is n, so the bits are columns of 32 pixels
@@ -15,6 +15,14 @@
 //   a%immune=1             no stop of the time counts for him
 //   a%backoff=n            the ticks until he looks for a new path
 //   a%exit=NAME            he is on the way to this region
+//   :View=x,y,w,h          the part of the area that is in the window
+//   :Centers=0 or 1        whether the view goes to the next one who is asked for, 1 without it
+//   :Size=n                the most members of the party
+//   :Queued=1              paths are searched behind each frame, as the threads of the engine do, and not inside of the request
+//   :Chances=rain,snow,lightning   of the area, in percent  :Bits=n   the bits of the weather
+//   a%aims=x,y             he casts at this place
+//   a%waits=n              his wait
+//   a%attacks=b            he attacks b in each tick, and has no blow left in this round
 //   a%acts=id/n/x.y        he gets this action. "/n" and "/x.y" may be missing
 //   /NAME=kind,x,y,w,h,flags,trapped[,AREA,Entrance[,SOUND[,cursor]]]   a region behind the others: 0 trap, 1 info, 2 travel. "_" in the entrance is a space, and "-" is nothing. It launches at 10,10 below its corner
 //   /NAME~id/n             the region gets this action. "area", "door" and "chest" are the area and the first ones there
@@ -25,8 +33,18 @@
 //   resume                 the scripts are not frozen any more
 //   dialog:0 or 1          a dialog ends or begins
 //   puts:a:x.y             a stands there now
+//   freeze                 the scripts are frozen, the other way round is "resume"
+//   chances:rain:snow:lightning   as above
+//   black:n  clear:n       a fade to or from black for n ticks begins
+//   shake:x.y:n            the screen shakes for n ticks
+//   moves:x.y:speed        the view begins to go there
+//   frame:ms               the clock goes on, and Interface::GameLoop. For its line see FrameText
+//   rests:a                HibernateIfAble: its answer
+//   picture:ms[:n]         n pictures, the clock goes on before each: DrawWeather of the view. For its line see WeatherText
+//   time:n                 AdvanceTime
+//   storm:n                StartRainOrSnow with these bits, whatever falls already
 // A line is "<step> = run <queue> display <queue> hostile <0 or 1> frozen <0 or 1> stopper <who>[ ran <ticks of the area, doors, containers and regions>] | <what changed> draws <n><events>". The queues are in the order in which the actors run.
-// The steps behind "tick" have a line with nothing but the step.
+// The steps from "seen" to "moves" have a line with nothing but the step.
 // What changed is "name[fact value; ...]" for each actor, for the area, "d<n>" the doors, "c<n>" the containers and each region, and "game[...]". One who is in no list any more is "name[gone]".
 
 #ifndef WORLD_VECTORS_TICK_H
@@ -36,12 +54,17 @@ OPEN(BackoffOf, &Movable::randomBackoff, int Movable::*);
 OPEN(RegionOf, &Actor::InTrap, ieDword Actor::*);
 OPEN(QueuesOf, &Map::queue, std::vector<Actor*> (Map::*)[int(Priority::Ignore)]);
 OPEN(EnemiesSeen, &Map::hostilesVisible, bool Map::*);
+OPEN(GameFrame, &Interface::GameLoop, void (Interface::*)());
+OPEN(ViewOf, &GameControl::viewport, Region GameControl::*);
+OPEN(RestOf, &Actor::HibernateIfAble, bool (Actor::*)());
+OPEN(ColorOfDrops, &Particles::color, Color Particles::*);
 
 struct TickScene {
 	Fight fight;
 	// the actors of the fight, who may be deleted
 	std::map<char, ScriptID> ids;
 	std::map<std::string, Facts> before;
+	bool queued = false;
 };
 
 static Holder<Action> OrderIn(const std::string& text)
@@ -94,6 +117,13 @@ static void RegionWord(Map* map, const std::string& word)
 	if (parts.size() > 10) ip->Cursor = ieDword(number(10));
 }
 
+static void SetChances(Map* map, int rain, int snow, int lightning)
+{
+	map->Rain = ieWord(rain);
+	map->Snow = ieWord(snow);
+	map->Lightning = ieWord(lightning);
+}
+
 static void TickWord(Fight& fight, const std::string& word)
 {
 	Map* map = fight.map;
@@ -119,6 +149,33 @@ static void TickWord(Fight& fight, const std::string& word)
 		map->*Get(EnemiesSeen()) = true;
 		return;
 	}
+	const auto parts = SplitBy(value, ',');
+	const auto number = [&](size_t i) { return int(FieldNumber(parts, i)); };
+	Game* game = core->GetGame();
+	if (name == ":View") {
+		core->GetGameControl()->*Get(ViewOf()) = Region(number(0), number(1), number(2), number(3));
+		// the port has no size for the weather before the first picture
+		game->weather->SetRegion(0, 0, 0, 0);
+		return;
+	}
+	if (name == ":Centers") {
+		core->GetGameControl()->SetScreenFlags(ScreenFlags::CenterOnActor, number(0) ? BitOp::OR : BitOp::NAND);
+		return;
+	}
+	if (name == ":Size") {
+		game->partysize = number(0);
+		return;
+	}
+	if (name == ":Queued") {
+		PathFinderScheduler::Stop();
+		PathFinderScheduler::Start(0, "queued");
+		return;
+	}
+	if (name == ":Chances") return SetChances(map, number(0), number(1), number(2));
+	if (name == ":Bits") {
+		game->WeatherBits = ieWord(number(0));
+		return;
+	}
 	if (word[1] != '%') return FightWord(fight, word);
 	Actor* who = PersonOf(fight, word.substr(0, 1));
 	const std::string field = name.substr(2);
@@ -134,6 +191,18 @@ static void TickWord(Fight& fight, const std::string& word)
 		who->*Get(BackoffOf()) = std::stoi(value);
 	} else if (field == "exit") {
 		who->UseExit(RegionNamed(map, value)->GetGlobalID());
+	} else if (field == "aims") {
+		who->objects.LastTargetPos = Point(number(0), number(1));
+	} else if (field == "waits") {
+		who->*Get(WaitOf()) = tick_t(number(0));
+	} else if (field == "attacks") {
+		const Actor* other = PersonOf(fight, value);
+		// the same target as before, so there is no message and no war cry
+		who->objects.LastTarget = who->objects.LastTargetPersistent = other->GetGlobalID();
+		who->Timers.roundStart = game->GameTime;
+		who->attackcount = 0;
+		who->*Get(RoundAttacks()) = 1;
+		who->AddAction(GenerateActionDirect("NIDSpecial3()", other));
 	} else if (field == "acts") {
 		who->AddAction(OrderIn(value));
 	} else {
@@ -246,10 +315,12 @@ static std::vector<std::pair<std::string, Facts>> AllFacts(const TickScene& scen
 	return all;
 }
 
-static std::string TickChanges(TickScene& scene)
+static std::string TickChanges(TickScene& scene, bool onlyPeople = false)
 {
 	std::string text;
 	for (const auto& one : AllFacts(scene)) {
+		// the letters of the actors
+		if (onlyPeople && one.first.size() != 1) continue;
 		Facts& old = scene.before[one.first];
 		std::string changed = ChangedFacts(old, one.second);
 		if (one.second.empty() && !old.empty()) changed = "gone";
@@ -259,8 +330,104 @@ static std::string TickChanges(TickScene& scene)
 	return text;
 }
 
+// The time of the game, the real time, the ticks of the game and of each area in their order, the current area and the last master area, the view, whether it goes to the next one who is asked for, whether it moves and whether the screen fades, the ticks until the fight is over
+static std::string FrameText()
+{
+	const Game* game = core->GetGame();
+	const GameControl* gc = core->GetGameControl();
+	const Region view = gc->Viewport();
+	std::string areas;
+	for (size_t i = 0; i < game->GetLoadedMapCount(); ++i) areas += fmt::format("{}{}*{}", i ? "," : "", Text(game->GetMap(i)->GetScriptRef()), game->GetMap(i)->Ticks);
+	return fmt::format("time {} real {} ticks {} areas {} in {} master {} view {},{} {}x{} centers {} moves {} fades {} fight {}", game->GameTime.load(), game->RealTime, game->Ticks, areas, Text(game->CurrentArea), Text(game->LastMasterArea), view.x, view.y, view.w, view.h,
+			   int(bool(gc->GetScreenFlags().Test(ScreenFlags::CenterOnActor))), int(core->timer.ViewportIsMoving()), int(core->timer.IsFading()), game->CombatCounter);
+}
+
+// The bits, then phase, type, path, spawn, color of the table, color and box of what falls, how many points of all do, and the hash of all states and places
+static std::string WeatherText()
+{
+	const Game* game = core->GetGame();
+	const Particles& falls = *game->weather;
+	const Region& box = falls.*Get(BoxOfSparks());
+	std::string states;
+	int alive = 0;
+	for (const auto& point : falls.*Get(PointsOfSparks())) {
+		states += fmt::format("{}:{} ", point.state, Str(point.pos));
+		alive += point.state != -1;
+	}
+	return fmt::format("bits {:x} phase {} type {} path {} spawn {} color {} {:08x} box {},{} {}x{} alive {}/{} {:016x}", game->WeatherBits, falls.GetPhase(), falls.*Get(TypeOfSparks()), falls.*Get(PathOfSparks()), falls.*Get(SpawnOfSparks()), falls.*Get(ColorOfSparks()),
+			   (falls.*Get(ColorOfDrops())).Packed(), box.x, box.y, box.w, box.h, alive, (falls.*Get(PointsOfSparks())).size(), Fnv(FNV_START, states));
+}
+
+// False if this is no step of the game, but one of an area
+static bool GameStep(Section& s, TickScene& scene, const std::string& step)
+{
+	const auto parts = SplitBy(step, ':');
+	const std::string& name = parts[0];
+	const auto number = [&](size_t i, int otherwise = 0) { return int(FieldNumber(parts, i, otherwise)); };
+	Game* game = core->GetGame();
+	GameControl* gc = core->GetGameControl();
+	std::string answer;
+	bool onlyStep = false;
+	if (name == "freeze") {
+		gc->*Get(DialogBits()) |= DF_FREEZE_SCRIPTS;
+		onlyStep = true;
+	} else if (name == "chances") {
+		SetChances(scene.fight.map, number(1), number(2), number(3));
+		onlyStep = true;
+	} else if (name == "black") {
+		core->timer.SetFadeToColor(number(1));
+		onlyStep = true;
+	} else if (name == "clear") {
+		core->timer.SetFadeFromColor(number(1));
+		onlyStep = true;
+	} else if (name == "shake") {
+		core->timer.SetScreenShake(DottedPoint(parts[1]), number(2));
+		onlyStep = true;
+	} else if (name == "moves") {
+		core->timer.SetMoveViewPort(DottedPoint(parts[1]), number(2), false);
+		onlyStep = true;
+	} else if (name == "frame") {
+		worldClock += number(1);
+		(core->*Get(GameFrame()))();
+		// in place of the threads
+		if (scene.queued) Get(SearchPaths())(0);
+		answer = FrameText() + " |" + TickChanges(scene, true);
+	} else if (name == "rests") {
+		const int rests = (PersonOf(scene.fight, parts[1])->*Get(RestOf()))();
+		answer = fmt::format("{} |{}", rests, TickChanges(scene, true));
+	} else if (name == "picture") {
+		std::vector<std::string> calls;
+		drawn = &calls;
+		for (int i = 0; i < number(2, 1); ++i) {
+			worldClock += number(1);
+			// this program hides it
+			Original<void (*)(Game*, const Region&, bool)>("_ZN5GemRB4Game11DrawWeatherERKNS_6RegionEb")(game, gc->Viewport(), !(gc->GetDialogueFlags() & DF_FREEZE_SCRIPTS));
+		}
+		drawn = nullptr;
+		answer = WeatherText();
+	} else if (name == "time") {
+		game->AdvanceTime(number(1));
+		answer = WeatherText();
+	} else if (name == "storm") {
+		game->StartRainOrSnow(false, ieWord(number(1)));
+		answer = WeatherText();
+	} else {
+		return false;
+	}
+	if (onlyStep) {
+		Events();
+		s.Line("{}", step);
+	} else {
+		const int draws = Draws();
+		s.Line("{} = {} draws {}{}", step, answer, draws, Events());
+	}
+	fflush(s.file.f);
+	return true;
+}
+
 static void TickStep(Section& s, TickScene& scene, const std::string& step)
 {
+	if (GameStep(s, scene, step)) return;
 	Map* map = scene.fight.map;
 	Game* game = core->GetGame();
 	GameControl* gc = core->GetGameControl();
@@ -319,8 +486,10 @@ static void Ticks(Section& s, const std::vector<FightGroup>& groups)
 				const std::string words = InNumbers(one.substr(0, bar));
 				s.Line("> {}", words);
 				InChild([&] {
+					FreeAmbients();
 					TickScene scene;
 					scene.fight.map = map;
+					scene.queued = words.find(":Queued") != std::string::npos;
 					for (const auto& word : SplitBy(start + " " + words, ' ')) {
 						if (!word.empty()) TickWord(scene.fight, word);
 					}
@@ -503,6 +672,148 @@ static void RegionTicks(Section& s, const std::string& game)
 	Ticks(s, { { game, "ticks", start, cases }, { game, "pictures", start, portals } });
 }
 
+// ---- T723 ----
+
+static void Frames(Section& s, const std::string& game)
+{
+	const std::string some = " | frame:10 frame:66*3 frame:33*4 frame:500 frame:10 frame:66";
+	const std::string start = ":Nobody=1 :View=100,200,640,480 a+600,900,p b+640,960,p n+900,700 n.EA=128";
+	// who joins the party is not selected yet
+	const std::string selected = " a%selected=1 b%selected=1";
+	std::vector<std::string> cases;
+	for (const char* words : {
+		     "",
+		     ":Centers=0",
+		     ":Cutscene=1",
+		     ":Dialog=1",
+		     ":Frozen=1",
+		     ":Dialog=1 :Frozen=1",
+		     ":TimeStop=3",
+		     // the time in which others cannot do or say anything
+		     ":OverrideTime=2",
+		     // who is selected: the lowest slot counts, not the first one of the list
+		     "a%slot=2 b%slot=1",
+		     "a%selected=0",
+		     "a%selected=0 b%selected=0",
+		     "a%selected=0 b%selected=0 n%selected=1",
+		     // more members than the party may have, also while nobody asks for it
+		     ":Size=1",
+		     ":Size=2",
+		     ":Size=1 :Dialog=1",
+		     // a new hour, without a new part of the day
+		     ":Time=40497",
+		     // at the edges of the area
+		     "a=20,20",
+		     "a=1580,1130",
+	     }) cases.push_back(words + some);
+	// the time and the fight go on after a pause
+	cases.push_back(" | frame:66*2 freeze frame:66 frame:10 frame:500 resume frame:66*2");
+	cases.push_back("a%selected=0 | frame:66 freeze frame:66 resume frame:66");
+	// what the timer does instead of a tick
+	cases.push_back(" | frame:66 black:3 frame:66*2 frame:10 frame:66*2 clear:3 frame:66*5");
+	cases.push_back(" | frame:66 black:8 frame:200 freeze frame:200 frame:66 resume frame:66*4");
+	cases.push_back(" | frame:66 clear:4 frame:500 frame:66*2");
+	cases.push_back(" | frame:66 shake:10.6:4 frame:66*3 frame:33*2 frame:66*3");
+	cases.push_back(" | frame:66 shake:10.6:4 frame:66 freeze frame:66*2 resume frame:66*3");
+	cases.push_back(":Centers=0 | frame:66 moves:500.400:20 frame:66*4 frame:500 frame:66*20");
+	cases.push_back(":Centers=0 | frame:66 moves:500.400:20 frame:66 freeze frame:66*3 resume frame:66*2");
+	// before the first frame the timer has no time to compare with
+	cases.push_back(":Frozen=1 | black:3 frame:66 resume frame:66*3");
+	// the path comes in the tick after the request
+	cases.push_back(":Queued=1 a%acts=23/0/700.1000 b=500,900 | frame:66*8");
+	cases.push_back(":Queued=1 b%acts=23/0/560.980 | frame:66*8");
+	cases.push_back("b%acts=23/0/560.980 | frame:66*5");
+	// the script of somebody freezes the game in the middle of a tick
+	cases.push_back("b%acts=351 | frame:66*3");
+	// a fight
+	const std::string blows = "a@w0:wsword/w0 n=620,900 a%attacks=n";
+	cases.push_back(blows + " | frame:66*3 freeze frame:66*2 resume frame:66*2");
+	cases.push_back(blows + " :Dialog=1 | frame:66*3");
+	cases.push_back(":Fight=3 | frame:66*5");
+	cases.push_back(":Fight=3 :Frozen=1 | frame:66*3 resume frame:66*4");
+	if (game == "bg2") {
+		for (const char* words : { ":Protagonist=1 a.STATE_ID=2048 a%selected=0", ":Protagonist=1 b.STATE_ID=2048 b%selected=0", ":Protagonist=2 a.STATE_ID=2048 b.STATE_ID=2048 a%selected=0 b%selected=0" }) cases.push_back(words + std::string(" | frame:66*3"));
+	}
+	// b is in ar0110, and a member stays in each area, or C++ drops it (WS-14)
+	std::vector<std::string> others;
+	for (const char* words : {
+		     "",
+		     "a%selected=0",
+		     "a%selected=0 :Cutscene=1",
+		     "a%selected=0 :Dialog=1",
+		     "a%selected=0 :Frozen=1",
+		     "a%selected=0 :Centers=0",
+		     "a%selected=0 b%selected=0",
+		     "a%selected=0 b%selected=0 a%slot=2 b%slot=1 n%selected=1",
+		     "a%slot=2 b%slot=1",
+		     "a%selected=0 b%acts=23/0/560.980 a%acts=83/3",
+	     }) others.push_back(words + some);
+	others.push_back("a%selected=0 :Frozen=1 | frame:66*2 resume frame:66*2");
+	others.push_back("a%selected=0 | black:3 frame:66*6");
+	Ticks(s, { { game, "ticks", start + selected, cases }, { game, "ticks", ":Elsewhere=1 " + start + " b%elsewhere=1" + selected, others } });
+}
+
+// ---- T724 ----
+
+static void WhoRests(Section& s, const std::string& game)
+{
+	std::vector<std::string> cases;
+	for (const char* words : {
+		     "",
+		     "a%flags=0x100000",
+		     "a%noflags=0x10000",
+		     "a.ENABLEOFFSCREENAI=1",
+		     "a%target=b",
+		     "a%aims=700,900",
+		     "a%aims=0,0",
+		     "a%cast=b,SPWI101",
+		     "a%flags=2",
+		     "a%flags=8",
+		     "a%does=63",
+		     "a%acts=63/1",
+		     "a.MC_FLAGS=0x200000",
+		     "a=640,960 a%goes=560,980",
+		     ":Queued=1 a=640,960 a%goes=560,980",
+		     "a%waits=1",
+		     "a.EA=255",
+		     "a.STATE_ID=2048 a%stance=9 a%flags=8",
+	     }) cases.push_back(words + std::string(" | rests:a"));
+	Ticks(s, { { game, "ticks", ":Nobody=1 a+600,900 b+700,900", cases } });
+}
+
+// ---- T725 ----
+
+static void Weathers(Section& s, const std::string& game)
+{
+	const std::string some = " | picture:33*3 picture:100*2";
+	const std::vector<int> chances { 0, 1, 50, 99, 100 };
+	std::vector<std::string> cases;
+	for (const int rain : chances) {
+		for (const int other : chances) {
+			cases.push_back(fmt::format(":Chances={},{},{}{}", rain, 100 - rain, other, some));
+			cases.push_back(fmt::format(":Chances={},{},{}{}", other, rain, 50, some));
+		}
+	}
+	const std::string wet = ":Chances=100,0,0";
+	const std::string white = ":Chances=0,100,0";
+	// indoors, outdoors without weather, weather indoors, and both with other bits
+	for (const int type : { 0, 1, 4, 13 }) cases.push_back(fmt::format("{} :AreaType={}{}", wet, type, some));
+	for (const char* words : { " :Weather=0", " :Weather=1", " :Frozen=1", " :Bits=0x200", " :Bits=0x201", " :Bits=0x302" }) cases.push_back(wet + words + some);
+	// the colors of the rain
+	for (const int hour : { 0, 5, 6, 7, 20, 21, 22 }) cases.push_back(fmt::format("{} :Time={}{}", wet, hour * 4500 + 100, " | picture:33*2"));
+	// a pause while it falls
+	for (const auto& kind : { wet, white }) cases.push_back(kind + " | picture:33*3 freeze picture:33*2 resume picture:33*2");
+	// it falls for a long time, and then ends with the answer of a new hour
+	for (const auto& kind : { wet, white }) cases.push_back(kind + " | picture:33:100 picture:33:300 chances:0:0:0 time:4500 picture:33*2 picture:33:100 picture:33:350 picture:33*2");
+	// a new hour in which it begins
+	cases.push_back(":Chances=0,0,0 | picture:33*2 chances:100:0:100 time:4500 picture:33*3");
+	cases.push_back(":Chances=0,0,0 | picture:33*2 chances:0:100:0 time:4500 picture:33*3");
+	// what scripts begin. The storm grows until the first picture
+	for (const char* bits : { "0x1", "0x2", "0x41", "0x141", "0x142", "0x140", "0x0" }) cases.push_back(fmt::format(":Bits=0x200 | storm:{} picture:33*3", bits));
+	cases.push_back(":Bits=0x200 :Time=36001 | storm:0x141 picture:33 storm:0x2 picture:33*2 storm:0x0 picture:33*2");
+	Ticks(s, { { game, "ticks", ":Nobody=1 :View=100,200,640,480 :AreaType=5 :Bits=0", cases } });
+}
+
 static void TickVectors(VectorFile& file)
 {
 	struct Kind {
@@ -514,6 +825,9 @@ static void TickVectors(VectorFile& file)
 		{ "queues of an area", { "bg2", "iwd2", "pst" }, AreaQueues },
 		{ "who runs in an area", { "bg2", "iwd2" }, WhoRuns },
 		{ "regions in a tick", { "bg2", "iwd2", "pst" }, RegionTicks },
+		{ "frames of the game", { "bg2", "pst" }, Frames },
+		{ "actors that rest", { "bg2", "iwd2" }, WhoRests },
+		{ "weather", { "bg2" }, Weathers },
 	};
 	for (const auto& kind : kinds) {
 		for (const char* game : kind.games) {
@@ -539,6 +853,12 @@ static void KnownTicks(VectorFile& file)
 		const std::string out = "/out=2,590,890,20,20,0,0,AR0110,Entrance_1";
 		const std::string trap = "/trap=0,1645,1677,200,200,2,1,-,-,HITS";
 		Ticks(s, { { "bg2", "ticks", ":Elsewhere=1 :Nobody=1 a+600,900,p b+700,900,p", { out + " " + trap + " a%exit=out | tick", out + " " + trap + " | tick", trap + " " + out + " a%exit=out | tick" } } });
+	});
+	// C++ rolls for each picture after the new hour, until the answer is no rain
+	const std::string hour = "rain and a new hour (D999)";
+	Guarded(file, hour, [&] {
+		Section s(file, hour, Section::ALL);
+		Ticks(s, { { "bg2", "ticks", ":Nobody=1 :View=100,200,640,480 :AreaType=5 :Bits=0 :Chances=90,0,0", { " | picture:33*3 time:4500 picture:33*60" } } });
 	});
 }
 
