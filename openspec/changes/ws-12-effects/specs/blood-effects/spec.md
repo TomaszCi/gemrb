@@ -35,6 +35,11 @@ A list of effects SHALL answer, change and end its effects as the queue of C++, 
 - **WHEN** a Blood test adds effects at both ends, ends one and writes an older copy back
 - **THEN** no effect is visited twice, those at the end are reached, those in front are not, and the ended one stays ended
 
+#### Scenario: T746 The first spell without a source
+- **GIVEN** a list whose first effects have no source, with spells after them
+- **WHEN** a Blood test removes only the first spell
+- **THEN** only the first effect ends, and the spells after it stay (D1146)
+
 ### Requirement: R331 Lists of texts
 A list of texts with weights SHALL be read from its SRC file, and one text SHALL be drawn by its weight.
 
@@ -62,6 +67,16 @@ A new effect SHALL be tested for its chance, the level of the target, immunity, 
 - **WHEN** a Blood test applies effects with each kind of saving throw
 - **THEN** who is saved and what is halved are those of C++
 - **AND** half of a negative amount is negative (D1005)
+
+#### Scenario: T745 Half damage without a saving throw
+- **GIVEN** damage that is halved after a failed saving throw, and an actor with improved evasion in IWD2
+- **WHEN** a Blood test applies it with and without a kind of saving throw
+- **THEN** without one the damage is whole (D1145), and after a failed one it is halved as in C++
+
+#### Scenario: T747 A sequencer that is resisted
+- **GIVEN** a sequencer of BG2 that can be resisted, and an actor who resists all magic
+- **WHEN** a Blood test applies it
+- **THEN** it works with the random draws of C++, and no text says that the magic was resisted (D1147)
 
 ### Requirement: R333 Targets by table
 The rows of `splprot.2da` SHALL decide which creatures a spell can affect.

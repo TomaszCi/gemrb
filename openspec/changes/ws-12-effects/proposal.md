@@ -38,6 +38,9 @@ Stage 1, found by reading all of `Effect.*`, `EffectQueue.*`, `EffectMgr.h` and 
 | D1017 | a very long duration wraps in 32 bits, so the effect ends at once (`Effect.cpp:183`, 1194) | it stays at the highest number | yes |
 | D1018 | the malus of a sneak attack without a spell of its own, which the victim shall have according to the comment, hits the attacker (`Actor.cpp:9701` to 9709) | the victim has it | no |
 | D1019 | a row of `splprot.2da` for the moral alignment compares the whole true neutral alignment of nobody (0x22) with the part for good and evil of the target (2425), so without a person as owner the target never has the same | nobody counts as neutral, so a neutral target has the same | yes |
+| D1145 | "half damage after a failed save" and improved evasion also halve if the effect has no saving throw (1070 to 1077) | they halve only after a saving throw that failed | yes |
+| D1146 | with "only the first spell" an effect without a source does not stop the search, so the next spell ends too (1666, 1681) | such an effect is a spell of its own | yes |
+| D1147 | a sequencer of BG2 that is resisted tells "magic resisted", but it works (989, 1109) | it works without the text | yes |
 
 Reserved for the later stages. They come from the surveys and were only read. The planner of the stage confirms each one, its test coder shows it in a run, and one that proves wrong is dropped with a line here.
 Numbers without a description are free.
@@ -51,6 +54,7 @@ Numbers without a description are free.
 | 5 | D1095 to D1114 | to D1102 | `design.md`, "Stage 5" |
 | 6 | D1115 to D1134 | to D1123 | `design.md`, "Stage 6" |
 | 7 | D1135 to D1144 | none | |
+| 1, more | from D1145 | to D1147 | above |
 
 ## Out of scope
 
@@ -79,8 +83,10 @@ The user switched to the mode `auto` on 2026-12-31: there is no stop after the p
 - **Findings 5 and 6 of stage 12 of WS-11** (tests for D989, D991 and D994) are done in stage 3, before the first opcode that casts for a wild mage, as D994 changes the random draws.
 - **SlowPoison** (`FXOpcodes.cpp:8385`, D1086), stage 4, decided by the user on 2026-12-31: it makes poison weaker, with less damage in the same time.
 - **Short rest** (`migration/blood/ws-11-world.md`), stage 4, decided by the user on 2026-12-31: the lowest level comes back first, and wizard before priest.
+- **Unsure results of the queue**, decided by the user on 2026-12-31, with the numbers of `migration/blood/ws-12-effects.md`: 8, 13 and 17 are corrected in Blood (D1145 to D1147, tests T745 to T747, together with slice 3).
+  7 stays as in C++: antimagic also skips immunity, magic resistance and saving throws. 14 stays too: a dispel rolls for each effect.
 
 ## Open points for the user
 
 1. BG1 and BG2 are not in this container (`/game` is absent). Stage 7 needs both: the recipe `blood-dev-box-game` mounts one folder, and `migration/blood/README.md` says that BG2 is not mounted yet.
-2. 21 results of the queue are unsure and ported as they are: `migration/blood/ws-12-effects.md`, "Open points". Five need a decision (7, 8, 13, 14 and 17), and 5 needs one in stage 2.
+2. The unsure results of the queue are decided (see Decisions), except for number 5 of the list in `migration/blood/ws-12-effects.md`, which stage 2 brings to the user with the damage opcode.
