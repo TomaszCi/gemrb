@@ -70,7 +70,7 @@ The rows of `splprot.2da` SHALL decide which creatures a spell can affect.
 - **GIVEN** actors, owners, areas and hours in four games
 - **WHEN** a Blood test asks each row of the table
 - **THEN** the answers are those of C++
-- **AND** evasion asks for the saving throw of reflex (D1014), and a target without an area does not end the program (D1016)
+- **AND** evasion asks for the saving throw of reflex (D1014), an effect without a person as owner counts as neutral (D1019), and a target without an area does not end the program (D1016)
 
 ### Requirement: R334 Time of an effect
 An effect SHALL start, wait, work and end by its timing mode and the time of the game.
