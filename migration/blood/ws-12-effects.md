@@ -70,3 +70,68 @@ grow until WS-11 is merged, and gives each item a requirement or a reason why it
   actions (`Actions.cpp:1714`, `1732`).
 - At least one test with the tag `game`, see [Game data on the machine](README.md#game-data-on-the-machine):
   every SPL, ITM and EFF file of BG1 and BG2 is applied in both engines.
+
+## Open points
+
+### Unsure results of the queue
+
+Each one looks odd in C++, but it is not certain that it is a defect. Blood does the same as C++ until the user decides, except for number 28 (see [Known differences](02-test-parity.md#known-differences)).
+All of them come from stage 1 and from reading the code. Nobody has looked at how the original games behave. Lines without a file are those of `gemrb/core/EffectQueue.cpp`.
+A result that turns out to be a defect gets a D number, a run of C++ and a test, and leaves this list. The later stages add their own points here.
+
+| No. | What C++ and Blood do | Why it is unsure | Recommended |
+|---|---|---|---|
+| 1 | An effect with timing 6 uses one time as its start and as its end, so it ends in the refresh after the one in which it starts (1201 to 1218) | the timing is described as a delay with a duration | keep, until a game file with this timing is found |
+| 2 | In PST the length of a delayed effect counts in seconds after its delay has counted in ticks (1211), and timing 5 counts in ticks (1187) | the comment at 1189 names timing 5 among those in seconds | keep, there is no PST data to check it |
+| 3 | Undoing a permanent effect applies the opposite number, also for an effect that sets a value or a percentage (1467) | the old value cannot come back in this way. Nothing stores it | keep |
+| 4 | Undoing a spell reads only its first ability (1446) | C++ writes a warning for spells with more of them | keep |
+| 5 | Any value in `IsVariable` adds the caster level to the number of dice (698) | the same field has flags of damage effects, such as "save for half" (1047), so a flag also adds dice | keep (decided by the user on 2026-12-31) |
+| 6 | If the lowest two bits of the second parameter are 3, a saving throw halves any effect with dice (707) | the rule reads like one for damage, but it holds for all opcodes with dice | keep |
+| 7 | Antimagic on the target ends all checks, so the effect works without immunity, magic resistance and saving throws (1096, 1100) | antimagic should rather protect. The comment for the spell state speaks of level immunities that the spell adds | keep (decided by the user on 2026-12-31) |
+| 9 | If an effect aborts its spell, the whole spell counts as resisted, also if effects before it have worked (678) | the caller cannot tell the two cases apart | keep |
+| 10 | An opcode without a handler aborts the rest of its spell (1235) | one unknown effect stops effects that are known | keep, all known opcodes have a handler at the end |
+| 11 | `CountEffects` also counts effects that have ended and wait for the clean up (2214) | the other questions about the list pass over them | keep, until an opcode shows a wrong number |
+| 12 | `RemoveExpiredEffects` also removes delayed effects that have not started (1637) | a FIXME asks this too, and thinks it is right | keep |
+| 13 | `RemoveLevelEffects` also ends worn and permanent effects (1658) | the comment says that whole spells are removed | keep |
+| 14 | A dispel rolls for each effect and not for each spell, so a part of a spell can stay (1700) | a spell is one thing for the player | keep: a roll for each effect (decided by the user on 2026-12-31) |
+| 15 | `RemoveAllDetrimentalEffects` ends every effect whose second parameter is above 5, also one that helps (1557) | the kind is unknown there | keep |
+| 16 | The evasion of `splprot.2da` looks only at levels: a thief of level 7 outside of IWD2, where a monk never has it, and a thief of level 2 or any monk in IWD2 (2457 to 2472) | a FIXME asks to check for evasion itself | keep |
+| 18 | In IWD2 the bonus of the effect itself is taken out of the bonus for the saving throw (1035) | a FIXME calls it a guess | keep, there is no IWD2 data to check it |
+| 19 | The time after which a summoned creature vanishes is cut to whole seconds, so it can go up to 14 ticks early (402) | less than a second, and the field has seconds | keep |
+| 20 | Copying an effect with `IsVariable` takes the name of the variable and not the resources (`Effect.cpp:75` to `80`), so the end of `Resource4` is lost. Blood does not have this field | both share their memory, and no use of the lost part is known | keep |
+| 21 | The rows 80 and 81 of `splprot.2da` are named `near_enemies` and `not_near_enemies`, but they ask for the relation of owner and target, not for a distance | the names and the values do not fit each other. This is data, not code | keep |
+| 22 | An effect that starts again after loading tells its text of `efftext.2da` in each refresh, as each one counts as its first application (437, 1244). Blood too | the text should come once. The `efftext.2da` of BG2 has no row for such an effect, so nobody sees it there. The files of the other games were not checked | keep, until a table has such a row |
+| 23 | An effect that a spell adds during a refresh works twice in that refresh: when it joins the list, and when the loop reaches it (`Interface.cpp:3705`, `EffectQueue.cpp:436`; seen in the run, T743). With the next refresh it counts once. Blood too | a bonus is doubled for one refresh. The comment above `ApplyEffectQueue` knows the problem | keep (decided by the user on 2026-12-31) |
+| 24 | Undoing a spell that sets a stat sets it to the negative number, so undoing "fatigue 3" gives -3 and not the value from before (`EffectQueue.cpp:1467`; seen in the run, T740) | the old value is not known any more. Blood does the same, without the error of D1004 | keep (decided by the user on 2026-12-31) |
+| 25 | Undoing a spell tells the text of the effect again, as it counts as a first application (`EffectQueue.cpp:1470`; seen in the run, T740). Blood too | the text tells that the effect begins | keep (decided by the user on 2026-12-31) |
+| 26 | A list that is thrown back without a caster works on the target, and the answer is -1 (`Interface.cpp:3718` to `3725`; read) | nobody is there who could get it, so it could as well do nothing. Blood does the same | keep (decided by the user on 2026-12-31) |
+| 27 | The effects of a thing are resisted with the base stats of its wearer, as `Actor::AddEffects` resets them first (`Actor.cpp:2705`; read, not run). Blood too | it matters only for effects of worn things that can be resisted, with a bonus from another effect | keep (decided by the user on 2026-12-31) |
+| 28 | An effect of a block that comes after one that moves the target gets the new place in C++, as it has a reference to the place of the actor (657, 2331; `Scriptable.cpp:1398`). **Blood gives it the old place.** Spells through `ApplySpell` are the same in both, as they take a copy (`Interface.cpp:3714`) | it can be chance in C++. No opcode of stage 1 moves anybody | decide in the stage with the teleports (3 or 4) |
+| 29 | After a refresh inside of a handler the effects behind it count twice until the next refresh: the inner refresh applies the whole list, and the outer loop then adds the rest again (431, `Actor.cpp:2668`, 2720). Blood too | a bonus is doubled for one refresh, as in 23 | keep |
+
+Decided by the user on 2026-12-31: 8, 17 and the second part of 13 are defects and corrected in Blood, so they left the list. They are D1145 (half damage without a saving throw),
+D1147 (the text of a sequencer) and D1146 (the first spell without a source). 5, 7 and 14 stay as in C++. No other one needs a decision now. 22 came later, with slice 3, and 23 to 27 with slice 4: these five stay as in C++, as the user decided on the same day.
+
+## A handler that gives its effect a new timing
+
+For stage 2, with the first such handler, test first. No handler of stage 1 does it, so no test can show it yet.
+
+`apply_effect` (`blood/fx/queue.blood`) writes an effect back to its list before the handler runs, so that a nested refresh does not run an ending effect twice. `EffectList.put_back` keeps an effect ended once it has ended in the list. So an effect whose time is over in this refresh stays ended, also if its handler sets a live timing.
+
+In C++ the handler has the effect itself, and its timing counts: the effect lives on (`EffectQueue.cpp:1217` and after). Handlers that set their own timing are for example `power_word_stun_iwd2` (`FXOpcodes.cpp:2389`), `MaybeTransformTo` (3706), the maze (6085), `fx_cloak_of_fear` (`IWDOpcodes.cpp:1217`) and `fx_call_lightning` (3084).
+
+Right: if `apply_effect` itself ended the effect and the handler gave it a live timing, that timing goes back to the list. An effect that somebody else ended during the handler stays ended.
+
+## Left from the second review of stage 1
+
+All are low and show nothing with the three opcodes of stage 1. Details are in `.e2e-first/ws-12-effects/review-stage1-2.md`.
+
+| Finding | What to do | When |
+|---|---|---|
+| 1 | Somebody who joins the party during a loop over the kinds 5 to 7 is passed over in C++, but not in Blood: `is_here` in `queue.blood` also asks `is_kept`, with a case in T737 | with the first handler that changes the party |
+| 6 | A test with a real refresh inside of the handler of an effect that ends by its time | stage 2, with the section above |
+| 7 | `kit != 0 &&` in `learning.blood` is always true there and can go | stage 2 |
+| 8 (`u11`) | A test that the place of the target is taken after the effects for the caster | with the first teleport |
+| 9 (`u15`) | A test that the old spell states do not count when a thing is put on | stage 2 |
+| `s5` of round 1 | A test that the refresh compares with the stats before the thing | stage 2, with the first opcode whose stat has a reaction |
+| | The committed `learned spells` hold the result of C++: vectors for Spell:Learn need the undo of D1152 | stage 3 |

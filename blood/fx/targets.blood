@@ -1,0 +1,116 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+/// Which creatures an effect is meant for.
+namespace gemrb.fx
+
+// STI_*, the stats of splprot.2da that are none
+const SOURCE_TARGET: u32 = 0x100
+const SOURCE_NOT_TARGET: u32 = 0x101
+const CIRCLE_SIZE: u32 = 0x102
+const TWO_ROWS: u32 = 0x103
+const NOT_TWO_ROWS: u32 = 0x104
+const MORAL_ALIGNMENT: u32 = 0x105
+const AREA_TYPE: u32 = 0x106
+const DAYTIME: u32 = 0x107
+const RELATION: u32 = 0x108
+const EVASION: u32 = 0x109
+const ALLEGIANCE: u32 = 0x10a
+const WATERY: u32 = 0x110
+const STATE: u32 = 0x111
+const SPELL_STATE: u32 = 0x112
+const ALLIES: u32 = 0x113
+const ENEMIES: u32 = 0x114
+const SUMMONED: u32 = 0x115
+const CHAPTER: u32 = 0x116
+
+/// The stats behind ALLEGIANCE to STATE. WATERY is the alignment in the enhanced editions.
+const REAL_STATS: [u32; 8] = [
+    gemrb.ie.IE_EA, gemrb.ie.IE_GENERAL, gemrb.ie.IE_RACE, gemrb.ie.IE_CLASS, gemrb.ie.IE_SPECIFIC, gemrb.ie.IE_SEX, gemrb.ie.IE_ALIGNMENT, gemrb.ie.IE_STATE_ID,
+]
+
+const STATS: u32 = 256
+
+/// Sahuagins, water elementals and water weirds
+const WATERY_ANIMATIONS: [u32; 5] = [0xf40b, 0xf41b, 0xe238, 0xe298, 0xe252]
+
+/// How many rows can name each other.
+const MOST_ROWS: u32 = 8
+
+/// CheckIWDTargeting: whether the row `kind` of splprot.2da fits the target. `value` stands for the -1 of a row.
+pub fn is_targeted(
+    mut world: gemrb.world.World, owner: Option<gemrb.world.ScriptableRef>, target: gemrb.world.ActorId, value: u32, kind: u32, fx: gemrb.world.LiveEffect,
+) -> bool needs { std.Log, gemrb.res.Resources } { fits_row(mut world, owner, target, value, kind, fx, 0) }
+
+priv fn fits_row(
+    mut world: gemrb.world.World, owner: Option<gemrb.world.ScriptableRef>, target: gemrb.world.ActorId, value: u32, kind: u32, fx: gemrb.world.LiveEffect, depth: u32,
+) -> bool needs { std.Log, gemrb.res.Resources } {
+    if depth >= MOST_ROWS { return false }
+    let .Some(row) = world.rules.spell_protections.get_cloned(kind.to_u64()) else { return false }
+    let .Some(actor) = world.actor(target) else { return false }
+    let stat = row.stat.to_u32()
+    let wanted = if row.value == std.u32.MAX { value } else { row.value }
+    let mode = row.relation
+    match stat {
+        RELATION => gemrb.world.compares(world.relation(owner, target), wanted, mode),
+        ALLIES => gemrb.world.compares(world.relation(owner, target), gemrb.world.RELATION_FRIEND, mode),
+        ENEMIES => gemrb.world.compares(world.relation(owner, target), gemrb.world.RELATION_HOSTILE, mode),
+        DAYTIME => {
+            let (hour, last) = (gemrb.world.hour_of(world.game.time), gemrb.world.to_bits(mode))
+            // over midnight
+            if wanted > last { hour >= wanted || hour <= last } else { hour >= wanted && hour <= last }
+        }
+        AREA_TYPE => {
+            let .Some(id) = actor.core.area else { return false }
+            if world.area(id) is .Some(area) { gemrb.world.compares(area.kind.to_u32(), wanted, mode) } else { false }
+        }
+        MORAL_ALIGNMENT => {
+            // nobody is neutral (D1019)
+            let own = gemrb.ie.AL_TRUE_NEUTRAL
+            if owner is .Some(.Actor(id)) && world.actor(id) is .Some(person) { own = person.stat(gemrb.ie.IE_ALIGNMENT) }
+            gemrb.world.compares(own & gemrb.ie.AL_GE_MASK, actor.stat(gemrb.ie.IE_ALIGNMENT) & gemrb.ie.AL_GE_MASK, mode)
+        }
+        TWO_ROWS => fits_either(mut world, owner, target, value, (gemrb.world.to_bits(mode), wanted), fx, depth + 1),
+        NOT_TWO_ROWS => !fits_either(mut world, owner, target, value, (gemrb.world.to_bits(mode), wanted), fx, depth + 1),
+        SOURCE_TARGET => owner == .Some(.Actor(target)),
+        SOURCE_NOT_TARGET => owner != .Some(.Actor(target)),
+        CIRCLE_SIZE => gemrb.world.compares(gemrb.world.to_bits(actor.motion.circle_size), wanted, mode),
+        SPELL_STATE => actor.has_spell_state(wanted) == (mode == gemrb.ie.DiffMode.EQUALS),
+        SUMMONED => {
+            let .Some(id) = actor.core.area else { return false }
+            gemrb.world.compares(world.count_summons(id, gemrb.world.GA_NO_DEAD, gemrb.ie.SEX_SUMMON), wanted, mode)
+        }
+        CHAPTER => gemrb.world.compares(world.game.core.locals.get_cloned(gemrb.strings.VarName.new("CHAPTER")) ?? 0, wanted, mode),
+        EVASION => {
+            let thief = world.class_level(actor, gemrb.world.IS_THIEF)
+            if !world.rules.has(gemrb.ie.GFFlags.ENHANCED_EFFECTS) { return thief >= 7 && world.saving_throw(target, 1, 0, .Some(fx.clone())) }
+            // C++ asks for the will (D1014)
+            (thief > 1 || world.class_level(actor, gemrb.world.IS_MONK) != 0) && world.saving_throw(target, gemrb.world.REFLEXES, 0, .Some(fx.clone()))
+        }
+        WATERY if mode == gemrb.ie.DiffMode.LESS_OR_EQUALS => {
+            let animation = gemrb.world.to_bits(actor.safe_stat(gemrb.ie.IE_ANIMATION_ID))
+            WATERY_ANIMATIONS.any({ one => one == animation }) == (wanted != 0)
+        }
+        _ => {
+            let real = if stat >= ALLEGIANCE && stat <= STATE { REAL_STATS[(stat - ALLEGIANCE).to_u64()] } else { stat }
+            if real >= STATS { return false }
+            let number = actor.stat(real)
+            if real == gemrb.ie.IE_SUBRACE { number |= actor.stat(gemrb.ie.IE_RACE) << 16 }
+            if real == gemrb.ie.IE_ALIGNMENT {
+                // good and evil, law and chaos, or both
+                let mask: u32 = 0
+                for half in [gemrb.ie.AL_GE_MASK, gemrb.ie.AL_LC_MASK] { if wanted & half != 0 { mask |= half } }
+                number &= mask
+            }
+            gemrb.world.compares(number, wanted, mode)
+        }
+    }
+}
+
+priv fn fits_either(
+    mut world: gemrb.world.World, owner: Option<gemrb.world.ScriptableRef>, target: gemrb.world.ActorId, value: u32, rows: (u32, u32), fx: gemrb.world.LiveEffect,
+    depth: u32,
+) -> bool needs { std.Log, gemrb.res.Resources } {
+    fits_row(mut world, owner, target, value, rows.0, fx, depth) || fits_row(mut world, owner, target, value, rows.1, fx, depth)
+}

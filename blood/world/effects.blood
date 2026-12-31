@@ -5,7 +5,8 @@
 /// The effects on an object. Effects that end are marked, and leave the list later.
 namespace gemrb.world
 
-const JUST_EXPIRED: u16 = 11
+/// FX_DURATION_JUST_EXPIRED
+pub const JUST_EXPIRED: u16 = 11
 
 /// Timings from here on are modes of `remove_source_with_timing`.
 const TIMING_MODES: u16 = 12
@@ -15,8 +16,16 @@ const PERMANENT_AFTER_BONUSES: u16 = 9
 
 const CAN_DISPEL: u32 = 1
 
+// RL_*, what remove_level asks for
+const ONLY_DISPELLABLE: u32 = 1
+const OF_SCHOOL: u32 = 2
+const OF_SECONDARY_TYPE: u32 = 4
+const ONLY_FIRST_SPELL: u32 = 8
+
 /// An effect and what is not in its file.
 pub struct LiveEffect {
+    /// Its number in the list, which `EffectList.add` gives. 0 is in no list.
+    pub id: u32 = 0
     pub effect: gemrb.formats.Effect = gemrb.formats.Effect {}
     pub caster: u32 = 0
     pub random_value: u32 = 0
@@ -24,7 +33,11 @@ pub struct LiveEffect {
     pub second_delay: u32 = 0
 }
 
-pub struct EffectList { pub effects: Vec<LiveEffect> = [] }
+pub struct EffectList {
+    pub effects: Vec<LiveEffect> = []
+    /// The last number that was given.
+    pub last_id: u32 = 0
+}
 
 /// `remaining` counts only the effects that the weapon does not overcome.
 @derive(Copy, Eq, Show)
@@ -36,15 +49,213 @@ priv fn is_live(e: gemrb.formats.Effect) -> bool {
     timing <= 2 || (timing >= 8 && timing <= 10)
 }
 
-fn matches(e: gemrb.formats.Effect, opcode: u32) -> bool { e.opcode == opcode && is_live(e) }
+/// MATCH_OPCODE and MATCH_LIVE_FX
+pub fn matches(e: gemrb.formats.Effect, opcode: u32) -> bool { e.opcode == opcode && is_live(e) }
 
-priv fn is_equipped(e: gemrb.formats.Effect) -> bool { e.timing == WHILE_EQUIPPED || e.timing == 5 || e.timing == 8 }
+pub fn is_equipped(e: gemrb.formats.Effect) -> bool { e.timing == WHILE_EQUIPPED || e.timing == 5 || e.timing == 8 }
 
-pub fn EffectList.add(mut list: EffectList, move effect: LiveEffect) { list.effects.push(effect) }
+/// Also looks at the list, as one that was made from a part of another has numbers that it did not give itself.
+priv fn EffectList.next_id(mut list: EffectList) -> u32 {
+    for one in list.effects { list.last_id = std.num.max(list.last_id, one.id) }
+    list.last_id += 1
+    list.last_id
+}
+
+pub fn EffectList.add(mut list: EffectList, move effect: LiveEffect) {
+    effect.id = list.next_id()
+    list.effects.push(effect)
+}
 
 pub fn EffectList.add_first(mut list: EffectList, move effect: LiveEffect) {
+    effect.id = list.next_id()
     let rest = std.mem.replace(mut list.effects, [effect])
     for other in move rest { list.effects.push(other) }
+}
+
+/// Gives numbers to the effects that have none, as they were not added with `add`.
+pub fn EffectList.number_all(mut list: EffectList) {
+    for i in 0..list.effects.len() { if list.effects[i].id == 0 { list.effects[i].id = list.next_id() } }
+}
+
+pub fn EffectList.place_of(list: EffectList, id: u32) -> Option<u64> { if id == 0 { .None } else { list.effects.find_index { one => one.id == id } } }
+
+/// Writes back an effect that was taken from the list by its number. One that has ended in the list meanwhile stays ended.
+pub fn EffectList.put_back(mut list: EffectList, fx: LiveEffect) {
+    let .Some(i) = list.place_of(fx.id) else { return }
+    let has_ended = list.effects[i].effect.timing == JUST_EXPIRED
+    list.effects[i] = fx.clone()
+    if has_ended { list.effects[i].effect.timing = JUST_EXPIRED }
+}
+
+/// GetEffect: an effect from an EFF file, or none if the file is missing or broken. -1 keeps the power of the file, and 0 is 1.
+pub fn World.effect_from_file(world: World, name: gemrb.strings.ResRef, level: i32, at: gemrb.geom.Point) -> Option<LiveEffect> needs { std.Log, gemrb.res.Resources } {
+    if name.is_empty() { return .None }
+    let found = gemrb.res.Resources.find(name_of(name), gemrb.res.ResType.Eff.format(), false)
+    let .Some(file) = move found else { return .None }
+    defer gemrb.res.Resource.close(move file)
+    let effect = try { gemrb.formats.read_effect(file.reader())? } catch { gemrb.formats.BadFormat { .. } => {
+        gemrb.log.error("World", "Cannot decode the effect ${name_of(name)}")
+        return .None
+    } }
+    effect.normalize(world.rules.has(gemrb.ie.GFFlags.HAS_EE_EFFECTS))
+    if level != -1 { effect.power = if level == 0 { 1 } else { to_bits(level) } }
+    effect.position = at
+    effect.first_apply = 0
+    .Some(LiveEffect { effect })
+}
+
+/// CreateEffect: for the one who causes it, and it always works. It has no place yet.
+pub fn made_effect(opcode: u32, parameter1: u32, parameter2: u32, timing: u16) -> LiveEffect {
+    LiveEffect { effect: gemrb.formats.Effect {
+        opcode, target: EFFECT_SELF, parameter1, parameter2, timing, probability_max: 100, position: gemrb.geom.Point.new(-1, -1),
+    } }
+}
+
+/// CreateEffectCopy: another opcode with the source, the duration and all else of this one, in no list.
+pub fn copy_with(fx: LiveEffect, opcode: u32, parameter1: u32, parameter2: u32) -> LiveEffect {
+    let copy = fx.clone()
+    copy.id = 0
+    copy.effect.opcode = opcode
+    copy.effect.parameter1 = parameter1
+    copy.effect.parameter2 = parameter2
+    copy
+}
+
+/// CreateUnsummonEffect: what makes a summoned creature vanish when the effect that has summoned it ends. None if that does not end.
+pub fn Rules.unsummon_effect(rules: Rules, fx: LiveEffect, now: u32) -> Option<LiveEffect> {
+    if fx.effect.timing & 0xff != 0 { return .None }
+    let .Some(opcode) = rules.opcode("UnsummonCreature") else { return .None }
+    let end = copy_with(fx, opcode, 0, 0)
+    end.effect.timing = AFTER_DELAY
+    end.effect.target = PRESET_TARGET
+    end.effect.resource = if fx.effect.resource3.is_empty() { gemrb.strings.ResRef.new("SPGFLSH1") } else { fx.effect.resource3 }
+    // the delay is in ticks in PST, and in seconds in the other games
+    let in_ticks = rules.has(gemrb.ie.GFFlags.PST_STATE_FLAGS) && fx.effect.source_flags & SIMPLE_DURATION == 0
+    end.effect.duration = fx.effect.duration.saturating_sub(now) / (if in_ticks { 1 } else { TICKS_PER_SECOND })
+    .Some(end)
+}
+
+/// CountEffects: also those that have ended. None and an empty name fit all.
+pub fn EffectList.count(
+    list: EffectList, opcode: Option<u32>, parameter1: Option<u32>, parameter2: Option<u32>, resource: gemrb.strings.ResRef, source: gemrb.strings.ResRef,
+) -> u32 {
+    let count: u32 = 0
+    for one in list.effects {
+        let e = one.effect
+        if e.opcode != (opcode ?? e.opcode) || e.parameter1 != (parameter1 ?? e.parameter1) || e.parameter2 != (parameter2 ?? e.parameter2) { continue }
+        if (resource.is_empty() || e.resource == resource) && (source.is_empty() || e.source_name == source) { count += 1 }
+    }
+    count
+}
+
+/// GetEffectOrder: the place of an effect among the live ones of its opcode, from 1. One that is not there comes after all.
+pub fn EffectList.order_of(list: EffectList, opcode: u32, id: u32) -> u32 {
+    let order: u32 = 1
+    for one in list.effects {
+        if !matches(one.effect, opcode) { continue }
+        if id != 0 && one.id == id { break }
+        order += 1
+    }
+    order
+}
+
+/// ModifyEffectPoint: the first effect, live or not.
+pub fn EffectList.move_effect(mut list: EffectList, opcode: u32, at: gemrb.geom.Point) {
+    let .Some(i) = list.find { e => e.opcode == opcode } else { return }
+    list.effects[i].effect.position = at
+    list.effects[i].effect.parameter3 = 0
+}
+
+/// ModifyAllEffectSources
+pub fn EffectList.set_sources(mut list: EffectList, at: gemrb.geom.Point) { for one in mut list.effects { one.effect.source = at } }
+
+/// RemoveAllEffectsWithParamAndResource: an empty name fits all.
+pub fn EffectList.remove_parameter2_and_resource(mut list: EffectList, opcode: u32, parameter2: u32, resource: gemrb.strings.ResRef) {
+    let _ = list.expire { e => matches(e, opcode) && e.parameter2 == parameter2 && (resource.is_empty() || e.resource == resource) }
+}
+
+/// RemoveAllDetrimentalEffects: those that lower a stat which is `current`.
+pub fn EffectList.remove_detrimental(mut list: EffectList, opcode: u32, current: u32) {
+    let _ = list.expire { e => matches(e, opcode) && match e.parameter2 {
+        0 | 3 => signed_of(e.parameter1) < 0,
+        1 | 4 => signed_of(e.parameter1) < signed_of(current),
+        2 | 5 => signed_of(e.parameter1) < 100,
+        _ => true,
+    } }
+}
+
+/// RemoveExpiredEffects: what ends or begins until `ahead` ticks from now.
+pub fn EffectList.remove_expired(mut list: EffectList, now: u32, ahead: u32) {
+    let until = now.saturating_add(ahead)
+    let _ = list.expire { e => e.duration <= until && match e.timing {
+        1 | 2 | 8 | 9 | 11 => false,
+        _ => true,
+    } }
+}
+
+/// RemoveAllNonPermanentEffects
+pub fn EffectList.remove_non_permanent(mut list: EffectList) {
+    let _ = list.expire { e => !is_equipped(e) && e.timing != PERMANENT_AFTER_BONUSES }
+}
+
+/// RemoveLevelEffects, without the texts: the school or the secondary type of each effect that ends, as `flags` (RL_*) ask for one of them.
+pub fn EffectList.remove_level(mut list: EffectList, level: u32, flags: u32, kind: u32) -> Vec<u32> {
+    let kinds: Vec<u32> = []
+    // an effect without a source is a spell of its own (D1146)
+    let first: Option<gemrb.strings.ResRef> = .None
+    for one in mut list.effects {
+        let e = one.effect
+        if e.timing == JUST_EXPIRED || e.power > level { continue }
+        if first is .Some(source) && (source.is_empty() || e.source_name != source) { continue }
+        if flags & OF_SCHOOL != 0 && e.primary_type != kind { continue }
+        if flags & OF_SECONDARY_TYPE != 0 && e.secondary_type != kind { continue }
+        if flags & ONLY_DISPELLABLE != 0 && e.resistance & CAN_DISPEL == 0 { continue }
+        one.effect.timing = JUST_EXPIRED
+        if flags & ONLY_FIRST_SPELL != 0 { first = .Some(e.source_name) }
+        if flags & (OF_SCHOOL | OF_SECONDARY_TYPE) != 0 { kinds.push(kind) }
+    }
+    kinds
+}
+
+/// RemoveLevelEffects
+pub fn World.remove_level_effects(mut world: World, id: ActorId, level: u32, flags: u32, kind: u32) needs { std.Log, gemrb.res.Resources } {
+    let kinds: Vec<u32> = []
+    let _ = world.modify_actor(id) { mut a => kinds = a.effects.remove_level(level, flags, kind) }
+    if kinds.is_empty() { return }
+    let .Some(table) = world.tables.load(if flags & OF_SCHOOL != 0 { "mschool" } else { "msectype" }, true) else { return }
+    let texts = [table.uint(row.to_u64(), 0) for row in kinds]
+    for text in texts { world.tell_roll(id, text, [], "WHITE") }
+}
+
+/// DispelEffects. `dispeller`: the number of the effect that does it.
+pub fn World.dispel(mut world: World, id: ActorId, dispeller: u32, level: u32) {
+    let .Some(actor) = world.actor(id) else { return }
+    let list = actor.effects.clone()
+    for one in mut list.effects {
+        if (dispeller != 0 && one.id == dispeller) || one.effect.resistance & CAN_DISPEL == 0 { continue }
+        if world.dispels(one.effect.caster_level, level) { one.effect.timing = JUST_EXPIRED }
+    }
+    let _ = world.modify_actor(id) { mut a => a.effects = list.clone() }
+}
+
+/// RollDispelChance
+@overflow(wrap)
+pub fn World.dispels(mut world: World, caster_level: u32, level: u32) -> bool {
+    let lead = signed_of(level.wrapping_sub(caster_level))
+    let chance = 50 + lead * (if lead > 0 { 5 } else { 10 })
+    let roll = world.draw(1, 100)
+    roll != 1 && (roll == 100 || roll <= chance)
+}
+
+/// The effects that a saved game keeps (Effect::Persistent).
+pub fn EffectList.saved(list: EffectList, rules: Rules, now: u32) -> Vec<LiveEffect> {
+    let variable = rules.opcode("Variable:StoreLocalVariable")
+    [one.clone() for one in list.effects if variable == .Some(one.effect.opcode) || match one.effect.timing {
+        WHILE_EQUIPPED | 5 | 8 | JUST_EXPIRED => false,
+        // what is applied again and again
+        UNTIL_TIME => one.effect.duration != now.wrapping_add(1),
+        _ => true,
+    }]
 }
 
 priv fn EffectList.find(list: EffectList, pred: |gemrb.formats.Effect| -> bool) -> Option<u64> {
@@ -224,7 +435,7 @@ pub fn EffectList.remove_equipping(mut list: EffectList, slot: Option<i32>) -> b
 pub enum Immunity { Resisted, Hit, Bounced }
 
 /// SF_HOSTILE
-const FROM_HOSTILE_SPELL: u32 = 0x400
+pub const FROM_HOSTILE_SPELL: u32 = 0x400
 
 /// FX_NO_RESIST_BYPASS_BOUNCE
 const CANNOT_BOUNCE: u32 = 4

@@ -307,12 +307,16 @@ static std::function<void(const Actor*, const EffectQueue&)> appliedEffects;
 static std::function<void(const ResRef&, Actor*, Actor*)> appliedSpell;
 // RemoveEquippingEffects does its work, although the recording is on
 static bool endsEquipping = false;
+// AddAllEffects does the same
+static bool appliesLists = false;
+// ApplyEffect and ApplySpell do the same. Behind a spell comes appliedSpell, if there is one.
+static bool appliesSpells = false;
 
 namespace GemRB {
 
 int EffectQueue::AddAllEffects(Actor* target, const Point& dest)
 {
-	if (!recording) return Original<int (*)(EffectQueue*, Actor*, const Point&)>("_ZN5GemRB11EffectQueue13AddAllEffectsEPNS_5ActorERKNS_5PointE")(this, target, dest);
+	if (!recording || appliesLists) return Original<int (*)(EffectQueue*, Actor*, const Point&)>("_ZN5GemRB11EffectQueue13AddAllEffectsEPNS_5ActorERKNS_5PointE")(this, target, dest);
 	if (GetEffectsCount()) Seen("effects on {} {}", ObjectId(target), EffectsLine(*this));
 	if (appliedEffects) appliedEffects(target, *this);
 	auto iter = GetFirstEffect();
@@ -331,15 +335,19 @@ bool EffectQueue::RemoveEquippingEffects(size_t slot)
 
 int Interface::ApplyEffect(std::unique_ptr<Effect> fx, Actor* target, Scriptable* caster) const
 {
-	if (!recording) return Original<int (*)(const Interface*, std::unique_ptr<Effect>, Actor*, Scriptable*)>("_ZNK5GemRB9Interface11ApplyEffectESt10unique_ptrINS_6EffectESt14default_deleteIS2_EEPNS_5ActorEPNS_10ScriptableE")(this, std::move(fx), target, caster);
+	if (!recording || appliesSpells) return Original<int (*)(const Interface*, std::unique_ptr<Effect>, Actor*, Scriptable*)>("_ZNK5GemRB9Interface11ApplyEffectESt10unique_ptrINS_6EffectESt14default_deleteIS2_EEPNS_5ActorEPNS_10ScriptableE")(this, std::move(fx), target, caster);
 	Seen("effect on {} by {} {}", ObjectId(target), ObjectId(caster), EffectText(fx.get()));
 	return FX_NOT_APPLIED;
 }
 
 void Interface::ApplySpell(const ResRef& spell, Actor* target, Scriptable* caster, int level) const
 {
-	if (!recording) return Original<void (*)(const Interface*, const ResRef&, Actor*, Scriptable*, int)>("_ZNK5GemRB9Interface10ApplySpellERKNS_15FixedSizeStringILm8EXadL_Z11strncasecmpEEEEPNS_5ActorEPNS_10ScriptableEi")(this, spell, target, caster, level);
-	Seen("spell {} on {} by {} level {}", Text(spell), ObjectId(target), ObjectId(caster), level);
+	if (!recording || appliesSpells) {
+		Original<void (*)(const Interface*, const ResRef&, Actor*, Scriptable*, int)>("_ZNK5GemRB9Interface10ApplySpellERKNS_15FixedSizeStringILm8EXadL_Z11strncasecmpEEEEPNS_5ActorEPNS_10ScriptableEi")(this, spell, target, caster, level);
+		if (!recording) return;
+	} else {
+		Seen("spell {} on {} by {} level {}", Text(spell), ObjectId(target), ObjectId(caster), level);
+	}
 	if (appliedSpell) appliedSpell(spell, target, Scriptable::As<Actor>(caster));
 }
 
@@ -827,9 +835,9 @@ static void StartEngine(const std::string& game, const std::map<std::string, std
 }
 
 // The area ar0100 of the demo in the engine of a game, "demo" or one of StartEngine, isolated and all explored.
-static Map* GameWorld(const std::string& game, uint64_t seed)
+static Map* GameWorld(const std::string& game, uint64_t seed, const std::map<std::string, std::string>& files = {})
 {
-	if (game != "demo") StartEngine(game);
+	if (game != "demo") StartEngine(game, files);
 	StartWorld(seed);
 	Map* map = DemoArea();
 	map->FillExplored(true);
@@ -6386,6 +6394,7 @@ static void KnownStageEleven(VectorFile& file)
 #include "WorldVectorsState.h"
 #include "WorldVectorsProjectiles.h"
 #include "WorldVectorsTick.h"
+#include "WorldVectorsEffects.h"
 
 static void WorldVectors()
 {
@@ -6507,6 +6516,7 @@ static void WorldVectors()
 		StateVectors(file);
 		ProjectileVectors(file);
 		TickVectors(file);
+		EffectVectors(file);
 		Joined(file);
 	}
 	{
@@ -6530,6 +6540,7 @@ static void WorldVectors()
 		KnownState(file);
 		KnownProjectiles(file);
 		KnownTicks(file);
+		KnownEffects(file);
 		Joined(file);
 	}
 	StageFiveVectors();

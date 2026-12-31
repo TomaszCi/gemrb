@@ -1,0 +1,636 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace gemrb.world
+
+// The resistances of gemrb.fx, with the inputs and lines of blood/e2e/WorldVectorsEffects.h.
+
+/// PickOf
+priv fn pick_of(mut inputs: gemrb.testkit.Inputs, values: [u32]) -> u32 { values[inputs.pick(0, values.len().to_i32() - 1).to_u64()] }
+
+priv fn pick_bits(mut inputs: gemrb.testkit.Inputs, low: i32, high: i32) -> u32 { to_bits(inputs.pick(low, high)) }
+
+/// Two people and their area in the world of a game, as the sections have them. The texts so far are gone.
+priv fn two_people(mut world: World) -> (ActorId, ActorId) needs { Notes, Creatures, Effects, GuiRules, std.Log, std.test.Asserts, gemrb.res.Resources } fails { NotFound } {
+    let area = world.game.current.get()?
+    let who = put_creature(mut world, area, .Protagon, at(600, 900))?
+    let other = put_creature(mut world, area, .Protagon, at(640, 900))?
+    world.control.options.insert("EnableRollFeedback", 1)
+    let _ = fight_events_text(mut world)
+    (who, other)
+}
+
+/// Resistance, whose answers are these texts.
+priv fn resist_text(result: Option<gemrb.fx.Result>) -> str {
+    match result { .None => "goes on", .Some(.Aborted) => "aborted", .Some(.NotApplied) => "not applied", .Some(other) => "$other" }
+}
+
+/// AddNamed. Nothing in a game that does not know the name.
+priv fn add_named(mut world: World, id: ActorId, name: str, numbers: [u32; 3], has_ended: bool) {
+    let .Some(opcode) = world.rules.opcode(name) else { return }
+    let effect = gemrb.formats.Effect { opcode, parameter1: numbers[0], parameter2: numbers[1], parameter3: numbers[2], timing: if has_ended { JUST_EXPIRED } else { 1 } }
+    let _ = world.modify_actor(id) { mut a => a.effects.add(LiveEffect { effect: effect.clone() }) }
+}
+
+const SAVE_COLUMNS: [u32; 5] = [
+    gemrb.ie.IE_SAVEVSSPELL, gemrb.ie.IE_SAVEVSBREATH, gemrb.ie.IE_SAVEVSDEATH, gemrb.ie.IE_SAVEVSWANDS, gemrb.ie.IE_SAVEVSPOLY,
+]
+
+priv fn put_rolls(mut world: World, id: ActorId, rolls: [u8; 5]) {
+    let _ = world.modify_actor(id) { mut a =>
+        a.saves.rolls = rolls
+        a.core.flags &= ~IF_USEDSAVE
+    }
+}
+
+priv fn feat_stat(feat: u8) -> (u32, u32) { (gemrb.ie.IE_FEATS1 + (feat.to_u32() >> 5), 1u32 << (feat.to_u32() & 31)) }
+
+test "T731 chances, levels and dice" {
+    let opcodes = ["Damage", "CurrentHPModifier", "MaximumHPModifier", "StrengthModifier", "LuckModifier", "PlaySound", "State:Charmed"]
+    let resources = ["", "SPWI101", "NEGATIVE", "negx"]
+    provide { std.sys.Host, std.Log.Null } {
+        for game in ["bg2", "iwd2", "pst"] {
+            provide { gemrb.res.Live(game_files(game)?), Creatures.Files, Noted } {
+                let world = vector_world(1)?
+                let (who, other) = two_people(mut world)?
+                let door = first_door(world)
+                world.rng = gemrb.rng.Rng.new(7311)
+                let v = gemrb.testkit.Vectors.new()
+                let inputs = gemrb.testkit.Inputs.new(7311)
+                for n in 0..300 {
+                    let fx = LiveEffect {}
+                    fx.effect.opcode = world.rules.opcode(opcodes[inputs.pick(0, 6).to_u64()]).get()?
+                    fx.effect.timing = 1
+                    let target: Option<ActorId> = if inputs.pick(0, 7) != 0 { .Some(who) } else { .None }
+                    fx.effect.target = inputs.pick(0, 2).to_u32()
+                    let level = inputs.pick(1, 12).to_u32()
+                    put_stats(mut world, who, [(gemrb.ie.IE_LEVEL, level), (gemrb.ie.IE_LEVEL2, 0), (gemrb.ie.IE_LEVEL3, 0), (gemrb.ie.IE_CLASSLEVELSUM, level)])
+                    let limits: [u32; 2] = [0; 2]
+                    for i in 0u64..2 {
+                        let is_limited = inputs.pick(0, 1) != 0
+                        let value = pick_bits(mut inputs, -1, 12)
+                        if is_limited { limits[i] = value }
+                    }
+                    fx.effect.min_level = limits[0]
+                    fx.effect.max_level = limits[1]
+                    fx.random_value = inputs.pick(0, 99).to_u32()
+                    let chance = inputs.pick(0, 5)
+                    let (from, to) = (inputs.pick(0, 99), inputs.pick(0, 99))
+                    let random = fx.random_value.to_i32()
+                    if chance == 0 {
+                        from = 100
+                        to = gemrb.ie.IE_STR.to_i32()
+                    } else if chance == 1 {
+                        from = random
+                        to = 100
+                    } else if chance == 2 {
+                        from = 0
+                        to = random
+                    } else if chance > 3 {
+                        from = 0
+                        to = 100
+                    }
+                    fx.effect.probability_min = from.to_u16()
+                    fx.effect.probability_max = to.to_u16()
+                    let owner: Option<ScriptableRef> = match inputs.pick(0, 3) { 0 => .Some(door), 1 => .None, _ => .Some(.Actor(other)) }
+                    put_stats(mut world, other, [(gemrb.ie.IE_STR, inputs.pick(0, 100).to_u32())])
+                    fx.effect.dice_thrown = inputs.pick(0, 4).to_u32()
+                    fx.effect.dice_sides = inputs.pick(0, 8).to_u32()
+                    fx.effect.is_variable = inputs.pick(0, 2).to_u16()
+                    fx.effect.caster_level = inputs.pick(0, 12).to_u32()
+                    fx.effect.parameter1 = pick_bits(mut inputs, -5, 10)
+                    fx.effect.parameter2 = inputs.pick(0, 4).to_u32()
+                    fx.effect.save_for_half = inputs.pick(0, 1).to_u16()
+                    fx.effect.resource = resource(resources[inputs.pick(0, 3).to_u64()])
+                    let before = world.rng.clone()
+                    gemrb.fx.owner_chance(world, mut fx, owner)
+                    let answer = resist_text(gemrb.fx.resist(mut world, mut fx, target))
+                    let e = fx.effect
+                    let numbers = "${signed(e.parameter1)} ${e.dice_thrown} ${e.save_for_half} ${e.probability_min}-${e.probability_max}"
+                    v.line("$n $answer $numbers draws ${draws(mut before, world.rng)}${fight_events_text(mut world)}")
+                }
+                v.assert_equal("world.txt", "effect chances and dice in $game")?
+            }
+        }
+    }
+}
+
+/// GetSafeStat gives 0 for them (Actor.cpp:453, read), so only the random value 0 is within the chance.
+test "T731 a chance from a stat that does not exist" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { gemrb.res.Live(game_files("bg2")?), Creatures.Files, Noted } {
+            let world = vector_world(1)?
+            let (who, other) = two_people(mut world)?
+            for (stat, random_value, want) in [
+                (256u16, 0u32, "goes on"), (256, 1, "not applied"), (0xFFFF, 0, "goes on"), (0xFFFF, 1, "not applied"), (gemrb.ie.IE_STR.to_u16(), 1, "goes on"),
+            ] {
+                put_stats(mut world, other, [(gemrb.ie.IE_STR, 50)])
+                let fx = LiveEffect { effect: gemrb.formats.Effect { opcode: 44, timing: 1, probability_min: 100, probability_max: stat }, random_value }
+                gemrb.fx.owner_chance(world, mut fx, .Some(.Actor(other)))
+                let answer = resist_text(gemrb.fx.resist(mut world, mut fx, .Some(who)))
+                if answer != want { std.test.fail_msg("stat $stat, random value $random_value: $answer") }
+            }
+        }
+    }
+}
+
+test "T732 immunity and magic resistance" {
+    let opcodes = ["Damage", "StrengthModifier", "Sequencer:Activate", "LuckModifier"]
+    let (feat_column, feat_bit) = feat_stat(gemrb.ie.Feat.SpellPenetration)
+    provide { std.sys.Host, std.Log.Null } {
+        for game in ["bg2", "iwd2", "pst"] {
+            provide { gemrb.res.Live(game_files(game)?), Creatures.Files, Noted } {
+                let world = vector_world(1)?
+                let (who, caster) = two_people(mut world)?
+                world.rng = gemrb.rng.Rng.new(7321)
+                let v = gemrb.testkit.Vectors.new()
+                let inputs = gemrb.testkit.Inputs.new(7321)
+                for n in 0..400 {
+                    let fx = LiveEffect {}
+                    let found = world.rules.opcode(opcodes[inputs.pick(0, 3).to_u64()])
+                    fx.effect.opcode = if found is .Some(number) { number } else { world.rules.opcode("StrengthModifier").get()? }
+                    fx.effect.probability_max = 100
+                    let _ = world.modify_actor(who) { mut a =>
+                        a.effects = EffectList {}
+                        a.spell_states = Vec.filled(8, 0)
+                    }
+                    for name in ["Protection:Opcode", "Protection:Opcode2"] {
+                        let kind = inputs.pick(0, 5)
+                        if kind > 0 && kind < 4 { add_named(mut world, who, name, [0, fx.effect.opcode + (if kind == 2 { 1 } else { 0 }), 0], kind == 3) }
+                    }
+                    if inputs.pick(0, 7) == 0 {
+                        let state = gemrb.ie.SS_ANTIMAGIC
+                        let _ = world.modify_actor(who) { mut a => a.spell_states[(state / 32).to_u64()] |= 1u32 << (state % 32) }
+                    }
+                    put_stats(mut world, who, [(gemrb.ie.IE_STATE_ID, if inputs.pick(0, 5) == 0 { gemrb.ie.STATE_ANTIMAGIC } else { 0 })])
+                    let refresh = inputs.pick(0, 7)
+                    if refresh < 2 {
+                        let _ = world.modify_actor(who) { mut a =>
+                            a.previous = a.modified.clone()
+                            a.previous[gemrb.ie.IE_STATE_ID.to_u64()] = if refresh == 0 { gemrb.ie.STATE_ANTIMAGIC } else { 0 }
+                        }
+                    }
+                    let is_negative = inputs.pick(0, 3) == 0
+                    let resistance = pick_bits(mut inputs, 0, if game == "iwd2" { 40 } else { 120 })
+                    put_stats(mut world, who, [(gemrb.ie.IE_RESISTMAGIC, if is_negative { to_bits(-5) } else { resistance })])
+                    fx.caster = match inputs.pick(0, 3) { 0 => who.id, 1 => 0, _ => caster.id }
+                    fx.effect.timing = inputs.pick(0, 10).to_u16()
+                    let can_resist = inputs.pick(0, 1) != 0
+                    let kind = inputs.pick(0, 4).to_u32()
+                    fx.effect.resistance = if can_resist { 1 } else { kind }
+                    fx.effect.caster_level = inputs.pick(0, 15).to_u32()
+                    fx.random_value = inputs.pick(0, 99).to_u32()
+                    let feat = inputs.pick(0, 2).to_u32()
+                    put_stats(mut world, caster, [(feat_column, if feat != 0 { feat_bit } else { 0 }), (gemrb.ie.IE_FEAT_SPELL_PENETRATION, feat)])
+                    let before = world.rng.clone()
+                    let answer = resist_text(gemrb.fx.resist(mut world, mut fx, .Some(who)))
+                    let drawn = draws(mut before, world.rng)
+                    let told = fight_events_text(mut world)
+                    if answer == "goes on" && world.rules.opcode("Sequencer:Activate") == .Some(fx.effect.opcode) {
+                        // C++ tells of a resistance that does not count (D1147), as it does for an opcode that is resisted
+                        let other = fx.clone()
+                        other.effect.opcode = world.rules.opcode("StrengthModifier").get()?
+                        let _ = gemrb.fx.resist(mut world, mut other, .Some(who))
+                        told.push(fight_events_text(mut world))
+                    }
+                    let _ = world.modify_actor(who) { mut a => a.previous = [] }
+                    v.line("$n $answer draws $drawn$told")
+                }
+                v.assert_equal("world.txt", "effect resistance in $game")?
+            }
+        }
+    }
+}
+
+/// The numbers and colors, which the vectors do not have. Read in C++ (EffectQueue.cpp:982 and 989), not run.
+test "T732 the roll against the magic resistance is told" {
+    let (feat_column, feat_bit) = feat_stat(gemrb.ie.Feat.SpellPenetration)
+    provide { std.sys.Host, std.Log.Null } {
+        provide { gemrb.res.Live(game_files("iwd2")?), Creatures.Files, Noted } {
+            let world = vector_world(1)?
+            let (who, caster) = two_people(mut world)?
+            put_stats(mut world, who, [(gemrb.ie.IE_RESISTMAGIC, 60)])
+            put_stats(mut world, caster, [(feat_column, feat_bit), (gemrb.ie.IE_FEAT_SPELL_PENETRATION, 2)])
+            let fx = LiveEffect { effect: gemrb.formats.Effect { opcode: 44, timing: 1, probability_max: 100, resistance: 1, caster_level: 7 }, caster: caster.id }
+            let seen = world.rng.clone()
+            let roll = seen.between(1, 20)?
+            assert gemrb.fx.resist(mut world, mut fx, .Some(who)) == .Some(.NotApplied)
+            let told: Vec<Message> = []
+            for event in world.take_events() { if event is .Message(message) { told.push(message.clone()) } }
+            assert told.len() == 2
+            assert told[0].text == .Reference(ieStrRef.ROLL16) && told[0].speaker == .Some(.Actor(who)) && told[0].color == world.rules.colors.get("LIGHT_GREY")
+            assert [token.value.clone() for token in told[0].tokens] == ["60", "$roll", "7", "4"]
+            assert told[1].text == .Constant(gemrb.ie.HCStrings.MagicResisted) && told[1].color == world.rules.colors.get("WHITE")
+        }
+    }
+}
+
+/// The class, or nothing in IWD2, and the kit of EffectSaves.
+priv fn kit_of_save(kit: i32) -> u32 { if kit == 0 { 0 } else if kit == 1 { 0x4000 } else { 1u32 << (kit + 4).to_u32() } }
+
+test "T733 saving throws against effects" {
+    let classes: [u32; 6] = [1, 2, 3, 4, 11, 16]
+    let sources = ["", "wmagic1", "winnate"]
+    let (feat_column, feat_bit) = feat_stat(gemrb.ie.Feat.ImprovedEvasion)
+    provide { std.sys.Host, std.Log.Null } {
+        for game in ["bg2", "how", "iwd2", "pst"] {
+            let is_iwd2 = game == "iwd2"
+            provide { gemrb.res.Live(game_files(game)?), Creatures.Files, Noted } {
+                let world = vector_world(1)?
+                let (who, caster) = two_people(mut world)?
+                put_stats(mut world, who, [(gemrb.ie.IE_EA, gemrb.ie.EA_PC)])
+                let v = gemrb.testkit.Vectors.new()
+                let inputs = gemrb.testkit.Inputs.new(7331)
+                for n in 0..500 {
+                    let rolls: [u8; 5] = [0; 5]
+                    for i in 0u64..5 { rolls[i] = inputs.pick(1, 20).to_u8() }
+                    put_rolls(mut world, who, rolls)
+                    for stat in SAVE_COLUMNS { put_stats(mut world, who, [(stat, if is_iwd2 { pick_bits(mut inputs, -2, 12) } else { pick_bits(mut inputs, 0, 20) })]) }
+                    put_stats(mut world, who, [(gemrb.ie.IE_LUCK, pick_bits(mut inputs, -2, 2))])
+                    let class = pick_of(mut inputs, classes)
+                    let kit = kit_of_save(inputs.pick(0, 9))
+                    let level = inputs.pick(0, 12).to_u32()
+                    let second = inputs.pick(0, 12).to_u32()
+                    let race = inputs.pick(1, 4).to_u32()
+                    let thief = inputs.pick(0, 3).to_u32()
+                    let monk = std.num.max(0, inputs.pick(0, 3) - 2).to_u32()
+                    let evades = inputs.pick(0, 1) != 0
+                    put_stats(mut world, who, [(gemrb.ie.IE_KIT, kit), (gemrb.ie.IE_RACE, race)])
+                    if is_iwd2 {
+                        put_stats(mut world, who, [
+                            (gemrb.ie.IE_LEVELMAGE, level), (gemrb.ie.IE_LEVELDRUID, second), (gemrb.ie.IE_LEVELTHIEF, thief), (gemrb.ie.IE_LEVELMONK, monk),
+                            (feat_column, if evades { feat_bit } else { 0 }),
+                        ])
+                    } else { put_stats(mut world, who, [(gemrb.ie.IE_CLASS, class), (gemrb.ie.IE_LEVEL, level), (gemrb.ie.IE_LEVEL2, second)]) }
+
+                    let fx = LiveEffect {}
+                    fx.caster = match inputs.pick(0, 3) { 0 => who.id, 1 => 0, _ => caster.id }
+                    let caster_class = pick_of(mut inputs, classes)
+                    let caster_kit = kit_of_save(inputs.pick(0, 9))
+                    let caster_level = inputs.pick(0, 3).to_u32()
+                    put_stats(mut world, caster, [(gemrb.ie.IE_KIT, caster_kit)])
+                    if is_iwd2 { put_stats(mut world, caster, [(gemrb.ie.IE_LEVELMAGE, caster_level)]) } else {
+                        put_stats(mut world, caster, [(gemrb.ie.IE_CLASS, caster_class), (gemrb.ie.IE_LEVEL, caster_level), (gemrb.ie.IE_LEVEL2, caster_level)])
+                    }
+
+                    fx.effect.opcode = world.rules.opcode(if inputs.pick(0, 2) != 0 { "Damage" } else { "StrengthModifier" }).get()?
+                    fx.effect.timing = 1
+                    fx.effect.probability_max = 100
+                    fx.effect.resistance = 3
+                    let school = inputs.pick(0, 9).to_u32()
+                    fx.effect.primary_type = school
+                    let saves = inputs.pick(0, 2)
+                    let kinds = inputs.pick(0, 31).to_u32()
+                    fx.effect.save_type = if saves == 0 { 1u32 << (kinds % 5) } else if saves == 1 { kinds } else { 0 }
+                    if inputs.pick(0, 7) == 0 { fx.effect.save_type |= 0x460 }
+                    fx.effect.save_bonus = pick_bits(mut inputs, -6, 6)
+                    fx.effect.parameter1 = inputs.pick(0, 31).to_u32()
+                    let damage = inputs.pick(0, 15).to_u32() << 16
+                    fx.effect.parameter2 = damage | inputs.pick(0, 4).to_u32()
+                    fx.effect.is_variable = (inputs.pick(0, 3) * 256).to_u16()
+                    fx.effect.save_for_half = inputs.pick(0, 1).to_u16()
+                    if inputs.pick(0, 1) != 0 { fx.effect.resource = resource("SPWI101") }
+                    fx.effect.source_name = resource(sources[inputs.pick(0, 2).to_u64()])
+                    fx.effect.source_type = inputs.pick(0, 2).to_u32()
+                    fx.spell_level = inputs.pick(0, 9).to_u32()
+
+                    for (one, name) in [(who, "SpellResistance"), (caster, "SpellFocus")] {
+                        let _ = world.modify_actor(one) { mut a => a.effects = EffectList {} }
+                        let kind = inputs.pick(0, 3)
+                        let bonus = pick_bits(mut inputs, -4, 4)
+                        if kind != 0 { add_named(mut world, one, name, [bonus, school + (if kind == 2 { 1 } else { 0 }), 0], kind == 3) }
+                    }
+                    let is_against = inputs.pick(0, 1) != 0
+                    let enemy = inputs.pick(0, 3).to_u32()
+                    let bonus = inputs.pick(0, 3).to_u32()
+                    if is_against { add_named(mut world, who, "ACVsCreatureType", [enemy, 4, bonus], false) }
+
+                    let answer = resist_text(gemrb.fx.resist(mut world, mut fx, .Some(who)))
+                    let used = bit(world.actor(who).get()?.core.flags & IF_USEDSAVE != 0)
+                    let amount = signed(fx.effect.parameter1)
+                    if fx.effect.save_type & 31 == 0 {
+                        // C++ halves them without a saving throw (D1145)
+                        if world.rules.opcode("Damage") == .Some(fx.effect.opcode) && fx.effect.is_variable & 0x200 != 0 { amount = amount / 2 }
+                        if is_iwd2 && evades && fx.effect.save_for_half != 0 { amount = amount / 2 }
+                    }
+                    v.line("$n $answer $amount $used${fight_events_text(mut world)}")
+                }
+                v.assert_equal("world.txt", "effect saves in $game")?
+            }
+        }
+    }
+}
+
+/// C++ shifts by 32 and more for the schools above 26, which gives the bonus of another one. In IWD2 the bonus is one of the saving throw itself.
+test "T733 a school without a specialist gives no bonus (D1151)" {
+    let wrong: Vec<str> = []
+    provide { std.sys.Host, std.Log.Null } {
+        for game in ["bg2", "iwd2"] {
+            provide { gemrb.res.Live(game_files(game)?), Creatures.Files, Noted } {
+                let world = vector_world(1)?
+                let (who, _) = two_people(mut world)?
+                put_stats(mut world, who, [
+                    (gemrb.ie.IE_CLASS, 1), (gemrb.ie.IE_LEVEL, 5), (gemrb.ie.IE_LEVELMAGE, 5), (gemrb.ie.IE_KIT, 0xFFFFFFFF), (gemrb.ie.IE_RACE, 1), (gemrb.ie.IE_EA, gemrb.ie.EA_PC),
+                    (gemrb.ie.IE_SAVEVSSPELL, if game == "iwd2" { 0 } else { 10 }), (gemrb.ie.IE_LUCK, 0),
+                ])
+                for (school, is_saved) in [(1u32, true), (26, true), (27, false), (28, false), (40, false), (0xFFFFFFFF, false), (0, false)] {
+                    // 0 is the first bit of the kits in IWD2
+                    if school == 0 && game == "iwd2" { continue }
+                    put_rolls(mut world, who, [8; 5])
+                    let fx = LiveEffect { effect: gemrb.formats.Effect { opcode: 44, timing: 1, probability_max: 100, save_type: 1, primary_type: school } }
+                    let answer = gemrb.fx.resist(mut world, mut fx, .Some(who))
+                    if answer != (if is_saved { .Some(.NotApplied) } else { .None }) { wrong.push("$game school $school: ${resist_text(answer)}") }
+                }
+            }
+        }
+    }
+    if !wrong.is_empty() { std.test.fail_msg(std.text.join(wrong, "\n")) }
+}
+
+/// C++ divides the bits of the number without its sign.
+test "T625 half of a loss is a loss (D1005)" {
+    provide { std.sys.Host, std.Log.Null } {
+        let lines = gemrb.testkit.section_lines("known_differences_world.txt", "half of a loss (D1005)")?
+        assert lines.len() == 20
+        let (feat_column, feat_bit) = feat_stat(gemrb.ie.Feat.ImprovedEvasion)
+        let differ: u64 = 0
+        // the opcode, the roll, whether the effect has the flag for half, is_variable, and the feat
+        for (i, game, opcode, roll, half, flags, evades) in [
+            (0u64, "bg2", "StrengthModifier", 20u8, 1u16, 0u16, false), (1, "bg2", "Damage", 20, 0, 0x100, false), (2, "bg2", "Damage", 1, 0, 0x200, false),
+            (3, "iwd2", "StrengthModifier", 1, 1, 0, true),
+        ] {
+            provide { gemrb.res.Live(game_files(game)?), Creatures.Files, Noted } {
+                let world = vector_world(1)?
+                let (who, _) = two_people(mut world)?
+                put_stats(mut world, who, [(gemrb.ie.IE_SAVEVSSPELL, if game == "iwd2" { 0 } else { 10 })])
+                if evades { put_stats(mut world, who, [(feat_column, feat_bit)]) }
+                put_rolls(mut world, who, [roll; 5])
+                for (n, amount, want) in [(0u64, -10i32, -5i32), (1, -5, -2), (2, -1, 0), (3, 0, 0), (4, 7, 3)] {
+                    let line = lines[5 * i + n]
+                    let fx = LiveEffect { effect: gemrb.formats.Effect {
+                        opcode: world.rules.opcode(opcode).get()?, timing: 1, probability_max: 100, save_type: 1, parameter1: to_bits(amount), save_for_half: half, is_variable: flags,
+                    } }
+                    let answer = gemrb.fx.resist(mut world, mut fx, .Some(who))
+                    let words = line.split(" = ")[0]
+                    assert words.starts_with("$game ") && words.ends_with(" $amount")
+                    let got = signed(fx.effect.parameter1)
+                    if answer.is_some() || got != want { std.test.fail_msg("$words: ${resist_text(answer)} $got, want $want") }
+                    if amount < 0 { differ += 1 }
+                    assert line.ends_with(" = goes on $want") == (amount >= 0)
+                }
+            }
+        }
+        assert differ == 12
+    }
+}
+
+/// The stats of EffectTargets with their values, in its order.
+const TARGET_SIDES: [u32; 8] = [gemrb.ie.EA_PC, 5, gemrb.ie.EA_GOODCUTOFF, 31, gemrb.ie.EA_NEUTRAL, 199, gemrb.ie.EA_EVILCUTOFF, gemrb.ie.EA_ENEMY]
+const TARGET_ALIGNMENTS: [u32; 10] = [0, 0x11, 0x12, 0x13, 0x21, 0x22, 0x23, 0x31, 0x32, 0x33]
+const SOME_RESISTANCES: [u32; 4] = [0, 99, 100, 127]
+
+priv fn target_values() -> Vec<(u32, Vec<u32>)> {
+    let values: Vec<(u32, Vec<u32>)> = [
+        (gemrb.ie.IE_EA, TARGET_SIDES.to_vec()), (gemrb.ie.IE_GENERAL, [1, 2, 3, 4]),
+        (gemrb.ie.IE_RACE, [1, 2, 3, 4, 101, 150, 152, 156, 159, 160, 161, 164, 166, 179, 184, 190, 215]),
+        (gemrb.ie.IE_CLASS, [2, 4, 4, 5, 6, 7, 9, 15]), (gemrb.ie.IE_SPECIFIC, [0, 1, 150]), (gemrb.ie.IE_SEX, [1, 2, 6]),
+        (gemrb.ie.IE_ALIGNMENT, TARGET_ALIGNMENTS.to_vec()), (gemrb.ie.IE_STATE_ID, [0, 4, 5, 16, 0x1000, 0x40000, 0x400000, 0x441014]),
+        (gemrb.ie.IE_EXTSTATE_ID, [0, 0x20000]), (gemrb.ie.IE_ANIMATION_ID, [0x6100, 0xf40b, 0xf41b, 0xe238, 0xe298, 0xe252]),
+    ]
+    for stat in [
+        gemrb.ie.IE_RESISTFIRE, gemrb.ie.IE_RESISTCOLD, gemrb.ie.IE_RESISTACID, gemrb.ie.IE_RESISTELECTRICITY, gemrb.ie.IE_RESISTPOISON, gemrb.ie.IE_MAGICDAMAGERESISTANCE,
+    ] { values.push((stat, SOME_RESISTANCES.to_vec())) }
+    values.push((gemrb.ie.IE_KIT, [0, 2, 0x4000, 7]))
+    values
+}
+
+/// STI_EVASION, STI_MORAL_ALIGNMENT, STI_SUMMONED_NUM, STI_AREATYPE, STI_TWO_ROWS and STI_NOT_TWO_ROWS of EffectQueue.h
+const EVASION_ROW: u16 = 0x109
+const ALIGNMENT_ROW: u16 = 0x105
+const SUMMONS_ROW: u16 = 0x115
+const AREA_ROW: u16 = 0x106
+const TWO_ROWS: u16 = 0x103
+const NOT_TWO_ROWS: u16 = 0x104
+
+test "T734 the rows of splprot.2da" {
+    let states: [u32; 8] = [1, 5, 38, 46, 47, 101, 102, 116]
+    let values = target_values()
+    provide { std.sys.Host, std.Log.Null } {
+        for game in ["bg2", "iwd", "iwd2"] {
+            provide { gemrb.res.Live(game_files(game)?), Creatures.Files, Noted } {
+                let world = vector_world(1)?
+                let (who, other) = two_people(mut world)?
+                let area = world.game.current.get()?
+                let place = world.find_area(area).get()?
+                let door = first_door(world)
+                let crowd = [put_creature(mut world, area, .Protagon, at(700 + 40 * i, 900))? for i in 0i32..3]
+                let _ = fight_events_text(mut world)
+                // the relations that the table does not have. 12 and 13 do not exist
+                assert world.rules.spell_protections.len() >= 177
+                for relation in 0i32..14 { world.rules.spell_protections.push(gemrb.formats.SpellProtection { stat: gemrb.ie.IE_STATE_ID.to_u16(), value: 0xFFFFFFFF, relation }) }
+                let v = gemrb.testkit.Vectors.new(std.u64.MAX)
+                let inputs = gemrb.testkit.Inputs.new(7341)
+                for n in 0..60 {
+                    for (stat, choices) in values { put_stats(mut world, who, [(stat, pick_of(mut inputs, choices))]) }
+                    for stat in [gemrb.ie.IE_STR, gemrb.ie.IE_DEX, gemrb.ie.IE_CON, gemrb.ie.IE_INT, gemrb.ie.IE_WIS, gemrb.ie.IE_CHR] {
+                        put_stats(mut world, who, [(stat, inputs.pick(1, 25).to_u32())])
+                    }
+                    let hit_points = inputs.pick(1, 20).to_u32()
+                    put_stats(mut world, who, [(gemrb.ie.IE_HITPOINTS, hit_points), (gemrb.ie.IE_SUBRACE, inputs.pick(0, 2).to_u32())])
+                    let _ = world.modify_actor(who) { mut a =>
+                        a.spell_states = Vec.filled(8, 0)
+                        for state in states { if inputs.pick(0, 1) != 0 { a.spell_states[(state / 32).to_u64()] |= 1u32 << (state % 32) } }
+                    }
+                    let thief = inputs.pick(5, 9).to_u32()
+                    let monk = inputs.pick(0, 1).to_u32()
+                    put_stats(mut world, who, if game == "iwd2" { [(gemrb.ie.IE_LEVELTHIEF, thief), (gemrb.ie.IE_LEVELMONK, monk)] } else {
+                        [(gemrb.ie.IE_LEVEL, thief), (gemrb.ie.IE_LEVEL2, thief)]
+                    })
+                    let rolls: [u8; 5] = [0; 5]
+                    for i in 0u64..5 { rolls[i] = inputs.pick(1, 20).to_u8() }
+                    put_rolls(mut world, who, rolls)
+                    for stat in SAVE_COLUMNS { put_stats(mut world, who, [(stat, inputs.pick(0, 20).to_u32())]) }
+                    let size = inputs.pick(1, 5)
+                    let _ = world.modify_actor(who) { mut a => a.motion.circle_size = size }
+                    let owner: Option<ScriptableRef> = match inputs.pick(0, 3) { 0 => .None, 1 => .Some(.Actor(who)), 2 => .Some(door), _ => .Some(.Actor(other)) }
+                    let side = pick_of(mut inputs, TARGET_SIDES)
+                    put_stats(mut world, other, [(gemrb.ie.IE_EA, side), (gemrb.ie.IE_ALIGNMENT, pick_of(mut inputs, TARGET_ALIGNMENTS))])
+                    for one in crowd {
+                        put_stats(mut world, one, [(gemrb.ie.IE_SEX, if inputs.pick(0, 1) != 0 { gemrb.ie.SEX_SUMMON } else { 1 })])
+                        let is_dead = inputs.pick(0, 1) != 0
+                        let _ = world.modify_actor(one) { mut a => if is_dead { a.core.flags |= IF_REALLYDIED } else { a.core.flags &= ~IF_REALLYDIED } }
+                    }
+                    world.game.time = inputs.pick(0, 215999).to_u32()
+                    world.areas[place].kind = inputs.pick(0, 127).to_u16()
+                    world.game.core.locals.insert(variable("CHAPTER"), inputs.pick(0, 5).to_u32())
+                    let is_small = inputs.pick(0, 1) != 0
+                    let small = inputs.pick(0, 8).to_u32()
+                    let given = pick_of(mut inputs, [16, 38, 46, 101, 116, 150, 255, 0x1000, 0x40000, 0x20001])
+                    let value = if is_small { small } else { given }
+                    let line = "$n "
+                    for row in 0..world.rules.spell_protections.len() {
+                        let stat = world.rules.spell_protections[row].stat
+                        let has_person = owner is .Some(.Actor(_))
+                        // D1014 and D1019
+                        if (game == "iwd2" && stat == EVASION_ROW) || (stat == ALIGNMENT_ROW && !has_person) { line.push("x") } else {
+                            line.push("${bit(gemrb.fx.is_targeted(mut world, owner, who, value, row.to_u32(), LiveEffect {}))}")
+                        }
+                    }
+                    v.line("$line${fight_events_text(mut world)}")
+                }
+                v.assert_equal("world.txt", "effect targets in $game")?
+                assert !gemrb.fx.is_targeted(mut world, .None, who, 0, world.rules.spell_protections.len().to_u32(), LiveEffect {})
+            }
+        }
+    }
+}
+
+/// The comment of C++ speaks of reflexes, but it asks for the will.
+test "T625 evasion needs reflexes (D1014)" {
+    provide { std.sys.Host, std.Log.Null } {
+        let lines = gemrb.testkit.section_lines("known_differences_world.txt", "evasion against reflex (D1014)")?
+        assert lines.len() == 16
+        provide { gemrb.res.Live(game_files("iwd2")?), Creatures.Files, Noted } {
+            let world = vector_world(1)?
+            let (who, _) = two_people(mut world)?
+            put_stats(mut world, who, [(gemrb.ie.IE_EA, gemrb.ie.EA_PC)])
+            put_rolls(mut world, who, [10; 5])
+            assert world.rules.spell_protections.len() >= 177
+            let row = world.rules.spell_protections.find_index({ one => one.stat == EVASION_ROW }).get()?.to_u32()
+            let differ: u64 = 0
+            for line in lines {
+                let parts = line.split(" ")
+                let numbers = [if parts[i].starts_with("-") { to_bits(0 - number_at(parts[i][1..], 10).to_i32()) } else { number_at(parts[i], 10) } for i in 0u64..4]
+                let (thief, monk, will, reflexes) = (numbers[0], numbers[1], numbers[2], numbers[3])
+                put_stats(mut world, who, [
+                    (gemrb.ie.IE_LEVELTHIEF, thief), (gemrb.ie.IE_LEVELMONK, monk), (gemrb.ie.IE_SAVEWILL, will), (gemrb.ie.IE_SAVEREFLEX, reflexes),
+                ])
+                let can_evade = thief > 1 || monk > 0
+                // the rule of C++
+                assert parts[5] == "${bit(can_evade && signed(will) > 0)}"
+                let got = gemrb.fx.is_targeted(mut world, .None, who, 0, row, LiveEffect {})
+                if got != (can_evade && signed(reflexes) > 0) { std.test.fail_msg("$line: got ${bit(got)}") }
+                if parts[5] != "${bit(got)}" { differ += 1 }
+            }
+            assert differ == 4
+        }
+    }
+}
+
+/// C++ compares the whole alignment of nobody with a part of the one of the target, so nobody has the same.
+test "T625 without an owner the target of a neutral alignment has the same (D1019)" {
+    provide { std.sys.Host, std.Log.Null } {
+        let lines = gemrb.testkit.section_lines("known_differences_world.txt", "alignment without an owner (D1019)")?
+        assert lines.len() == TARGET_ALIGNMENTS.len()
+        provide { gemrb.res.Live(game_files("bg2")?), Creatures.Files, Noted } {
+            let world = vector_world(1)?
+            let (who, _) = two_people(mut world)?
+            let door = first_door(world)
+            assert world.rules.spell_protections.len() >= 177
+            let row = world.rules.spell_protections.find_index({ one => one.stat == ALIGNMENT_ROW }).get()?.to_u32()
+            for i in 0..lines.len() {
+                let line = lines[i]
+                let alignment = TARGET_ALIGNMENTS[i]
+                assert line == "$alignment = 01"
+                put_stats(mut world, who, [(gemrb.ie.IE_ALIGNMENT, alignment)])
+                let is_same = alignment & 3 == 2
+                for owner in [Option<ScriptableRef>.None, .Some(door)] {
+                    for (at, want) in [(row, is_same), (row + 1, !is_same)] {
+                        if gemrb.fx.is_targeted(mut world, owner, who, 0, at, LiveEffect {}) != want { std.test.fail_msg("$line: row $at is ${bit(!want)}") }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// C++ uses a null pointer, reads outside of the stats, or never ends.
+test "T625 rows that end C++ (D1016)" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { gemrb.res.Live(game_files("bg2")?), Creatures.Files, Noted } {
+            let world = vector_world(1)?
+            let (who, _) = two_people(mut world)?
+            world.rules.spell_protections = [
+                gemrb.formats.SpellProtection { stat: SUMMONS_ROW, value: 0, relation: gemrb.ie.DiffMode.GREATER_OR_EQUALS },
+                gemrb.formats.SpellProtection { stat: AREA_ROW, value: 0, relation: gemrb.ie.DiffMode.GREATER_OR_EQUALS },
+                gemrb.formats.SpellProtection { stat: 256 - 1, value: 0, relation: gemrb.ie.DiffMode.GREATER_OR_EQUALS },
+                gemrb.formats.SpellProtection { stat: 2000, value: 0, relation: gemrb.ie.DiffMode.LESS_OR_EQUALS },
+                gemrb.formats.SpellProtection { stat: TWO_ROWS, value: 4, relation: 4 },
+                gemrb.formats.SpellProtection { stat: TWO_ROWS, value: 6, relation: 6 },
+                gemrb.formats.SpellProtection { stat: TWO_ROWS, value: 5, relation: 5 },
+                gemrb.formats.SpellProtection { stat: NOT_TWO_ROWS, value: 7, relation: 7 },
+                gemrb.formats.SpellProtection { stat: TWO_ROWS, value: 4, relation: 0 },
+                gemrb.formats.SpellProtection { stat: NOT_TWO_ROWS, value: 3, relation: 3 },
+                gemrb.formats.SpellProtection { stat: NOT_TWO_ROWS, value: 0, relation: 1 },
+            ]
+            // with an area the first two fit, and a row that fits is found beside one that names itself
+            // a row that negates one that fits nobody fits everybody. 7 negates itself: no after 8 steps, and an even number of them negates.
+            for (row, want) in [(0u32, true), (1, true), (2, true), (3, false), (4, false), (5, false), (6, false), (7, false), (8, true), (9, true), (10, false)] {
+                if gemrb.fx.is_targeted(mut world, .None, who, 0, row, LiveEffect {}) != want { std.test.fail_msg("row $row is ${bit(!want)}") }
+            }
+            world.move_actor(who, .None)?
+            for (row, want) in [(0u32, false), (1, false), (10, true)] { assert gemrb.fx.is_targeted(mut world, .None, who, 0, row, LiveEffect {}) == want }
+        }
+    }
+}
+
+/// C++ halves the damage of effects that nobody can save against.
+test "T745 only a failed saving throw halves (D1145)" {
+    let (feat_column, feat_bit) = feat_stat(gemrb.ie.Feat.ImprovedEvasion)
+    provide { std.sys.Host, std.Log.Null } {
+        let lines = gemrb.testkit.section_lines("known_differences_world.txt", "half without a saving throw (D1145)")?
+        assert lines.len() == 12
+        for (i, game, title, opcode, half, flags, halved) in [
+            (0u64, "bg2", "damage", "Damage", 0u16, 0x200u16, 5i32), (1, "iwd2", "evasion", "StrengthModifier", 1, 0, 5), (2, "iwd2", "both", "Damage", 1, 0x200, 2),
+        ] {
+            provide { gemrb.res.Live(game_files(game)?), Creatures.Files, Noted } {
+                let world = vector_world(1)?
+                let (who, _) = two_people(mut world)?
+                put_stats(mut world, who, [(gemrb.ie.IE_SAVEVSSPELL, if game == "iwd2" { 0 } else { 10 })])
+                if game == "iwd2" { put_stats(mut world, who, [(feat_column, feat_bit)]) }
+                put_rolls(mut world, who, [1; 5])
+                for (n, kinds) in [(0u64, 0u32), (1, 0x460), (2, 1), (3, 0x461)] {
+                    // C++ makes no difference between them
+                    assert lines[4 * i + n] == "$game $title $kinds = goes on $halved"
+                    let fx = LiveEffect { effect: gemrb.formats.Effect {
+                        opcode: world.rules.opcode(opcode).get()?, timing: 1, probability_max: 100, save_type: kinds, parameter1: 10, save_for_half: half, is_variable: flags,
+                    } }
+                    let answer = gemrb.fx.resist(mut world, mut fx, .Some(who))
+                    let want = if kinds & 1 == 0 { 10 } else { halved }
+                    if answer.is_some() || signed(fx.effect.parameter1) != want {
+                        std.test.fail_msg("$game $title $kinds: ${resist_text(answer)} ${signed(fx.effect.parameter1)}, want $want")
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// C++ tells that the magic was resisted, and then lets the sequencer work.
+test "T747 a sequencer that cannot be resisted says nothing (D1147)" {
+    provide { std.sys.Host, std.Log.Null } {
+        let lines = gemrb.testkit.section_lines("known_differences_world.txt", "a sequencer that is resisted (D1147)")?
+        assert lines.len() == 8
+        provide { gemrb.res.Live(game_files("bg2")?), Creatures.Files, Noted } {
+            let world = vector_world(1)?
+            let (who, _) = two_people(mut world)?
+            for (i, name) in [(0u64, "Sequencer:Activate"), (4, "StrengthModifier")] {
+                for (n, resistance) in [(0u64, 0u32), (1, 50), (2, 51), (3, 100)] {
+                    put_stats(mut world, who, [(gemrb.ie.IE_RESISTMAGIC, resistance)])
+                    let fx = LiveEffect {
+                        effect: gemrb.formats.Effect { opcode: world.rules.opcode(name).get()?, timing: 1, probability_max: 100, resistance: 1 }, random_value: 50,
+                    }
+                    let before = world.rng.clone()
+                    let answer = resist_text(gemrb.fx.resist(mut world, mut fx, .Some(who)))
+                    let got = "$name $resistance = $answer draws ${draws(mut before, world.rng)}${fight_events_text(mut world)}"
+                    let line = lines[i + n]
+                    let is_wrong = i == 0 && resistance > 50
+                    assert line.contains(" | ") == (resistance > 50)
+                    let want = if is_wrong { line.split(" | ")[0].clone() } else { line.clone() }
+                    if got != want { std.test.fail_msg("got $got, want $want") }
+                }
+            }
+        }
+    }
+}

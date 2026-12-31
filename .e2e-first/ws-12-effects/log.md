@@ -1,0 +1,44 @@
+2026-12-31 14:01 UTC stage 1: branch TomaszCi/ws-12-stg-1 from origin/blood-migration, C++ build started, probe of the pattern started. The user switched to mode auto: no stop after the plan, the recommended option in doubt
+2026-12-31 14:10 UTC stage 1: C++ build done, the oracle runs on the untouched state
+2026-12-31 14:26 UTC stage 1: oracle passed on the untouched state. The probe and three surveys are done (probe-report.md, survey-*.md), the pattern works. The planner starts
+2026-12-31 14:44 UTC stage 1: plan written (4 slices, R329 to R338, T726 to T744, D1004 to D1017), checked by the orchestrator against C++, approved by mode auto. Slice 1, vectors and tests start
+2026-12-31 15:16 UTC stage 1: slice 1 vectors and tests done in 31 min: 18 of 19 new tests fail on an assertion, D1018 is new and was checked by the orchestrator. The implementation of slice 1 starts, and beside it the test coder of slice 2 in ../ws-12-next
+2026-12-31 15:26 UTC stage 1: slice 1 implemented in 10 min, 1292 tests of world and formats pass without --guard. The guarded run starts in a clone
+2026-12-31 15:39 UTC stage 1: the guarded run of slice 1 passed, pushed
+2026-12-31 16:00 UTC stage 1: slice 2 vectors and tests done in 44 min (13 of them waiting for the lock), beside slice 1. D1019 is new and was checked by the orchestrator. Merged into the branch of the stage
+2026-12-31 16:01 UTC stage 1: the merge of the -next branch had one conflict, two ticks next to each other in tasks.md. By stage.md the rest of the stage goes on in one checkout. The second checkout saved about 25 min. The implementation of slice 2 starts
+2026-12-31 16:10 UTC stage 1: slice 2 implemented in 9 min, 1302 tests of world, fx and formats pass without --guard. The guarded run starts in a clone, the test coder of slice 3 reads and writes beside it
+2026-12-31 16:21 UTC stage 1: the user decided the unsure results 7, 8, 13, 14 and 17 of the queue: 8, 13 and 17 are corrected (D1145 to D1147), their tests join slice 3
+2026-12-31 16:25 UTC stage 1: the user decided that number 5 stays as in C++, so D1148 was dropped before any code. The guarded run of slice 2 passed with 1680 tests, pushed
+2026-12-31 16:42 UTC stage 1: slice 3 vectors and tests done in 31 min with D1145 to D1147, three compilations. D1148 is new (an effect without a name ends C++ when resisted). The implementation of slice 3 starts
+2026-12-31 16:51 UTC stage 1: slice 3 implemented in 9 min with D1145 to D1147, 1317 tests of world, fx and formats pass without --guard. The orchestrator compared the queue with C++. One lint warning in effects_tests.blood:607 goes to the test coder of slice 4. The guarded run starts
+2026-12-31 16:58 UTC stage 1: review round 1 has read slices 1 to 3 beside the test coder of slice 4: 11 findings, 1 medium and 10 low, no difference from C++ that the three opcodes can show. 30 wrong versions are written, not run. Finding 1 goes into T743, the others wait until slice 4 is done
+2026-12-31 17:04 UTC stage 1: the guarded run of slice 3 passed, pushed
+2026-12-31 17:37 UTC stage 1: slice 4 vectors and tests done in 45 min, one compilation: 8 new tests fail on assertions. D1149 is new, unsure results 23 to 27 are listed. The sections of the stage stood in another order than the generator writes them; they are moved to their place, and no line of blood-migration changes. The implementation of slice 4 starts
+2026-12-31 17:39 UTC stage 1: the user decided that the unsure results 23 to 27 stay as in C++
+2026-12-31 17:48 UTC stage 1: slice 4 implemented in 11 min, 1325 tests of world, fx and formats pass without --guard. The orchestrator compared it with C++. The guarded run starts, the review of slice 4 reads beside it, then the wrong versions run
+2026-12-31 18:01 UTC stage 1: the guarded run of slice 4 passed, pushed. The wrong versions of round 1 run
+2026-12-31 18:12 UTC stage 1: review round 1: 19 findings, 1 medium and 18 low, 40 wrong versions in 10 min, 33 caught, 7 survived (q10, s3, s4, s5, s7, s8, s10), all missing tests. D1150 and D1151 are new. Tests for the corrections start
+2026-12-31 18:41 UTC stage 1: tests for the corrections of round 1 done in 29 min: 6 fail on assertions, all six survivors are caught. D1152 is new (the 15 for specialists has the wrong sign when a spell is learned), checked by the orchestrator, its test is written now
+2026-12-31 19:07 UTC stage 1: the tests for D1152 are done. 8 tests fail on assertions until the corrections: T733, T735, T737, T739, T743 and three of T696. The implementation of the corrections starts
+2026-12-31 19:15 UTC stage 1: the corrections of round 1 are done in 8 min, 1339 tests of world, fx and formats pass without --guard. The orchestrator compared them with C++; one gap goes to stage 2 (a handler that gives its effect a new timing). The guarded run, the C++ oracle and the survivors run
+2026-12-31 19:32 UTC stage 1: review round 2: 9 low findings, no high one, 15 wrong versions in 5 min, 13 caught, 2 survived (u11, u15, missing tests). All go to the open points and task 2.1.14. The six survivors of round 1 are caught, the oracle passed on everything
+2026-12-31 19:43 UTC stage 1: the guarded run of the corrections passed, pushed. The gate runs
+2026-12-31 20:09 UTC stage 1: the gate passed: C++ build, `blood/check.sh full` (1717 tests with --guard, 9 slow ones, the oracle, 8 of 8 C++ tests, host_e2e). Stage 1 is done
+
+## Times of stage 1
+
+From 14:01 to 20:09 UTC, 6 h 8 min. Rounded from the lines above. Some parts ran beside each other, so the parts add up to more.
+
+| Phase | Tests and vectors | Code | Guarded run |
+|---|---|---|---|
+| C++ build, oracle, probe, surveys | | 25 min | |
+| plan | | 18 min | |
+| slice 1 list | 31 | 10 | 13 |
+| slice 2 resistances | 44, beside slice 1 | 9 | 15 |
+| slice 3 queue | 31 | 9 | 13 |
+| slice 4 services | 45 | 11 | 13 |
+| corrections of round 1 | 55, with D1152 | 8 | 13, after the oracle (9) |
+| gate | | | 25 |
+
+Wrong versions: 40 in 10 min, 6 again in 2 min, 15 in 5 min.

@@ -1,0 +1,82 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace gemrb.world
+
+/// The name of the variant in small letters, or "-".
+priv fn opcode_text(opcode: Opcode) -> str {
+    let parts = "$opcode".split(".")
+    if opcode == .None { "-" } else { parts[parts.len() - 1].lower() }
+}
+
+/// In small letters and without signs.
+priv fn plain_name(name: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for byte in std.bytes.of_str(name.lower()) { if (byte >= 'a' && byte <= 'z') || (byte >= '0' && byte <= '9') { out.push_byte(byte) } }
+    out.to_str() ?? "?"
+}
+
+test "T726 names, flags and texts of the opcodes" {
+    provide { std.sys.Host, std.Log.Null } {
+        for game in ["bg1", "bg2", "bg2ee", "bgee", "how", "iwd", "iwd2", "pst"] {
+            provide { gemrb.res.Live(game_files(game)?) } {
+                let tables = gemrb.formats.Tables.new()
+                let rules = Rules.load(mut tables)
+                let v = gemrb.testkit.Vectors.new()
+                for number in 0u32..512 {
+                    let one = rules.effect(number)
+                    v.line("$number ${opcode_text(one.opcode)} ${one.flags} ${one.text}")
+                }
+                v.assert_equal("world.txt", "effect names in $game")?
+            }
+        }
+    }
+}
+
+/// The names that no game has are not in the vectors, so the sources of C++ are read: EffectDesc("Name", function, flags, -1).
+test "T726 all names that C++ registers" {
+    provide { std.sys.Host } {
+        let flags: [(str, u8); 8] = [
+            ("EFFECT_NORMAL", 0), ("EFFECT_DICED", 1), ("EFFECT_NO_LEVEL_CHECK", 2), ("EFFECT_NO_ACTOR", 4), ("EFFECT_REINIT_ON_LOAD", 8), ("EFFECT_PRESET_TARGET", 16),
+            ("EFFECT_SPECIAL_UNDO", 32), ("EFFECT_TAMING", 64),
+        ]
+        let count: u64 = 0
+        for plugin in ["FXOpcodes", "IWDOpcodes", "PSTOpcodes"] {
+            for line in std.sys.Fs.read_text("gemrb/plugins/$plugin/$plugin.cpp")?.lines() {
+                if !line.trim().starts_with("EffectDesc(\"") { continue }
+                let name = line.split("\"")[1].lower()
+                let want: u8 = 0
+                for word in line.split(",")[2].split("|") {
+                    if word.trim() == "0" { continue }
+                    want |= flags[flags.find_index({ flag => flag.0 == word.trim() }).get()?].1
+                }
+                count += 1
+                let .Some(i) = OPCODE_NAMES.find_index({ row => row.0 == name }) else {
+                    std.test.fail_msg("no $name")
+                    return
+                }
+                let (_, opcode, got) = OPCODE_NAMES[i]
+                if opcode_text(opcode) != plain_name(name) || got != want { std.test.fail_msg("$name is ${opcode_text(opcode)} with $got, C++ has $want") }
+            }
+        }
+        assert count == 513 && OPCODE_NAMES.len() == count
+    }
+}
+
+/// C++ reads outside of its list for them.
+test "T625 numbers that no opcode has (D1016)" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { gemrb.res.Live(game_files("bg2")?) } {
+            let tables = gemrb.formats.Tables.new()
+            let rules = Rules.load(mut tables)
+            assert rules.effect(12).opcode != .None
+            for number in [512u32, 513, 0x10000, 0xFFFFFFFF] {
+                let one = rules.effect(number)
+                assert one.opcode == .None && one.flags == 0 && one.text == 0xFFFFFFFF
+            }
+        }
+    }
+    // a game without the file
+    assert Rules.new().effect(12).opcode == .None
+}

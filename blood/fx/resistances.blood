@@ -1,0 +1,192 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+/// What keeps an effect from a target: its chance, the level, immunities, magic resistance and saving throws.
+namespace gemrb.fx
+
+// EFFECT_*, the flags of EffectRules
+const DICED: u8 = 1
+const NO_LEVEL_CHECK: u8 = 2
+const NO_ACTOR: u8 = 4
+const SPECIAL_UNDO: u8 = 32
+
+/// FX_TARGET_SELF
+const TARGET_SELF: u32 = 1
+
+/// FX_CAN_RESIST_CAN_DISPEL
+const CAN_RESIST: u32 = 1
+
+/// FX_NO_RESIST_CAN_DISPEL
+const CANNOT_RESIST: u32 = 3
+
+/// The bits of save_type that ask for a saving throw.
+const SAVE_KINDS: u32 = 0x1f
+
+/// The source_type of an effect from a spell.
+const SPELL_SOURCE: u32 = 2
+
+// DamageFlags, in is_variable of a damage effect
+const SAVE_FOR_HALF: u16 = 0x100
+const FAIL_FOR_HALF: u16 = 0x200
+
+/// FX_*: what a handler says about its effect.
+@derive(Copy, Eq, Show)
+pub enum Result { Aborted, Applied, Permanent, NotApplied, Inserted }
+
+/// A lowest chance of 100 means that the highest one is the number of a stat of the owner (EffectQueue.cpp:1150).
+pub fn owner_chance(world: gemrb.world.World, mut fx: gemrb.world.LiveEffect, owner: Option<gemrb.world.ScriptableRef>) {
+    if fx.effect.probability_min != 100 { return }
+    let .Some(.Actor(id)) = owner else { return }
+    let .Some(actor) = world.actor(id) else { return }
+    let stat = fx.effect.probability_max.to_u32()
+    fx.effect.probability_min = 0
+    fx.effect.probability_max = if stat < 256 { (gemrb.world.to_bits(actor.safe_stat(stat)) & 0xffff).to_u16() } else { 0 }
+}
+
+/// CheckResistances. None: the effect goes on.
+pub fn resist(mut world: gemrb.world.World, mut fx: gemrb.world.LiveEffect, target: Option<gemrb.world.ActorId>) -> Option<Result> needs {
+    std.Log, gemrb.res.Resources
+} {
+    if fx.random_value < fx.effect.probability_min.to_u32() || fx.random_value > fx.effect.probability_max.to_u32() { return .Some(.NotApplied) }
+    if is_out_of_level(mut world, mut fx, target) { return .Some(.NotApplied) }
+    let .Some(id) = target else { return .None }
+    let .Some(actor) = world.actor(id) else { return .None }
+
+    let is_pst = world.rules.has(gemrb.ie.GFFlags.PST_STATE_FLAGS)
+    if is_pst && gemrb.world.to_bits(actor.safe_stat(gemrb.ie.IE_STATE_ID)) & gemrb.ie.STATE_ANTIMAGIC != 0 { return .None }
+    if actor.has_spell_state(gemrb.ie.SS_ANTIMAGIC) { return .None }
+
+    if opcode_immunity(world, fx, id) is .Some(immune) { return .Some(immune) }
+    // the sequencers of BG2 can be resisted by mistake. The roll is made all the same, but not the text (D1147)
+    if fx.effect.resistance == CAN_RESIST && resists_magic(mut world, fx, id) && world.rules.opcode("Sequencer:Activate") != .Some(fx.effect.opcode) {
+        tell(mut world, id, gemrb.ie.HCStrings.MagicResisted, [])
+        return .Some(.NotApplied)
+    }
+    if saves(mut world, mut fx, id) { .Some(.NotApplied) } else { .None }
+}
+
+/// CheckLevel. Also rolls the dice of the effects that have some.
+@overflow(wrap)
+priv fn is_out_of_level(mut world: gemrb.world.World, mut fx: gemrb.world.LiveEffect, target: Option<gemrb.world.ActorId>) -> bool {
+    let flags = world.rules.effect(fx.effect.opcode).flags
+    if flags & DICED != 0 {
+        if fx.effect.is_variable != 0 { fx.effect.dice_thrown += fx.effect.caster_level }
+        let rolled = world.roll(gemrb.world.signed_of(fx.effect.dice_thrown), gemrb.world.signed_of(fx.effect.dice_sides))
+        fx.effect.parameter1 = gemrb.world.to_bits(gemrb.world.signed_of(fx.effect.parameter1) + rolled)
+        let is_for_half = if world.rules.has(gemrb.ie.GFFlags.SAVE_FOR_HALF) {
+            let name = fx.effect.resource.to_bytes()
+            !name.is_empty() && gemrb.strings.ResRef.from_bytes(name[..std.num.min(name.len(), 3)]) != gemrb.strings.ResRef.new("NEG")
+        } else { fx.effect.parameter2 & 3 == 3 }
+        if is_for_half { fx.effect.save_for_half = 1 }
+        return false
+    }
+    if flags & (NO_LEVEL_CHECK | NO_ACTOR) != 0 || fx.effect.target == TARGET_SELF { return false }
+    let .Some(id) = target else { return false }
+    let .Some(actor) = world.actor(id) else { return false }
+    let level = gemrb.world.signed_of(world.xp_level(actor, true))
+    let (lowest, highest) = (gemrb.world.signed_of(fx.effect.min_level), gemrb.world.signed_of(fx.effect.max_level))
+    (lowest > 0 && level < lowest) || (highest > 0 && level > highest)
+}
+
+/// CheckOpcodeImmunity
+priv fn opcode_immunity(world: gemrb.world.World, fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId) -> Option<Result> {
+    let .Some(actor) = world.actor(target) else { return .None }
+    // the second one stops the whole spell
+    for (name, result) in [("Protection:Opcode", Result.NotApplied), ("Protection:Opcode2", Result.Aborted)] {
+        if world.rules.opcode(name) is .Some(opcode) && actor.effects.find_parameter2(opcode, fx.effect.opcode).is_some() { return .Some(result) }
+    }
+    .None
+}
+
+/// CheckMagicResistance
+@overflow(wrap)
+priv fn resists_magic(mut world: gemrb.world.World, fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId) -> bool {
+    if fx.caster == target.id && world.rules.has(gemrb.ie.GFFlags.SELECTIVE_MAGIC_RES) { return false }
+    if gemrb.world.is_equipped(fx.effect) { return false }
+    let .Some(actor) = world.actor(target) else { return false }
+    let resistance = gemrb.world.signed_of(actor.stat(gemrb.ie.IE_RESISTMAGIC))
+    if world.rules.has(gemrb.ie.GFFlags.ENHANCED_EFFECTS) {
+        let roll = world.roll(1, 20)
+        let level = gemrb.world.signed_of(fx.effect.caster_level)
+        let feats = if world.actor(gemrb.world.ActorId { id: fx.caster }) is .Some(caster) { world.feat_level(caster, gemrb.ie.Feat.SpellPenetration.to_u32()) } else { 0 }
+        let penetration = 2 * feats
+        world.tell_roll(target, ieStrRef.ROLL16, [resistance, roll, level, penetration])
+        level + roll + penetration < resistance
+    } else { gemrb.world.signed_of(fx.random_value) < resistance }
+}
+
+/// CheckSaves: true if the effect does not work at all. Else its first parameter can be halved.
+@overflow(wrap)
+priv fn saves(mut world: gemrb.world.World, mut fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId) -> bool needs { std.Log, gemrb.res.Resources } {
+    let .Some(actor) = world.actor(target) else { return false }
+    let is_iwd2 = world.rules.has(gemrb.ie.GFFlags.ENHANCED_EFFECTS)
+    let school = fx.effect.primary_type
+    let own_bonus = gemrb.world.signed_of(fx.effect.save_bonus)
+    let has_specialists = !is_iwd2 && !world.rules.has(gemrb.ie.GFFlags.PST_STATE_FLAGS) && school != 0
+
+    let bonus = own_bonus + school_bonus(world, actor, "SpellResistance", school)
+    let caster_id = gemrb.world.ActorId { id: fx.caster }
+    if world.actor(caster_id) is .Some(caster) {
+        bonus += world.bonus_against(target, "ACVsCreatureType", caster_id) - school_bonus(world, caster, "SpellFocus", school)
+        if has_specialists { bonus -= world.specialist_bonus(caster, school) }
+    }
+    if has_specialists { bonus += world.specialist_bonus(actor, school) }
+
+    let is_damage = world.rules.opcode("Damage") == .Some(fx.effect.opcode)
+    let elements = (gemrb.ie.DAMAGE_ELECTRICITY | gemrb.ie.DAMAGE_FIRE) << 16
+    if world.rules.has(gemrb.ie.GFFlags.IWD_REST_SPAWNS) && is_damage && fx.effect.parameter2 & elements != 0 && world.class_level(actor, gemrb.world.IS_DRUID) != 0 {
+        bonus += 2
+    }
+    let can_evade = is_iwd2 && (world.class_level(actor, gemrb.world.IS_THIEF) > 1 || world.class_level(actor, gemrb.world.IS_MONK) != 0)
+    let evades_better = is_iwd2 && actor.has_feat(gemrb.ie.Feat.ImprovedEvasion.to_u32())
+
+    // IWD2 adds the bonus of the effect itself
+    let modifier = if is_iwd2 { bonus - own_bonus } else { bonus }
+    let is_saved = false
+    for kind in 0u64..5 {
+        if fx.effect.save_type & (1u32 << kind.to_u32()) == 0 { continue }
+        is_saved = world.saving_throw(target, kind, modifier, .Some(fx.clone()))
+        if is_saved { break }
+    }
+
+    if is_saved {
+        if fx.effect.save_for_half == 0 && !(is_damage && fx.effect.is_variable & SAVE_FOR_HALF != 0) { return true }
+        if !can_evade {
+            halve(mut fx)
+            return false
+        }
+        fx.effect.parameter1 = 0
+        tell_evasion(mut world, target, fx)
+        return true
+    }
+    // only a saving throw that failed halves (D1145)
+    if fx.effect.save_type & SAVE_KINDS == 0 { return false }
+    if is_damage && fx.effect.is_variable & FAIL_FOR_HALF != 0 { halve(mut fx) }
+    if evades_better && fx.effect.save_for_half != 0 { halve(mut fx) }
+    false
+}
+
+/// With the sign, unlike C++ (D1005).
+priv fn halve(mut fx: gemrb.world.LiveEffect) { fx.effect.parameter1 = gemrb.world.to_bits(gemrb.world.signed_of(fx.effect.parameter1) / 2) }
+
+/// BonusForParam2
+priv fn school_bonus(world: gemrb.world.World, actor: gemrb.world.Actor, name: str, school: u32) -> i32 {
+    if world.rules.opcode(name) is .Some(opcode) { actor.effects.bonus_for_parameter2(opcode, school) } else { 0 }
+}
+
+priv fn tell_evasion(mut world: gemrb.world.World, target: gemrb.world.ActorId, fx: gemrb.world.LiveEffect) needs { std.Log, gemrb.res.Resources } {
+    if fx.effect.source_type == SPELL_SOURCE {
+        let name: Option<u32> = if world.spell(fx.effect.source_name) is .Some(spell) { .Some(spell.data.name) } else { .None }
+        if name is .Some(text) {
+            tell(mut world, target, gemrb.ie.HCStrings.Evaded1, [gemrb.world.Token { name: "RESOURCE", value: "$text" }])
+            return
+        }
+    }
+    tell(mut world, target, gemrb.ie.HCStrings.Evaded2, [])
+}
+
+/// DisplayConstantStringName in white
+priv fn tell(mut world: gemrb.world.World, who: gemrb.world.ActorId, text: u32, move tokens: Vec<gemrb.world.Token>) {
+    world.report(.Message(gemrb.world.Message { text: .Constant(text), color: world.rules.colors.get("WHITE"), speaker: .Some(.Actor(who)), tokens }))
+}

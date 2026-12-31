@@ -1,0 +1,326 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+/// When an effect works, and whom it reaches.
+namespace gemrb.fx
+
+// FX_DURATION_*
+const LIMITED: u16 = 0
+const PERMANENT: u16 = 1
+const DELAYED_LIMITED: u16 = 3
+const LIMITED_IN_TICKS: u16 = 10
+
+/// EFFECT_REINIT_ON_LOAD
+const REINIT: u8 = 8
+
+// FX_TARGET_*
+const PARTY: u32 = 3
+const ALL: u32 = 4
+const ALL_BUT_PARTY: u32 = 5
+const OWN_SIDE: u32 = 6
+const OTHER_SIDE: u32 = 7
+const ALL_BUT_SELF: u32 = 8
+
+/// SF_LIMIT_EFFECT_STACKING, a bit of the saving throws
+const NO_STACKING: u32 = 0x800000
+
+const NOWHERE: gemrb.geom.Point = gemrb.geom.Point.new(-1, -1)
+
+@derive(Copy, Eq)
+priv enum Timing { Permanent, Delayed, Limited }
+
+/// DelayType. None for a timing that does not exist.
+priv fn kind_of(timing: u16) -> Option<Timing> {
+    match timing & 0xff {
+        0 | 10 => .Some(.Limited),
+        3 | 4 | 5 | 6 | 7 => .Some(.Delayed),
+        1 | 2 | 8 | 9 | 11 => .Some(.Permanent),
+        _ => .None,
+    }
+}
+
+/// NeedPrepare: the duration counts from the first application.
+priv fn is_relative(timing: u16) -> bool { timing == 0 || timing == 3 || timing == 4 || timing == 5 || timing == 10 }
+
+/// TriggeredEffect: the timing after the delay.
+priv fn triggered(timing: u16) -> u16 {
+    match timing & 0xff {
+        3 | 6 => LIMITED,
+        4 => PERMANENT,
+        5 => 8,
+        _ => gemrb.world.JUST_EXPIRED,
+    }
+}
+
+/// PrepareDuration: 0 is one tick. An end that does not fit stays at the highest number (D1017).
+priv fn end_of(duration: u32, now: u32, in_ticks: bool) -> u32 {
+    let ticks = if duration == 0 { 1 } else { duration.to_u64() * (if in_ticks { 1 } else { gemrb.world.TICKS_PER_SECOND.to_u64() }) }
+    std.num.min(ticks + now.to_u64(), std.u32.MAX.to_u64()).to_u32()
+}
+
+priv fn prepare(world: gemrb.world.World, mut fx: gemrb.world.LiveEffect) {
+    let timing = fx.effect.timing
+    if !is_relative(timing) { return }
+    let is_pst = world.rules.has(gemrb.ie.GFFlags.PST_STATE_FLAGS)
+    fx.second_delay = fx.effect.duration
+    let in_ticks = timing == LIMITED_IN_TICKS || (is_pst && timing != LIMITED && fx.effect.source_flags & gemrb.world.SIMPLE_DURATION == 0)
+    if timing == LIMITED || timing == LIMITED_IN_TICKS { fx.effect.timing = gemrb.world.UNTIL_TIME }
+    // the delay of an effect whose duration grows with the level
+    if is_pst && timing == DELAYED_LIMITED && fx.effect.is_variable != 0 {
+        fx.effect.duration = fx.effect.is_variable.to_u32()
+        in_ticks = true
+    }
+    fx.effect.duration = end_of(fx.effect.duration, world.game.time, in_ticks)
+}
+
+/// SetPosition and SetSourcePosition: only if there is no place yet.
+priv fn fill_place(mut place: gemrb.geom.Point, at: gemrb.geom.Point) { if place == NOWHERE { place = at } }
+
+/// Whether an effect waits for another one of its opcode and source. Of those in the list only the ones before it count (D1006).
+priv fn has_to_wait(actor: gemrb.world.Actor, fx: gemrb.world.LiveEffect) -> bool {
+    if fx.effect.save_type & NO_STACKING == 0 { return false }
+    let end = actor.effects.place_of(fx.id) ?? actor.effects.effects.len()
+    for i in 0..end {
+        let other = actor.effects.effects[i].effect
+        if gemrb.world.matches(other, fx.effect.opcode) && other.source_name == fx.effect.source_name { return true }
+    }
+    false
+}
+
+/// The text of efftext.2da, unless the target has a protection from it (D1008).
+priv fn tell_text(mut world: gemrb.world.World, target: gemrb.world.ActorId, text: u32) {
+    if text == gemrb.world.NO_TEXT { return }
+    if world.rules.opcode("Protection:String") is .Some(opcode) && world.actor(target) is .Some(actor) {
+        // not find_parameters, for which 0 is any text
+        if actor.effects.effects.any({ one => gemrb.world.matches(one.effect, opcode) && one.effect.parameter1 == text && one.effect.parameter2 == 0 }) { return }
+    }
+    world.report(.Message(gemrb.world.Message { text: .Reference(text), color: world.rules.colors.get("WHITE"), speaker: .Some(.Actor(target)) }))
+}
+
+/// ApplyEffect: one effect, for the first time or again. `fx` is a copy. If it is in the list of the target, it is written back before the handler runs, and the caller writes it back after that.
+pub fn apply_effect(
+    mut world: gemrb.world.World, mut fx: gemrb.world.LiveEffect, owner: Option<gemrb.world.ScriptableRef>, target: Option<gemrb.world.ActorId>, first: bool,
+    resistance: bool = true,
+) -> Result needs {
+    std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.Scripts, gemrb.world.GuiRules, gemrb.world.Creatures
+} {
+    if fx.effect.timing == gemrb.world.JUST_EXPIRED { return .NotApplied }
+    if fx.effect.opcode.to_u64() >= world.rules.effects.len() || kind_of(fx.effect.timing).is_none() {
+        fx.effect.timing = gemrb.world.JUST_EXPIRED
+        return .NotApplied
+    }
+    let reached = existing(world, target)
+    let now = world.game.time
+
+    if first {
+        fx.effect.first_apply = 1
+        if reached is .Some(id) && world.actor(id) is .Some(actor) { fill_place(mut fx.effect.position, actor.core.position) }
+        owner_chance(world, mut fx, owner)
+        if resistance && resist(mut world, mut fx, reached) is .Some(result) {
+            fx.effect.timing = gemrb.world.JUST_EXPIRED
+            return result
+        }
+        if fx.effect.source_flags & gemrb.world.FROM_HOSTILE_SPELL != 0 && reached is .Some(id) && owner is .Some(.Actor(attacker)) {
+            if id != attacker && world.actor(attacker).is_some() { world.attacked_by(id, attacker) }
+        }
+        prepare(world, mut fx)
+    }
+
+    match kind_of(fx.effect.timing) {
+        .Some(.Delayed) => {
+            if fx.effect.duration > now { return .NotApplied }
+            if is_relative(fx.effect.timing) { fx.effect.duration = end_of(fx.second_delay, now, false) }
+            fx.effect.timing = triggered(fx.effect.timing)
+        }
+        .Some(.Limited) => if fx.effect.duration <= now { fx.effect.timing = gemrb.world.JUST_EXPIRED }
+        _ => {}
+    }
+
+    let rules = world.rules.effect(fx.effect.opcode)
+    if rules.opcode == .None { return .Aborted }
+    if reached.is_none() && rules.flags & NO_ACTOR == 0 { return .NotApplied }
+    if reached is .Some(id) {
+        if world.actor(id) is .Some(actor) && has_to_wait(actor, fx) { return .Applied }
+        // after the question above, so that it comes when the effect starts to work (D1007)
+        if fx.effect.first_apply != 0 { tell_text(mut world, id, rules.text) }
+    }
+
+    // a refresh inside of the handler finds the new timing. An effect that is in no list has no number, so nothing happens to it.
+    if reached is .Some(id) { let _ = world.modify_actor(id) { mut a => a.effects.put_back(fx) } }
+    let result = dispatch(mut world, rules.opcode, mut fx, owner, reached)
+    fx.effect.first_apply = 0
+    match result {
+        .Applied => {}
+        .Aborted | .NotApplied => fx.effect.timing = gemrb.world.JUST_EXPIRED
+        .Permanent | .Inserted => if fx.effect.timing == PERMANENT { fx.effect.timing = gemrb.world.JUST_EXPIRED }
+    }
+    result
+}
+
+/// Somebody who is gone is nobody.
+priv fn existing(world: gemrb.world.World, id: Option<gemrb.world.ActorId>) -> Option<gemrb.world.ActorId> {
+    if id is .Some(actor) && world.actor(actor).is_some() { id } else { .None }
+}
+
+/// ApplyAllEffects. The loop also reaches what a handler adds at the end, but not what it adds in front.
+pub fn apply_all(mut world: gemrb.world.World, id: gemrb.world.ActorId) needs {
+    std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.Scripts, gemrb.world.GuiRules, gemrb.world.Creatures
+} {
+    let _ = world.modify_actor(id) { mut a => a.effects.number_all() }
+    let next: u64 = 0
+    while true {
+        let .Some(actor) = world.actor(id) else { return }
+        let .Some(entry) = actor.effects.effects.get_view(next) else { return }
+        let fx = entry.to_owned()
+        // no first application, as the resistances and the duration are done (D1009)
+        if world.rules.effect(fx.effect.opcode).flags & REINIT != 0 { fx.effect.first_apply = 1 }
+        let _ = apply_effect(mut world, mut fx, .Some(.Actor(id)), .Some(id), false)
+        let _ = world.modify_actor(id) { mut a => a.effects.put_back(fx) }
+        let .Some(after) = world.actor(id) else { return }
+        // one that has left the list leaves its place to the next
+        if after.effects.place_of(fx.id) is .Some(place) { next = place + 1 }
+    }
+}
+
+/// Cleanup. No handler may call it, not even through others, for somebody whose effects are being walked: `apply_all` would lose its place.
+pub fn clean_up(mut world: gemrb.world.World, id: gemrb.world.ActorId) {
+    let _ = world.modify_actor(id) { mut a => a.effects.effects.retain { one => one.effect.timing != gemrb.world.JUST_EXPIRED } }
+}
+
+/// The first application. The effect joins the list of its target if it has not ended.
+priv fn start_effect(
+    mut world: gemrb.world.World, mut fx: gemrb.world.LiveEffect, owner: Option<gemrb.world.ScriptableRef>, target: Option<gemrb.world.ActorId>,
+) -> Result needs {
+    std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.Scripts, gemrb.world.GuiRules, gemrb.world.Creatures
+} {
+    let result = apply_effect(mut world, mut fx, owner, target, true)
+    if target is .Some(id) && fx.effect.timing != gemrb.world.JUST_EXPIRED { join(mut world, id, fx, result) }
+    result
+}
+
+/// The effect is in the list from now on, in front if its handler wants that.
+priv fn join(mut world: gemrb.world.World, id: gemrb.world.ActorId, fx: gemrb.world.LiveEffect, result: Result) {
+    let _ = world.modify_actor(id) { mut a => if result == .Inserted { a.effects.add_first(fx.clone()) } else { a.effects.add(fx.clone()) } }
+}
+
+/// AddEffect: a new effect for all whom its kind of target means.
+pub fn add_effect(
+    mut world: gemrb.world.World, fx: gemrb.world.LiveEffect, owner: Option<gemrb.world.ScriptableRef>, target: Option<gemrb.world.ActorId>, at: gemrb.geom.Point,
+) -> Result needs {
+    std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.Scripts, gemrb.world.GuiRules, gemrb.world.Creatures
+} {
+    let new = fx.clone()
+    new.id = 0
+    let own: Option<gemrb.world.ActorId> = if owner is .Some(.Actor(id)) { existing(world, .Some(id)) } else { .None }
+    let aimed = existing(world, target)
+    let area: Option<gemrb.world.AreaId> = .None
+    let place: Option<gemrb.geom.Point> = .None
+    if owner is .Some(who) && world.core(who) is .Some(core) {
+        new.caster = core.id
+        fill_place(mut new.effect.source, core.position)
+        area = core.area
+        place = .Some(core.position)
+    }
+    if new.effect.caster_level == 0 && world.actor(gemrb.world.ActorId { id: new.caster }) is .Some(caster) {
+        new.effect.caster_level = gemrb.world.to_bits(world.any_caster_level(caster))
+    }
+
+    // a container cannot be the target itself
+    if new.effect.target == TARGET_SELF && owner is .Some(.Container(_)) { new.effect.target = gemrb.world.PRESET_TARGET }
+    let kind = new.effect.target
+    if (kind == OWN_SIDE && is_none_or_member(world, own)) || (kind == OTHER_SIDE && is_none_or_member(world, aimed)) { kind = PARTY }
+
+    let side: u32 = 0
+    if (if kind == OWN_SIDE { own } else { aimed }) is .Some(id) && world.actor(id) is .Some(actor) { side = actor.stat(gemrb.ie.IE_SPECIFIC) }
+    let ids: Vec<gemrb.world.ActorId> = match kind {
+        TARGET_SELF => {
+            fill_place(mut new.effect.position, at)
+            return start_effect(mut world, mut new, owner, own)
+        }
+        gemrb.world.ORIGINAL_TARGET => {
+            if place is .Some(p) { fill_place(mut new.effect.position, p) }
+            return start_effect(mut world, mut new, owner, own)
+        }
+        gemrb.world.PRESET_TARGET => {
+            fill_place(mut new.effect.position, at)
+            return start_effect(mut world, mut new, owner, aimed)
+        }
+        PARTY => world.game.party.clone(),
+        ALL | ALL_BUT_SELF => if area is .Some(id) && world.area(id) is .Some(map) { map.actors.clone() } else { [] }
+        ALL_BUT_PARTY | OWN_SIDE | OTHER_SIDE => if area is .Some(id) { world.unkept_actors(id) } else { [] }
+        _ => {
+            gemrb.log.message("EffectQueue", "Unknown kind of target: $kind")
+            return .Aborted
+        }
+    }
+    // from the last one to the first
+    for i in 0..ids.len() {
+        let id = ids[ids.len() - 1 - i]
+        let .Some(actor) = world.actor(id) else { continue }
+        // an earlier one can have moved him
+        let is_here = if kind == PARTY { world.game.party.contains(id) } else { actor.core.area == area }
+        if !is_here { continue }
+        let is_meant = match kind {
+            ALL_BUT_SELF => own != .Some(id),
+            ALL_BUT_PARTY => actor.base[gemrb.ie.IE_EA.to_u64()] != gemrb.ie.EA_FAMILIAR,
+            OWN_SIDE | OTHER_SIDE => actor.stat(gemrb.ie.IE_SPECIFIC) == side,
+            _ => true,
+        }
+        if !is_meant { continue }
+        let one = new.clone()
+        fill_place(mut one.effect.position, actor.core.position)
+        let result = apply_effect(mut world, mut one, owner, .Some(id), true)
+        if one.effect.timing == gemrb.world.JUST_EXPIRED { continue }
+        if kind == ALL { one.effect.target = TARGET_SELF }
+        join(mut world, id, one, result)
+    }
+    .Applied
+}
+
+priv fn is_none_or_member(world: gemrb.world.World, id: Option<gemrb.world.ActorId>) -> bool {
+    if id is .Some(one) && world.actor(one) is .Some(actor) { actor.party_slot != 0 } else { true }
+}
+
+/// AddAllEffects: the effects of one block share a random number.
+pub fn add_all(
+    mut world: gemrb.world.World, effects: gemrb.world.EffectList, owner: Option<gemrb.world.ScriptableRef>, target: Option<gemrb.world.ActorId>, at: gemrb.geom.Point,
+) -> Result needs {
+    std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.Scripts, gemrb.world.GuiRules, gemrb.world.Creatures
+} {
+    let random = world.roll(1, 100) - 1
+    if target is .Some(id) { world.roll_saves(id) }
+    let all = Result.NotApplied
+    for one in effects.effects {
+        let fx = one.clone()
+        fx.random_value = gemrb.world.to_bits(random)
+        match add_effect(mut world, fx, owner, target, at) {
+            .Aborted => return .NotApplied
+            .NotApplied => {}
+            _ => all = .Applied
+        }
+    }
+    all
+}
+
+/// AffectAllInRange: `ids` and `value` as in `World.matches_ids`, the range is in feet.
+pub fn affect_in_range(
+    mut world: gemrb.world.World, effects: gemrb.world.EffectList, owner: Option<gemrb.world.ScriptableRef>, area: gemrb.world.AreaId, at: gemrb.geom.Point, ids: u32,
+    value: u32, range: u32, except: Option<gemrb.world.ActorId>,
+) needs {
+    std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.Scripts, gemrb.world.GuiRules, gemrb.world.Creatures
+} {
+    let people: Vec<gemrb.world.ActorId> = if world.area(area) is .Some(map) { map.actors.clone() } else { [] }
+    for i in 0..people.len() {
+        let id = people[people.len() - 1 - i]
+        if except == .Some(id) { continue }
+        let .Some(map) = world.area(area) else { return }
+        let .Some(actor) = world.actor(id) else { continue }
+        // an earlier one can have moved him
+        if actor.core.area != .Some(area) { continue }
+        let place = actor.core.position
+        if !gemrb.world.is_within_feet(place, at, gemrb.world.signed_of(range)) || !world.matches_ids(id, ids, value) { continue }
+        if !map.terrain.can_see_tile(place.to_tile(), at.to_tile()) { continue }
+        let _ = add_all(mut world, effects, owner, .Some(id), place)
+    }
+}

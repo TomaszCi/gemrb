@@ -189,12 +189,25 @@ priv fn learning_lines(game: str, seed: u64) -> Vec<str> needs {
     lines
 }
 
+/// D1152: C++ makes his own school 15 harder for a specialist and all others 15 easier. The port does the opposite, so his chance is 30 lower or higher here.
 /// D906: C++ gives the book of the paladins of IWD2 a slot for each spell that he learns, and then an innate ability can be memorized there at once.
 /// D908: C++ asks with the level of the file whether he knows a spell of IWD2, so one that the lists put at another level stands in the book once more each time.
 priv fn teach_like_cpp(
     mut world: World, id: ActorId, name: gemrb.strings.ResRef, flags: u32, books: Option<u32> = .None, level: Option<u16> = .None,
 ) -> u32 needs { Effects, GuiRules, std.Log, gemrb.res.Resources } fails { NotFound } {
-    if !world.rules.has(gemrb.ie.GFFlags.HAS_SPELLLIST) { return world.teach_spell(id, name, flags, books, level) }
+    if !world.rules.has(gemrb.ie.GFFlags.HAS_SPELLLIST) {
+        let chances = world.rules.intelligence.clone()
+        let actor = world.actor(id).get()?
+        let kit = actor.stat(gemrb.ie.IE_KIT)
+        let is_specialist = if kit & KIT_MASK == KIT_BASE { false } else if world.kit_place(kit, world.active_class(actor)) is .Some(i) {
+            world.rules.kits[i].row != 0
+        } else { false }
+        let school: u32 = if world.spell(name) is .Some(spell) { spell.data.primary_type.to_u32() } else { 0 }
+        if is_specialist && school != 0 { for row in mut world.rules.intelligence { row[0] += if school <= 26 && kit == 1u32 << (school + 5) { -30 } else { 30 } } }
+        let answer = world.teach_spell(id, name, flags, books, level)
+        world.rules.intelligence = chances
+        return answer
+    }
     let rules = world.rules.books()
     let before = world.actor(id).get()?.spellbook.clone()
     let again = world.place_of_second(id, name, books, level)
@@ -280,6 +293,39 @@ test "T696 experience for locks and traps in IWD2" { provide { std.sys.Host, std
 test "T696 dreams that teach in BG2" { provide { std.sys.Host, std.Log.Null } { check_state("dreams that teach in bg2")? } }
 
 test "T697 levels of feats in IWD2" { provide { std.sys.Host, std.Log.Null } { check_state("levels of feats in iwd2")? } }
+
+/// How many of 200 tries to learn a spell of this school work for a specialist of the school 1 with the intelligence 12, whose chance is 60.
+priv fn learned_of_school(school: u16) -> u64 needs { std.sys.Fs, std.Log, std.test.Asserts } fails { std.sys.IoError, NotFound, AreaError } {
+    provide { gemrb.res.Live(fight_files("bg2", "learning", "state")?), Creatures.Files, Struck } {
+        let world = fight_world()?
+        let (who, _) = two_people(mut world)?
+        put_stats(mut world, who, [(gemrb.ie.IE_CLASS, 1), (gemrb.ie.IE_LEVEL, 9), (gemrb.ie.IE_KIT, 0x40), (gemrb.ie.IE_INT, 12), (gemrb.ie.IE_LUCK, 0)])
+        world.control.difficulty = 3
+        let name = resource("WMAGIC1")
+        let _ = world.spell(name)
+        let _ = world.spells.modify(name) { mut spell => spell.data.primary_type = school }
+        world.rng = gemrb.rng.Rng.new(1)
+        let count: u64 = 0
+        for _ in 0..200 { if world.teach_spell(who, name, LS_STATS) != LSR_FAILED { count += 1 } }
+        count
+    }
+}
+
+/// C++ adds the 15 to a roll that fails if it is too high (Actor.cpp:6458 to 6467), so it has 87 for his own school and 162 for the others.
+test "T696 a specialist learns the spells of his own school better (D1152)" {
+    provide { std.sys.Host, std.Log.Null } {
+        let got = [learned_of_school(1)?, learned_of_school(3)?, learned_of_school(27)?]
+        if got != [162, 87, 87] { std.test.fail_msg("${got[0]} of his own school, ${got[1]} of another one, ${got[2]} of the school 27, want 162, 87 and 87") }
+    }
+}
+
+/// C++ shifts by 32 and more for such a school (Actor.cpp:6458, read). On this machine 33 is the school 1, that of the kit, and with D1152 it would have its 162.
+test "T696 a spell of a school that does not exist is of no specialist (D1151)" {
+    provide { std.sys.Host, std.Log.Null } {
+        let count = learned_of_school(33)?
+        if count != 87 { std.test.fail_msg("$count of the school 33, want 87") }
+    }
+}
 
 /// C++ ends the program, as nobody is there who could learn it (Game.cpp:1748).
 test "T696 a dream that gives a power while nobody is in the party (D934)" {
