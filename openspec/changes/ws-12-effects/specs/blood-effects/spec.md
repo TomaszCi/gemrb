@@ -122,7 +122,7 @@ An effect SHALL reach the actors that its kind of target means, and the effects 
 Plain functions SHALL do the work of the service `Effects` for spells, and take back their permanent changes.
 
 #### Scenario: T739 A spell on a target and at a place
-- **GIVEN** spells for others and for the caster, and targets that resist or throw them back
+- **GIVEN** spells for others and for the caster, also without a caster and with a level below 0, and targets that resist or throw them back
 - **WHEN** a Blood test applies them through the service
 - **THEN** the effects on both, the random draws and the projectiles are those of C++
 

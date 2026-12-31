@@ -31,7 +31,7 @@ The probe of the pattern and the three surveys of the opcodes are in `.e2e-first
 fn <handler>(mut world: World, mut fx: LiveEffect, owner: Option<ScriptableRef>, target: ActorId) -> Result needs { only what it uses }
 ```
 
-Handlers with the flag `NO_ACTOR` take `target: Option<ActorId>`. The queue writes `fx` back after the handler (`put_back`). If the effect has ended in the list in the meantime, it stays ended.
+Handlers with the flag `NO_ACTOR` take `target: Option<ActorId>`. The queue writes `fx` back before the handler, with its new timing, and again after it (`put_back`). If the effect has ended in the list in the meantime, it stays ended.
 
 What the probe found about nested calls gives three rules for each handler:
 

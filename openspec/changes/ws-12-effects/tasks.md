@@ -18,10 +18,11 @@ Only stage 1 is split. The planner of each later stage adds its slices to `desig
 - [x] 2.1.7 Stage 1, slice 4 services, vectors and tests: T739 to T743 with D1004, the files in `gemrb/tests/resources/effects`, and `Noted.undo_spell`
 - [x] 2.1.8 Stage 1, slice 4 services, implementation: `fx.blood` and ApplyEffectItem
 - [x] 2.1.9 Stage 1 documents: the rows of D1004 to D1019 in `blood/AGENTS.md` (each at the latest with its test, or T625 fails), the row of the service `Effects`, the comment in `services.blood`
-- [ ] 2.1.10 Stage 1 review, round 1, over all four slices, with at most 40 wrong versions. Each survivor gets a test or a reason
-- [ ] 2.1.11 Stage 1 review, round 2: the corrections of round 1, with at most 15 wrong versions
+- [x] 2.1.10 Stage 1 review, round 1, over all four slices, with at most 40 wrong versions. Each survivor gets a test or a reason
+- [x] 2.1.11 Stage 1 review, round 2: the corrections of round 1, with at most 15 wrong versions
 - [ ] 2.1.12 Stage 1 gate: `vectors_e2e.py`, then `blood/check.sh full`
 - [ ] 2.1.13 Stage 1 commit, with `next-stage.md` for stage 2
+- [ ] 2.1.14 What the second review of stage 1 left: the section "Left from the second review of stage 1" in `migration/blood/ws-12-effects.md`
 - [ ] 2.2 Stage 2: opcodes of `FXOpcodes.cpp` up to 0x70, `set_modal`, bonus slots, glow of a weapon
 - [ ] 2.3 Stage 3: opcodes 0x71 to 0xe6, spells that an effect teaches, tests for D989, D991 and D994
 - [ ] 2.4 Stage 4: opcodes from 0xe7, copies and puppets, giving back spells
