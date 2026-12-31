@@ -381,6 +381,99 @@ test "T741 what the wearer has on does not help him to resist the new thing" {
     }
 }
 
+/// The constitution and the highest hit points stay the same with the plain ring, and the bonus for 11 is that for 10, so only the change of the
+/// constitution itself cuts the hit points. Actor.cpp:2705 to 2712 and 1080, read.
+test "T773 the hit points react to a thing that changes the constitution" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { gemrb.res.Live(game_files("bg2", SERVICE_FILES)?), Creatures.Files, Scripts.Off, Noted } {
+            provide { TiedEffects } {
+                let world = queue_world()?
+                let who = protagon(mut world)?
+                for (ring, constitution, hit_points) in [("wring", 10u32, 70u32), ("econ", 11, 60)] {
+                    put_queue(mut world, who, EffectList {})
+                    wear(mut world, who, "r0:$ring")?
+                    put_stats(mut world, who, [(gemrb.ie.IE_CON, 10), (gemrb.ie.IE_HITPOINTS, 60), (gemrb.ie.IE_MAXHITPOINTS, 60)])
+                    // the change of the highest hit points looks at them itself, one tick later
+                    for _ in 0..2 {
+                        world.game.time += 1
+                        world.refresh_effects(who)
+                    }
+                    put_stats(mut world, who, [(gemrb.ie.IE_HITPOINTS, 70)])
+                    let _ = world.equip_item(who, slot_at(world, "r0")?)
+                    world.refresh_effects(who)
+                    let actor = world.actor(who).get()?
+                    let (con, now) = (actor.stat(gemrb.ie.IE_CON), actor.base[gemrb.ie.IE_HITPOINTS.to_u64()])
+                    if con != constitution || now != hit_points { std.test.fail_msg("$ring: constitution $con and hit points $now instead of $constitution and $hit_points") }
+                }
+            }
+        }
+    }
+}
+
+/// ResetStats also ends the spell states (Actor.cpp:2705, read).
+test "T773 an old spell state does not stop a thing that is put on" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { gemrb.res.Live(game_files("bg2")?), Creatures.Files, Scripts.Off, Noted } {
+            provide { TiedEffects } {
+                let world = queue_world()?
+                let who = protagon(mut world)?
+                let stun = queue_effect(world.rules.opcode("State:Stun").get()?, 2, 0)
+                // a stun that is not put on does not work on somebody in rage
+                for (is_thing, works) in [(true, true), (false, false)] {
+                    put_queue(mut world, who, EffectList {})
+                    let _ = world.modify_actor(who) { mut a => let _ = a.set_spell_state(gemrb.ie.SS_BLOODRAGE) }
+                    if is_thing { Effects.add_equipping(mut world, EffectList { effects: [stun.clone()] }, who) } else {
+                        let _ = gemrb.fx.add_effect(mut world, stun.clone(), .Some(.Actor(who)), .Some(who), at(600, 900))
+                    }
+                    assert world.actor(who).get()?.effects.effects.is_empty() != works
+                }
+            }
+        }
+    }
+}
+
+/// SetModal (Actor.cpp:6603 to 6613) and RemoveAllEffects, read. EUNDO1 adds 3 to the fatigue for good.
+test "T772 the end of a modal state takes the changes of its spell back" {
+    provide { std.sys.Host, std.Log.Null } {
+        // ModalStateCheck is only an opcode of the enhanced editions
+        for (game, has_check, old, new, ends) in [
+            ("bgee", true, Modal.BattleSong, Modal.None, true), ("bgee", false, .BattleSong, .None, false), ("bgee", true, .BattleSong, .Stealth, false),
+            ("bgee", true, .BattleSong, .BattleSong, false), ("bgee", true, .None, .None, false), ("bg2", false, .BattleSong, .None, false),
+        ] {
+            provide { gemrb.res.Live(game_files(game, SERVICE_FILES)?), Creatures.Files, Scripts.Off, Noted } {
+                provide { TiedEffects } {
+                    let world = queue_world()?
+                    let who = protagon(mut world)?
+                    put_stats(mut world, who, [(gemrb.ie.IE_FATIGUE, 10)])
+                    Effects.apply_spell(mut world, resource("EUNDO1"), who, .Some(.Actor(who)), 1)
+                    assert world.actor(who).get()?.base[gemrb.ie.IE_FATIGUE.to_u64()] == 13
+                    let more: Vec<LiveEffect> = [queue_effect(MARK, 9, 0, 77)]
+                    if has_check {
+                        let check = queue_effect(world.rules.opcode("ModalStateCheck").get()?, 9, 0)
+                        check.effect.source_name = resource("EUNDO1")
+                        more.push(check)
+                    }
+                    let _ = world.modify_actor(who) { mut a =>
+                        a.modal.kind = old
+                        for fx in more { a.effects.add(fx.clone()) }
+                    }
+                    world.set_modal(who, new)
+                    let actor = world.actor(who).get()?
+                    let fatigue = actor.base[gemrb.ie.IE_FATIGUE.to_u64()]
+                    let of_spell = [one.effect.timing == JUST_EXPIRED for one in actor.effects.effects if one.effect.source_name == resource("EUNDO1")]
+                    let want: u32 = if ends { 10 } else { 13 }
+                    if fatigue != want || of_spell.is_empty() || of_spell.any({ is_over => is_over != ends }) {
+                        std.test.fail_msg("$game $has_check: fatigue $fatigue instead of $want, ${queued_list(actor.effects)}")
+                    }
+                    // the effects of others stay
+                    assert actor.effects.effects.any({ one => one.effect.parameter1 == 77 && one.effect.timing == 9 })
+                    assert actor.modal.kind == new
+                }
+            }
+        }
+    }
+}
+
 test "T742 effects from files and copies" {
     provide { std.sys.Host, std.Log.Null } {
         provide { gemrb.res.Live(game_files("bg2", SERVICE_FILES)?), Creatures.Files, Scripts.Off, Noted } {

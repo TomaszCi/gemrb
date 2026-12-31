@@ -3,7 +3,7 @@
 #
 # SPDX-License-Identifier: GPL-2.0-or-later
 
-"""Writes the files next to this script: spells, items and effects for BG2, with the few opcodes that stage 1 of WS-12 has.
+"""Writes the files next to this script: spells, items and effects for BG2, with few opcodes.
 
 blood/e2e/WorldVectorsEffects.h and blood/world/effect_services_tests.blood use them.
 """
@@ -13,7 +13,7 @@ from pathlib import Path
 
 HERE = Path(__file__).parent
 
-FATIGUE, MARK = 93, 100
+CONSTITUTION, FATIGUE, MARK = 10, 93, 100
 # kinds of targets
 SELF, PRESET, PARTY = 1, 2, 3
 # timings
@@ -85,6 +85,7 @@ def main():
     item("ehelm.itm", "whelm.itm", [
         effect(FATIGUE, 8, SELF, WORN, chance=(100, 40)), effect(FATIGUE, 16, timing=WORN, chance=(60, 0)), effect(MARK, 2, SELF, WORN), effect(FATIGUE, 32, timing=WORN, resistance=RESISTED),
     ])
+    item("econ.itm", "wring.itm", [effect(CONSTITUTION, 1, SELF, WORN)])
 
     (HERE / "eplain.eff").write_bytes(effect(FATIGUE, 2, resistance=RESISTED, save=1, levels=(2, 9), power=2))
     # version 2: school 3, levels 4 to 6, a source, a place, a slot, caster level 7, first_apply 1 and secondary type 6
