@@ -242,3 +242,34 @@ The first build and vector run went on beside the planner, so the second table a
 2026-12-31 10:44 UTC stage 13: goes on in a new workspace, on the same branch. The C++ engine is built again (7 min, 10:45 to 10:52), beside it the corrections of round 1 are written
 2026-12-31 10:58 UTC stage 13: corrections of round 1 implemented (finding 1, D1003, finding 5), 1169 of 1169 tests of blood/world pass without --guard, no test was wrong. The orchestrator checked them against C++. Documents (2.14) start
 2026-12-31 11:02 UTC stage 13: documents (2.14) written in 4 min. The gate starts, and review round 2 reads beside it
+2026-12-31 11:27 UTC stage 13: the gate `blood/check.sh full` passed in the first run (11:02 to 11:27): 1650 tests with --guard, 9 slow ones without and with it, all vectors, 8 of 8 ctest, host_e2e. Review round 2 read beside it. Its wrong versions start
+2026-12-31 11:36 UTC stage 13: review round 2: 4 findings, all low, none is corrected in code. 15 wrong versions, 14 caught, 1 is equivalent, see review-stage13-2.md. T572 measured: 0.34 ms, C++ 0.17 ms. No .blood file, engine code or vector has changed since the gate. The stage ends
+
+Times of stage 13:
+
+| Phase | From, UTC | To | Minutes | Stage 12 |
+|---|---|---|---|---|
+| Plan, first C++ build and vector run | 12-30 20:14 | 20:30 | 16 | 16 |
+| Four slices, vectors and tests | 20:30 | 12-31 08:17 | 186 (57, 50, 37, 42) | 217 |
+| Four slices, implementation | 21:27 | 23:25 | 31 (14, 10, 7, 0) | 92, and 3 for a helper |
+| All vectors after the last slice, order of the sections | 08:17 | 08:28 | 11 | – |
+| Review, round 1 | 08:28 | 08:45 | 17 | 21 |
+| Corrections of round 1, tests | 08:45 | 09:31 | 46 | 95 |
+| Corrections of round 1, implementation, with 7 of waiting for the C++ build | 10:44 | 10:58 | 14 | 42 |
+| Documents | 10:58 | 11:02 | 4 | – |
+| Gate | 11:02 | 11:27 | 25 (one run) | 65 (two runs and repeated steps) |
+| Review, round 2, wrong versions and T572 | 11:27 | 11:36 | 9 | 17 |
+| End | 11:36 | 11:40 | 4 | – |
+| All | | | 363 | 568 |
+
+Not counted: 490 minutes in the night (waiting for a permission, and the login) and the 73 minutes between the two workspaces.
+The kinds of work are only known for the second part, 10:44 to 11:40, as the transcripts of the first workspace are not in this one:
+
+| Kind of work | Minutes, about |
+|---|---|
+| Blood tests, also in the gate | 18 |
+| Model, scripts and T572 | 15 |
+| Vectors, beside slow tests | 10 |
+| C++ build | 7 |
+| Wrong versions | at most 5 |
+| ctest and host_e2e | 1 |

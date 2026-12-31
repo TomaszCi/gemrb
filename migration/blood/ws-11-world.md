@@ -7,14 +7,14 @@ work uses.
 
 ## State
 
-On 2026-12-31: the code of all 13 stages is written, and the findings of the first review of stage 13 are corrected. The full gate and
-the second review of stage 13 are still open, then the verification by the user (`tasks.md` of the change). How to use the
+On 2026-12-31: all 13 stages are done, both reviews of stage 13 have ended and the full gate has passed. The verification by the user
+is still open (`tasks.md` of the change). How to use the
 world, what it needs from others and its differences from C++ are in "World" of [blood/AGENTS.md](../../blood/AGENTS.md).
 
 - **Equal to C++:** 600 ticks each of `ar0100` and `ar0110` (T627), and 1250 ticks with direct orders (T628), both without
   effects and scripts. In T628 the test undoes D910 from tick 252 on.
 - **Long run:** T629 has 20000 ticks with orders by chance: 22 MB after 2000 and after 20000, in 36 s, or 82 s with `--guard`.
-- **Not measured:** the time of a search across `ar0100`, compared with C++. The benchmark of T572 exists (`bench_world_T572`), but no result is written down.
+- **Search of a path** across `ar0100` (`bench_world_T572`): 0.34 ms, in C++ 0.17 ms. The search is the same and gives the same nodes. No target was set.
 
 ## Scope
 
@@ -70,6 +70,10 @@ here, headless, null audio). Then differential traces on demo areas.
     the ninth frame is skipped, and a healing spell that fails counts as healing on a rest.
   - Findings 5 and 6: tests for D994, D989 and D991, where 11 wrong versions survived. Before WS-12, as D994 changes the
     random draws.
+- **Left over from stage 13.** Three missing tests, all low, from [review-stage13-2.md](../../.e2e-first/ws-11-world/review-stage13-2.md). No wrong version that was tried survives because of them.
+  - Finding 1: T629 runs with `Paths.mode` `.Immediate`, so its check of waiting paths only sees empty lists. It needs `.Queued`, with requests open when the check runs.
+  - Finding 2: no case has a backoff that ends in the turn in which the actor leaves the area (`a%backoff=1` beside `a%backoff=3` in `Leavers` of `WorldVectorsTick.h`).
+  - Finding 3: the filter for songs in `tick_tests.blood` may accept a wrong kind of song in `ar0110`, which has no songs.
 - **D910 in C++, for the user.** Should the fix also go into the C++ engine? The trace of T628 reaches the defect in tick 252 (the morale after a
   hit). D921, D922, D842 and D845 are not reached by these traces, but other fights and journeys can reach them. Without the fixes the
   engines give equal ticks only if a test undoes the difference. WS-12 (first trace with effects) and the live comparison of WS-16 need the answer.

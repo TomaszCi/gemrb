@@ -52,7 +52,7 @@ World
 | service `GuiRules`, layer `GuiRules.Off` | `can_level_up(world, actor) -> bool`, `apply_feats(mut world, actor)` | `LUCommon.CanLevelUp` and `ApplyFeats`, whose result the world needs at once | WS-15 |
 | list `World.events` of `WorldEvent` | `Message` (text or reference, color, speaker, tokens), `Sound` (name, preset, channel, place), `StopSound`, `Song`, `Refresh` (flags `EF_*`), `Window` (death, reform, load screen, clock, maze), `Pause`, `Fade`, `Viewport`, `Ambients`, `Movie` | `displaymsg`, audio, `SetEventFlag`, `RunFunction` without a result, `GameControl` | WS-10, WS-15, WS-16 |
 | data `World.control` | viewport, flags of the dialog, cutscene, frozen scripts, options of the player, difficulty | questions to `GameControl`, the dictionary and `core->HasFeedback` | WS-16 sets it |
-| draw lists | `World.draw_list(viewport) -> Vec<DrawItem>` with kind, id, box, tint, flags and covering walls; `draw_actor`, `draw_projectile`, `draw_particles`, `draw_compound` | everything named `Draw*` | WS-16 draws it |
+| draw lists | `World.draw_list(area, viewport) -> Vec<DrawItem>` with kind, id, box, tint, flags and covering walls; `draw_actor`, `draw_projectile`, `draw_particles`, `draw_compound` | everything named `Draw*` | WS-16 draws it |
 | data `EffectList` | `add`, `remove_*`, `find_*`, `bonus_*`, `sum_damage_reduction`, `is_immune_to_weapon` | questions and removal that need no opcode | WS-12 extends it |
 
 `Off` layers: effects are neither applied nor removed, an action ends at once, no script or trigger is true, nobody can level up. The numbers of opcodes that C++ finds by
@@ -1976,7 +1976,7 @@ Every place that names stage 13 is here, and every `shortcut:` near the tick. A 
   7. `Effects.clean_up` for each one of `display_queue` (542 to 548), then `update_scriptable` for all doors, then all containers (550 to 558).
   8. `show_portals(id)` once, then `update_regions`. C++ draws each portal in the loop before the region runs; nothing between two regions looks at them, so once is the same.
   9. `update_spawns(id)`, then `update_queues` again (620 to 622).
-- `priv run_actor(mut, id: ActorId, now: u64, tick: u32) needs {files}, Effects, Scripts` (492 to 540): nothing if `is_time_stopped_for`; `Effects.clean_up`; if neither `state_override_flag` nor `state_override_time` is set and the actor has `STATE_HELPLESS`, `IF_JUSTDIED` goes and nothing else happens, but in the third edition the race 190 (kegs) goes on (509); then `update_scriptable`, `update_actor`, `set_speed`, `advance_actor`, which has the backoff.
+- `priv run_actor(mut, id: ActorId, area: AreaId, now: u64, tick: u32) needs {files}, Effects, Scripts` (492 to 540): nothing if `is_time_stopped_for`; `Effects.clean_up`; if neither `state_override_flag` nor `state_override_time` is set and the actor has `STATE_HELPLESS`, `IF_JUSTDIED` goes and nothing else happens, but in the third edition the race 190 (kegs) goes on (509); then `update_scriptable`, `update_actor`, `set_speed`, `advance_actor`, which has the backoff. Whoever has left `area` by then takes no step (659), but his backoff counts on.
 - `update_queues(mut, area: AreaId) needs {all}` (`GenerateQueues`, `SetPriority`, `SortQueues`, 2374 to 2452), from the last actor to the first. `check_on_death` comes first, and `delete_actor` if it says so. Then:
 
   | Flags and stance | Queue |
