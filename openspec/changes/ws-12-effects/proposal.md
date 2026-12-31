@@ -49,13 +49,13 @@ Stage 1, found by reading all of `Effect.*`, `EffectQueue.*`, `EffectMgr.h` and 
 | D1020 | a poison or disease of a percentage divides by 0 with less than a second left, and wraps for an effect without an end (`FXOpcodes.cpp:958` to 968) | it counts at least one second. Without an end the part of a second is 0, so poison does 1 point each time until its total is reached, and a disease nothing | read. It can end C++ |
 | D1021 | the limit of 18 for the spell strength of Heart of Winter never works, and neither does the exceptional strength, as the kind is overwritten before both tests (2346 to 2371) | both work. The die is rolled once, and a strength that is above 18 already is not lowered | yes |
 | D1022 | in the third edition bonuses of different size for one ability add up, as only effects with the same number are counted, and one that was set aside does not come back when the better one ends (895 to 932) | only the highest bonus and the lowest malus count, in each refresh anew. Permanent ones are not touched | yes |
-| D1023 | the dispel of a magic weapon has its two levels swapped, so a stronger dispeller has less chance (2661) | the level of the dispeller counts for him | read |
+| D1023 | the dispel of a magic weapon has its two levels swapped, so a stronger dispeller has less chance (2661) | the level of the dispeller counts for him | yes |
 | D1024 | the die for the length of a blindness in the enhanced editions is 65536 times too large, as its high word is not shifted, and it is rolled in each refresh (3083 to 3086) | the sides are the high word, rolled once | read |
-| D1025 | of two equal diseases neither works (3157) | the last one works | read |
-| D1026 | with an ended or another poison in the list, two equal ones can both work or both rest, as one number counts effects of the same size and the other one all of them (1936) | the last one works | read |
-| D1027 | the penalties of a disease to the armor class and to hit are lost in the same refresh, as the sums are written over (3213, 3214) | they are part of the sums | read |
-| D1028 | the icon of a disease and of regeneration, and the state "diseased", show only in the ticks that do something (3151 to 3259, 3491 to 3535) | they show in each refresh in which the effect works | read |
-| D1029 | permanent effects that stay in the list change the base again in each refresh: the bonus of exceptional strength (3470), the saving throws of an improved invisibility (1773 to 1779), blindness (3097 to 3101), and the constitution of an envenomed blade (2003) | the strength bonus changes the base once and is done. The other three change the modified stats, so that a cure takes them away | yes for the strength bonus, the others read |
+| D1025 | of two equal diseases neither works (3157) | the last one works | yes |
+| D1026 | with an ended or another poison in the list, two equal ones can both work or both rest, as one number counts effects of the same size and the other one all of them (1936) | the last one works | yes |
+| D1027 | the penalties of a disease to the armor class and to hit are lost in the same refresh, as the sums are written over (3213, 3214) | they are part of the sums | yes |
+| D1028 | the icon of a disease and of regeneration, and the state "diseased", show only in the ticks that do something (3151 to 3259, 3491 to 3535) | they show in each refresh in which the effect works | yes for the icons, the state read |
+| D1029 | permanent effects that stay in the list change the base again in each refresh: the bonus of exceptional strength (3470), the saving throws of an improved invisibility (1773 to 1779), blindness (3097 to 3101), and the constitution of an envenomed blade (2003) | the strength bonus changes the base once and is done. The other three change the modified stats, so that a cure takes them away | yes for the strength bonus and the envenomed blade, the others read |
 | D1030 | removing the curse of a named thing uses a null pointer for an empty slot (2042) | empty slots are passed over | read. It ends C++ |
 | D1031 | a percentage of a base below 0 gives about 42949672 for the chance to hit, as D926 (2570) | the percentage has a sign | yes |
 | D1032 | bonus slots of a wizard with 0x200 double one level and then also add to the tenth level (2303 to 2316) | they double this level and nothing else | read |
@@ -74,7 +74,7 @@ Stage 1, found by reading all of `Effect.*`, `EffectQueue.*`, `EffectMgr.h` and 
 | D1153 | raising somebody by an effect without a caster and without an owner uses a null pointer (944 to 948) | he is raised where he is | it ends C++ |
 | D1154 | in PST a permanent charm from a spell takes back its own spell, which applies the same effect again, without end (1269 to 1276, `EffectQueue.cpp:1424` to 1473) | a permanent one does not take its spell back | read. It ends C++ |
 | D1155 | the bonus to the most hit points also works on somebody with hit points below 0, as the test compares without a sign (1655) | it does nothing for him, as with 0 | read |
-| D1156 | thawing somebody with hit points below 0 leaves them below 0, as the test compares without a sign (1518) | he gets 1, as with 0 | read |
+| D1156 | thawing somebody with hit points below 0 leaves them below 0, as the test compares without a sign (1518) | he gets 1, as with 0 | yes |
 
 Those of stage 2 were confirmed by reading only. Lines without a file are those of `FXOpcodes.cpp`. The test coder writes "yes" when a run has shown them.
 

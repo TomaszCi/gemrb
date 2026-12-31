@@ -525,6 +525,16 @@ static int StaysInList(Scriptable*, Actor*, Effect*) { return FX_APPLIED; }
 
 static const std::vector<const char*> eyeOpcodes { "EyeOfTheMind", "EyeOfTheSword", "EyeOfTheMage", "EyeOfVenom", "EyeOfTheSpirit", "EyeOfFortitude", "EyeOfStone" };
 
+static void StayInList(const std::vector<const char*>& names)
+{
+	for (const char* name : names) {
+		const int number = OpcodeNumber(name);
+		if (number < 0) continue;
+		auto& opcode = Globals::Get().Opcodes[number];
+		opcode = EffectDesc(opcode.Name, StaysInList, opcode.Flags, opcode.opcode);
+	}
+}
+
 // OpcodeWorld where the opcodes that these handlers only add or take away do nothing themselves and stay in the list: their handlers belong to later slices and stages. With files that the repository does not have for the games, as
 // C++ ends without them: the actions of a panic (tests/resources/state/orders), and for BG2 EE the numbers of the classes (tests/resources/effects/ee).
 static OpcodePeople StateWorld(const std::string& game)
@@ -535,14 +545,8 @@ static OpcodePeople StateWorld(const std::string& game)
 		for (const auto& path : FilesIn(folder, end)) files[path.substr(path.rfind('/') + 1)] = ReadAll(RepoPath(path));
 	}
 	const OpcodePeople people = OpcodeWorld(game, files);
-	std::vector<const char*> names { "Icon:Display", "AnimationStateChange", "State:HoldNoIcon" };
-	names.insert(names.end(), eyeOpcodes.begin(), eyeOpcodes.end());
-	for (const char* name : names) {
-		const int number = OpcodeNumber(name);
-		if (number < 0) continue;
-		auto& opcode = Globals::Get().Opcodes[number];
-		opcode = EffectDesc(opcode.Name, StaysInList, opcode.Flags, opcode.opcode);
-	}
+	StayInList({ "Icon:Display", "AnimationStateChange", "State:HoldNoIcon" });
+	StayInList(eyeOpcodes);
 	return people;
 }
 
@@ -555,6 +559,11 @@ static void Prepared(Actor* who, bool isSelected = false)
 	CharAnimations* avatar = (who->*Get(AnimsOf())).get();
 	if (!avatar) Fail(__LINE__);
 	avatar->GlobalColorMod = RGBModifier {};
+}
+
+static std::string StatOf(const Actor* who, int stat)
+{
+	return fmt::format("{}/{}", int32_t(who->BaseStats[stat]), int32_t(who->Modified[stat]));
 }
 
 // "; slot in use, stance", then only if so: "selected", "cut off", "flashes kind speed phase color"
@@ -883,6 +892,412 @@ static void Petrified(VectorFile& file)
 	}
 }
 
+// ---- slice 3: harm (T760 to T765) ----
+
+// StateWorld where also what a death adds by itself, and the death ward, only stay in the list. The end of the game is asked of the whole party.
+static OpcodePeople HarmWorld(const std::string& game)
+{
+	const OpcodePeople people = StateWorld(game);
+	StayInList({ "Cure:Hold", "Cure:CasterHold", "Icon:Remove", "DeathWard" });
+	return people;
+}
+
+// Somebody new at 700,900 with the hit points 40 of 60, as a death leaves marks that Restore does not take away. The random numbers of the case begin behind him.
+static Actor* NewTarget(Map* map, uint64_t seed, const StatValues& stats, bool joins = false)
+{
+	core->GetGame()->GameTime = EFFECT_TIME;
+	Actor* who = joins ? AddMember(map, Point(700, 900)) : AddCreature(map, "protagon", Point(700, 900));
+	who->CreateStats();
+	// an innocent takes reputation, of which this game has none (D923)
+	Put(who, { { IE_CLASS, 2 }, { IE_HITPOINTS, 40 }, { IE_MAXHITPOINTS, 60 } });
+	Put(who, stats);
+	who->Timers.checkHP = 0;
+	who->Timers.checkHPTime = EFFECT_TIME;
+	Events();
+	Seed(seed);
+	return who;
+}
+
+// "; stance, flags of the dead (2 and 8), who hit last, kinds of damage, triggers"
+static std::string HarmMore(const Actor* who)
+{
+	return fmt::format("; stance {} flags {:x} hitter {} kinds {:x} triggers {}", int(who->GetStance()), who->GetInternalFlag() & (IF_JUSTDIED | IF_REALLYDIED), IdOrNumber(who->objects.LastHitter), who->LastDamageType, Triggers(who));
+}
+
+// Inputs 7551, 300 times, each with the seed 7551 + number: kind of change 0..3, amount -5..45 (also for the kind 3), 0..45 or 0..100 percent (none below 0, D926), kind of damage 0..5 (crushing, fire, cold, poison, magic, stunning; in PST piercing for
+// stunning, D1040), dice 0..2 (0 has 1..3 with 1..6 sides), third parameter 0..1, is_variable 0..5 (0, 0, 4, 4, 1, 0x20; 4 only with fists), bits of the saving throw 0..3 (0, 0, no images, no difficulty), caster 0..4 (0 and 1 the member, an enemy,
+// a door, nobody), whether he has a fist 0..1, images 0..3 (0 has 2), invulnerable 0..4 (0 is), an enemy as the target 0..1, OpcodeTime. The target is worth 100 points. The result is "result experience of the member, hit points of the member, of the
+// enemy", then the lines of OpcodeSteps with HarmMore. Stunning never heals: amounts below 0 are 0, and 10 hit points and the dice are left at most, as it brings a sleep whose end wraps (D1017).
+static void DamageOpcodes(VectorFile& file, const std::string& game)
+{
+	const OpcodePeople people = HarmWorld(game);
+	Map* map = people.who->GetCurrentArea();
+	Scriptable* const casters[] = { people.who, people.who, people.other, map->TMap->GetDoor(size_t(0)), nullptr };
+	const int opcode = OpcodeNumber("Damage");
+	if (opcode < 0) Fail(__LINE__);
+	Section s(file, "opcodes of damage in " + game);
+	Inputs in { 7551 };
+	for (int n = 0; n < 300; ++n) {
+		const int kind = in.pick(0, 3);
+		int added = in.pick(-5, 45);
+		int fixed = in.pick(0, 45);
+		const int percentage = in.pick(0, 100);
+		const int damage = std::vector<int> { DAMAGE_CRUSHING, DAMAGE_FIRE, DAMAGE_COLD, DAMAGE_POISON, DAMAGE_MAGIC, game == "pst" ? DAMAGE_PIERCING : DAMAGE_STUNNING }[in.pick(0, 5)];
+		if (damage == DAMAGE_STUNNING) {
+			added = std::max(added, 0);
+			fixed = std::min(fixed, 10);
+		}
+		const bool hasDice = in.pick(0, 2) == 0;
+		const int thrown = in.pick(1, 3);
+		const int sides = in.pick(1, 6);
+		const int isTold = in.pick(0, 1);
+		const int bits = std::vector<int> { 0, 0, 4, 4, 1, 0x20 }[in.pick(0, 5)];
+		const ieDword saves = std::vector<ieDword> { 0, 0, SF_BYPASS_MIRROR_IMAGE, SF_IGNORE_DIFFICULTY }[in.pick(0, 3)];
+		Scriptable* caster = casters[in.pick(0, 4)];
+		const bool hasFist = in.pick(0, 1);
+		const int images = in.pick(0, 3) ? 0 : 2;
+		const int invulnerable = in.pick(0, 4) ? 0 : MC_INVULNERABLE;
+		const int allegiance = in.pick(0, 1) ? EA_ENEMY : EA_NEUTRAL;
+		const OpcodeTime time(in);
+		for (Actor* one : { people.who, people.other }) {
+			Put(one, { { IE_HITPOINTS, 40 }, { IE_MAXHITPOINTS, 60 }, { IE_XP, 1000 } });
+			Wear(one, "-");
+			if (!hasFist) (one->inventory.*Get(SlotsOf()))[Inventory::GetFistSlot()] = nullptr;
+		}
+		Actor* who = NewTarget(map, 7551 + n, { { IE_EA, allegiance }, { IE_MIRRORIMAGES, images }, { IE_MC_FLAGS, invulnerable }, { IE_XPVALUE, 100 } });
+		const SavedPerson before(who);
+		auto fx = OpcodeEffect(opcode, kind == 1 ? fixed : kind == 2 ? percentage : added, ieDword(damage << 16 | kind), time.timing, time.duration);
+		fx->DiceThrown = hasDice ? thrown : 0;
+		fx->DiceSides = hasDice ? sides : 0;
+		fx->Parameter3 = isTold;
+		fx->IsVariable = bits;
+		fx->SavingThrowType = saves;
+		const std::string result = AddedBy(caster, who, std::move(fx));
+		OpcodeSteps(s, n, fmt::format("{} {} {} {}", result, StatOf(people.who, IE_XP), StatOf(people.who, IE_HITPOINTS), StatOf(people.other, IE_HITPOINTS)), before, HarmMore);
+		Gone(map, who);
+	}
+}
+
+// Inputs 7561, 300 times, each with the seed 7561 + number: opcode 0..4 (Death, Death2, Death3, else KillCreatureType; Death for one that the game does not have), kind of death 0..11 (0, 1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024), for
+// KillCreatureType whether it fits 0..3 (0 does not), the table 0..1 (general, race) and the timing 0..2 (0 with 3 seconds, 1, 7 after 1 tick), no pieces 0..3 (0 has the stat), the eye of the spirit 0..5 (0 has it twice), death ward 0..1 (0 has it),
+// a cutscene 0..3 (0 is), the target 0..3 (0 a member whose party is dead, 1 a member, else a stranger), caster 0..3 (the member, an enemy, a door, nobody), an enemy as the target 0..1. The stranger is worth 100 points.
+// "number added result OpcodeFacts HarmMore; experience of the member, his triggers, those of the enemy", then "number ticks ..." for refreshes 0, 1, 2 and 3 ticks later, with a clean up behind each.
+static void DeathOpcodes(VectorFile& file, const std::string& game)
+{
+	const OpcodePeople people = HarmWorld(game);
+	Map* map = people.who->GetCurrentArea();
+	core->GetGame()->SetProtagonistMode(ProtagonistMode::Team);
+	Scriptable* const casters[] = { people.who, people.other, map->TMap->GetDoor(size_t(0)), nullptr };
+	const std::vector<int> kinds { 0, 1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024 };
+	Section s(file, "opcodes of death in " + game);
+	Inputs in { 7561 };
+	for (int n = 0; n < 300; ++n) {
+		const int which = in.pick(0, 4);
+		const int kind = kinds[in.pick(0, 11)];
+		const bool fits = in.pick(0, 3);
+		const int table = in.pick(3, 4);
+		const int timing = std::vector<int> { FX_DURATION_INSTANT_LIMITED, FX_DURATION_INSTANT_PERMANENT, FX_DURATION_AFTER_EXPIRES }[in.pick(0, 2)];
+		const int noPieces = in.pick(0, 3) == 0;
+		const bool hasEye = in.pick(0, 5) == 0;
+		const bool hasWard = in.pick(0, 1) == 0;
+		const bool isCutscene = in.pick(0, 3) == 0;
+		const int role = in.pick(0, 3);
+		Scriptable* caster = casters[in.pick(0, 3)];
+		const int allegiance = in.pick(0, 1) ? EA_ENEMY : EA_NEUTRAL;
+		int opcode = OpcodeNumber(which == 0 ? "Death" : which == 1 ? "Death2" : which == 2 ? "Death3" : "KillCreatureType");
+		if (opcode < 0) opcode = OpcodeNumber("Death");
+		Put(people.who, { { IE_XP, 1000 }, { IE_STATE_ID, role ? 0 : STATE_DEAD } });
+		Actor* who = NewTarget(map, 7561 + n, { { IE_GENERAL, 1 }, { IE_RACE, 1 }, { IE_DISABLECHUNKING, noPieces }, { IE_XPVALUE, 100 }, { IE_EXTSTATE_ID, hasEye ? EXTSTATE_EYE_SPIRIT : 0 } }, role < 2);
+		if (role > 1) Put(who, { { IE_EA, allegiance } });
+		for (Actor* one : { people.who, people.other }) (one->*Get(TriggersOf())).clear();
+		const SavedPerson before(who);
+		for (int i = 0; i < 2 && hasEye && OpcodeNumber("EyeOfTheSpirit") >= 0; ++i) InList(who, OpcodeNumber("EyeOfTheSpirit"), 0, 0);
+		if (hasWard && OpcodeNumber("DeathWard") >= 0) InList(who, OpcodeNumber("DeathWard"), 0, 0);
+		if (isCutscene) core->GetGameControl()->SetScreenFlags(ScreenFlags::Cutscene, BitOp::OR);
+		auto fx = which < 3 ? OpcodeEffect(opcode, 0, kind, FX_DURATION_INSTANT_PERMANENT, 0) :
+				      OpcodeEffect(opcode, fits ? 1 : 2, table, timing, timing == FX_DURATION_INSTANT_LIMITED ? 3 : timing == FX_DURATION_AFTER_EXPIRES ? EFFECT_TIME + 1 : 0);
+		const auto facts = [&] { return fmt::format("{}{}; {} {} {}", OpcodeFacts(before), HarmMore(who), StatOf(people.who, IE_XP), Triggers(people.who), Triggers(people.other)); };
+		const std::string result = AddedBy(caster, who, std::move(fx));
+		s.Line("{} added {} {}", n, result, facts());
+		for (int ticks = 0; ticks < 4; ++ticks) {
+			core->GetGame()->GameTime = EFFECT_TIME + ticks;
+			who->RefreshEffects();
+			s.Line("{} {} {}", n, ticks, facts());
+			who->fxqueue.Cleanup();
+		}
+		core->GetGameControl()->SetScreenFlags(ScreenFlags::Cutscene, BitOp::NAND);
+		Gone(map, who);
+	}
+}
+
+// Inputs 7571, 300 times, each with the seed 7571 + number: Cure:Death 0..3 (0 is, else CurrentHPModifier), kind 0..5, the bit 0x10000 0..1, the bit 0x20000 0..3 (0 has it), amounts -20..50, 1..70 and 0..150 percent (none below 0), caster 0..4 (the
+// member, an enemy, somebody in ar0110, a door, nobody; the enemy for nobody if it raises, D1153), a dead target 0..1, blood rage 0..4 (0 has it), hit points 1..60, OpcodeTime. The member has a lay on hands of 14, monk 8, cleric 6 levels. The
+// target has marks with the timings 2, 9 and 0x1000 in the list. The lines of OpcodeSteps with HarmMore and "area place orientation".
+static void HealingOpcodes(VectorFile& file, const std::string& game)
+{
+	const OpcodePeople people = HarmWorld(game);
+	Map* map = people.who->GetCurrentArea();
+	Map* other = core->GetGame()->GetMap(ResRef("ar0110"), false);
+	if (!other) Fail(__LINE__);
+	Isolate(other);
+	Actor* away = AddCreature(other, "protagon", Point(400, 400));
+	Put(people.who, { { IE_LAYONHANDSAMOUNT, 14 }, { IE_LEVELMONK, 8 }, { IE_LEVELCLERIC, 6 } });
+	Events();
+	Scriptable* const casters[] = { people.who, people.other, away, map->TMap->GetDoor(size_t(0)), nullptr };
+	Section s(file, "opcodes of healing and raising in " + game);
+	Inputs in { 7571 };
+	for (int n = 0; n < 300; ++n) {
+		const bool isCure = in.pick(0, 3) == 0;
+		const int kind = in.pick(0, 5);
+		const bool raises = in.pick(0, 1);
+		const bool ends = in.pick(0, 3) == 0;
+		const int added = in.pick(-20, 50);
+		const int fixed = in.pick(1, 70);
+		const int percentage = in.pick(0, 150);
+		int which = in.pick(0, 4);
+		if (which == 4 && (isCure || raises)) which = 1;
+		const bool isDead = in.pick(0, 1);
+		const bool isRaging = in.pick(0, 4) == 0;
+		const int points = in.pick(1, 60);
+		const OpcodeTime time(in);
+		Actor* who = NewTarget(map, 7571 + n, { { IE_HITPOINTS, points } });
+		if (isDead) {
+			who->Die(nullptr);
+			Put(who, { { IE_STATE_ID, STATE_DEAD }, { IE_HITPOINTS, 0 } });
+			(who->*Get(TriggersOf())).clear();
+			Events();
+			Seed(7571 + n);
+		}
+		if (isRaging) who->SetSpellState(SS_BLOODRAGE);
+		const SavedPerson before(who);
+		InList(who, MARK, 1, 0);
+		who->fxqueue.AddEffect(OpcodeEffect(MARK, 2, 0, FX_DURATION_INSTANT_WHILE_EQUIPPED, 0));
+		who->fxqueue.AddEffect(OpcodeEffect(MARK, 3, 0, FX_DURATION_ABSOLUTE, EFFECT_TIME + 1000));
+		const ieDword second = ieDword(kind) | (raises ? 0x10000 : 0) | (ends ? 0x20000 : 0);
+		auto fx = OpcodeEffect(OpcodeNumber(isCure ? "Cure:Death" : "CurrentHPModifier"), kind == 1 ? fixed : kind == 2 ? percentage : added, second, time.timing, time.duration);
+		OpcodeSteps(s, n, AddedBy(casters[which], who, std::move(fx)), before, [](const Actor* one) {
+			return fmt::format("{} {} {} {}", HarmMore(one), Text(one->GetCurrentArea()->GetScriptRef()), Str(one->Pos), int(one->GetOrientation()));
+		});
+		Gone(who->GetCurrentArea(), who);
+	}
+}
+
+// Inputs 7581, 120 times, each with the seed 7581 + number: 1..2 poisons, each with the kind 0..8 (the second one another kind, as two equal ones are D1026), amount 0..5, third parameter 0..3, frequency 0..3, timing 0..3 (0 and 1 are 0 with 2..60
+// seconds, 9, 1; a percentage always ends, D1020, and the kind 8 has the timing 9 instead of 1, D1029) and icon 0..2 (0 has 20). Then 0..3 (0 haste, 1 slowness in the list), caster 0..2 (the member, an enemy, nobody), ticks of a step 0..5 (1, 7, 15, 90,
+// 105, 180), the cure of poison 0..3 (0 has it). 500 hit points. "number added results OpcodeFacts HarmMore", then "number time ..." for 40 refreshes at multiples of the step, with a clean up behind each and without the triggers of the last one. The cure
+// comes in front of the 20th.
+static void PoisonOpcodes(VectorFile& file, const std::string& game)
+{
+	const OpcodePeople people = HarmWorld(game);
+	Map* map = people.who->GetCurrentArea();
+	Scriptable* const casters[] = { people.who, people.other, nullptr };
+	const int opcode = OpcodeNumber("State:Poisoned");
+	if (opcode < 0) Fail(__LINE__);
+	Section s(file, "opcodes of poison in " + game);
+	Inputs in { 7581 };
+	for (int n = 0; n < 120; ++n) {
+		const int count = in.pick(1, 2);
+		const int firstKind = in.pick(0, 8);
+		const int otherKind = (firstKind + in.pick(1, 8)) % 9;
+		std::vector<std::unique_ptr<Effect>> poisons;
+		for (const int kind : { firstKind, otherKind }) {
+			const int amount = in.pick(0, 5);
+			const int third = in.pick(0, 3);
+			const int frequency = in.pick(0, 3);
+			int timing = std::vector<int> { FX_DURATION_INSTANT_LIMITED, FX_DURATION_INSTANT_LIMITED, FX_DURATION_INSTANT_PERMANENT_AFTER_BONUSES, FX_DURATION_INSTANT_PERMANENT }[in.pick(0, 3)];
+			const int seconds = in.pick(2, 60);
+			const int icon = in.pick(0, 2) ? 0 : 20;
+			if (kind == 1) timing = FX_DURATION_INSTANT_LIMITED;
+			if (kind == 8 && timing == FX_DURATION_INSTANT_PERMANENT) timing = FX_DURATION_INSTANT_PERMANENT_AFTER_BONUSES;
+			auto fx = OpcodeEffect(opcode, amount, kind, timing, timing == FX_DURATION_INSTANT_LIMITED ? seconds : 0);
+			fx->Parameter3 = third;
+			fx->Parameter4 = frequency;
+			fx->IsVariable = icon;
+			poisons.push_back(std::move(fx));
+		}
+		const int speed = in.pick(0, 3);
+		Scriptable* caster = casters[in.pick(0, 2)];
+		const int step = std::vector<int> { 1, 7, 15, 90, 105, 180 }[in.pick(0, 5)];
+		const bool hasCure = in.pick(0, 3) == 0;
+		Actor* who = NewTarget(map, 7581 + n, { { IE_HITPOINTS, 500 }, { IE_MAXHITPOINTS, 500 }, { IE_CON, 10 } });
+		const SavedPerson before(who);
+		if (speed < 2) InList(who, OpcodeNumber(speed ? "State:Slowed" : "State:Hasted"), 0, 0);
+		std::string results;
+		for (int i = 0; i < count; ++i) results += (i ? "," : "") + AddedBy(caster, who, std::move(poisons[i]));
+		s.Line("{} added {} {}{}", n, results, OpcodeFacts(before), HarmMore(who));
+		for (int k = 1; k < 41; ++k) {
+			const int time = (EFFECT_TIME / step + k) * step;
+			core->GetGame()->GameTime = time;
+			(who->*Get(TriggersOf())).clear();
+			if (hasCure && k == 20) AddedBy(people.other, who, OpcodeEffect(OpcodeNumber("Cure:Poison"), 0, 0, FX_DURATION_INSTANT_PERMANENT, 0));
+			who->RefreshEffects();
+			s.Line("{} {} {}{}", n, time, OpcodeFacts(before), HarmMore(who));
+			who->fxqueue.Cleanup();
+		}
+		Gone(map, who);
+	}
+}
+
+// Inputs 7591, 160 times, each with the seed 7591 + number: kind 0..15 (in IWD2 14 for 10 and 13, D1027), amount 0..5, frequency 0..3, timing 0..2 (0 and 1 are 0 with 2..60 seconds, else 9; a percentage always ends, D1020), icon 0..2 (0 has 20, but not for
+// the kinds 10 and 13, whose icons then have another order, D1028), haste or slowness as for the poisons, caster 0..2 as there, state 0..9 (0 dead, 1 petrified, 2 frozen), the cure of diseases 0..3 (0 has it). 500 hit points. Only one disease at a time
+// (D1025). The lines are those of the poisons, but all times are multiples of the time between two points of damage, also the one when it is added, as other times show D1028.
+static void DiseaseOpcodes(VectorFile& file, const std::string& game)
+{
+	const OpcodePeople people = HarmWorld(game);
+	Map* map = people.who->GetCurrentArea();
+	Scriptable* const casters[] = { people.who, people.other, nullptr };
+	const int opcode = OpcodeNumber("State:Diseased");
+	if (opcode < 0) Fail(__LINE__);
+	Section s(file, "opcodes of diseases in " + game);
+	Inputs in { 7591 };
+	for (int n = 0; n < 160; ++n) {
+		int kind = in.pick(0, 15);
+		const int amount = in.pick(0, 5);
+		const int frequency = in.pick(0, 3);
+		const bool isLimited = in.pick(0, 2) < 2 || kind == 1;
+		const int seconds = in.pick(2, 60);
+		const bool hasIcon = in.pick(0, 2) == 0 && kind != 10 && kind != 13;
+		const int speed = in.pick(0, 3);
+		Scriptable* caster = casters[in.pick(0, 2)];
+		const int state = in.pick(0, 9);
+		const bool hasCure = in.pick(0, 3) == 0;
+		if (game == "iwd2" && (kind == 10 || kind == 13)) kind = 14;
+		Actor* who = NewTarget(map, 7591 + n, { { IE_HITPOINTS, 500 }, { IE_MAXHITPOINTS, 500 }, { IE_STR, 14 }, { IE_DEX, 14 }, { IE_CON, 14 }, { IE_INT, 14 }, { IE_WIS, 14 }, { IE_CHR, 14 }, { IE_MOVEMENTRATE, 9 },
+							{ IE_STATE_ID, state == 0 ? STATE_DEAD : state == 1 ? STATE_PETRIFIED : state == 2 ? STATE_FROZEN : 0 } });
+		const SavedPerson before(who);
+		if (speed < 2) InList(who, OpcodeNumber(speed ? "State:Slowed" : "State:Hasted"), 0, 0);
+		const int step = int(who->GetAdjustedTime(15 * std::max(frequency, 1) * (kind == 3 ? std::max(amount, 1) : 1)));
+		core->GetGame()->GameTime = 1000 * step;
+		auto fx = OpcodeEffect(opcode, amount, kind, isLimited ? FX_DURATION_INSTANT_LIMITED : FX_DURATION_INSTANT_PERMANENT_AFTER_BONUSES, isLimited ? seconds : 0);
+		fx->Parameter4 = frequency;
+		fx->IsVariable = hasIcon ? 20 : 0;
+		const std::string result = AddedBy(caster, who, std::move(fx));
+		s.Line("{} added {} {}{}", n, result, OpcodeFacts(before), HarmMore(who));
+		for (int k = 1; k < 41; ++k) {
+			core->GetGame()->GameTime = (1000 + k) * step;
+			(who->*Get(TriggersOf())).clear();
+			if (hasCure && k == 20) AddedBy(people.other, who, OpcodeEffect(OpcodeNumber("Cure:Disease"), 0, 0, FX_DURATION_INSTANT_PERMANENT, 0));
+			who->RefreshEffects();
+			s.Line("{} {} {}{}", n, (1000 + k) * step, OpcodeFacts(before), HarmMore(who));
+			who->fxqueue.Cleanup();
+		}
+		Gone(map, who);
+	}
+}
+
+// Inputs 7601, 160 times: kind 0..5, amount 0..5, third parameter 0..3, frequency 0..3, timing 0..3 (0 and 1 are 0 with 2..60 seconds, 9, 1; a percentage always ends, D1020), haste or slowness as for the poisons, hit points 1..60, a check of them that
+// waits 0..3 (0 has it), ticks of a step 0..5 (1, 7, 16, 91, 106, 901). No icon (D1028). "number added result OpcodeFacts", then "number time OpcodeFacts" for 40 refreshes, one per step, with a clean up behind each.
+static void RegenerationOpcodes(VectorFile& file, const std::string& game)
+{
+	const OpcodePeople people = HarmWorld(game);
+	Map* map = people.who->GetCurrentArea();
+	const int opcode = OpcodeNumber("State:Regenerating");
+	if (opcode < 0) Fail(__LINE__);
+	Section s(file, "opcodes of regeneration in " + game);
+	Inputs in { 7601 };
+	for (int n = 0; n < 160; ++n) {
+		const int kind = in.pick(0, 5);
+		const int amount = in.pick(0, 5);
+		const int third = in.pick(0, 3);
+		const int frequency = in.pick(0, 3);
+		int timing = std::vector<int> { FX_DURATION_INSTANT_LIMITED, FX_DURATION_INSTANT_LIMITED, FX_DURATION_INSTANT_PERMANENT_AFTER_BONUSES, FX_DURATION_INSTANT_PERMANENT }[in.pick(0, 3)];
+		const int seconds = in.pick(2, 60);
+		const int speed = in.pick(0, 3);
+		const int points = in.pick(1, 60);
+		const bool waits = in.pick(0, 3) == 0;
+		const int step = std::vector<int> { 1, 7, 16, 91, 106, 901 }[in.pick(0, 5)];
+		if (kind == 1) timing = FX_DURATION_INSTANT_LIMITED;
+		Actor* who = NewTarget(map, 7601 + n, { { IE_HITPOINTS, points } });
+		const SavedPerson before(who);
+		if (speed < 2) InList(who, OpcodeNumber(speed ? "State:Slowed" : "State:Hasted"), 0, 0);
+		if (waits) who->Timers.checkHP = 2;
+		auto fx = OpcodeEffect(opcode, amount, kind, timing, timing == FX_DURATION_INSTANT_LIMITED ? seconds : 0);
+		fx->Parameter3 = third;
+		fx->Parameter4 = frequency;
+		const std::string result = AddedBy(people.other, who, std::move(fx));
+		s.Line("{} added {} {}", n, result, OpcodeFacts(before));
+		for (int k = 1; k < 41; ++k) {
+			core->GetGame()->GameTime = EFFECT_TIME + k * step;
+			who->RefreshEffects();
+			s.Line("{} {} {}", n, EFFECT_TIME + k * step, OpcodeFacts(before));
+			who->fxqueue.Cleanup();
+		}
+		Gone(map, who);
+	}
+}
+
+// "; item in the magic slot, slot in use"
+static std::string MagicMore(const Actor* who)
+{
+	const CREItem* item = who->inventory.GetSlotItem(Inventory::GetMagicSlot());
+	return fmt::format("; magic {} slot {}", item ? Text(item->ItemResRef) : "-", who->inventory.GetEquipped());
+}
+
+// Inputs 7611, seed 7611, 300 times: kind 0..3, high word 0..2 (0, 1, 3; 2 is D1023), a magic weapon in use 0..3 (0 has none, 1 one that nothing dispels), level of the caster and first parameter 1..20, OpcodeTime, then 0..6 marks in the list, each with a
+// level 0..2 (5, 10, 15) and whether it can be dispelled 0..3 (0 cannot). The lines of OpcodeSteps with MagicMore.
+static void DispelOpcodes(VectorFile& file, const std::string& game)
+{
+	const OpcodePeople people = HarmWorld(game);
+	Actor* who = people.who;
+	const SavedPerson start(who);
+	Section s(file, "opcodes that dispel in " + game);
+	Seed(7611);
+	Inputs in { 7611 };
+	for (int n = 0; n < 300; ++n) {
+		const int kind = in.pick(0, 3);
+		const int word = std::vector<int> { 0, 1, 3 }[in.pick(0, 2)];
+		const int weapon = in.pick(0, 3);
+		const int level = in.pick(1, 20);
+		const int first = in.pick(1, 20);
+		const OpcodeTime time(in);
+		start.Restore();
+		WearAndHold(who, weapon == 0 ? "-" : weapon == 1 ? "m0:wsword^1000000" : "m0:wsword", weapon ? "m0" : "-");
+		Events();
+		const SavedPerson before(who);
+		for (int count = in.pick(0, 6), i = 0; i < count; ++i) {
+			auto mark = OpcodeEffect(MARK, i, 0, FX_DURATION_INSTANT_PERMANENT_AFTER_BONUSES, 0);
+			mark->CasterLevel = std::vector<int> { 5, 10, 15 }[in.pick(0, 2)];
+			mark->Resistance = in.pick(0, 3) ? FX_CAN_DISPEL : 0;
+			who->fxqueue.AddEffect(std::move(mark));
+		}
+		auto fx = OpcodeEffect(OpcodeNumber("DispelEffects"), first, ieDword(word << 16 | kind), time.timing, time.duration);
+		fx->CasterLevel = level;
+		OpcodeSteps(s, n, AddedBy(people.other, who, std::move(fx)), before, MagicMore);
+	}
+}
+
+// Inputs 7621, 300 times, each with the seed 7621 + number: first parameter 0..1 (0 has 0, so the level of the owner counts, else 1..15), level of the owner 0..12, owner 0..4 (0 to 2 a cleric, the target, a door), his alignment 0..2 (lawful good, neutral
+// and evil), somebody alive 0..3 (0 is), who cannot be turned 0..4 (0 is), level of the target 1..12, OpcodeTime. The opcode is TurnUndead, or RetreatFrom2 in BG2. The lines of OpcodeSteps with HarmMore and the orders of the target.
+static void TurnOpcodes(VectorFile& file, const std::string& game)
+{
+	const OpcodePeople people = HarmWorld(game);
+	Actor* cleric = people.who;
+	Map* map = cleric->GetCurrentArea();
+	const int opcode = OpcodeNumber(game == "bg2" ? "RetreatFrom2" : "TurnUndead");
+	if (opcode < 0) Fail(__LINE__);
+	Put(cleric, { { IE_CLASS, 3 }, { IE_VISUALRANGE, 28 } });
+	Section s(file, "opcodes that turn undead in " + game);
+	Inputs in { 7621 };
+	for (int n = 0; n < 300; ++n) {
+		const bool hasLevel = in.pick(0, 1);
+		const int drawn = in.pick(1, 15);
+		const int own = in.pick(0, 12);
+		const int owner = in.pick(0, 4);
+		const int alignment = 0x11 + in.pick(0, 2);
+		const int general = in.pick(0, 3) ? GEN_UNDEAD : 1;
+		const int isImmune = in.pick(0, 4) == 0;
+		const int level = in.pick(1, 12);
+		const OpcodeTime time(in);
+		Put(cleric, { { IE_TURNUNDEADLEVEL, own }, { IE_ALIGNMENT, alignment }, { IE_XP, 1000 } });
+		Actor* who = NewTarget(map, 7621 + n, { { IE_GENERAL, general }, { IE_NOTURNABLE, isImmune }, { IE_CLASS, 2 }, { IE_LEVEL, level }, { IE_EA, EA_ENEMY }, { IE_TURNUNDEADLEVEL, own }, { IE_VISUALRANGE, 28 } });
+		const SavedPerson before(who);
+		Scriptable* const owners[] = { cleric, cleric, cleric, who, map->TMap->GetDoor(size_t(0)) };
+		const std::string result = AddedBy(owners[owner], who, OpcodeEffect(opcode, hasLevel ? drawn : 0, 0, time.timing, time.duration));
+		OpcodeSteps(s, n, result, before, [](const Actor* one) { return HarmMore(one) + " orders " + Orders(one); });
+		Gone(map, who);
+	}
+}
+
 static void OpcodeVectors(VectorFile& file)
 {
 	for (const char* game : { "bg2", "iwd2" }) Guarded(file, fmt::format("opcodes: delayed stuns in {}", game), [&] { DelayedStuns(file, game); });
@@ -900,18 +1315,26 @@ static void OpcodeVectors(VectorFile& file)
 		{ "sleep", { "bg2", "how", "iwd2" }, SleepOpcodes },
 		{ "cures", { "bg2", "iwd2", "pst" }, CureOpcodes },
 	};
-	for (const auto& one : changing) {
-		for (const char* game : std::get<1>(one)) Guarded(file, fmt::format("opcodes: {} in {}", std::get<0>(one), game), [&] { std::get<2>(one)(file, game); });
-	}
+	const auto run = [&](const decltype(changing)& groups) {
+		for (const auto& one : groups) {
+			for (const char* game : std::get<1>(one)) Guarded(file, fmt::format("opcodes: {} in {}", std::get<0>(one), game), [&] { std::get<2>(one)(file, game); });
+		}
+	};
+	run(changing);
 	Guarded(file, "opcodes: petrified in iwd2", [&] { Petrified(file); });
+	run({
+		{ "damage", { "bg2", "bg2ee", "iwd2", "pst" }, DamageOpcodes },
+		{ "death", { "bg2", "iwd2" }, DeathOpcodes },
+		{ "healing", { "bg2", "iwd2" }, HealingOpcodes },
+		{ "poison", { "bg2", "bg2ee", "iwd2" }, PoisonOpcodes },
+		{ "diseases", { "bg2", "how", "iwd2" }, DiseaseOpcodes },
+		{ "regeneration", { "bg2", "iwd2" }, RegenerationOpcodes },
+		{ "dispel", { "bg2", "bg2ee" }, DispelOpcodes },
+		{ "turning", { "bg2", "how" }, TurnOpcodes },
+	});
 }
 
 // ---- T625 ----
-
-static std::string StatOf(const Actor* who, int stat)
-{
-	return fmt::format("{}/{}", int32_t(who->BaseStats[stat]), int32_t(who->Modified[stat]));
-}
 
 static void KnownOpcodes(VectorFile& file)
 {
@@ -1181,6 +1604,136 @@ static void KnownOpcodes(VectorFile& file)
 					Events();
 				}
 			}
+		}
+	});
+	// Poison, disease and regeneration of 10 percent of 60 hit points with 15 to 60 ticks left when it is added at 1005 (a tick where both work), then without an end (0): "opcode left step = hit points list" when it is added and in 4 refreshes, each 15 ticks later
+	const std::string last = "poison and disease in the last second (D1020)";
+	Guarded(file, "opcodes: " + last, [&] {
+		const OpcodePeople people = HarmWorld("bg2");
+		Map* map = people.who->GetCurrentArea();
+		Section s(file, last, Section::ALL);
+		for (const char* name : { "State:Poisoned", "State:Diseased", "State:Regenerating" }) {
+			for (const int left : { 15, 16, 29, 30, 44, 45, 59, 60, 0 }) {
+				Actor* who = NewTarget(map, 7582, {});
+				core->GetGame()->GameTime = EFFECT_TIME + 5;
+				AddedBy(people.other, who, OpcodeEffect(OpcodeNumber(name), 10, 1, left ? FX_DURATION_ABSOLUTE : FX_DURATION_INSTANT_PERMANENT_AFTER_BONUSES, left ? EFFECT_TIME + 5 + left : 0));
+				for (int step = 0; step < 5; ++step) {
+					if (step) {
+						core->GetGame()->GameTime = EFFECT_TIME + 5 + 15 * step;
+						who->RefreshEffects();
+					}
+					s.Line("{} {} {} = {} {}", OpcodeNumber(name), left, step, StatOf(who, IE_HITPOINTS), OpcodeEffects(who->fxqueue));
+					who->fxqueue.Cleanup();
+				}
+				Gone(map, who);
+			}
+		}
+	});
+	// Two diseases or poisons of 2 points per second, alone (0) or with a third one of 1 point in front (1): "opcode third step = hit points" when all are added at 1005 and in 20 refreshes, each 15 ticks later
+	const std::string equal = "two equal diseases and poisons (D1025, D1026)";
+	Guarded(file, "opcodes: " + equal, [&] {
+		const OpcodePeople people = HarmWorld("bg2");
+		Map* map = people.who->GetCurrentArea();
+		Section s(file, equal, Section::ALL);
+		for (const char* name : { "State:Diseased", "State:Poisoned" }) {
+			for (int third = 0; third < 2; ++third) {
+				Actor* who = NewTarget(map, 7592, { { IE_HITPOINTS, 200 }, { IE_MAXHITPOINTS, 200 } });
+				core->GetGame()->GameTime = EFFECT_TIME + 5;
+				for (int i = 1 - third; i < 3; ++i) AddedBy(people.other, who, OpcodeEffect(OpcodeNumber(name), i ? 2 : 1, 2, FX_DURATION_INSTANT_PERMANENT_AFTER_BONUSES, 0));
+				for (int step = 0; step < 21; ++step) {
+					if (step) {
+						core->GetGame()->GameTime = EFFECT_TIME + 5 + 15 * step;
+						who->RefreshEffects();
+					}
+					s.Line("{} {} {} = {}", OpcodeNumber(name), third, step, StatOf(who, IE_HITPOINTS));
+				}
+				Gone(map, who);
+			}
+		}
+	});
+	// A disease of the kinds 10 and 13 with the amounts 0 and 3 on the fighter: "kind amount step OpcodeFacts" when it is added and in two refreshes. Then all other kinds of a disease (0 to 15) and of a regeneration (0 to 5) with the icon 20 and the amount 2 at
+	// 1000, 1001 and 1002, where nothing happens: "icon opcode kind step icons spell state of a disease"
+	const std::string fighter = "what a disease takes from a fighter in IWD2 (D1027, D1028)";
+	Guarded(file, "opcodes: " + fighter, [&] {
+		const OpcodePeople people = HarmWorld("iwd2");
+		Actor* who = people.who;
+		Put(who, { { IE_MOVEMENTRATE, 9 } });
+		const SavedPerson start(who);
+		Section s(file, fighter, Section::ALL);
+		Seed(7593);
+		const int disease = OpcodeNumber("State:Diseased");
+		for (const int kind : { 10, 13 }) {
+			for (const int amount : { 0, 3 }) {
+				start.Restore();
+				for (int step = 0; step < 3; ++step) {
+					if (step) who->RefreshEffects(); else AddedBy(people.other, who, OpcodeEffect(disease, amount, kind, FX_DURATION_INSTANT_PERMANENT_AFTER_BONUSES, 0));
+					s.Line("{} {} {} {}", kind, amount, step, OpcodeFacts(start));
+				}
+			}
+		}
+		for (const int opcode : { disease, OpcodeNumber("State:Regenerating") }) {
+			for (int kind = 0; kind < (opcode == disease ? 16 : 6); ++kind) {
+				if (kind == 10 || kind == 13) continue;
+				start.Restore();
+				auto fx = OpcodeEffect(opcode, 2, kind, FX_DURATION_INSTANT_LIMITED, 30);
+				fx->IsVariable = 20;
+				AddedBy(people.other, who, std::move(fx));
+				for (int step = 0; step < 3; ++step) {
+					core->GetGame()->GameTime = EFFECT_TIME + step;
+					if (step) who->RefreshEffects();
+					s.Line("icon {} {} {} {} {}", opcode, kind, step, IconsOf(who->PCStats->States), int(who->HasSpellState(SS_DISEASED)));
+				}
+				Events();
+			}
+		}
+	});
+	// A poison of the kind 8 with the amount 2 and the timing 1 on the fighter, whose constitution is 14: "step = constitution list" when it is added and in three refreshes
+	const std::string blade = "a blade with poison that lasts for good (D1029)";
+	Guarded(file, "opcodes: " + blade, [&] {
+		const OpcodePeople people = HarmWorld("iwd2");
+		Actor* who = people.who;
+		Section s(file, blade, Section::ALL);
+		AddedBy(people.other, who, OpcodeEffect(OpcodeNumber("State:Poisoned"), 2, 8, FX_DURATION_INSTANT_PERMANENT, 0));
+		for (int step = 0; step < 4; ++step) {
+			if (step) who->RefreshEffects();
+			s.Line("{} = {} {}", step, StatOf(who, IE_CON), OpcodeEffects(who->fxqueue));
+		}
+	});
+	// Inputs 7612, seed 7612, 200 times: level of the caster 1..20 and of the mage with the magic weapon 1..20, the high word 2 and the kind 1: "number caster mage draws number = whether the weapon is gone"
+	const std::string weapon = "the dispel of a magic weapon (D1023)";
+	Guarded(file, "opcodes: " + weapon, [&] {
+		const OpcodePeople people = HarmWorld("bg2");
+		Actor* who = people.other;
+		const SavedPerson start(who);
+		Section s(file, weapon, Section::ALL);
+		Seed(7612);
+		Inputs in { 7612 };
+		for (int n = 0; n < 200; ++n) {
+			start.Restore();
+			const int caster = in.pick(1, 20);
+			const int level = in.pick(1, 20);
+			Put(who, { { IE_LEVEL, level } });
+			WearAndHold(who, "m0:wsword", "m0");
+			auto fx = OpcodeEffect(OpcodeNumber("DispelEffects"), 0, 2 << 16 | 1, FX_DURATION_INSTANT_PERMANENT, 0);
+			fx->CasterLevel = caster;
+			Draws();
+			AddedBy(people.who, who, std::move(fx));
+			const int draws = Draws();
+			s.Line("{} {} {} draws {} = {}", n, caster, level, draws, int(who->inventory.IsSlotEmpty(Inventory::GetMagicSlot())));
+			Events();
+		}
+	});
+	// Somebody frozen with the hit points -5, 0 and 5 thaws: "hit points result = hit points state" when the cure is added
+	const std::string thaw = "the thaw of somebody with hit points below 0 (D1156)";
+	Guarded(file, "opcodes: " + thaw, [&] {
+		const OpcodePeople people = HarmWorld("bg2");
+		Map* map = people.who->GetCurrentArea();
+		Section s(file, thaw, Section::ALL);
+		for (const int points : { -5, 0, 5 }) {
+			Actor* who = NewTarget(map, 7543, { { IE_HITPOINTS, points }, { IE_STATE_ID, STATE_FROZEN } });
+			const std::string result = AddedBy(people.other, who, OpcodeEffect(OpcodeNumber("Cure:Defrost"), 0, 0, FX_DURATION_INSTANT_PERMANENT, 0));
+			s.Line("{} {} = {} {}", points, result, StatOf(who, IE_HITPOINTS), StatOf(who, IE_STATE_ID));
+			Gone(map, who);
 		}
 	});
 }

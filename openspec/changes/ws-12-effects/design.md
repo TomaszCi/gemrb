@@ -627,13 +627,16 @@ Implementation: the same C++ lines; `damage.blood` 20 to 140; `death.blood` 50 t
 | `opcodes of regeneration in {bg2,iwd2}` | 7601 | the kinds 0 to 5, amounts, third parameter, frequency, with a check of the hit points pending, 40 refreshes at ticks where it works | T764 |
 | `opcodes that dispel in {bg2,bg2ee}` | 7611 | the kinds 0 to 3 and the high words 0, 1 and 3, a magic weapon with and without the bit against it, up to six effects of three levels | T765 |
 | `opcodes that turn undead in {bg2,how}` | 7621 | owner a cleric, the target itself, a door; the level in the effect or of the owner, a target that cannot be turned | T765 |
-| known: `poison and disease in the last second (D1020)` | 7582 | a percentage with 15 to 60 ticks left and without an end. Less than 15 end C++, so they are only in the test | T762 |
+| known: `poison and disease in the last second (D1020)` | 7582 | a percentage of a poison, a disease and a regeneration with 15 to 60 ticks left and without an end. Less than 15 end C++, so they are only in the test | T762 |
 | known: `two equal diseases and poisons (D1025, D1026)` | 7592 | two equal ones, alone and with a third in front, 20 refreshes | T762, T763 |
 | known: `what a disease takes from a fighter in IWD2 (D1027, D1028)` | 7593 | the kinds 10 and 13, and the icons of all kinds at ticks where nothing happens | T763, T764 |
-| known: `a blade with poison that lasts for good (D1029)` | 7583 | the kind 8 with the timing 1, 3 refreshes | T762 |
+| known: `a blade with poison that lasts for good (D1029)` | none, as nothing is drawn | the kind 8 with the timing 1, 3 refreshes | T762 |
 | known: `the dispel of a magic weapon (D1023)` | 7612 | the high word 2 with the levels 1 to 20 on both sides, 200 times | T765 |
+| known: `the thaw of somebody with hit points below 0 (D1156)` | 7543 | the cure of a frozen state with the hit points -5, 0 and 5 | T759 |
 
-D1153 and the cases of D1020 with less than a second end C++: `BLOOD_ONLY`, with D1153 in T761.
+The targets are fighters, as an innocent takes reputation, of which the test game has none (D923). Stunning damage never heals and stays low, as it brings a sleep whose end wraps (D1017). The tests take back D910 for the damage.
+
+D1153 ends C++: `BLOOD_ONLY`, in T761. The cases of D1020 with less than a second end C++ too, and are only in its test.
 
 #### Slice 4: things
 

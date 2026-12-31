@@ -56,3 +56,6 @@ Wrong versions: 40 in 10 min, 6 again in 2 min, 15 in 5 min.
 2026-12-31 22:14 UTC stage 2: the guarded run of slice 1 passed, pushed
 2026-12-31 22:33 UTC stage 2: vectors and tests of slice 2 done in 32 min (14 of them beside the guarded run), three compilations: 15 tests fail on assertions. D1024, D1029 and D1034 to D1038, D1040 and D1155 were seen in the run. The implementation of slice 2 starts
 2026-12-31 22:44 UTC stage 2: slice 2 implemented in 11 min, 1273 tests of world and fx pass without --guard. The orchestrator compared it with C++. D1156 is new, its test joins slice 3. Unsure 57 to 60 are new. The guarded run starts in a clone, the test coder of slice 3 beside it
+2026-12-31 22:54 UTC stage 2: the user asked: when stage 2 is done, prepare the prompt for stage 3 and execute it right away. Still no merge, so stage 3 gets the branch TomaszCi/ws-12-stg-3 from TomaszCi/ws-12-stg-2 and not from origin/blood-migration
+2026-12-31 22:59 UTC stage 2: the guarded run of slice 2 passed, pushed
+2026-12-31 23:27 UTC stage 2: vectors and tests of slice 3 done in 42 min (15 of them beside the guarded run), four compilations: 14 tests fail on assertions. D1023, D1025 to D1029 and D1156 were seen in the run. The implementation of slice 3 starts
