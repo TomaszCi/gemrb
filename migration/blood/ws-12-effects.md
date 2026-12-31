@@ -143,6 +143,8 @@ From the plan of stage 2, all read and not run. Lines are those of `gemrb/plugin
 | 52 | Without `splstate.ids` there are only 192 spell states, so prone (249) and diseased (250) are never set (`FXOpcodes.cpp:2233`, 3256; `Actor.cpp:2290` to 2301) | the handlers set them in all games | keep |
 | 53 | A stun by hit points shows the icon of Icewind Dale (44) in the refresh that rolls, also in BG2, and only that refresh sets `IE_HELD` (2391 to 2393; seen in the run, T748) | later refreshes show the usual icon and do not hold | keep |
 | 54 | In PST the charm of a mage (source type 2) with an empty source would end all effects without a source (1269 to 1276; read) | no such effect is known in the data | keep |
+| 55 | In IWD2 a malus to hit after a bonus is ignored (+3, then -2 gives 3), but in the other order they add up to 1 (`CombatInfo.cpp:21` to 45; read) | the order of two effects should not matter | keep |
+| 56 | The kind 16 of the armor class replaces the natural one if the total is higher, also in games where a high armor class is good (1015; read) | in IWD2 it lowers a good armor class | keep |
 
 ## A handler that gives its effect a new timing
 

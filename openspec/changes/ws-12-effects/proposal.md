@@ -72,6 +72,8 @@ Stage 1, found by reading all of `Effect.*`, `EffectQueue.*`, `EffectMgr.h` and 
 | D1043 | a loss of more reputation than there is gives the highest reputation in the enhanced editions, as D923 (3666) | the lowest one | read |
 | D1044 | a script for a slot of 8 or more ends the program (3312, `Scriptable.cpp:122`) | nothing changes | it ends C++ |
 | D1153 | raising somebody by an effect without a caster and without an owner uses a null pointer (944 to 948) | he is raised where he is | it ends C++ |
+| D1154 | in PST a permanent charm from a spell takes back its own spell, which applies the same effect again, without end (1269 to 1276, `EffectQueue.cpp:1424` to 1473) | a permanent one does not take its spell back | read. It ends C++ |
+| D1155 | the bonus to the most hit points also works on somebody with hit points below 0, as the test compares without a sign (1655) | it does nothing for him, as with 0 | read |
 
 Those of stage 2 were confirmed by reading only. Lines without a file are those of `FXOpcodes.cpp`. The test coder writes "yes" when a run has shown them.
 
@@ -81,14 +83,14 @@ Numbers without a description are free.
 | Stage | Numbers | Used so far | Where they are described |
 |---|---|---|---|
 | 1 | D1004 to D1019 | to D1019 | above |
-| 2 | D1020 to D1044, D1153 | all | above |
+| 2 | D1020 to D1044, D1153 to D1155 | all | above |
 | 3 | D1045 to D1069 | to D1056 | `design.md`, "Stage 3" |
 | 4 | D1070 to D1094 | to D1090 | `design.md`, "Stage 4" |
 | 5 | D1095 to D1114 | to D1102 | `design.md`, "Stage 5" |
 | 6 | D1115 to D1134 | to D1123 | `design.md`, "Stage 6" |
 | 7 | D1135 to D1144 | none | |
 | 1, more | D1145 to D1152 | all | above |
-| free for any stage | from D1154 | none | |
+| free for any stage | from D1156 | none | |
 
 ## Out of scope
 
