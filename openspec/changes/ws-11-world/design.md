@@ -2135,7 +2135,7 @@ The defects do not come back, and C++ does not change. The test undoes them betw
 - The demo has no `effects.ids`, so C++ applies the cure of `ResetState` and the five cures of a death without an opcode. `trace_events` adds these.
 - `ar0110` comes back in tick 1100 with the script `CAV0END` of a region. Each of its turns draws one number (`GameScript::Update`), so T628 has the layer `DrawingScripts`. `demo_area` takes the scripts of areas, doors and containers away, as `Isolate` does.
 
-**Would need the same fix in C++** before both engines give equal ticks without the steps above: D910. These traces do not reach D921, D922, D842 and D845. It is an open point in `proposal.md`, and the live comparison of WS-16 needs the answer.
+**Not equal without the steps above:** D910. These traces do not reach D921, D922, D842 and D845. The user decided on 2026-12-31 that the C++ engine does not get these fixes, so the tests go on undoing them.
 
 - **T561** adds: an actor that others target, attack and follow is removed, then the area of others, and 30 ticks of `World.tick` run. No id that is gone appears in a queue.
 - **T564** adds 100 ticks of `ar0100` with `Recorded` and with the three layers `Off`. The expected calls are made from this list: for each tick `apply_all` for all actors from the last to the first, then the scripts of the game and of the area, then for each actor from the lowest `y` `clean_up` and the scripts of its slots if its turn has come (`ticks % SCRIPT_INTERVAL == id % SCRIPT_INTERVAL`), then doors, containers and regions. The time of the first call to `update_timer` has no effects.

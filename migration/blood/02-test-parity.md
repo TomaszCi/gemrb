@@ -102,10 +102,10 @@ line that a run of the C++ code wrote, if C++ can run it without undefined behav
 correct result. It is also a draft of a report for upstream (see [Upstream](01-strategy.md#upstream)).
 
 A fixed rule that a fight or a script reaches changes the state and the order of the random draws, so from its
-first use on a trace of a whole game differs from C++ in every line. For such a defect the reference gets the
-same fix: a commit of its own in the C++ code, which the user approves, with its vectors regenerated. Then both
-engines agree again. A defect that no trace reaches, such as a crash on a damaged file, needs no change
-in C++.
+first use on a trace of a whole game differs from C++ in every line. The C++ engine does not get the same fix: the
+user decided on 2026-12-31 that defects are fixed only in Blood. The test undoes the difference between two steps of
+the trace, as T628 does for D910, and names its D number. A trace that runs on without this step is compared only up
+to the first such difference.
 
 Tasks, after stage 12 of WS-11 is merged (they change files outside of this folder):
 
@@ -114,7 +114,7 @@ Tasks, after stage 12 of WS-11 is merged (they change files outside of this fold
 2. Search for defects that were copied, and fix them, tests first: `git grep -n 'defect of C++' -- blood`, the
    decisions in the proposals that keep an odd behavior of C++, and the short rest in
    [WS-11](ws-11-world.md#open-points).
-3. Before the first trace with effects (WS-12), fix the reachable ones in the C++ code as well.
+3. Before the first trace with effects (WS-12), list the reachable ones with the step that undoes each in a test.
 
 ## Reference build
 

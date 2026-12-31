@@ -39,7 +39,7 @@ of calls (WS-15). It comes from C++, before the Blood tests. No committed line o
 
 A defect of C++ is fixed in Blood and noted with a D number, never copied, also not behind a switch. Unsure whether
 it is a defect or meant: port it as it is and note it as an open point for the user. The fix in Blood never waits.
-The same fix in the C++ code, where a trace needs it, does wait for the user: list it as an open point. Details are in `migration/blood/02-test-parity.md`, "Known differences". Every role reports
+The C++ engine is not changed (decided by the user on 2026-12-31): where a trace reaches such a fix, the test undoes the difference. Details are in `migration/blood/02-test-parity.md`, "Known differences". Every role reports
 what it found of both kinds, and the last message lists them.
 
 ## Roles

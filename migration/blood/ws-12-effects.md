@@ -50,7 +50,7 @@ grow until WS-11 is merged, and gives each item a requirement or a reason why it
   - Plain: the penalty to hit of diseases in the third edition (`FXOpcodes.cpp:3214`) and of level drain (`6229`) is written only to the modified stat,
     and `ToHitStats::RefreshTotal` (`CombatInfo.cpp:207`) overwrites it before each attack. It is fixed here, with a D number.
   - Unsure: level drain takes away from `IE_TOHIT`, which helps the drained one in games where a lower value is better. Ask the user.
-- Before the first trace with effects the user decides whether D910 is fixed in C++ too, see [WS-11](ws-11-world.md#open-points).
+- The C++ engine keeps its defects (decided by the user on 2026-12-31), so the traces with effects undo D910 and the others that they reach in the test, see [Known differences](02-test-parity.md#known-differences).
 - The differential ticks of WS-11 run with empty lists of effects ("Isolation" in [design.md](../../openspec/changes/ws-11-world/design.md)). This workstream turns
   them on: the hash `fx=` of the trace, and the stats of a party that wears magic items.
 - From the code: spells that an effect teaches when a creature is loaded (`world/actor_loader.blood`), the things,

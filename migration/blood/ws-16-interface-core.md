@@ -71,7 +71,7 @@ grow until WS-11 is merged, and gives each item a requirement or a reason why it
 - The rain and snow are in `game.weather`, which `advance_weather` moves. `draw_particles` takes only the sparks of an area, so the parts of the weather
   need a function here.
 - The start of a game calls `change_map` with `forced`, see [WS-14](ws-14-savegame.md#inherited-obligations).
-- The live comparison with C++ needs the answer of the user about D910, D921, D922, D842 and D845, see [WS-11](ws-11-world.md#open-points).
+- The C++ engine keeps its defects (decided by the user on 2026-12-31). The live comparison has to undo D910, D921, D922, D842 and D845 or stop at the first of them, see [Known differences](02-test-parity.md#known-differences).
 - A projectile jumps ahead after a pause, a dialog or a fade (finding 1 under "Left over from stage 12" there). The loop is where a player sees it.
 - From WS-07 ([ws-07-audio.md](ws-07-audio.md), "Audio" in [blood/AGENTS.md](../../blood/AGENTS.md)): start the tasks of music and ambients, choose
   the device, give the listener, the hours and what is visible, call `update_occlusion` for each frame, and write

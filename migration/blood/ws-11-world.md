@@ -74,9 +74,9 @@ here, headless, null audio). Then differential traces on demo areas.
   - Finding 1: T629 runs with `Paths.mode` `.Immediate`, so its check of waiting paths only sees empty lists. It needs `.Queued`, with requests open when the check runs.
   - Finding 2: no case has a backoff that ends in the turn in which the actor leaves the area (`a%backoff=1` beside `a%backoff=3` in `Leavers` of `WorldVectorsTick.h`).
   - Finding 3: the filter for songs in `tick_tests.blood` may accept a wrong kind of song in `ar0110`, which has no songs.
-- **D910 in C++, for the user.** Should the fix also go into the C++ engine? The trace of T628 reaches the defect in tick 252 (the morale after a
-  hit). D921, D922, D842 and D845 are not reached by these traces, but other fights and journeys can reach them. Without the fixes the
-  engines give equal ticks only if a test undoes the difference. WS-12 (first trace with effects) and the live comparison of WS-16 need the answer.
+- **Defects of C++ stay in C++** (decided by the user on 2026-12-31): they are fixed only in Blood. The trace of T628 reaches D910 in tick 252 (the morale after a
+  hit), and the test undoes it. D921, D922, D842 and D845 are not reached by these traces, but other fights and journeys can reach them, see
+  [Known differences](02-test-parity.md#known-differences).
 - **Unsure points of stage 13, for the user.** Ported as in C++. The numbers are those of "Unsure" at the end of "Stage 13" in [design.md](../../openspec/changes/ws-11-world/design.md).
   - 1: an actor whom nobody sees runs "every 3 ticks", but it is every one or two, as the queues are made twice in a tick (`Actor.cpp:8417`). The review found no effect to see.
   - 2: "nobody can leave during a dialog" comes in each tick for everybody on the way to an exit, wherever they are (`Map.cpp:600`).
@@ -90,7 +90,7 @@ here, headless, null audio). Then differential traces on demo areas.
   - 11, Blood only: with pictures less than 33 ms apart, `WB_INCREASE_STORM` can go one picture early. Nothing sets it, see 9.
   - 12 and 13, for WS-12: the chance to hit of diseases and of level drain, see [WS-12](ws-12-effects.md#inherited-obligations).
   - 14: the comments at `Inventory.cpp:808` and `858` say that a flag also drops what cannot be dropped, but the condition always refuses then.
-- **Two possible crashes of C++.** Read, not run, and no known case reaches them. They have no D number. Blood handles both.
+- **Two possible crashes of C++.** Read, not run, and no known case reaches them. They have no D number. Blood handles both, and C++ stays as it is.
   - `PathFinderScheduler.cpp:621` uses the map of a request without a check. It is null if an actor without an area gets a new destination, for example
     when a script takes him out of the area in his own turn and his backoff ends in the same turn (`Map.cpp:535`). Only with queued
     searches: the immediate mode asks for the map first (line 92). In Blood nobody without an area asks for a path.

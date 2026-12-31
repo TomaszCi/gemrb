@@ -9,7 +9,7 @@ Times of stage 13: see the end of log.md
 
 - The [spike of WS-15](../../migration/blood/ws-15-gui-scripts.md#spike) and the benchmark of one frame of an area
   ([WS-16](../../migration/blood/ws-16-interface-core.md#performance-and-memory)). Both can change how WS-12 works.
-- The answer of the user about D910 in the C++ engine, before the first trace with effects. T628 undoes it in the test until then.
+- The user decided on 2026-12-31 that defects are fixed only in Blood, not in the C++ engine. The traces with effects undo D910 in the test, as T628 does.
 - Tests for D994, D989 and D991 (findings 5 and 6 of `review-stage12-2.md`), as D994 changes the random draws. This is a part of
   "Left over from stage 12" in [ws-11-world.md](../../migration/blood/ws-11-world.md#open-points).
 - From WS-12 on, two agents may write at the same time, with a second checkout: "Roles" in `stage.md`.
