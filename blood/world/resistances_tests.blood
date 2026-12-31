@@ -166,8 +166,17 @@ test "T732 immunity and magic resistance" {
                     put_stats(mut world, caster, [(feat_column, if feat != 0 { feat_bit } else { 0 }), (gemrb.ie.IE_FEAT_SPELL_PENETRATION, feat)])
                     let before = world.rng.clone()
                     let answer = resist_text(gemrb.fx.resist(mut world, mut fx, .Some(who)))
+                    let drawn = draws(mut before, world.rng)
+                    let told = fight_events_text(mut world)
+                    if answer == "goes on" && world.rules.opcode("Sequencer:Activate") == .Some(fx.effect.opcode) {
+                        // C++ tells of a resistance that does not count (D1147), as it does for an opcode that is resisted
+                        let other = fx.clone()
+                        other.effect.opcode = world.rules.opcode("StrengthModifier").get()?
+                        let _ = gemrb.fx.resist(mut world, mut other, .Some(who))
+                        told.push(fight_events_text(mut world))
+                    }
                     let _ = world.modify_actor(who) { mut a => a.previous = [] }
-                    v.line("$n $answer draws ${draws(mut before, world.rng)}${fight_events_text(mut world)}")
+                    v.line("$n $answer draws $drawn$told")
                 }
                 v.assert_equal("world.txt", "effect resistance in $game")?
             }
@@ -280,7 +289,13 @@ test "T733 saving throws against effects" {
 
                     let answer = resist_text(gemrb.fx.resist(mut world, mut fx, .Some(who)))
                     let used = bit(world.actor(who).get()?.core.flags & IF_USEDSAVE != 0)
-                    v.line("$n $answer ${signed(fx.effect.parameter1)} $used${fight_events_text(mut world)}")
+                    let amount = signed(fx.effect.parameter1)
+                    if fx.effect.save_type & 31 == 0 {
+                        // C++ halves them without a saving throw (D1145)
+                        if world.rules.opcode("Damage") == .Some(fx.effect.opcode) && fx.effect.is_variable & 0x200 != 0 { amount = amount / 2 }
+                        if is_iwd2 && evades && fx.effect.save_for_half != 0 { amount = amount / 2 }
+                    }
+                    v.line("$n $answer $amount $used${fight_events_text(mut world)}")
                 }
                 v.assert_equal("world.txt", "effect saves in $game")?
             }
@@ -527,6 +542,66 @@ test "T625 rows that end C++ (D1016)" {
             let _ = gemrb.fx.is_targeted(mut world, .None, who, 0, 7, LiveEffect {})
             world.move_actor(who, .None)?
             for row in [0u32, 1] { assert !gemrb.fx.is_targeted(mut world, .None, who, 0, row, LiveEffect {}) }
+        }
+    }
+}
+
+/// C++ halves the damage of effects that nobody can save against.
+test "T745 only a failed saving throw halves (D1145)" {
+    let (feat_column, feat_bit) = feat_stat(gemrb.ie.Feat.ImprovedEvasion)
+    provide { std.sys.Host, std.Log.Null } {
+        let lines = gemrb.testkit.section_lines("known_differences_world.txt", "half without a saving throw (D1145)")?
+        assert lines.len() == 12
+        for (i, game, title, opcode, half, flags, halved) in [
+            (0u64, "bg2", "damage", "Damage", 0u16, 0x200u16, 5i32), (1, "iwd2", "evasion", "StrengthModifier", 1, 0, 5), (2, "iwd2", "both", "Damage", 1, 0x200, 2),
+        ] {
+            provide { gemrb.res.Live(game_files(game)?), Creatures.Files, Noted } {
+                let world = vector_world(1)?
+                let (who, _) = two_people(mut world)?
+                put_stats(mut world, who, [(gemrb.ie.IE_SAVEVSSPELL, if game == "iwd2" { 0 } else { 10 })])
+                if game == "iwd2" { put_stats(mut world, who, [(feat_column, feat_bit)]) }
+                put_rolls(mut world, who, [1; 5])
+                for (n, kinds) in [(0u64, 0u32), (1, 0x460), (2, 1), (3, 0x461)] {
+                    // C++ makes no difference between them
+                    assert lines[4 * i + n] == "$game $title $kinds = goes on $halved"
+                    let fx = LiveEffect { effect: gemrb.formats.Effect {
+                        opcode: world.rules.opcode(opcode).get()?, timing: 1, probability_max: 100, save_type: kinds, parameter1: 10, save_for_half: half, is_variable: flags,
+                    } }
+                    let answer = gemrb.fx.resist(mut world, mut fx, .Some(who))
+                    let want = if kinds & 1 == 0 { 10 } else { halved }
+                    if answer.is_some() || signed(fx.effect.parameter1) != want {
+                        std.test.fail_msg("$game $title $kinds: ${resist_text(answer)} ${signed(fx.effect.parameter1)}, want $want")
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// C++ tells that the magic was resisted, and then lets the sequencer work.
+test "T747 a sequencer that cannot be resisted says nothing (D1147)" {
+    provide { std.sys.Host, std.Log.Null } {
+        let lines = gemrb.testkit.section_lines("known_differences_world.txt", "a sequencer that is resisted (D1147)")?
+        assert lines.len() == 8
+        provide { gemrb.res.Live(game_files("bg2")?), Creatures.Files, Noted } {
+            let world = vector_world(1)?
+            let (who, _) = two_people(mut world)?
+            for (i, name) in [(0u64, "Sequencer:Activate"), (4, "StrengthModifier")] {
+                for (n, resistance) in [(0u64, 0u32), (1, 50), (2, 51), (3, 100)] {
+                    put_stats(mut world, who, [(gemrb.ie.IE_RESISTMAGIC, resistance)])
+                    let fx = LiveEffect {
+                        effect: gemrb.formats.Effect { opcode: world.rules.opcode(name).get()?, timing: 1, probability_max: 100, resistance: 1 }, random_value: 50,
+                    }
+                    let before = world.rng.clone()
+                    let answer = resist_text(gemrb.fx.resist(mut world, mut fx, .Some(who)))
+                    let got = "$name $resistance = $answer draws ${draws(mut before, world.rng)}${fight_events_text(mut world)}"
+                    let line = lines[i + n]
+                    let is_wrong = i == 0 && resistance > 50
+                    assert line.contains(" | ") == (resistance > 50)
+                    let want = if is_wrong { line.split(" | ")[0].clone() } else { line.clone() }
+                    if got != want { std.test.fail_msg("got $got, want $want") }
+                }
+            }
         }
     }
 }

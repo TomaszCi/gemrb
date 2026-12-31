@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-// The vectors for the names of the opcodes (T726), lists of effects (T727 to T729) and lists of texts (T730), resistances (T731 to T734), and T625 for D1005, D1010 to D1015 and D1019. WorldVectors.h includes this file behind WorldVectorsTick.h.
+// The vectors for the names of the opcodes (T726), lists of effects (T727 to T729) and lists of texts (T730), resistances (T731 to T734), the queue (T735 to T738), and T625 for D1005 to D1015, D1017, D1019 and D1145 to D1147. WorldVectors.h includes this file behind WorldVectorsTick.h.
 
 #ifndef WORLD_VECTORS_EFFECTS_H
 #define WORLD_VECTORS_EFFECTS_H
@@ -608,6 +608,295 @@ static void EffectTargets(VectorFile& file, const std::string& game)
 	}
 }
 
+// ---- the queue (T735 to T738) ----
+
+// The opcodes of these sections, with the same numbers in BG2 and PST: FatigueModifier, Protection:Creature, which only stays in the list, and one without a name.
+static constexpr ieDword FATIGUE = 93;
+static constexpr ieDword MARK = 100;
+static constexpr ieDword NAMELESS = 400;
+
+// EffectWorld with invented texts for the first two, 14001 and 14002.
+static Map* QueueWorld(const std::string& game)
+{
+	Map* map = EffectWorld(game, 1);
+	auto& opcodes = Globals::Get().Opcodes;
+	if (stricmp(opcodes[FATIGUE].Name, "FatigueModifier") != 0 || stricmp(opcodes[MARK].Name, "Protection:Creature") != 0 || opcodes[NAMELESS]) Fail(__LINE__);
+	opcodes[MARK].Strref = ieStrRef(14001);
+	opcodes[FATIGUE].Strref = ieStrRef(14002);
+	// it has none, and the log of a resisted effect ends the program without one (D1148)
+	opcodes[NAMELESS].Name = "nameless";
+	appliesLists = true;
+	return map;
+}
+
+static const char* ResultName(int result)
+{
+	switch (result) {
+		case FX_ABORT: return "aborted";
+		case FX_APPLIED: return "applied";
+		case FX_PERMANENT: return "permanent";
+		case FX_NOT_APPLIED: return "not applied";
+		default: return "inserted";
+	}
+}
+
+// opcode(parameters), timing, duration + second delay, first application, kind of target, place, source, caster, level
+static std::string QueuedEffect(const Effect& fx)
+{
+	return fmt::format("{}({},{})t{}d{}+{}f{}k{}@{}s{}c{}l{}", fx.Opcode, int32_t(fx.Parameter1), int32_t(fx.Parameter2), fx.TimingMode, fx.Duration, fx.SecondaryDelay, fx.FirstApply, fx.Target,
+			   Str(fx.Pos), Str(fx.Source), IdOrNumber(fx.CasterID), fx.CasterLevel);
+}
+
+static std::string QueuedEffects(const EffectQueue& queue)
+{
+	std::string text;
+	auto iter = queue.GetFirstEffect();
+	while (const Effect* fx = queue.GetNextEffect(iter)) text += (text.empty() ? "" : " ") + QueuedEffect(*fx);
+	return text.empty() ? "-" : text;
+}
+
+static std::string FatigueOf(const Actor* who)
+{
+	return fmt::format("{}/{}", int32_t(who->BaseStats[IE_FATIGUE]), int32_t(who->Modified[IE_FATIGUE]));
+}
+
+static void Emptied(Actor* who)
+{
+	who->fxqueue = EffectQueue();
+	who->fxqueue.SetOwner(who);
+}
+
+// Inputs 7351, 800 times: opcode 0..5 (0 and 1 MARK, 5 NAMELESS, else FATIGUE), timing 0..13 (12 is 0x1000, 13 is 0x1003), whether it is the first time 0..3 (0 is not), kind of duration 0..4
+// (0, 1, small, near, 100000) with the small one 2..90 and the near one -2..2, second delay 0..3, simplified 0..1, is_variable 0..3 (0 has it) and 1..40, hostile 0..3 (0 is), target 0..7 (0 is nobody),
+// owner 0..5 (0 a door, 1 nobody, 2 the target, else the other), chance 0..9 (0 fails, 1 is the strength of the owner, 60), random value 0..99, with resistances 0..3 (0 without), first_apply before
+// 0..1, parameter 1 -3..5, a rare kind of change 0..3 (0 has it), 0..2 and 3..11, fatigue 0..9, allegiance of both 0..1 (1 is an enemy). "number result effect fatigue attacker triggers", events.
+static void EffectTiming(VectorFile& file, const std::string& game)
+{
+	Map* map = QueueWorld(game);
+	Actor* who = AddCreature(map, "protagon", Point(600, 900));
+	Actor* other = AddCreature(map, "protagon", Point(640, 900));
+	Put(who, { { IE_STR, 60 } });
+	Put(other, { { IE_STR, 60 } });
+	Events();
+	Section s(file, "effect timing in " + game);
+	Inputs in { 7351 };
+	for (int n = 0; n < 800; ++n) {
+		Effect fx;
+		const int opcode = in.pick(0, 5);
+		fx.Opcode = opcode < 2 ? MARK : opcode == 5 ? NAMELESS : FATIGUE;
+		const int timing = in.pick(0, 13);
+		fx.TimingMode = timing < 12 ? timing : timing == 12 ? FX_DURATION_ABSOLUTE : FX_DURATION_ABSOLUTE + 3;
+		const bool isFirst = in.pick(0, 3);
+		const int kind = in.pick(0, 4);
+		const int small = in.pick(2, 90);
+		const int near = in.pick(-2, 2);
+		fx.Duration = kind < 2 ? kind : kind == 2 ? small : kind == 3 ? EFFECT_TIME + near : 100000;
+		fx.SecondaryDelay = in.pick(0, 3);
+		if (in.pick(0, 1)) fx.SourceFlags |= SF_SIMPLIFIED_DURATION;
+		const bool isVariable = in.pick(0, 3) == 0;
+		const int variable = in.pick(1, 40);
+		fx.IsVariable = isVariable ? variable : 0;
+		if (in.pick(0, 3) == 0) fx.SourceFlags |= SF_HOSTILE;
+		Actor* target = in.pick(0, 7) ? who : nullptr;
+		const int owned = in.pick(0, 5);
+		Scriptable* owner = owned == 0 ? static_cast<Scriptable*>(map->TMap->GetDoor(size_t(0))) : owned == 1 ? nullptr : owned == 2 ? who : other;
+		const int chance = in.pick(0, 9);
+		fx.ProbabilityRangeMin = chance == 1 ? 100 : 0;
+		fx.ProbabilityRangeMax = chance == 1 ? IE_STR : 100;
+		fx.RandomValue = in.pick(0, 99);
+		if (chance == 0) fx.RandomValue = 200;
+		const bool canResist = in.pick(0, 3);
+		fx.FirstApply = in.pick(0, 1);
+		fx.Parameter1 = in.pick(-3, 5);
+		const bool isRare = in.pick(0, 3) == 0;
+		const int change = in.pick(0, 2);
+		const int rare = in.pick(3, 11);
+		fx.Parameter2 = isRare ? rare : change;
+		// (-1, -1) is no place, which the queue fills
+		fx.Pos = n % 2 ? Point(-1, -1) : Point(1, 2);
+		Put(who, { { IE_FATIGUE, in.pick(0, 9) } });
+		Put(who, { { IE_EA, in.pick(0, 1) ? EA_ENEMY : EA_PC } });
+		Put(other, { { IE_EA, in.pick(0, 1) ? EA_ENEMY : EA_PC } });
+		(who->*Get(TriggersOf())).clear();
+		who->objects.LastAttacker = 0;
+		EffectQueue queue;
+		queue.SetOwner(owner);
+		const int result = queue.ApplyEffect(target, &fx, isFirst, canResist);
+		s.Line("{} {} {} {} {} {}{}", n, ResultName(result), QueuedEffect(fx), FatigueOf(who), IdOrNumber(who->objects.LastAttacker), Triggers(who), Events());
+	}
+}
+
+// Inputs 7361, 150 times: up to 8 effects 1..8, each with opcode, timing and parameters as above but without rare changes, duration -20..100 from now, second delay 0..3, first_apply 0..1 and the parameter 3
+// that is its number. Fatigue 0..9. Then 6 refreshes "number refresh time list fatigue", events, before each the time goes on by 0..40, and "number clean list".
+static void EffectsOverTime(VectorFile& file, const std::string& game)
+{
+	Actor* who = AddCreature(QueueWorld(game), "protagon", Point(600, 900));
+	Events();
+	Section s(file, "effects over time in " + game);
+	Inputs in { 7361 };
+	for (int n = 0; n < 150; ++n) {
+		core->GetGame()->GameTime = EFFECT_TIME;
+		Emptied(who);
+		const int count = in.pick(1, 8);
+		for (int i = 0; i < count; ++i) {
+			auto fx = std::make_unique<Effect>();
+			const int opcode = in.pick(0, 5);
+			fx->Opcode = opcode < 2 ? MARK : opcode == 5 ? NAMELESS : FATIGUE;
+			const int timing = in.pick(0, 13);
+			fx->TimingMode = timing < 12 ? timing : timing == 12 ? FX_DURATION_ABSOLUTE : FX_DURATION_ABSOLUTE + 3;
+			fx->Duration = EFFECT_TIME + in.pick(-20, 100);
+			fx->SecondaryDelay = in.pick(0, 3);
+			fx->FirstApply = in.pick(0, 1);
+			fx->Parameter1 = in.pick(-3, 5);
+			fx->Parameter2 = in.pick(0, 2);
+			fx->Pos = Point(i, 0);
+			who->fxqueue.AddEffect(std::move(fx));
+		}
+		Put(who, { { IE_FATIGUE, in.pick(0, 9) } });
+		for (int refresh = 0; refresh < 6; ++refresh) {
+			core->GetGame()->GameTime += in.pick(0, 40);
+			who->RefreshEffects();
+			s.Line("{} {} {} {} {}{}", n, refresh, core->GetGame()->GameTime, QueuedEffects(who->fxqueue), FatigueOf(who), Events());
+		}
+		who->fxqueue.Cleanup();
+		s.Line("{} clean {}", n, QueuedEffects(who->fxqueue));
+	}
+}
+
+// Two members of the party, two others and a familiar, mages of the levels 5 to 9, with the magic resistances 0, 50, 0, 100 and 50.
+static std::vector<Actor*> QueuePeople(Map* map)
+{
+	std::vector<Actor*> people;
+	const int resistances[] = { 0, 50, 0, 100, 50 };
+	for (int i = 0; i < 5; ++i) {
+		const Point place(600 + 40 * i, 900);
+		Actor* who = i < 2 ? AddMember(map, place) : AddCreature(map, "protagon", place);
+		Put(who, { { IE_CLASS, 1 }, { IE_LEVEL, 5 + i }, { IE_LEVEL2, 0 }, { IE_LEVEL3, 0 }, { IE_EA, i == 4 ? EA_FAMILIAR : EA_PC }, { IE_RESISTMAGIC, resistances[i] }, { IE_SAVEVSSPELL, 10 } });
+		people.push_back(who);
+	}
+	Events();
+	return people;
+}
+
+// "place:effects" of each that has some, then the fatigue of all. Both are gone after it.
+static std::string QueuedOn(const std::vector<Actor*>& people)
+{
+	std::string text;
+	for (size_t i = 0; i < people.size(); ++i) {
+		if (people[i]->fxqueue.GetEffectsCount()) text += fmt::format("{}:{} ", i, QueuedEffects(people[i]->fxqueue));
+	}
+	for (Actor* who : people) {
+		text += (who == people[0] ? "" : ",") + FatigueOf(who);
+		Emptied(who);
+		Put(who, { { IE_FATIGUE, 0 } });
+	}
+	return text;
+}
+
+// Inputs 7371, 600 times: IE_SPECIFIC 0..1 of each, kind of target 0..11, owner 0..6 (0 nobody, 1 to 4 the first, third, fourth and last of QueuePeople, 5 a door, 6 a container), target 0..4 (0 nobody, 1 to 4 the first
+// four), opcode 0..4 (3 is FATIGUE, 4 NAMELESS, else MARK), timing 0..2 of 0, 1 and 4, duration 1..9, parameter 1 1..9, caster 0..2 (1 the fourth, 2 the second), level 0..1 (times 7), whether it can be resisted 0..1,
+// random value 0..99, x of the source and of the place 1..99 (up to 50 there is none), x of the goal 1..999. "number result QueuedOn", events, or "number known" where C++ needs an owner (D1016).
+static void TargetKinds(VectorFile& file)
+{
+	Map* map = QueueWorld("bg2");
+	const auto people = QueuePeople(map);
+	QueuedOn(people);
+	Section s(file, "kinds of targets");
+	Inputs in { 7371 };
+	for (int n = 0; n < 600; ++n) {
+		for (Actor* who : people) Put(who, { { IE_SPECIFIC, in.pick(0, 1) } });
+		auto fx = std::make_unique<Effect>();
+		const int kind = in.pick(0, 11);
+		fx->Target = kind;
+		const int owned = in.pick(0, 6);
+		const std::vector<Scriptable*> owners { nullptr, people[0], people[2], people[3], people[4], map->TMap->GetDoor(size_t(0)), map->TMap->GetContainer(size_t(0)) };
+		Scriptable* owner = owners[owned];
+		if (owned && !owner) Fail(__LINE__);
+		const int aimed = in.pick(0, 4);
+		Actor* target = aimed ? people[aimed - 1] : nullptr;
+		const int opcode = in.pick(0, 4);
+		fx->Opcode = opcode == 3 ? FATIGUE : opcode == 4 ? NAMELESS : MARK;
+		fx->TimingMode = std::vector<int> { FX_DURATION_INSTANT_LIMITED, FX_DURATION_INSTANT_PERMANENT, FX_DURATION_DELAY_PERMANENT }[in.pick(0, 2)];
+		fx->Duration = in.pick(1, 9);
+		fx->Parameter1 = in.pick(1, 9);
+		const int caster = in.pick(0, 2);
+		fx->CasterID = caster ? people[caster == 1 ? 3 : 1]->GetGlobalID() : 0;
+		fx->CasterLevel = 7 * in.pick(0, 1);
+		fx->Resistance = in.pick(0, 1) ? FX_CAN_RESIST_CAN_DISPEL : FX_NO_RESIST_CAN_DISPEL;
+		fx->ProbabilityRangeMax = 100;
+		fx->RandomValue = in.pick(0, 99);
+		const int source = in.pick(1, 99);
+		const int place = in.pick(1, 99);
+		fx->Source = source > 50 ? Point(source, 3) : Point(-1, -1);
+		fx->Pos = place > 50 ? Point(place, 4) : Point(-1, -1);
+		const Point goal(in.pick(1, 999), 5);
+		const bool isOther = kind == FX_TARGET_OTHER_SIDE && target && !target->InParty;
+		if (!owner && (isOther || kind == FX_TARGET_ALL || kind == FX_TARGET_ALL_BUT_PARTY || kind == FX_TARGET_ALL_BUT_SELF || kind == FX_TARGET_ORIGINAL)) {
+			s.Line("{} known", n);
+			continue;
+		}
+		EffectQueue queue;
+		queue.SetOwner(owner);
+		const int result = queue.AddEffect(std::move(fx), owner, target, goal);
+		s.Line("{} {} {}{}", n, ResultName(result), QueuedOn(people), Events());
+	}
+}
+
+// Inputs 7381, seed 7381, 500 times: whether the saving throws of each are used 0..1, whether the third is immune to MARK 0..3 (0 is), up to 5 effects 0..5: opcode 0..7 (0 is NAMELESS, 1 and 2 FATIGUE, else MARK), kind of target
+// 0..5 of "kinds", highest chance 30..100, whether it can be resisted 0..1, saving throw 0..2 (0 has one), timing 0..1, duration 1..9, parameter 1 1..9. Owner 0..3 (0 a door, 1 the third, else the first). The way 0..1:
+// 0 is on one: target 0..4 (0 nobody, 1 to 4 the first four), x of the goal 1..999. 1 is all in range: x 500..900 and y 800..1000, table 0..11, value 0..2, range 0..30, except 0..5 (0 nobody).
+// "number result or range draws number QueuedOn", events. The first rolls of all are 8.
+static void EffectLists(VectorFile& file)
+{
+	Map* map = QueueWorld("bg2");
+	const auto people = QueuePeople(map);
+	for (Actor* who : people) {
+		for (auto& roll : (who->*Get(SavesOf())).savingThrow) roll = 8;
+	}
+	QueuedOn(people);
+	Section s(file, "lists of effects on a target");
+	const ieDword kinds[] = { FX_TARGET_SELF, FX_TARGET_PRESET, FX_TARGET_PRESET, FX_TARGET_PARTY, FX_TARGET_ALL, FX_TARGET_ORIGINAL };
+	Seed(7381);
+	Inputs in { 7381 };
+	for (int n = 0; n < 500; ++n) {
+		for (Actor* who : people) who->SetInternalFlag(IF_USEDSAVE, in.pick(0, 1) ? BitOp::OR : BitOp::NAND);
+		if (in.pick(0, 3) == 0) AddNamed(people[2], "Protection:Opcode", 0, MARK, 0, false);
+		EffectQueue queue;
+		const int count = in.pick(0, 5);
+		for (int i = 0; i < count; ++i) {
+			auto fx = std::make_unique<Effect>();
+			const int opcode = in.pick(0, 7);
+			fx->Opcode = opcode == 0 ? NAMELESS : opcode < 3 ? FATIGUE : MARK;
+			fx->Target = kinds[in.pick(0, 5)];
+			fx->ProbabilityRangeMax = in.pick(30, 100);
+			fx->Resistance = in.pick(0, 1) ? FX_CAN_RESIST_CAN_DISPEL : FX_NO_RESIST_CAN_DISPEL;
+			fx->SavingThrowType = in.pick(0, 2) == 0 ? 1 : 0;
+			fx->TimingMode = in.pick(0, 1);
+			fx->Duration = in.pick(1, 9);
+			fx->Parameter1 = in.pick(1, 9);
+			fx->Pos = fx->Source = Point(-1, -1);
+			queue.AddEffect(std::move(fx));
+		}
+		const int owned = in.pick(0, 3);
+		queue.SetOwner(owned == 0 ? static_cast<Scriptable*>(map->TMap->GetDoor(size_t(0))) : owned == 1 ? people[2] : people[0]);
+		std::string result = "range";
+		if (in.pick(0, 1) == 0) {
+			const int aimed = in.pick(0, 4);
+			const int x = in.pick(1, 999);
+			result = ResultName(queue.AddAllEffects(aimed ? people[aimed - 1] : nullptr, Point(x, 5)));
+		} else {
+			const int x = in.pick(500, 900);
+			const int y = in.pick(800, 1000);
+			const int table = in.pick(0, 11);
+			const int value = in.pick(0, 2);
+			const int range = in.pick(0, 30);
+			const int except = in.pick(0, 5);
+			queue.AffectAllInRange(map, Point(x, y), table, value, range, except ? people[except - 1] : nullptr);
+		}
+		s.Line("{} {} draws {} {}{}", n, result, Draws(), QueuedOn(people), Events());
+	}
+}
+
 static void EffectVectors(VectorFile& file)
 {
 	for (const char* game : { "bg1", "bg2", "bg2ee", "bgee", "how", "iwd", "iwd2", "pst" }) {
@@ -627,6 +916,12 @@ static void EffectVectors(VectorFile& file)
 	for (const auto& one : resisting) {
 		for (const char* game : std::get<1>(one)) Guarded(file, fmt::format("effect {} in {}", std::get<0>(one), game), [&] { std::get<2>(one)(file, game); });
 	}
+	for (const char* game : { "bg2", "pst" }) {
+		Guarded(file, fmt::format("effect timing in {}", game), [&] { EffectTiming(file, game); });
+		Guarded(file, fmt::format("effects over time in {}", game), [&] { EffectsOverTime(file, game); });
+	}
+	Guarded(file, "effect kinds of targets", [&] { TargetKinds(file); });
+	Guarded(file, "effect lists on a target", [&] { EffectLists(file); });
 }
 
 // ---- T625 ----
@@ -799,6 +1094,206 @@ static void KnownEffects(VectorFile& file)
 			Effect fx;
 			const int same = EffectQueue::CheckIWDTargeting(nullptr, who, 0, row, &fx);
 			s.Line("{} = {}{}", alignment, same, int(EffectQueue::CheckIWDTargeting(nullptr, who, 0, row + 1, &fx)));
+		}
+	});
+	// BG2, both opcodes with their texts, all effects with SF_LIMIT_EFFECT_STACKING unless a letter is small, and a fatigue of 1. The letters A and B are two sources. A list of effects for good on an actor, and
+	// for "+" one more A that is applied now. The first effect of the case "ends" ends at 1010. "case refresh = fatigue first_apply of each", events, at 1000, 1005, 1010 and 1015.
+	const std::string stacked = "effects that do not stack (D1006, D1007)";
+	Guarded(file, "effect " + stacked, [&] {
+		Actor* who = AddCreature(QueueWorld("bg2"), "protagon", Point(600, 900));
+		Events();
+		Section s(file, stacked, Section::ALL);
+		for (const std::string letters : { "A", "AA", "AAA", "AB", "aA", "Aa", "A+", "AB+", "ends AA" }) {
+			Emptied(who);
+			core->GetGame()->GameTime = EFFECT_TIME;
+			Put(who, { { IE_FATIGUE, 0 } });
+			const bool ends = letters.rfind("ends", 0) == 0;
+			for (const char letter : ends ? letters.substr(5) : letters) {
+				auto fx = std::make_unique<Effect>();
+				fx->Opcode = FATIGUE;
+				fx->Target = FX_TARGET_PRESET;
+				fx->TimingMode = FX_DURATION_ABSOLUTE;
+				fx->Duration = ends && !who->fxqueue.GetEffectsCount() ? 1010 : 100000;
+				fx->Parameter1 = 1;
+				fx->FirstApply = 1;
+				fx->ProbabilityRangeMax = 100;
+				fx->SourceRef = ResRef(letter == 'B' ? "SPWI102" : "SPWI101");
+				fx->SavingThrowType = letter == 'a' ? 0 : SF_LIMIT_EFFECT_STACKING;
+				if (letter == '+') {
+					who->fxqueue.AddEffect(std::move(fx), who, who, who->Pos);
+				} else {
+					who->fxqueue.AddEffect(std::move(fx));
+				}
+			}
+			for (int refresh = 0; refresh < 4; ++refresh) {
+				core->GetGame()->GameTime = EFFECT_TIME + 5 * refresh;
+				who->RefreshEffects();
+				std::string first;
+				auto iter = who->fxqueue.GetFirstEffect();
+				while (const Effect* fx = who->fxqueue.GetNextEffect(iter)) first += fmt::format("{}", fx->FirstApply);
+				s.Line("{} {} = {} {}{}", letters, refresh, who->Modified[IE_FATIGUE], first, Events());
+			}
+		}
+	});
+	// BG2: MARK with a text and a first parameter on an actor who has Protection:String with a first parameter: "text parameter protection = events"
+	const std::string hidden = "a protection from a text (D1008)";
+	Guarded(file, "effect " + hidden, [&] {
+		Actor* who = AddCreature(QueueWorld("bg2"), "protagon", Point(600, 900));
+		Events();
+		Section s(file, hidden, Section::ALL);
+		for (const ieDword text : { 14001, 0 }) {
+			for (const ieDword parameter : { 0, 5, 14001 }) {
+				for (const ieDword protection : { 0, 5, 14001 }) {
+					Globals::Get().Opcodes[MARK].Strref = ieStrRef(text);
+					Emptied(who);
+					AddNamed(who, "Protection:String", protection, 0, 0, false);
+					Effect fx;
+					fx.Opcode = MARK;
+					fx.TimingMode = FX_DURATION_INSTANT_PERMANENT;
+					fx.ProbabilityRangeMax = 100;
+					fx.Parameter1 = parameter;
+					who->fxqueue.ApplyEffect(who, &fx, 1);
+					s.Line("{} {} {} ={}", text, parameter, protection, Events());
+				}
+			}
+		}
+	});
+	// BG2: FATIGUE with EFFECT_REINIT_ON_LOAD, no text and the parameter 2, in the list of an actor with a magic resistance of 100. "case time = timing duration first_apply place fatigue"
+	const std::string again = "effects that start again (D1009)";
+	Guarded(file, "effect " + again, [&] {
+		Actor* who = AddCreature(QueueWorld("bg2"), "protagon", Point(600, 900));
+		Put(who, { { IE_RESISTMAGIC, 100 }, { IE_FATIGUE, 0 } });
+		Events();
+		Section s(file, again, Section::ALL);
+		auto& opcode = Globals::Get().Opcodes[FATIGUE];
+		opcode.Flags |= EFFECT_REINIT_ON_LOAD;
+		opcode.Strref = ieStrRef::INVALID;
+		struct Case {
+			const char* title;
+			int timing;
+			ieDword duration;
+			ieDword second;
+			ieDword resistance;
+		};
+		for (const auto& one : std::vector<Case> { { "goes on", FX_DURATION_ABSOLUTE, 1030, 0, 0 }, { "resisted", FX_DURATION_ABSOLUTE, 1030, 0, FX_CAN_RESIST_CAN_DISPEL }, { "started", FX_DURATION_INSTANT_LIMITED, 1030, 0, 0 }, { "waits", FX_DURATION_DELAY_UNSAVED, 1015, 0, 0 }, { "waits and ends", FX_DURATION_DELAY_LIMITED, 1015, 1, 0 } }) {
+			Emptied(who);
+			auto fx = std::make_unique<Effect>();
+			fx->Opcode = FATIGUE;
+			fx->TimingMode = one.timing;
+			fx->Duration = one.duration;
+			fx->SecondaryDelay = one.second;
+			fx->Resistance = one.resistance;
+			fx->ProbabilityRangeMax = 100;
+			fx->Parameter1 = 2;
+			fx->Pos = Point(5, 6);
+			who->fxqueue.AddEffect(std::move(fx));
+			for (const int time : { 1000, 1015, 1029, 1030, 1031 }) {
+				core->GetGame()->GameTime = time;
+				who->RefreshEffects();
+				const Effect* now = EffectAt(who->fxqueue, 0);
+				s.Line("{} {} = {} {} {} {} {}", one.title, time, now->TimingMode, now->Duration, now->FirstApply, Str(now->Pos), who->Modified[IE_FATIGUE]);
+			}
+		}
+	});
+	// MARK with a timing for the first time, and "after" for a delay that is over with this second delay: "game timing duration = timing duration"
+	const std::string lengths = "very long effects (D1017)";
+	Guarded(file, "effect " + lengths, [&] {
+		Section s(file, lengths, Section::ALL);
+		for (const std::string game : { "bg2", "pst" }) {
+			InChild([&] {
+				Actor* who = AddCreature(QueueWorld(game), "protagon", Point(600, 900));
+				for (const int timing : { FX_DURATION_INSTANT_LIMITED, FX_DURATION_DELAY_PERMANENT, FX_DURATION_INSTANT_LIMITED_TICKS, -1 }) {
+					for (const ieDword duration : { ieDword(7), 286331086u, 286331087u, 0x20000000u, 0x80000000u, 4294966295u, 4294966296u, 0xffffffffu }) {
+						Effect fx;
+						fx.Opcode = MARK;
+						fx.TimingMode = timing < 0 ? FX_DURATION_DELAY_LIMITED : timing;
+						fx.Duration = timing < 0 ? EFFECT_TIME : duration;
+						fx.SecondaryDelay = timing < 0 ? duration : 0;
+						fx.ProbabilityRangeMax = 100;
+						who->fxqueue.ApplyEffect(who, &fx, timing >= 0);
+						s.Line("{} {} {} = {} {}", game, timing < 0 ? "after" : fmt::format("{}", timing), duration, fx.TimingMode, fx.Duration);
+					}
+				}
+			});
+		}
+	});
+	// All rolls are 1, so each saving throw fails, and the amount is 10: "game case kinds of saving throws = answer amount". 0x460 has no kind.
+	const std::string unasked = "half without a saving throw (D1145)";
+	Guarded(file, "effect " + unasked, [&] {
+		Section s(file, unasked, Section::ALL);
+		struct Case {
+			const char* game;
+			const char* title;
+			const char* opcode;
+			int half;
+			int flags;
+		};
+		for (const auto& one : std::vector<Case> { { "bg2", "damage", "Damage", 0, DamageFlags::FailForHalf }, { "iwd2", "evasion", "StrengthModifier", 1, 0 }, { "iwd2", "both", "Damage", 1, DamageFlags::FailForHalf } }) {
+			InChild([&] {
+				Actor* who = AddCreature(ResistanceWorld(one.game), "protagon", Point(600, 900));
+				for (auto& roll : (who->*Get(SavesOf())).savingThrow) roll = 1;
+				if (one.game == std::string("iwd2")) {
+					Put(who, { { IE_FEATS1, int64_t(1) << int(Feat::ImprovedEvasion) }, { IE_SAVEVSSPELL, 0 } });
+				} else {
+					Put(who, { { IE_SAVEVSSPELL, 10 } });
+				}
+				for (const int kinds : { 0, 0x460, 1, 0x461 }) {
+					Effect fx;
+					fx.Opcode = OpcodeNumber(one.opcode);
+					fx.TimingMode = FX_DURATION_INSTANT_PERMANENT;
+					fx.ProbabilityRangeMax = 100;
+					fx.SavingThrowType = kinds;
+					fx.Parameter1 = 10;
+					fx.IsSaveForHalfDamage = one.half;
+					fx.IsVariable = one.flags;
+					const std::string answer = Resistance(nullptr, who, fx);
+					s.Line("{} {} {} = {} {}", one.game, one.title, kinds, answer, int32_t(fx.Parameter1));
+				}
+			});
+		}
+	});
+	// Effects with the school 1, for each a letter: A and B are sources, "-" is none. RemoveLevelEffects for only the first spell (8), also by school (10), and for all (2): "letters flags = timings", events.
+	const std::string sourceless = "the first spell without a source (D1146)";
+	Guarded(file, "effect " + sourceless, [&] {
+		Actor* who = AddCreature(EffectWorld("bg2", 1), "protagon", Point(600, 900));
+		core->GetDictionary().Set("EnableRollFeedback", 1);
+		Events();
+		Section s(file, sourceless, Section::ALL);
+		for (const std::string letters : { "-A", "--", "-AAB", "--AB", "A-A", "AB-" }) {
+			for (const ieDword flags : { RL_REMOVEFIRST, RL_REMOVEFIRST | RL_MATCHSCHOOL, RL_MATCHSCHOOL }) {
+				EffectQueue queue;
+				for (const char letter : letters) {
+					auto fx = std::make_unique<Effect>();
+					fx->Opcode = 1;
+					fx->TimingMode = FX_DURATION_INSTANT_PERMANENT;
+					fx->SourceRef = ResRef(letter == 'A' ? "SPWI101" : letter == 'B' ? "SPWI102" : "");
+					fx->PrimaryType = 1;
+					queue.AddEffect(std::move(fx));
+				}
+				queue.RemoveLevelEffects(9, flags, 1, who);
+				s.Line("{} {} = {}{}", letters, flags, TimingsOf(queue), Events());
+			}
+		}
+	});
+	// BG2, the random value 50: "opcode magic resistance = answer", draws, events
+	const std::string sequencer = "a sequencer that is resisted (D1147)";
+	Guarded(file, "effect " + sequencer, [&] {
+		Actor* who = AddCreature(ResistanceWorld("bg2"), "protagon", Point(600, 900));
+		Events();
+		Section s(file, sequencer, Section::ALL);
+		Seed(7321);
+		for (const char* name : { "Sequencer:Activate", "StrengthModifier" }) {
+			for (const int resistance : { 0, 50, 51, 100 }) {
+				Put(who, { { IE_RESISTMAGIC, resistance } });
+				Effect fx;
+				fx.Opcode = OpcodeNumber(name);
+				fx.TimingMode = FX_DURATION_INSTANT_PERMANENT;
+				fx.ProbabilityRangeMax = 100;
+				fx.Resistance = FX_CAN_RESIST_CAN_DISPEL;
+				fx.RandomValue = 50;
+				const std::string answer = Resistance(nullptr, who, fx);
+				s.Line("{} {} = {} draws {}{}", name, resistance, answer, Draws(), Events());
+			}
 		}
 	});
 }

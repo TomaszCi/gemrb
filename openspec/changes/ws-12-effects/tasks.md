@@ -13,7 +13,7 @@ Only stage 1 is split. The planner of each later stage adds its slices to `desig
 - [x] 2.1.2 Stage 1, slice 1 list, implementation: `opcodes.blood`, more of `EffectList`, `text_lists.blood`, and `made_effect` in the six places that build effects by hand
 - [x] 2.1.3 Stage 1, slice 2 resistances, vectors and tests: T731 to T734 with D1005, D1014 and D1019. `gemrb.fx` gets its packages, and the world gets it in `test_deps`
 - [x] 2.1.4 Stage 1, slice 2 resistances, implementation: `resistances.blood` and `targets.blood`
-- [ ] 2.1.5 Stage 1, slice 3 queue, vectors and tests: T735 to T738 with D1006 to D1009, D1016 and D1017, and the layer `TiedEffects`. Also T745 to T747 with D1145 to D1147
+- [x] 2.1.5 Stage 1, slice 3 queue, vectors and tests: T735 to T738 with D1006 to D1009, D1016 and D1017, and the layer `TiedEffects`. Also T745 to T747 with D1145 to D1147
 - [ ] 2.1.6 Stage 1, slice 3 queue, implementation: `queue.blood`, `dispatch.blood` and the two small opcodes. Also D1145 to D1147 in `resistances.blood` and `effects.blood`
 - [ ] 2.1.7 Stage 1, slice 4 services, vectors and tests: T739 to T743 with D1004, the files in `gemrb/tests/resources/effects`, and `Noted.undo_spell`
 - [ ] 2.1.8 Stage 1, slice 4 services, implementation: `fx.blood` and ApplyEffectItem

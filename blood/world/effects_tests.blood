@@ -333,7 +333,14 @@ test "T728 levels of effects that are removed or dispelled" {
                 let dispel = inputs.pick(5, 16).to_u32()
                 let dispeller = id_at(start, inputs.pick(0, 8).to_u64())
                 let _ = world.modify_actor(id) { mut a => a.effects = start.clone() }
-                world.remove_level_effects(id, level, flags, kind)
+                // C++ goes on behind an effect without a source (D1146), as if it was asked again
+                for _ in 0..start.effects.len() {
+                    let list = world.actor(id).get()?.effects.clone()
+                    world.remove_level_effects(id, level, flags, kind)
+                    let now = timings(world.actor(id).get()?.effects)
+                    let ended = [i for i in 0..now.len() if now[i] != list.effects[i].effect.timing]
+                    if flags & ONLY_FIRST_SPELL == 0 || ended.is_empty() || ended.any({ i => !list.effects[i].effect.source_name.is_empty() }) { break }
+                }
                 v.line("$n removed ${timings_text(world.actor(id).get()?.effects)}${fight_events_text(mut world)}")
 
                 let _ = world.modify_actor(id) { mut a => a.effects = start.clone() }
@@ -568,6 +575,44 @@ test "T625 only the first spell, twice (D1012)" {
                 assert told.len() == count && told.all { message => message.color == world.rules.colors.get("WHITE") }
                 assert timings(world.actor(id).get()?.effects) == [11, 11, 11, 11]
             }
+        }
+    }
+}
+
+/// C++ takes the next spell too, as an empty name does not stop its search.
+test "T746 an effect without a source is a spell of its own (D1146)" {
+    provide { std.sys.Host, std.Log.Null } {
+        let lines = gemrb.testkit.section_lines("known_differences_world.txt", "the first spell without a source (D1146)")?
+        assert lines.len() == 18
+        provide { gemrb.res.Live(game_files("bg2")?), Creatures.Files, Noted } {
+            let world = vector_world(1)?
+            let id = told_person(mut world)?
+            // the text for one effect, from a line of C++
+            let told = halves(lines[13], " | ")
+            let single = told.1.replace(" *2", "")
+            let differ: u64 = 0
+            // the letters, and what ends if only the first spell shall end
+            for (i, letters, first) in [(0u64, "-A", "11,1"), (1, "--", "11,1"), (2, "-AAB", "11,1,1,1"), (3, "--AB", "11,1,1,1"), (4, "A-A", "11,1,11"), (5, "AB-", "11,1,1")] {
+                for (n, flags) in [(0u64, 8u32), (1, 10), (2, 2)] {
+                    let list = EffectList {}
+                    for at in 0..letters.len() {
+                        let one = effect(1, 1)
+                        one.effect.source_name = resource(match letters.byte(at) { 'A' => "SPWI101", 'B' => "SPWI102", _ => "" })
+                        one.effect.primary_type = 1
+                        list.add(one)
+                    }
+                    let _ = world.modify_actor(id) { mut a => a.effects = list.clone() }
+                    world.remove_level_effects(id, 9, flags, 1)
+                    let got = "$letters $flags = ${timings_text(world.actor(id).get()?.effects)}${fight_events_text(mut world)}"
+                    let ended = if flags == 2 { std.text.join(["11" for _ in 0..letters.len()], ",") } else { first.clone() }
+                    let count = ended.split("11").len() - 1
+                    let events = if flags == 8 { "" } else if count == 1 { " | $single" } else { " | $single *$count" }
+                    let want = "$letters $flags = $ended$events"
+                    if got != want { std.test.fail_msg("got $got, want $want, C++ has ${lines[3 * i + n]}") }
+                    if lines[3 * i + n] != want { differ += 1 }
+                }
+            }
+            assert differ == 8
         }
     }
 }

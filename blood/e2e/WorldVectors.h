@@ -307,12 +307,14 @@ static std::function<void(const Actor*, const EffectQueue&)> appliedEffects;
 static std::function<void(const ResRef&, Actor*, Actor*)> appliedSpell;
 // RemoveEquippingEffects does its work, although the recording is on
 static bool endsEquipping = false;
+// AddAllEffects does the same
+static bool appliesLists = false;
 
 namespace GemRB {
 
 int EffectQueue::AddAllEffects(Actor* target, const Point& dest)
 {
-	if (!recording) return Original<int (*)(EffectQueue*, Actor*, const Point&)>("_ZN5GemRB11EffectQueue13AddAllEffectsEPNS_5ActorERKNS_5PointE")(this, target, dest);
+	if (!recording || appliesLists) return Original<int (*)(EffectQueue*, Actor*, const Point&)>("_ZN5GemRB11EffectQueue13AddAllEffectsEPNS_5ActorERKNS_5PointE")(this, target, dest);
 	if (GetEffectsCount()) Seen("effects on {} {}", ObjectId(target), EffectsLine(*this));
 	if (appliedEffects) appliedEffects(target, *this);
 	auto iter = GetFirstEffect();

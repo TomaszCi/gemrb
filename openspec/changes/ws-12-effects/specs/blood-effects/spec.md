@@ -61,6 +61,7 @@ A new effect SHALL be tested for its chance, the level of the target, immunity, 
 - **GIVEN** actors with immunities, antimagic and magic resistance in BG2, IWD2 and PST
 - **WHEN** a Blood test applies effects of others and of their own
 - **THEN** the results, texts and random draws are those of C++
+- **AND** an effect without a name can be resisted too (D1148)
 
 #### Scenario: T733 Saving throws
 - **GIVEN** actors with bonuses, schools and evasion in four games

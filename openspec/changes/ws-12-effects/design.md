@@ -359,14 +359,18 @@ C++ about 480 lines, Blood about 400.
 **`fx/queue.blood`** (T735 to T738), new
 
 - Tables of the timing modes (251 to 305): `is_relative`, `kind_of` (permanent, delayed, limited), `triggered`, `is_removable`. A mode that does not exist ends the effect (D1016).
-- `apply_effect(mut, mut fx: LiveEffect, owner: Option<ScriptableRef>, target: Option<ActorId>, first: bool, resistance: bool = true) -> Result needs {fx}` (1130 to 1287). In this order: ended or unknown; the first application (place, chance by a stat of the owner, `resist`, `attacked_by`, `prepare`); triggered or expired; no handler; no target; the text; stacking; the handler; what the result does to the timing.
+- `apply_effect(mut, mut fx: LiveEffect, owner: Option<ScriptableRef>, target: Option<ActorId>, first: bool, resistance: bool = true) -> Result needs {fx}` (1130 to 1287). In this order: ended or unknown (`NotApplied`, also for a timing that does not exist); the first application (place, chance by a stat of the owner, `resist`, `attacked_by`, `prepare`); triggered or expired; no handler; no target; stacking, which gives `Applied` and changes nothing; the text; the handler; what the result does to the timing.
   D1006, D1007, D1008. D1006 asks for an effect before `fx.id` in the list, or for any if `fx.id` is 0.
-- `prepare(world, mut fx)` (1168 to 1198): D1017.
+- `prepare(world, mut fx)` (1168 to 1198): D1017. No test calls it, so its shape is free.
 - `apply_all(mut, id: ActorId) needs {fx}` (`ApplyAllEffects`, 431): by numbers, with `put_back`. Effects with the flag `REINIT` get `first_apply = 1` and nothing else (D1009).
 - `clean_up(mut, id)` (`Cleanup`, 446).
 - `add_effect(mut, fx: LiveEffect, owner: Option<ScriptableRef>, target: Option<ActorId>, at: Point) -> Result needs {fx}` (458 to 650): caster, source, caster level, the ten kinds of targets. Loops take their ids first, from the last actor to the first (D1016). The effect joins the list of its target if it has not ended, in front for `Inserted`.
+  Place and source are only set if they are (-1, -1) (`Effect.cpp:13` to `24`). The copies of a loop get the place of their target.
+  A number that `fx` has from another list says nothing here, so the copy starts with 0 (T736).
 - `add_all(mut, effects: EffectList, owner, target: Option<ActorId>, at) -> Result needs {fx}` (657 to 687): one draw from 0 to 99, `roll_saves` of the target, then each effect until one gives `Aborted`.
-- `affect_in_range(mut, effects, owner, area: AreaId, at, ids: u32, value: u32, range: u32, except: Option<ActorId>) needs {fx}` (`AffectAllInRange`, 2310).
+- `affect_in_range(mut, effects, owner, area: AreaId, at, ids: u32, value: u32, range: u32, except: Option<ActorId>) needs {fx}` (`AffectAllInRange`, 2310). The sight goes from tile to tile (2328, `can_see_tile`), not from point to point as in `actors_near`, and the last actor comes first.
+
+**`effects.blood`** (T736): `EffectList.add`, `add_first` and `number_all` never give a number that is in the list, also if `last_id` is behind it. Lists that are a part of another one (`projectile.blood:764`, `explosion.blood:184`) have such numbers.
 
 **`fx/dispatch.blood`**: `dispatch(mut, opcode: Opcode, mut fx, owner, target: Option<ActorId>) -> Result needs {fx}`, with `not_ported` for all names but three.
 **`fx/basics.blood`**: `generic(…) -> Result` for Protection:Creature (FX:3556), which gives `Applied`, and `fatigue(…) needs {all}` for FatigueModifier (FX:3424), which gives `Permanent`.
@@ -382,11 +386,13 @@ Implementation: the same C++ lines; `probe-effects/blood/fx/{fx,dispatch,handler
 |---|---|---|---|
 | `effect timing in <game>`: bg2, pst | 7351 | each timing mode, first and not first, durations 0, 1 and long ones, simple durations: result, timing, duration, second delay, `first_apply`, texts | T735 |
 | `effects over time in <game>`: bg2, pst | 7361 | lists of up to 8 effects, 6 refreshes with the clock going on: the whole list and the fatigue after each, then the clean up | T736 |
-| `kinds of targets` | 7371 | the ten kinds and unknown ones, owner an actor, a door, a container or nobody, with an area and a party: who has the effect, its caster, source, place and level | T737 |
+| `kinds of targets` | 7371 | the ten kinds and unknown ones, owner an actor, a door, a container or nobody, with an area and a party: who has the effect, its caster, source, place and level. `known` where C++ needs an owner (D1016) | T737 |
 | `lists of effects on a target` | 7381 | up to 5 effects, some of which abort: the result, the draws, who has what, and all in range | T738 |
-| known: `effects that do not stack (D1006, D1007)`, `a text of 0 (D1008)`, `effects that start again (D1009)`, `very long effects (D1017)` | 7352, 7362 | | T735, T736 |
+| known: `effects that do not stack (D1006, D1007)`, `a protection from a text (D1008)`, `effects that start again (D1009)`, `very long effects (D1017)` | none | effects of one source, texts with each protection, effects that start, end and wait, lengths around 32 bits | T735, T736 |
+| known: `half without a saving throw (D1145)`, `the first spell without a source (D1146)`, `a sequencer that is resisted (D1147)` | 7321 for the last | corrections of slices 1 and 2 | T745 to T747 |
 
-T735 and T737 also have the cases of D1016, which end C++: a timing of 200, an opcode of 600, no area, and somebody who leaves during the loop. They have no lines, so D1016 gets an entry in `BLOOD_ONLY` of T625.
+T735 and T737 also have the cases of D1016, which end C++: a timing of 200, an opcode of 600, no area, and somebody who leaves during the loop. They have no lines, and D1016 has its entry in `BLOOD_ONLY` of T625 since slice 1.
+The tests are in `blood/world/effect_queue_tests.blood`, with the layer `TiedEffects`. The sections run opcodes 93, 100 and 400 (without a handler) with invented texts. The generator gives 400 a name, as C++ ends without one when such an effect is resisted (D1148, in `BLOOD_ONLY`). A handler that adds effects during a refresh comes in slice 4, so only T743 sees that the loop reaches them.
 
 #### Slice 4: services
 

@@ -1,0 +1,676 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace gemrb.world
+
+// The queue of gemrb.fx, with the inputs and lines of blood/e2e/WorldVectorsEffects.h.
+
+/// Ties the functions of gemrb.fx. Each of its functions provides the live layers again, as an effect can apply others.
+layer TiedEffects: Effects needs { std.Log, gemrb.res.Resources, Scripts, GuiRules } {
+    fn apply_all(mut world: World, actor: ActorId) { provide { TiedEffects, Creatures.Files } { gemrb.fx.apply_all(mut world, actor) } }
+    fn apply(mut world: World, effects: EffectList, target: ActorId, caster: Option<ScriptableRef>, at: gemrb.geom.Point) {
+        let to: Option<ActorId> = if target.id == 0 { .None } else { .Some(target) }
+        provide { TiedEffects, Creatures.Files } { let _ = gemrb.fx.add_all(mut world, effects, caster, to, at) }
+    }
+    fn clean_up(mut world: World, actor: ActorId) { gemrb.fx.clean_up(mut world, actor) }
+    // slice 4 of WS-12 ties the others
+    fn apply_spell(mut _world: World, _spell: gemrb.strings.ResRef, _target: ActorId, _caster: ScriptableRef, _level: i32) {}
+    fn apply_spell_at(mut _world: World, _spell: gemrb.strings.ResRef, _area: AreaId, _at: gemrb.geom.Point, _caster: ScriptableRef, _level: i32) {}
+    fn undo_spell(mut _world: World, _spell: gemrb.strings.ResRef, _target: ActorId) {}
+    fn add_equipping(mut _world: World, _effects: EffectList, _target: ActorId) {}
+    fn remove_equipping(mut _world: World, _target: ActorId, _slot: i32) -> bool { false }
+}
+
+const FATIGUE: u32 = 93
+const MARK: u32 = 100
+const NAMELESS: u32 = 400
+
+/// SF_LIMIT_EFFECT_STACKING
+const NO_STACKING: u32 = 0x800000
+
+/// QueueWorld
+priv fn queue_world() -> World needs { Creatures, GuiRules, Effects, std.Log, std.test.Asserts, gemrb.res.Resources } fails { AreaError, NotFound } {
+    let world = vector_world(1)?
+    world.game.time = EFFECT_TIME
+    assert world.rules.effect(FATIGUE).opcode == .FatigueModifier && world.rules.effect(MARK).opcode == .ProtectionCreature && world.rules.effect(NAMELESS).opcode == .None
+    world.rules.effects[MARK.to_u64()].text = 14001
+    world.rules.effects[FATIGUE.to_u64()].text = 14002
+    world
+}
+
+priv fn result_text(result: gemrb.fx.Result) -> str {
+    match result { .Aborted => "aborted", .Applied => "applied", .Permanent => "permanent", .NotApplied => "not applied", .Inserted => "inserted" }
+}
+
+/// IdOrNumber
+priv fn id_or_number(id: u32) -> str { if id > 10000 && id < 110000 { id_text(id) } else { "$id" } }
+
+/// QueuedEffect
+priv fn queued_text(fx: LiveEffect) -> str {
+    let e = fx.effect
+    let numbers = "${e.opcode}(${signed(e.parameter1)},${signed(e.parameter2)})t${e.timing}d${e.duration}+${fx.second_delay}f${e.first_apply}k${e.target}"
+    "$numbers@${point_text(e.position)}s${point_text(e.source)}c${id_or_number(fx.caster)}l${e.caster_level}"
+}
+
+/// QueuedEffects
+priv fn queued_list(list: EffectList) -> str { list_or_dash([queued_text(one) for one in list.effects]) }
+
+/// FatigueOf
+priv fn fatigue_text(world: World, id: ActorId) -> str fails { NotFound } {
+    let actor = world.actor(id).get()?
+    let i = gemrb.ie.IE_FATIGUE.to_u64()
+    "${signed(actor.base[i])}/${signed(actor.modified[i])}"
+}
+
+priv fn put_queue(mut world: World, id: ActorId, list: EffectList) { let _ = world.modify_actor(id) { mut a => a.effects = list.clone() } }
+
+/// An effect on the target that always works.
+priv fn queue_effect(opcode: u32, timing: u16, duration: u32, parameter1: u32 = 0) -> LiveEffect {
+    LiveEffect { effect: gemrb.formats.Effect { opcode, target: PRESET_TARGET, timing, duration, parameter1, probability_max: 100 } }
+}
+
+/// The opcode and the timing of EffectTiming and EffectsOverTime.
+priv fn picked_opcode(mut inputs: gemrb.testkit.Inputs) -> u32 { match inputs.pick(0, 5) { 0 | 1 => MARK, 5 => NAMELESS, _ => FATIGUE } }
+
+priv fn picked_timing(mut inputs: gemrb.testkit.Inputs) -> u16 {
+    let timing = inputs.pick(0, 13)
+    if timing < 12 { timing.to_u16() } else if timing == 12 { 0x1000 } else { 0x1003 }
+}
+
+test "T735 the first application by timing" {
+    provide { std.sys.Host, std.Log.Null } {
+        for game in ["bg2", "pst"] {
+            provide { gemrb.res.Live(game_files(game)?), Creatures.Files, Scripts.Off, Noted } {
+                provide { TiedEffects } {
+                    let world = queue_world()?
+                    let (who, other) = two_people(mut world)?
+                    let door = first_door(world)
+                    for id in [who, other] { put_stats(mut world, id, [(gemrb.ie.IE_STR, 60)]) }
+                    let v = gemrb.testkit.Vectors.new()
+                    let inputs = gemrb.testkit.Inputs.new(7351)
+                    for n in 0..800 {
+                        let fx = LiveEffect {}
+                        fx.effect.opcode = picked_opcode(mut inputs)
+                        fx.effect.timing = picked_timing(mut inputs)
+                        let is_first = inputs.pick(0, 3) != 0
+                        let kind = inputs.pick(0, 4)
+                        let small = inputs.pick(2, 90)
+                        let near = inputs.pick(-2, 2)
+                        fx.effect.duration = (match kind { 0 => 0i32, 1 => 1, 2 => small, 3 => 1000 + near, _ => 100000 }).to_u32()
+                        fx.second_delay = inputs.pick(0, 3).to_u32()
+                        if inputs.pick(0, 1) != 0 { fx.effect.source_flags |= SIMPLE_DURATION }
+                        let is_variable = inputs.pick(0, 3) == 0
+                        let variable = inputs.pick(1, 40).to_u16()
+                        if is_variable { fx.effect.is_variable = variable }
+                        if inputs.pick(0, 3) == 0 { fx.effect.source_flags |= FROM_HOSTILE_SPELL }
+                        let target: Option<ActorId> = if inputs.pick(0, 7) != 0 { .Some(who) } else { .None }
+                        let owner: Option<ScriptableRef> = match inputs.pick(0, 5) { 0 => .Some(door), 1 => .None, 2 => .Some(.Actor(who)), _ => .Some(.Actor(other)) }
+                        let chance = inputs.pick(0, 9)
+                        fx.effect.probability_min = if chance == 1 { 100 } else { 0 }
+                        fx.effect.probability_max = if chance == 1 { gemrb.ie.IE_STR.to_u16() } else { 100 }
+                        fx.random_value = inputs.pick(0, 99).to_u32()
+                        if chance == 0 { fx.random_value = 200 }
+                        let can_resist = inputs.pick(0, 3) != 0
+                        fx.effect.first_apply = inputs.pick(0, 1).to_u32()
+                        fx.effect.parameter1 = pick_bits(mut inputs, -3, 5)
+                        let is_rare = inputs.pick(0, 3) == 0
+                        let change = inputs.pick(0, 2).to_u32()
+                        let rare = inputs.pick(3, 11).to_u32()
+                        fx.effect.parameter2 = if is_rare { rare } else { change }
+                        // (-1, -1) is no place, which the queue fills
+                        fx.effect.position = if n % 2 == 0 { at(1, 2) } else { at(-1, -1) }
+                        put_stats(mut world, who, [(gemrb.ie.IE_FATIGUE, inputs.pick(0, 9).to_u32())])
+                        for id in [who, other] {
+                            put_stats(mut world, id, [(gemrb.ie.IE_EA, if inputs.pick(0, 1) != 0 { gemrb.ie.EA_ENEMY } else { gemrb.ie.EA_PC })])
+                        }
+                        let _ = world.modify_actor(who) { mut a =>
+                            a.core.triggers = []
+                            a.core.last.attacker = 0
+                        }
+                        let result = gemrb.fx.apply_effect(mut world, mut fx, owner, target, is_first, can_resist)
+                        let (attacker, triggers) = {
+                            let a = world.actor(who).get()?
+                            (id_or_number(a.core.last.attacker), core_triggers_text(a.core))
+                        }
+                        v.line("$n ${result_text(result)} ${queued_text(fx)} ${fatigue_text(world, who)?} $attacker $triggers${fight_events_text(mut world)}")
+                    }
+                    v.assert_equal("world.txt", "effect timing in $game")?
+                }
+            }
+        }
+    }
+}
+
+test "T736 refreshes while the time goes on" {
+    provide { std.sys.Host, std.Log.Null } {
+        for game in ["bg2", "pst"] {
+            provide { gemrb.res.Live(game_files(game)?), Creatures.Files, Scripts.Off, Noted } {
+                provide { TiedEffects } {
+                    let world = queue_world()?
+                    let who = protagon(mut world)?
+                    let _ = fight_events_text(mut world)
+                    let v = gemrb.testkit.Vectors.new()
+                    let inputs = gemrb.testkit.Inputs.new(7361)
+                    for n in 0..150 {
+                        world.game.time = EFFECT_TIME
+                        let list = EffectList {}
+                        let count = inputs.pick(1, 8)
+                        for i in 0..count {
+                            let fx = LiveEffect {}
+                            fx.effect.opcode = picked_opcode(mut inputs)
+                            fx.effect.timing = picked_timing(mut inputs)
+                            fx.effect.duration = (1000 + inputs.pick(-20, 100)).to_u32()
+                            fx.second_delay = inputs.pick(0, 3).to_u32()
+                            fx.effect.first_apply = inputs.pick(0, 1).to_u32()
+                            fx.effect.parameter1 = pick_bits(mut inputs, -3, 5)
+                            fx.effect.parameter2 = inputs.pick(0, 2).to_u32()
+                            fx.effect.position = at(i, 0)
+                            list.add(fx)
+                        }
+                        put_queue(mut world, who, list)
+                        put_stats(mut world, who, [(gemrb.ie.IE_FATIGUE, inputs.pick(0, 9).to_u32())])
+                        for refresh in 0..6 {
+                            world.game.time += inputs.pick(0, 40).to_u32()
+                            world.refresh_effects(who)
+                            let text = queued_list(world.actor(who).get()?.effects)
+                            v.line("$n $refresh ${world.game.time} $text ${fatigue_text(world, who)?}${fight_events_text(mut world)}")
+                        }
+                        Effects.clean_up(mut world, who)
+                        v.line("$n clean ${queued_list(world.actor(who).get()?.effects)}")
+                    }
+                    v.assert_equal("world.txt", "effects over time in $game")?
+                }
+            }
+        }
+    }
+}
+
+/// QueuePeople
+priv fn queue_people(mut world: World) -> Vec<ActorId> needs { Notes, Creatures, GuiRules, Effects, std.Log, std.test.Asserts, gemrb.res.Resources } fails { NotFound } {
+    let area = world.game.current.get()?
+    let people: Vec<ActorId> = []
+    let resistances: [u32; 5] = [0, 50, 0, 100, 50]
+    for i in 0u64..5 {
+        let place = at(600 + 40 * i.to_i32(), 900)
+        let id = if i < 2 { add_member(mut world, area, place)? } else { put_creature(mut world, area, .Protagon, place)? }
+        put_stats(mut world, id, [
+            (gemrb.ie.IE_CLASS, 1), (gemrb.ie.IE_LEVEL, 5 + i.to_u32()), (gemrb.ie.IE_LEVEL2, 0), (gemrb.ie.IE_LEVEL3, 0),
+            (gemrb.ie.IE_EA, if i == 4 { gemrb.ie.EA_FAMILIAR } else { gemrb.ie.EA_PC }), (gemrb.ie.IE_RESISTMAGIC, resistances[i]), (gemrb.ie.IE_SAVEVSSPELL, 10),
+        ])
+        people.push(id)
+    }
+    let _ = fight_events_text(mut world)
+    people
+}
+
+/// QueuedOn
+priv fn queued_on(mut world: World, people: [ActorId]) -> str fails { NotFound } {
+    let text = ""
+    for i in 0..people.len() {
+        let list = world.actor(people[i]).get()?.effects
+        if !list.effects.is_empty() { text.push("$i:${queued_list(list)} ") }
+    }
+    text.push(std.text.join([fatigue_text(world, id)? for id in people], ","))
+    for id in people {
+        put_queue(mut world, id, EffectList {})
+        put_stats(mut world, id, [(gemrb.ie.IE_FATIGUE, 0)])
+    }
+    text
+}
+
+const NOBODY_HAS_IT: str = "0/0,0/0,0/0,0/0,0/0"
+
+priv fn first_chest(world: World) -> ScriptableRef { .Container(ContainerId { area: AreaId { id: world.areas[0].core.id }, id: world.areas[0].containers[0].core.id }) }
+
+/// Kinds of targets that need the area or the place of the owner. C++ ends without one (D1016).
+priv fn needs_owner(world: World, kind: u32, target: Option<ActorId>) -> bool {
+    if kind != 7 { return kind == 4 || kind == 5 || kind == 8 || kind == 9 }
+    if target is .Some(id) && world.actor(id) is .Some(actor) { actor.party_slot == 0 } else { false }
+}
+
+test "T737 kinds of targets" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { gemrb.res.Live(game_files("bg2")?), Creatures.Files, Scripts.Off, Noted } {
+            provide { TiedEffects } {
+                let world = queue_world()?
+                let people = queue_people(mut world)?
+                let _ = queued_on(mut world, people)?
+                let owners: [Option<ScriptableRef>; 7] = [
+                    .None, .Some(.Actor(people[0])), .Some(.Actor(people[2])), .Some(.Actor(people[3])), .Some(.Actor(people[4])), .Some(first_door(world)), .Some(first_chest(world)),
+                ]
+                let v = gemrb.testkit.Vectors.new()
+                let inputs = gemrb.testkit.Inputs.new(7371)
+                let known: u64 = 0
+                for n in 0..600 {
+                    for id in people { put_stats(mut world, id, [(gemrb.ie.IE_SPECIFIC, inputs.pick(0, 1).to_u32())]) }
+                    let fx = LiveEffect {}
+                    let kind = inputs.pick(0, 11).to_u32()
+                    fx.effect.target = kind
+                    let owner = owners[inputs.pick(0, 6).to_u64()]
+                    let aimed = inputs.pick(0, 4).to_u64()
+                    let target: Option<ActorId> = if aimed == 0 { .None } else { .Some(people[aimed - 1]) }
+                    fx.effect.opcode = match inputs.pick(0, 4) { 3 => FATIGUE, 4 => NAMELESS, _ => MARK }
+                    fx.effect.timing = match inputs.pick(0, 2) { 0 => 0, 1 => 1, _ => 4 }
+                    fx.effect.duration = inputs.pick(1, 9).to_u32()
+                    fx.effect.parameter1 = inputs.pick(1, 9).to_u32()
+                    fx.caster = match inputs.pick(0, 2) { 0 => 0, 1 => people[3].id, _ => people[1].id }
+                    fx.effect.caster_level = 7 * inputs.pick(0, 1).to_u32()
+                    fx.effect.resistance = if inputs.pick(0, 1) != 0 { 1 } else { 3 }
+                    fx.effect.probability_max = 100
+                    fx.random_value = inputs.pick(0, 99).to_u32()
+                    let (source, place) = (inputs.pick(1, 99), inputs.pick(1, 99))
+                    fx.effect.source = if source > 50 { at(source, 3) } else { at(-1, -1) }
+                    fx.effect.position = if place > 50 { at(place, 4) } else { at(-1, -1) }
+                    let goal = at(inputs.pick(1, 999), 5)
+                    let result = gemrb.fx.add_effect(mut world, fx, owner, target, goal)
+                    let text = "${queued_on(mut world, people)?}${fight_events_text(mut world)}"
+                    if owner.is_none() && needs_owner(world, kind, target) {
+                        // D1016
+                        if text != NOBODY_HAS_IT { std.test.fail_msg("$n: the kind $kind without an owner reaches $text") }
+                        known += 1
+                        v.line("$n known")
+                    } else { v.line("$n ${result_text(result)} $text") }
+                }
+                v.assert_equal("world.txt", "kinds of targets")?
+                assert known > 10
+            }
+        }
+    }
+}
+
+test "T738 lists of effects on one and on all in range" {
+    let kinds: [u32; 6] = [1, 2, 2, 3, 4, 9]
+    provide { std.sys.Host, std.Log.Null } {
+        provide { gemrb.res.Live(game_files("bg2")?), Creatures.Files, Scripts.Off, Noted } {
+            provide { TiedEffects } {
+                let world = queue_world()?
+                let area = world.game.current.get()?
+                let people = queue_people(mut world)?
+                for id in people { put_rolls(mut world, id, [8; 5]) }
+                let _ = queued_on(mut world, people)?
+                let door = first_door(world)
+                world.rng = gemrb.rng.Rng.new(7381)
+                let v = gemrb.testkit.Vectors.new()
+                let inputs = gemrb.testkit.Inputs.new(7381)
+                for n in 0..500 {
+                    for id in people {
+                        let is_used = inputs.pick(0, 1) != 0
+                        let _ = world.modify_actor(id) { mut a => a.core.flags = if is_used { a.core.flags | IF_USEDSAVE } else { a.core.flags & ~IF_USEDSAVE } }
+                    }
+                    if inputs.pick(0, 3) == 0 {
+                        let immunity = made_effect(world.rules.opcode("Protection:Opcode").get()?, 0, MARK, 1)
+                        let _ = world.modify_actor(people[2]) { mut a => a.effects.add(immunity.clone()) }
+                    }
+                    let list = EffectList {}
+                    for _ in 0..inputs.pick(0, 5) {
+                        let fx = LiveEffect {}
+                        fx.effect.opcode = match inputs.pick(0, 7) { 0 => NAMELESS, 1 | 2 => FATIGUE, _ => MARK }
+                        fx.effect.target = kinds[inputs.pick(0, 5).to_u64()]
+                        fx.effect.probability_max = inputs.pick(30, 100).to_u16()
+                        fx.effect.resistance = if inputs.pick(0, 1) != 0 { 1 } else { 3 }
+                        fx.effect.save_type = if inputs.pick(0, 2) == 0 { 1 } else { 0 }
+                        fx.effect.timing = inputs.pick(0, 1).to_u16()
+                        fx.effect.duration = inputs.pick(1, 9).to_u32()
+                        fx.effect.parameter1 = inputs.pick(1, 9).to_u32()
+                        fx.effect.position = at(-1, -1)
+                        fx.effect.source = at(-1, -1)
+                        list.add(fx)
+                    }
+                    let owner: Option<ScriptableRef> = match inputs.pick(0, 3) { 0 => .Some(door), 1 => .Some(.Actor(people[2])), _ => .Some(.Actor(people[0])) }
+                    let before = world.rng.clone()
+                    let result = "range"
+                    if inputs.pick(0, 1) == 0 {
+                        let aimed = inputs.pick(0, 4).to_u64()
+                        let x = inputs.pick(1, 999)
+                        result = result_text(gemrb.fx.add_all(mut world, list, owner, if aimed == 0 { .None } else { .Some(people[aimed - 1]) }, at(x, 5)))
+                    } else {
+                        let (x, y) = (inputs.pick(500, 900), inputs.pick(800, 1000))
+                        let table = inputs.pick(0, 11).to_u32()
+                        let value = inputs.pick(0, 2).to_u32()
+                        let range = inputs.pick(0, 30).to_u32()
+                        let except = inputs.pick(0, 5).to_u64()
+                        gemrb.fx.affect_in_range(mut world, list, owner, area, at(x, y), table, value, range, if except == 0 { .None } else { .Some(people[except - 1]) })
+                    }
+                    let drawn = draws(mut before, world.rng)
+                    v.line("$n $result draws $drawn ${queued_on(mut world, people)?}${fight_events_text(mut world)}")
+                }
+                v.assert_equal("world.txt", "lists of effects on a target")?
+            }
+        }
+    }
+}
+
+test "T735 what C++ cannot apply ends or reaches nobody (D1016)" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { gemrb.res.Live(game_files("bg2")?), Creatures.Files, Scripts.Off, Noted } {
+            provide { TiedEffects } {
+                let world = queue_world()?
+                let who = protagon(mut world)?
+                put_stats(mut world, who, [(gemrb.ie.IE_FATIGUE, 0)])
+                for (opcode, timing) in [(FATIGUE, 200u16), (FATIGUE, 12), (FATIGUE, 0x100C), (512, 1), (600, 1), (0xFFFFFFFF, 0x1000)] {
+                    for is_first in [true, false] {
+                        let fx = queue_effect(opcode, timing, 100000, 2)
+                        let result = gemrb.fx.apply_effect(mut world, mut fx, .Some(.Actor(who)), .Some(who), is_first)
+                        if result != .NotApplied || fx.effect.timing != JUST_EXPIRED || fatigue_text(world, who)? != "0/0" {
+                            std.test.fail_msg("opcode $opcode timing $timing: ${result_text(result)}, ${queued_text(fx)}, ${fatigue_text(world, who)?}")
+                        }
+                    }
+                }
+                // they are in a list, and the next one works all the same
+                let list = EffectList {}
+                for fx in [queue_effect(600, 0x1000, 100000, 2), queue_effect(FATIGUE, 200, 100000, 2), queue_effect(FATIGUE, 0x1000, 100000, 3)] { list.add(fx.clone()) }
+                put_queue(mut world, who, list)
+                world.refresh_effects(who)
+                assert [one.effect.timing for one in world.actor(who).get()?.effects.effects] == [JUST_EXPIRED, JUST_EXPIRED, 0x1000]
+                assert fatigue_text(world, who)? == "0/3"
+                // an effect without a target that must not stack: the opcode has the flag NO_ACTOR
+                let alone = queue_effect(world.rules.opcode("ScreenShake").get()?, 0x1000, 100000)
+                alone.effect.save_type = NO_STACKING
+                alone.effect.first_apply = 1
+                let _ = gemrb.fx.apply_effect(mut world, mut alone, .None, .None, false)
+                assert alone.effect.first_apply == 0
+            }
+        }
+    }
+}
+
+test "T737 without an area, or when somebody has left (D1016)" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { gemrb.res.Live(game_files("bg2")?), Creatures.Files, Scripts.Off, Noted } {
+            provide { TiedEffects } {
+                let world = queue_world()?
+                let people = queue_people(mut world)?
+                let gone = put_creature(mut world, world.game.current.get()?, .Protagon, at(700, 940))?
+                let _ = world.remove_actor(gone)
+                let _ = queued_on(mut world, people)?
+
+                // an area and a party that still name somebody who is gone: all others are reached
+                world.areas[0].actors.push(gone)
+                world.game.party.push(gone)
+                for (kind, want) in [(3u32, 2u64), (4, 5), (5, 2), (8, 4)] {
+                    let fx = queue_effect(MARK, 1, 0)
+                    fx.effect.target = kind
+                    let result = gemrb.fx.add_effect(mut world, fx, .Some(.Actor(people[2])), .None, at(0, 0))
+                    let reached: u64 = 0
+                    for id in people { reached += world.actor(id).get()?.effects.effects.len() }
+                    let _ = queued_on(mut world, people)?
+                    if result != .Applied || reached != want { std.test.fail_msg("kind $kind: ${result_text(result)}, $reached") }
+                }
+                // he is the target or the owner himself
+                for kind in 0u32..11 {
+                    let fx = queue_effect(MARK, 1, 0)
+                    fx.effect.target = kind
+                    let _ = gemrb.fx.add_effect(mut world, fx, .Some(.Actor(gone)), .Some(gone), at(0, 0))
+                    // only the party is there without him
+                    let reaches_party = kind == 3 || kind == 6 || kind == 7
+                    let text = queued_on(mut world, people)?
+                    if !reaches_party && text != NOBODY_HAS_IT { std.test.fail_msg("kind $kind of somebody who is gone: $text") }
+                }
+                world.areas[0].actors.retain { id => id != gone }
+                world.game.party.retain { id => id != gone }
+
+                // the owner is in no area
+                world.move_actor(people[2], .None)?
+                for kind in [4u32, 5, 6, 7, 8] {
+                    let fx = queue_effect(MARK, 1, 0)
+                    fx.effect.target = kind
+                    let _ = gemrb.fx.add_effect(mut world, fx, .Some(.Actor(people[2])), .Some(people[3]), at(0, 0))
+                    let text = queued_on(mut world, people)?
+                    if text != NOBODY_HAS_IT { std.test.fail_msg("kind $kind without an area: $text") }
+                }
+                // and no such area
+                let list = EffectList {}
+                list.add(queue_effect(MARK, 1, 0))
+                gemrb.fx.affect_in_range(mut world, list, .None, AreaId { id: 1 }, at(600, 900), 0, 0, 100, .None)
+                assert queued_on(mut world, people)? == NOBODY_HAS_IT
+                gemrb.fx.affect_in_range(mut world, list, .None, world.game.current.get()?, at(600, 900), 0, 0, 100, .None)
+                assert queued_on(mut world, people)? != NOBODY_HAS_IT
+            }
+        }
+    }
+}
+
+/// The log of C++ ends the program, as such an opcode has no name.
+test "T735 an effect without a handler can be resisted (D1148)" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { gemrb.res.Live(game_files("bg2")?), Creatures.Files, Scripts.Off, Noted } {
+            provide { TiedEffects } {
+                let world = queue_world()?
+                let who = protagon(mut world)?
+                put_stats(mut world, who, [(gemrb.ie.IE_RESISTMAGIC, 50)])
+                for (random_value, want, timing) in [(49u32, gemrb.fx.Result.NotApplied, JUST_EXPIRED), (50, .Aborted, 1u16)] {
+                    let fx = queue_effect(NAMELESS, 1, 0)
+                    fx.effect.resistance = 1
+                    fx.random_value = random_value
+                    let result = gemrb.fx.apply_effect(mut world, mut fx, .Some(.Actor(who)), .Some(who), true)
+                    if result != want || fx.effect.timing != timing { std.test.fail_msg("$random_value: ${result_text(result)}, ${queued_text(fx)}") }
+                }
+            }
+        }
+    }
+}
+
+/// Lists that are made from a part of another one keep the numbers, but not the last one that was given.
+test "T736 a number is never given twice" {
+    let part = EffectList { effects: [LiveEffect { id: 2 }, LiveEffect { id: 1 }, LiveEffect { id: 5 }] }
+    for _ in 0..4 { part.add(LiveEffect {}) }
+    part.add_first(LiveEffect { id: 5 })
+    part.effects.push(LiveEffect {})
+    part.number_all()
+    let numbers: Set<u32> = Set.new()
+    for one in part.effects { let _ = numbers.insert(one.id) }
+    if numbers.len() != 9 || numbers.contains(0) { std.test.fail_msg("the numbers ${std.text.join(["${one.id}" for one in part.effects], " ")}") }
+
+    // an effect that joins such a list on an actor works once in each refresh, whatever its number was
+    provide { std.sys.Host, std.Log.Null } {
+        provide { gemrb.res.Live(game_files("bg2")?), Creatures.Files, Scripts.Off, Noted } {
+            provide { TiedEffects } {
+                let world = queue_world()?
+                let who = protagon(mut world)?
+                put_stats(mut world, who, [(gemrb.ie.IE_FATIGUE, 0)])
+                let list = EffectList {}
+                for amount in [1u32, 10] { list.add(queue_effect(FATIGUE, 0x1000, 100000, amount)) }
+                put_queue(mut world, who, EffectList { effects: list.effects.clone() })
+                let fx = queue_effect(FATIGUE, 10, 100000, 30)
+                fx.id = 2
+                assert gemrb.fx.add_effect(mut world, fx, .Some(.Actor(who)), .Some(who), at(0, 0)) == .Permanent
+                assert [one.effect.parameter1 for one in world.actor(who).get()?.effects.effects] == [1, 10, 30]
+                for _ in 0..2 {
+                    world.refresh_effects(who)
+                    assert fatigue_text(world, who)? == "0/41"
+                }
+            }
+        }
+    }
+}
+
+/// How the lines of a known difference go on after `head`.
+priv fn check_queue_lines(lines: [str], got: [str], want: [str], differ: u64) needs { std.test.Asserts } {
+    assert got.len() == want.len() && lines.len() == want.len()
+    let count: u64 = 0
+    for i in 0..want.len() {
+        if got[i] != want[i] { std.test.fail_msg("got ${got[i]}, want ${want[i]}, C++ has ${lines[i]}") }
+        if lines[i] != want[i] { count += 1 }
+    }
+    if count != differ { std.test.fail_msg("$count lines of C++ are different") }
+}
+
+/// The same in all refreshes, with the texts in the first.
+priv fn same(fatigue: u32, first: str, texts: u32) -> Vec<(u32, str, u32)> { [(fatigue, first.clone(), texts), (fatigue, first.clone(), 0), (fatigue, first.clone(), 0), (fatigue, first.clone(), 0)] }
+
+/// In C++ each of two effects sees the other one, and the text comes in each refresh.
+test "T625 the first of the effects that do not stack works (D1006, D1007)" {
+    // the fatigue, first_apply of each and the number of texts in the four refreshes
+    let cases: Vec<(str, Vec<(u32, str, u32)>)> = [
+        ("A", same(1, "0", 1)), ("AA", same(1, "01", 1)), ("AAA", same(1, "011", 1)), ("AB", same(2, "00", 2)), ("aA", same(1, "01", 1)), ("Aa", same(2, "00", 2)),
+        ("A+", same(1, "01", 1)), ("AB+", same(2, "001", 2)), ("ends AA", [(1, "01", 1), (1, "01", 0), (2, "00", 1), (1, "00", 0)]),
+    ]
+    provide { std.sys.Host, std.Log.Null } {
+        let lines = gemrb.testkit.section_lines("known_differences_world.txt", "effects that do not stack (D1006, D1007)")?
+        let text = lines[0].replace("A 0 = 1 0 | ", "")
+        assert text.ends_with("$$14002[/color][/p]")
+        provide { gemrb.res.Live(game_files("bg2")?), Creatures.Files, Scripts.Off, Noted } {
+            provide { TiedEffects } {
+                let world = queue_world()?
+                let who = protagon(mut world)?
+                let _ = fight_events_text(mut world)
+                let (got, want): (Vec<str>, Vec<str>) = ([], [])
+                for (letters, refreshes) in cases {
+                    put_queue(mut world, who, EffectList {})
+                    put_stats(mut world, who, [(gemrb.ie.IE_FATIGUE, 0)])
+                    world.game.time = EFFECT_TIME
+                    let ends = letters.starts_with("ends ")
+                    let shown = letters.replace("ends ", "")
+                    for i in 0..shown.len() {
+                        let letter = shown.byte(i)
+                        let fx = queue_effect(FATIGUE, 0x1000, if ends && i == 0 { 1010 } else { 100000 }, 1)
+                        fx.effect.first_apply = 1
+                        fx.effect.source_name = resource(if letter == 'B' { "SPWI102" } else { "SPWI101" })
+                        fx.effect.save_type = if letter == 'a' { 0 } else { NO_STACKING }
+                        if letter == '+' {
+                            // the number that it has in the list of its spell says nothing here
+                            fx.id = 1
+                            let _ = gemrb.fx.add_effect(mut world, fx, .Some(.Actor(who)), .Some(who), at(600, 900))
+                        } else { let _ = world.modify_actor(who) { mut a => a.effects.add(fx.clone()) } }
+                    }
+                    for refresh in 0u32..4 {
+                        world.game.time = EFFECT_TIME + 5 * refresh
+                        world.refresh_effects(who)
+                        let a = world.actor(who).get()?
+                        let first = std.text.join(["${one.effect.first_apply}" for one in a.effects.effects], "")
+                        let fatigue = a.stat(gemrb.ie.IE_FATIGUE)
+                        got.push("$letters $refresh = $fatigue $first${fight_events_text(mut world)}")
+                        let (sum, waiting, texts) = refreshes[refresh.to_u64()].clone()
+                        want.push("$letters $refresh = $sum $waiting${if texts == 0 { "" } else if texts == 1 { " | $text" } else { " | $text *$texts" }}")
+                    }
+                }
+                check_queue_lines(lines, got, want, STACKING_DIFFERS)
+            }
+        }
+    }
+}
+
+/// C++ looks for a protection from the first parameter of the effect, and 0 finds any.
+test "T625 a protection from a text is about the text (D1008)" {
+    provide { std.sys.Host, std.Log.Null } {
+        let lines = gemrb.testkit.section_lines("known_differences_world.txt", "a protection from a text (D1008)")?
+        provide { gemrb.res.Live(game_files("bg2")?), Creatures.Files, Scripts.Off, Noted } {
+            provide { TiedEffects } {
+                let world = queue_world()?
+                let who = protagon(mut world)?
+                let _ = fight_events_text(mut world)
+                let (got, want): (Vec<str>, Vec<str>) = ([], [])
+                for text in [14001u32, 0] {
+                    for parameter in [0u32, 5, 14001] {
+                        for protection in [0u32, 5, 14001] {
+                            world.rules.effects[MARK.to_u64()].text = text
+                            let list = EffectList {}
+                            list.add(made_effect(world.rules.opcode("Protection:String").get()?, protection, 0, 1))
+                            put_queue(mut world, who, list)
+                            let fx = queue_effect(MARK, 1, 0, parameter)
+                            let _ = gemrb.fx.apply_effect(mut world, mut fx, .Some(.Actor(who)), .Some(who), true)
+                            let head = "$text $parameter $protection ="
+                            got.push("$head${fight_events_text(mut world)}")
+                            let line = "[/color][p][color=FF0000FF]$$$text[/color][/p]"
+                            // the name of the speaker is that of a line of C++ with the same text
+                            let shown = lines[if text == 0 { 14 } else { 5 }].split(" =")[1].clone()
+                            assert shown.ends_with(line)
+                            want.push(if protection == text { head } else { "$head$shown" })
+                        }
+                    }
+                }
+                check_queue_lines(lines, got, want, TEXTS_DIFFER)
+            }
+        }
+    }
+}
+
+/// C++ applies them for the first time in each refresh.
+test "T625 effects that start again after loading keep their time (D1009)" {
+    let ended = JUST_EXPIRED
+    // timing, duration and fatigue at 1000, 1015, 1029, 1030 and 1031
+    let cases: [(str, LiveEffect, u32, [(u16, u32, u32); 5]); 5] = [
+        ("goes on", queue_effect(FATIGUE, 0x1000, 1030, 2), 0, [(0x1000, 1030, 2), (0x1000, 1030, 2), (0x1000, 1030, 2), (ended, 1030, 2), (ended, 1030, 0)]),
+        ("resisted", queue_effect(FATIGUE, 0x1000, 1030, 2), 0, [(0x1000, 1030, 2), (0x1000, 1030, 2), (0x1000, 1030, 2), (ended, 1030, 2), (ended, 1030, 0)]),
+        ("started", queue_effect(FATIGUE, 0, 1030, 2), 0, [(0, 1030, 2), (0, 1030, 2), (0, 1030, 2), (ended, 1030, 2), (ended, 1030, 0)]),
+        ("waits", queue_effect(FATIGUE, 5, 1015, 2), 0, [(5, 1015, 0), (8, 1016, 2), (8, 1016, 2), (8, 1016, 2), (8, 1016, 2)]),
+        ("waits and ends", queue_effect(FATIGUE, 3, 1015, 2), 1, [(3, 1015, 0), (0, 1030, 2), (0, 1030, 2), (ended, 1030, 2), (ended, 1030, 0)]),
+    ]
+    provide { std.sys.Host, std.Log.Null } {
+        let lines = gemrb.testkit.section_lines("known_differences_world.txt", "effects that start again (D1009)")?
+        assert lines.len() == 25
+        provide { gemrb.res.Live(game_files("bg2")?), Creatures.Files, Scripts.Off, Noted } {
+            provide { TiedEffects } {
+                let world = queue_world()?
+                let who = protagon(mut world)?
+                put_stats(mut world, who, [(gemrb.ie.IE_RESISTMAGIC, 100), (gemrb.ie.IE_FATIGUE, 0)])
+                // EFFECT_REINIT_ON_LOAD
+                world.rules.effects[FATIGUE.to_u64()].flags |= 8
+                world.rules.effects[FATIGUE.to_u64()].text = NO_TEXT
+                let differ: u64 = 0
+                for i in 0..cases.len() {
+                    let (title, fx, second_delay, wanted) = cases[i].clone()
+                    fx.second_delay = second_delay
+                    fx.effect.position = at(5, 6)
+                    if title == "resisted" { fx.effect.resistance = 1 }
+                    let list = EffectList {}
+                    list.add(fx)
+                    put_queue(mut world, who, list)
+                    for (n, time) in [(0u64, 1000u32), (1, 1015), (2, 1029), (3, 1030), (4, 1031)] {
+                        world.game.time = time
+                        world.refresh_effects(who)
+                        let a = world.actor(who).get()?
+                        let one = a.effects.effects[0]
+                        let (timing, duration, fatigue) = wanted[n]
+                        let got = "${one.effect.timing} ${one.effect.duration} ${point_text(one.effect.position)} ${a.stat(gemrb.ie.IE_FATIGUE)}"
+                        let line = lines[5 * i + n]
+                        assert line.starts_with("$title $time = ")
+                        if got != "$timing $duration 5,6 $fatigue" { std.test.fail_msg("$title $time: got $got, C++ has $line") }
+                        // the handler sees it as new each time, one that waits stays so
+                        if timing != ended && one.effect.first_apply != (if fatigue == 0 { 1 } else { 0 }) { std.test.fail_msg("$title $time: first_apply is ${one.effect.first_apply}") }
+                        if !line.starts_with("$title $time = $timing $duration ") || !line.ends_with(" $fatigue") { differ += 1 }
+                    }
+                }
+                if differ != RESTARTS_DIFFER { std.test.fail_msg("$differ lines of C++ are different") }
+            }
+        }
+    }
+}
+
+/// The end of such an effect does not fit into 32 bits.
+test "T625 very long effects do not end at once (D1017)" {
+    provide { std.sys.Host, std.Log.Null } {
+        let lines = gemrb.testkit.section_lines("known_differences_world.txt", "very long effects (D1017)")?
+        let (got, want): (Vec<str>, Vec<str>) = ([], [])
+        for game in ["bg2", "pst"] {
+            provide { gemrb.res.Live(game_files(game)?), Creatures.Files, Scripts.Off, Noted } {
+                provide { TiedEffects } {
+                    let world = queue_world()?
+                    let who = protagon(mut world)?
+                    // a timing, and the one that the effect has afterwards. 3 is a delay that is over.
+                    for (timing, next) in [(0u16, 0x1000u16), (4, 4), (10, 0x1000), (3, 0)] {
+                        for duration in [7u32, 286331086, 286331087, 0x20000000, 0x80000000, 4294966295, 4294966296, 0xFFFFFFFF] {
+                            let is_over = timing == 3
+                            let fx = queue_effect(MARK, timing, if is_over { EFFECT_TIME } else { duration })
+                            if is_over { fx.second_delay = duration }
+                            let _ = gemrb.fx.apply_effect(mut world, mut fx, .Some(.Actor(who)), .Some(who), !is_over)
+                            let in_ticks = timing == 10 || (timing == 4 && game == "pst")
+                            let end = std.num.min(duration.to_u64() * (if in_ticks { 1 } else { 15 }) + 1000, 0xFFFFFFFF)
+                            let head = "$game ${if is_over { "after" } else { "$timing" }} $duration ="
+                            got.push("$head ${fx.effect.timing} ${fx.effect.duration}")
+                            want.push("$head $next $end")
+                        }
+                    }
+                }
+            }
+        }
+        check_queue_lines(lines, got, want, LENGTHS_DIFFER)
+    }
+}
+
+// How many lines of C++ are different, so that a section which has lost its cases is noticed.
+const STACKING_DIFFERS: u64 = 28
+const TEXTS_DIFFER: u64 = 10
+const RESTARTS_DIFFER: u64 = 19
+const LENGTHS_DIFFER: u64 = 36

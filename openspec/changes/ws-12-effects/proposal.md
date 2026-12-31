@@ -41,6 +41,7 @@ Stage 1, found by reading all of `Effect.*`, `EffectQueue.*`, `EffectMgr.h` and 
 | D1145 | "half damage after a failed save" and improved evasion also halve if the effect has no saving throw (1070 to 1077) | they halve only after a saving throw that failed | yes |
 | D1146 | with "only the first spell" an effect without a source does not stop the search, so the next spell ends too (1666, 1681) | such an effect is a spell of its own | yes |
 | D1147 | a sequencer of BG2 that is resisted tells "magic resisted", but it works (989, 1109) | it works without the text | yes |
+| D1148 | an effect whose number has no name in `effects.ids` ends the program when it is resisted or saved against, as the log writes a null name (755, 759, 990, 1067) | it is resisted like any other | it ends C++ |
 
 Reserved for the later stages. They come from the surveys and were only read. The planner of the stage confirms each one, its test coder shows it in a run, and one that proves wrong is dropped with a line here.
 Numbers without a description are free.
@@ -54,7 +55,7 @@ Numbers without a description are free.
 | 5 | D1095 to D1114 | to D1102 | `design.md`, "Stage 5" |
 | 6 | D1115 to D1134 | to D1123 | `design.md`, "Stage 6" |
 | 7 | D1135 to D1144 | none | |
-| 1, more | from D1145 | to D1147 | above |
+| 1, more | from D1145 | to D1148 | above |
 
 ## Out of scope
 
