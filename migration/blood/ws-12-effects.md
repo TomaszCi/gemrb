@@ -100,6 +100,7 @@ A result that turns out to be a defect gets a D number, a run of C++ and a test,
 | 19 | The time after which a summoned creature vanishes is cut to whole seconds, so it can go up to 14 ticks early (402) | less than a second, and the field has seconds | keep |
 | 20 | Copying an effect with `IsVariable` takes the name of the variable and not the resources (`Effect.cpp:75` to `80`), so the end of `Resource4` is lost. Blood does not have this field | both share their memory, and no use of the lost part is known | keep |
 | 21 | The rows 80 and 81 of `splprot.2da` are named `near_enemies` and `not_near_enemies`, but they ask for the relation of owner and target, not for a distance | the names and the values do not fit each other. This is data, not code | keep |
+| 22 | An effect that starts again after loading tells its text of `efftext.2da` in each refresh, as each one counts as its first application (437, 1244). Blood too | the text should come once. The `efftext.2da` of BG2 has no row for such an effect, so nobody sees it there. The files of the other games were not checked | keep, until a table has such a row |
 
 Decided by the user on 2026-12-31: 8, 17 and the second part of 13 are defects and corrected in Blood, so they left the list. They are D1145 (half damage without a saving throw),
-D1147 (the text of a sequencer) and D1146 (the first spell without a source). 5, 7 and 14 stay as in C++. No other one needs a decision now.
+D1147 (the text of a sequencer) and D1146 (the first spell without a source). 5, 7 and 14 stay as in C++. No other one needs a decision now. 22 came later, with slice 3.
