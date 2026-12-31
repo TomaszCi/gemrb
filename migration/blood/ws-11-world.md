@@ -7,8 +7,8 @@ work uses.
 
 ## State
 
-On 2026-12-31: all 13 stages are done, both reviews of stage 13 have ended and the full gate has passed. The verification by the user
-is still open (`tasks.md` of the change). How to use the
+On 2026-12-31: all 13 stages are done, both reviews of stage 13 have ended and the full gate has passed. The user confirmed it,
+and the change is archived. What is left over is under [Open points](#open-points). How to use the
 world, what it needs from others and its differences from C++ are in "World" of [blood/AGENTS.md](../../blood/AGENTS.md).
 
 - **Equal to C++:** 600 ticks each of `ar0100` and `ar0110` (T627), and 1250 ticks with direct orders (T628), both without
@@ -77,7 +77,7 @@ here, headless, null audio). Then differential traces on demo areas.
 - **Defects of C++ stay in C++** (decided by the user on 2026-12-31): they are fixed only in Blood. The trace of T628 reaches D910 in tick 252 (the morale after a
   hit), and the test undoes it. D921, D922, D842 and D845 are not reached by these traces, but other fights and journeys can reach them, see
   [Known differences](02-test-parity.md#known-differences).
-- **Unsure points of stage 13, for the user.** Ported as in C++. The numbers are those of "Unsure" at the end of "Stage 13" in [design.md](../../openspec/changes/ws-11-world/design.md).
+- **Unsure points of stage 13, for the user.** Ported as in C++. The numbers are those of "Unsure" at the end of "Stage 13" in [design.md](../../openspec/changes/archive/2026-12-31-ws-11-world/design.md).
   - 1: an actor whom nobody sees runs "every 3 ticks", but it is every one or two, as the queues are made twice in a tick (`Actor.cpp:8417`). The review found no effect to see.
   - 2: "nobody can leave during a dialog" comes in each tick for everybody on the way to an exit, wherever they are (`Map.cpp:600`).
   - 3: the bestiary of PST takes the animation id as a row of the avatars (`Map.cpp:1661`). With the files of PST the two are equal, except for three rows.

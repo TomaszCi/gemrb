@@ -72,4 +72,4 @@ The files of each stage are in `design.md`. Which stages may run at the same tim
 
 ## 4. User verification
 
-- [ ] 4.1 User verification
+- [x] 4.1 User verification

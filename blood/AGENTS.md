@@ -475,7 +475,7 @@ depend on `gemrb.host` or `gemrb.audio`. A package that uses it writes `Dep { na
   Then `advance_weather` once. `draw_projectile` also moves the frames, so call it once for each picture.
 - **Paths:** `Paths.mode` is `.Immediate` (the answer comes in the call) or `.Queued` (at the end of the tick). There are no threads.
 - **Tests:** provide the `Off` layers for what a test does not need, or a layer that records its calls, as in `services_tests.blood`. The vectors are explained in
-  "Comparison with C++" of [design.md](../openspec/changes/ws-11-world/design.md).
+  "Comparison with C++" of [design.md](../openspec/changes/archive/2026-12-31-ws-11-world/design.md).
 
 What the world asks others for, and who fills it in:
 
