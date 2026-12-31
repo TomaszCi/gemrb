@@ -9,3 +9,4 @@
 2026-12-31 16:01 UTC stage 1: the merge of the -next branch had one conflict, two ticks next to each other in tasks.md. By stage.md the rest of the stage goes on in one checkout. The second checkout saved about 25 min. The implementation of slice 2 starts
 2026-12-31 16:10 UTC stage 1: slice 2 implemented in 9 min, 1302 tests of world, fx and formats pass without --guard. The guarded run starts in a clone, the test coder of slice 3 reads and writes beside it
 2026-12-31 16:21 UTC stage 1: the user decided the unsure results 7, 8, 13, 14 and 17 of the queue: 8, 13 and 17 are corrected (D1145 to D1147), their tests join slice 3
+2026-12-31 16:25 UTC stage 1: the user decided that number 5 stays as in C++, so D1148 was dropped before any code. The guarded run of slice 2 passed with 1680 tests, pushed
