@@ -140,6 +140,8 @@ From the plan of stage 2, all read and not run. Lines are those of `gemrb/plugin
 | 49 | An effect that turns undead and has a duration turns again in each refresh (3697) | its files have no duration as far as known | keep |
 | 50 | Two effects that set the chance to hit add up (2565) | a FIXME says that they should not | keep |
 | 51 | A disease of a percentage has no minimum of 1 point, a poison has one (3167, 1954) | a small percentage does nothing | keep |
+| 52 | Without `splstate.ids` there are only 192 spell states, so prone (249) and diseased (250) are never set (`FXOpcodes.cpp:2233`, 3256; `Actor.cpp:2290` to 2301) | the handlers set them in all games | keep |
+| 53 | A stun by hit points shows the icon of Icewind Dale (44) in the refresh that rolls, also in BG2, and only that refresh sets `IE_HELD` (2391 to 2393; seen in the run, T748) | later refreshes show the usual icon and do not hold | keep |
 
 ## A handler that gives its effect a new timing
 

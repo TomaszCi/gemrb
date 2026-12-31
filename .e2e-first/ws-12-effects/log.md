@@ -47,3 +47,5 @@ Wrong versions: 40 in 10 min, 6 again in 2 min, 15 in 5 min.
 
 2026-12-31 20:15 UTC stage 2: branch TomaszCi/ws-12-stg-2 from origin/blood-migration, mode auto. The C++ build runs, the planner starts beside it
 2026-12-31 20:32 UTC stage 2: C++ build done, the oracle runs on the untouched state. The plan is written (4 slices, R339 to R345, T748 to T774, D1020 to D1044 and D1153, unsure 30 to 51), checked by the orchestrator against C++, approved by mode auto
+2026-12-31 20:32 UTC stage 2: oracle passed on the untouched state. Vectors and tests of the new timing (slice 1, first part) start
+2026-12-31 20:57 UTC stage 2: vectors and tests of the new timing done in 25 min, two compilations: T748 fails as the effect stays ended (timing 11 instead of 4096), T749 and T735 fail on assertions. Unsure 52 and 53 are new. The correction starts

@@ -1,0 +1,296 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace gemrb.world
+
+// The opcodes that change numbers, with the inputs and lines of blood/e2e/WorldVectorsOpcodes.h. Its common line form is here, for the tests of the other opcodes too.
+
+/// SavedPerson
+priv struct SavedPerson {
+    id: ActorId
+    base: Vec<u32>
+    modified: Vec<u32>
+    armor: ArmorClass
+    hit: ToHit
+    icons: [PortraitIcon; 12]
+    states: Vec<u32>
+    actions: str
+    constitution_bonus: i32
+}
+
+priv fn saved_person(world: World, id: ActorId) -> SavedPerson fails { NotFound } {
+    let a = world.actor(id).get()?
+    SavedPerson {
+        id
+        base: a.base.clone()
+        modified: a.modified.clone()
+        armor: a.armor_class
+        hit: a.to_hit
+        icons: if a.personal is .Some(personal) { personal.icons } else { [PortraitIcon {}; 12] }
+        states: state_numbers(a.spell_states)
+        actions: actions_text(a.core)
+        constitution_bonus: a.timers.last_constitution_bonus
+    }
+}
+
+/// SavedPerson::Restore. No check of the hit points is left from the start.
+priv fn restore_person(mut world: World, saved: SavedPerson) {
+    world.game.time = EFFECT_TIME
+    let _ = world.modify_actor(saved.id) { mut a =>
+        a.effects = EffectList {}
+        a.core.actions = []
+        a.core.current = CurrentAction {}
+        a.core.triggers = []
+        a.base = saved.base.clone()
+        a.modified = saved.modified.clone()
+        a.armor_class = saved.armor
+        a.to_hit = saved.hit
+        a.modify_personal() { mut p => p.icons = saved.icons }
+        a.previous_icons = saved.icons
+        a.spell_states = Vec.filled(a.spell_states.len(), 0)
+        for state in saved.states { let _ = a.set_spell_state(state) }
+        a.timers.last_constitution_bonus = saved.constitution_bonus
+        a.timers.check_hit_points = 0
+        a.timers.check_hit_points_time = EFFECT_TIME
+    }
+}
+
+priv fn state_numbers(states: [u32]) -> Vec<u32> {
+    [state for state in 0u32..(states.len() * 32).to_u32() if states[(state / 32).to_u64()] & (1u32 << (state % 32)) != 0]
+}
+
+/// QueueOf
+priv fn actions_text(core: ScriptCore) -> str {
+    let parts: Vec<str> = []
+    if core.current.action is .Some(action) { parts.push("[${action.id}]") }
+    for action in core.actions { parts.push("${action.id}") }
+    list_or_dash(parts, ",")
+}
+
+priv fn armor_parts(a: ArmorClass) -> str { "${a.natural},${a.deflection},${a.armor},${a.shield},${a.dexterity},${a.wisdom},${a.generic}" }
+
+priv fn hit_parts(h: ToHit) -> str { "${h.base},${h.weapon},${h.armor},${h.shield},${h.ability},${h.proficiency},${h.generic},${h.effects}" }
+
+/// IconsOf
+priv fn icons_text(icons: [PortraitIcon]) -> str { list_or_dash(["${if icon.enabled { "" } else { "-" }}${icon.state}" for icon in icons if icon.state != -1], ",") }
+
+/// Changed: what is not as before the case, first the stats as "stat=base/modified".
+priv fn changed_person(world: World, before: SavedPerson) -> str fails { NotFound } {
+    let now = saved_person(world, before.id)?
+    let text = ""
+    for i in 0..now.base.len() {
+        if now.base[i] != before.base[i] || now.modified[i] != before.modified[i] { text.push(" $i=${signed(now.base[i])}/${signed(now.modified[i])}") }
+    }
+    if armor_parts(now.armor) != armor_parts(before.armor) { text.push(" armor ${armor_parts(now.armor)}") }
+    if hit_parts(now.hit) != hit_parts(before.hit) { text.push(" hit ${hit_parts(now.hit)}") }
+    if now.icons != before.icons { text.push(" icons ${icons_text(now.icons)}") }
+    if now.states != before.states { text.push(" states ${list_or_dash(["$state" for state in now.states], ",")}") }
+    if now.actions != before.actions { text.push(" actions ${now.actions}") }
+    if text == "" { " =" } else { text }
+}
+
+/// OpcodeEffects
+priv fn opcode_effects(list: EffectList) -> str {
+    let parts: Vec<str> = []
+    for fx in list.effects {
+        let e = fx.effect
+        let text = queued_text(fx)
+        if e.parameter3 | e.parameter4 | e.parameter5 | e.parameter6 != 0 {
+            text.push("p${signed(e.parameter3)},${signed(e.parameter4)},${signed(e.parameter5)},${signed(e.parameter6)}")
+        }
+        if e.is_variable != 0 { text.push("v${e.is_variable}") }
+        if e.dice_thrown | e.dice_sides != 0 { text.push("x${e.dice_thrown}d${e.dice_sides}") }
+        if !e.resource.is_empty() || !e.source_name.is_empty() { text.push("[${res_text(e.resource)},${res_text(e.source_name)}]") }
+        parts.push(text)
+    }
+    list_or_dash(parts)
+}
+
+/// OpcodeFacts. `rng` is as it was at the last line, and goes on.
+priv fn opcode_facts(mut world: World, before: SavedPerson, mut rng: gemrb.rng.Rng) -> str needs { Notes, std.Log, gemrb.res.Resources, std.test.Asserts } fails { NotFound } {
+    let head = "draws ${draws(mut rng, world.rng)} ${opcode_effects(world.actor(before.id).get()?.effects)}${changed_person(world, before)?}"
+    "$head${fight_events_text(mut world)}"
+}
+
+/// OpcodeWorld: the world, the member of the party, the enemy and the neutral one.
+priv fn opcode_world() -> (World, ActorId, ActorId, ActorId) needs { Notes, Creatures, GuiRules, Effects, std.Log, gemrb.res.Resources, std.test.Asserts } fails { AreaError, NotFound } {
+    let world = vector_world(1)?
+    world.game.time = EFFECT_TIME
+    let area = world.game.current.get()?
+    let who = member(mut world)?
+    let other = put_creature(mut world, area, .Protagon, at(640, 900))?
+    let neutral = put_creature(mut world, area, .Protagon, at(600, 940))?
+    let is_third = world.rules.has(gemrb.ie.GFFlags.RULES_3ED)
+    for (id, level, class, class_iwd2) in [(who, 7u32, 2u32, 5u32), (other, 10, 1, 11)] {
+        put_stats(mut world, id, [
+            (gemrb.ie.IE_RACE, 1), (gemrb.ie.IE_CLASS, if is_third { class_iwd2 } else { class }), (gemrb.ie.IE_LEVEL, level), (gemrb.ie.IE_LEVEL2, 0), (gemrb.ie.IE_LEVEL3, 0),
+            (gemrb.ie.IE_CLASSLEVELSUM, level), (gemrb.ie.IE_STR, 16), (gemrb.ie.IE_DEX, 15), (gemrb.ie.IE_CON, 14), (gemrb.ie.IE_INT, 12), (gemrb.ie.IE_WIS, 10), (gemrb.ie.IE_CHR, 13),
+        ])
+        if is_third { put_stats(mut world, id, [(gemrb.ie.IE_LEVELFIGHTER, if id == who { level } else { 0 }), (gemrb.ie.IE_LEVELMAGE, if id == who { 0 } else { level })]) }
+    }
+    put_stats(mut world, other, [(gemrb.ie.IE_EA, gemrb.ie.EA_ENEMY)])
+    put_stats(mut world, neutral, [(gemrb.ie.IE_EA, gemrb.ie.EA_NEUTRAL)])
+    for id in [who, other, neutral] {
+        world.refresh_effects(id)
+        put_stats(mut world, id, [(gemrb.ie.IE_HITPOINTS, 40), (gemrb.ie.IE_MAXHITPOINTS, 60)])
+        world.refresh_effects(id)
+    }
+    let _ = fight_events_text(mut world)
+    (world, who, other, neutral)
+}
+
+/// OpcodeEffect
+priv fn opcode_effect(opcode: u32, parameter1: u32, parameter2: u32, timing: u16, duration: u32) -> LiveEffect {
+    let fx = queue_effect(opcode, timing, duration, parameter1)
+    fx.effect.parameter2 = parameter2
+    fx.effect.position = at(-1, -1)
+    fx.effect.source = at(-1, -1)
+    fx
+}
+
+test "T748 a stun that begins when a delay is over" {
+    provide { std.sys.Host, std.Log.Null } {
+        for game in ["bg2", "iwd2"] {
+            provide { gemrb.res.Live(game_files(game)?), Creatures.Files, Scripts.Off, Noted } {
+                provide { TiedEffects } {
+                    let (world, who, other, _) = opcode_world()?
+                    put_stats(mut world, who, [(gemrb.ie.IE_MAXHITPOINTS, 200)])
+                    world.refresh_effects(who)
+                    let _ = fight_events_text(mut world)
+                    let start = saved_person(world, who)?
+                    let stun = world.rules.opcode("State:Stun").get()?
+                    world.rng = gemrb.rng.Rng.new(7441)
+                    let rng = world.rng.clone()
+                    let v = gemrb.testkit.Vectors.new()
+                    let inputs = gemrb.testkit.Inputs.new(7441)
+                    for n in 0..200 {
+                        restore_person(mut world, start)
+                        let points = inputs.pick(0, 7)
+                        let drawn = inputs.pick(0, 200).to_u32()
+                        put_stats(mut world, who, [(gemrb.ie.IE_HITPOINTS, if points < 4 { [40u32, 90, 140, 160][points.to_u64()] } else { drawn })])
+                        let timing = [7u16, 7, AFTER_DELAY, 0][inputs.pick(0, 3).to_u64()]
+                        let length = inputs.pick(2, 20).to_u32()
+                        let has_other = inputs.pick(0, 2) == 0
+                        let kind = inputs.pick(0, 2).to_u32()
+                        let another = opcode_effect(stun, 0, kind, UNTIL_TIME, EFFECT_TIME + inputs.pick(5, 400).to_u32())
+                        another.effect.first_apply = inputs.pick(0, 1).to_u32()
+                        another.effect.source_name = resource("SPWI102")
+                        let is_in_front = inputs.pick(0, 1) == 0
+                        let before = saved_person(world, who)?
+                        if has_other && is_in_front { let _ = world.modify_actor(who) { mut a => a.effects.add(another.clone()) } }
+                        let fx = opcode_effect(stun, 0, 2, timing, if timing == 7 { EFFECT_TIME + length } else if timing == AFTER_DELAY { 1 } else { length })
+                        fx.effect.source_name = resource("SPWI101")
+                        let result = gemrb.fx.add_effect(mut world, fx, .Some(.Actor(other)), .Some(who), at(600, 900))
+                        if has_other && !is_in_front { let _ = world.modify_actor(who) { mut a => a.effects.add(another.clone()) } }
+                        v.line("$n added ${result_text(result)} ${opcode_facts(mut world, before, mut rng)?}")
+                        let due = EFFECT_TIME + (if timing == 7 { length } else if timing == AFTER_DELAY { TICKS_PER_SECOND } else { 1 })
+                        let times: Vec<u32> = [EFFECT_TIME, due - 1, due, due + 1]
+                        for step in 0u64..8 {
+                            if step == 4 {
+                                let end = due + 11
+                                for one in world.actor(who).get()?.effects.effects { if one.effect.source_name == resource("SPWI101") { end = one.effect.duration } }
+                                for time in [end - 1, end, end + 1, end + 30] { times.push(time) }
+                            }
+                            world.game.time = times[step]
+                            world.refresh_effects(who)
+                            let facts = opcode_facts(mut world, before, mut rng)?
+                            Effects.clean_up(mut world, who)
+                            v.line("$n ${times[step]} left ${world.actor(who).get()?.effects.effects.len()} $facts")
+                        }
+                    }
+                    v.assert_equal("world.txt", "a stun that begins with a delay in $game")?
+                }
+            }
+        }
+    }
+}
+
+/// The section above does not have all numbers next to a limit. These are read in FXOpcodes.cpp:2377 to 2386, not run.
+test "T748 how many dice a stun rolls" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { gemrb.res.Live(game_files("bg2")?), Creatures.Files, Scripts.Off, Noted } {
+            provide { TiedEffects } {
+                let (world, who, _, _) = opcode_world()?
+                let start = saved_person(world, who)?
+                let stun = world.rules.opcode("State:Stun").get()?
+                for (points, dice) in [(50u32, 4u64), (51, 2), (100, 2), (101, 1), (150, 1), (151, 0)] {
+                    restore_person(mut world, start)
+                    put_stats(mut world, who, [(gemrb.ie.IE_HITPOINTS, points)])
+                    let rng = world.rng.clone()
+                    let result = gemrb.fx.add_effect(mut world, opcode_effect(stun, 0, 2, 0, 1), .None, .Some(who), at(600, 900))
+                    let rolled = draws(mut rng, world.rng)
+                    if rolled != dice || result != (if dice == 0 { .NotApplied } else { .Applied }) { std.test.fail_msg("$points hit points: $rolled dice, ${result_text(result)}, want $dice") }
+                }
+            }
+        }
+    }
+}
+
+/// In C++ too, as the effect in the list has ended before its handler works (EffectQueue.cpp:1207 to 1222, read). An effect that casts forever stops at MOST_CASTS.
+test "T749 an effect whose time is over works once" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { gemrb.res.Live(game_files("bg2", SERVICE_FILES)?), Creatures.Files, Scripts.Off, Noted } {
+            provide { TiedEffects } {
+                let world = queue_world()?
+                let who = protagon(mut world)?
+                give_item(mut world, who, "RUBY")
+                put_stats(mut world, who, [(gemrb.ie.IE_FATIGUE, 0)])
+                let fx = queue_effect(CASTS_WITH_ITEM, 7, EFFECT_TIME + 10, 1)
+                fx.effect.resource = resource("RUBY")
+                fx.effect.resource2 = resource("ECAST")
+                let list = EffectList {}
+                list.add(fx)
+                put_queue(mut world, who, list)
+                // ECAST refreshes the target
+                world.control.options.insert(CAST_CHANGES.clone(), 4)
+                world.control.options.insert(CASTS.clone(), 0)
+                for (time, want) in [(EFFECT_TIME + 9, 0i32), (EFFECT_TIME + 10, 1), (EFFECT_TIME + 11, 1)] {
+                    world.game.time = time
+                    world.refresh_effects(who)
+                    let actor = world.actor(who).get()?
+                    let casts = world.control.options.get_cloned(CASTS) ?? 0
+                    let base = signed(actor.base[gemrb.ie.IE_FATIGUE.to_u64()])
+                    let has_ended = actor.effects.effects[0].effect.timing == JUST_EXPIRED
+                    // the permanent 1 of ECAST
+                    if casts != want || base != want || has_ended != (want != 0) { std.test.fail_msg("$time: $casts casts instead of $want, fatigue $base, ended $has_ended") }
+                }
+                Effects.clean_up(mut world, who)
+                assert !world.actor(who).get()?.effects.effects.any({ one => one.effect.opcode == CASTS_WITH_ITEM })
+            }
+        }
+    }
+}
+
+/// No opcode up to 0x70 ends another live effect of its own target and gives itself a new timing, so this is only about the list, and C++ has nothing to compare.
+test "T749 what else has ended an effect wins over its new timing" {
+    let wrong: Vec<str> = []
+    // is_over in the list, how the effect ends there before it is written back, and its timing after that
+    let cases: [(str, bool, u16); 5] = [("nothing", false, UNTIL_TIME), ("opcode", false, JUST_EXPIRED), ("source", false, JUST_EXPIRED), ("level", false, JUST_EXPIRED), ("time", true, UNTIL_TIME)]
+    for (how, is_over, want) in cases {
+        let list = EffectList {}
+        for source in ["SPWI102", "SPWI101"] {
+            let fx = queue_effect(MARK, 9, 0)
+            fx.effect.source_name = resource(source)
+            list.add(fx)
+        }
+        let fx = list.effects[1].clone()
+        match how {
+            "opcode" => list.remove_opcode(MARK),
+            "source" => list.remove_source(resource("SPWI101")),
+            "level" => { let _ = list.remove_level(9, 0, 0) }
+            "time" => {
+                // what the queue does before the handler
+                list.effects[1].effect.timing = JUST_EXPIRED
+                list.effects[1].is_over = is_over
+            }
+            _ => {}
+        }
+        fx.effect.timing = UNTIL_TIME
+        fx.effect.duration = EFFECT_TIME + 90
+        list.put_back(fx)
+        let now = list.effects[1]
+        if now.effect.timing != want || now.effect.duration != EFFECT_TIME + 90 || now.is_over { wrong.push("ended by $how: timing ${now.effect.timing} instead of $want, is over ${now.is_over}") }
+    }
+    assert std.text.join(wrong, "\n") == ""
+}
