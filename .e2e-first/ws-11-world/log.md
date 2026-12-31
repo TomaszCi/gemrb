@@ -241,3 +241,4 @@ The first build and vector run went on beside the planner, so the second table a
 2026-12-31 09:31 UTC stage 13: tests for the corrections of round 1 are ready: 2 fail for the right reason (finding 1 and D1003), 192 more lines in world.txt, none changed, the five survivors are caught. blood_vectors was compiled two times. The user stops the stage here, the rest is for a later agent, see handover-stage13.md
 2026-12-31 10:44 UTC stage 13: goes on in a new workspace, on the same branch. The C++ engine is built again (7 min, 10:45 to 10:52), beside it the corrections of round 1 are written
 2026-12-31 10:58 UTC stage 13: corrections of round 1 implemented (finding 1, D1003, finding 5), 1169 of 1169 tests of blood/world pass without --guard, no test was wrong. The orchestrator checked them against C++. Documents (2.14) start
+2026-12-31 11:02 UTC stage 13: documents (2.14) written in 4 min. The gate starts, and review round 2 reads beside it

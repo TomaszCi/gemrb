@@ -90,9 +90,9 @@ Then CMake, the C++ tree, the plugin system and Python are removed.
 | C++ GemRB | Blood |
 |---|---|
 | Plugin + `PluginMgr` + `SClass_ID` lookup | `service` per role (`ImageImporter`, `ResourceSource`, `AudioBackend`, ...) with one `layer` per implementation; format dispatch with an `enum ResType` and `match` |
-| Virtual classes (`Scriptable` hierarchy) | No `dyn`: `enum Scriptable { Actor(..), Door(..), Container(..), InfoPoint(..) }` with shared `ScriptableCore` struct, or generic `<T: Trait>` |
-| `Holder<T>` ref counting | Single owner + ids. World objects live in arenas (`Vec<Actor>` in `Map`) and refer to each other by typed index (`ActorId`, `MapId`). `Shared<T>` only for cross-task data |
-| Raw back-pointers (Actor → Map → Game) | Pass `mut Game`/`mut Map` explicitly, or look up by id |
+| Virtual classes (`Scriptable` hierarchy) | No `dyn`: a shared struct `ScriptCore` in `Actor`, `Door`, `Container`, `Region`, `Area` and `Game`, and `enum ScriptableRef` with their ids, or generic `<T: Trait>` |
+| `Holder<T>` ref counting | Single owner + ids. The `World` of `gemrb.world` owns all objects (actors in an `Arena<Actor>`), and they refer to each other by id (`ActorId`, `AreaId`). `Shared<T>` only for cross-task data |
+| Raw back-pointers (Actor → Map → Game) | Pass `mut World` explicitly, and look up by id |
 | Global `core` | Explicit `Engine` state passed to functions, plus services for host access (`std.sys.Fs`, `std.sys.Clock`, audio, video) |
 | Exceptions / error codes | `fails { E }`, `?`, `??`, `try`/`catch` |
 | Callbacks (`std::function`, Python callables) | Message enums (`Msg`) handled by `on(mut State, move Msg, ...)` — second-class closures cannot be stored |
@@ -151,19 +151,24 @@ is wanted, add it as a later, separate workstream after parity.
 ## Ownership
 
 The hardest design change. Blood checks single ownership at compile time with no
-reference counting. The world model today is a graph of pointers. Target model:
+reference counting. The world model of C++ is a graph of pointers. In Blood (`World` exists since WS-11, the rest is the target):
 
 ```
 Engine
- ├─ Game { party: Vec<ActorId>, maps: Vec<Map>, vars, journal, time }
- ├─ Map  { actors: Vec<Actor>, doors: Vec<Door>, containers: Vec<Container>, ... }
+ ├─ World
+ │   ├─ actors: Arena<Actor>    all live actors
+ │   ├─ areas: Vec<Area>        { actors: Vec<ActorId>, doors: Vec<Door>, containers: Vec<Container>, ... }
+ │   ├─ game: Game              { party: Vec<ActorId>, npcs: Vec<ActorId>, journal, time, ... }
+ │   ├─ control: Control        what the player, the dialogs and the options decide
+ │   └─ events: Vec<WorldEvent> what the windows, the sound and the screen have to do
  ├─ ResourceCache (owned buffers, LRU by ResRef)
  └─ Gui  { windows: Vec<Window>, focus, modal stack }
 ```
 
-Cross references are ids, never borrows that outlive a tick. Actions and
-triggers take `mut Engine` (or narrower `mut Map`). WS-11 defines the ids first;
-every later workstream uses them.
+The actors belong to the world and not to their area, so an actor stays the same object when it travels.
+Cross references are ids, never borrows that outlive a tick. Effects, actions and
+triggers take `mut World` and an id. What the world needs from later workstreams are services
+(`Effects`, `Scripts`, `GuiRules`), see "World" in [blood/AGENTS.md](../../blood/AGENTS.md).
 
 ## Risks
 

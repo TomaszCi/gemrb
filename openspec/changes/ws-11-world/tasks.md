@@ -62,7 +62,7 @@ The files of each stage are in `design.md`. Which stages may run at the same tim
 - [ ] 2.13.10 Stage 13 review, round 2: the corrections of round 1. Only the survivors run again.
 - [ ] 2.13.11 Stage 13 gate: `blood check`, `blood lint`, `blood test --guard`, `vectors_e2e.py`, one after the other and never beside a build, then `blood/check.sh`.
 - [ ] 2.13.12 Stage 13 commit.
-- [ ] 2.14 Documents, one task without code: the section "World" of `blood/AGENTS.md` with replacements, interfaces to WS-12 to WS-16 and the differences up to D1000; `migration/blood/ws-11-world.md` (state, open points, "Left over from stage 12" stays); `01-strategy.md` and `ws-12` to `ws-16` where they name what the world has now; `02-test-parity.md` (the row for T627 and T628 moves to the gates that exist, T572 and T629 as measured); `next-stage.md` for WS-12
+- [x] 2.14 Documents, one task without code: the section "World" of `blood/AGENTS.md` with replacements, interfaces to WS-12 to WS-16 and the differences up to D1000; `migration/blood/ws-11-world.md` (state, open points, "Left over from stage 12" stays); `01-strategy.md` and `ws-12` to `ws-16` where they name what the world has now; `02-test-parity.md` (the row for T627 and T628 moves to the gates that exist, T572 and T629 as measured); `next-stage.md` for WS-12
 - [ ] 2.15 `blood/check.sh full` green once
 
 ## 3. Review

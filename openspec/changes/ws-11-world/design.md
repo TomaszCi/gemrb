@@ -52,7 +52,7 @@ World
 | service `GuiRules`, layer `GuiRules.Off` | `can_level_up(world, actor) -> bool`, `apply_feats(mut world, actor)` | `LUCommon.CanLevelUp` and `ApplyFeats`, whose result the world needs at once | WS-15 |
 | list `World.events` of `WorldEvent` | `Message` (text or reference, color, speaker, tokens), `Sound` (name, preset, channel, place), `StopSound`, `Song`, `Refresh` (flags `EF_*`), `Window` (death, reform, load screen, clock, maze), `Pause`, `Fade`, `Viewport`, `Ambients`, `Movie` | `displaymsg`, audio, `SetEventFlag`, `RunFunction` without a result, `GameControl` | WS-10, WS-15, WS-16 |
 | data `World.control` | viewport, flags of the dialog, cutscene, frozen scripts, options of the player, difficulty | questions to `GameControl`, the dictionary and `core->HasFeedback` | WS-16 sets it |
-| draw lists | `Area.draw_list(viewport) -> Vec<DrawItem>` with kind, id, box, tint, flags and covering walls; `Actor.draw_parts`, `draw_projectile`, `draw_particles`, `draw_compound` | everything named `Draw*` | WS-16 draws it |
+| draw lists | `World.draw_list(viewport) -> Vec<DrawItem>` with kind, id, box, tint, flags and covering walls; `draw_actor`, `draw_projectile`, `draw_particles`, `draw_compound` | everything named `Draw*` | WS-16 draws it |
 | data `EffectList` | `add`, `remove_*`, `find_*`, `bonus_*`, `sum_damage_reduction`, `is_immune_to_weapon` | questions and removal that need no opcode | WS-12 extends it |
 
 `Off` layers: effects are neither applied nor removed, an action ends at once, no script or trigger is true, nobody can level up. The numbers of opcodes that C++ finds by
@@ -2195,7 +2195,7 @@ Areas do not go before WS-14, so the orders use the two areas of the demo only.
 9. `StartRainOrSnow` overwrites the bits of the weather before it asks for `WB_INCREASESTORM` (`Game.cpp:2402` to `2404`), so the near thunder of "already raining" only comes if the caller gives this bit, and no caller does.
 10. Not unsure any more: D1003 (an actor who has left, in `DrawMap`).
 11. Blood only: `update_particles` says "drawn" also if it is too early for a step (D998), so with pictures less than 33 ms apart `WB_INCREASE_STORM` can go one picture earlier than in C++.
-12. For WS-12, plain: in the third edition the penalty to hit of diseases (`FXOpcodes.cpp:3214`) and of level drain (`6229`) is written only to the modified stat, and `ToHitStats::RefreshTotal` (`CombatInfo.cpp:207`) overwrites it before each attack.
+12. For WS-12, plain: the penalty to hit of diseases, in the third edition only (`FXOpcodes.cpp:3214`), and of level drain, in all games (`6229`), is written only to the modified stat, and `ToHitStats::RefreshTotal` (`CombatInfo.cpp:207`) overwrites it before each attack.
 13. For WS-12, unsure: level drain takes away from `IE_TOHIT`, which helps the drained one where a lower value is better.
 14. The comments at `Inventory.cpp:808` and `858` say that `IE_INV_ITEM_UNDROPPABLE` as a flag also drops what cannot be dropped, but the condition then always refuses. Blood has the same condition.
 

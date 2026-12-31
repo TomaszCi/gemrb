@@ -458,6 +458,60 @@ and a package that uses it writes `Dep { name: "gemrb.host", caps: [.Env, .Fs], 
 | D139 | lights with equal sides take the distance of the wrong octant, so they have a dark band and a dark middle | the light fades from its middle to its edge |
 | D140 | a byte above 127 in a `keymap.ini` that is not UTF-8 is bound as a key | it is ignored |
 | D141 | a screenshot is opaque, and a size of 0 means the whole screen | `Surface.sprite` keeps the alpha, and a size of 0 gives an empty sprite |
+
+## World
+
+`gemrb.world` has the areas, actors, items, spells, projectiles and the time of a game, and runs their ticks. It draws and plays nothing, and does not
+depend on `gemrb.host` or `gemrb.audio`. A package that uses it writes `Dep { name: "gemrb.world", caps: [.Env, .Fs] }`.
+
+- **Start:** `Rules.load`, `World.new(rules, seed)`, `load_game_tables`, then `load_area(name)`. The caller sets `game.current` and `game.current_area`:
+  without a current area no time passes. `with_demo_game` of `gemrb.testkit.world` starts the demo for tests, without a party.
+- **Ids:** `World` owns everything. Others keep an `ActorId`, `AreaId`, `DoorId`, `ContainerId`, `RegionId` or `ScriptableRef`, or the bare number, which `World.find`
+  looks up. The lookups (`actor`, `area`, `door`, `core` and so on) give an `Option`, as the object can be gone. Change an actor in `modify_actor`.
+- **Tick:** set `World.control` (view, flags, options), call `World.tick(now)` once for each pass of the main loop, with the time in ms, then `take_events`. It gives
+  true if the game had a tick. The bit `DF_FREEZE_SCRIPTS` in `control.dialog_flags` is the pause: the view and the fade still go on.
+- **Picture:** for the current area `update_drawing` of all its actors, then `begin_picture` once, then `draw_list`. It gives the objects in their order, with the walls that
+  cover them. `draw_actor`, `draw_projectile`, `draw_compound` and `draw_particles` give the parts of one object, `draw_head_texts` the texts over it.
+  Then `advance_weather` once. `draw_projectile` also moves the frames, so call it once for each picture.
+- **Paths:** `Paths.mode` is `.Immediate` (the answer comes in the call) or `.Queued` (at the end of the tick). There are no threads.
+- **Tests:** provide the `Off` layers for what a test does not need, or a layer that records its calls, as in `services_tests.blood`. The vectors are explained in
+  "Comparison with C++" of [design.md](../openspec/changes/ws-11-world/design.md).
+
+What the world asks others for, and who fills it in:
+
+| Interface | For | Who |
+|---|---|---|
+| service `Effects`, now only `Effects.Off` | `apply_all` is the middle of `refresh_effects`, which the tick calls for each actor of the current area. `clean_up` comes before the scripts of an actor, and for bodies. `apply`, `apply_spell` and `apply_spell_at` apply effects, `undo_spell`, `add_equipping` and `remove_equipping` take them back or belong to worn items | WS-12, which also extends `EffectList` |
+| service `Scripts`, now only `Scripts.Off` | `run` a script, `execute` an action, `compile` a text into an `Action`, `check` a trigger. `execute` ends an action with `release_action` | WS-13 |
+| service `GuiRules`, now only `GuiRules.Off` | `can_level_up` and `apply_feats`, whose results the world needs at once | WS-15 |
+| service `Creatures`, layers `Creatures.Files` and `Creatures.Off` | makes an actor from a CRE file | done |
+| `remove_area`, `exit_spawns` | dropping an area that nobody needs, after it was saved. Until then `World.areas` only grows | WS-14 |
+| `change_map` with `forced` | the first area of a game that starts or is loaded. It is not `pub` yet | WS-14, WS-16 |
+| `World.events` of `WorldEvent` | messages, sounds, songs, windows, pauses, fades, movies | WS-10, WS-15, WS-16 |
+| `World.control`, `World.texts`, `World.tick` and the picture | the main loop, the input, the options and all pixels | WS-16 |
+
+| C++ | Blood |
+|---|---|
+| `Scriptable`, `Selectable`, `Movable`, `Highlightable` | `ScriptCore` and `Motion` as fields, `ScriptableRef` for all kinds |
+| `Interface::GameLoop`, `Game::UpdateScripts`, `Map::UpdateScripts` | `World.tick`, `World.update_scripts` and `tick.blood` |
+| `Game`, `GlobalTimer`, `Calendar` | `Game`, `GlobalTimer`, `Calendar`, with methods of `World` in `party.blood`, `rest.blood`, `journal.blood` and `timer.blood` |
+| `Map`, `TileMap`, `AreaAnimation` | `Area`, `Terrain`, `LiveAnimation`, and `load_area` |
+| `Map::DrawMap` | `begin_picture` and `draw_list` |
+| `PathFinder`, `PathFinderScheduler`, `TileProps`, `TraversabilityCache` | `PathFinder`, `Paths`, `Terrain`, `Traversability` |
+| `Door`, `Container`, `InfoPoint`, `OverHeadText` | `Door`, `Container`, `Region`, `OverheadText` |
+| `Actor`, `CombatInfo`, `PCStatStruct` | `Actor` with `ArmorClass`, `ToHit` and `PersonalStats` |
+| `Inventory`, `Item`, `Store` | `Inventory`, `InventoryItem`, `Shop` |
+| `Spell`, `Spellbook` | `LoadedSpell`, `Spellbook` |
+| the questions to `EffectQueue` | `EffectList` of `LiveEffect` |
+| `WorldMap`, `IniSpawn` | `LiveWorldMap`, `enter_spawns`, `check_spawns` and `exit_spawns` |
+| `CharAnimations`, `ScriptedAnimation`, `VEFObject` | `CharacterAnimation`, `ScriptedAnimation`, `CompoundAnimation` |
+| `Projectile`, `ProjectileServer`, `Particles` | `Projectile`, `make_projectile`, `Particles` |
+| `DisplayMessage`, `SetEventFlag`, `Autopause` and calls of the sound | a `WorldEvent` in `World.events` |
+
+These differences are checked by T625: each one has a section in `known_differences_world.txt` or a test of its own.
+
+| Id | C++ behaviour | Blood behaviour |
+|---|---|---|
 | D830 | taking the mark of an actor off the search map paints its neighbours again within 9 feet (144 by 108 pixels) in immediate searches, but within a circle of 144 pixels, also those outside of their schedule, in queued ones. For a waypoint, the middle of that circle is the end of the path and not the actor | 9 feet around the actor, and only scheduled neighbours, in both modes |
 | D831 | `ClearActions` with 1 or 2 stops at the first action that it has to keep, and keeps all actions behind it too (the run shows 1, the loop is the same for 2) | removes every action that it does not have to keep |
 | D832 | mirroring an animation in true color crashes | mirrors it like the others |

@@ -153,7 +153,8 @@ first run of each benchmark may show that a target has to change. That is a deci
 
 | What | Target or test | Where |
 |---|---|---|
-| a search of the path finder, memory over 20000 ticks | T572, T629 | WS-11 |
+| a search of the path finder across `ar0100` | the benchmark of T572 (`bench_world_T572`), compared with C++ | WS-11, no result is written down yet |
+| memory of the world over 20000 ticks with orders by chance | T629: at the end at most a tenth above that after 2000 ticks | WS-11, measured: 22 MB after both, in 36 s (82 s with `--guard`) |
 | a movie of 640×480 | see [WS-08](ws-08-movies.md) | WS-08, measured |
 | one frame of an area | see [WS-16](ws-16-interface-core.md#performance-and-memory) | before WS-12, with the code of WS-09 |
 | one tick of the game, memory of the process | see [WS-16](ws-16-interface-core.md#performance-and-memory) | WS-16 |
@@ -176,6 +177,7 @@ time, see [Order of work](README.md#order-of-work-on-one-machine).
 | no bridge to C++ (`git grep`), `blood check`, `blood lint`, `blood/ie/generate.py --check` | both modes | before every feature branch push |
 | `blood test --guard` without the tag `slow`, then the `slow` tests without the guard | both modes | before every feature branch push |
 | `slow` tests with `--guard` | `full` | before every feature branch push |
+| ticks of the demo areas with direct orders against the lines of C++ in `world_ticks.txt` (T627, T628), as a part of `blood test`. Without effects and scripts, and T628 undoes D910 | both modes | before every feature branch push |
 | C++ build with `GEMRB_TRACE=ON`, and `blood_vectors` | `full` | before every feature branch push, until WS-17 deletes C++ |
 | committed vectors equal those of the C++ build (`vectors_e2e.py`) | `full` | the same |
 | C++ GoogleTest and the trace tests of the C++ engine (`ctest` under `xvfb-run`) | `full` | the same |
@@ -187,7 +189,6 @@ from the merge of that workstream on:
 
 | Gate | Added by | Needs |
 |---|---|---|
-| ticks of the demo areas with direct orders, both engines (T627, T628) | WS-11, stage 13 | – |
 | ticks of the demo areas with effects, then with scripts, both engines | WS-12, WS-13 | – |
 | tests with the tag `game`: files and ticks of BG1 and BG2, both engines | WS-12 and each later one | game files, see [README.md](README.md#game-data-on-the-machine). Run before the user is notified |
 | save-game round trip with `iediff` (`Test_SaveGame`) | WS-14 | the files of BG1. Without them C++ skips the test today |
