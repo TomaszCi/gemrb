@@ -1,0 +1,110 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace gemrb.framebench
+
+@derive(Copy, Eq)
+enum Part { Frame, Tiles, Walls, Actors, Fog }
+
+// only a test can provide a layer with files in the block of `with_demo_game`. So the world leaves it, and gets its files again
+
+priv fn started_world() -> gemrb.world.World needs { std.sys.Fs } fails { gemrb.testkit.world.MissingFile, std.sys.IoError } {
+    let started = gemrb.world.World.new(gemrb.world.Rules.new(), 1)
+    gemrb.testkit.world.with_demo_game() { mut world, _files => std.mem.swap(mut world, mut started) }?
+    started
+}
+
+priv fn demo_files() -> gemrb.res.Manager needs { std.Log, std.sys.Fs } fails { std.sys.IoError } {
+    let files = gemrb.res.Manager.new()
+    for dir in ["gemrb/override/shared", "demo/override", "gemrb/unhardcoded/shared"] { files.add(dir, gemrb.res.Source.cached(dir)?) }
+    files
+}
+
+test "the scene of the benchmark has all that it measures" {
+    provide { std.sys.Host, std.Log.Null } {
+        let world = started_world()?
+        let files = demo_files()?
+        provide { gemrb.res.Live(files), gemrb.world.Effects.Off, gemrb.world.GuiRules.Off, gemrb.world.Creatures.Files } {
+            let s = Scene.new(move world)?
+            assert s.draw() == ACTORS
+            let behind: u64 = 0
+            for item in s.world.draw_list(s.area, VIEW) { if !item.covering.is_empty() { behind += 1 } }
+            assert behind > 0
+            let area = s.world.area(s.area).get()?
+            let (unexplored, shrouded, visible) = (0u64, 0u64, 0u64)
+            for y in 0..VIEW.h / 32 {
+                for x in 0..VIEW.w / 32 {
+                    let p = gemrb.geom.Point.new(VIEW.x + x * 32, VIEW.y + y * 32)
+                    if !area.is_explored(p) { unexplored += 1 } else if area.is_visible(p) { visible += 1 } else { shrouded += 1 }
+                }
+            }
+            assert unexplored > 200 && shrouded > 200 && visible > 200
+            // tiles cover the whole screen, and the picture changes with the time
+            let first = s.surface.pixels().to_vec()
+            assert (first.len() / 4) == (SCREEN.w * SCREEN.h).to_u64()
+            for _ in 0..5 { let _ = s.draw() }
+            assert s.surface.pixels() != first
+        }
+    }
+}
+
+/// The path and the bytes of each file, see blood/e2e/frame_bench.py.
+priv fn unpack(packed: str) needs { std.sys.Fs } fails { std.Malformed, std.compress.gzip.Error, std.sys.IoError, gemrb.streams.OutOfBounds } {
+    let r = gemrb.streams.Reader.new(std.compress.gzip.decompress(std.enc.base64_decode_vec(packed, .Standard)?, 64 << 20)?)
+    let left = r.read_u32()?
+    while left > 0 {
+        let path = r.read(r.read_u32()?.to_u64())?.to_str()?
+        std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".")?
+        std.sys.Fs.write(path, r.read(r.read_u32()?.to_u64())?)?
+        left -= 1
+    }
+}
+
+/// None if not all actors were drawn in each frame.
+priv fn run(mut b: std.perf.Bencher, label: str, part: Part) -> Option<u64> needs { std.sys.Fs, std.Log } fails {
+    std.Malformed
+    std.compress.gzip.Error
+    std.sys.IoError
+    gemrb.streams.OutOfBounds
+    gemrb.testkit.world.MissingFile
+    gemrb.world.AreaError
+    gemrb.image.BadImage
+    NotFound
+} {
+    unpack(FILES)?
+    let world = started_world()?
+    let files = demo_files()?
+    provide { gemrb.res.Live(files), gemrb.world.Effects.Off, gemrb.world.GuiRules.Off, gemrb.world.Creatures.Files } {
+        let s = Scene.new(move world)?
+        let is_complete = s.draw() == ACTORS
+        let sum: u64 = 0
+        b = std.perf.Bencher.with_config(label, std.perf.BenchConfig { fixed_batch_iters: .Some(1), warmup_batches: 30, samples: 301 })
+        while b.step() {
+            match part {
+                .Frame => is_complete = s.draw() == ACTORS && is_complete,
+                .Tiles => s.draw_tiles(),
+                .Walls => s.draw_walls(),
+                .Actors => is_complete = s.draw_actors() == ACTORS && is_complete,
+                .Fog => sum = sum.wrapping_add(s.draw_fog()),
+            }
+        }
+        // keeps the pixels alive
+        sum = sum.wrapping_add(std.hash.fnv1a(s.surface.pixels()))
+        if is_complete { .Some(sum) } else { .None }
+    }
+}
+
+/// The benchmark ends with a trap if the files are missing or actors were not drawn.
+priv fn checked(result: Option<u64>) -> u64 requires result.is_some() { result ?? 0 }
+
+priv fn measure(mut b: std.perf.Bencher, label: str, part: Part) -> u64 {
+    let result = provide { std.sys.MemFs, std.Log.Null } { (try run(mut b, label, part)).ok() ?? .None }
+    checked(result)
+}
+
+pub fn bench_area_frame(mut b: std.perf.Bencher) -> u64 { measure(mut b, "area frame", .Frame) }
+pub fn bench_area_tiles(mut b: std.perf.Bencher) -> u64 { measure(mut b, "area tiles", .Tiles) }
+pub fn bench_area_walls(mut b: std.perf.Bencher) -> u64 { measure(mut b, "area walls", .Walls) }
+pub fn bench_area_actors(mut b: std.perf.Bencher) -> u64 { measure(mut b, "area actors", .Actors) }
+pub fn bench_area_fog(mut b: std.perf.Bencher) -> u64 { measure(mut b, "area fog", .Fog) }

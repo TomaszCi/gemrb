@@ -156,7 +156,7 @@ first run of each benchmark may show that a target has to change. That is a deci
 | a search of the path finder across `ar0100` | the benchmark of T572 (`bench_world_T572`), compared with C++. No target was set | WS-11, measured: 0.34 ms, C++ 0.17 ms |
 | memory of the world over 20000 ticks with orders by chance | T629: at the end at most a tenth above that after 2000 ticks | WS-11, measured: 22 MB after both, in 36 s (82 s with `--guard`) |
 | a movie of 640×480 | see [WS-08](ws-08-movies.md) | WS-08, measured |
-| one frame of an area | see [WS-16](ws-16-interface-core.md#performance-and-memory) | before WS-12, with the code of WS-09 |
+| one frame of an area at 1920×1080: tiles, 50 actors, fog | median at most 16 ms, `python3 blood/e2e/frame_bench.py` | before WS-12, measured: 9.1 ms, without `Host.present` and windows, see [WS-16](ws-16-interface-core.md#one-frame-of-an-area) |
 | one tick of the game, memory of the process | see [WS-16](ws-16-interface-core.md#performance-and-memory) | WS-16 |
 | a call from Python and back | see [WS-15](ws-15-gui-scripts.md#spike) | spike |
 

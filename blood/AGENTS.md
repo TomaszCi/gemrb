@@ -53,6 +53,8 @@ Most of the time goes into the C++ build, so:
   # with --update it writes them; after a change of the SAV writer first write blood.sav, see T116 in vectors_tests.blood
   python3 blood/e2e/vectors_e2e.py build/cpp/gemrb/blood_vectors
   ```
+- `python3 blood/e2e/frame_bench.py` measures one frame of an area, see [WS-16](../migration/blood/ws-16-interface-core.md#one-frame-of-an-area). Run it
+  alone on the machine. `blood bench` alone cannot run it, as `files.blood` is empty in the repository.
 
 ## No bridge to C++
 

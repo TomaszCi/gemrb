@@ -1,0 +1,203 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+/// One frame of an area, drawn as Map::DrawMap does it, for the benchmark in "Performance and memory" of migration/blood/ws-16-interface-core.md.
+/// The loop of WS-16 replaces it.
+namespace gemrb.framebench
+
+const SCREEN: gemrb.geom.Size = gemrb.geom.Size { w: 1920, h: 1080 }
+/// The part of ar0110 that is shown. The walls of ar0100 are in it.
+const VIEW: gemrb.geom.Region = gemrb.geom.Region { x: 352, y: 400, w: 1920, h: 1080 }
+const ACTORS: u64 = 50
+const PARTY: u64 = 6
+const FRAME_MS: u64 = 33
+const TILE: i32 = 64
+
+pub struct Scene {
+    pub world: gemrb.world.World
+    pub area: gemrb.world.AreaId
+    pub actors: Vec<gemrb.world.ActorId>
+    /// By their numbers in the file.
+    tiles: Vec<gemrb.image.Sprite>
+    files: gemrb.world.AnimationFiles
+    pub surface: gemrb.host.Surface
+    walls: gemrb.host.Surface
+    now: u64
+}
+
+fn name(text: str) -> gemrb.strings.ResRef { gemrb.strings.ResRef.new(text) }
+
+/// `started` is the demo game. The scene is ar0110 with 50 people in sight of a party. It has no walls, so it gets those of ar0100, which is
+/// smaller than the screen.
+pub fn Scene.new(move started: gemrb.world.World) -> Scene needs {
+    std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.GuiRules, gemrb.world.Creatures
+} fails { gemrb.world.AreaError, gemrb.image.BadImage, NotFound } {
+    let world = started
+    let area = world.load_area(name("ar0110"))?
+    world.game.current = .Some(area)
+    world.game.current_area = name("ar0110")
+    let borrowed = [wall.clone() for wall in world.areas[0].walls]
+    let index = world.areas.find_index({ a => a.core.id == area.id }).get()?
+    world.areas[index].walls = move borrowed
+    put_in_groups(mut world.areas[index])
+
+    // everybody has a circle
+    world.control.options.insert("GUI Feedback Level", 6)
+    world.control.viewport = VIEW
+    let actors: Vec<gemrb.world.ActorId> = []
+    for i in 0..ACTORS {
+        // the party in the middle of the others
+        let column = (i % 10).to_i32()
+        let row = (i / 10).to_i32()
+        let place = gemrb.geom.Point.new(VIEW.x + 530 + column * 90, VIEW.y + 320 + row * 90)
+        let limits: Option<gemrb.world.SpawnLimits> = .None
+        let id = world.spawn_creature(area, place, name("protagon"), mut limits, .{}).get()?
+        if row == 2 && column >= 2 && column < 2 + PARTY.to_i32() { let _ = world.join_party(id, gemrb.world.JP_JOIN) }
+        world.update_circle(id)
+        actors.push(id)
+    }
+    // the party has seen the left three quarters of the screen before, and nothing of the rest
+    for x in 0i32..8 {
+        for y in 0i32..6 { let _ = world.explore(area, gemrb.geom.Point.new(VIEW.x + x * 160, VIEW.y + y * 200).to_tile(), 14, false) }
+    }
+    world.update_fog(area)
+    let _ = world.take_events()
+
+    let files = gemrb.world.AnimationFiles.load(mut world.tables)
+    let tiles = load_tiles(world.areas[index].wed.overlays[0])?
+    Scene {
+        world, area, actors, tiles, files, surface: gemrb.host.Surface.new(SCREEN), walls: gemrb.host.Surface.new(SCREEN), now: 1000000,
+    }
+}
+
+/// The groups of 640 by 480 pixels in which the world looks for walls.
+priv fn put_in_groups(mut area: gemrb.world.Area) {
+    let groups: Vec<Vec<u64>> = []
+    for y in 0..(area.map_size.h + 479) / 480 {
+        for x in 0..(area.map_size.w + 639) / 640 {
+            let part = gemrb.geom.Region.new(x * 640, y * 480, 640, 480)
+            groups.push([i for i in 0..area.walls.len() if part.intersects(area.walls[i].polygon.bounds())])
+        }
+    }
+    area.wall_groups = move groups
+}
+
+priv fn load_tiles(overlay: gemrb.formats.WedOverlay) -> Vec<gemrb.image.Sprite> needs { std.Log, gemrb.res.Resources } fails {
+    gemrb.image.BadImage
+    NotFound
+} {
+    let found = gemrb.res.Resources.find(overlay.tileset.to_str() ?? "", gemrb.res.ResType.Tis.format(), false)
+    let .Some(file) = move found else { fail NotFound {} }
+    defer gemrb.res.Resource.close(move file)
+    let set = gemrb.image.TileSet.open("ar0110.tis", file.reader())?
+    let count: u32 = 0
+    for tile in overlay.tiles { for i in tile.indexes { count = std.num.max(count, i.to_u32() + 1) } }
+    [set.tile(i) for i in 0..count]
+}
+
+/// TileMap::DrawOverlays. The area has one layer, no doors and no animated tiles.
+pub fn Scene.draw_tiles(mut s: Scene) {
+    let .Some(area) = s.world.area(s.area) else { return }
+    let layer = area.wed.overlays[0]
+    let (width, height) = (layer.width.to_i32(), layer.height.to_i32())
+    for y in VIEW.y / TILE..std.num.min((VIEW.y + VIEW.h + TILE - 1) / TILE, height) {
+        for x in VIEW.x / TILE..std.num.min((VIEW.x + VIEW.w + TILE - 1) / TILE, width) {
+            let number = layer.tiles[(y * width + x).to_u64()].indexes[0].to_u64()
+            s.surface.draw(s.tiles[number], gemrb.geom.Point.new(x * TILE - VIEW.x, y * TILE - VIEW.y))
+        }
+    }
+}
+
+/// RedrawScreenStencil and DrawStencil: red for all walls, green for those that cover animations, blue opaque and alpha half. C++ does it only when
+/// the view moves, and here it is done in each frame.
+pub fn Scene.draw_walls(mut s: Scene) {
+    let .Some(area) = s.world.area(s.area) else { return }
+    s.walls.clear(gemrb.image.Color { r: 0, g: 0, b: 0, a: 0 })
+    for wall in area.walls {
+        let box = wall.polygon.bounds()
+        if !VIEW.intersects(box) { continue }
+        let red: u8 = if wall.flags & gemrb.geom.WALL_DITHER != 0 { 0x80 } else { 0xff }
+        let green: u8 = if wall.flags & gemrb.geom.WALL_COVER_ANIMATIONS != 0 { red } else { 0 }
+        s.walls.polygon(wall.polygon, box.origin().sub(VIEW.origin()), gemrb.image.Color { r: red, g: green, b: 0xff, a: 0x80 }, true)
+    }
+}
+
+/// The state of all actors, the draw list, and the pictures and circles of the actors. Gives how many of them are shown.
+pub fn Scene.draw_actors(mut s: Scene) -> u64 needs {
+    std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.GuiRules, gemrb.world.Creatures
+} {
+    s.now += FRAME_MS
+    for id in s.actors { let _ = s.world.update_drawing(id, s.now, mut s.files) }
+    s.world.begin_picture(s.area, s.now)
+    let shown: u64 = 0
+    for item in s.world.draw_list(s.area, VIEW) {
+        let .Actor(id) = item.object else { continue }
+        if s.draw_actor(id, item) { shown += 1 }
+    }
+    shown
+}
+
+// shortcut: someone behind one wall and in front of another one needs a stencil of its own, which WS-16 makes. Nobody in this scene does
+priv fn Scene.draw_actor(mut s: Scene, id: gemrb.world.ActorId, item: gemrb.world.DrawItem) -> bool needs { std.Log, gemrb.res.Resources } {
+    let .Some(actor) = s.world.actor(id) else { return false }
+    let .Some(area) = s.world.area(s.area) else { return false }
+    let light = area.light_at(actor.core.position)
+    let flags = gemrb.host.BLENDED
+    if !item.covering.is_empty() { flags |= gemrb.host.STENCIL_DITHER | gemrb.host.STENCIL_RED }
+    let is_shown = false
+    for part in s.world.draw_actor(id, VIEW, light, light, flags) {
+        match part {
+            .Circle(at) => {
+                // Selectable::DrawCircle
+                let radius = if actor.motion.circle_size < 2 { 3 } else { (actor.motion.circle_size - 1) * 4 }
+                let c = actor.motion.selected_color
+                let color = gemrb.image.Color { r: (c >> 24).to_u8(), g: (c >> 16 & 0xff).to_u8(), b: (c >> 8 & 0xff).to_u8(), a: 255 }
+                s.surface.ellipse(gemrb.geom.Region.new(at.x - radius * 4, at.y - radius * 3, radius * 8, radius * 6), color)
+            }
+            .Reticle(_) => {}
+            .Picture(cell) => {
+                let .Frame(frame) = cell.picture else { continue }
+                let .Some(bam) = s.files.bam(cell.image) else { continue }
+                let .Some(stored) = bam.frame_at(frame.sprite.to_u64()) else { continue }
+                // a palette of the actor can only be given to a copy
+                let sprite = stored.to_owned()
+                sprite.bounds = frame.bounds
+                sprite.mirror_x = frame.mirror_x
+                sprite.mirror_y = frame.mirror_y
+                if cell.palette is .Some(palette) { sprite.set_palette(palette.clone()) }
+                if cell.flags & gemrb.host.STENCIL_RED == 0 {
+                    s.surface.draw(sprite, cell.place, cell.flags, cell.tint)
+                } else {
+                    s.surface.draw_masked(sprite, cell.place, cell.flags, cell.tint, s.walls, gemrb.geom.Point.new(0, 0))
+                }
+                is_shown = true
+            }
+        }
+    }
+    is_shown
+}
+
+priv fn cells_of(bits: [u8], size: gemrb.geom.Size) -> Vec<bool> {
+    [bits[i / 8] >> (i % 8).to_u8() & 1 == 1 for i in 0..size.w.to_u64() * size.h.to_u64()]
+}
+
+/// FogRenderer::DrawFog. Gives the number of shapes.
+pub fn Scene.draw_fog(mut s: Scene) -> u64 {
+    let .Some(area) = s.world.area(s.area) else { return 0 }
+    let shapes = gemrb.host.fog_shapes(gemrb.host.Fog {
+        area: VIEW, map: area.map_size, cells: area.fog_size, is_large: !s.world.rules.has(gemrb.ie.GFFlags.SMALL_FOG),
+        explored: .Some(cells_of(area.explored, area.fog_size)), visible: .Some(cells_of(area.visible, area.fog_size)),
+    })
+    s.surface.draw_fog(shapes)
+    shapes.len()
+}
+
+/// All of it, in the order of C++. Gives how many actors are shown.
+pub fn Scene.draw(mut s: Scene) -> u64 needs { std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.GuiRules, gemrb.world.Creatures } {
+    s.draw_tiles()
+    s.draw_walls()
+    let shown = s.draw_actors()
+    let _ = s.draw_fog()
+    shown
+}
