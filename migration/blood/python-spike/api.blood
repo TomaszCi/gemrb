@@ -1,0 +1,110 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace gemrb.pythonspike
+
+/// The functions of the module GemRB, and if they are answered by `direct`. The place is the number.
+const FUNCTIONS: [(str, bool); 16] = [
+    ("AddDirect", true), ("EchoDirect", true), ("Add", false), ("Echo", false), ("GetStat", false), ("SetStat", false), ("Create", false),
+    ("ApplyFeats", false), ("SetText", false), ("SetAction", false), ("Close", false), ("Count", false), ("Remove", false), ("Event", false),
+    ("Release", false), ("Refresh", false),
+]
+
+/// For functions without state: C calls it by its symbol. It can need no other service than C ones.
+@c_fn("spike_direct") fn direct(function: i32) -> i32 needs { Python } {
+    let result = try {
+        match function {
+            0 => Value.Int(int_argument(0)?.wrapping_add(int_argument(1)?)),
+            _ => echo()?,
+        }
+    }
+    finish(move result)
+}
+
+/// Gives the arguments back as a tuple, after they were Blood values.
+fn echo() -> Value needs { Python } fails { ApiError } {
+    let items: Vec<Value> = []
+    for i in 0..Python.count() {
+        let .Some(item) = value_of(Python.argument(i)) else { fail .BadArgument { index: i, wanted: "a value" } }
+        items.push(move item)
+    }
+    .Tuple(move items)
+}
+
+/// Answers a GemRB function of a running script. `world` is the one of the caller that waits for the script.
+fn answer(mut world: World, function: i32) -> i32 needs { Effects, GuiRules, Python, Windows } {
+    let result = try { answered(mut world, function)? }
+    finish(move result)
+}
+
+fn answered(mut world: World, function: i32) -> Value needs { Effects, GuiRules, Python, Windows } fails { ApiError } {
+    match function {
+        2 => .Int(int_argument(0)?.wrapping_add(int_argument(1)?)),
+        3 => echo()?,
+        4 => .Int(world.stat(int_argument(0)?, int_argument(1)?)?),
+        5 => {
+            let id = int_argument(0)?
+            world.set_stat(id, int_argument(1)?, int_argument(2)?)?
+            Effects.refresh(mut world, id)
+            .None
+        }
+        6 => .Int(world.add(text_argument(0)?)),
+        7 => {
+            GuiRules.apply_feats(mut world, int_argument(0)?, int_argument(1)?)
+            .None
+        }
+        8 => {
+            Windows.set_text(int_argument(0)?, text_argument(1)?)
+            .None
+        }
+        9 => {
+            // first, as nobody would release the callable after an error
+            let control = int_argument(0)?
+            let callable = Python.keep(Python.argument(1))
+            if callable == 0 { fail .BadArgument { index: 1, wanted: "a callable" } }
+            let _ = Python.release(Windows.set_action(control, callable))
+            .None
+        }
+        10 => {
+            let _ = Python.release(Windows.set_action(int_argument(0)?, 0))
+            .None
+        }
+        11 => .Int(world.count),
+        12 => {
+            let id = int_argument(0)?
+            let _ = world.stat(id, 0)?
+            let _ = world.actors.remove(id.to_u32())
+            world.count -= 1
+            .None
+        }
+        13 => {
+            world.events.push(text_argument(0)?)
+            .None
+        }
+        14 => .Bool(Python.release(int_argument(0)?) == 1),
+        _ => {
+            Effects.refresh(mut world, int_argument(0)?)
+            .None
+        }
+    }
+}
+
+/// RunFunction of C++. The closure borrows `world` until the script has ended, and uses the services of the caller.
+pub fn run_function(mut world: World, module: str, name: str, arguments: Vec<Value>) -> Value needs { Effects, GuiRules, Python, Windows } fails { ScriptError } {
+    let tuple = Object.of(Value.Tuple(arguments.clone())).into_raw()
+    outcome(Python.call_name(
+        { _ctx, function => answer(mut world, function) }, std.ffi.Ctx.null(), std.bytes.of_str(module), std.bytes.of_str(name), tuple,
+    ))?
+}
+
+/// Calls a callable that Python has kept under this number.
+pub fn run_callable(mut world: World, callable: i64, arguments: Vec<Value>) -> Value needs { Effects, GuiRules, Python, Windows } fails { ScriptError } {
+    let tuple = Object.of(Value.Tuple(arguments.clone())).into_raw()
+    outcome(Python.call({ _ctx, function => answer(mut world, function) }, std.ffi.Ctx.null(), callable, tuple))?
+}
+
+/// Runs a source as a module.
+pub fn load_module(mut world: World, name: str, source: str) needs { Effects, GuiRules, Python, Windows } fails { ScriptError } {
+    let _ = outcome(Python.load({ _ctx, function => answer(mut world, function) }, std.ffi.Ctx.null(), std.bytes.of_str(name), std.bytes.of_str(source)))?
+}

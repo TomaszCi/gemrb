@@ -1,0 +1,114 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace gemrb.pythonspike
+
+/// Each level changes the world before and after the next one, and the deepest one makes the arena and the lists move.
+const NESTED: str = r#"
+import GemRB
+def ApplyFeats(id, depth):
+    before = GemRB.GetStat(id, 0)
+    GemRB.SetStat(id, 0, before + 1)
+    GemRB.Event("in %d" % depth)
+    if depth < 3:
+        GemRB.ApplyFeats(id, depth + 1)
+        assert GemRB.GetStat(id, 0) == before + 4 - depth, (depth, GemRB.GetStat(id, 0))
+    else:
+        for i in range(5000): GemRB.Create("a name that is too long for the inline text %d" % i)
+        GemRB.Remove(1)
+    GemRB.SetText(depth, "level %d" % depth)
+    GemRB.SetStat(id, 1, GemRB.GetStat(id, 1) + 10)
+    GemRB.Event("out %d" % depth)
+"#
+
+/// The outer function: it changes the world, waits for the scripts, and goes on with the same `mut`.
+priv fn outer(mut world: World, id: i64) -> i64 needs { GuiRules } fails { ApiError } {
+    world.events.push("before")
+    let count = world.events.len()
+    GuiRules.apply_feats(mut world, id, 0)
+    world.events.push("after ${world.events.len() - count}")
+    world.set_stat(id, 2, world.stat(id, 0)? * 100 + world.stat(id, 1)?)?
+    world.stat(id, 2)?
+}
+
+priv fn two_actors() -> World {
+    let world = World.new()
+    let _ = world.add("one")
+    let _ = world.add("two")
+    world
+}
+
+test "a nested call changes the state of the outer one, with the layers of the caller" {
+    provide { Python, Windows.Live } {
+        assert start()
+        let world = two_actors()
+        provide { Effects.Seven, GuiRules.Python } {
+            load_module(mut world, "LUCommon", NESTED)?
+            assert outer(mut world, 2)? == 440
+        }
+        check_nested(world, "seven 2")
+        // the same functions with another layer
+        let other = two_actors()
+        provide { Effects.Eight, GuiRules.Python } { assert outer(mut other, 2)? == 440 }
+        check_nested(other, "eight 2")
+        for depth in 0i64..4 { assert Windows.text(depth) == "level $depth" }
+        assert Python.stop() == 0
+    }
+}
+
+priv fn check_nested(world: World, effect: str) needs { std.test.Asserts } {
+    assert world.count == 5001 && world.actors.get_view(1).is_none() && world.actors.contains(5002)
+    if world.actors.get_view(5002) is .Some(last) { assert last.name.ends_with(" 4999") && last.stats == [0i64, 0, 0, 0] }
+    let want: Vec<str> = ["before"]
+    for depth in 0..4 {
+        want.push(effect.clone())
+        want.push("in $depth")
+    }
+    for up in 0..4 {
+        want.push(effect.clone())
+        want.push("out ${3 - up}")
+    }
+    want.push("after 16")
+    assert world.events == want
+}
+
+test "layers that need each other" {
+    provide { Python, Windows.Live, Effects.Engine, Scripts.Engine, GuiRules.Engine } {
+        assert start()
+        let world = two_actors()
+        // Scripts.run, Effects.refresh, script, Effects.refresh, Scripts.run, Effects.refresh, script
+        load_module(mut world, "LUCommon", r#"
+import GemRB
+def ApplyFeats(id, depth):
+    n = GemRB.GetStat(id, 0)
+    GemRB.SetStat(id, 0, n + 1)
+    if n < 2: GemRB.SetStat(id, 3, 77)
+    GemRB.SetText(n, "seen")
+"#)?
+        Scripts.run(mut world, 1)
+        assert world.stat(1, 0)? == 3 && world.events == ["script 1", "script 1", "script 1"]
+        let .Some(actor) = world.actors.get_view(1) else { std.test.fail_msg("no actor"); return }
+        // one for each script, SetStat of 0 and SetStat of 3
+        std.test.assert_eq("refreshed", actor.refreshed, 8)
+        assert Windows.text(2) == "seen"
+        assert Python.stop() == 0
+    }
+}
+
+test "an endless recursion through both languages ends with an error" {
+    provide { Python, Windows.Live, Effects.Seven, GuiRules.Python } {
+        assert start()
+        let world = two_actors()
+        load_module(mut world, "LUCommon", "import GemRB\ndef ApplyFeats(id, depth): GemRB.ApplyFeats(id, depth + 1)")?
+        GuiRules.apply_feats(mut world, 1, 0)
+        assert world.events.len() == 1 && world.events[0].contains("RecursionError")
+        // also if a script takes away the limit of Python
+        load_module(mut world, "limit", "import sys\nsys.setrecursionlimit(1000000)")?
+        GuiRules.apply_feats(mut world, 1, 0)
+        assert world.events.len() == 2 && world.events[1].contains("RecursionError: too many scripts")
+        load_module(mut world, "after", "import GemRB\nGemRB.Create('x')")?
+        assert world.count == 3
+        assert Python.stop() == 0
+    }
+}

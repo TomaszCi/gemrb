@@ -1,0 +1,80 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace gemrb.pythonspike
+
+// The same way with the real gemrb.world, unchanged: its service GuiRules is answered by a script.
+
+/// Two GemRB functions for the real world. Changing a stat needs services and calls GuiRules again.
+priv fn real_answer(mut world: gemrb.world.World, function: i32) -> i32 needs {
+    gemrb.res.Resources, gemrb.world.Effects, gemrb.world.GuiRules, Python, std.Log
+} {
+    let result = try {
+        match function {
+            4 => {
+                let (id, stat) = (int_argument(0)?, int_argument(1)?)
+                let .Some(actor) = world.actor(gemrb.world.ActorId { id: id.to_u32() }) else { fail ApiError.NoActor { id } }
+                Value.Int(actor.base[stat.to_u64()].to_i64())
+            }
+            5 => {
+                let id = gemrb.world.ActorId { id: int_argument(0)?.to_u32() }
+                Value.Bool(world.change_base(id, int_argument(1)?.to_u32(), int_argument(2)?.to_u32()))
+            }
+            _ => {
+                world.set_feat_value(gemrb.world.ActorId { id: int_argument(0)?.to_u32() }, int_argument(1)?.to_u32(), 1)
+                Value.None
+            }
+        }
+    }
+    finish(move result)
+}
+
+priv layer RealGuiRules: gemrb.world.GuiRules needs { gemrb.res.Resources, gemrb.world.Effects, Python, std.Log } {
+    // `world` cannot be changed here, so a script could only call functions that read
+    fn can_level_up(_world: gemrb.world.World, _actor: gemrb.world.ActorId) -> bool { false }
+    fn apply_feats(mut world: gemrb.world.World, actor: gemrb.world.ActorId) {
+        provide { RealGuiRules } {
+            let tuple = Object.of(Value.Tuple([.Int(actor.id.to_i64())])).into_raw()
+            let _ = outcome(Python.call_name(
+                { _ctx, function => real_answer(mut world, function) }, std.ffi.Ctx.null(), b"LUCommon", b"ApplyFeats", tuple,
+            )) catch { ScriptError { text } => {
+                let _ = dbg(text)
+                Value.None
+            } }
+        }
+    }
+}
+
+test "a script changes the real world during set_feat_value" {
+    provide { std.sys.Host, Python, Windows.Live, Effects.Seven, GuiRules.Python } {
+        assert start()
+        let small = World.new()
+        load_module(mut small, "LUCommon", r#"
+import GemRB
+STR, INT = 36, 38
+def ApplyFeats(id):
+    n = GemRB.GetStat(id, STR)
+    GemRB.SetStat(id, STR, n - 1)
+    if n > 5: GemRB.ApplyFeats(id, 3)
+    GemRB.SetStat(id, INT, GemRB.GetStat(id, INT) + 1)
+"#)?
+        gemrb.testkit.world.with_demo_game() { mut world, files => feat_of_a_rabbit(mut world, files) }?
+        assert Python.stop() == 0
+    }
+}
+
+priv fn feat_of_a_rabbit(mut world: gemrb.world.World, files: gemrb.res.Manager) needs { Python, std.sys.Fs, std.test.Asserts } {
+    provide { std.Log.Null, gemrb.res.Live(files), gemrb.world.Creatures.Files, gemrb.world.Effects.Off, RealGuiRules } {
+        let .Some(id) = gemrb.world.Creatures.create(mut world, gemrb.strings.ResRef.new("rabbit")) else { std.test.fail_msg("no actor"); return }
+        let _ = world.modify_actor(id) { mut a =>
+            a.base[36] = 8
+            a.base[38] = 1
+        }
+        world.set_feat_value(id, 2, 1)
+        let .Some(actor) = world.actor(id) else { std.test.fail_msg("no actor"); return }
+        // four scripts inside of each other: with 8, 7, 6 and 5
+        std.test.assert_eq("strength", actor.base[36], 4)
+        std.test.assert_eq("intelligence", actor.base[38], 5)
+    }
+}
