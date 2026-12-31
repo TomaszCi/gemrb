@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-// The vectors for the names of the opcodes (T726), lists of effects (T727 to T729) and lists of texts (T730), resistances (T731 to T734), the queue (T735 to T738), and T625 for D1005 to D1015, D1017, D1019 and D1145 to D1147. WorldVectors.h includes this file behind WorldVectorsTick.h.
+// The vectors for the names of the opcodes (T726), lists of effects (T727 to T729) and lists of texts (T730), resistances (T731 to T734), the queue (T735 to T738), what the world calls (T739 to T743), and T625 for D1004 to D1015, D1017, D1019, D1145 to D1147 and D1149. WorldVectors.h includes this file behind WorldVectorsTick.h.
 
 #ifndef WORLD_VECTORS_EFFECTS_H
 #define WORLD_VECTORS_EFFECTS_H
@@ -23,9 +23,9 @@ template struct OpenedPrivate<TextsOf, decltype(&SrcVector::strings), &SrcVector
 static constexpr ieDword EFFECT_TIME = 1000;
 
 // The world of a game with its own opcodes: the first engine of the process, the demo, may have filled the list.
-static Map* EffectWorld(const std::string& game, uint64_t seed)
+static Map* EffectWorld(const std::string& game, uint64_t seed, const Files& files = {})
 {
-	Map* map = GameWorld(game, seed);
+	Map* map = GameWorld(game, seed, files);
 	Globals::Get().Init(true);
 	core->GetGame()->GameTime = EFFECT_TIME;
 	return map;
@@ -616,9 +616,9 @@ static constexpr ieDword MARK = 100;
 static constexpr ieDword NAMELESS = 400;
 
 // EffectWorld with invented texts for the first two, 14001 and 14002.
-static Map* QueueWorld(const std::string& game)
+static Map* QueueWorld(const std::string& game, const Files& files = {})
 {
-	Map* map = EffectWorld(game, 1);
+	Map* map = EffectWorld(game, 1, files);
 	auto& opcodes = Globals::Get().Opcodes;
 	if (stricmp(opcodes[FATIGUE].Name, "FatigueModifier") != 0 || stricmp(opcodes[MARK].Name, "Protection:Creature") != 0 || opcodes[NAMELESS]) Fail(__LINE__);
 	opcodes[MARK].Strref = ieStrRef(14001);
@@ -897,6 +897,293 @@ static void EffectLists(VectorFile& file)
 	}
 }
 
+// ---- what the world calls (T739 to T743) ----
+
+// ApplyEffectItem in BG2
+static constexpr ieDword CASTS_WITH_ITEM = 182;
+
+// QueueWorld of BG2 with the files of gemrb/tests/resources/effects, where everything that applies or ends effects does its work.
+static Map* ServiceWorld()
+{
+	Files files;
+	for (const char* end : { ".spl", ".itm", ".eff" }) {
+		for (const auto& path : FilesIn("gemrb/tests/resources/effects", end)) files[path.substr(path.rfind('/') + 1)] = ReadAll(RepoPath(path));
+	}
+	Map* map = QueueWorld("bg2", files);
+	if (OpcodeNumber("ApplyEffectItem") != int(CASTS_WITH_ITEM)) Fail(__LINE__);
+	appliesSpells = launchesAtPoint = endsEquipping = true;
+	return map;
+}
+
+// AddNamed with a resource
+static void AddProtection(Actor* who, const char* name, ieDword first, ieDword second, const char* resource)
+{
+	if (OpcodeNumber(name) < 0) Fail(__LINE__);
+	AddNamed(who, name, first, second, 0, false);
+	auto iter = who->fxqueue.GetFirstEffect();
+	Effect* last = nullptr;
+	while (Effect* fx = who->fxqueue.GetNextEffect(iter)) last = fx;
+	last->Resource = ResRef(resource);
+}
+
+// Inputs 7391, seed 7391, 600 times: way 0..9 (0 and 1 at a place, 2 one effect, 3 a cast, else ApplySpell), spell 0..7 (0 ENONE without a file, 1 and 2 EOWN, 3 and 4 ESIMPLE, else EMIX), level 0..12, caster 0..6 (0 a door, 1 a container,
+// else one of QueuePeople), target 0..4, protection of the target 0..7 and of the first person 0..7 (0 from the spell EMIX, 1 from level 3, 2 and 3 throw back by level and by the name EMIX, 4 once from level 3, else none),
+// whether the saving throws of the target are used 0..1, x 500..900 and y 800..1000 of the place, and for the one effect: kind of target 1..2, whether it can be resisted 0..1, the source EMIX or none 0..1, nobody as caster 0..3 (0 is).
+// "number way result draws number", the projectiles, QueuedOn, events. A cast is always one of EMIX or ESIMPLE by the first person if the caster is no person, and its events are left out. EOWN at a place is "known", as C++ ends (D951).
+static void EffectsOfSpells(VectorFile& file)
+{
+	Map* map = ServiceWorld();
+	const auto people = QueuePeople(map);
+	for (Actor* who : people) {
+		for (auto& roll : (who->*Get(SavesOf())).savingThrow) roll = 8;
+	}
+	QueuedOn(people);
+	Section s(file, "effects of spells");
+	Seed(7391);
+	Inputs in { 7391 };
+	const auto protect = [](Actor* who, int kind) {
+		Put(who, { { IE_BOUNCE, kind == 2 ? BNC_LEVEL : kind == 3 ? BNC_RESOURCE : 0 } });
+		if (kind == 0) AddProtection(who, "Protection:Spell", 0, 0, "EMIX");
+		if (kind == 1) AddProtection(who, "Protection:SpellLevel", 3, 0, "");
+		if (kind == 2) AddProtection(who, "Bounce:SpellLevel", 0, 3, "");
+		if (kind == 3) AddProtection(who, "Bounce:Spell", 0, 0, "EMIX");
+		if (kind == 4) AddProtection(who, "Protection:SpellLevelDec", 1, 3, "");
+	};
+	for (int n = 0; n < 600; ++n) {
+		const int way = in.pick(0, 9);
+		const int spell = in.pick(0, 7);
+		const int level = in.pick(0, 12);
+		const int by = in.pick(0, 6);
+		Scriptable* caster = by == 0 ? static_cast<Scriptable*>(map->TMap->GetDoor(size_t(0))) : by == 1 ? static_cast<Scriptable*>(map->TMap->GetContainer(size_t(0))) : people[by - 2];
+		Actor* target = people[in.pick(0, 4)];
+		const int protection = in.pick(0, 7);
+		const int own = in.pick(0, 7);
+		const bool isUsed = in.pick(0, 1);
+		const int x = in.pick(500, 900);
+		const int y = in.pick(800, 1000);
+		const int kind = in.pick(1, 2);
+		const bool canResist = in.pick(0, 1);
+		const bool hasSource = in.pick(0, 1);
+		const bool isNobody = in.pick(0, 3) == 0;
+		protect(target, protection);
+		if (target != people[0]) protect(people[0], own);
+		target->SetInternalFlag(IF_USEDSAVE, isUsed ? BitOp::OR : BitOp::NAND);
+		const ResRef name(spell == 0 ? "ENONE" : spell < 3 ? "EOWN" : spell < 5 ? "ESIMPLE" : "EMIX");
+		std::string result = "spell";
+		if (way < 2) {
+			result = "place";
+			if (name == "EOWN") {
+				QueuedOn(people);
+				s.Line("{} known", n);
+				continue;
+			}
+			core->ApplySpellPoint(name, map, Point(x, y), caster, level);
+		} else if (way == 2) {
+			auto fx = std::make_unique<Effect>();
+			fx->Opcode = FATIGUE;
+			fx->Target = kind;
+			fx->Power = 3;
+			fx->Parameter1 = 5;
+			fx->Duration = 7;
+			fx->ProbabilityRangeMax = 100;
+			fx->Resistance = canResist ? FX_CAN_RESIST_CAN_DISPEL : FX_NO_RESIST_CAN_DISPEL;
+			fx->SourceRef = ResRef(hasSource ? "EMIX" : "");
+			fx->Pos = fx->Source = Point(-1, -1);
+			fx->CasterID = isNobody ? 0 : caster->GetGlobalID();
+			result = fmt::format("{}", core->ApplyEffect(std::move(fx), target, isNobody ? nullptr : caster));
+		} else if (way == 3) {
+			Scriptable* who = by < 2 ? people[0] : caster;
+			who->SetSpellResRef(ResRef(spell < 5 ? "ESIMPLE" : "EMIX"));
+			result = fmt::format("cast {}", who->CastSpell(target, false, true, true, level));
+			Events();
+		} else {
+			core->ApplySpell(name, target, caster, level);
+		}
+		const int draws = Draws();
+		std::string flying;
+		auto& projectiles = map->*Get(ProjectilesOf());
+		for (const auto& pro : projectiles) {
+			flying += fmt::format(" pro {} from {} to {} speed {} level {} by {} {}", pro->GetType(), Str(pro->GetPos()), Str(pro->GetDestination()), pro->Speed, (*pro).*Get(FlightLevel()), IdOrNumber(pro->GetCaster()), QueuedEffects(pro->GetEffects()));
+		}
+		projectiles.clear();
+		s.Line("{} {} draws {}{} {}{}", n, result, draws, flying, QueuedOn(people), Events());
+	}
+}
+
+// QueuedEffects, each with the slot
+static std::string WornEffects(const EffectQueue& queue)
+{
+	std::string text;
+	auto iter = queue.GetFirstEffect();
+	while (const Effect* fx = queue.GetNextEffect(iter)) text += fmt::format("{}{}i{}", text.empty() ? "" : " ", QueuedEffect(*fx), fx->InventorySlot);
+	return text.empty() ? "-" : text;
+}
+
+// Inputs 7411, seed 7411, 300 times: protection 0..5 (0 from the spell ERING, 1 from EHELM, 2 from the projectile 0, else none), magic resistance 0..1 (times 60), fatigue 0..9, which come first 0..1 (1 the helmet), whether the second is worn 0..3 (0 is not),
+// whether the first is taken off 0..1, how 0..1 (0 it leaves the inventory, 1 only its effects end). Before each step the time goes on by 0..30. After it he is refreshed once more, as C++ counts new effects twice until then (D1149).
+// "number step answer list fatigue draws number", events: "on" for each thing, "off", "all" (-1 stands for all slots), "clean".
+static void EffectsOfThings(VectorFile& file)
+{
+	Actor* who = AddCreature(ServiceWorld(), "protagon", Point(600, 900));
+	Events();
+	Section s(file, "effects of things");
+	Seed(7411);
+	Inputs in { 7411 };
+	for (int n = 0; n < 300; ++n) {
+		core->GetGame()->GameTime = EFFECT_TIME;
+		Emptied(who);
+		Wear(who, "r:ering h:ehelm");
+		const int protection = in.pick(0, 5);
+		if (protection < 2) AddProtection(who, "Protection:Spell", 0, 0, protection == 0 ? "ERING" : "EHELM");
+		if (protection == 2) AddProtection(who, "Protection:Projectile", 0, 0, "");
+		const int resistance = 60 * in.pick(0, 1);
+		Put(who, { { IE_RESISTMAGIC, resistance }, { IE_FATIGUE, in.pick(0, 9) } });
+		const bool isHelmetFirst = in.pick(0, 1);
+		const bool hasSecond = in.pick(0, 3);
+		const bool isTakenOff = in.pick(0, 1);
+		const bool stays = in.pick(0, 1);
+		who->RefreshEffects();
+		Events();
+		Draws();
+		const auto step = [&](const char* name, const std::function<bool()>& run) {
+			core->GetGame()->GameTime += in.pick(0, 30);
+			const bool answer = run();
+			who->RefreshEffects();
+			s.Line("{} {} {} {} {} draws {}{}", n, name, int(answer), WornEffects(who->fxqueue), FatigueOf(who), Draws(), Events());
+		};
+		const int first = SlotOf(isHelmetFirst ? "h" : "r");
+		const int second = SlotOf(isHelmetFirst ? "r" : "h");
+		step("on", [&] { return who->inventory.EquipItem(first); });
+		if (hasSecond) step("on", [&] { return who->inventory.EquipItem(second); });
+		if (isTakenOff) {
+			step("off", [&] {
+				if (stays) return who->fxqueue.RemoveEquippingEffects(first);
+				CREItem* item = who->inventory.RemoveItem(first);
+				delete item;
+				return item != nullptr;
+			});
+		}
+		step("all", [&] { return who->fxqueue.RemoveEquippingEffects(0xffffffff); });
+		step("clean", [&] {
+			who->fxqueue.Cleanup();
+			return true;
+		});
+	}
+}
+
+// First "file level = WholeEffect" of EPLAIN, EFULL and ENONE (no such file) at the levels -1, 0 and 5 for the place 5,6. Then the inputs 7421, seed 7421, 300 times: the file 0..1, new kind of target 0..3 (0 as in the file, else 1 or 2), timing 0..2 of 0, 1 and
+// 0x1000 (its duration is 1100, else 4), opcode 0..5 (0 a name that no game has, 1 and 2 Protection:Creature, else FatigueModifier), two parameters 1..9 and 0..1, protection of the target 0..7 (0 from the source of the effect, 1 from its level, 2 from the opcode, 3 throws
+// back its level, else none), owner 0..3 (0 a door, 1 the target, else the other). The target resists all magic and never saves, and his level fits neither file. "number draws number", QueuedOn, events.
+static void EffectsFromFiles(VectorFile& file)
+{
+	Map* map = ServiceWorld();
+	Actor* who = AddCreature(map, "protagon", Point(600, 900));
+	Actor* other = AddCreature(map, "protagon", Point(640, 900));
+	Events();
+	Section s(file, "effects from files");
+	for (const char* name : { "EPLAIN", "EFULL", "ENONE" }) {
+		for (const int level : { -1, 0, 5 }) s.Line("{} {} = {}", name, level, WholeEffect(core->GetEffect(ResRef(name), level, Point(5, 6)).get()));
+	}
+	const std::vector<Actor*> people { who, other };
+	QueuedOn(people);
+	Seed(7421);
+	Inputs in { 7421 };
+	for (int n = 0; n < 300; ++n) {
+		auto fx = core->GetEffect(ResRef(in.pick(0, 1) ? "EFULL" : "EPLAIN"), -1, Point(5, 6));
+		if (!fx) Fail(__LINE__);
+		const int kind = in.pick(0, 3);
+		if (kind) fx->Target = kind == 1 ? FX_TARGET_SELF : FX_TARGET_PRESET;
+		const int timing = in.pick(0, 2);
+		fx->TimingMode = timing == 2 ? FX_DURATION_ABSOLUTE : timing;
+		fx->Duration = timing == 2 ? EFFECT_TIME + 100 : 4;
+		const int opcode = in.pick(0, 5);
+		EffectRef ref { opcode == 0 ? "NoSuchOpcode" : opcode < 3 ? "Protection:Creature" : "FatigueModifier", -1 };
+		const ieDword first = in.pick(1, 9);
+		const ieDword second = in.pick(0, 1);
+		const int protection = in.pick(0, 7);
+		const int owned = in.pick(0, 3);
+		Put(who, { { IE_LEVEL, 12 }, { IE_LEVEL2, 0 }, { IE_LEVEL3, 0 }, { IE_CLASSLEVELSUM, 12 }, { IE_RESISTMAGIC, 100 }, { IE_SAVEVSSPELL, 20 }, { IE_BOUNCE, protection == 3 ? BNC_LEVEL : 0 } });
+		for (auto& roll : (who->*Get(SavesOf())).savingThrow) roll = 1;
+		who->SetInternalFlag(IF_USEDSAVE, BitOp::NAND);
+		if (protection == 0) {
+			AddProtection(who, "Protection:Spell", 0, 0, "SPWI101");
+		} else if (protection == 1) {
+			AddProtection(who, "Protection:SpellLevel", fx->Power, 0, "");
+		} else if (protection == 2) {
+			AddProtection(who, "Protection:Opcode", 0, opcode < 3 ? MARK : FATIGUE, "");
+		} else if (protection == 3) {
+			AddProtection(who, "Bounce:SpellLevel", 0, fx->Power, "");
+		}
+		Scriptable* owner = owned == 0 ? static_cast<Scriptable*>(map->TMap->GetDoor(size_t(0))) : owned == 1 ? who : other;
+		fx->CasterID = owner->GetGlobalID();
+		who->ApplyEffectCopy(fx.get(), ref, owner, first, second);
+		s.Line("{} draws {} {}{}", n, Draws(), QueuedOn(people), Events());
+	}
+}
+
+// Inputs 7431, seed 7431, 200 times: 3 effects, each 0..4 (0 MARK, 1 to 3 FATIGUE with the parameter 1, 3 or 9 by its place, 4 CASTS_WITH_ITEM), but the one at the place 0..2 always casts. Each has a timing 0..2 of 9, 2 and 0x1000 and the source 0..1 (1 is SPWI102,
+// else SPWI101). One that casts has the spell 0..4 (0 is EMIX, 1 ENONE without a file, else ECAST), the level 0..9 and the thing RUBY. He gets it before the refresh 0..4 (4 is never). What comes with ECAST 0..3: 1 and 3 end all effects of SPWI102, 2 and 3 put two effects
+// FATIGUE with the parameter 20 in front of the list. The numbers show in the fatigue how often each one has worked: the 27 of ECAST counts twice in the refresh that casts, when it joins and when the loop reaches it. Two in front, as with one a loop that goes on by
+// its place would only meet the effect that has cast. Then 4 refreshes, the time goes on by 0..20 before each: "number refresh list fatigue draws number", events.
+static void EffectsThatCast(VectorFile& file)
+{
+	Actor* who = AddCreature(ServiceWorld(), "protagon", Point(600, 900));
+	Put(who, { { IE_SAVEVSSPELL, 10 } });
+	for (auto& roll : (who->*Get(SavesOf())).savingThrow) roll = 8;
+	Events();
+	Section s(file, "effects that cast", 40);
+	Seed(7431);
+	Inputs in { 7431 };
+	for (int n = 0; n < 200; ++n) {
+		core->GetGame()->GameTime = EFFECT_TIME;
+		Emptied(who);
+		Wear(who, "-");
+		Put(who, { { IE_FATIGUE, 0 } });
+		const int place = in.pick(0, 2);
+		for (int i = 0; i < 3; ++i) {
+			auto fx = std::make_unique<Effect>();
+			const int kind = in.pick(0, 4);
+			const int timing = in.pick(0, 2);
+			fx->Opcode = i == place || kind == 4 ? CASTS_WITH_ITEM : kind ? FATIGUE : MARK;
+			fx->Target = FX_TARGET_PRESET;
+			fx->TimingMode = timing == 0 ? FX_DURATION_INSTANT_PERMANENT_AFTER_BONUSES : timing == 1 ? FX_DURATION_INSTANT_WHILE_EQUIPPED : FX_DURATION_ABSOLUTE;
+			fx->Duration = 100000;
+			fx->SourceRef = ResRef(in.pick(0, 1) ? "SPWI102" : "SPWI101");
+			const int spell = in.pick(0, 4);
+			const int level = in.pick(0, 9);
+			fx->Parameter1 = fx->Opcode == CASTS_WITH_ITEM ? level : i == 0 ? 1 : i == 1 ? 3 : 9;
+			if (fx->Opcode == CASTS_WITH_ITEM) {
+				fx->Resource = ResRef("RUBY");
+				fx->Resource2 = ResRef(spell == 0 ? "EMIX" : spell == 1 ? "ENONE" : "ECAST");
+			}
+			fx->Pos = Point(i, 0);
+			who->fxqueue.AddEffect(std::move(fx));
+		}
+		const int given = in.pick(0, 4);
+		const int more = in.pick(0, 3);
+		appliedSpell = [&](const ResRef& spell, Actor* target, Actor*) {
+			if (spell != "ECAST") return;
+			// any timing from 15 on stands for all
+			if (more & 1) target->fxqueue.RemoveAllEffects(ResRef("SPWI102"), 15);
+			for (int i = 0; i < 2 && more & 2; ++i) {
+				auto fx = std::make_unique<Effect>();
+				fx->Opcode = FATIGUE;
+				fx->Target = FX_TARGET_PRESET;
+				fx->TimingMode = FX_DURATION_INSTANT_PERMANENT_AFTER_BONUSES;
+				fx->Parameter1 = 20;
+				target->fxqueue.AddEffect(std::move(fx), true);
+			}
+		};
+		for (int refresh = 0; refresh < 4; ++refresh) {
+			if (refresh == given) who->inventory.SetSlotItem(ItemOf("RUBY"), SlotOf("b0"));
+			core->GetGame()->GameTime += in.pick(0, 20);
+			who->RefreshEffects();
+			s.Line("{} {} {} {} draws {}{}", n, refresh, QueuedEffects(who->fxqueue), FatigueOf(who), Draws(), Events());
+		}
+		appliedSpell = nullptr;
+	}
+}
+
 static void EffectVectors(VectorFile& file)
 {
 	for (const char* game : { "bg1", "bg2", "bg2ee", "bgee", "how", "iwd", "iwd2", "pst" }) {
@@ -922,6 +1209,10 @@ static void EffectVectors(VectorFile& file)
 	}
 	Guarded(file, "effect kinds of targets", [&] { TargetKinds(file); });
 	Guarded(file, "effect lists on a target", [&] { EffectLists(file); });
+	Guarded(file, "effect services: spells", [&] { EffectsOfSpells(file); });
+	Guarded(file, "effect services: things", [&] { EffectsOfThings(file); });
+	Guarded(file, "effect services: files", [&] { EffectsFromFiles(file); });
+	Guarded(file, "effect services: casts", [&] { EffectsThatCast(file); });
 }
 
 // ---- T625 ----
@@ -1294,6 +1585,43 @@ static void KnownEffects(VectorFile& file)
 				const std::string answer = Resistance(nullptr, who, fx);
 				s.Line("{} {} = {} draws {}{}", name, resistance, answer, Draws(), Events());
 			}
+		}
+	});
+	// EUNDO0 to EUNDO5 on an actor with a fatigue of 10: permanent changes that add (0 to 2) or set (3 to 5) 0, 3 and -3, and one with a duration that adds 20. "number step = list fatigue", events, after ApplySpell, RemoveAllEffects and a refresh with the clean up
+	const std::string permanent = "permanent changes that end (D1004)";
+	Guarded(file, "effect " + permanent, [&] {
+		Actor* who = AddCreature(ServiceWorld(), "protagon", Point(600, 900));
+		Events();
+		Section s(file, permanent, Section::ALL);
+		Seed(7401);
+		for (int i = 0; i < 6; ++i) {
+			const ResRef spell(fmt::format("EUNDO{}", i));
+			Emptied(who);
+			Put(who, { { IE_FATIGUE, 10 } });
+			const auto line = [&](const char* step) { s.Line("{} {} = {} {} draws {}{}", i, step, QueuedEffects(who->fxqueue), FatigueOf(who), Draws(), Events()); };
+			core->ApplySpell(spell, who, who, 1);
+			line("applied");
+			who->fxqueue.RemoveAllEffects(spell);
+			line("undone");
+			who->RefreshEffects();
+			who->fxqueue.Cleanup();
+			line("refreshed");
+		}
+	});
+	// ERING and EHELM on an actor without fatigue: "thing = fatigue when it is put on, and after the next refresh"
+	const std::string counted = "a thing that is put on counts twice (D1149)";
+	Guarded(file, "effect " + counted, [&] {
+		Actor* who = AddCreature(ServiceWorld(), "protagon", Point(600, 900));
+		Section s(file, counted, Section::ALL);
+		Seed(7411);
+		for (const char* place : { "r", "h" }) {
+			Emptied(who);
+			Wear(who, "r:ering h:ehelm");
+			Put(who, { { IE_FATIGUE, 0 } });
+			who->inventory.EquipItem(SlotOf(place));
+			const std::string first = FatigueOf(who);
+			who->RefreshEffects();
+			s.Line("{} = {} {}", place, first, FatigueOf(who));
 		}
 	});
 }

@@ -15,7 +15,7 @@ Only stage 1 is split. The planner of each later stage adds its slices to `desig
 - [x] 2.1.4 Stage 1, slice 2 resistances, implementation: `resistances.blood` and `targets.blood`
 - [x] 2.1.5 Stage 1, slice 3 queue, vectors and tests: T735 to T738 with D1006 to D1009, D1016 and D1017, and the layer `TiedEffects`. Also T745 to T747 with D1145 to D1147
 - [x] 2.1.6 Stage 1, slice 3 queue, implementation: `queue.blood`, `dispatch.blood` and the two small opcodes. Also D1145 to D1147 in `resistances.blood` and `effects.blood`
-- [ ] 2.1.7 Stage 1, slice 4 services, vectors and tests: T739 to T743 with D1004, the files in `gemrb/tests/resources/effects`, and `Noted.undo_spell`
+- [x] 2.1.7 Stage 1, slice 4 services, vectors and tests: T739 to T743 with D1004, the files in `gemrb/tests/resources/effects`, and `Noted.undo_spell`
 - [ ] 2.1.8 Stage 1, slice 4 services, implementation: `fx.blood` and ApplyEffectItem
 - [ ] 2.1.9 Stage 1 documents: the rows of D1004 to D1019 in `blood/AGENTS.md` (each at the latest with its test, or T625 fails), the row of the service `Effects`, the comment in `services.blood`
 - [ ] 2.1.10 Stage 1 review, round 1, over all four slices, with at most 40 wrong versions. Each survivor gets a test or a reason

@@ -398,37 +398,47 @@ The tests are in `blood/world/effect_queue_tests.blood`, with the layer `TiedEff
 
 C++ about 200 lines, Blood about 250.
 
-**`fx/fx.blood`** (T739 to T743). The first eight have the signatures of the service `Effects` in `services.blood`.
+**`fx/fx.blood`** (T739 to T743). `{fx}` is the whole row of the queue. The functions of the service `Effects` have its signatures in `services.blood`.
 
 - `apply_all`, `clean_up`: those of the queue.
-- `apply(mut, effects, target, caster, at) needs {fx}` over `apply_queue(…) -> i32` (`ApplyEffectQueue`, `Interface.cpp:3714`): resisted as a whole is 0, thrown back is -1 and hits the caster if he is an actor, else 1, or 0 if `add_all` gives `NotApplied`.
-- `apply_spell(mut, name, target, caster, level) needs {fx}` (`Interface.cpp:3661`): `World.spell_effects`, whose effects for the caster come first, then the others.
-- `apply_spell_at(mut, name, area, at, caster, level) needs {fx}` (3675): `World.launch_spell_at`.
-- `undo_spell(mut, name, target) needs {fx}` (`RemoveAllEffects`, 1424 to 1473): ends the effects of the source, then takes back the permanent ones of the first ability whose opcode has `SPECIAL_UNDO`, without resistances (D1004).
-- `add_equipping(mut, effects, target) needs {fx}` (`Actor::AddEffects` and `AddSlotEffects`): `add_all` with the wearer as owner. `remove_equipping(mut, target, slot) -> bool needs {files}`: `World.remove_equipping_effects`, with -1 for all.
-- `load_effect(name: ResRef, level: i32, at: Point) -> Option<LiveEffect> needs {files}` (`Interface.cpp:3734`): -1 keeps the power, 0 is 1. The cache of `GameData.cpp:211` is left out, as the result is the same.
-- `apply_copy(mut, fx, name: str, owner, target, parameter1, parameter2) needs {fx}` (`Actor::ApplyEffectCopy`, `Actor.cpp:11665`): always works, without levels and saving throws.
+- `apply(mut world, effects, target, caster: Option<ScriptableRef>, at) needs {fx}`: `add_all`, where the target 0 is nobody. It asks for no protections. Most callers stand for a plain `AddAllEffects` or have asked in `World.apply_list`,
+  and a second question would count protections down twice and lose the draw of an empty list.
+- `apply_queue(mut world, effects, target, caster: Option<ScriptableRef>, at) -> i32 needs {fx}` (`ApplyEffectQueue`, `Interface.cpp:3714`): resisted as a whole is 0. Thrown back is -1 and hits the caster, but 0 if he is no actor, and the target if there is no caster.
+  Else 1. Always 0 if `add_all` gives `NotApplied`.
+- `apply_spell(mut world, name, target, caster: ScriptableRef, level) needs {fx}` (3661): `World.spell_effects`, whose effects for the caster come first, then the others, both through `apply_queue`. An empty list draws nothing. If the caster is no actor, those for him reach nobody, but take their draw.
+- `apply_spell_at(mut world, name, area, at, caster: ScriptableRef, level) needs {fx}` (3675): `World.launch_spell_at`.
+- `undo_spell(mut world, name, target) needs {fx}` (`RemoveAllEffects`, `EffectQueue.cpp:1424` to 1473): ends the effects of the source, then takes back the permanent ones of the first ability whose opcode has `SPECIAL_UNDO`, without resistances (D1004).
+- `add_equipping(mut world, effects, target) needs {fx}` (`Actor::AddEffects`, D1149): `add_all` with the wearer as owner. `remove_equipping(mut world, target, slot: i32) -> bool needs {files}`: `World.remove_equipping_effects`, with -1 for all.
+- `load_effect(world, name: ResRef, level: i32, at: Point) -> Option<LiveEffect> needs {files}` (`Interface.cpp:3734`): -1 keeps the power, 0 is 1. The world has the flag for `Effect.normalize`, and `first_apply` of the file is not taken. The cache of `GameData.cpp:211` is left out, as the result is the same.
+- `apply_copy(mut world, fx: LiveEffect, name: str, owner: Option<ScriptableRef>, target: ActorId, parameter1: u32, parameter2: u32) needs {fx}` (`Actor::ApplyEffectCopy`, `Actor.cpp:11665`): without chance, levels, saving throws and magic resistance,
+  but through `apply_queue`, so protections and bounces still count. An unknown name does nothing.
 
-**`fx/basics.blood`**: `apply_effect_item(…) needs {files}, Effects` (FX:5466): if the target has the thing `resource`, it calls `Effects.apply_spell` with `resource2` and gives `NotApplied`, else `Applied`.
+**Callers in `gemrb.world`.** `items.blood` (the effects of a thing on its wearer), `combat.blood` (`World.cause`) and `modal.blood` (turning undead) stand for `ApplyEffect` and `ApplyEffectQueue`, so they go through `World.apply_list` instead of `Effects.apply`.
+`casting.blood` (`World.begin_cast`) leaves out `Effects.apply` if the spell itself has no effects for the target. `AddAllEffects` still draws there, and rolls the saving throws (`Scriptable.cpp:1395` to 1402), so the question has to go.
+`Inventory.find_item` gets `pub`.
+
+**`fx/basics.blood`**: `apply_effect_item(mut world, mut fx, owner, target) needs {files}, Effects` (FX:5466): if the target has the thing `resource`, it calls `Effects.apply_spell` with `resource2` and gives `NotApplied`, else `Applied`. Bags do not count.
 This is the nested call: a refresh runs `apply_all`, the handler casts through the service, the spell adds effects to the list that is being walked, and the loop reaches them in the same refresh.
 
 **Files for the coders.** Test: `Interface.cpp` 3655 to 3750; `EffectQueue.cpp` 1424 to 1473; `Actor.cpp` 2700 to 2718 and 11660 to 11680; FX:5460 to 5476; `WorldVectors.h` 296 to 362; `fights_tests.blood` 20 to 130; `stats_tests.blood` 125 to 185.
 Implementation: the same C++ lines; `services.blood`; `spells.blood` 283 to 392; `casting.blood` 580 to 595; `spellbook.blood` 525 to 550; `inventory.blood` 500 to 530; `formats/effect.blood`.
 
-**Older tests that change.** `Noted.undo_spell` (`fights_tests.blood:39`) calls `gemrb.fx.undo_spell` and then puts the fatigue of C++ in, with D1004 in its comment. `Undoing` (`stats_tests.blood:137`) names D1004 and stays until stage 2.
+**Older tests that change.** `Struck.undo_spell` (`fights_tests.blood:39`) calls `gemrb.fx.undo_spell` and then puts the fatigue of C++ in, with D1004 in its comment. `Undoing` (`stats_tests.blood:137`) names D1004 and stays until stage 2.
 The committed lines with a fatigue of -1 (sections `refreshing in how` and `refreshing in iwd` among them) do not change.
 
 **Vectors.**
 
 | Section | Seed | Inputs and what a line has | Scenario |
 |---|---|---|---|
-| `effects of spells` | 7391 | spells of the resources on others, on the caster, thrown back, resisted, from a door, at a place with a projectile: lists of both, draws, projectiles | T739 |
-| `effects of things` | 7411 | things put on and taken off, one slot and all: lists and fatigue | T741 |
+| `effects of spells` | 7391 | spells of the resources on others, on the caster, thrown back, resisted, from a door, at a place with a projectile, cast, and one effect through `apply_queue`: lists of all, draws, projectiles | T739 |
+| `effects of things` | 7411 | things put on and taken off, one slot and all, with protections: lists and fatigue after one more refresh (D1149) | T741 |
 | `effects from files` | 7421 | EFF files at the levels -1, 0 and 5, copies on an actor who resists all | T742 |
-| `effects that cast` | 7431 | ApplyEffectItem with and without the thing, first of three effects and last, its spell with a fatigue effect: the list and the fatigue after each of 3 refreshes | T743 |
+| `effects that cast` | 7431 | ApplyEffectItem with and without the thing, first of three effects and last, its spell with a fatigue effect: what else changes the list while the spell works (effects end, two come in front): the list and the fatigue after each of 4 refreshes | T743 |
 | known: `permanent changes that end (D1004)` | 7401 | FatigueModifier with both kinds and the numbers 0, 3 and -3 | T740 |
+| known: `a thing that is put on counts twice (D1149)` | 7411 | the fatigue when a thing is put on, and after the next refresh | T741 |
 
-New small files (three SPL, two EFF, one ITM) go to `gemrb/tests/resources/effects/`. The generator and the Blood tests read the same ones.
+The files are in `gemrb/tests/resources/effects/`: ten SPL (six of them for T740), two EFF and two ITM. `make.py` there writes them, and `REUSE.toml` has their licence. The generator and the Blood tests read the same ones.
+The tests are in `blood/world/effect_services_tests.blood`. No handler of stage 1 puts effects in front of a list, so T743 does it behind the spell, in C++ through the hook `appliedSpell` and in Blood in `TiedEffects.apply_spell`.
 
 **Unsure, ported as it is.** The list is in `migration/blood/ws-12-effects.md`, "Open points". New ones go there too, and none stops a slice.
 
