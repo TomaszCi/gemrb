@@ -40,9 +40,17 @@ grow until WS-11 is merged, and gives each item a requirement or a reason why it
 - `git grep -n 'shortcut:.*WS-12' -- blood` lists the places in the code that wait for this workstream. At the end
   of the workstream it gives nothing.
 - The service `Effects` of `gemrb.world` has only the layer `Effects.Off`. This workstream writes the layer that
-  applies: `apply_all`, `apply`, `clean_up` ("Interfaces to later workstreams" in [design.md](../../openspec/changes/ws-11-world/design.md)), and `apply_spell`,
-  `apply_spell_at` with `launch_spell_at` and the limit of traps, which stage 12 of WS-11 adds. `EffectList` is
+  applies: `apply_all`, `apply`, `clean_up`, `apply_spell` and `apply_spell_at` with `launch_spell_at` and the limit of traps,
+  `undo_spell`, `add_equipping` and `remove_equipping` ("World" in [blood/AGENTS.md](../../blood/AGENTS.md)). `EffectList` is
   extended here, not written again.
+- Who calls them in a tick: `update_timer` calls `refresh_effects` for each actor of the current area, which is `Actor::RefreshEffects` and exists.
+  This workstream has only what is inside of `apply_all`. The tick of an area calls `clean_up` before the scripts of
+  each actor, also for those who are held, but not for those for whom the time stands still. It also calls it for bodies.
+- Two results of C++ that the review of stage 13 of WS-11 found, points 12 and 13 of "Unsure" in [design.md](../../openspec/changes/ws-11-world/design.md):
+  - Plain: the penalty to hit of diseases in the third edition (`FXOpcodes.cpp:3214`) and of level drain (`6229`) is written only to the modified stat,
+    and `ToHitStats::RefreshTotal` (`CombatInfo.cpp:207`) overwrites it before each attack. It is fixed here, with a D number.
+  - Unsure: level drain takes away from `IE_TOHIT`, which helps the drained one in games where a lower value is better. Ask the user.
+- The C++ engine keeps its defects (decided by the user on 2026-12-31), so the traces with effects undo D910 and the others that they reach in the test, see [Known differences](02-test-parity.md#known-differences).
 - The differential ticks of WS-11 run with empty lists of effects ("Isolation" in [design.md](../../openspec/changes/ws-11-world/design.md)). This workstream turns
   them on: the hash `fx=` of the trace, and the stats of a party that wears magic items.
 - From the code: spells that an effect teaches when a creature is loaded (`world/actor_loader.blood`), the things,

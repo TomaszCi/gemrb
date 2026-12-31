@@ -52,7 +52,7 @@ World
 | service `GuiRules`, layer `GuiRules.Off` | `can_level_up(world, actor) -> bool`, `apply_feats(mut world, actor)` | `LUCommon.CanLevelUp` and `ApplyFeats`, whose result the world needs at once | WS-15 |
 | list `World.events` of `WorldEvent` | `Message` (text or reference, color, speaker, tokens), `Sound` (name, preset, channel, place), `StopSound`, `Song`, `Refresh` (flags `EF_*`), `Window` (death, reform, load screen, clock, maze), `Pause`, `Fade`, `Viewport`, `Ambients`, `Movie` | `displaymsg`, audio, `SetEventFlag`, `RunFunction` without a result, `GameControl` | WS-10, WS-15, WS-16 |
 | data `World.control` | viewport, flags of the dialog, cutscene, frozen scripts, options of the player, difficulty | questions to `GameControl`, the dictionary and `core->HasFeedback` | WS-16 sets it |
-| draw lists | `Area.draw_list(viewport) -> Vec<DrawItem>` with kind, id, box, tint, flags and covering walls; `Actor.draw_parts`, `draw_projectile`, `draw_particles`, `draw_compound` | everything named `Draw*` | WS-16 draws it |
+| draw lists | `World.draw_list(area, viewport) -> Vec<DrawItem>` with kind, id, box, tint, flags and covering walls; `draw_actor`, `draw_projectile`, `draw_particles`, `draw_compound` | everything named `Draw*` | WS-16 draws it |
 | data `EffectList` | `add`, `remove_*`, `find_*`, `bonus_*`, `sum_damage_reduction`, `is_immune_to_weapon` | questions and removal that need no opcode | WS-12 extends it |
 
 `Off` layers: effects are neither applied nor removed, an action ends at once, no script or trigger is true, nobody can level up. The numbers of opcodes that C++ finds by
@@ -1918,3 +1918,300 @@ Files are in a new folder `gemrb/tests/resources/projectiles/`. The committed se
 16. A neutral caster has other enemies. 17. Dice are drawn without `PAF_AFFECT_ONE`. 18. A count of n hits n (D978). 19. A cone leaves out its caster. 20. A wall hits again only after its delay. 21. A revoked trap waits again. 22. The own effects go with the first target only. 23. Scatter begins after the first time. 24. The draw for the speed is 0 to 7. 25. A trap of an area has the number less 1.
 26. Dead magic lets `SF_HLA` through. 27. Failure at exactly the roll. 28. Concentration rolls only with an enemy near. 29. The aura is dirty also after a refused cast. 30. A surge at 5 and not at 6. 31. A chaos shield loses 1. 32. The code `7` stays on the level. 33. A second wall is dropped. 34. A spell on oneself keeps the invisibility. 35. A failed device costs the charge. 36. `UI_NOCHARGE` keeps it. 37. The rest casts the strongest healing on the one who misses most.
 38. Particles stand still for 33 ms. 39. An overlay goes with its bit. 40. A popping projectile plays backwards at the end.
+
+### Stage 13
+
+Four slices, in this order: **area** (the tick of an area), **game** (the tick of the game, the picture and the weather), **traces** (T627, T628, T561, T564, T593), **checks** (T625, T626, T629). Slices 3 and 4 have no new section of C++.
+Everything is "package" in `gemrb.world` unless it says `pub` or `priv`, functions are methods of `World`, `mut` is `mut world`, `{files}` stands for `std.Log, gemrb.res.Resources` and `{all}` for `{files}, Effects, GuiRules`. `{tick}` stands for `{all}, Creatures, Scripts`.
+Test coders may add names, and write them here. The signatures were not compiled: the test coder of a slice writes them as stubs first. Numbers without a file are lines of `Map.cpp` in slice 1 and of `Game.cpp` in slice 2.
+
+For one slice: as in stage 12. The test coder writes all C++ sections of the slice, `blood_vectors` is compiled once, then come the Blood tests, tried against a throwaway version in a copy, then the implementation. The next slice starts when these are green.
+
+**Where stage 13 ends**
+
+| To | Through | What crosses |
+|---|---|---|
+| WS-12, effects | `Effects.apply_all`, `Effects.clean_up` | the first is called by `update_timer`, the second by the tick of an area, before the scripts of each actor and for the bodies |
+| WS-13, scripts | `Scripts.run`, `Scripts.execute` | through `update_scriptable` and `process_actions`. `EndDialog` when the area changes (`GameControl.cpp:2770`) is theirs too |
+| WS-14, saved games | `remove_area`, `exit_spawns` | dropping the areas that nobody needs (`DelMap`, 750 to 829), as they have to be saved first. `World.areas` only grows until then |
+| WS-15, GUI | the event of `SetTimedEvent` (1652 to 1660) | as `game.blood:46` says |
+| WS-14 and WS-16, start of a game | `change_map` with `forced` | whoever starts or loads a game calls it once with a member (`Interface.cpp:877` to `880`) and makes it `pub`. Without it `current` stays empty, and `update_timer` lets no time pass |
+| WS-16, main loop | `World.tick`, `begin_picture`, `advance_weather`, `draw_particles` | one `tick` for each pass of the loop, then for the current area one `begin_picture`, the parts, and `advance_weather`. Pixels stay there |
+
+**What earlier stages left**
+
+Every place that names stage 13 is here, and every `shortcut:` near the tick. A row without a slice says who takes it instead. No `shortcut:` in `blood/world` names stage 13.
+
+| Place | What C++ does | Slice, or why not |
+|---|---|---|
+| `compound_animation.blood:232`, lines 1666 and 1858: `show_portals` has no caller | 568 | 1 |
+| line 1260: who calls `update_actor` and `set_speed` | 527, 528 | 1 |
+| line 713: who calls `update_spawns` | 620 | 1 |
+| line 713: who calls `check_spawns` | 913, once for each picture | 2: `begin_picture` |
+| line 713: who calls `exit_spawns` | `Game.cpp:766`, when an area goes | WS-14, with `DelMap` |
+| lines 713 and 1693, `proposal.md`, `next-stage.md`: `HasWeather`, `GetWeather`, `DrawWeather` without pixels | 3271, 3279, `Game.cpp:2361` | 2 |
+| line 1912: how often `begin_picture` is called | `DrawMap`, once for each picture of the current area | 2: the rule. WS-16 has the loop |
+| `next-stage.md`: a pause needs `GlobalTimer::Freeze` | `GlobalTimer.cpp:22` | 2: `freeze_timer`. That a projectile jumps after a pause (finding 1) stays a later task |
+| `rest_tests.blood:137`, line 1140: the test of the combat counter asks for the modal state itself | `UpdateScripts` | 3: it calls `update_scripts` |
+| `drawn_maps_tests.blood:548`, line 1219: `run_frame`, `run_live_frame` | `TestGameLoop::RunFrame` | 3: `run_live_frame` calls `update_area`. `run_frame` keeps its parts, as its actors have no files, and its comment says so |
+| `services_tests.blood:75`, line 175: the 100 ticks of T564 | the calls of a tick | 3 |
+| line 175: the tick of T561 | | 3 |
+| line 174, `02-test-parity.md:190`: T627, T628 | | 3 |
+| `tasks.md` 1.1: T625, T626. `02-test-parity.md:156`: T629 | | 4 |
+| `draw_list.blood:90`: piles without ground icons | `Container::Draw` | WS-16, which has the pictures. The comment has no number and gets it in 2.13.4 |
+| `timer.blood:31` and `179`, `game.blood:33` and `46`, `game_state.blood:109`, `stance.blood:9` | | WS-16, WS-14, WS-15, WS-13, WS-16, as they say |
+| "Left over from stage 12" in `migration/blood/ws-11-world.md` | | a later task. No trace reaches one of these points, see slice 3 |
+
+#### Slice 1: area
+
+**`tick.blood`** (T720 to T722), new
+
+- `update_area(mut, id: AreaId, now: u64) needs {tick}` (`Map::UpdateScripts`, 424 to 627). In this order:
+  1. Whether a member of the party is in the area (428 to 434), then `update_queues`.
+  2. It ends if there is no member and the area is no master area with actors (450). Queues and what they wake up are done by then.
+  3. `update_scriptable(.Area(id))` with a member, else only `process_actions` (458 to 466).
+  4. It ends if the scripts are frozen, also if the queues or the script just did that (472).
+  5. Without a stop of the time `time_stopper` becomes 0 (475 to 478). `tick = world.game.core.ticks` once, for all steps.
+  6. `run_actor` for each one of `run_queue`, the lowest `y` first. One who is in another area by now, or gone, is skipped (488).
+  7. `Effects.clean_up` for each one of `display_queue` (542 to 548), then `update_scriptable` for all doors, then all containers (550 to 558).
+  8. `show_portals(id)` once, then `update_regions`. C++ draws each portal in the loop before the region runs; nothing between two regions looks at them, so once is the same.
+  9. `update_spawns(id)`, then `update_queues` again (620 to 622).
+- `priv run_actor(mut, id: ActorId, area: AreaId, now: u64, tick: u32) needs {files}, Effects, Scripts` (492 to 540): nothing if `is_time_stopped_for`; `Effects.clean_up`; if neither `state_override_flag` nor `state_override_time` is set and the actor has `STATE_HELPLESS`, `IF_JUSTDIED` goes and nothing else happens, but in the third edition the race 190 (kegs) goes on (509); then `update_scriptable`, `update_actor`, `set_speed`, `advance_actor`, which has the backoff. Whoever has left `area` by then takes no step (659), but his backoff counts on.
+- `update_queues(mut, area: AreaId) needs {all}` (`GenerateQueues`, `SetPriority`, `SortQueues`, 2374 to 2452), from the last actor to the first. `check_on_death` comes first, and `delete_actor` if it says so. Then:
+
+  | Flags and stance | Queue |
+  |---|---|
+  | `IF_ACTIVE`, stance 9 and `IF_IDLE` | display |
+  | `IF_ACTIVE`, in its schedule | run |
+  | `IF_ACTIVE`, not in its schedule | none |
+  | not active, stance 5 or 9 | display |
+  | not active, in its schedule, visible or `is_check_due` | run, and it wakes up (`IF_ACTIVE` on, `IF_IDLE` off) |
+  | all others | none |
+
+  An active one that is visible and has no `IE_AVATARREMOVAL` is asked with `notice_enemy`, also outside of its schedule or as a body. One that wakes up while it is visible also goes through `spot_beast`, before that. `is_check_due` is only asked if the actor is in its schedule and not visible, as it counts.
+  `hostiles_visible` is set at the end, so all enemies of one pass can pause. Both queues are sorted by `y`. Those with the same `y` keep the order of the area, from the first to the last, when they run (`std::sort` keeps it up to 16 entries, and beyond that C++ has no fixed order).
+- `priv is_check_due(mut, id) -> bool` (`Actor.cpp:8417`): `last_script_check` starts with the ticks of the actor, goes up by one, and at a difference of 3 or more it is due and starts again. The difference has no sign, so it is due at once after the actor has run for some ticks.
+- `priv notice_enemy(mut, id, pauses: bool) -> bool needs {files}` (1681): modified `IE_EA` above `EA_EVILCUTOFF`, no flag of `IF_STOPATTACK`, and in the third edition no `MC_ENABLED`. It calls `auto_pause(id, AP_ENEMY)` if `pauses` and `IF_TRIGGER_AP` is off, and sets the flag in any case.
+- `priv spot_beast(mut, id)` (1661): with `HAS_BEASTS_INI`, the row `IE_ANIMATION_ID` of the avatars (its low byte with `ONE_BYTE_ANIMID`) gives the number in `game.beasts`. A number outside of that list changes nothing.
+- `priv delete_actor(mut, id) needs {all}` (`DeleteActor`, 1750): `clear_actions` and the walk, `leave_party`, then out of the area, without an area name. A member is an NPC of the game after `leave_party`, so it stays in the world. All others go with `remove_actor`.
+- `priv update_regions(mut, area: AreaId) needs {tick}` (560 to 618), by index, as an exit can load another area:
+  - A region with `TRAP_DEACTIVATED` is skipped, but not an exit.
+  - `.Info` (`ST_TRIGGER`): only `update_scriptable`.
+  - `.Trap` (`ST_PROXIMITY`): for each one of `run_queue`, the lowest `y` first, `enter_region`. If true, `in_trap` is the index plus 1 and `IF_INTRAP` is on. After all of them the sound `trap.sound` comes once, at `trap.launch` (`.Spatial`, `ACTIONS`), if somebody entered.
+  - `.Travel`: one with another `last_exit`, with `IF_PST_WMAPPING` or without `IF_USEEXIT` is skipped (`CannotPassEntrance`, `Actor.cpp:10866`). In a dialog the message `DialogNoAreaMove` in WHITE with the actor as speaker, and nothing else. Else `enter_region`, then `use_exit`.
+  - Then `update_scriptable` of the region.
+  - One who has left the area in this tick is skipped (D1000). An exit moves the actors at once, as `MovementCommand` runs `LeaveArea` inside of the call (`Actor::MovementCommand`). The layer `Scripts` of the Blood test has to know this action.
+
+**Fields.** `Area.run_queue: Vec<ActorId>` and `Area.display_queue: Vec<ActorId>`, both in the order in which they run, for slice 2 too. `AP_ENEMY` (7) beside the other constants of `attack.blood:15`.
+
+**Who else changes.** `draw_list` keeps its own `actor_queue`, which only reads.
+
+**Files for the coders.** Test: `blood/e2e/WorldVectorsTick.h` (new), `WorldVectors.h:6509` to `6530`, `tick_tests.blood` (new). Implementation: `tick.blood` (new), `area.blood:243` to `262`, `world.blood:176` to `186` and `265`, `attack.blood:35` to `50`. To read: `Map.cpp:401` to `627`, `1655` to `1700`, `1750` to `1780`, `2374` to `2452`, `Actor.cpp:5815` to `5860`, `8304`, `8415` to `8427`, `10866`.
+
+**Older tests that change.** None.
+
+**Vectors.** Files from `CombatFiles("-", "projectiles")`, map from `InGame`. New sections:
+
+| Section | Games | Inputs and what a line has | Scenario |
+|---|---|---|---|
+| `queues of an area in <game>` | bg2, iwd2, pst | 200 cases of 8 random actors: flags active, idle, just and really died, cleanup; stances 5, 7 and 9; schedule; visible or not; `IE_AVATARREMOVAL`; allegiance; `MC_ENABLED`; the options for the pause. Two actors have the same `y`. `GenerateQueues` and `SortQueues`, three times each. A line has both queues, the flags, the count to the next check, `hostilesVisible`, the actors, party and NPCs, new beasts, draws, events | T720 |
+| `who runs in an area in <game>` | bg2, iwd2 | `UpdateScripts` of one area, 6 ticks for each case: no member, in a master area and in another one; frozen; the script freezes; a stop of the time with its owner, one who is immune, and after its end; helpless with each of both overrides; the race 190; backoff 1 and 2. A line has the ticks of the area, of each door, container, region and actor, their waits, places and flags, the owner of the stop, draws, events | T721 |
+| `regions in a tick in <game>` | bg2, iwd2, pst | own regions of all three kinds and a portal, switched off or not; members and others who stand in, beside and between them; `lastExit` and the flags for exits; in a dialog; a trap that starts again. 4 ticks each. A line has `InTrap`, the flags, the triggers and ticks of each region, the area of each actor, draws, events | T722 |
+| a known difference: `a trap in the area that somebody has left (D1000)` | bg2 | an exit and behind it in the list a trap around the place of arrival. The triggers of the trap after one tick | T625 |
+
+**What the test coder of 2.13.1 changed or found.**
+
+- D1000 shows in the run: `a` stands at 1745,1777 of ar0110, and the trap around that place in ar0100 gets the triggers `36`, `55`, `4c` and `87` for him, plays its sound and marks him (`region 9`, `IF_INTRAP`). If nobody leaves, or if the trap is before the exit in the list, there are none.
+- The files come from the folder `projectiles/ticks`, which adds the action 351 `PauseGame` and, in `resdata.ini`, the numbers of the beasts. The cases with a portal are a group of their own with the folder `pictures`, as only that one has `ef03tpr3.bam`.
+- ar0100 is a master area already, so the word is `:Master=0` or `1`. The words and steps are explained at the top of `WorldVectorsTick.h`. The steps `seen`, `resume`, `dialog` and `puts` have a line with nothing but the step, or the Blood test would not know them.
+- `Game::beasts` has no value in C++ until a saved game of PST is read (`Game.h:236`), so the vectors clear it. It is empty in a new `World`, and then `spot_beast` changes nothing. Whoever starts a game of PST has to give it 260 entries.
+- `Game::LeaveParty` selects `PCs[0]` of an empty party if the last member goes (`Game.cpp:354`), which reads behind the end of the list. No case does that. `leave_party` of Blood selects nobody then.
+- `delete_actor` also takes `IF_CLEANUP` away from a member who stays as an NPC, as `SetMap(nullptr)` does (`Actor.cpp:5117`).
+- The channel `ACTIONS` plays at the height 100, all others at 0. `fight_events_text` prints that now.
+- The test coder tried the tests against a version of `tick.blood` that is thrown away. All ten passed, also with `--guard`.
+
+**Not in any vector.** What happens to the selection when the last member is removed after his death. The order of the parts within one tick beyond draws and events: a Blood test with the layer `Recorded` has it, from the lines above. `ActorSpottedByPlayer` with avatars of a real game.
+
+#### Slice 2: game
+
+**`tick.blood`** (T723, T724)
+
+- `pub tick(mut, now: u64) -> bool needs {tick}` (`Interface::GameLoop`, `Interface.cpp:1903` to `1931`): true if the game had a tick. Frozen scripts: `freeze_timer(now)`, and no tick. Else `update_timer(now)`. Then, if somebody is selected, `change_map` with the selected member of the lowest slot, or with the member in slot 1 if only others are selected (`GetFirstSelectedPC`), also while the game is frozen. Then `update_scripts` if the timer said so.
+- `pub update_scripts(mut, now: u64) needs {tick}` (`Game::UpdateScripts`, 1602 to 1675): `update_scriptable(.Game)`, which counts `game.core.ticks`; `party_attack` off; `update_area` for each area by index, while the list can grow; `update_game()`. An area that is loaded in this loop runs in the same tick. If it is a master area it goes to the front, and the one that loaded it runs once more, as in C++.
+- `update_game` of `game.blood:47` gets `search_paths(world.game.core.ticks)` between the two counters and `is_game_over` (1649, `Sync`). It stays `pub`, as tests call it.
+- `change_map(mut, id: ActorId, forced: bool) needs {all}, Creatures` (`GameControl.cpp:2759`): `show_area_of` of `spawns.blood:522` with a new name and a condition. If `forced`, or if `motion.area_name` is not `current_area`: what `show_area_of` does up to the event for the maze, then `CENTER_ON_ACTOR` on, except in a cutscene. After that, in any case, the view goes to the actor if `CENTER_ON_ACTOR` is on, and the flag goes. `respawn_nameless` calls it with `forced`. Without an area of the actor nothing happens.
+
+**`timer.blood`**: `freeze_timer(mut, now: u64)` (`GlobalTimer.cpp:22` to `31`): less than a tick after `start` nothing; else the view and the fade go on, `start = now`, and `real_time` goes up by one. The time of the game and the projectiles stand still.
+
+**`draw_list.blood`** (T724): `begin_picture(mut, area, now) needs {all}, Creatures`:
+
+- First `check_spawns(area)` (`Map.cpp:913`).
+- Then as before.
+- Last `priv hibernate(mut, area)` (`Map.cpp:1026` to `1049`) for all of `display_queue` and `run_queue`. An actor counts as visible if its picture is shown, its place is explored, and it is on a visible tile, or a bird, or has `IF_REALLYDIED`. One that is not visible, or has both `IF_REALLYDIED` and `IF_ACTIVE`, loses `IF_TRIGGER_AP` and gets `IF_IDLE` if `may_rest(actor)`.
+- `Actor.may_rest(world) -> bool` (`Actor.cpp:8387`): none of `IE_ENABLEOFFSCREENAI`, `last.target`, a place as target, `last.spell_target`, `IF_JUSTDIED`, a current or a waiting action, a walk, a wait, and in the third edition no `MC_IGNORE_INHIBIT_AI`.
+
+The caller updates the pictures of the actors with `update_drawing` before `begin_picture`, as `hibernate` asks if there is one.
+
+**`rest.blood`** (T725)
+
+- `Area.has_weather(world) -> bool` (`Map.cpp:3271`): outdoors and with weather in `kind`, and the option "Weather", which is on without a value.
+- `priv roll_weather(mut, area: AreaId) -> u16` (3279): a roll of 1 to 100 for the rain, and if it rains one for the lightning (`0x40`); without rain one for the snow. The chance is enough if it is at least the roll.
+- `pub advance_weather(mut, now: u64)` (`DrawWeather`, 2361 to 2391), once after each picture, for the current area. Nothing without weather there. The box becomes the size of the view, also while the scripts are frozen, and then it ends. Without rain and snow a weather that grows begins to fade. `update_particles`; if something was drawn, `WB_INCREASE_STORM` goes. Without `WB_HAS_WEATHER` it calls `start_weather(true, roll_weather())` and sets `WB_HAS_WEATHER` (D999).
+- `Game.weather` is `Particles.new(200)` (73). `Particles {}` has no points, so nothing would fall.
+
+**D999.** `advance_time` clears `WB_HAS_WEATHER` in each new hour, so that the weather is asked for again (1445). If the answer is rain or snow while it rains, `start_weather` returns early, and in C++ the bit stays off. So C++ rolls again for each picture until the answer is "no rain", and all rain and snow ends within moments after the hour. Here one roll for each hour decides: what falls goes on, or it ends.
+`start_weather` itself stays, as its vectors do (T593). The fix is in its new caller only.
+
+**Files for the coders.** Test: `WorldVectorsTick.h`, `tick_tests.blood`, `rest_tests.blood` (new tests at the end). Implementation: `tick.blood`, `timer.blood:30` to `65`, `game.blood:45` to `68`, `game_state.blood:85`, `spawns.blood:478` to `540`, `draw_list.blood:43` to `66` and `90`, `rest.blood:48` to `56` and `203` to `245`. To read: `Interface.cpp:1903` to `1931` and `2486`, `Game.cpp:1430` to `1450`, `1600` to `1675`, `2355` to `2430`, `GlobalTimer.cpp:20` to `195`.
+
+**Older tests that change.** `compound_animation_tests` (four calls), `draw_list_tests:100` and `particles_tests:195` need `Creatures`, `Effects` and `GuiRules` for `begin_picture`. Tests that compare `Game.weather` as a whole.
+
+**Vectors.** New sections:
+
+| Section | Games | Inputs and what a line has | Scenario |
+|---|---|---|---|
+| `frames of the game in <game>` | bg2, pst | `Interface::GameLoop`, with 10, 33, 66 and 500 ms between two calls: running, frozen, in a dialog, fading, shaking; the selected member in the other area, somebody else selected, nobody; an attack; more members than `partysize`. A line has the time, real time, ticks, the current area, the view, the combat counter, draws, events | T723 |
+| `actors that rest in <game>` | bg2, iwd2 | `HibernateIfAble` with each reason alone and none. The answer and the flags | T724 |
+| `weather in <game>` | bg2 | `DrawWeather`, pictures 33 and 100 ms apart: chances 0, 1, 50, 99 and 100 for rain, snow and lightning; four kinds of areas; the option; frozen; `WB_INCREASESTORM`; the end of the rain. A case has at most one new hour, and only without rain or snow, so D999 is not in it. A line has the bits, phase, kind, path, color, box, the number of points that fall, draws, events | T725 |
+| a known difference: `rain and a new hour (D999)` | bg2 | rain at 90 percent, a new hour, 60 pictures: bits and draws of each | T625 |
+
+**What the test coder of 2.13.3 changed or found.**
+
+- D999 shows in the run. With a chance of 90 percent the rain lasts 3 pictures with the mark for "asked" on. After the new hour the mark stays off, two pictures roll and get rain again, the third gets none, and the rain is over for the rest of the 60 pictures. With snow bits and without the mark C++ rolls in each picture too, so no case of `weather` has that.
+- `InCutSceneMode()` counts a dialog as well (`Interface.cpp`), so `change_map` does not center in a dialog either. `is_in_cutscene` has both.
+- `change_map` with `forced` or in another area centers in any case but a cutscene, also if `CENTER_ON_ACTOR` was off before. In a cutscene it centers only if the flag was on already.
+- `update_timer` has to call `refresh_effects(id)` for each actor, not `Effects.apply_all`: `UpdateEffects` of C++ is `RefreshEffects` (`Map.cpp:1583`). `apply_all` alone leaves out what the stats do with each tick, and the event 4 (`EF_PORTRAIT`) that the vectors have at 36002. `timer.blood` is from before `refresh_effects`. T712 took this event out of three lines as a matter of WS-12, and does not any more. WS-12 has only what is inside of `apply_all`.
+- The game has a script in PST, `baldur.bcs` of GemRB, that draws one random number each time it runs. The tests give the game this script, and `TickOrders` draws for it. So `update_scripts` has to run the scripts of `.Game` before the areas.
+- The creature of the picture test has no picture of a body, so the test takes the picture first and the stance after it. `hibernate` asks `drawing.parts`.
+- The first call of `update_timer` runs the scripts at once and without `advance_time`: ticks 1, time as before, real time as before.
+- `freeze_timer` before the first tick counts from 0, so the first call already counts for `real_time`, and a fade or movement that has begun ends there.
+- The view does not move if the actor stands exactly at its corner: `MoveViewportTo` compares his place with the corner before it centers (`GameControl.cpp:1782`). Blood centers. No case has that.
+- Members are not selected by joining, so the groups of `frames of the game` say `a%selected=1 b%selected=1`. In the second group one member stays in ar0100, or C++ unloads that area (`DelMap`, WS-14).
+- `:Queued=1` is the way of the paths with a request and an answer: C++ then calls the search itself at the end of a frame. In the folder `ticks` only `b` can walk to 560,980 (bg2). The avatars of PST do not walk there.
+- An area that becomes the current one takes the locks of the ambient sounds. A child process inherits them locked, as the thread of these sounds never sleeps while the clock stands still, and it hung in most runs. `FreeAmbients` of `WorldVectors5.h` renews all three, for each case of `Ticks` and in `Apart`.
+- `NIDSpecial3` (72) is an action of the layer `TickOrders`, for a fight that goes on.
+- C++ says nothing about ambient sounds and fades, so the test takes these events away. The window of the death has another name in the shared text of the events.
+- The test coder tried the tests against a version of the slice that is thrown away. All passed, also with `--guard`.
+
+**Not in any vector.** `check_spawns` and the visible actors of `hibernate` in `DrawMap`, which needs a window. A Blood test has them, from the lines above.
+
+#### Slice 3: traces
+
+`tick_tests.blood` has the traces. The C++ lines of T627 and T628 are there since stage 0: `[ticks in ar0100]`, `[ticks in ar0110]` and `[ticks with orders]` of `world_ticks.txt`. They do not change, and no scenario of this slice needs a new section. T561 and T564 have no C++ lines, as no engine records these calls. Their expected values are read from `Map.cpp` and `GlobalTimer.cpp`.
+
+- `game_tick(mut, tick, lines)` of the tests is `GameTick` of `WorldVectors.h:5034` line by line: 33 ms, `update_timer`, `update_scripts` if it said so, the waiting damage of effects 12 with `damage(id, amount, kind, .None)`, the attacks that still wait, then the lines. It does not call `World.tick`: the generator never changes the area, so `ar0100` stays the current one after the journey in tick 1100.
+- **T627** sets up `QuietTicks`. A second test runs the same with `World.tick`, which has to give the same lines, as the member is in the current area.
+- **T628** sets up `OrderedTicks` (`WorldVectors.h:5076` to `5165`). The ids of both areas count, so `ar0110` is loaded first.
+- **Areas in T628.** C++ keeps one area (`MAX_MAPS_LOADED`), so it drops the empty `ar0110` at the end of tick 0 and loads it again in tick 1100, from the copy it saved. Dropping is WS-14 here. The test calls `remove_area` after tick 0, and tick 1100 loads the file of the demo. If the saved copy differs from the file (order, ids, scripts that the reload brings back), the test makes that difference itself, with a comment.
+- **The first tick that differs.** Only the first 200 lines are plain, about 13 ticks of T628. The rest are hashes of 100 lines, about 7 ticks. To find a tick, set the limit of the section to `Section::ALL` in a copy of `WorldVectors.h`, run `only.py tick orders`, and keep that output outside of the repository. The test prints the first hash that differs and the ticks that it covers.
+
+**Which known differences the traces reach**
+
+The defects do not come back, and C++ does not change. The test undoes them between two steps, as `step_like_cpp` of `fights_tests.blood` does, so the hashes stay useful. The ticks are those of a run of both engines, whose lines were compared in full.
+
+| Numbers | T627 | T628 | How |
+|---|---|---|---|
+| D910, morale at a half and a quarter | no | yes, tick 252: the first hit kills the prey, and its morale differs from then on | `morale_taken` and `add_morale` after each damage |
+| D921, sound of dying | no | not seen: the prey dies in tick 252 with the same draws and events in both | nothing to undo |
+| D922, attack with a line and a sound | no | not seen: the attack of tick 249 has neither a line nor a sound | nothing to undo |
+| D842, an actor that a door pushes away | no | not seen: the door opens in tick 640, and all places stay equal | nothing to undo |
+| D845, a member in the lists of two areas | no | not seen: from tick 1100 on both engines have each member in one list | nothing to undo |
+| D976, D854 and D846, special spells and rests until healed | no | not seen: the rest of tick 1150 is equal | nothing to undo |
+| D911, D923, D925, D926, D928: damage without hit points, reputation, attacks on the dead, percentages, negative healing | no | no: 60 and 6 hit points, the prey is an enemy, the attack ends with its death, no healing below 0 | |
+| D834, D915 to D920, D924, D927: backstab, invisible, left hand, kits | no | no: one sword, seen, no such class or feat | |
+| D830: marks and paths | no | no: the mode is "immediate" and no order adds a waypoint | |
+| D932, sounds of creatures that stand around | no | no: C++ would have ended | |
+| D844, D847, D878, D899: long times, drinks, charges | no | no | |
+| D960 to D998, projectiles | no | the hit of the sword only. It has no area, no trail and no touch, and no picture is drawn | no tick differs |
+| D999, D1000 | no | no: no pictures; no exit is used, as `MovePCs` is called directly | |
+
+**Left over from stage 12.** Finding 1 (a pause, a dialog or a fade) needs a projectile in flight at that time. The only fade is that of the rest, after the fight. Point 16 (the ninth frame) needs pictures. Findings 2 and 3 and points 15 and 17 need animations made of others, flames, overlays or healing spells. If a tick differs because of one of them after all, the tick and the point come here, and the test stops its comparison there and goes on from the next equal state.
+
+**What the traces showed**
+
+- T627 is equal to the end, also with `World.tick`. No point left over from stage 12 shows.
+- T628 differs from tick 249 on because of one defect of Blood: `combat_details` keeps the old `to_hit.base` after a change of `IE_TOHIT`. C++ takes it from the base stats before each attack (`SetBaseAPRandAB`, `Actor.cpp:6766`, called in `Actor.cpp:7015`), except in IWD2. With that corrected in a copy, all lines are equal. A small test of T680 has it alone.
+- The areas of the demo need only the folders of the demo (`demo_files`). `game_files` has creatures of other games.
+- The demo has no `effects.ids`, so C++ applies the cure of `ResetState` and the five cures of a death without an opcode. `trace_events` adds these.
+- `ar0110` comes back in tick 1100 with the script `CAV0END` of a region. Each of its turns draws one number (`GameScript::Update`), so T628 has the layer `DrawingScripts`. `demo_area` takes the scripts of areas, doors and containers away, as `Isolate` does.
+
+**Not equal without the steps above:** D910. These traces do not reach D921, D922, D842 and D845. The user decided on 2026-12-31 that the C++ engine does not get these fixes, so the tests go on undoing them.
+
+- **T561** adds: an actor that others target, attack and follow is removed, then the area of others, and 30 ticks of `World.tick` run. No id that is gone appears in a queue.
+- **T564** adds 100 ticks of `ar0100` with `Recorded` and with the three layers `Off`. The expected calls are made from this list: for each tick `apply_all` for all actors from the last to the first, then the scripts of the game and of the area, then for each actor from the lowest `y` `clean_up` and the scripts of its slots if its turn has come (`ticks % SCRIPT_INTERVAL == id % SCRIPT_INTERVAL`), then doors, containers and regions. The time of the first call to `update_timer` has no effects.
+- **T593** the counter of the combat calls `update_scripts` instead of `update_modal_state` and `update_game`. Its lines stay.
+- `run_live_frame` of `drawn_maps_tests.blood:562` calls `update_area` and `search_paths`. T586 has to stay green with its committed lines.
+
+**Files for the coders.** Test: `tick_tests.blood`, `services_tests.blood:60` to `110`, `world_tests.blood:100` to `170`, `rest_tests.blood:137` to `175`, `drawn_maps_tests.blood:535` to `575`. The implementation corrects what the traces show, each time in the file of the defect. No new function is expected.
+
+#### Slice 4: checks
+
+**`vector_sections_tests.blood`**, new. It reads files of the repository with `gemrb.testkit.fixture_path` and `std.sys.Fs`, and calls nothing of the world.
+
+- **T626.** The titles are the lines `[...]` of `world.txt`, `world_ticks.txt` and `known_differences_world.txt`. The names are all string literals in `blood/world/*_tests.blood` without this file. A literal with `$name` or `${...}` is a pattern in which this part stands for one or more characters. It counts only if at least two words are left. A title without a name or pattern that fits fails the test with its title.
+  Titles whose name is put together in another way stand in a list `BUILT: [(title, file)]`, and the test checks that the file is there. The list is as short as possible: change the older test if one literal is enough. A title that no test uses gets its test here, or a reason in the report.
+  The test proves itself: a made-up title fails, and so does a real one if its file is left out.
+- **T625.** The list is the table in `blood/AGENTS.md`, from D830 on. Each number is in a title of `known_differences_world.txt`, or in `BLOOD_ONLY: [(number, file of its test, reason)]`, and not in both. Each title has a number of the list, or stands in `WITHOUT_NUMBER` with its number: `rests before the special spells are loaded` (D854, D976), `a group of creatures without anything` (D852).
+  D39 is older than D830 and allowed. For `BLOOD_ONLY` the test looks for the number in the text of the file that is named.
+  At the start of this stage these have no title: D852 to D855, D877 to D881, D883, D891, D892, D909, D927, D928, D931, D932, D934, D962, D968, D974, D976 to D981, D983, D984, D986, D988 to D991, D993 to D998. D994, D989 and D991 have too few tests (findings 5 and 6 of stage 12). They stand in the list, and more tests for them stay the later task.
+- The rows from D830 on that are only in `proposal.md` are copied into `blood/AGENTS.md` by the implementation of this slice. Until then T625 fails for the right reason. Afterwards the change can be archived, and the test still has its list.
+
+**T629** in `tick_tests.blood`, `@tag("slow")` with a limit of 600 s. It is Blood only and has no C++ lines. The setup is that of T628, with the seed 629 and `World.tick`. Before each tick an order comes with a chance of 1 in 12: walk, attack, open or shut a door, take from or put on a pile, change the area, rest, start a projectile of the kinds 0 to 18, `Sparkle`, `start_weather`, pause and go on, select. A picture (`begin_picture`, `draw_list`, `advance_weather`) comes in every second tick. The events are taken in each tick.
+Every 500 ticks the test walks over all ids of the state: queues, party, NPCs, selected ones, targets, projectiles, paths that wait. Each is known or gives `.None`. After 2000 and after 20000 ticks it reads `VmRSS` in `/proc/self/status`. The end is at most a tenth above. The test coder checks first whether `blood test` runs other tests in the same process, and then lets this one run alone.
+Areas do not go before WS-14, so the orders use the two areas of the demo only.
+
+**Files for the coders.** Test: `vector_sections_tests.blood` (new), `tick_tests.blood`. Implementation: `blood/AGENTS.md:80` to `470`, rows only.
+
+#### For all slices
+
+**New header.** `blood/e2e/WorldVectorsTick.h`, included in `WorldVectors.h` behind `WorldVectorsProjectiles.h`, with `TickVectors(file)` that `WorldVectors` calls behind `ProjectileVectors(file)` and before `Joined(file)`, and `KnownTicks(file)` behind `KnownProjectiles(file)`. `world_ticks.txt` gets nothing new. The committed sections do not change: after each compile `git diff` of the text files has only new lines at the end. Sections print all lines (`Section::ALL`). Slices 1 and 2 need one compile each.
+
+**Traps for the generator**
+
+- `core->config.UseAsLibrary` is false in `StartWorld`, but `InitActors` depends on it. Do not change it.
+- `Isolate` takes the scripts away. A script that freezes the game is a waiting action, not a script.
+- `InGame` fills `VisibleBitmap`. The queues need actors that are not visible, so the section clears parts of it. `UpdateFog` runs in `timer.Update` and fills it again.
+- `GenerateQueues`, `SortQueues`, `queue`, `hostilesVisible` and `Interface::GameLoop` may be private: `OPEN`, as the header does for others.
+- `GameLoop` sets `update_scripts` itself. `StartWorld` sets it for sections without the loop.
+- `Autopause` sets the pause of the `GameControl`, which stays for the next case.
+- `DrawWeather` draws to a window. If it fails without one, use what `[sparks in an area]` uses, or end the section before `Draw` and call `Update` alone, and say so here.
+- `GameControl::ChangeMap` moves the viewport and gives the focus to a window that is not there.
+- `spot_beast` needs the feature flag `HAS_BEASTS_INI` and an avatar row with a number. The section sets both itself if the files of the game do not.
+- An exit needs `LeaveArea` in `action.ids`, which the demo has. If D1000 does not show in the run, it is no difference: then its number goes, and the check stays out.
+- Each case with another version needs a process of its own (`InChild`).
+
+**Differences.** D999 to D1003, see `proposal.md`. D999 and D1000 have a section in `known_differences_world.txt`, the others only a Blood test.
+
+**Unsure, ported as in C++, open points for the user**
+
+1. `ForceScriptCheck` says "every 3 ticks", but the queues are made twice in each tick, so it is due after about one and a half.
+2. The message that nobody can leave during a dialog comes in each tick, for everybody on the way to an exit, wherever they are (`Map.cpp:600`).
+3. `ActorSpottedByPlayer` takes the animation id as a row of the avatars, not as an id (`Map.cpp:1661`).
+4. A master area that is loaded during a tick moves the list, so the area that loaded it runs twice in this tick (`Game.cpp:1616`).
+5. Without any member the death window opens in each tick, as `EveryoneDead` asks for members before it asks for the mode, although the comment says "don't check it any more" (`Game.cpp:1661`). The window pauses the game, so a player sees it once.
+6. `ExitSpawn` runs in each tick for an area that stays loaded beside the current one, and `DelMap` skips the area behind one that goes. Both are for WS-14.
+7. The two overrides of a helpless state count in different ways: either one is enough in `Map.cpp:505` and `FXOpcodes.cpp:2454`, `Actor.cpp:840` and `4031` ask for both.
+8. An enemy that comes into view beside another one is marked as noticed without a pause (`Map.cpp:1686`), so it causes none later, until it is out of sight.
+9. `StartRainOrSnow` overwrites the bits of the weather before it asks for `WB_INCREASESTORM` (`Game.cpp:2402` to `2404`), so the near thunder of "already raining" only comes if the caller gives this bit, and no caller does.
+10. Not unsure any more: D1003 (an actor who has left, in `DrawMap`).
+11. Blood only: `update_particles` says "drawn" also if it is too early for a step (D998), so with pictures less than 33 ms apart `WB_INCREASE_STORM` can go one picture earlier than in C++.
+12. For WS-12, plain: the penalty to hit of diseases, in the third edition only (`FXOpcodes.cpp:3214`), and of level drain, in all games (`6229`), is written only to the modified stat, and `ToHitStats::RefreshTotal` (`CombatInfo.cpp:207`) overwrites it before each attack.
+13. For WS-12, unsure: level drain takes away from `IE_TOHIT`, which helps the drained one where a lower value is better.
+14. The comments at `Inventory.cpp:808` and `858` say that `IE_INV_ITEM_UNDROPPABLE` as a flag also drops what cannot be dropped, but the condition then always refuses. Blood has the same condition.
+
+**What is not tested, and why:** the texts of the log; the pixels, the main loop and the options of the window, which are WS-16; the order of more than 16 actors with the same `y`, which C++ does not fix; threads of the path finder, which are not ported.
+
+**What stays a shortcut**
+
+- WS-13: scripts in the ticks, the end of a dialog when the area changes.
+- WS-14: dropping areas, with `exit_spawns`, and the familiars that come along.
+- WS-15: the event of `SetTimedEvent`.
+- WS-16: who calls `tick`, `begin_picture` and `advance_weather`, and the ground icons of piles.
+
+**Rules for wrong versions.** At most 40 for each round of review, chosen from rules that a player notices or that change a draw:
+
+1. The lowest `y` runs first. 2. With the same `y` the first of the area runs first. 3. An area without members runs only if it is a master area with actors. 4. Without members its script does not run, but its actions do. 5. Frozen scripts stop the actors in the same tick. 6. The owner of a stop of the time is forgotten after its end. 7. One who left the area does not run there. 8. One for whom the time stands still does not run, and keeps its effects. 9. A helpless one does not run. 10. Either override lets it run. 11. A keg of IWD2 runs.
+12. Effects are cleaned up for bodies too. 13. A body with `IF_IDLE` is only shown. 14. One outside of its schedule does nothing. 15. A visible one wakes up at once. 16. An invisible one wakes up at a difference of 3. 17. The check counts only for those in their schedule. 18. An enemy pauses once, until it is out of sight. 19. No pause if one was in view before. 20. A dead enemy does not pause. 21. A member who is deleted stays as an NPC.
+22. A trap that is switched off does not work, an exit does. 23. `in_trap` is the index plus 1. 24. The sound comes once for each trap. 25. An exit needs `IF_USEEXIT` and its own id. 26. No exit in a dialog. 27. One who left triggers no trap (D1000). 28. Regions run after containers, and spawns last.
+29. `game.core.ticks` goes up before the areas. 30. `party_attack` is cleared before them. 31. Paths are searched after them. 32. A frozen frame counts the real time and not the time of the game. 33. The current area follows the selected member. 34. Spawns are checked in each picture. 35. Who has a target does not rest.
+36. A chance of 100 always rains, and 0 never. 37. Lightning is rolled only with rain, snow only without. 38. Rain goes on after the hour if the roll says so (D999). 39. There is one roll in an hour. 40. Indoors nothing falls.

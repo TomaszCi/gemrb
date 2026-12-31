@@ -94,6 +94,8 @@ If a check fails, stop and ask the user. The alternative is to start with 15b.
 3. **API for `demo`:** the functions that `demo` and the shared scripts it imports call, until `demo` is playable.
    The first of them open the start window from the unchanged `Start.py`. The loop of WS-16 gets its calls to the
    scripts here: WS-16 itself runs without them.
+   What waits for this step in `gemrb.world`: the layer of the service `GuiRules` (`can_level_up`, `apply_feats`) and the event that a script
+   has timed with `SetTimedEvent` (`Game.cpp:1652` to `1660`, `world/game.blood`).
 4. **API for the other games**, in the order bg1, bg2, iwd, iwd2, pst. The gate needs only bg1. A function that is not ported yet raises
    a Python error with its name, so that gaps are visible.
 

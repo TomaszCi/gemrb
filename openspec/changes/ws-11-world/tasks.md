@@ -50,13 +50,25 @@ The files of each stage are in `design.md`. Which stages may run at the same tim
 - [x] 2.12.10 Stage 12 review, round 2: the corrections of round 1. Only the survivors run again. No `shortcut:` names stage 12 any more, and `blood/AGENTS.md` has the differences D960 to D998. Only high findings are corrected (rule of the user), and there was none.
 - [x] 2.12.11 Stage 12 gate: `blood check`, `blood lint`, `blood test --guard`, `vectors_e2e.py`, one after the other and never beside a build, then `blood/check.sh`.
 - [x] 2.12.12 Stage 12 commit.
-- [ ] 2.13 Stage 13: tick of the game and comparison with C++ per tick (T627 to T629), the ticks of T561 and T564, and `vector_sections_tests` (T625, T626)
-- [ ] 2.14 Replacements, interfaces and differences documented in `blood/AGENTS.md`, plan files corrected
-- [ ] 2.15 `blood/check.sh full` green once
+- [x] 2.13.1 Stage 13, slice 1 area, vectors and tests: the sections `queues of an area`, `who runs in an area`, `regions in a tick`, and D1000 as a known difference. `WorldVectorsTick.h` is new and joined behind `WorldVectorsProjectiles.h`, one compile, `only.py` for them, then the text files. The committed sections do not change. Then the stubs and `tick_tests` (T720 to T722, T625 for D1000), tried against a throwaway version in a copy. They fail for the right reason.
+- [x] 2.13.2 Stage 13, slice 1 area, implementation: `update_area`, the queues and the regions in `tick.blood`. All tests of `blood/world` are green with `--guard` before the next slice starts.
+- [x] 2.13.3 Stage 13, slice 2 game, vectors and tests: the sections `frames of the game`, `actors that rest`, `weather`, and D999 as a known difference, one compile, `only.py` for them, then the text files. The committed sections do not change. Then the stubs and the tests (T723 to T725, T625 for D999, and the changed `compound_animation_tests`, `draw_list_tests` and `particles_tests`), tried against a throwaway version in a copy. They fail for the right reason.
+- [x] 2.13.4 Stage 13, slice 2 game, implementation: `World.tick`, `update_scripts`, `freeze_timer`, `change_map`, `begin_picture` with spawns and rest, and the weather in `rest.blood`. All tests of `blood/world` are green with `--guard` before the next slice starts.
+- [x] 2.13.5 Stage 13, slice 3 traces, tests: T627 and T628 against the committed lines of `world_ticks.txt`, the ticks of T561 and T564, and T593 and `run_live_frame` without their stand-ins. No new section. The table of known differences in `design.md` gets the ticks that were seen.
+- [x] 2.13.6 Stage 13, slice 3 traces, implementation: what the traces show, each in its own file. No comment in `blood/world` waits for stage 13 any more. All tests of `blood/world` are green with `--guard` before the next slice starts.
+- [x] 2.13.7 Stage 13, slice 4 checks, tests: `vector_sections_tests` (T625, T626) and the long run T629 with `@tag("slow")`. T625 fails, as rows are missing in `blood/AGENTS.md`.
+- [x] 2.13.8 Stage 13, slice 4 checks, implementation: the rows from D830 on that are only in `proposal.md` come into `blood/AGENTS.md`, and what T626 and T629 show is corrected.
+- [x] 2.13.9 Stage 13 review, round 1, over all four slices, with at most 40 wrong versions from the list at the end of "Stage 13" in `design.md`. Each survivor gets a test or a reason.
+- [x] 2.13.10 Stage 13 review, round 2: the corrections of round 1. Only the survivors run again.
+- [x] 2.13.11 Stage 13 gate: `blood check`, `blood lint`, `blood test --guard`, `vectors_e2e.py`, one after the other and never beside a build, then `blood/check.sh`.
+- [x] 2.13.12 Stage 13 commit.
+- [x] 2.14 Documents, one task without code: the section "World" of `blood/AGENTS.md` with replacements, interfaces to WS-12 to WS-16 and the differences up to D1000; `migration/blood/ws-11-world.md` (state, open points, "Left over from stage 12" stays); `01-strategy.md` and `ws-12` to `ws-16` where they name what the world has now; `02-test-parity.md` (the row for T627 and T628 moves to the gates that exist, T572 and T629 as measured); `next-stage.md` for WS-12
+- [x] 2.15 `blood/check.sh full` green once
+- [ ] 2.16 Left over from stages 12 and 13, a task for later (decided by the user on 2026-12-30 for stage 12): the points of that name under "Open points" in `migration/blood/ws-11-world.md`
 
 ## 3. Review
 
-- [ ] 3.1 Review without open findings, at most 2 rounds unless a finding is critical
+- [x] 3.1 Review without open findings, at most 2 rounds unless a finding is critical
 
 ## 4. User verification
 

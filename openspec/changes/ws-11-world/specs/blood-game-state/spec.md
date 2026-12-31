@@ -54,3 +54,25 @@ Areas SHALL spawn creatures from their spawn points, from INI files and when a r
 - **GIVEN** spawn points with all methods and schedules, and the spawn files of the vectors
 - **WHEN** a Blood test triggers them with several difficulties, party levels, times and variables
 - **THEN** the creatures, places, scripts and variables, and the number of random draws, are those of C++, and a creature that does not exist is logged and left out
+
+### Requirement: R327 Frames and pictures
+`World.tick` SHALL do for each pass of the main loop what `Interface::GameLoop` does, and `begin_picture` SHALL do for each picture what `Map::DrawMap` changes in the world.
+
+#### Scenario: T723 Frames of the game
+- **GIVEN** a game that runs, is frozen, talks, fades or shakes, with members in two areas
+- **WHEN** a Blood test calls `World.tick` with short and long times between two calls
+- **THEN** the time of the game, the real time, the ticks, the current area, the view, the combat counter and the events are those of C++
+
+#### Scenario: T724 Actors out of sight
+- **GIVEN** actors in view, in the fog, dead, and with something to do, and an area with a file of spawns
+- **WHEN** a Blood test begins a picture
+- **THEN** those that C++ lets rest are idle and can cause a pause again, all others stay as they are, and the creatures of the file appear
+
+### Requirement: R328 Weather
+The weather SHALL follow the chances of the area, and be asked for once in each hour.
+
+#### Scenario: T725 Rain, snow and lightning
+- **GIVEN** areas outdoors and indoors with chances from 0 to 100, and the option for the weather on and off
+- **WHEN** a Blood test advances the weather for each picture
+- **THEN** the bits, the drops, the random draws and the sounds are those of C++
+- **AND** rain that the roll of a new hour confirms goes on until the next hour

@@ -221,3 +221,56 @@ Times of stage 12, 2026-12-30, from the times in the transcripts, in minutes:
 | Commands that only wait, mostly for tests | 24 |
 
 The first build and vector run went on beside the planner, so the second table adds up to 13 minutes more.
+
+2026-12-30 20:14 UTC stage 13: started on TomaszCi/ws-11-stg13 from a7664fc0d, mode auto. Build of the C++ engine and planning start
+2026-12-30 20:28 UTC stage 13: planned (planner done 20:28). Four slices (area, game, traces, checks), new numbers R326 to R328, T720 to T725, D999 and D1000, 2.13 split into 2.13.1 to 2.13.12. The orchestrator checked D999 and D1000 against C++. The C++ engine was built at 20:22
+2026-12-30 20:29 UTC stage 13: the vector tests ran before any change. Slice 1 area: tests start
+2026-12-30 21:27 UTC stage 13: slice 1 area: 10 new tests fail for the right reason, 4590 more lines in world.txt and 8 in known_differences_world.txt, none changed. D1000 shows in the run, D1001 is new. Tried on a throwaway version, which is deleted. blood_vectors was compiled five times. Implementation starts
+2026-12-30 21:41 UTC stage 13: slice 1 area implemented, 1138 of 1139 without --guard, T591 of stage 6 ran into its 30 s limit under load as before the change and passes alone. The run with --guard starts in a copy. Slice 2 game: tests start beside it, without builds
+2026-12-30 21:54 UTC stage 13: slice 1 area: 1139 of 1139 tests of blood/world pass with --guard (12 min 38 s, beside the writing of slice 2). Pushed. Slice 2 may build now
+2026-12-30 22:31 UTC stage 13: slice 2 game: 8 tests fail for the right reason, 1625 more lines in world.txt and 67 in known_differences_world.txt, none changed. D999 shows in the run, D1002 is new (read). The test of T712 hid a mistake of Blood in update_timer (RefreshEffects), its filter is gone. Tried on a throwaway version, which is deleted. blood_vectors was compiled four times. Implementation starts
+2026-12-30 22:41 UTC stage 13: slice 2 game implemented, 1147 of 1147 without --guard, no test was wrong. The run with --guard starts in a copy. Slice 3 traces: tests start beside it, without builds
+2026-12-30 22:54 UTC stage 13: slice 2 game: the run of blood/world with --guard has ended: ok listed=0 picked=1147 executed=1147 passed=1147 failed=0 skipped=0 refused=0. Slice 3 may build now
+2026-12-30 23:18 UTC stage 13: slice 3 traces: T627 is equal to C++ in all ticks. T628 differs from tick 249 on by one defect of Blood (combat_details keeps the old base of the chance to hit), T628 and a small test of T680 fail for it. With it corrected in a copy, which is deleted, all lines are equal. Of the corrected defects only D910 is reached (tick 252). Implementation starts
+2026-12-30 23:25 UTC stage 13: slice 3 traces implemented (combat_details), 1155 of 1155 without --guard. The run with --guard starts in a copy. Slice 4 checks: tests start beside it, without builds
+2026-12-30 23:38 UTC stage 13: slice 3 traces: the run of blood/world with --guard has ended: ok listed=0 picked=1155 executed=1155 passed=1155 failed=0 skipped=0 refused=0. Review round 1 has read slices 1 to 3 beside it (23:25 to 23:31): 7 low findings, its wrong versions wait for slice 4. Slice 4 may build now
+2026-12-31 07:48 UTC stage 13: nothing ran from 23:38 to 07:46 (488 min, not work): a command of the test coder of slice 4 waited for a permission of the user (safety check "dangerousRemoval"), which came at 07:46. The login that had expired showed only after that and cost 2 min. Slice 4 goes on
+2026-12-31 08:17 UTC stage 13: slice 4 checks: T625, T626 and T629 written, 1163 of 1164 tests pass, T625 failed for 103 rows that were only in proposal.md. The orchestrator copied them to blood/AGENTS.md (no code), now it passes. 39 sections of known differences had no test that reads them, now all have. T629 found no defect: 22 MB after 2000 and 20000 frames, 36 s, 82 s with --guard. All vectors run once, the reviewer reads slice 4 beside it
+2026-12-31 08:28 UTC stage 13: the vector run after the last slice (8 min) failed on the order only: the sections of slice 2 stood at the end of world.txt and known_differences_world.txt. They are moved to the place where the generator writes them, no line changes. The wrong versions of round 1 start
+2026-12-31 08:45 UTC stage 13: review round 1: 11 findings, all low, 40 wrong versions, 35 caught, 5 survived (a6, a23, b3, e1, f1), none is equivalent, see review-stage13-1.md. D1003 is new. The orchestrator checked findings 1, 9, 10 and 11 against C++ and corrected the texts (6, 7). Tests for the corrections start
+2026-12-31 09:31 UTC stage 13: tests for the corrections of round 1 are ready: 2 fail for the right reason (finding 1 and D1003), 192 more lines in world.txt, none changed, the five survivors are caught. blood_vectors was compiled two times. The user stops the stage here, the rest is for a later agent, see handover-stage13.md
+2026-12-31 10:44 UTC stage 13: goes on in a new workspace, on the same branch. The C++ engine is built again (7 min, 10:45 to 10:52), beside it the corrections of round 1 are written
+2026-12-31 10:58 UTC stage 13: corrections of round 1 implemented (finding 1, D1003, finding 5), 1169 of 1169 tests of blood/world pass without --guard, no test was wrong. The orchestrator checked them against C++. Documents (2.14) start
+2026-12-31 11:02 UTC stage 13: documents (2.14) written in 4 min. The gate starts, and review round 2 reads beside it
+2026-12-31 11:27 UTC stage 13: the gate `blood/check.sh full` passed in the first run (11:02 to 11:27): 1650 tests with --guard, 9 slow ones without and with it, all vectors, 8 of 8 ctest, host_e2e. Review round 2 read beside it. Its wrong versions start
+2026-12-31 11:36 UTC stage 13: review round 2: 4 findings, all low, none is corrected in code. 15 wrong versions, 14 caught, 1 is equivalent, see review-stage13-2.md. T572 measured: 0.34 ms, C++ 0.17 ms. No .blood file, engine code or vector has changed since the gate. The stage ends
+
+Times of stage 13:
+
+| Phase | From, UTC | To | Minutes | Stage 12 |
+|---|---|---|---|---|
+| Plan, first C++ build and vector run | 12-30 20:14 | 20:30 | 16 | 16 |
+| Four slices, vectors and tests | 20:30 | 12-31 08:17 | 186 (57, 50, 37, 42) | 217 |
+| Four slices, implementation | 21:27 | 23:25 | 31 (14, 10, 7, 0) | 92, and 3 for a helper |
+| All vectors after the last slice, order of the sections | 08:17 | 08:28 | 11 | – |
+| Review, round 1 | 08:28 | 08:45 | 17 | 21 |
+| Corrections of round 1, tests | 08:45 | 09:31 | 46 | 95 |
+| Corrections of round 1, implementation, with 7 of waiting for the C++ build | 10:44 | 10:58 | 14 | 42 |
+| Documents | 10:58 | 11:02 | 4 | – |
+| Gate | 11:02 | 11:27 | 25 (one run) | 65 (two runs and repeated steps) |
+| Review, round 2, wrong versions and T572 | 11:27 | 11:36 | 9 | 17 |
+| End | 11:36 | 11:37 | 1 | – |
+| All | | | 360 | 568 |
+
+Not counted: 490 minutes in the night (waiting for a permission, and the login) and the 73 minutes between the two workspaces.
+The kinds of work are only known for the second part, 10:44 to 11:37, as the transcripts of the first workspace are not in this one:
+
+| Kind of work | Minutes, about |
+|---|---|
+| Blood tests, also in the gate | 18 |
+| Model, scripts and T572 | 12 |
+| Vectors, beside slow tests | 10 |
+| C++ build | 7 |
+| Wrong versions | at most 5 |
+| ctest and host_e2e | 1 |
+2026-12-31 11:42 UTC stage 13: the user decided that defects are fixed only in Blood, not in the C++ engine, and asked for the merge into blood-migration

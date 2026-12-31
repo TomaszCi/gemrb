@@ -37,6 +37,7 @@ const AF_DEADMAGIC: u32 = 4
 
 // kinds of areas
 const AT_FOREST: u16 = 0x10
+const AT_WEATHER: u16 = 4
 const AT_DUNGEON: u16 = 0x20
 const AT_CAN_REST_INDOORS: u16 = 0x80
 
@@ -49,6 +50,7 @@ const ENCOUNTER_RADIUS: gemrb.geom.Size = gemrb.geom.Size { w: 20, h: 20 }
 // WB_*
 const WB_RAIN: u16 = 1
 const WB_SNOW: u16 = 2
+const WB_RARE_LIGHTNING: u16 = 0x40
 const WB_LIGHTNING: u16 = 0xc0
 const WB_INCREASE_STORM: u16 = 0x100
 const WB_HAS_WEATHER: u16 = 0x200
@@ -235,6 +237,38 @@ priv fn World.let_fall(mut world: World, kind: u8, path: u8) {
     // SP_SPAWN_SOME and P_GROW
     world.game.weather.spawn = 2
     world.game.weather.phase = 0
+}
+
+/// DrawWeather without the picture, once for each one. `now` is in ms.
+pub fn World.advance_weather(mut world: World, now: u64) {
+    let .Some(area) = world.game.current else { return }
+    let has_weather = if world.area(area) is .Some(map) { map.has_weather(world) } else { false }
+    if !has_weather { return }
+    let view = world.control.viewport
+    world.game.weather.area = gemrb.geom.Region.new(0, 0, view.w, view.h)
+    // nothing can fall in a box without a size
+    if world.control.dialog_flags & DF_FREEZE_SCRIPTS != 0 || view.w <= 0 || view.h <= 0 { return }
+    if world.game.weather_bits & (WB_RAIN | WB_SNOW) == 0 && world.game.weather.phase == P_GROW { world.game.weather.phase = P_FADE }
+    let sparks = std.mem.replace(mut world.game.weather, Particles {})
+    if world.update_particles(mut sparks, now) { world.game.weather_bits &= ~WB_INCREASE_STORM }
+    world.game.weather = move sparks
+    if world.game.weather_bits & WB_HAS_WEATHER != 0 { return }
+    world.start_weather(true, world.roll_weather(area))
+    // also if what falls goes on, so nobody asks again in this hour (D999)
+    world.game.weather_bits |= WB_HAS_WEATHER
+}
+
+/// HasWeather
+fn Area.has_weather(area: Area, world: World) -> bool {
+    area.kind & (AT_WEATHER | AT_OUTDOOR) == AT_WEATHER | AT_OUTDOOR && (world.control.options.get_cloned("Weather") ?? 1) != 0
+}
+
+/// GetWeather: lightning comes only with rain, and snow only without.
+priv fn World.roll_weather(mut world: World, area: AreaId) -> u16 {
+    let .Some(map) = world.area(area) else { return 0 }
+    let (rain, lightning, snow) = (map.rain.to_i32(), map.lightning.to_i32(), map.snow.to_i32())
+    if rain >= world.draw(1, 100) { return if lightning >= world.draw(1, 100) { WB_RAIN | WB_RARE_LIGHTNING } else { WB_RAIN } }
+    if snow >= world.draw(1, 100) { WB_SNOW } else { 0 }
 }
 
 // may the party rest?

@@ -64,8 +64,15 @@ grow until WS-11 is merged, and gives each item a requirement or a reason why it
   of the workstream it gives nothing.
 - From WS-11 ("Interfaces to later workstreams" in [design.md](../../openspec/changes/ws-11-world/design.md)): take the list `World.events` each tick
   (messages, sounds, songs, windows, pauses, fades, the viewport, movies), set `World.control`, and draw the draw
-  lists (`Area.draw_list`, `Actor.draw_parts`, the parts of projectiles, compound animations and particles),
-  with stencils, the global tint and the weather.
+  list of an area (`World.draw_list`) with the parts of its objects (`draw_actor`, `draw_projectile`, `draw_compound`, `draw_particles`,
+  `draw_head_texts`), with stencils, the global tint and the weather.
+- The loop: one `World.tick(now)` for each pass, also in a pause. Then for the current area `update_drawing` of the actors, one
+  `begin_picture`, the draw list with its parts, and one `advance_weather` ("World" in [blood/AGENTS.md](../../blood/AGENTS.md)).
+- The rain and snow are in `game.weather`, which `advance_weather` moves. `draw_particles` takes only the sparks of an area, so the parts of the weather
+  need a function here.
+- The start of a game calls `change_map` with `forced`, see [WS-14](ws-14-savegame.md#inherited-obligations).
+- The C++ engine keeps its defects (decided by the user on 2026-12-31). The live comparison has to undo D910, D921, D922, D842 and D845 or stop at the first of them, see [Known differences](02-test-parity.md#known-differences).
+- A projectile jumps ahead after a pause, a dialog or a fade (finding 1 under "Left over from stage 12" there). The loop is where a player sees it.
 - From WS-07 ([ws-07-audio.md](ws-07-audio.md), "Audio" in [blood/AGENTS.md](../../blood/AGENTS.md)): start the tasks of music and ambients, choose
   the device, give the listener, the hours and what is visible, call `update_occlusion` for each frame, and write
   a layer of `Resources` that a task can use, as `run_ambients` cannot run with `gemrb.res.Live`.
@@ -74,6 +81,7 @@ grow until WS-11 is merged, and gives each item a requirement or a reason why it
   `SaveAsOriginal` (`world/party.blood`), texts in the middle of the screen for games with `ONSCREEN_TEXT`
   (`world/journal.blood`, `world/inventory.blood`), texts over heads (`world/stance.blood`, `world/stats.blood`),
   the listener and whether a sound still plays (`world/modal.blood`), and two caches to measure
-  (`world/stats.blood`).
+  (`world/stats.blood`). Also the ground icons of piles (`world/draw_list.blood`) and the height of the message window for the
+  lower limit of the view (`world/timer.blood`).
 - `Bitmap.*` and the functions of `Core.cpp` are named in no workstream file, and need nothing: the fog of WS-09
   and WS-11 replaced the first, and the second are in `gemrb.world`.

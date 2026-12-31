@@ -102,10 +102,10 @@ line that a run of the C++ code wrote, if C++ can run it without undefined behav
 correct result. It is also a draft of a report for upstream (see [Upstream](01-strategy.md#upstream)).
 
 A fixed rule that a fight or a script reaches changes the state and the order of the random draws, so from its
-first use on a trace of a whole game differs from C++ in every line. For such a defect the reference gets the
-same fix: a commit of its own in the C++ code, which the user approves, with its vectors regenerated. Then both
-engines agree again. A defect that no trace reaches, such as a crash on a damaged file, needs no change
-in C++.
+first use on a trace of a whole game differs from C++ in every line. The C++ engine does not get the same fix: the
+user decided on 2026-12-31 that defects are fixed only in Blood. The test undoes the difference between two steps of
+the trace, as T628 does for D910, and names its D number. A trace that runs on without this step is compared only up
+to the first such difference.
 
 Tasks, after stage 12 of WS-11 is merged (they change files outside of this folder):
 
@@ -114,7 +114,7 @@ Tasks, after stage 12 of WS-11 is merged (they change files outside of this fold
 2. Search for defects that were copied, and fix them, tests first: `git grep -n 'defect of C++' -- blood`, the
    decisions in the proposals that keep an odd behavior of C++, and the short rest in
    [WS-11](ws-11-world.md#open-points).
-3. Before the first trace with effects (WS-12), fix the reachable ones in the C++ code as well.
+3. Before the first trace with effects (WS-12), list the reachable ones with the step that undoes each in a test.
 
 ## Reference build
 
@@ -153,7 +153,8 @@ first run of each benchmark may show that a target has to change. That is a deci
 
 | What | Target or test | Where |
 |---|---|---|
-| a search of the path finder, memory over 20000 ticks | T572, T629 | WS-11 |
+| a search of the path finder across `ar0100` | the benchmark of T572 (`bench_world_T572`), compared with C++. No target was set | WS-11, measured: 0.34 ms, C++ 0.17 ms |
+| memory of the world over 20000 ticks with orders by chance | T629: at the end at most a tenth above that after 2000 ticks | WS-11, measured: 22 MB after both, in 36 s (82 s with `--guard`) |
 | a movie of 640×480 | see [WS-08](ws-08-movies.md) | WS-08, measured |
 | one frame of an area | see [WS-16](ws-16-interface-core.md#performance-and-memory) | before WS-12, with the code of WS-09 |
 | one tick of the game, memory of the process | see [WS-16](ws-16-interface-core.md#performance-and-memory) | WS-16 |
@@ -176,6 +177,7 @@ time, see [Order of work](README.md#order-of-work-on-one-machine).
 | no bridge to C++ (`git grep`), `blood check`, `blood lint`, `blood/ie/generate.py --check` | both modes | before every feature branch push |
 | `blood test --guard` without the tag `slow`, then the `slow` tests without the guard | both modes | before every feature branch push |
 | `slow` tests with `--guard` | `full` | before every feature branch push |
+| ticks of the demo areas with direct orders against the lines of C++ in `world_ticks.txt` (T627, T628), as a part of `blood test`. Without effects and scripts, and T628 undoes D910 | both modes | before every feature branch push |
 | C++ build with `GEMRB_TRACE=ON`, and `blood_vectors` | `full` | before every feature branch push, until WS-17 deletes C++ |
 | committed vectors equal those of the C++ build (`vectors_e2e.py`) | `full` | the same |
 | C++ GoogleTest and the trace tests of the C++ engine (`ctest` under `xvfb-run`) | `full` | the same |
@@ -187,7 +189,6 @@ from the merge of that workstream on:
 
 | Gate | Added by | Needs |
 |---|---|---|
-| ticks of the demo areas with direct orders, both engines (T627, T628) | WS-11, stage 13 | – |
 | ticks of the demo areas with effects, then with scripts, both engines | WS-12, WS-13 | – |
 | tests with the tag `game`: files and ticks of BG1 and BG2, both engines | WS-12 and each later one | game files, see [README.md](README.md#game-data-on-the-machine). Run before the user is notified |
 | save-game round trip with `iediff` (`Test_SaveGame`) | WS-14 | the files of BG1. Without them C++ skips the test today |

@@ -14,12 +14,13 @@ The committed vectors of the world SHALL come from the C++ code, and Blood SHALL
 - **THEN** both runs give the same files
 
 #### Scenario: T625 Known differences
-- **GIVEN** the list of differences from D830 on in `proposal.md`
-- **WHEN** a Blood test reads `known_differences_world.txt`
-- **THEN** every difference of the list has a line with the result of C++, Blood has the other result, and the file has no line without a number of the list
+- **GIVEN** the list of differences from D830 on in `blood/AGENTS.md`
+- **WHEN** a Blood test reads the sections of `known_differences_world.txt`
+- **THEN** every difference of the list has a section with the result of C++, or is named in the test with the reason why it has none and the file of its own test, and a Blood test shows the other result
+- **AND** no section is without a number of the list, or it is named in the test with the number that it belongs to
 
 #### Scenario: T626 Every section is used
-- **GIVEN** the sections of `world.txt` and `world_ticks.txt`
+- **GIVEN** the sections of `world.txt`, `world_ticks.txt` and `known_differences_world.txt`
 - **WHEN** the Blood tests run
 - **THEN** each section is compared by at least one test, and a section without a test fails
 
@@ -35,6 +36,7 @@ The committed vectors of the world SHALL come from the C++ code, and Blood SHALL
 - **GIVEN** the same, with three members of the party
 - **WHEN** both get the same orders at given ticks: walk through the crowd, open a door, attack until a rabbit dies, pick up an item, change the area, rest
 - **THEN** the lines are equal in every tick, and the first one that differs is named with its tick
+- **AND** where a corrected defect of C++ changes a tick, the test undoes the correction between two steps and names its number, and neither engine gets the defect back
 
 #### Scenario: T629 Long run
 - **GIVEN** the same game with random orders from a seed

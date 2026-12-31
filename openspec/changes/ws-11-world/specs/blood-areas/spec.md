@@ -52,3 +52,22 @@ An area SHALL give the objects to draw in the order of C++, without drawing.
 - **GIVEN** the demo area with actors, piles, animations, projectiles and sparks at the same and at neighbouring heights
 - **WHEN** a Blood test asks for the list to draw in a viewport
 - **THEN** the kinds and ids are in the order in which `Map::DrawMap` takes them, and each has the walls that cover it
+
+### Requirement: R326 Tick of an area
+An area SHALL run its actors, doors, containers, regions and spawns once in each tick, in the order of `Map::UpdateScripts`.
+
+#### Scenario: T720 Who is in the queues
+- **GIVEN** actors with random flags, stances, schedules, places in the fog and allegiances
+- **WHEN** a Blood test makes the queues of the area several times
+- **THEN** the actors that run and those that are only shown, their order, who wakes up, who is removed after its death, the pause for an enemy in view and the known beasts are those of C++
+
+#### Scenario: T721 Who runs
+- **GIVEN** areas with and without members of the party, a stop of the time, helpless actors, and scripts that are frozen before or during the tick
+- **WHEN** a Blood test runs ticks of the area
+- **THEN** the ticks, places and flags of the area, its actors, doors, containers and regions are those of C++
+
+#### Scenario: T722 Traps and exits in the tick
+- **GIVEN** traps, triggers, exits and a portal, switched on and off, and actors who stand in them, walk to them or talk
+- **WHEN** a Blood test runs ticks of the area
+- **THEN** who sets off a trap, who leaves, the sounds, triggers and messages are those of C++
+- **AND** an actor that has left the area in this tick sets off no trap there

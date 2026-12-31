@@ -5,6 +5,17 @@
 Largest workstream after scripts. Starts with the data model that all later
 work uses.
 
+## State
+
+On 2026-12-31: all 13 stages are done, both reviews of stage 13 have ended and the full gate has passed. The verification by the user
+is still open (`tasks.md` of the change). How to use the
+world, what it needs from others and its differences from C++ are in "World" of [blood/AGENTS.md](../../blood/AGENTS.md).
+
+- **Equal to C++:** 600 ticks each of `ar0100` and `ar0110` (T627), and 1250 ticks with direct orders (T628), both without
+  effects and scripts. In T628 the test undoes D910 from tick 252 on.
+- **Long run:** T629 has 20000 ticks with orders by chance: 22 MB after 2000 and after 20000, in 36 s, or 82 s with `--guard`.
+- **Search of a path** across `ar0100` (`bench_world_T572`): 0.34 ms, in C++ 0.17 ms. The search is the same and gives the same nodes. No target was set.
+
 ## Scope
 
 | Group | Source | Lines |
@@ -59,3 +70,29 @@ here, headless, null audio). Then differential traces on demo areas.
     the ninth frame is skipped, and a healing spell that fails counts as healing on a rest.
   - Findings 5 and 6: tests for D994, D989 and D991, where 11 wrong versions survived. Before WS-12, as D994 changes the
     random draws.
+- **Left over from stage 13.** Three missing tests, all low, from [review-stage13-2.md](../../.e2e-first/ws-11-world/review-stage13-2.md). No wrong version that was tried survives because of them.
+  - Finding 1: T629 runs with `Paths.mode` `.Immediate`, so its check of waiting paths only sees empty lists. It needs `.Queued`, with requests open when the check runs.
+  - Finding 2: no case has a backoff that ends in the turn in which the actor leaves the area (`a%backoff=1` beside `a%backoff=3` in `Leavers` of `WorldVectorsTick.h`).
+  - Finding 3: the filter for songs in `tick_tests.blood` may accept a wrong kind of song in `ar0110`, which has no songs.
+- **Defects of C++ stay in C++** (decided by the user on 2026-12-31): they are fixed only in Blood. The trace of T628 reaches D910 in tick 252 (the morale after a
+  hit), and the test undoes it. D921, D922, D842 and D845 are not reached by these traces, but other fights and journeys can reach them, see
+  [Known differences](02-test-parity.md#known-differences).
+- **Unsure points of stage 13, for the user.** Ported as in C++. The numbers are those of "Unsure" at the end of "Stage 13" in [design.md](../../openspec/changes/ws-11-world/design.md).
+  - 1: an actor whom nobody sees runs "every 3 ticks", but it is every one or two, as the queues are made twice in a tick (`Actor.cpp:8417`). The review found no effect to see.
+  - 2: "nobody can leave during a dialog" comes in each tick for everybody on the way to an exit, wherever they are (`Map.cpp:600`).
+  - 3: the bestiary of PST takes the animation id as a row of the avatars (`Map.cpp:1661`). With the files of PST the two are equal, except for three rows.
+  - 4: an area that loads a master area during a tick runs twice in it (`Game.cpp:1616`).
+  - 5: without any member the death window opens in each tick (`Game.cpp:1661`).
+  - 6: `ExitSpawn` runs in each tick for an area that stays loaded beside the current one, and `DelMap` skips the area behind one that goes. For WS-14.
+  - 7: the two overrides of a helpless state count in different ways: one is enough in `Map.cpp:505`, both are needed in `Actor.cpp:840`.
+  - 8: an enemy that comes into view beside another one causes no pause, also not later (`Map.cpp:1686`).
+  - 9: the near thunder never comes, as nothing in C++ sets `WB_INCREASESTORM` (`Game.cpp:2405`).
+  - 11, Blood only: with pictures less than 33 ms apart, `WB_INCREASE_STORM` can go one picture early. Nothing sets it, see 9.
+  - 12 and 13, for WS-12: the chance to hit of diseases and of level drain, see [WS-12](ws-12-effects.md#inherited-obligations).
+  - 14: the comments at `Inventory.cpp:808` and `858` say that a flag also drops what cannot be dropped, but the condition always refuses then.
+- **Two possible crashes of C++.** Read, not run, and no known case reaches them. They have no D number. Blood handles both, and C++ stays as it is.
+  - `PathFinderScheduler.cpp:621` uses the map of a request without a check. It is null if an actor without an area gets a new destination, for example
+    when a script takes him out of the area in his own turn and his backoff ends in the same turn (`Map.cpp:535`). Only with queued
+    searches: the immediate mode asks for the map first (line 92). In Blood nobody without an area asks for a path.
+  - `Actor.cpp:7907` calls `area->ClearTrap` without a check when `InTrap` is set, so it fails for an actor in a trap whom his script has taken out of the
+    area just before. In Blood he is free of the trap then.

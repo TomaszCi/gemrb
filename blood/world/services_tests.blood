@@ -72,7 +72,6 @@ priv fn call_all(mut world: World, actor: ActorId) -> Vec<bool> needs { Effects,
     answers
 }
 
-// The calls of 100 ticks of the demo area follow in stage 13, which has the ticks.
 test "T564 services that are off" {
     provide { Effects.Off, Scripts.Off, GuiRules.Off } {
         let world = World.new(Rules.new(), 564)
@@ -100,4 +99,79 @@ test "T564 services that record" {
         let .Some(found) = world.actor(actor) else { fail NotFound {} }
         assert found.modified[0] == 1 && world.take_events() == [.Refresh(23)]
     }
+}
+
+/// ar0100 with a member of the party, all in sight. Everything has a script, and the member is busy with an action that never ends.
+priv fn busy_area() -> (World, AreaId, ActorId) needs { Creatures, GuiRules, Effects, Scripts, std.Log, gemrb.res.Resources } fails { AreaError, NotFound } {
+    let world = saved_world(564)
+    let area = explored_area(mut world, "ar0100")?
+    let member = add_member(mut world, area, at(600, 900))?
+    world.control.viewport = gemrb.geom.Region.new(0, 0, 1600, 1152)
+    let script = resource("SCRIPT")
+    world.game.core.scripts[0] = script
+    world.areas[0].core.scripts[0] = script
+    for door in mut world.areas[0].doors { door.core.scripts[0] = script }
+    for box in mut world.areas[0].containers { box.core.scripts[0] = script }
+    for part in mut world.areas[0].regions { part.core.scripts[0] = script }
+    for id in world.areas[0].actors.clone() {
+        let _ = world.modify_actor(id) { mut a =>
+            a.core.scripts[0] = script
+            a.core.flags |= IF_ACTIVE
+        }
+    }
+    world.add_action(.Actor(member), Action { id: 23 })
+    let _ = world.take_events()
+    (world, area, member)
+}
+
+/// Runs its script in this tick.
+priv fn is_turn(id: u32, tick: u32) -> bool { id % SCRIPT_INTERVAL == tick % SCRIPT_INTERVAL }
+
+// Read from GlobalTimer.cpp:122 to 190, Game.cpp:1602, Map.cpp:424 to 627, Scriptable.cpp (Update) and Actor.cpp (UpdateModalState), not run: C++ records no calls.
+test "T564 the calls of 100 ticks" {
+    provide { std.sys.Host, std.Log.Null } { provide { gemrb.res.Live(demo_files()?) } {
+        let end = provide { Recorded, Creatures.Files } {
+            let (world, area, member) = busy_area()?
+            let _ = Calls.taken()
+            let map = world.area(area).get()?
+            let backwards = map.actors.clone()
+            backwards.reverse()
+            // nobody walks, so the order stays
+            let by_row = [(world.actor(id).get()?.core.position.y, id) for id in map.actors]
+            by_row.sort_by_key { entry => entry.0 }
+            let things: Vec<ScriptableRef> = [.Door(DoorId { area, id: door.core.id }) for door in map.doors]
+            for box in map.containers { things.push(.Container(ContainerId { area, id: box.core.id })) }
+            for part in map.regions { if part.flags & TRAP_DEACTIVATED == 0 || part.kind == .Travel { things.push(.Region(RegionId { area, id: part.core.id })) } }
+            assert backwards.len() == 4 && things.len() > 5
+            for tick in 1u32..=100 {
+                assert world.tick(CLOCK_START + tick.to_u64() * 66)
+                let want: Vec<str> = []
+                // the first call only starts the clock
+                if tick > 1 { for id in backwards { want.push("apply_all ${id.id} true") } }
+                if is_turn(world.game.core.id, tick) { want.push("run ${ScriptableRef.Game} 0 false") }
+                // the script of an area also runs in its first tick
+                if is_turn(area.id, tick) || tick == 1 { want.push("run ${ScriptableRef.Area(area)} 0 false") }
+                for (_, id) in by_row {
+                    let who = ScriptableRef.Actor(id)
+                    want.push("clean_up ${id.id}")
+                    if is_turn(id.id, tick) { want.push("run $who 0 false") }
+                    if id != member { continue }
+                    want.push("execute $who 23")
+                    // the party looks for traps in each second
+                    if world.game.time % world.rules.time.attack_round_size % 15 == 0 { want.push("apply_spell detect ${id.id} $who 0") }
+                }
+                for who in things { if is_turn(world.core(who).get()?.id, tick) { want.push("run $who 0 false") } }
+                let got = Calls.taken()
+                if got != want { std.test.fail_msg("tick $tick:\n  got    ${std.text.join(got, ", ")}\n  wanted ${std.text.join(want, ", ")}") }
+            }
+            (world.game.time, world.game.core.ticks, [place_of(world, id) for id in backwards])
+        }
+        provide { Effects.Off, Scripts.Off, GuiRules.Off, Creatures.Files } {
+            let (world, area, _) = busy_area()?
+            for tick in 1u64..=100 { assert world.tick(CLOCK_START + tick * 66) }
+            let backwards = world.area(area).get()?.actors.clone()
+            backwards.reverse()
+            assert (world.game.time, world.game.core.ticks, [place_of(world, id) for id in backwards]) == end
+        }
+    } }
 }
