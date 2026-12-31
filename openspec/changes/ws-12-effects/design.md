@@ -572,16 +572,19 @@ Implementation: the same C++ lines; `modal.blood` 100 to 112 and 378 to 445; `st
 
 | Section | Seed | Inputs and what a line has | Scenario |
 |---|---|---|---|
-| `opcodes of states in {bg2,bg2ee,how,iwd2,pst}` | 7501 | berserk 0 to 2 for a member and a stranger with a bow, invisibility 0 to 3, silence, blindness (0 and 1 in PST), feeblemind, deafness, blur, infravision, nondetection; the target dead, with blood rage, with each of the seven eyes, or with the state already | T755 |
-| `opcodes of charms in {bg2,iwd2}` | 7511 | the kinds 0 to 6 and 1000 to 1005, member or not, caster friend, enemy, door or nobody, a general that fits or not, up to three charms whose ends are apart, with blood rage and protection from evil | T756 |
+| `opcodes of states in {bg2,bg2ee,how,iwd2,pst}` | 7501 | berserk 0 to 2 for a member and a stranger with a bow, invisibility 0 to 3, silence, blindness (0 and 1 in PST), feeblemind, deafness, blur, infravision, nondetection; the target dead or with the state already | T755 |
+| `what keeps somebody from a state in {bg2,how,iwd2}` | 7502 | each state of this slice and the stun, on a target that is dead, in a cutscene, with one of four spell states, or with one of the seven eyes | T755, T753 |
+| `opcodes of charms in {bg2,iwd2}` | 7511 | the kinds 0 to 6 and 1000 to 1006, member or not, caster friend, enemy, door or nobody, a general that fits or not, up to three charms whose ends are apart, with blood rage and protection from evil | T756 |
 | `opcodes of haste and slowness in {bg2,iwd2}` | 7521 | up to three effects of both opcodes with the kinds 0 to 3, free action, aegis, a base state of either | T757 |
 | `opcodes of sleep and panic in {bg2,how,iwd2}` | 7531 | races, is_variable, the kinds 0 and 1; panic with and without a caster, at a tick that begins a round and at others, with an action of its own running: actions, sounds, selection | T758 |
 | `opcodes that cure states in {bg2,iwd2,pst}` | 7541 | each cure of this slice and that of the stun, on somebody with the base state, with effects of it, with its icon, and with those of two others; invisibility with nondetection and with a state override; frozen with 0 and 5 hit points; petrified in IWD2 as a stranger who can join | T759 |
-| known: `a charm behind one that ends (D1036)` | 7512 | two charms, the first ends in the second refresh | T756 |
-| known: `states that last for good in BG2 and BG2 EE (D1029, D1035, D1037, D1038)` | 7522 | invisibility, blindness, haste and slowness with the timing 1, 4 refreshes, then their cure | T755, T757 |
-| known: `the length of a blindness in BG2 EE (D1024)` | 7502 | 1d2 to 3d6, 3 refreshes: end and draws | T755 |
-| known: `a second blur in PST (D1034)` | 7503 | blur of two spells with another effect each, 3 refreshes | T755 |
-| known: `standing up after a sleep in {bg2,pst} (D1040)` | 7532 | a sleep of 1, 5 and 20 rounds and one for good: the effect that stands up and its time | T758 |
+| `somebody petrified who can join in iwd2` | 7542 | a member, a stranger who cannot join and one who can: slot in the party, members and scripts | T759 |
+| known: `a charm behind one that ends (D1036)` | none | two charms, the first ends in the second refresh | T756 |
+| known: `states that last for good in {bg2,bg2ee} (D1029, D1035, D1037, D1038)` | 7522 | invisibility, blindness, haste and slowness with the timings 9 and 1, 4 refreshes, then their cure | T755, T757 |
+| known: `the length of a blindness in BG2 EE (D1024)` | 7503 | 1d2 to 3d6, 3 refreshes: end and draws | T755 |
+| known: `a second blur in PST (D1034)` | none | blur of two spells with another effect each, 3 refreshes | T755 |
+| known: `standing up after a sleep in {bg2,pst} (D1040)` | none | a sleep of 1, 5 and 20 rounds and one for good: the effect that stands up and its time | T758 |
+| known: `the most hit points of somebody below 0 (D1155)` | none | hit points -5, 0 and 5 with all kinds and the timings 9 and 1 | T753 |
 
 #### Slice 3: harm
 

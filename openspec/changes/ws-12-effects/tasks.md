@@ -27,7 +27,7 @@ Stages 1 and 2 are split. The planner of each later stage adds its slices to `de
 - [x] 2.2.1b The new timing, implementation: `is_over` in `queue.blood` and `effects.blood`, the handler of State:Stun
 - [x] 2.2.1c Stage 2, slice 1 stats, the others, vectors and tests: T750 to T754, T772 and T773, with D1021, D1022, D1029, D1031, D1034, D1039 and D1042
 - [x] 2.2.2 Stage 2, slice 1 stats, the others, implementation: `fx/stats.blood`, the setters in `stats.blood`, `set_modal` with `Effects.undo_spell`, and `kit != 0 &&` in `learning.blood`
-- [ ] 2.2.3 Stage 2, slice 2 states, vectors and tests: T755 to T759 and T774 with D1024, D1029 and D1034 to D1038 and D1040
+- [x] 2.2.3 Stage 2, slice 2 states, vectors and tests: T755 to T759 and T774 with D1024, D1029 and D1034 to D1038 and D1040
 - [ ] 2.2.4 Stage 2, slice 2 states, implementation: `fx/states.blood`, `fx/cures.blood`, `World.set_script`, and who joins the party during a loop in `queue.blood`
 - [ ] 2.2.5 Stage 2, slice 3 harm, vectors and tests: T760 to T765 with D1020, D1023, D1025 to D1029 and D1153
 - [ ] 2.2.6 Stage 2, slice 3 harm, implementation: `fx/harm.blood` and the cures of poison and disease

@@ -13,7 +13,7 @@ from pathlib import Path
 
 HERE = Path(__file__).parent
 
-CONSTITUTION, FATIGUE, MARK = 10, 93, 100
+CHARISMA, CONSTITUTION, FATIGUE, MARK = 6, 10, 93, 100
 # kinds of targets
 SELF, PRESET, PARTY = 1, 2, 3
 # timings
@@ -78,6 +78,9 @@ def main():
             spell(f"eundo{3 * kind + i}.spl", [(1, 0, effects), (5, 0, [effect(FATIGUE, 7, timing=PERMANENT)])])
     # a permanent change that can be resisted and saved against
     spell("eundo6.spl", [(1, 0, [effect(FATIGUE, 3, timing=PERMANENT, resistance=RESISTED, save=1)])])
+
+    # a charm of a mage in PST that lasts for good
+    spell("echarm.spl", [(1, 0, [effect(CHARISMA, 2, timing=PERMANENT)])])
 
     item("ering.itm", "wring.itm", [
         effect(FATIGUE, 1, SELF, WORN), effect(FATIGUE, 2, timing=WORN), effect(MARK, 1, timing=WORN), effect(FATIGUE, 4),

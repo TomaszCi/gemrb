@@ -131,9 +131,9 @@ struct OpcodePeople {
 };
 
 // EffectWorld with a member of the party (human, fighter 7, hit points 40 of 60), an enemy (mage 10) at 40 pixels and somebody neutral. Handlers cast, copy and take things off for real.
-static OpcodePeople OpcodeWorld(const std::string& game)
+static OpcodePeople OpcodeWorld(const std::string& game, const Files& files = {})
 {
-	Map* map = EffectWorld(game, 1);
+	Map* map = EffectWorld(game, 1, files);
 	const OpcodePeople people { AddMember(map, Point(600, 900)), AddCreature(map, "protagon", Point(640, 900)), AddCreature(map, "protagon", Point(600, 940)) };
 	const bool third = game == "iwd2";
 	for (Actor* one : { people.who, people.other }) {
@@ -171,7 +171,7 @@ static std::unique_ptr<Effect> OpcodeEffect(int opcode, ieDword first, ieDword s
 }
 
 // AddEffect by somebody
-static std::string AddedBy(Actor* owner, Actor* who, std::unique_ptr<Effect> fx)
+static std::string AddedBy(Scriptable* owner, Actor* who, std::unique_ptr<Effect> fx)
 {
 	EffectQueue queue;
 	queue.SetOwner(owner);
@@ -268,14 +268,16 @@ static void InList(Actor* who, int opcode, ieDword first, ieDword second, int is
 	who->fxqueue.AddEffect(std::move(fx));
 }
 
-// "number added results OpcodeFacts", then "number ticks OpcodeFacts" for refreshes 0, 7, 60 and 61 ticks later
-static void OpcodeSteps(Section& s, int n, const std::string& results, const SavedPerson& before)
+// "number added results OpcodeFacts", then "number ticks OpcodeFacts" for refreshes 0, 7, 60 and 61 ticks later. "more" comes behind each, and with "cleans" there is a clean up behind each refresh.
+static void OpcodeSteps(Section& s, int n, const std::string& results, const SavedPerson& before, std::string (*more)(const Actor*) = nullptr, bool cleans = false)
 {
-	s.Line("{} added {} {}", n, results, OpcodeFacts(before));
+	const auto facts = [&] { return OpcodeFacts(before) + (more ? more(before.who) : ""); };
+	s.Line("{} added {} {}", n, results, facts());
 	for (const int ticks : { 0, 7, 60, 61 }) {
 		core->GetGame()->GameTime = EFFECT_TIME + ticks;
 		before.who->RefreshEffects();
-		s.Line("{} {} {}", n, ticks, OpcodeFacts(before));
+		s.Line("{} {} {}", n, ticks, facts());
+		if (cleans) before.who->fxqueue.Cleanup();
 	}
 }
 
@@ -517,6 +519,370 @@ static void ListedOpcodes(VectorFile& file, const std::string& game)
 	}
 }
 
+// ---- slice 2: states (T755 to T759) ----
+
+static int StaysInList(Scriptable*, Actor*, Effect*) { return FX_APPLIED; }
+
+static const std::vector<const char*> eyeOpcodes { "EyeOfTheMind", "EyeOfTheSword", "EyeOfTheMage", "EyeOfVenom", "EyeOfTheSpirit", "EyeOfFortitude", "EyeOfStone" };
+
+// OpcodeWorld where the opcodes that these handlers only add or take away do nothing themselves and stay in the list: their handlers belong to later slices and stages. With files that the repository does not have for the games, as
+// C++ ends without them: the actions of a panic (tests/resources/state/orders), and for BG2 EE the numbers of the classes (tests/resources/effects/ee).
+static OpcodePeople StateWorld(const std::string& game)
+{
+	Files files;
+	const std::string folder = game == "bg2ee" ? "gemrb/tests/resources/effects/ee" : "gemrb/tests/resources/state/orders";
+	for (const char* end : { ".ids", ".2da" }) {
+		for (const auto& path : FilesIn(folder, end)) files[path.substr(path.rfind('/') + 1)] = ReadAll(RepoPath(path));
+	}
+	const OpcodePeople people = OpcodeWorld(game, files);
+	std::vector<const char*> names { "Icon:Display", "AnimationStateChange", "State:HoldNoIcon" };
+	names.insert(names.end(), eyeOpcodes.begin(), eyeOpcodes.end());
+	for (const char* name : names) {
+		const int number = OpcodeNumber(name);
+		if (number < 0) continue;
+		auto& opcode = Globals::Get().Opcodes[number];
+		opcode = EffectDesc(opcode.Name, StaysInList, opcode.Flags, opcode.opcode);
+	}
+	return people;
+}
+
+// What Restore does not give back: awake, no change of the colors, no cast that is cut off, selected or not
+static void Prepared(Actor* who, bool isSelected = false)
+{
+	who->SetStance(IE_ANI_AWAKE);
+	who->InterruptCasting = false;
+	core->GetGame()->SelectActor(who, isSelected, SELECT_QUIET);
+	CharAnimations* avatar = (who->*Get(AnimsOf())).get();
+	if (!avatar) Fail(__LINE__);
+	avatar->GlobalColorMod = RGBModifier {};
+}
+
+// "; slot in use, stance", then only if so: "selected", "cut off", "flashes kind speed phase color"
+static std::string StateMore(const Actor* who)
+{
+	std::string text = fmt::format("; slot {} stance {}", who->inventory.GetEquipped(), int(who->GetStance()));
+	if (who->IsSelected()) text += " selected";
+	if (who->InterruptCasting) text += " cut off";
+	const auto& change = (who->*Get(AnimsOf()))->GlobalColorMod;
+	if (change.type != RGBModifier::NONE) text += fmt::format(" flashes {} {} {} {:08x}", int(change.type), change.speed, change.phase, change.rgb.Packed());
+	return text;
+}
+
+static std::string OrdersMore(const Actor* who) { return StateMore(who) + " orders " + Orders(who); }
+
+// The highest kind and the bit of the state, 0 for one without
+struct StateOpcode {
+	const char* name;
+	int kinds;
+	int64_t bit;
+};
+
+static const std::vector<StateOpcode> stateOpcodes = {
+	{ "State:Berserk", 3, STATE_BERSERK }, { "State:Berserk", 3, STATE_BERSERK }, { "State:Invisible", 3, STATE_INVISIBLE }, { "State:Invisible", 3, STATE_INVIS2 }, { "State:Silenced", 0, STATE_SILENCED },
+	{ "State:Blind", 1, STATE_BLIND }, { "State:Blind", 1, STATE_BLIND }, { "State:Feeblemind", 0, STATE_FEEBLE }, { "State:Deafness", 0, 0 }, { "State:Blur", 0, STATE_BLUR },
+	{ "State:Infravision", 0, STATE_INFRA }, { "State:Nondetection", 0, STATE_NONDET },
+};
+
+// Inputs 7501, seed 7501, 500 times: row of stateOpcodes, its kind, whether the target is the neutral one 0..3 (0 is), what it has 0..2 (nothing, a dagger in use, a bow in use and a dagger), state 0..5 (0 dead, 1 and 2 the state of the opcode),
+// hit points 0..3 (20, 40, 80, 120 of 200), OpcodeTime, then 0..2 more effects of the opcode in the list, both with a kind. An invisibility or a blindness that would change the base has the timing 9 (D1029, D1037), no blindness in
+// the enhanced editions has a die (D1024), and no blur in PST has a source (D1034). The lines of OpcodeSteps with StateMore.
+static void StateOpcodes(VectorFile& file, const std::string& game)
+{
+	const OpcodePeople people = StateWorld(game);
+	for (Actor* one : { people.who, people.neutral }) Put(one, { { IE_MAXHITPOINTS, 200 } });
+	const SavedPerson member(people.who);
+	const SavedPerson stranger(people.neutral);
+	const std::vector<std::pair<const char*, const char*>> gear { { "-", "-" }, { "w0:wdagger", "w0" }, { "w0:wbow w1:wdagger q0:warrow", "w0" } };
+	Section s(file, "opcodes of states in " + game);
+	Seed(7501);
+	Inputs in { 7501 };
+	for (int n = 0; n < 500; ++n) {
+		const StateOpcode& row = stateOpcodes[in.pick(0, int(stateOpcodes.size()) - 1)];
+		const int kind = in.pick(0, row.kinds);
+		const SavedPerson& start = in.pick(0, 3) ? member : stranger;
+		Actor* who = start.who;
+		const auto& worn = gear[in.pick(0, 2)];
+		const int state = in.pick(0, 5);
+		const int points = std::vector<int> { 20, 40, 80, 120 }[in.pick(0, 3)];
+		OpcodeTime time(in);
+		const int others = in.pick(0, 2);
+		const int kinds[] = { in.pick(0, row.kinds), in.pick(0, row.kinds) };
+		const int opcode = OpcodeNumber(row.name);
+		if (opcode < 0) Fail(__LINE__);
+		start.Restore();
+		Prepared(who);
+		WearAndHold(who, worn.first, worn.second);
+		Put(who, { { IE_HITPOINTS, points }, { IE_STATE_ID, state == 0 ? STATE_DEAD : state < 3 ? row.bit : 0 } });
+		const std::string name = row.name;
+		if ((name == "State:Invisible" || name == "State:Blind") && time.IsPermanent()) time.timing = FX_DURATION_INSTANT_PERMANENT_AFTER_BONUSES;
+		Events();
+		const SavedPerson before(who);
+		for (int i = 0; i < others; ++i) InList(who, opcode, 0, kinds[i]);
+		OpcodeSteps(s, n, AddedBy(people.other, who, OpcodeEffect(opcode, 0, kind, time.timing, time.duration)), before, StateMore);
+	}
+}
+
+// Each opcode of "names" that the game has, with each of what keeps somebody from a state: "opcode protection added result known OpcodeFacts StateMore". Seed 7502, timing 9 (a sleep: timing 0 and length 10, D1040), the kind 0, by the enemy. known: the spells of the eyes
+// (spin126 to spin132, all known before) that are left.
+// The protections: nothing, dead, a cutscene, the spell states 34, 1, 29 and 55 (blood rage, protection from evil, free action, aegis), then the seven eyes with their effect twice and their bit in the base.
+static void Protections(VectorFile& file, const std::string& game)
+{
+	const OpcodePeople people = StateWorld(game);
+	Actor* who = people.who;
+	const SavedPerson start(who);
+	Section s(file, "what keeps somebody from a state in " + game);
+	Seed(7502);
+	for (const char* name : { "State:Berserk", "State:Charmed", "ControlCreature", "State:Hasted", "State:Invisible", "State:Panic", "State:Silenced", "State:Helpless", "State:Slowed", "State:Stun", "State:Blur", "State:Blind",
+							  "State:Feeblemind", "State:Deafness" }) {
+		const int opcode = OpcodeNumber(name);
+		if (opcode < 0) continue;
+		for (int protection = 0; protection < 14; ++protection) {
+			start.Restore();
+			Prepared(who);
+			CRESpellMemorization* page = who->spellbook.GetSpellMemorization(0, 0);
+			page->knownSpells.clear();
+			for (int eye = 0; eye < 7; ++eye) {
+				auto known = MakeHolder<CREKnownSpell>();
+				known->SpellResRef = ResRef(fmt::format("spin{}", 126 + eye));
+				page->knownSpells.push_back(std::move(known));
+			}
+			if (protection == 1) Put(who, { { IE_STATE_ID, STATE_DEAD } });
+			if (protection == 2) core->GetGameControl()->SetScreenFlags(ScreenFlags::Cutscene, BitOp::OR);
+			if (protection > 2 && protection < 7) who->SetSpellState(std::vector<int> { SS_BLOODRAGE, SS_PROTFROMEVIL, SS_FREEACTION, SS_AEGIS }[protection - 3]);
+			if (protection > 6) Put(who, { { IE_EXTSTATE_ID, EXTSTATE_EYE_MIND << (protection - 7) } });
+			Events();
+			const SavedPerson before(who);
+			const int eyes = protection > 6 ? OpcodeNumber(eyeOpcodes[protection - 7]) : -1;
+			for (int i = 0; i < 2 && eyes >= 0; ++i) InList(who, eyes, 0, 0);
+			const bool isSleep = std::string(name) == "State:Helpless";
+			const std::string result = AddedBy(people.other, who, OpcodeEffect(opcode, 0, 0, isSleep ? FX_DURATION_INSTANT_LIMITED : FX_DURATION_INSTANT_PERMANENT_AFTER_BONUSES, isSleep ? 10 : 0));
+			core->GetGameControl()->SetScreenFlags(ScreenFlags::Cutscene, BitOp::NAND);
+			std::string known;
+			for (const auto& spell : page->knownSpells) known += spell->SpellResRef.c_str() + 6;
+			s.Line("{} {} added {} {} {}{}", opcode, protection, result, known.empty() ? "-" : known, OpcodeFacts(before), StateMore(who));
+		}
+	}
+}
+
+// Inputs 7511, seed 7511, 500 times: ControlCreature (if the game has it) or State:Charmed 0..1, kind 0..13 (0 to 6, 1000 to 1006), a neutral target or a member 0..1, caster 0..3 (a member, an enemy, a door, nobody), general 0..3 (1 the
+// one of the target, 2 another one, else any), an action that waits 0..2 (0 has one), OpcodeTime, then 0..2 older ones in the list, both with a kind and with the dice and sides (enemy, member) 0..1. The older ones stay if the new one has
+// no end, else they end later than all newer ones, and never in the same refresh: when an older one ends first, D1036 is seen. For the same reason there are none next to one that has a delay. The lines of OpcodeSteps with clean ups.
+static void CharmOpcodes(VectorFile& file, const std::string& game)
+{
+	const OpcodePeople people = StateWorld(game);
+	for (Actor* one : { people.who, people.neutral }) Put(one, { { IE_GENERAL, 1 } });
+	const SavedPerson member(people.who);
+	const SavedPerson stranger(people.neutral);
+	Actor* friendly = AddMember(people.who->GetCurrentArea(), Point(680, 900));
+	Events();
+	Scriptable* const casters[] = { friendly, people.other, people.who->GetCurrentArea()->TMap->GetDoor(size_t(0)), nullptr };
+	const auto kindOf = [&](int number) { return number < 7 ? number : 993 + number; };
+	Section s(file, "opcodes of charms in " + game);
+	Seed(7511);
+	Inputs in { 7511 };
+	for (int n = 0; n < 500; ++n) {
+		const int control = OpcodeNumber("ControlCreature");
+		const int opcode = in.pick(0, 1) == 0 && control >= 0 ? control : OpcodeNumber("State:Charmed");
+		const int kind = kindOf(in.pick(0, 13));
+		const SavedPerson& start = in.pick(0, 1) ? member : stranger;
+		Actor* who = start.who;
+		Scriptable* caster = casters[in.pick(0, 3)];
+		const int general = in.pick(0, 3);
+		const bool waits = in.pick(0, 2) == 0;
+		const OpcodeTime time(in);
+		int others = in.pick(0, 2);
+		start.Restore();
+		Prepared(who);
+		if (waits) who->AddActionInFront(MakeOrder(63, 0, Point(), false));
+		const SavedPerson before(who);
+		const bool hasEnd = time.timing == FX_DURATION_INSTANT_LIMITED;
+		if (time.timing == FX_DURATION_DELAY_PERMANENT || time.timing == FX_DURATION_AFTER_EXPIRES) others = 0;
+		const ieDword end = EFFECT_TIME + 15 * time.duration;
+		const ieDword next = end <= EFFECT_TIME + 60 ? EFFECT_TIME + 61 : end + 1;
+		for (int i = 0; i < 2; ++i) {
+			const int otherKind = kindOf(in.pick(0, 13));
+			const int isEnemy = in.pick(0, 1);
+			const int isMember = in.pick(0, 1);
+			if (i >= others) continue;
+			auto fx = OpcodeEffect(opcode, 0, otherKind, hasEnd ? FX_DURATION_ABSOLUTE : FX_DURATION_INSTANT_PERMANENT_AFTER_BONUSES, hasEnd ? next + others - 1 - i : 0);
+			fx->DiceThrown = isEnemy;
+			fx->DiceSides = isMember;
+			who->fxqueue.AddEffect(std::move(fx));
+		}
+		OpcodeSteps(s, n, AddedBy(caster, who, OpcodeEffect(opcode, general == 1 ? 1 : general == 2 ? 2 : 0, kind, time.timing, time.duration)), before, StateMore, true);
+	}
+}
+
+// Inputs 7521, seed 7521, 400 times: haste or slowness 0..1, kind 0..3, OpcodeTime, 0..2 more effects in the list, both haste or slowness 0..1 with the kind 0..3, protection 0..7 (0 and 1 are the spell states of free action and aegis), base state
+// 0..4 (0 hasted, 1 slowed), improved haste of the base -1..1, icons in the list 0..2 (hasted, slowed, none). Movement rate 9, 2 attacks, both speeds 3. A permanent one has the timing 9 (D1035, D1038). The lines of OpcodeSteps.
+static void SpeedOpcodes(VectorFile& file, const std::string& game)
+{
+	const OpcodePeople people = StateWorld(game);
+	Actor* who = people.who;
+	Put(who, { { IE_MOVEMENTRATE, 9 }, { IE_NUMBEROFATTACKS, 2 }, { IE_PHYSICALSPEED, 3 }, { IE_MENTALSPEED, 3 } });
+	const SavedPerson start(who);
+	const int opcodes[] = { OpcodeNumber("State:Hasted"), OpcodeNumber("State:Slowed") };
+	const int icon = OpcodeNumber("Icon:Display");
+	Section s(file, "opcodes of haste and slowness in " + game);
+	Seed(7521);
+	Inputs in { 7521 };
+	for (int n = 0; n < 400; ++n) {
+		const int which = in.pick(0, 1);
+		const int kind = in.pick(0, 3);
+		OpcodeTime time(in);
+		const int others = in.pick(0, 2);
+		const int names[] = { in.pick(0, 1), in.pick(0, 1) };
+		const int kinds[] = { in.pick(0, 3), in.pick(0, 3) };
+		const int protection = in.pick(0, 7);
+		const int state = in.pick(0, 4);
+		const int improved = in.pick(-1, 1);
+		const int shown = in.pick(0, 2);
+		start.Restore();
+		Prepared(who);
+		if (state < 2) Put(who, { { IE_STATE_ID, state ? STATE_SLOWED : STATE_HASTED }, { IE_IMPROVEDHASTE, state ? 0 : improved } });
+		if (protection < 2) who->SetSpellState(protection ? SS_AEGIS : SS_FREEACTION);
+		if (time.IsPermanent()) time.timing = FX_DURATION_INSTANT_PERMANENT_AFTER_BONUSES;
+		const SavedPerson before(who);
+		for (int i = 0; i < others; ++i) InList(who, opcodes[names[i]], 0, kinds[i]);
+		if (shown < 2) InList(who, icon, 0, ieDword(shown ? PI::SLOWED : PI::HASTED));
+		OpcodeSteps(s, n, AddedBy(people.other, who, OpcodeEffect(opcodes[which], 0, kind, time.timing, time.duration)), before);
+	}
+}
+
+// Inputs 7531, seed 7531, 500 times: opcode 0..3 (0 and 1 panic, State:Helpless, State:Sleep, which not all games have), race 1..4, kind 0..1, is_variable 0..1, a neutral target or a member 0..1, caster 0..2 (an enemy, a door, nobody),
+// OpcodeTime, 0..1 more of the opcode in the list, its ticks 0..2 (0 begins a round, else 7 later), the running action 0..2 (none, one of a panic, another one), selected 0..1, state 0..4 (dead, silenced, else none). Every sleep
+// has the timing 0, as the others have no end (D1040). The lines of OpcodeSteps with OrdersMore.
+static void SleepOpcodes(VectorFile& file, const std::string& game)
+{
+	const OpcodePeople people = StateWorld(game);
+	const SavedPerson member(people.who);
+	const SavedPerson stranger(people.neutral);
+	Scriptable* const casters[] = { people.other, people.who->GetCurrentArea()->TMap->GetDoor(size_t(0)), nullptr };
+	Section s(file, "opcodes of sleep and panic in " + game);
+	Seed(7531);
+	Inputs in { 7531 };
+	for (int n = 0; n < 500; ++n) {
+		const int which = in.pick(0, 3);
+		const int race = in.pick(1, 4);
+		const int kind = in.pick(0, 1);
+		const int isVariable = in.pick(0, 1);
+		const SavedPerson& start = in.pick(0, 1) ? member : stranger;
+		Actor* who = start.who;
+		Scriptable* caster = casters[in.pick(0, 2)];
+		const int timing = in.pick(0, 5);
+		const int length = in.pick(1, 6);
+		const bool hasOther = in.pick(0, 1);
+		const int ticks = in.pick(0, 2);
+		const int running = in.pick(0, 2);
+		const bool isSelected = in.pick(0, 1);
+		const int state = in.pick(0, 4);
+		const int opcode = OpcodeNumber(which < 2 ? "State:Panic" : which == 2 ? "State:Helpless" : "State:Sleep");
+		if (opcode < 0) continue;
+		start.Restore();
+		Prepared(who, isSelected && who == people.who);
+		Put(who, { { IE_RACE, race } });
+		if (state < 2) Put(who, { { IE_STATE_ID, state ? STATE_SILENCED : STATE_DEAD } });
+		who->Ticks = 3 * core->Time.round_size + (ticks ? 7 : 0);
+		if (running) {
+			auto order = MakeOrder(63, 0, Point(), false);
+			order->int2Parameter = running == 1;
+			who->*Get(RunningAction()) = order;
+		}
+		Events();
+		const SavedPerson before(who);
+		if (hasOther) InList(who, opcode, 0, 0);
+		const bool isDated = which > 1 || timing == 0 || timing == 4;
+		const int timings[] = { FX_DURATION_INSTANT_LIMITED, FX_DURATION_INSTANT_PERMANENT, FX_DURATION_INSTANT_WHILE_EQUIPPED, FX_DURATION_INSTANT_PERMANENT_AFTER_BONUSES, FX_DURATION_DELAY_PERMANENT, FX_DURATION_AFTER_EXPIRES };
+		auto fx = OpcodeEffect(opcode, 0, kind, which > 1 ? FX_DURATION_INSTANT_LIMITED : timings[timing], isDated ? length : timing == 5 ? EFFECT_TIME + length : 0);
+		fx->IsVariable = isVariable;
+		OpcodeSteps(s, n, AddedBy(caster, who, std::move(fx)), before, OrdersMore);
+	}
+}
+
+// The opcode that sets the state ("" for one of a later slice), the bit in the base (0 for none) and the icon that the cure takes away (0 for none)
+struct CureOpcode {
+	const char* name;
+	const char* state;
+	int64_t bit;
+	int icon;
+};
+
+static const std::vector<CureOpcode> cureOpcodes = {
+	{ "Cure:Sleep", "State:Helpless", STATE_SLEEP | STATE_HELPLESS, int(PI::SLEEP) }, { "Cure:Berserk", "State:Berserk", STATE_BERSERK, 0 }, { "Cure:Defrost", "", STATE_FROZEN, 0 }, { "Cure:Defrost", "", STATE_FROZEN, 0 },
+	{ "Cure:Stun", "State:Stun", STATE_STUNNED, int(PI::HELD) }, { "Cure:Invisible", "State:Invisible", STATE_INVISIBLE | STATE_INVIS2 | STATE_PST_INVIS, 0 },
+	{ "Cure:Invisible", "State:Invisible", STATE_INVISIBLE | STATE_INVIS2 | STATE_PST_INVIS, 0 }, { "Cure:Silence", "State:Silenced", STATE_SILENCED, 0 }, { "Cure:Blind", "State:Blind", STATE_BLIND, 0 },
+	{ "Cure:Feeblemind", "State:Feeblemind", STATE_FEEBLE, int(PI::FEEBLEMIND) }, { "Cure:Infravision", "State:Infravision", STATE_INFRA, 0 }, { "Cure:Nondetection", "State:Nondetection", STATE_NONDET, 0 },
+	{ "Cure:Deafness", "State:Deafness", 0, 0 }, { "Cure:Petrification", "", STATE_PETRIFIED, 0 },
+};
+
+// Inputs 7541, seed 7541, 500 times: row of cureOpcodes, its state in the base 0..2 (0 without), OpcodeTime, 0..2 effects of its state, its icon 0..1, two rows whose states are in the list too, each 0..2 (0 without), nondetection in the base
+// 0..3 (0 has it), a state override 0..5 (0 the flag, 1 the time), hit points 0..2 (0, 5, 40). The icon of haste is always in the list, and with a stun an effect of State:HoldNoIcon. The lines of OpcodeSteps with StateMore.
+static void CureOpcodes(VectorFile& file, const std::string& game)
+{
+	const OpcodePeople people = StateWorld(game);
+	Actor* who = people.who;
+	const SavedPerson start(who);
+	const int icon = OpcodeNumber("Icon:Display");
+	Section s(file, "opcodes that cure states in " + game);
+	Seed(7541);
+	Inputs in { 7541 };
+	for (int n = 0; n < 500; ++n) {
+		const CureOpcode& row = cureOpcodes[in.pick(0, int(cureOpcodes.size()) - 1)];
+		const bool hasBase = in.pick(0, 2);
+		const OpcodeTime time(in);
+		const int effects = in.pick(0, 2);
+		const bool hasIcon = in.pick(0, 1);
+		std::vector<const char*> others;
+		for (int i = 0; i < 2; ++i) {
+			const CureOpcode& other = cureOpcodes[in.pick(0, int(cureOpcodes.size()) - 1)];
+			if (in.pick(0, 2)) others.push_back(other.state);
+		}
+		const bool isHidden = in.pick(0, 3) == 0;
+		const int override = in.pick(0, 5);
+		const int points = std::vector<int> { 0, 5, 40 }[in.pick(0, 2)];
+		const int opcode = OpcodeNumber(row.name);
+		if (opcode < 0) Fail(__LINE__);
+		start.Restore();
+		Prepared(who);
+		Put(who, { { IE_STATE_ID, (hasBase ? row.bit : 0) | (isHidden ? STATE_NONDET : 0) }, { IE_HITPOINTS, points } });
+		core->GetGame()->StateOverrideFlag = override == 0;
+		core->GetGame()->StateOverrideTime = override == 1;
+		Events();
+		const SavedPerson before(who);
+		for (int i = 0; i < effects; ++i) {
+			if (*row.state) InList(who, OpcodeNumber(row.state), 0, 0);
+		}
+		if (std::string(row.name) == "Cure:Stun" && OpcodeNumber("State:HoldNoIcon") >= 0) InList(who, OpcodeNumber("State:HoldNoIcon"), 0, 0);
+		if (hasIcon && row.icon) InList(who, icon, 0, row.icon);
+		InList(who, icon, 0, int(PI::HASTED));
+		for (const char* other : others) {
+			if (*other) InList(who, OpcodeNumber(other), 0, 0);
+		}
+		OpcodeSteps(s, n, AddedBy(people.other, who, OpcodeEffect(opcode, 0, 0, time.timing, time.duration)), before, StateMore);
+	}
+}
+
+// Somebody petrified with the icon 71 in his list: a member, a stranger who cannot join and one who can. "who result slot in the party, members, script of each slot OpcodeFacts"
+static void Petrified(VectorFile& file)
+{
+	const OpcodePeople people = StateWorld("iwd2");
+	Section s(file, "somebody petrified who can join in iwd2", Section::ALL);
+	Seed(7542);
+	for (int n = 0; n < 3; ++n) {
+		Actor* who = n ? people.neutral : people.who;
+		Put(who, { { IE_STATE_ID, STATE_PETRIFIED }, { IE_MC_FLAGS, n == 1 ? 0 : MC_EXPORTABLE } });
+		for (int slot = 0; slot < MAX_SCRIPTS; ++slot) who->SetScript(ResRef("OLD"), slot, false);
+		Events();
+		const SavedPerson before(who);
+		InList(who, OpcodeNumber("Icon:Display"), 0, int(PI::PETRIFIED));
+		const std::string result = AddedBy(people.other, who, OpcodeEffect(OpcodeNumber("Cure:Petrification"), 0, 0, FX_DURATION_INSTANT_PERMANENT, 0));
+		std::string scripts;
+		for (const auto& script : who->Scripts) scripts += (scripts.empty() ? "" : ",") + (script ? Text(script->GetName()) : std::string("-"));
+		s.Line("{} {} {} {} {} {}", n, result, int(who->InParty), core->GetGame()->GetPartySize(false), scripts, OpcodeFacts(before));
+		Emptied(who);
+	}
+}
+
 static void OpcodeVectors(VectorFile& file)
 {
 	for (const char* game : { "bg2", "iwd2" }) Guarded(file, fmt::format("opcodes: delayed stuns in {}", game), [&] { DelayedStuns(file, game); });
@@ -527,10 +893,17 @@ static void OpcodeVectors(VectorFile& file)
 		{ "armor", { "bg2", "how", "iwd2", "pst" }, ArmorOpcodes },
 		{ "points", { "bg2", "how", "pst" }, PointOpcodes },
 		{ "listed", { "bg2", "iwd2" }, ListedOpcodes },
+		{ "states", { "bg2", "bg2ee", "how", "iwd2", "pst" }, StateOpcodes },
+		{ "protections", { "bg2", "how", "iwd2" }, Protections },
+		{ "charms", { "bg2", "iwd2" }, CharmOpcodes },
+		{ "speed", { "bg2", "iwd2" }, SpeedOpcodes },
+		{ "sleep", { "bg2", "how", "iwd2" }, SleepOpcodes },
+		{ "cures", { "bg2", "iwd2", "pst" }, CureOpcodes },
 	};
 	for (const auto& one : changing) {
 		for (const char* game : std::get<1>(one)) Guarded(file, fmt::format("opcodes: {} in {}", std::get<0>(one), game), [&] { std::get<2>(one)(file, game); });
 	}
+	Guarded(file, "opcodes: petrified in iwd2", [&] { Petrified(file); });
 }
 
 // ---- T625 ----
@@ -664,6 +1037,149 @@ static void KnownOpcodes(VectorFile& file)
 				const std::string result = AddedBy(people.other, who, std::move(fx));
 				s.Line("{} {} = {} {}", things, used, result, StatOf(who, IE_ACMISSILEMOD));
 				Events();
+			}
+		}
+	});
+	// Seed 7503. A blindness of 20 seconds whose second parameter is the dice 1..3 and in the high word the sides 2, 4 and 6: "dice sides step length draws number parameter2" when it is added and in three refreshes
+	const std::string blindness = "the length of a blindness in BG2 EE (D1024)";
+	Guarded(file, "opcodes: " + blindness, [&] {
+		const OpcodePeople people = StateWorld("bg2ee");
+		Actor* who = people.who;
+		const SavedPerson start(who);
+		Section s(file, blindness, Section::ALL);
+		Seed(7503);
+		for (int dice = 1; dice < 4; ++dice) {
+			for (const int sides : { 2, 4, 6 }) {
+				start.Restore();
+				for (int step = 0; step < 4; ++step) {
+					if (step) who->RefreshEffects(); else AddedBy(people.other, who, OpcodeEffect(OpcodeNumber("State:Blind"), 0, ieDword(sides << 16 | dice), FX_DURATION_INSTANT_LIMITED, 20));
+					auto iter = who->fxqueue.GetFirstEffect();
+					const Effect* fx = who->fxqueue.GetNextEffect(iter);
+					if (!fx) Fail(__LINE__);
+					const int draws = Draws();
+					s.Line("{} {} {} {} draws {} {}", dice, sides, step, int32_t(fx->Duration - EFFECT_TIME), draws, fx->Parameter2);
+				}
+				Events();
+			}
+		}
+	});
+	// Blur and a mark (Protection:Creature) of SPWI216, a refresh, then blur and a mark of SPWI216 or SPWI998: "second spell step list" after each cast ("cast") and refresh
+	const std::string blur = "a second blur in PST (D1034)";
+	Guarded(file, "opcodes: " + blur, [&] {
+		const OpcodePeople people = StateWorld("pst");
+		Actor* who = people.who;
+		const SavedPerson start(who);
+		Section s(file, blur, Section::ALL);
+		for (const char* second : { "SPWI216", "SPWI998" }) {
+			start.Restore();
+			for (const char* spell : { "SPWI216", second }) {
+				for (const int opcode : { OpcodeNumber("State:Blur"), int(MARK) }) {
+					auto fx = OpcodeEffect(opcode, 0, 0, FX_DURATION_INSTANT_PERMANENT_AFTER_BONUSES, 0);
+					fx->SourceRef = ResRef(spell);
+					fx->SourceType = 2;
+					AddedBy(people.other, who, std::move(fx));
+				}
+				s.Line("{} cast {}", second, OpcodeEffects(who->fxqueue));
+				for (int step = 0; step < 3; ++step) {
+					who->RefreshEffects();
+					s.Line("{} {} {}", second, step, OpcodeEffects(who->fxqueue));
+				}
+			}
+			Events();
+		}
+	});
+	// Two charms of a member, the older one by a friend. It ends after 7 ticks ("ends"), or the newer one has a delay until 20 ("waits"): "case ticks = allegiance state list", with a clean up behind each refresh
+	const std::string charms = "a charm behind one that ends (D1036)";
+	Guarded(file, "opcodes: " + charms, [&] {
+		const OpcodePeople people = StateWorld("bg2");
+		Actor* who = people.who;
+		const SavedPerson start(who);
+		const int opcode = OpcodeNumber("State:Charmed");
+		Section s(file, charms, Section::ALL);
+		for (const char* name : { "ends", "waits" }) {
+			start.Restore();
+			const bool waits = std::string(name) == "waits";
+			auto older = OpcodeEffect(opcode, 0, 1000, waits ? FX_DURATION_INSTANT_PERMANENT_AFTER_BONUSES : FX_DURATION_ABSOLUTE, waits ? 0 : EFFECT_TIME + 7);
+			older->DiceSides = 1;
+			who->fxqueue.AddEffect(std::move(older));
+			AddedBy(people.other, who, OpcodeEffect(opcode, 0, 1000, waits ? FX_DURATION_AFTER_EXPIRES : FX_DURATION_INSTANT_PERMANENT_AFTER_BONUSES, waits ? EFFECT_TIME + 20 : 0));
+			for (const int ticks : { 0, 7, 8, 20, 21 }) {
+				core->GetGame()->GameTime = EFFECT_TIME + ticks;
+				who->RefreshEffects();
+				s.Line("{} {} = {} {} {}", name, ticks, StatOf(who, IE_EA), StatOf(who, IE_STATE_ID), OpcodeEffects(who->fxqueue));
+				who->fxqueue.Cleanup();
+			}
+			Events();
+		}
+	});
+	// Seed 7522. Invisibility with the kinds 0 and 1, blindness, haste and slowness with the timings 9 and 1: "opcode kind timing step result OpcodeFacts" when it is added, in four refreshes, when its cure is added
+	// (Cure:Invisible, Cure:Blind, slowness for haste and haste for slowness, these two with the timing 9), and in the refresh after it
+	for (const char* game : { "bg2", "bg2ee" }) {
+		const std::string lasting = fmt::format("states that last for good in {} (D1029, D1035, D1037, D1038)", game);
+		Guarded(file, "opcodes: " + lasting, [&] {
+			const OpcodePeople people = StateWorld(game);
+			Actor* who = people.who;
+			Put(who, { { IE_MOVEMENTRATE, 9 }, { IE_NUMBEROFATTACKS, 2 }, { IE_PHYSICALSPEED, 3 }, { IE_MENTALSPEED, 3 } });
+			const SavedPerson start(who);
+			Section s(file, lasting, Section::ALL);
+			Seed(7522);
+			const std::vector<std::tuple<const char*, int, const char*>> cases {
+				{ "State:Invisible", 0, "Cure:Invisible" }, { "State:Invisible", 1, "Cure:Invisible" }, { "State:Blind", 0, "Cure:Blind" }, { "State:Hasted", 0, "State:Slowed" }, { "State:Slowed", 0, "State:Hasted" },
+			};
+			for (const auto& one : cases) {
+				const int kind = std::get<1>(one);
+				const int cure = OpcodeNumber(std::get<2>(one));
+				for (const int timing : { FX_DURATION_INSTANT_PERMANENT_AFTER_BONUSES, FX_DURATION_INSTANT_PERMANENT }) {
+					start.Restore();
+					const int opcode = OpcodeNumber(std::get<0>(one));
+					for (int step = 0; step < 7; ++step) {
+						std::string result = "-";
+						if (step == 0) result = AddedBy(people.other, who, OpcodeEffect(opcode, 0, kind, timing, 0));
+						else if (step == 5) result = AddedBy(people.other, who, OpcodeEffect(cure, 0, 0, FX_DURATION_INSTANT_PERMANENT_AFTER_BONUSES, 0));
+						else who->RefreshEffects();
+						s.Line("{} {} {} {} {} {}", opcode, kind, timing, step, result, OpcodeFacts(start));
+					}
+				}
+			}
+		});
+	}
+	// A sleep of 1, 5 and 20 rounds, one for good and one for good after 2 seconds (or ticks in PST): "timing duration step: list" when it is added and 2 seconds later
+	for (const char* game : { "bg2", "pst" }) {
+		const std::string sleeps = fmt::format("standing up after a sleep in {} (D1040)", game);
+		Guarded(file, "opcodes: " + sleeps, [&] {
+			const OpcodePeople people = StateWorld(game);
+			Actor* who = people.who;
+			const SavedPerson start(who);
+			Section s(file, sleeps, Section::ALL);
+			const std::vector<std::pair<int, int>> cases {
+				{ FX_DURATION_INSTANT_LIMITED, 6 }, { FX_DURATION_INSTANT_LIMITED, 30 }, { FX_DURATION_INSTANT_LIMITED, 120 }, { FX_DURATION_INSTANT_PERMANENT, 0 }, { FX_DURATION_DELAY_PERMANENT, 2 },
+			};
+			for (const auto& one : cases) {
+				start.Restore();
+				AddedBy(people.other, who, OpcodeEffect(OpcodeNumber("State:Helpless"), 0, 0, one.first, one.second));
+				s.Line("{} {} added: {}", one.first, one.second, OpcodeEffects(who->fxqueue));
+				core->GetGame()->GameTime = EFFECT_TIME + 30;
+				who->RefreshEffects();
+				s.Line("{} {} 30: {}", one.first, one.second, OpcodeEffects(who->fxqueue));
+				Events();
+			}
+		});
+	}
+	// Hit points of -5, 0 and 5 of 60, 4 more, 70 or 150 percent with the timings 9 and 1: "hit points kind timing result = hit points, most" when it is added
+	const std::string most = "the most hit points of somebody below 0 (D1155)";
+	Guarded(file, "opcodes: " + most, [&] {
+		Map* map = OpcodeWorld("bg2").who->GetCurrentArea();
+		Section s(file, most, Section::ALL);
+		for (const int points : { -5, 0, 5 }) {
+			for (int kind = 0; kind < 6; ++kind) {
+				for (const int timing : { FX_DURATION_INSTANT_PERMANENT_AFTER_BONUSES, FX_DURATION_INSTANT_PERMANENT }) {
+					Actor* who = AddCreature(map, "protagon", Point(700, 900));
+					Put(who, { { IE_HITPOINTS, points }, { IE_MAXHITPOINTS, 60 } });
+					const std::string result = AddedBy(nullptr, who, OpcodeEffect(OpcodeNumber("MaximumHPModifier"), std::vector<int> { 4, 70, 150 }[kind % 3], kind, timing, 0));
+					s.Line("{} {} {} {} = {} {}", points, kind, timing, result, StatOf(who, IE_HITPOINTS), StatOf(who, IE_MAXHITPOINTS));
+					map->RemoveActor(who);
+					Events();
+				}
 			}
 		}
 	});

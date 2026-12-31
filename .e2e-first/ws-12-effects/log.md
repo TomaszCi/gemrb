@@ -53,3 +53,5 @@ Wrong versions: 40 in 10 min, 6 again in 2 min, 15 in 5 min.
 2026-12-31 21:14 UTC stage 2: the guarded run of the new timing passed, pushed
 2026-12-31 21:48 UTC stage 2: vectors and tests of the rest of slice 1 done in 48 min (14 of them beside the guarded run), two compilations: 15 new tests fail on assertions, 1241 pass. D1021, D1022, D1029, D1031, D1034 and D1039 were seen in the run. The limit of D1021 does not hold in IWD2. The implementation starts
 2026-12-31 22:00 UTC stage 2: the rest of slice 1 implemented in 12 min, 1256 tests of world and fx pass without --guard. The orchestrator compared it with C++. D1154 and D1155 are new, their tests join slice 2. The guarded run starts in a clone, the test coder of slice 2 beside it
+2026-12-31 22:14 UTC stage 2: the guarded run of slice 1 passed, pushed
+2026-12-31 22:33 UTC stage 2: vectors and tests of slice 2 done in 32 min (14 of them beside the guarded run), three compilations: 15 tests fail on assertions. D1024, D1029 and D1034 to D1038, D1040 and D1155 were seen in the run. The implementation of slice 2 starts
