@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-// The vectors for the names of the opcodes (T726), lists of effects (T727 to T729) and lists of texts (T730), and T625 for D1010 to D1013 and D1015. WorldVectors.h includes this file behind WorldVectorsTick.h.
+// The vectors for the names of the opcodes (T726), lists of effects (T727 to T729) and lists of texts (T730), resistances (T731 to T734), and T625 for D1005, D1010 to D1015 and D1019. WorldVectors.h includes this file behind WorldVectorsTick.h.
 
 #ifndef WORLD_VECTORS_EFFECTS_H
 #define WORLD_VECTORS_EFFECTS_H
@@ -247,6 +247,367 @@ static void TextLists(VectorFile& file)
 	}
 }
 
+// ---- resistances (T731 to T734) ----
+
+OPEN(SpellStatesOf, &Actor::spellStates, std::vector<ieDword> Actor::*);
+OPEN(SpellRows, &GameData::spellProt, std::vector<IWDIDSEntry> GameData::*);
+
+static bool isReached = false;
+static int Reached(Scriptable*, Actor*, Effect*)
+{
+	isReached = true;
+	return FX_APPLIED;
+}
+
+// EffectWorld where all opcodes only write down that they were reached, without a text. Their flags are the real ones.
+static Map* ResistanceWorld(const std::string& game)
+{
+	Map* map = EffectWorld(game, 1);
+	for (auto& opcode : Globals::Get().Opcodes) {
+		if (opcode) opcode = EffectDesc(opcode.Name, Reached, opcode.Flags, opcode.opcode);
+	}
+	core->GetDictionary().Set("EnableRollFeedback", 1);
+	return map;
+}
+
+// The number of an opcode in this game, or -1. ResolveEffect would give that of the demo for a name that the game does not have.
+static int OpcodeNumber(const std::string& name)
+{
+	const auto& opcodes = Globals::Get().Opcodes;
+	for (size_t i = 0; i < opcodes.size(); ++i) {
+		if (opcodes[i].Name && stricmp(opcodes[i].Name, name.c_str()) == 0) return int(i);
+	}
+	return -1;
+}
+
+// The first application: "goes on", or what CheckResistances says.
+static std::string Resistance(Scriptable* owner, Actor* target, Effect& fx)
+{
+	EffectQueue queue;
+	queue.SetOwner(owner);
+	isReached = false;
+	const int result = queue.ApplyEffect(target, &fx, 1);
+	// what waits for its time is not expired
+	if (isReached || fx.TimingMode != FX_DURATION_JUST_EXPIRED) return "goes on";
+	if (result != FX_ABORT && result != FX_NOT_APPLIED) Fail(__LINE__);
+	return result == FX_ABORT ? "aborted" : "not applied";
+}
+
+static void AddNamed(Actor* who, const char* name, ieDword first, ieDword second, ieDword third, bool hasEnded)
+{
+	const int number = OpcodeNumber(name);
+	if (number < 0) return;
+	EffectRef ref { "", number };
+	auto fx = EffectQueue::CreateEffect(ref, first, second, hasEnded ? FX_DURATION_JUST_EXPIRED : FX_DURATION_INSTANT_PERMANENT);
+	if (!fx) Fail(__LINE__);
+	fx->Parameter3 = third;
+	who->fxqueue.AddEffect(std::move(fx));
+}
+
+static ieDword PickOf(Inputs& in, const std::vector<int64_t>& values)
+{
+	return ieDword(values[in.pick(0, int(values.size()) - 1)]);
+}
+
+// Inputs 7311, seed 7311, 300 times: opcode 0..6 of "opcodes", target 0..7 (0 is nobody), kind of target 0..2, level 1..12, for the lowest and for the highest level 0..1
+// (1 has a limit) and -1..12, random value 0..99, chance 0..5 (0 is the stat of the owner), then for the chance from and to 0..99 each: the chances 1 and 2 have the
+// random value there. Owner 0..3 (0 is a door, 1 nobody), its strength 0..100, dice 0..4, sides 0..8, is_variable 0..2, level of the caster 0..12, parameter 1 -5..10, parameter 2 0..4,
+// half 0..1, resource 0..3 of "resources". "number answer parameter1 dice half from-to draws".
+static void EffectChances(VectorFile& file, const std::string& game)
+{
+	Map* map = ResistanceWorld(game);
+	Actor* who = AddCreature(map, "protagon", Point(600, 900));
+	Actor* other = AddCreature(map, "protagon", Point(640, 900));
+	Events();
+	Section s(file, "effect chances and dice in " + game);
+	const char* const opcodes[] = { "Damage", "CurrentHPModifier", "MaximumHPModifier", "StrengthModifier", "LuckModifier", "PlaySound", "State:Charmed" };
+	const char* const resources[] = { "", "SPWI101", "NEGATIVE", "negx" };
+	Seed(7311);
+	Inputs in { 7311 };
+	for (int n = 0; n < 300; ++n) {
+		Effect fx;
+		fx.Opcode = OpcodeNumber(opcodes[in.pick(0, 6)]);
+		fx.TimingMode = FX_DURATION_INSTANT_PERMANENT;
+		Actor* target = in.pick(0, 7) ? who : nullptr;
+		fx.Target = in.pick(0, 2);
+		const int level = in.pick(1, 12);
+		Put(who, { { IE_LEVEL, level }, { IE_LEVEL2, 0 }, { IE_LEVEL3, 0 }, { IE_CLASSLEVELSUM, level } });
+		for (ieDword* limit : { &fx.MinAffectedLevel, &fx.MaxAffectedLevel }) {
+			const bool isLimited = in.pick(0, 1);
+			const int value = in.pick(-1, 12);
+			*limit = isLimited ? value : 0;
+		}
+		fx.RandomValue = in.pick(0, 99);
+		const int chance = in.pick(0, 5);
+		fx.ProbabilityRangeMin = in.pick(0, 99);
+		fx.ProbabilityRangeMax = in.pick(0, 99);
+		if (chance == 0) {
+			fx.ProbabilityRangeMin = 100;
+			fx.ProbabilityRangeMax = IE_STR;
+		} else if (chance == 1) {
+			fx.ProbabilityRangeMin = fx.RandomValue;
+			fx.ProbabilityRangeMax = 100;
+		} else if (chance == 2) {
+			fx.ProbabilityRangeMin = 0;
+			fx.ProbabilityRangeMax = fx.RandomValue;
+		} else if (chance > 3) {
+			fx.ProbabilityRangeMin = 0;
+			fx.ProbabilityRangeMax = 100;
+		}
+		const int owned = in.pick(0, 3);
+		Scriptable* owner = owned == 0 ? static_cast<Scriptable*>(map->TMap->GetDoor(size_t(0))) : owned == 1 ? nullptr : other;
+		Put(other, { { IE_STR, in.pick(0, 100) } });
+		fx.DiceThrown = in.pick(0, 4);
+		fx.DiceSides = in.pick(0, 8);
+		fx.IsVariable = in.pick(0, 2);
+		fx.CasterLevel = in.pick(0, 12);
+		fx.Parameter1 = in.pick(-5, 10);
+		fx.Parameter2 = in.pick(0, 4);
+		fx.IsSaveForHalfDamage = in.pick(0, 1);
+		fx.Resource = ResRef(resources[in.pick(0, 3)]);
+		const std::string answer = Resistance(owner, target, fx);
+		s.Line("{} {} {} {} {} {}-{} draws {}{}", n, answer, int32_t(fx.Parameter1), fx.DiceThrown, fx.IsSaveForHalfDamage, fx.ProbabilityRangeMin, fx.ProbabilityRangeMax, Draws(), Events());
+	}
+}
+
+// Inputs 7321, seed 7321, 400 times: opcode 0..3 of "opcodes" (Sequencer:Activate is StrengthModifier where the game does not have it), for Protection:Opcode and then
+// for Protection:Opcode2 0..5 (1 is about this opcode, 2 about the next one, 3 has ended, others are none), SS_ANTIMAGIC 0..7 (0 has it), STATE_ANTIMAGIC 0..5 (0 has it) and the same
+// before the refresh 0..7 (0 has it, 1 does not, others are no refresh), magic resistance 0..3 (0 is -5) and 0..40 in IWD2, else 0..120, caster 0..3 (0 is the target, 1 nobody), timing 0..10,
+// resistance 0..1 (1 is 1) and 0..4, level of the caster 0..15, random value 0..99, feat of the caster 0..2. "number answer draws".
+static void EffectResistance(VectorFile& file, const std::string& game)
+{
+	Map* map = ResistanceWorld(game);
+	Actor* who = AddCreature(map, "protagon", Point(600, 900));
+	Actor* caster = AddCreature(map, "protagon", Point(640, 900));
+	Events();
+	Section s(file, "effect resistance in " + game);
+	const char* const opcodes[] = { "Damage", "StrengthModifier", "Sequencer:Activate", "LuckModifier" };
+	Seed(7321);
+	Inputs in { 7321 };
+	for (int n = 0; n < 400; ++n) {
+		Effect fx;
+		const int number = OpcodeNumber(opcodes[in.pick(0, 3)]);
+		fx.Opcode = number < 0 ? OpcodeNumber("StrengthModifier") : number;
+		fx.ProbabilityRangeMax = 100;
+		who->fxqueue = EffectQueue();
+		who->fxqueue.SetOwner(who);
+		for (const char* name : { "Protection:Opcode", "Protection:Opcode2" }) {
+			const int kind = in.pick(0, 5);
+			if (kind > 0 && kind < 4) AddNamed(who, name, 0, fx.Opcode + (kind == 2), 0, kind == 3);
+		}
+		auto& states = who->*Get(SpellStatesOf());
+		std::fill(states.begin(), states.end(), 0);
+		if (in.pick(0, 7) == 0) who->SetSpellState(SS_ANTIMAGIC);
+		Put(who, { { IE_STATE_ID, in.pick(0, 5) == 0 ? STATE_ANTIMAGIC : 0 } });
+		Actor::stats_t previous = who->Modified;
+		const int before = in.pick(0, 7);
+		if (before < 2) {
+			previous[IE_STATE_ID] = before == 0 ? STATE_ANTIMAGIC : 0;
+			who->PrevStats = &previous[0];
+		}
+		const bool isNegative = in.pick(0, 3) == 0;
+		const int resistance = in.pick(0, game == "iwd2" ? 40 : 120);
+		Put(who, { { IE_RESISTMAGIC, isNegative ? -5 : resistance } });
+		const int by = in.pick(0, 3);
+		fx.CasterID = by == 0 ? who->GetGlobalID() : by == 1 ? 0 : caster->GetGlobalID();
+		fx.TimingMode = in.pick(0, 10);
+		const bool canResist = in.pick(0, 1);
+		const int kind = in.pick(0, 4);
+		fx.Resistance = canResist ? FX_CAN_RESIST_CAN_DISPEL : kind;
+		fx.CasterLevel = in.pick(0, 15);
+		fx.RandomValue = in.pick(0, 99);
+		const int feat = in.pick(0, 2);
+		Put(caster, { { IE_FEATS1 + (int(Feat::SpellPenetration) >> 5), feat ? 1 << (int(Feat::SpellPenetration) & 31) : 0 }, { IE_FEAT_SPELL_PENETRATION, feat } });
+		const std::string answer = Resistance(caster, who, fx);
+		who->PrevStats = nullptr;
+		s.Line("{} {} draws {}{}", n, answer, Draws(), Events());
+	}
+}
+
+// Inputs 7331, 500 times. The target: rolls 1..20 five times, saving throws -2..12 in IWD2, else 0..20, five times, luck -2..2, class 0..5 of "classes", kit 0..9 (0 is none,
+// 1 the plain one, then the bits 6 to 13), level and second level 0..12, race 0..3 (1..4), levels of a thief 0..3, monk 0..3 (less 2), feat for improved evasion 0..1. The caster 0..3 (0 is the target, 1 nobody): class and kit in
+// the same way, level 0..3. The effect: opcode 0..2 (0 is StrengthModifier, else Damage), school 0..9, saving throws 0..2 (0 is one of 0..4, 1 is 0..31, 2 is none, 0..31 is drawn), more bits 0..7 (0 has them),
+// bonus -6..6, parameter 1 0..31, kinds of damage 0..15, way 0..4, is_variable 0..3 (times 0x100), half 0..1, resource 0..1, source 0..2 of "sources", its type 0..2, level of the spell 0..9.
+// Then SpellResistance and SpellFocus of the caster, both 0..3 (1 for the school, 2 for the next one, 3 has ended) and -4..4, and ACVsCreatureType 0..1, race 0..3 and bonus 0..3.
+// "number answer parameter1 used".
+static void EffectSaves(VectorFile& file, const std::string& game)
+{
+	Map* map = ResistanceWorld(game);
+	Actor* who = AddCreature(map, "protagon", Point(600, 900));
+	Actor* caster = AddCreature(map, "protagon", Point(640, 900));
+	Put(who, { { IE_EA, EA_PC } });
+	Events();
+	Section s(file, "effect saves in " + game);
+	const bool third = game == "iwd2";
+	// mage, fighter, cleric, thief, druid, fighter/druid
+	const std::vector<int64_t> classes { 1, 2, 3, 4, 11, 16 };
+	const char* const sources[] = { "", "wmagic1", "winnate" };
+	const auto kitOf = [](int kit) { return kit == 0 ? 0 : kit == 1 ? KIT_BASECLASS : 1 << (kit + 4); };
+	Inputs in { 7331 };
+	for (int n = 0; n < 500; ++n) {
+		for (auto& roll : (who->*Get(SavesOf())).savingThrow) roll = ieByte(in.pick(1, 20));
+		who->SetInternalFlag(IF_USEDSAVE, BitOp::NAND);
+		for (const int stat : { IE_SAVEVSSPELL, IE_SAVEVSBREATH, IE_SAVEVSDEATH, IE_SAVEVSWANDS, IE_SAVEVSPOLY }) Put(who, { { stat, third ? in.pick(-2, 12) : in.pick(0, 20) } });
+		Put(who, { { IE_LUCK, in.pick(-2, 2) } });
+		if (third) {
+			in.pick(0, 5);
+		} else {
+			Put(who, { { IE_CLASS, PickOf(in, classes) } });
+		}
+		Put(who, { { IE_KIT, kitOf(in.pick(0, 9)) } });
+		const int level = in.pick(0, 12);
+		const int second = in.pick(0, 12);
+		if (third) {
+			Put(who, { { IE_LEVELMAGE, level }, { IE_LEVELDRUID, second } });
+		} else {
+			Put(who, { { IE_LEVEL, level }, { IE_LEVEL2, second } });
+		}
+		Put(who, { { IE_RACE, in.pick(1, 4) } });
+		const int thief = in.pick(0, 3);
+		const int monk = std::max(0, in.pick(0, 3) - 2);
+		const bool evades = in.pick(0, 1);
+		if (third) Put(who, { { IE_LEVELTHIEF, thief }, { IE_LEVELMONK, monk }, { IE_FEATS1, evades ? int64_t(1) << int(Feat::ImprovedEvasion) : 0 } });
+
+		Effect fx;
+		const int by = in.pick(0, 3);
+		fx.CasterID = by == 0 ? who->GetGlobalID() : by == 1 ? 0 : caster->GetGlobalID();
+		const ieDword casterClass = PickOf(in, classes);
+		const int casterKit = in.pick(0, 9);
+		const int casterLevel = in.pick(0, 3);
+		if (!third) Put(caster, { { IE_CLASS, casterClass }, { IE_LEVEL, casterLevel }, { IE_LEVEL2, casterLevel } });
+		Put(caster, { { IE_KIT, kitOf(casterKit) } });
+		if (third) Put(caster, { { IE_LEVELMAGE, casterLevel } });
+
+		fx.Opcode = OpcodeNumber(in.pick(0, 2) ? "Damage" : "StrengthModifier");
+		fx.TimingMode = FX_DURATION_INSTANT_PERMANENT;
+		fx.ProbabilityRangeMax = 100;
+		fx.Resistance = FX_NO_RESIST_CAN_DISPEL;
+		fx.PrimaryType = in.pick(0, 9);
+		const int saves = in.pick(0, 2);
+		const int kinds = in.pick(0, 31);
+		fx.SavingThrowType = saves == 0 ? 1 << (kinds % 5) : saves == 1 ? kinds : 0;
+		if (in.pick(0, 7) == 0) fx.SavingThrowType |= 0x460;
+		fx.SavingThrowBonus = in.pick(-6, 6);
+		fx.Parameter1 = in.pick(0, 31);
+		const int damage = in.pick(0, 15);
+		fx.Parameter2 = (damage << 16) | in.pick(0, 4);
+		fx.IsVariable = in.pick(0, 3) << 8;
+		fx.IsSaveForHalfDamage = in.pick(0, 1);
+		if (in.pick(0, 1)) fx.Resource = ResRef("SPWI101");
+		fx.SourceRef = ResRef(sources[in.pick(0, 2)]);
+		fx.SourceType = in.pick(0, 2);
+		fx.SpellLevel = in.pick(0, 9);
+
+		for (Actor* one : { who, caster }) {
+			one->fxqueue = EffectQueue();
+			one->fxqueue.SetOwner(one);
+			const int kind = in.pick(0, 3);
+			const int bonus = in.pick(-4, 4);
+			if (kind) AddNamed(one, one == who ? "SpellResistance" : "SpellFocus", bonus, fx.PrimaryType + (kind == 2), 0, kind == 3);
+		}
+		const bool isAgainst = in.pick(0, 1);
+		const int race = in.pick(0, 3);
+		const int bonus = in.pick(0, 3);
+		if (isAgainst) AddNamed(who, "ACVsCreatureType", race, 4, bonus, false);
+
+		const std::string answer = Resistance(caster, who, fx);
+		s.Line("{} {} {} {}{}", n, answer, int32_t(fx.Parameter1), int((who->GetInternalFlag() & IF_USEDSAVE) != 0), Events());
+	}
+}
+
+// Rows behind those of the table, for relations that it does not have: STATE_ID of the target against the given value, by each relation 0..13 (12 and 13 do not exist).
+static constexpr int MORE_ROWS = 14;
+
+// Inputs 7341, 60 times: for the stats of "values" one of them, then five abilities 1..25, hit points 1..20, subrace 0..2, spell states 0..1 each of "states", levels of a thief 5..9 and of a monk
+// 0..1, rolls 1..20 and saving throws 0..20 five times, size of the circle 1..5. The owner 0..3 (0 is nobody, 1 the target, 2 a door), its allegiance and alignment as above. Three others: whether each is summoned, whether it is
+// dead, both 0..1. Time 0..215999, kind of the area 0..127, chapter 0..5, value 0..1 (1 is 0..8, 0 is one of "given"). "number" and a digit for each row, with "x" for the evasion of IWD2 (D1014), events.
+static void EffectTargets(VectorFile& file, const std::string& game)
+{
+	Map* map = ResistanceWorld(game);
+	Actor* who = AddCreature(map, "protagon", Point(600, 900));
+	Actor* other = AddCreature(map, "protagon", Point(640, 900));
+	std::vector<Actor*> crowd;
+	for (int i = 0; i < 3; ++i) crowd.push_back(AddCreature(map, "protagon", Point(700 + 40 * i, 900)));
+	Events();
+	gamedata->GetSpellProt(0);
+	auto& rows = (*gamedata).*Get(SpellRows());
+	const size_t evasion = std::find_if(rows.begin(), rows.end(), [](const IWDIDSEntry& row) { return row.stat == STI_EVASION; }) - rows.begin();
+	for (int i = 0; i < MORE_ROWS; ++i) {
+		IWDIDSEntry row;
+		row.stat = IE_STATE_ID;
+		row.value = 0xffffffff;
+		row.relation = DiffMode(i);
+		rows.push_back(row);
+	}
+	Section s(file, "effect targets in " + game, Section::ALL);
+	const std::vector<int64_t> sides { EA_PC, 5, EA_GOODCUTOFF, 31, EA_NEUTRAL, 199, EA_EVILCUTOFF, EA_ENEMY };
+	const std::vector<int64_t> alignments { 0, 0x11, 0x12, 0x13, 0x21, 0x22, 0x23, 0x31, 0x32, 0x33 };
+	const std::vector<std::pair<int, std::vector<int64_t>>> values {
+		{ IE_EA, sides },
+		{ IE_GENERAL, { 1, 2, 3, 4 } },
+		{ IE_RACE, { 1, 2, 3, 4, 101, 150, 152, 156, 159, 160, 161, 164, 166, 179, 184, 190, 215 } },
+		{ IE_CLASS, { 2, 4, 4, 5, 6, 7, 9, 15 } },
+		{ IE_SPECIFIC, { 0, 1, 150 } },
+		{ IE_SEX, { 1, 2, 6 } },
+		{ IE_ALIGNMENT, alignments },
+		{ IE_STATE_ID, { 0, 4, 5, 16, 0x1000, 0x40000, 0x400000, 0x441014 } },
+		{ IE_EXTSTATE_ID, { 0, 0x20000 } },
+		{ IE_ANIMATION_ID, { 0x6100, 0xf40b, 0xf41b, 0xe238, 0xe298, 0xe252 } },
+		{ IE_RESISTFIRE, { 0, 99, 100, 127 } },
+		{ IE_RESISTCOLD, { 0, 99, 100, 127 } },
+		{ IE_RESISTACID, { 0, 99, 100, 127 } },
+		{ IE_RESISTELECTRICITY, { 0, 99, 100, 127 } },
+		{ IE_RESISTPOISON, { 0, 99, 100, 127 } },
+		{ IE_MAGICDAMAGERESISTANCE, { 0, 99, 100, 127 } },
+		{ IE_KIT, { 0, 2, 0x4000, 7 } },
+	};
+	Inputs in { 7341 };
+	for (int n = 0; n < 60; ++n) {
+		for (const auto& stat : values) Put(who, { { stat.first, PickOf(in, stat.second) } });
+		for (const int stat : { IE_STR, IE_DEX, IE_CON, IE_INT, IE_WIS, IE_CHR }) Put(who, { { stat, in.pick(1, 25) } });
+		Put(who, { { IE_HITPOINTS, in.pick(1, 20) }, { IE_SUBRACE, in.pick(0, 2) } });
+		auto& states = who->*Get(SpellStatesOf());
+		std::fill(states.begin(), states.end(), 0);
+		for (const int state : { 1, 5, 38, 46, 47, 101, 102, 116 }) {
+			if (in.pick(0, 1)) who->SetSpellState(state);
+		}
+		const int thief = in.pick(5, 9);
+		const int monk = in.pick(0, 1);
+		if (game == "iwd2") {
+			Put(who, { { IE_LEVELTHIEF, thief }, { IE_LEVELMONK, monk } });
+		} else {
+			Put(who, { { IE_LEVEL, thief }, { IE_LEVEL2, thief } });
+		}
+		for (auto& roll : (who->*Get(SavesOf())).savingThrow) roll = ieByte(in.pick(1, 20));
+		for (const int stat : { IE_SAVEVSSPELL, IE_SAVEVSBREATH, IE_SAVEVSDEATH, IE_SAVEVSWANDS, IE_SAVEVSPOLY }) Put(who, { { stat, in.pick(0, 20) } });
+		const_cast<AvatarStruct&>(CharAnimations::GetAvatarStruct(who->GetAnims()->*Get(AvatarRow()))).CircleSize = in.pick(1, 5);
+		const int owned = in.pick(0, 3);
+		const Scriptable* owner = owned == 0 ? nullptr : owned == 1 ? static_cast<Scriptable*>(who) : owned == 2 ? static_cast<Scriptable*>(map->TMap->GetDoor(size_t(0))) : other;
+		Put(other, { { IE_EA, PickOf(in, sides) } });
+		Put(other, { { IE_ALIGNMENT, PickOf(in, alignments) } });
+		for (Actor* one : crowd) {
+			Put(one, { { IE_SEX, in.pick(0, 1) ? SEX_SUMMON : 1 } });
+			one->SetInternalFlag(IF_REALLYDIED, in.pick(0, 1) ? BitOp::OR : BitOp::NAND);
+		}
+		core->GetGame()->GameTime = in.pick(0, 215999);
+		map->AreaType = MapEnv(in.pick(0, 127));
+		core->GetGame()->locals[ieVariable("CHAPTER")] = in.pick(0, 5);
+		const bool isSmall = in.pick(0, 1);
+		const int small = in.pick(0, 8);
+		const ieDword given = PickOf(in, { 16, 38, 46, 101, 116, 150, 255, 0x1000, 0x40000, 0x20001 });
+		Effect fx;
+		std::string text;
+		for (size_t row = 0; row < rows.size(); ++row) {
+			if ((row == evasion && game == "iwd2") || (rows[row].stat == STI_MORAL_ALIGNMENT && !Scriptable::As<const Actor>(owner))) {
+				text += 'x';
+				continue;
+			}
+			text += EffectQueue::CheckIWDTargeting(owner, who, isSmall ? small : given, ieDword(row), &fx) ? '1' : '0';
+		}
+		s.Line("{} {}{}", n, text, Events());
+	}
+}
+
 static void EffectVectors(VectorFile& file)
 {
 	for (const char* game : { "bg1", "bg2", "bg2ee", "bgee", "how", "iwd", "iwd2", "pst" }) {
@@ -256,6 +617,16 @@ static void EffectVectors(VectorFile& file)
 	Guarded(file, "effect levels", [&] { EffectLevels(file); });
 	for (const char* game : { "bg2", "pst" }) Guarded(file, fmt::format("effect copies in {}", game), [&] { EffectCopies(file, game); });
 	Guarded(file, "lists of texts", [&] { TextLists(file); });
+	using Resisting = void (*)(VectorFile&, const std::string&);
+	const std::vector<std::tuple<const char*, std::vector<const char*>, Resisting>> resisting {
+		{ "chances and dice", { "bg2", "iwd2", "pst" }, EffectChances },
+		{ "resistance", { "bg2", "iwd2", "pst" }, EffectResistance },
+		{ "saves", { "bg2", "how", "iwd2", "pst" }, EffectSaves },
+		{ "targets", { "bg2", "iwd", "iwd2" }, EffectTargets },
+	};
+	for (const auto& one : resisting) {
+		for (const char* game : std::get<1>(one)) Guarded(file, fmt::format("effect {} in {}", std::get<0>(one), game), [&] { std::get<2>(one)(file, game); });
+	}
 }
 
 // ---- T625 ----
@@ -354,6 +725,80 @@ static void KnownEffects(VectorFile& file)
 				}
 			}
 			s.Line("{} ={}", i, line);
+		}
+	});
+	// Damage and StrengthModifier with a negative first parameter, and a saving throw that works (roll 20 of 10) or does not (roll 1): "game case amount = answer amount"
+	const std::string loss = "half of a loss (D1005)";
+	Guarded(file, "effect " + loss, [&] {
+		Section s(file, loss, Section::ALL);
+		struct Case {
+			const char* game;
+			const char* title;
+			const char* opcode;
+			int roll;
+			int half;
+			int flags;
+			bool evades;
+		};
+		const std::vector<Case> cases {
+			{ "bg2", "half", "StrengthModifier", 20, 1, 0, false }, { "bg2", "saved", "Damage", 20, 0, DamageFlags::SaveForHalf, false }, { "bg2", "failed", "Damage", 1, 0, DamageFlags::FailForHalf, false },
+			{ "iwd2", "evaded", "StrengthModifier", 1, 1, 0, true }
+		};
+		for (const auto& one : cases) {
+			InChild([&] {
+				Actor* who = AddCreature(ResistanceWorld(one.game), "protagon", Point(600, 900));
+				Put(who, { { IE_SAVEVSSPELL, one.game == std::string("iwd2") ? 0 : 10 } });
+				for (auto& roll : (who->*Get(SavesOf())).savingThrow) roll = ieByte(one.roll);
+				if (one.evades) Put(who, { { IE_FEATS1, int64_t(1) << int(Feat::ImprovedEvasion) } });
+				for (const int amount : { -10, -5, -1, 0, 7 }) {
+					Effect fx;
+					fx.Opcode = OpcodeNumber(one.opcode);
+					fx.TimingMode = FX_DURATION_INSTANT_PERMANENT;
+					fx.ProbabilityRangeMax = 100;
+					fx.SavingThrowType = 1;
+					fx.Parameter1 = amount;
+					fx.IsSaveForHalfDamage = one.half;
+					fx.IsVariable = one.flags;
+					const std::string answer = Resistance(nullptr, who, fx);
+					s.Line("{} {} {} = {} {}", one.game, one.title, amount, answer, int32_t(fx.Parameter1));
+				}
+			});
+		}
+	});
+	// IWD2, all rolls 10 and the effect without a level, so 10 is needed: "levels as thief and monk, bonuses for will and reflexes = answer"
+	const std::string evasion = "evasion against reflex (D1014)";
+	Guarded(file, "effect " + evasion, [&] {
+		Actor* who = AddCreature(ResistanceWorld("iwd2"), "protagon", Point(600, 900));
+		Put(who, { { IE_EA, EA_PC } });
+		for (auto& roll : (who->*Get(SavesOf())).savingThrow) roll = 10;
+		Events();
+		gamedata->GetSpellProt(0);
+		const auto& rows = (*gamedata).*Get(SpellRows());
+		const ieDword row = std::find_if(rows.begin(), rows.end(), [](const IWDIDSEntry& one) { return one.stat == STI_EVASION; }) - rows.begin();
+		Section s(file, evasion, Section::ALL);
+		for (const auto& levels : std::vector<std::pair<int, int>> { { 1, 0 }, { 2, 0 }, { 0, 1 }, { 0, 0 } }) {
+			for (const int will : { -5, 5 }) {
+				for (const int reflexes : { -5, 5 }) {
+					Put(who, { { IE_LEVELTHIEF, levels.first }, { IE_LEVELMONK, levels.second }, { IE_SAVEWILL, will }, { IE_SAVEREFLEX, reflexes } });
+					Effect fx;
+					s.Line("{} {} {} {} = {}", levels.first, levels.second, will, reflexes, int(EffectQueue::CheckIWDTargeting(nullptr, who, 0, row, &fx)));
+				}
+			}
+		}
+	});
+	// BG2, without an owner, who counts as neutral: "alignment = same, not the same"
+	const std::string moral = "alignment without an owner (D1019)";
+	Guarded(file, "effect " + moral, [&] {
+		Actor* who = AddCreature(ResistanceWorld("bg2"), "protagon", Point(600, 900));
+		gamedata->GetSpellProt(0);
+		const auto& rows = (*gamedata).*Get(SpellRows());
+		const ieDword row = std::find_if(rows.begin(), rows.end(), [](const IWDIDSEntry& one) { return one.stat == STI_MORAL_ALIGNMENT; }) - rows.begin();
+		Section s(file, moral, Section::ALL);
+		for (const int alignment : { 0, 0x11, 0x12, 0x13, 0x21, 0x22, 0x23, 0x31, 0x32, 0x33 }) {
+			Put(who, { { IE_ALIGNMENT, alignment } });
+			Effect fx;
+			const int same = EffectQueue::CheckIWDTargeting(nullptr, who, 0, row, &fx);
+			s.Line("{} = {}{}", alignment, same, int(EffectQueue::CheckIWDTargeting(nullptr, who, 0, row + 1, &fx)));
 		}
 	});
 }

@@ -326,6 +326,7 @@ C++ about 420 lines, Blood about 350.
 
 - `pub enum Result { Aborted, Applied, Permanent, NotApplied, Inserted }` (`FX_*`, `EffectQueue.h:20`), which slice 3 uses too.
 - `resist(mut, mut fx: LiveEffect, target: Option<ActorId>) -> Option<Result> needs {files}` (`CheckResistances`, 1081 to 1118). None means that the effect goes on. The order is: probability, level or dice, no target, antimagic, immunity, magic resistance, saving throws.
+- `owner_chance(world, mut fx, owner: Option<ScriptableRef>)` (1150 to 1155): a lowest chance of 100 with an actor as owner makes the highest chance the number of one of his stats. Added by the test coder, so that T731 can check it here. Slice 3 calls it before `resist`.
 - `is_out_of_level(mut, mut fx, target) -> bool` (`CheckLevel`, 690 to 733): an effect with the flag `DICED` rolls its dice here, after the caster level was added for `is_variable`.
 - `opcode_immunity(world, fx, target) -> Option<Result>` (746 to 764): `Protection:Opcode` gives `NotApplied`, `Protection:Opcode2` gives `Aborted`.
 - `resists_magic(mut, fx, target) -> bool` (954 to 994): in IWD2 a d20, else the random value of the effect. The sequencer of BG2 is the exception of 1107.
@@ -333,7 +334,7 @@ C++ about 420 lines, Blood about 350.
 
 **`fx/targets.blood`** (T734), new
 
-- `is_targeted(mut, owner: Option<ScriptableRef>, target: ActorId, value: u32, kind: u32, fx: LiveEffect) -> bool needs {files}` (`CheckIWDTargeting`, 2382 to 2521): D1014, D1016. The rows of `Tables.spell_protections` are kept in the rules. A row that names itself is false after 8 steps.
+- `is_targeted(mut, owner: Option<ScriptableRef>, target: ActorId, value: u32, kind: u32, fx: LiveEffect) -> bool needs {files}` (`CheckIWDTargeting`, 2382 to 2521): D1014, D1016, D1019. The rows of `Tables.spell_protections` are kept in `Rules.spell_protections`. A stat of 256 or more, or an actor without an area for a count of creatures or the kind of the area, fits nobody. A row that names itself is false after 8 steps.
 - `World.relation(owner, target) -> u32` (`EARelation`, `Core.cpp:221`), `World.count_summons(area, flags, sex) -> u32` (`Map.cpp:1621`), `compares` of `spawns.blood:354` with all relations of `DiffCore` (`GSUtils.cpp:1909`).
 
 **Files for the coders.** Test: `EffectQueue.cpp` 690 to 775, 954 to 1118, 2360 to 2521; `Effect.h`; `GSUtils.cpp` 1909 to 1937; `WorldVectorsCombat.h` 320 to 360 and 565 to 600 (`FullEffects`, `CombatFiles`); `WorldVectors6.h` 40 to 110 (`InGame`, `GiveEffect`); the tests of saving throws in `combat_tests.blood`.
@@ -345,11 +346,11 @@ Implementation: the same C++ lines; `combat.blood` 74 to 230 and 755 to 881; `le
 
 | Section | Seed | Inputs and what a line has | Scenario |
 |---|---|---|---|
-| `effect chances and dice` | 7311 | random value against both limits, stat of the owner for a limit of 100, levels, dice with and without the caster level: reached or not, parameter 1, half damage, draws | T731 |
+| `effect chances and dice in <game>`: bg2, iwd2, pst | 7311 | random value against both limits, stat of the owner for a limit of 100, levels, dice with and without the caster level: reached or not, parameter 1, half damage, draws | T731 |
 | `effect resistance in <game>`: bg2, iwd2, pst | 7321 | immunities, antimagic, magic resistance, own spells, worn effects, sequencer: result, texts, draws | T732 |
 | `effect saves in <game>`: bg2, how, iwd2, pst | 7331 | each kind of saving throw, schools, specialists, druids, evasion, half damage, only positive amounts | T733 |
-| `effect targets in <game>`: bg2, bg2ee, iwd, iwd2 | 7341 | each row of the table with several actors, owners, areas, hours and chapters | T734 |
-| known: `half of a loss (D1005)`, `evasion against reflex (D1014)` | 7332, 7342 | negative amounts; a thief and a monk with different numbers for will and reflex | T733, T734 |
+| `effect targets in <game>`: bg2, iwd, iwd2 (bg2ee reads the same table as bg2, and the repository has no `clastext.2da` for it) | 7341 | each row of the table with several actors, owners, areas, hours and chapters, and 14 more rows for the relations that the table does not have. The evasion of IWD2 is left out (D1014), and the moral alignment without a person as owner (D1019) | T734 |
+| known: `half of a loss (D1005)`, `evasion against reflex (D1014)`, `alignment without an owner (D1019)` | none | negative amounts; a thief and a monk with different numbers for will and reflex; each alignment | T733, T734 |
 
 #### Slice 3: queue
 
@@ -440,4 +441,6 @@ New small files (three SPL, two EFF, one ITM) go to `gemrb/tests/resources/effec
 13. `remove_level` also takes worn and permanent effects, and with "only the first" an effect without a source removes all (1661).
 14. A dispel rolls for each effect and not for each spell (1700).
 15. `remove_detrimental` removes all effects of an unknown kind (1552).
+16. Evasion looks only at levels: a thief of 7 and never a monk in BG, a thief of 2 or a monk in IWD2. A FIXME at 2460 asks for evasion itself.
+17. The sequencer of BG2 tells that the magic was resisted, though it goes on (989, 1108).
 
