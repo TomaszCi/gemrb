@@ -13,3 +13,4 @@
 2026-12-31 16:42 UTC stage 1: slice 3 vectors and tests done in 31 min with D1145 to D1147, three compilations. D1148 is new (an effect without a name ends C++ when resisted). The implementation of slice 3 starts
 2026-12-31 16:51 UTC stage 1: slice 3 implemented in 9 min with D1145 to D1147, 1317 tests of world, fx and formats pass without --guard. The orchestrator compared the queue with C++. One lint warning in effects_tests.blood:607 goes to the test coder of slice 4. The guarded run starts
 2026-12-31 16:58 UTC stage 1: review round 1 has read slices 1 to 3 beside the test coder of slice 4: 11 findings, 1 medium and 10 low, no difference from C++ that the three opcodes can show. 30 wrong versions are written, not run. Finding 1 goes into T743, the others wait until slice 4 is done
+2026-12-31 17:04 UTC stage 1: the guarded run of slice 3 passed, pushed
