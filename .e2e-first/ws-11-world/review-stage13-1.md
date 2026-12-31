@@ -1,8 +1,8 @@
 # Review 1 of stage 13 (tick of an area, tick of the game with weather, traces, checks), `ws-11-world`
 
-State: all four slices are read (`a7664fc0d..e1acea2a1`). The wrong versions have not run, so there is no verdict yet.
+State: all four slices are read (`a7664fc0d..e1acea2a1`). The wrong versions ran on `b80e62b33`, which only moved sections of the vector files.
 
-Paths: Blood files are below `blood/world/`, C++ files below `gemrb/core/`. All findings come from reading and from the committed vectors. Nothing was built or run.
+Paths: Blood files are below `blood/world/`, C++ files below `gemrb/core/`. All findings come from reading and from the committed vectors. Only the wrong versions were run, in a copy.
 
 ## Findings
 
@@ -18,13 +18,13 @@ Paths: Blood files are below `blood/world/`, C++ files below `gemrb/core/`. All 
 
 - `tick.blood:39` to `44`. All cases that leave `ar0100` have `:Elsewhere=1`, which loads `ar0110` before the ticks, and T628 travels between two ticks.
 - C++ `Game.cpp:1615` asks for `Maps.size()` in each pass, so a loaded area runs in the same tick. A master area goes to the front (`Game.cpp:739`), and the one that loaded it runs twice (point 4 under "Unsure").
-- Without a test, a list that is copied before the loop passes. Wrong version `b3` tries it.
+- Without a test, a list that is copied before the loop passes. Wrong version `b3` does this and survives.
 - Right: a test of `update_scripts` with an exit to an area that is not loaded, once as a master area and once not, with the ticks of both areas.
 
 ### 3. `test`, low: nothing shows that a tick gives back spawn points
 
 - `tick.blood:72`, C++ `Map.cpp:620`. The vectors of T721 and T722 have no spawn points among their facts, the test of the order (`tick_tests.blood:601`) sees only calls of services, and T564 too.
-- Without this call, a spawn point works once and never again. Wrong version `a23` tries it.
+- Without this call, a spawn point works once and never again. Wrong version `a23` leaves it out and survives.
 - Right: one point that waits, out of sight, with its time over: free after one `update_area`.
 
 ### 4. `test`, low: who says that nobody can leave is not compared
@@ -54,6 +54,27 @@ Paths: Blood files are below `blood/world/`, C++ files below `gemrb/core/`. All 
 - `tick_tests.blood:1135`, end of `check_remembered`: for each number of `last`, projectiles and paths, the test asks `world.find(id)` and then whether `core(who).id` is `id`. `find` (`world.blood:240`) makes its answer from `id` itself, so for doors, regions, containers, areas and the game this is always true. For actors it fails only if the `Arena` mixes up its slots.
 - So the part "every id in the state is known or gives `.None`" (`specs/blood-world-comparison/spec.md:44`) is not shown by this loop. The checks of party, NPCs, selected ones, queues and the lists of the areas before it are real.
 - Right: say in the comment that it checks the `Arena`, or ask something that can be wrong. Examples: who waits for a path is a living entry of `world.actors`, and no two objects have the same number.
+
+### 9. `test`, low: nobody is taken out of the area before his turn
+
+- `tick.blood:62`, C++ `Map.cpp:488`: whoever is no longer in the area is skipped. Wrong version `a6` leaves the check out and survives.
+- In all cases an actor leaves in his own turn or through an exit, which comes after the turns. The check only counts for one whom an earlier actor of the same queue has moved away.
+- Without it he would run in the old area too, and twice in this tick if the new one comes later in the list.
+- Right: two actors in the queue, and the turn of the first moves the second to `ar0110`. The second has no turn in `ar0100`, and one in `ar0110` if that comes later.
+
+### 10. `test`, low: no roll of the weather equals its chance
+
+- `rest.blood:270`, C++ `Map.cpp:3281`: `Rain >= Roll(1, 100)`. Wrong version `e1` has `>` and survives. The vectors have only the chances 0, 1, 50, 99 and 100, and no case shows a roll for rain that equals one of them.
+- With `>`, an area with the chance 100 would stay dry in one of 100 hours, and one with the chance 1 always. The roll for snow would then also be drawn.
+- The same holds for lightning (`Map.cpp:3282`) and snow (`3287`), which I did not try.
+- Right: read the roll from a copy of the random numbers, and use it as the chance: it rains. With one less it does not. The same for lightning and snow.
+
+### 11. `test`, low: the cutscene case of T723 cannot show what it is for
+
+- `spawns.blood:538`, C++ `GameControl.cpp:2780`: a change of the area does not center the view during a cutscene. Wrong version `f1` always centers and survives.
+- The case `a%selected=0 :Cutscene=1` (`WorldVectorsTick.h:742`) starts with `CenterOnActor` set, as each case without `:Centers=0` does. So the view moves anyway, to `320,720`.
+- A player would see the view jump away from the scene.
+- Right: a case `:Cutscene=1 :Centers=0`, whose view stays, and the same with `:Dialog=1`.
 
 ## "Unsure" in `design.md`: which are plain
 
@@ -88,4 +109,66 @@ Paths: Blood files are below `blood/world/`, C++ files below `gemrb/core/`. All 
 
 ## Wrong versions
 
-40 are prepared and not run yet. `h1` is the one for `combat_details`. Slice 4 changes no code of the port, so it brings none. The list still fits `e1acea2a1`: each old text occurs once.
+40 were tried: 35 caught, 5 survived. The tests passed without a change. None of the survivors is equivalent, each needs a test. Slice 4 changes no code of the port, so it brings none.
+
+| Name | File | What | Result |
+|---|---|---|---|
+| a1 | `tick.blood` | with the same y the last of the area runs first | caught |
+| a2 | `tick.blood` | any area with actors runs without members | caught |
+| a3 | `tick.blood` | the script of an area without members runs | caught |
+| a4 | `tick.blood` | frozen scripts stop the actors only in the next tick | caught |
+| a5 | `tick.blood` | the owner of a stop of the time stays after its end | caught |
+| a6 | `tick.blood` | who left the area still runs there | **survived**, finding 9 |
+| a7 | `tick.blood` | effects end for those for whom the time stands still | caught |
+| a8 | `tick.blood` | a helpless one needs both overrides to run | caught |
+| a9 | `tick.blood` | a keg of IWD2 does not run | caught |
+| a10 | `tick.blood` | effects of bodies are not cleaned up | caught |
+| a11 | `tick.blood` | an active body without IF_IDLE is only shown | caught |
+| a12 | `tick.blood` | who is out of his schedule runs | caught |
+| a13 | `tick.blood` | an unseen one waits for a difference of 4 | caught |
+| a14 | `tick.blood` | the check also counts out of the schedule | caught |
+| a15 | `tick.blood` | an enemy in view pauses again and again | caught |
+| a16 | `tick.blood` | a second enemy pauses too | caught |
+| a17 | `tick.blood` | a dead or resting enemy pauses | caught |
+| a18 | `tick.blood` | a member who is deleted does not stay as an NPC | caught |
+| a19 | `tick.blood` | the sound of a trap comes for each one in it | caught |
+| a20 | `tick.blood` | who is on the way to the world map uses an exit | caught |
+| a21 | `tick.blood` | in a dialog only those at the exit get the message | caught |
+| a22 | `tick.blood` | who has left sets off a trap (D1000) | caught |
+| a23 | `tick.blood` | spawn points never come back | **survived**, finding 3 |
+| a24 | `tick.blood` | the queues are not made again at the end of a tick | caught |
+| a25 | `tick.blood` | a fight never ends, as party_attack stays | caught |
+| b1 | `tick.blood` | the view does not follow the party in a pause | caught |
+| b2 | `tick.blood` | the first selected member of the list counts, not the lowest slot | caught |
+| b3 | `tick.blood` | an area that is loaded in a tick runs only in the next one | **survived**, finding 2 |
+| c1 | `timer.blood` | a pause does not count as real time | caught |
+| c2 | `timer.blood` | a tick applies effects without the rest of RefreshEffects | caught |
+| d1 | `draw_list.blood` | pictures bring no creatures of the file | caught |
+| d2 | `draw_list.blood` | who goes out of sight does not pause the game again | caught |
+| d3 | `draw_list.blood` | who casts at a place may rest | caught |
+| e1 | `rest.blood` | a roll that equals the chance brings no rain | **survived**, finding 10 |
+| e2 | `rest.blood` | lightning is rolled without rain too | caught |
+| e3 | `rest.blood` | confirmed rain is asked for again in each picture (D999) | caught |
+| e4 | `rest.blood` | it rains indoors | caught |
+| f1 | `spawns.blood` | a change of the area moves the view in a cutscene | **survived**, finding 11 |
+| g1 | `game.blood` | paths are not searched at the end of a tick | caught |
+| h1 | `combat.blood` | the chance to hit keeps its old base | caught |
+
+**Rules of `design.md` that were not tried**
+
+- 1: the lowest `y` runs first. Only the order with the same `y` was tried (`a1`).
+- 22: a trap that is switched off does not work, an exit does.
+- 23: `in_trap` is the index plus 1.
+- 25, one half: an exit needs its own id. Only the flags were tried (`a20`).
+- 28: regions run after containers, and spawns last.
+- 29: `game.core.ticks` goes up before the areas.
+- 35, one half: who has a target does not rest. Only the one who aims at a place was tried (`d3`).
+- 37, one half: snow is rolled only without rain.
+
+**Other rules that were not tried:** `IF_JUSTDIED` of a helpless one; slot 1 if no member is selected; the row of the bestiary with `ONE_BYTE_ANIMID`; `MC_ENABLED` of an enemy in IWD2; bodies in `hibernate`; the other reasons in `may_rest`; the option "Weather"; the fade without rain; `WB_INCREASE_STORM`; `>=` for lightning and snow; that `combat_details` keeps the old way in IWD2.
+
+## Verdict
+
+Not clean yet: 11 findings, all low. The only one that says the port acts differently from C++ is 1. Finding 5 is a needless visibility, 2, 3, 4, 8, 9, 10 and 11 are missing or weak tests, 6 and 7 are texts. D1003 comes on top.
+
+Round 2 has to look at the corrections, run `a6`, `a23`, `b3`, `e1` and `f1` again, and can take its own wrong versions from the rules that were not tried.

@@ -1935,6 +1935,7 @@ For one slice: as in stage 12. The test coder writes all C++ sections of the sli
 | WS-13, scripts | `Scripts.run`, `Scripts.execute` | through `update_scriptable` and `process_actions`. `EndDialog` when the area changes (`GameControl.cpp:2770`) is theirs too |
 | WS-14, saved games | `remove_area`, `exit_spawns` | dropping the areas that nobody needs (`DelMap`, 750 to 829), as they have to be saved first. `World.areas` only grows until then |
 | WS-15, GUI | the event of `SetTimedEvent` (1652 to 1660) | as `game.blood:46` says |
+| WS-14 and WS-16, start of a game | `change_map` with `forced` | whoever starts or loads a game calls it once with a member (`Interface.cpp:877` to `880`) and makes it `pub`. Without it `current` stays empty, and `update_timer` lets no time pass |
 | WS-16, main loop | `World.tick`, `begin_picture`, `advance_weather`, `draw_particles` | one `tick` for each pass of the loop, then for the current area one `begin_picture`, the parts, and `advance_weather`. Pixels stay there |
 
 **What earlier stages left**
@@ -2179,7 +2180,7 @@ Areas do not go before WS-14, so the orders use the two areas of the demo only.
 - An exit needs `LeaveArea` in `action.ids`, which the demo has. If D1000 does not show in the run, it is no difference: then its number goes, and the check stays out.
 - Each case with another version needs a process of its own (`InChild`).
 
-**Differences.** D999 and D1000, see `proposal.md`. Both get a section in `known_differences_world.txt` and a Blood test.
+**Differences.** D999 to D1003, see `proposal.md`. D999 and D1000 have a section in `known_differences_world.txt`, the others only a Blood test.
 
 **Unsure, ported as in C++, open points for the user**
 
@@ -2192,7 +2193,7 @@ Areas do not go before WS-14, so the orders use the two areas of the demo only.
 7. The two overrides of a helpless state count in different ways: either one is enough in `Map.cpp:505` and `FXOpcodes.cpp:2454`, `Actor.cpp:840` and `4031` ask for both.
 8. An enemy that comes into view beside another one is marked as noticed without a pause (`Map.cpp:1686`), so it causes none later, until it is out of sight.
 9. `StartRainOrSnow` overwrites the bits of the weather before it asks for `WB_INCREASESTORM` (`Game.cpp:2402` to `2404`), so the near thunder of "already raining" only comes if the caller gives this bit, and no caller does.
-10. `DrawMap` lets the actors of the last tick rest, also one who has gone to another area since. His place is then looked up in the wrong area (`Map.cpp:1026`). It changes only `IF_TRIGGER_AP` and `IF_IDLE`.
+10. Not unsure any more: D1003 (an actor who has left, in `DrawMap`).
 11. Blood only: `update_particles` says "drawn" also if it is too early for a step (D998), so with pictures less than 33 ms apart `WB_INCREASE_STORM` can go one picture earlier than in C++.
 12. For WS-12, plain: in the third edition the penalty to hit of diseases (`FXOpcodes.cpp:3214`) and of level drain (`6229`) is written only to the modified stat, and `ToHitStats::RefreshTotal` (`CombatInfo.cpp:207`) overwrites it before each attack.
 13. For WS-12, unsure: level drain takes away from `IE_TOHIT`, which helps the drained one where a lower value is better.
