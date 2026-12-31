@@ -112,15 +112,46 @@ A result that turns out to be a defect gets a D number, a run of C++ and a test,
 Decided by the user on 2026-12-31: 8, 17 and the second part of 13 are defects and corrected in Blood, so they left the list. They are D1145 (half damage without a saving throw),
 D1147 (the text of a sequencer) and D1146 (the first spell without a source). 5, 7 and 14 stay as in C++. No other one needs a decision now. 22 came later, with slice 3, and 23 to 27 with slice 4: these five stay as in C++, as the user decided on the same day.
 
+### Unsure results of the opcodes up to 0x70
+
+From the plan of stage 2, all read and not run. Lines are those of `gemrb/plugins/FXOpcodes/FXOpcodes.cpp`. Blood does the same as C++ until the user decides.
+
+| No. | What C++ and Blood do | Why it is unsure | Recommended |
+|---|---|---|---|
+| 30 | Poison of the kind "1 point every n seconds" waits n times the seconds of a round (1977) | disease (3172) and regeneration (3506) of the same kind count seconds. It makes such a poison about 6 times weaker in BG2 | ask the user, as a player notices it. Keep until then |
+| 31 | A permanent berserk, panic or blur keeps its bit, but loses its icon and its spell states after one refresh (1090 to 1121, 1883 to 1915, 2824) | the bit alone does most of the work | keep |
+| 32 | A permanent charm lasts one refresh (1259) | the comment says "don't stick if permanent" | keep |
+| 33 | A death by stone or ice with a body that falls apart sets the state and takes it away at once (1456, 1470, 1491) | the pieces of the body may need the state, but the bits "are turned off on death" by a comment | keep |
+| 34 | The envenomed blade of IWD2 adds its number to the constitution, a disease subtracts it (2003, 3191) | the data may hold a negative number | keep, there is no IWD2 data to check it |
+| 35 | Damage "only with fists" is refused if the slot of the fist is empty, the comment says "not selected" (1385 to 1392) | the slot always has the fist for persons of a class | keep |
+| 36 | A percentage of hit points is counted without a sign, so a negative one gives a very large number (1632, 1700, 1704) | a negative percentage has no meaning there. D1031 is about a negative base, which exists | keep |
+| 37 | The five saving throws always add and ignore the kind of change (2139 to 2181) | other stats know "set" and "percent" | keep, until a game file has another kind |
+| 38 | A slow on somebody with haste only takes the haste away, and slows him from the next refresh on. The icon of an improved haste is not looked for (2255 to 2258) | haste and slow should perhaps cancel each other | keep |
+| 39 | A second slow ends at once while another one runs, also if it would last longer (2259) | the target is free again when the first one ends | keep |
+| 40 | The cure of a stun removes the icons for "held" and "hopeless", and not the one for "stunned" (2443) | the stun shows its icon itself, so it goes with the effect | keep |
+| 41 | A magic weapon is only dispelled with a second parameter of 3 or more, so not by the kinds 0 to 2 (2650) | the comment speaks of the high word alone | keep |
+| 42 | A fade that is not permanent makes no progress, as each refresh starts from the base again (2842 to 2869) | it only moves by one step | keep |
+| 43 | The last of seven kinds of a summoned creature is never used, as the test ends one earlier (2880 to 2891) | a comment calls the values uncertain | keep |
+| 44 | The contagion of IWD2 has already lowered three abilities for this refresh when free action refuses it (3205 to 3212) | it lasts one refresh | keep |
+| 45 | Gold for somebody outside of the party is gone with the next refresh (3606) | it changes only the modified stat and ends | keep |
+| 46 | The second of two effects that change the sex ends itself instead of changing it back (2954) | two belts would give the first sex again, or not | keep |
+| 47 | The power word that blinds in PST counts its length in ticks and leaves the timing as it is (3067 to 3080) | 150 to 390 ticks are 10 to 26 seconds, which can be meant | keep, there is no PST data to check it |
+| 48 | In games with a fixed morale the opcode sets the base to 10 without asking who has morale (1855) | the other branch asks | keep |
+| 49 | An effect that turns undead and has a duration turns again in each refresh (3697) | its files have no duration as far as known | keep |
+| 50 | Two effects that set the chance to hit add up (2565) | a FIXME says that they should not | keep |
+| 51 | A disease of a percentage has no minimum of 1 point, a poison has one (3167, 1954) | a small percentage does nothing | keep |
+
 ## A handler that gives its effect a new timing
 
-For stage 2, with the first such handler, test first. No handler of stage 1 does it, so no test can show it yet.
+The first thing of slice 1 of stage 2, test first (T748, T749).
 
 `apply_effect` (`blood/fx/queue.blood`) writes an effect back to its list before the handler runs, so that a nested refresh does not run an ending effect twice. `EffectList.put_back` keeps an effect ended once it has ended in the list. So an effect whose time is over in this refresh stays ended, also if its handler sets a live timing.
 
-In C++ the handler has the effect itself, and its timing counts: the effect lives on (`EffectQueue.cpp:1217` and after). Handlers that set their own timing are for example `power_word_stun_iwd2` (`FXOpcodes.cpp:2389`), `MaybeTransformTo` (3706), the maze (6085), `fx_cloak_of_fear` (`IWDOpcodes.cpp:1217`) and `fx_call_lightning` (3084).
+In C++ the handler has the effect itself, and its timing counts: the effect lives on (`EffectQueue.cpp:1217` and after). Handlers that set their own timing are for example `power_word_stun_iwd2` (`FXOpcodes.cpp:2389`), `fx_kill_creature_type` (2589), `MaybeTransformTo` (3706), the maze (6085), `fx_cloak_of_fear` (`IWDOpcodes.cpp:1217`) and `fx_call_lightning` (3084).
 
-Right: if `apply_effect` itself ended the effect and the handler gave it a live timing, that timing goes back to the list. An effect that somebody else ended during the handler stays ended.
+The test uses the stun with the second parameter 2 and the timing 7. The handler then runs for the first time in the refresh in which the time is over, and gives the effect a rolled end. In C++ the target stays stunned until that end. In Blood it is free after one refresh.
+
+Right: if `apply_effect` itself ended the effect and the handler gave it a live timing, that timing goes back to the list. An effect that somebody else ended during the handler stays ended. The plan is in `design.md`, "Stage 2", slice 1.
 
 ## Left from the second review of stage 1
 
@@ -128,10 +159,10 @@ All are low and show nothing with the three opcodes of stage 1. Details are in `
 
 | Finding | What to do | When |
 |---|---|---|
-| 1 | Somebody who joins the party during a loop over the kinds 5 to 7 is passed over in C++, but not in Blood: `is_here` in `queue.blood` also asks `is_kept`, with a case in T737 | with the first handler that changes the party |
-| 6 | A test with a real refresh inside of the handler of an effect that ends by its time | stage 2, with the section above |
-| 7 | `kit != 0 &&` in `learning.blood` is always true there and can go | stage 2 |
-| 8 (`u11`) | A test that the place of the target is taken after the effects for the caster | with the first teleport |
-| 9 (`u15`) | A test that the old spell states do not count when a thing is put on | stage 2 |
-| `s5` of round 1 | A test that the refresh compares with the stats before the thing | stage 2, with the first opcode whose stat has a reaction |
+| 1 | Somebody who joins the party during a loop over the kinds 5 to 7 is passed over in C++, but not in Blood: `is_here` in `queue.blood` also asks `is_kept`, with a case in T737 | stage 2, slice 2 (T774), as the cure of a petrified one joins the party in IWD2 |
+| 6 | A test with a real refresh inside of the handler of an effect that ends by its time | stage 2, slice 1 (T749) |
+| 7 | `kit != 0 &&` in `learning.blood` is always true there and can go | stage 2, slice 1 |
+| 8 (`u11`) | A test that the place of the target is taken after the effects for the caster | stage 3, with the teleports |
+| 9 (`u15`) | A test that the old spell states do not count when a thing is put on | stage 2, slice 1 (T773) |
+| `s5` of round 1 | A test that the refresh compares with the stats before the thing | stage 2, slice 1 (T773), with ConstitutionModifier |
 | | The committed `learned spells` hold the result of C++: vectors for Spell:Learn need the undo of D1152 | stage 3 |

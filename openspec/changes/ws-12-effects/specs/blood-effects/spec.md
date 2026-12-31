@@ -154,3 +154,192 @@ The handler of an opcode SHALL be able to cast a spell through the service while
 - **THEN** the effect waits, then casts once and ends, and the list and the stats after each refresh are those of C++
 - **AND** the effects of the spell work in the same refresh
 - **AND** a spell that refreshes the actor again casts only once (D1150)
+
+### Requirement: R339 Effects with a new timing
+An effect whose handler gives it a new timing SHALL live as long as that timing says, unless something else has ended it.
+
+#### Scenario: T748 A stun that begins when a delay is over
+- **GIVEN** a stun of the kind that rolls its length, with a delay that ends in a refresh, on actors with few and many hit points
+- **WHEN** a Blood test refreshes them until after the rolled end
+- **THEN** the effect, its end, the state, the icon and the random draws are those of C++ in each refresh
+
+#### Scenario: T749 An effect that ends while its handler works
+- **GIVEN** an effect whose time is over and whose handler refreshes its own target, and a live effect that is ended while its handler works
+- **WHEN** a Blood test refreshes the target
+- **THEN** the handler runs once
+- **AND** an effect that something else has ended stays ended, also if its handler gives it a new timing
+
+### Requirement: R340 Opcodes that change numbers
+The opcodes up to 0x70 for stats, abilities, armor, chances to hit, hit points, luck, morale, skills and protections SHALL change an actor as C++ does.
+
+#### Scenario: T750 Plain numbers
+- **GIVEN** effects of each opcode for resistances, saving throws, skills and spell failure, with each kind of change, permanent and not
+- **WHEN** a Blood test applies them and refreshes the actor several times
+- **THEN** each changed stat, the list of effects and the random draws are those of C++
+- **AND** a permanent bonus of exceptional strength counts once (D1029)
+
+#### Scenario: T751 Abilities
+- **GIVEN** effects on the six abilities in four games, also with dice
+- **WHEN** a Blood test applies them and refreshes the actor several times
+- **THEN** the abilities, their reactions and the random draws are those of C++
+- **AND** the strength of a spell in Heart of Winter stops at 18 with its exceptional strength (D1021)
+- **AND** in IWD2 only the highest bonus and the lowest malus count (D1022)
+- **AND** in PST a charm removes the other effects of its spell only when it starts (D1034)
+
+#### Scenario: T752 Armor class, attacks and chance to hit
+- **GIVEN** effects with each kind of armor and each kind of change, on actors with shields and weapons for two hands
+- **WHEN** a Blood test applies them and refreshes the actor several times
+- **THEN** the parts and sums, the attacks and the order in the list are those of C++
+- **AND** a percentage of a base below 0 has a sign (D1031)
+- **AND** the weapon in use decides about a bonus that needs a free hand (D1039)
+
+#### Scenario: T753 Hit points, luck and morale
+- **GIVEN** effects on the highest hit points, luck and morale, on the living, the dead and the frozen
+- **WHEN** a Blood test applies them and refreshes the actor several times
+- **THEN** the stats, the hit points and the random draws are those of C++
+
+#### Scenario: T754 Opcodes that only stay in the list
+- **GIVEN** effects whose rule is asked by others, and protections from projectiles, opcodes and spell levels
+- **WHEN** a Blood test applies them and refreshes the actor several times
+- **THEN** they stay as in C++ and set the same bits
+- **AND** a protection from a level below 0 does nothing (D1042)
+
+### Requirement: R341 Opcodes for states and their cures
+The opcodes up to 0x70 that set or cure a state SHALL do it with the icons, spell states, actions and numbers of C++, and a permanent state SHALL last until it is cured.
+
+#### Scenario: T755 States
+- **GIVEN** actors who are dead, protected or already in the state
+- **WHEN** a Blood test applies berserk, invisibility, silence, blindness, feeblemind, deafness, blur and others, and refreshes the actors
+- **THEN** the states, icons, numbers and lists are those of C++
+- **AND** the length of a blindness in the enhanced editions is rolled once with the right die (D1024)
+- **AND** a permanent invisibility or blindness changes no base stat (D1029, D1037)
+- **AND** a blur in PST removes the other effects of its spell only when it starts (D1034)
+
+#### Scenario: T756 Charms
+- **GIVEN** up to three charms of all kinds by friends, enemies and nobody
+- **WHEN** a Blood test applies them and refreshes the actor several times
+- **THEN** the allegiance, the texts and the list are those of C++
+- **AND** a newer charm also works in the refresh in which an older one ends (D1036)
+
+#### Scenario: T757 Haste and slowness
+- **GIVEN** effects of haste and slowness on one actor, in any order
+- **WHEN** a Blood test applies them and refreshes the actor several times
+- **THEN** the speed, the attacks, the icons and the list are those of C++
+- **AND** permanent ones last until they are cured (D1035, D1038)
+
+#### Scenario: T758 Sleep and panic
+- **GIVEN** actors of several races, with and without a caster
+- **WHEN** a Blood test applies them and refreshes the actor several times
+- **THEN** the states, the actions, the sounds and the effects that lay them down are those of C++
+- **AND** a sleeper stands up when the sleep ends, in PST too, and not after a sleep without an end (D1040)
+
+#### Scenario: T759 Cures
+- **GIVEN** actors with a state in the base, by an effect, and with its icon
+- **WHEN** a Blood test applies each cure
+- **THEN** the base, the list and the icons are those of C++, and other states stay
+- **AND** a petrified one who can join is back in the party in IWD2
+
+#### Scenario: T774 Somebody who joins the party during a loop
+- **GIVEN** an effect for all outside of the party whose handler takes one of them into it
+- **WHEN** a Blood test applies it
+- **THEN** the new member is passed over, as in C++
+
+### Requirement: R342 Opcodes that harm and heal
+The opcodes up to 0x70 for damage, death, raising, healing, poison, disease, dispels and turning SHALL act as C++ does, without its defects.
+
+#### Scenario: T760 Damage
+- **GIVEN** effects of damage with each kind, by persons, doors and nobody
+- **WHEN** a Blood test applies them
+- **THEN** the hit points, triggers, draws and events are those of C++, and no effect stays
+
+#### Scenario: T761 Death, healing and raising
+- **GIVEN** each kind of death, creatures of a kind that shall die, and raising from another area
+- **WHEN** a Blood test applies the effects
+- **THEN** the states, the experience, the events and the place are those of C++
+- **AND** a creature whose kind is killed after a delay dies in the next refresh
+- **AND** raising without a caster leaves the actor in its place (D1153)
+
+#### Scenario: T762 Poison
+- **GIVEN** each kind of poison, alone and with others
+- **WHEN** a Blood test applies them and refreshes the actor several times, tick by tick
+- **THEN** the damage in each tick is that of C++
+- **AND** the last second and a poison without an end do not divide by 0 (D1020)
+- **AND** of equal poisons one works (D1026)
+- **AND** the constitution is back after an envenomed blade (D1029)
+
+#### Scenario: T763 Diseases
+- **GIVEN** each kind of disease, alone and with others
+- **WHEN** a Blood test applies them and refreshes the actor several times, tick by tick
+- **THEN** the abilities and the damage are those of C++
+- **AND** of equal diseases one works (D1025)
+- **AND** the penalties to the armor class and to hit count (D1027)
+- **AND** the icon and the state show in each refresh (D1028)
+
+#### Scenario: T764 Regeneration
+- **GIVEN** each kind of regeneration, also on somebody with haste
+- **WHEN** a Blood test applies them and refreshes the actor several times, tick by tick
+- **THEN** the hit points in each tick are those of C++
+- **AND** the icon shows in each refresh (D1028)
+
+#### Scenario: T765 Dispels and turning undead
+- **GIVEN** magic weapons, effects of several levels, and undead
+- **WHEN** a Blood test dispels and turns them
+- **THEN** what ends, the random draws and the events are those of C++
+- **AND** a stronger dispeller removes a magic weapon more often (D1023)
+
+### Requirement: R343 Opcodes for looks and persons
+The opcodes up to 0x70 for colors, looks, identity, scripts, experience, gold and reputation SHALL change what C++ changes.
+
+#### Scenario: T766 Colors
+- **GIVEN** effects of each opcode with a color, with a thing in each hand and none
+- **WHEN** a Blood test applies them and refreshes the actor several times
+- **THEN** the colors and the changes of the figure are those of C++
+- **AND** a worn weapon with a glow makes its wearer glow
+
+#### Scenario: T767 Looks and identity
+- **GIVEN** effects for transparency, animations, sex, allegiance, alignment, names, portraits, scripts and sparkles
+- **WHEN** a Blood test applies them and refreshes the actor several times
+- **THEN** the actor, the list and the area are those of C++
+- **AND** an alignment without its part for law stays (D1041)
+- **AND** a script for a slot that does not exist changes nothing (D1044)
+
+#### Scenario: T768 Experience, gold and reputation
+- **GIVEN** members and strangers, and changes of each kind
+- **WHEN** a Blood test applies them
+- **THEN** the stats, the gold and the reputation are those of C++
+- **AND** a loss of more reputation than there is gives the lowest one (D1043)
+
+### Requirement: R344 Opcodes for slots, things and summons
+The opcodes up to 0x70 for spell slots, things and summoned creatures SHALL act as C++ does, without its defects.
+
+#### Scenario: T769 Spell slots
+- **GIVEN** bonus slots by level, by mask and doubled, for both books
+- **WHEN** a Blood test applies them and refreshes the actor several times
+- **THEN** the slots and the memorized spells are those of C++
+- **AND** the doubling of one level doubles this level and nothing else (D1032, D1033)
+- **AND** if one of two things is taken off, the slots are those that the other one gives
+
+#### Scenario: T770 Things that are made, removed and freed from a curse
+- **GIVEN** actors with shields, full backpacks and cursed things
+- **WHEN** a Blood test applies the effects and lets their time end
+- **THEN** the inventory, the weapon in use, the list and the sounds are those of C++
+- **AND** the curse of a named thing goes also with empty slots (D1030)
+
+#### Scenario: T771 Summoned creatures
+- **GIVEN** summoners of each side, doors and nobody, with and without an animation and an end
+- **WHEN** a Blood test summons creatures and lets them vanish
+- **THEN** the creatures, their allegiance, the limit and the events are those of C++
+
+### Requirement: R345 What waited for the first opcodes
+Modal states and things that are put on SHALL use the real effects.
+
+#### Scenario: T772 A modal state that ends
+- **GIVEN** an actor whose modal spell has changed a stat for good
+- **WHEN** a Blood test ends the modal state
+- **THEN** the effects of the spell end and the permanent change is taken back exactly (D1004)
+
+#### Scenario: T773 A thing that is put on
+- **GIVEN** a thing that changes the constitution, on somebody with a spell state of an effect that has ended
+- **WHEN** a Blood test puts it on
+- **THEN** the hit points react to the difference from the stats before the thing
+- **AND** the old spell state does not count

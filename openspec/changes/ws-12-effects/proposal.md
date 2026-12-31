@@ -46,6 +46,34 @@ Stage 1, found by reading all of `Effect.*`, `EffectQueue.*`, `EffectMgr.h` and 
 | D1150 | an effect that casts a spell when somebody has a thing is still alive while it casts, so a spell that refreshes him makes it cast again without an end (`FXOpcodes.cpp:5469` to 5471, 1255) | it has ended before it casts | it ends C++ |
 | D1151 | a school above 26 shifts the bit of the kit by 32 or more, which gives the bonus of another school (`Actor.cpp:617`) | such a school has no specialists, also in the saving throws of IWD2 and when a spell is learned | undefined |
 | D1152 | a specialist learns the spells of his own school worse and all others better: the 15 is added to a roll that fails if it is too high (`Actor.cpp:6458` to 6467) | his own school is 15 easier, all others are 15 harder | yes |
+| D1020 | a poison or disease of a percentage divides by 0 with less than a second left, and wraps for an effect without an end (`FXOpcodes.cpp:958` to 968) | it counts at least one second. Without an end the part of a second is 0, so poison does 1 point each time until its total is reached, and a disease nothing | read. It can end C++ |
+| D1021 | the limit of 18 for the spell strength of Heart of Winter never works, and neither does the exceptional strength, as the kind is overwritten before both tests (2346 to 2371) | both work. The die is rolled once, and a strength that is above 18 already is not lowered | read |
+| D1022 | in the third edition bonuses of different size for one ability add up, as only effects with the same number are counted, and one that was set aside does not come back when the better one ends (895 to 932) | only the highest bonus and the lowest malus count, in each refresh anew. Permanent ones are not touched | read |
+| D1023 | the dispel of a magic weapon has its two levels swapped, so a stronger dispeller has less chance (2661) | the level of the dispeller counts for him | read |
+| D1024 | the die for the length of a blindness in the enhanced editions is 65536 times too large, as its high word is not shifted, and it is rolled in each refresh (3083 to 3086) | the sides are the high word, rolled once | read |
+| D1025 | of two equal diseases neither works (3157) | the last one works | read |
+| D1026 | with an ended or another poison in the list, two equal ones can both work or both rest, as one number counts effects of the same size and the other one all of them (1936) | the last one works | read |
+| D1027 | the penalties of a disease to the armor class and to hit are lost in the same refresh, as the sums are written over (3213, 3214) | they are part of the sums | read |
+| D1028 | the icon of a disease and of regeneration, and the state "diseased", show only in the ticks that do something (3151 to 3259, 3491 to 3535) | they show in each refresh in which the effect works | read |
+| D1029 | permanent effects that stay in the list change the base again in each refresh: the bonus of exceptional strength (3470), the saving throws of an improved invisibility (1773 to 1779), blindness (3097 to 3101), and the constitution of an envenomed blade (2003) | the strength bonus changes the base once and is done. The other three change the modified stats, so that a cure takes them away | read |
+| D1030 | removing the curse of a named thing uses a null pointer for an empty slot (2042) | empty slots are passed over | read. It ends C++ |
+| D1031 | a percentage of a base below 0 gives about 42949672 for the chance to hit, as D926 (2570) | the percentage has a sign | read |
+| D1032 | bonus slots of a wizard with 0x200 double one level and then also add to the tenth level (2303 to 2316) | they double this level and nothing else | read |
+| D1033 | the same of a priest adds its own number of the level instead of doubling, and the number 0 changes a level far outside (2769 to 2773) | as D1032 | read |
+| D1034 | in PST the charm of a mage and the blur take away all other effects of their spell in each refresh (1269 to 1276, 2816 to 2823). Of the blur only if there is another one | only when they start | read |
+| D1035 | a permanent slow lasts one refresh (2247 to 2271) | it stays until it is cured | read |
+| D1036 | in the refresh in which an older charm ends, a newer one does not work, as one count has the ended ones and the other not (1167) | it works. Only live charms count | read |
+| D1037 | a permanent invisibility puts its bonus of 4 to hit into the base, where it stays after the end of the invisibility (1745) | the bonus is there as long as the invisibility | read |
+| D1038 | of a permanent haste only the bit stays after one refresh: speed, kind and icon are gone (1548 to 1589) | it stays until it is cured, as D1035 | read |
+| D1039 | whether a weapon for two hands forbids a bonus is asked of the first weapon slot and not of the weapon in use (989 to 994) | the weapon in use | read |
+| D1040 | after a sleep in PST the sleeper stands up 15 times too early, as seconds are counted as ticks. After a sleep without an end the time wraps (2219 to 2221) | he stands up when the sleep ends, and not after one without an end | read |
+| D1041 | turning around an alignment without its part for law reads outside of a table (2620) | such an alignment does not change | undefined |
+| D1042 | a protection from a spell level below 0 shifts by a negative number (3576) | it does nothing | undefined |
+| D1043 | a loss of more reputation than there is gives the highest reputation in the enhanced editions, as D923 (3666) | the lowest one | read |
+| D1044 | a script for a slot of 8 or more ends the program (3312, `Scriptable.cpp:122`) | nothing changes | it ends C++ |
+| D1153 | raising somebody by an effect without a caster and without an owner uses a null pointer (944 to 948) | he is raised where he is | it ends C++ |
+
+Those of stage 2 were confirmed by reading only. Lines without a file are those of `FXOpcodes.cpp`. The test coder writes "yes" when a run has shown them.
 
 Reserved for the later stages. They come from the surveys and were only read. The planner of the stage confirms each one, its test coder shows it in a run, and one that proves wrong is dropped with a line here.
 Numbers without a description are free.
@@ -53,13 +81,14 @@ Numbers without a description are free.
 | Stage | Numbers | Used so far | Where they are described |
 |---|---|---|---|
 | 1 | D1004 to D1019 | to D1019 | above |
-| 2 | D1020 to D1044 | to D1035 | `design.md`, "Stage 2" |
+| 2 | D1020 to D1044, D1153 | all | above |
 | 3 | D1045 to D1069 | to D1056 | `design.md`, "Stage 3" |
 | 4 | D1070 to D1094 | to D1090 | `design.md`, "Stage 4" |
 | 5 | D1095 to D1114 | to D1102 | `design.md`, "Stage 5" |
 | 6 | D1115 to D1134 | to D1123 | `design.md`, "Stage 6" |
 | 7 | D1135 to D1144 | none | |
-| 1, more | from D1145 | to D1152 | above |
+| 1, more | D1145 to D1152 | all | above |
+| free for any stage | from D1154 | none | |
 
 ## Out of scope
 
@@ -91,6 +120,17 @@ The user switched to the mode `auto` on 2026-12-31: there is no stop after the p
 - **Unsure results of the queue**, decided by the user on 2026-12-31, with the numbers of `migration/blood/ws-12-effects.md`: 8, 13 and 17 are corrected in Blood (D1145 to D1147, tests T745 to T747, together with slice 3).
   7 stays as in C++: antimagic also skips immunity, magic resistance and saving throws. 14 stays too: a dispel rolls for each effect. 5 stays as well: any value in `IsVariable` adds the caster level to the dice, also for damage.
 - **Findings of the review, round 1:** the table at the end of `.e2e-first/ws-12-effects/review-stage1-1.md` says what happens with each one.
+- **Numbers of stage 2:** requirements R339 to R345, scenarios T748 to T774, differences D1020 to D1044 and D1153, open points 30 to 51. D1036 to D1044 and D1153 are new, found while planning. None of D1020 to D1035 was dropped.
+- **Slices of stage 2:** stats, states, harm, things. The first is the largest in C++, but half of its handlers are one call of one function.
+- **A new timing from a handler** (T748): the queue marks an entry that it ended itself for its time, and only such an entry takes a live timing back. Whatever else ends an entry during the handler wins. In C++ the last one who writes wins, but no handler of this stage has both.
+- **Lasting states** (D1029, D1035, D1037, D1038): a state with numbers or icons next to its bit stays in the list and changes only the modified stats, whatever its timing. The alternative, to write everything into the base once, could not be cured.
+- **Permanent berserk, panic and blur** lose their icon and spell states in the same way, but their bit does the work and stays. They are kept as in C++ (open point 31).
+- **The limit of the spell strength** (D1021) never lowers a strength above 18, though the formula of C++ would.
+- **The exceptional strength of the spell** (D1021) never lowers one that is higher already. C++ would set it, but its line is never reached.
+- **Slice 1 is done in two parts:** first the new timing with the stun (T748, T749), test first, then the rest. All later slices use the same line form and the same queue.
+- **A percentage without an end** (D1020) has a part of 0 for each second, and not the whole damage at once.
+- **The vectors of the opcodes** have a header of their own, `WorldVectorsOpcodes.h`, and one line form that prints every stat that changed.
+- **Joining the party during a loop** (finding 1) comes in slice 2, with the cure of a petrified member in IWD2. The place after a teleport (28, `u11`) stays with stage 3.
 
 ## Open points for the user
 

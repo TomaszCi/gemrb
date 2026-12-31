@@ -42,3 +42,8 @@ From 14:01 to 20:09 UTC, 6 h 8 min. Rounded from the lines above. Some parts ran
 | gate | | | 25 |
 
 Wrong versions: 40 in 10 min, 6 again in 2 min, 15 in 5 min.
+
+## Stage 2
+
+2026-12-31 20:15 UTC stage 2: branch TomaszCi/ws-12-stg-2 from origin/blood-migration, mode auto. The C++ build runs, the planner starts beside it
+2026-12-31 20:32 UTC stage 2: C++ build done, the oracle runs on the untouched state. The plan is written (4 slices, R339 to R345, T748 to T774, D1020 to D1044 and D1153, unsure 30 to 51), checked by the orchestrator against C++, approved by mode auto

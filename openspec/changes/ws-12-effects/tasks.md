@@ -1,6 +1,6 @@
 Each slice has a test coder, then an implementation coder. A stage ends with green Blood tests (`blood check`, `blood lint`, `blood test --guard`) and a commit.
 Before a stage starts, read `migration/blood/stage.md` (how a stage runs) and `.e2e-first/ws-12-effects/next-stage.md` (what this one needs, written by the stage before).
-Only stage 1 is split. The planner of each later stage adds its slices to `design.md`, its requirements to the specs and its tasks here.
+Stages 1 and 2 are split. The planner of each later stage adds its slices to `design.md`, its requirements to the specs and its tasks here.
 
 ## 1. Before the first slice
 
@@ -22,9 +22,23 @@ Only stage 1 is split. The planner of each later stage adds its slices to `desig
 - [x] 2.1.11 Stage 1 review, round 2: the corrections of round 1, with at most 15 wrong versions
 - [x] 2.1.12 Stage 1 gate: `vectors_e2e.py`, then `blood/check.sh full`
 - [x] 2.1.13 Stage 1 commit, with `next-stage.md` for stage 2
-- [ ] 2.1.14 What the second review of stage 1 left: the section "Left from the second review of stage 1" in `migration/blood/ws-12-effects.md`
-- [ ] 2.2 Stage 2: opcodes of `FXOpcodes.cpp` up to 0x70, `set_modal`, bonus slots, glow of a weapon
-- [ ] 2.3 Stage 3: opcodes 0x71 to 0xe6, spells that an effect teaches, tests for D989, D991 and D994
+- [ ] 2.1.14 What the second review of stage 1 left: the section "Left from the second review of stage 1" in `migration/blood/ws-12-effects.md`. Findings 6, 7, `u15` and `s5` go with 2.2.1 and 2.2.2, finding 1 with 2.2.3 and 2.2.4, finding 8 and the undo of D1152 with stage 3
+- [ ] 2.2.1a Stage 2, slice 1 stats, the new timing, vectors and tests: `WorldVectorsOpcodes.h` with its common line form, the section `a stun that begins with a delay in ...`, T748 and T749
+- [ ] 2.2.1b The new timing, implementation: `is_over` in `queue.blood` and `effects.blood`, the handler of State:Stun
+- [ ] 2.2.1c Stage 2, slice 1 stats, the others, vectors and tests: T750 to T754, T772 and T773, with D1021, D1022, D1029, D1031, D1034, D1039 and D1042
+- [ ] 2.2.2 Stage 2, slice 1 stats, the others, implementation: `fx/stats.blood`, the setters in `stats.blood`, `set_modal` with `Effects.undo_spell`, and `kit != 0 &&` in `learning.blood`
+- [ ] 2.2.3 Stage 2, slice 2 states, vectors and tests: T755 to T759 and T774 with D1024, D1029 and D1034 to D1038 and D1040
+- [ ] 2.2.4 Stage 2, slice 2 states, implementation: `fx/states.blood`, `fx/cures.blood`, `World.set_script`, and who joins the party during a loop in `queue.blood`
+- [ ] 2.2.5 Stage 2, slice 3 harm, vectors and tests: T760 to T765 with D1020, D1023, D1025 to D1029 and D1153
+- [ ] 2.2.6 Stage 2, slice 3 harm, implementation: `fx/harm.blood` and the cures of poison and disease
+- [ ] 2.2.7 Stage 2, slice 4 things, vectors and tests: T766 to T771 with D1030, D1032, D1033, D1041, D1043 and D1044. The layers `Equipping` and `Womanly` go
+- [ ] 2.2.8 Stage 2, slice 4 things, implementation: `fx/{looks,things,summons}.blood`, `world/summons.blood`, and the slots of a level counted again in `spellbook.blood`
+- [ ] 2.2.9 Stage 2 documents: `blood/AGENTS.md`, `migration/blood/ws-12-effects.md` with the leftovers of stage 1 that are done
+- [ ] 2.2.10 Stage 2 review, round 1, with wrong versions for each handler that uses its effect after a nested call
+- [ ] 2.2.11 Stage 2 review, round 2: the corrections of round 1, with at most 15 wrong versions
+- [ ] 2.2.12 Stage 2 gate: `vectors_e2e.py`, then `blood/check.sh full`
+- [ ] 2.2.13 Stage 2 commit, with `next-stage.md` for stage 3
+- [ ] 2.3 Stage 3: opcodes 0x71 to 0xe6, spells that an effect teaches, tests for D989, D991 and D994, and the last two findings of 2.1.14
 - [ ] 2.4 Stage 4: opcodes from 0xe7, copies and puppets, giving back spells
 - [ ] 2.5 Stage 5: `IWDOpcodes.cpp`
 - [ ] 2.6 Stage 6: `PSTOpcodes.cpp`. No `shortcut:` for WS-12 is left

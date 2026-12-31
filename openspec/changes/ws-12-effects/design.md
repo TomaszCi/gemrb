@@ -76,30 +76,10 @@ Each stage starts after the one before it is ticked in `tasks.md`.
 ### Stage 2
 
 - **C++:** FX:862 to 3761 with the helpers before 980 (`HandleBonus` 876, `HandleMainStatBonus` 895, `PlayRemoveEffect` 934, `Resurrect` 942, percentage damage 960). 3761 to 3762 is a clean cut. The handlers of 0xf1, 0x118 and 0x74 stand in these lines and come here, those of 0x6d, 0x7e, 0xaf, 0xb0, 0xb9 and 0xfb do not.
-- **Fills in:** nothing new of the service. Damage, death and stats now call `apply_all` with real changes. New helpers of the world: `HandleFxBonus` of the armor class and to hit (`CombatInfo.cpp:154`, 278), adding icons, setting spell states, `GetSpellAbilityDie`, `HackColorEffects` (EQ:2176), `MaybeTransformTo`, `SummonCreature` (`Interface.cpp:1704`), a script in a slot.
+- **Fills in:** nothing new of the service. Damage, death and stats now call `apply_all` with real changes. The slices, the vectors and what each handler does after a nested call are in the section "Stage 2" at the end of this file. New helpers of the world: `HandleFxBonus` of the armor class and to hit (`CombatInfo.cpp:154`, 278), adding icons, setting spell states, `HackColorEffects` (EQ:2176), `MaybeTransformTo`, `SummonCreature` (`Interface.cpp:1704`), a script in a slot.
 - **From WS-11:** `modal.blood:69` (`Effects.undo_spell`), the glow of a weapon, bonus slots, the layers `Undoing` and `item_spells_tests`.
-- **Defects:**
-
-  | Id | FX | Defect, and what is right |
-  |---|---|---|
-  | D1020 | 963 | percentage damage divides by 0 with less than a second left, and wraps for effects without an end. At least one second |
-  | D1021 | 2350, 2368 | the limit of 18 of the spell strength never works, as its kind is overwritten before the test. The limit counts |
-  | D1022 | 895 to 932 | in the third edition bonuses of different size for an ability add up. Only the highest counts, also in the next refresh |
-  | D1023 | 2661 | the dispel of a magic weapon has its arguments swapped, so a stronger dispeller has less chance |
-  | D1024 | 3084 | blindness of the enhanced editions: the die is 65536 times too large and is rolled in each tick |
-  | D1025 | 3158 | of two equal diseases neither works. One does |
-  | D1026 | 1936 | with another poison in front, two equal ones both work. One does |
-  | D1027 | 3213, 3214 | the penalties of a disease to the armor class and to hit are lost in the same refresh. They count |
-  | D1028 | 3151, 3478 | the icons of disease and regeneration, and the spell state, show only in ticks that do something |
-  | D1029 | 3470, 1775, 3097, 2003 | permanent effects change the base again in each refresh, as they give `FX_APPLIED`. Once |
-  | D1030 | 2042 | remove curse with a named thing uses a null pointer for an empty slot |
-  | D1031 | 2570 | a percentage of a base below 0 gives about 42949672, as D926 |
-  | D1032 | 2305 | bonus slots of a wizard with 0x200 also add to the tenth level. They double one level and nothing else |
-  | D1033 | 2770 | the same of a priest adds instead of doubling |
-  | D1034 | 1269 | charisma in PST removes all other effects of its spell in each tick. Only when it starts |
-  | D1035 | 2247 | a permanent slow lasts one refresh |
-
-- **Open points:** "Unsure" for lines below 3762 in `survey-fx-1.md`, first the poison "per second" that is multiplied by the seconds of a round (1977).
+- **Defects:** D1020 to D1044 and D1153. All were confirmed by reading the lines, and none was dropped. The table is in `proposal.md`, and the slices and the runs are in the section "Stage 2" at the end of this file.
+- **Open points:** 30 to 51 in `migration/blood/ws-12-effects.md`, first the poison "per second" that is multiplied by the seconds of a round (1977).
 
 ### Stage 3
 
@@ -443,3 +423,291 @@ The tests are in `blood/world/effect_services_tests.blood`. No handler of stage 
 
 **Unsure, ported as it is.** The list is in `migration/blood/ws-12-effects.md`, "Open points". New ones go there too, and none stops a slice.
 
+### Stage 2
+
+Four slices, in this order: **stats** (first the new timing, then everything that changes a number), **states** (states and what cures them), **harm** (damage, death, raising, poison, disease, dispels, turning), **things** (looks, persons, slots, things, summons).
+The abbreviations are those of stage 1. `Result` is that of `gemrb.fx`. Every handler has the shape of "Data model", so only its name stands here: `name (C++ lines)`. "Permanent" and "Applied" are its results. Numbers without a file are lines of `FXOpcodes.cpp`.
+The signatures were not compiled. The test coder of a slice writes them as stubs first, may add names, and writes them here.
+
+| Slice | Handlers | C++ lines | Blood, about | Files in `blood/fx` |
+|---|---|---|---|---|
+| 1 stats | 50 (one is there: FatigueModifier) | 850, and 60 of `CombatInfo.cpp` | 650 | `queue.blood`, `stats.blood` |
+| 2 states | 25 | 650 | 600 | `states.blood`, `cures.blood` |
+| 3 harm | 12 | 580 | 550 | `harm.blood`, `cures.blood` |
+| 4 things | 28 | 520, and 170 of `Interface.cpp` and `EffectQueue.cpp` | 600 | `looks.blood`, `things.blood`, `summons.blood` |
+
+**Where stage 2 ends**
+
+| To | Through | What crosses |
+|---|---|---|
+| stages 3 to 6 | `dispatch` | the arm `not_ported` keeps every opcode from 0x71 on. Effects that a handler of this stage makes with such an opcode join the list and change nothing: `AnimationStateChange` (sleep), `AvatarRemovalModifier` (summons), `Item:Remove` after a delay works |
+| stage 3 | `Icon:Display`, `State:Hold*` | the cures of this stage remove them by their number. The icon itself comes with its opcode, and with it the layer `Enchanted` can go |
+| stage 3 | the place after a teleport | unsure 28 and finding 8 (`u11`). `Resurrect` moves its target between areas, but no spell of the vectors has a second effect behind it that asks for the place |
+| stage 5 | `SetSpellState`, `EXTSTATE_*`, `RemoveSpell` of the seven eyes | the helpers are public after slice 2, the eyes themselves are IWD |
+| WS-13 | `World.named_action` | `State:Panic` makes its action by name, as `World.panic` does |
+
+**The vectors of this stage.** A new file `blood/e2e/WorldVectorsOpcodes.h`, included in `WorldVectors.h` behind `WorldVectorsEffects.h`. Its `OpcodeVectors(file)` is called at the end of `EffectVectors`, and its `KnownOpcodes(file)` at the end of `KnownEffects`, so that new sections stand behind `spells without a caster or a level` and behind `a thing that is put on counts twice (D1149)`.
+A slice adds its sections at the end of both functions. That is the order in which the generator writes them.
+One form for nearly all sections, so that no branch needs a line of its own:
+
+- `OpcodeWorld(game)`: `EffectWorld` with a member of the party ("who", human, fighter 7, strength 16, all abilities 10 to 16, hit points 40 of 60), an enemy mage of level 10 ("other") at 40 pixels, and a neutral person. The hour is `EFFECT_TIME`. `appliesLists` is on, as the handlers cast and copy.
+- One case: draw the opcode by its **name** (`OpcodeNumber`, a name that the game does not have is skipped after its draws), the parameters, the timing out of 0, 1, 2, 9, 4 (delay) and 7, and what the target had before (stats, states, 0 to 3 other effects). Then `AddEffect`, and 3 refreshes after 0, 7 and 60 ticks.
+- One line for each step: result of the first application, random draws, `QueuedEffects`, and `Changed(who)`: each of the 256 stats whose base or modified value is not that of the same person before the case, as `stat=base/modified`, the seven parts of the armor class and the eight of to hit if they changed, the icons, the spell states as numbers, and the events (texts, sounds, actions).
+- An input that reaches a defect with a D number is not drawn in these sections. It has its own section `known: ...`, all of whose lines the test undoes or replaces. Each such exclusion is a line in the comment above the section.
+- `Changed` in Blood is one function in `blood/world/opcode_stats_tests.blood`, which the tests of the other slices use too, as they are in one package.
+
+Existing sections cover what the services below the handlers do, so no new section repeats it: `damage in`, `more damage in`, `what damage does in` (World.damage), `more deaths in`, `the fallen in`, `reactions to a death in` (World.die), `resurrections in`, `the fallen who are raised in` (World.resurrect), `turning undead in`, `the start of a panic`, `what a panic does`, `the end of a charm`,
+`attacks with haste`, `changes of stats in` (limits and reactions), `effect levels`, `a dispel at the same level (D1013)`, `effect copies in`, `bonus slots of worn items`, `bonus slots that end`, `changes of all colors that stand still`, `particles`, `slots of the party`, `carrying ...`, `more special attacks in`. The new sections only compare which service a handler calls, with which numbers, how often, and what it leaves in the list.
+
+#### Slice 1: stats
+
+C++ about 910 lines, Blood about 650.
+
+**`queue.blood` and `blood/world/effects.blood`** (T748, T749), before any handler
+
+- **The handler:** `State:Stun` with the second parameter 2 (`power_word_stun_iwd2`, 2376 to 2395, called in 2419 to 2424). It sets the timing 0x1000 and an end of 1 to 4, 2 to 8 or 4 to 16 rounds from now, and gives `Applied`.
+- **How it comes to its first application in the refresh in which its time is over:** with the timing 7. `kind_of` is delayed, `is_relative` is false, so the duration is an absolute time. Until then the queue gives `NotApplied` before the handler, and `first_apply` stays 1. At its time `triggered(7)` is `JUST_EXPIRED`, and the handler runs.
+- **How the test shows the difference:** hit points 40, 90, 140 and 160, the effect with the timing 7 and an end in 10 ticks. Refreshes at 0, 10, 11, one tick before and one after the rolled end, and a `clean_up` after each. In C++ the actor is stunned (`STATE_STUNNED`, `IE_HELD` only in the refresh of the roll, the icon) until the rolled end, and the entry has the timing 4096.
+  Blood today writes `JUST_EXPIRED` back, so the state is there for one refresh and the entry is gone after the clean up. 160 hit points give `NotApplied` in both.
+- **Correction:** `LiveEffect.is_over: bool = false`, set by `apply_effect` on `fx` if it is the queue itself that gives `JUST_EXPIRED` for the time, before the first `put_back`, and cleared on `fx` when the handler is back. `EffectList.put_back` keeps an entry ended if its timing is `JUST_EXPIRED` **and `is_over` is false**:
+  only the queue sets the mark, so whatever ended a live entry during the handler (`expire`, `remove_level`, `dispel`, a handler itself as in D1150) wins over the timing that the handler gives. A function that ends effects passes over an entry that is over already, as in C++. `is_over` is not saved and not in `QueuedEffect`.
+- A nested refresh of an entry that is over finds `JUST_EXPIRED` and does nothing, as now.
+- T749: a real refresh inside of the handler of an effect that ends by its time (finding 6 of review 2): the timing 7 with `ApplyEffectItem` and `ECAST` with the change 4 of `TiedEffects`: one cast. And on the list itself, as no opcode of this stage does both and `dispatch` has no place for a handler of a test: a live entry that `remove_opcode` ends stays ended when `put_back` brings a live timing, and an entry with `is_over` takes it. This half is without C++.
+
+**`blood/world/stats.blood`, `modal.blood`** (T750 to T753)
+
+- `Actor.set_natural_armor(mut a, value: i32)`, `Actor.add_deflection(mut a, value: i32)`, `Actor.change_armor(mut a, rules: Rules, amount: i32, permanent: bool)` (`CombatInfo.cpp:108`, 117, 154: in a game with `REVERSE_TOHIT` the amount is subtracted. Permanent changes the natural part and the base stat).
+- `Actor.set_base_to_hit(mut a, value: i32)`, `Actor.add_to_hit(mut a, value: i32)`, `Actor.change_to_hit(mut a, rules, amount, permanent)` (228, 267, 278). All end in `sum_armor` and `sum_to_hit`, which stay `priv` and plain.
+- `Actor.set_spell_state(mut a, state: u32) -> bool` (`Actor.cpp`, `SetSpellState`: true if it was set already, or does not exist), and `pub` for `Actor.show_icon`.
+- `World.set_modal(mut world, id, state, force) needs Effects`: `Effects.undo_spell(mut world, source, id)` in place of `remove_source` (`Actor.cpp:6603`), outside of the closure of `modify_actor`. The callers `death.blood:115`, `movement.blood:538`, `attack.blood:141` and `rest.blood:445` and theirs get `needs Effects`. The `shortcut:` in line 69 goes.
+
+**`fx/stats.blood`**
+
+- `by_timing(mut world, fx, target, stat: u32) -> Result needs {files}, Effects, GuiRules`: `adjust_base` if the timing is `PERMANENT`, else `adjust_stat`; `Permanent`. A kind of change from 11 on changes nothing. `fatigue` moves here from `basics.blood` and is one call of it.
+  The opcodes: Acid-, Cold-, Fire-, Electricity-, MagicalFire-, MagicalCold-, Slashing-, Crushing-, Piercing-, MissilesResistance (2066 to 2115, 3325 to 3388), OpenLocks, FindTraps, PickPockets, Intoxication, Tracking (3391 to 3454), StrengthBonus (3467, D1029), MoraleBreak (3635).
+- `in_list(mut world, fx, target, stat) -> Result`: always `adjust_stat`, `Applied`: MagicDamageResistance (2118), Stealth (2686), Level (3457), DamageBonus outside of the Icewind Dales (3008).
+- `ability(…, stat)` (1264, 1344, 1526, 1719, 2340, 2476) with `ability_bonus(world, fx, target, stat) -> u32` (HandleMainStatBonus, 895, D1022): the value to add, without a write into the effect. `strength` (D1021), `dexterity` with its die, `charisma` with its dice and the undoing of its spell in PST (D1034).
+  The dice are `world.tables.spell_ability_die(world.active_class(actor), 0, 1 or 2)`, which exists.
+- `armor_class` (980 to 1036, D1039): `Inserted` for the kind 16, else `Permanent`, `Applied` if a shield or a weapon for two hands stops it. `attacks` (1039), `to_hit` (2551, D1031), `damage_bonus_by_kind` (3024), `saving_throw(…, stat)` (2139 to 2181, subtracts with `REVERSE_TOHIT`).
+- `lore` (1804), `luck` (1823), `morale` (1845), `most_hit_points` (1645), `spell_failure` (2695), `alchemy` (2736), `spell_duration` (3540), `stun` (2397, with the part above) and `cure_stun` (2437, compared with the other cures in slice 2). `stun` is the first user of `loses_eye`, which slice 2 describes, so slice 1 writes it into `fx/states.blood`.
+- `immunity(…, bits)` (3317, 3565), `level_immunity` (3572, D1042). The 23 names of `fx_generic_effect` (3558) join the arm `generic()` in `dispatch`: ACVsCreatureType, AnimationOverrideData, CantUseItem, CantUseItemType, CastSpellOnCriticalHit, CastSpellOnCriticalMiss, ChangeCritical, CriticalMissModifier, DamageVsCreature, DisableRest, EnchantmentBonus, EnchantmentVsCreatureType, HLA, IgnoreReputationBreakingPoint, MinimumBaseStats, Protection:Animation, SaveVsSchoolModifier, SetMeleeEffect, SetRangedEffect, SpellFocus, SpellResistance, ToHitVsCreature. Protection:Creature is there.
+
+**Rule 2, `fx` after a nested call.** `adjust_base`, `adjust_stat` and `change_base` react (constitution, levels, morale, hit points), and a reaction reaches `Effects` through deaths, abilities of classes and `undo_spell`.
+`most_hit_points` sets `is_variable` before it changes the base, and calls `put_back` before that. `charisma` clears the source, calls `put_back`, undoes the spell and gives the source back. `strength` and `dexterity` write the rolled number and `put_back` before the change. All others read `fx` before the call and not after it.
+
+**Defects.** D1021 (2346 to 2371), D1022 (895 to 932), D1029 for the strength bonus (3470), D1031 (2570), D1034 for charisma (1269 to 1276), D1039 (989 to 994), D1042 (3576 to 3578). What Blood does is in `proposal.md`. The rules that need more than a sentence:
+
+- D1021: the kind stays 3 and `parameter4` is 1 after the roll, so that the die is rolled once and a saved effect knows that it has rolled. In the games with `IWD_MAP_DIMENSIONS` the amount of a refresh is the smaller of the roll and `max(0, 18 - strength)`, taken anew each time, and a strength of exactly 18 after that gets the column 2 of `clssplab` as its exceptional strength, if that is more than it has.
+  Without that flag there is no limit, but the exceptional strength counts too. Permanent effects do both to the base.
+- D1022: of all live effects of the opcode with the kind "add" that are not permanent, only the first one with the highest amount above 0 and the first one with the lowest amount below 0 count, all others add 0. An effect that is not in the list yet (`id` 0) adds only what it has more than the best one there, as that one has been added in this refresh. Nothing is written into an effect. Only with `RULES_3ED`.
+
+**Files for the coders.** Test: 862 to 932, 980 to 1061, 1264 to 1291, 1344 to 1356, 1526 to 1544, 1645 to 1731, 1804 to 1864, 2066 to 2181, 2340 to 2446, 2476 to 2488, 2551 to 2579, 2686 to 2752, 3008 to 3053, 3317 to 3475, 3540 to 3583, 3635 to 3643; `CombatInfo.cpp` 80 to 300; `EffectQueue.cpp` 1140 to 1270; `WorldVectorsEffects.h` 1 to 60 and 608 to 780; `effect_queue_tests.blood` 1 to 115.
+Implementation: the same C++ lines; `fx/{queue,basics,dispatch}.blood`; `effects.blood` 1 to 160; `stat_changes.blood` 40 to 280; `stats.blood` 220 to 240, 400 to 500 and 575; `modal.blood` 60 to 110; `formats/rules.blood` 72.
+
+**Older tests that change.**
+
+- `stats_tests.blood:139` (`Undoing`): `undo_spell` calls `gemrb.fx.undo_spell` and puts the fatigue of C++ (0xFFFFFFFF, D1004) in for FATIIMM, as `Struck` in `fights_tests.blood:39` does. The copy of the opcode in it goes. The committed lines stay.
+- `effect_queue_tests.blood`, T735 "the list has the new timing before the handler works": the entries of an effect whose time is over also have `is_over`.
+- Tests of `World.set_modal` tie `Effects`. T740 and the undoing of a modal spell: a new case, not a changed one.
+- `learning.blood:45`: `kit != 0 &&` goes (finding 7), no test changes.
+- New, not changed (T773): the refresh after a thing is put on compares with the stats before it (`s5`), with a ring with ConstitutionModifier, whose stat has a reaction; and the old spell states do not count when a thing is put on (`u15`). Both in `effect_services_tests.blood`, the ring from `make.py`.
+
+**Vectors.**
+
+| Section | Seed | Inputs and what a line has | Scenario |
+|---|---|---|---|
+| `a stun that begins with a delay in {bg2,iwd2}` | 7441 | hit points 40, 90, 140, 160 and 0 to 200 drawn, the timings 0, 4 and 7, a second stun in the list: the common form with 8 refreshes and clean ups | T748 |
+| `opcodes of numbers in {bg2,how,iwd2,pst}` | 7451 | every opcode of `by_timing`, `in_list`, `saving_throw`, lore, alchemy, spell failure with the kinds 0 to 9, spell duration 0 to 3, attacks -12 to 12: kinds of change 0 to 11, amounts -30 to 130 | T750 |
+| `opcodes of abilities in {bg2,how,iwd2,pst}` | 7461 | six abilities, kinds 0 to 2 and the die of dexterity, one effect of the opcode at most in IWD2, dice in PST | T751 |
+| `opcodes of armor and hitting in {bg2,how,iwd2,pst}` | 7471 | the kinds 0 to 16 with their bits, natural armor above and below the number, is_variable with and without shield; to hit with the three kinds; DamageBonusModifier and DamageBonusModifier2 with the kinds 0 to 14; two effects each, so that the place in front of the list shows (`Inserted`) | T752 |
+| `opcodes of hit points, luck and morale in {bg2,bgee,pst}` | 7481 | the kinds 0 to 5 with and without the first application, dead, frozen and 0 hit points; dice of luck in PST; morale with berserk, with the flag for a fixed morale, and somebody without morale | T753 |
+| `opcodes that stay in the list in {bg2,iwd2}` | 7491 | the 23 names, the protections from projectiles and opcodes, spell levels 0 to 11 | T754 |
+| known: `the limit of the strength of a spell (D1021)` | 7462 | strength 10 to 19 in Heart of Winter, warrior and mage, 2 refreshes | T751 |
+| known: `bonuses of different size in IWD2 (D1022)` | 7463 | two and three effects of -3 to 5 on one ability, 3 refreshes, the first one ends | T751 |
+| known: `permanent changes that repeat (D1029)` | 7492 | the strength bonus, 3 refreshes. Slices 2 and 3 have sections of their own | T750 |
+| known: `a percentage of a number below 0 (D1031)` | 7472 | base to hit -5 to 5, 50 and 150 percent | T752 |
+| known: `a charm that ends its own spell (D1034)` | 7464 | charisma in PST with another effect of the same spell behind it, 3 refreshes | T751 |
+| known: `a weapon for two hands that is not in use (D1039)` | 7473 | such a weapon in the first and in the second slot, with each of them in use | T752 |
+
+D1042 shifts by a negative number, so C++ has no defined result. It goes to `BLOOD_ONLY`.
+
+#### Slice 2: states
+
+C++ about 650 lines, Blood about 600.
+
+**`gemrb.world`**
+
+- `World.adjusted_time` (`modal.blood:104`) and `World.named_action` (378) get `pub`. `World.remove_icon(mut world, id, icon: u32)`: ends the effects of `Icon:Display` with this second parameter, which many cures do.
+- `World.set_script(mut world, who: ScriptableRef, name, slot: u32, ai: bool = false)` (`Scriptable.cpp:120`, D1044): for `cure_petrified` here, and for SetAIScript in slice 4.
+- `queue.blood`, `is_here` in `add_effect` also asks that nobody of the kinds 5 to 7 has become `is_kept` since the loop began (finding 1 of review 2). Here, as `cure_petrified` is the first handler that takes somebody into the party.
+
+**`fx/states.blood`** (T755 to T758)
+
+- `loses_eye(mut world, target, name: str, spell: u64, bit: u32) -> bool needs {files}, Effects, GuiRules`: the eyes of the mind, of fortitude, of venom and of the spirit end instead of the target being harmed (1159, 1422, 1876, 1928, 2188, 2411, 3060, 3280). The handler gives `Aborted`.
+- `state_by_timing(…, bits) -> Result`: the bits in the base if permanent, else in the modified stat; `Permanent`: silence (2184), infravision (2786), nondetection (2925).
+- `berserk` (1078), `charm` for `State:Charmed` and `ControlCreature` (1141, D1036), `haste` (1548, D1038), `slow` (2247, D1035), `invisible` (1736, D1029, D1037), `panic` (1868), `sleep` for `State:Helpless` and `State:Sleep` (2205, D1040), `blind` (3056, D1024, D1029), `feeblemind` (3126), `deaf` (3278), `blur` (2808, D1034).
+
+**`fx/cures.blood`** (T759)
+
+- `cure(mut world, target, bits: u32, names: [str], icons: [u32]) -> Result`: takes the bits out of the base, ends the effects of the opcodes with these names and the icons; `NotApplied`. With it: sleep (1066), berserk (1131), silence (2467), blind (3117), feeblemind (3141), infravision (2799), nondetection (2938), deaf (3299), and in slice 3 poison and disease.
+- `cure_invisible` (2450: not with nondetection, and not while a state override runs), `cure_frozen` (1515), `cure_petrified` (2322, joins the party in IWD2 and sets four scripts).
+
+**Rule 2.** `berserk` equips the best weapon first, which refreshes the target: `put_back` before it, and nothing of `fx` is written after it. `invisible` with the kind 1 applies a copy on its owner through `apply_copy`, and then writes the parameters 3 and 4: it writes them first and calls `put_back`. `sleep` applies two effects of `AnimationStateChange`, then reads its timing: it takes what it needs before.
+`blur` in PST as `charisma`. `panic` selects, speaks and adds an action (`Scripts` through a later step only), and reads `fx` before. `charm` calls `change_stat` with a reaction last. `loses_eye` changes the base and ends in `Aborted`, so a lost write does not matter.
+
+**Defects.** D1024 (3083 to 3086), D1029 for invisibility (1773 to 1779) and blindness (3097 to 3101), D1034 for blur (2816 to 2823), D1035 (2247 to 2271), D1036 (1166 to 1170), D1037 (1745 to 1747), D1038 (1556 to 1588), D1040 (2219 to 2221).
+
+- One rule for D1029, D1035, D1037 and D1038: a state that has numbers or icons next to its bit changes only the modified stats in each refresh and stays in the list (`Applied`), whatever its timing. A cure then takes all of it away, as the FIXME in 1797 and the comment in 3111 want it.
+- Haste and slowness: a permanent one of either kind still takes the bit of the other one out of the base, as C++ does, so that a base state from an old file goes.
+
+**Files for the coders.** Test: 934 to 939, 1066 to 1261, 1515 to 1523, 1548 to 1589, 1736 to 1801, 1868 to 1918, 2184 to 2271, 2322 to 2337, 2450 to 2473, 2786 to 2834, 2925 to 2944, 3056 to 3148, 3278 to 3303; `Actor.cpp`: AddPortraitIcon, SetSpellState, GetAdjustedTime, EquipBestWeapon; the sections `the start of a panic` and `the end of a charm` in `WorldVectors6.h`.
+Implementation: the same C++ lines; `modal.blood` 100 to 112 and 378 to 445; `stats.blood` 424 to 500; `inventory.blood` 700 to 715; `effects.blood` 100 to 170 and 370 to 430; `party.blood` 125 to 175 and 386; `queue.blood` 215 to 326.
+
+**Older tests that change.** `effect_services_tests.blood`, T739 "undead can resist being turned": the charm of `ControlCreature` now works, the entry has to be in the list as before. T737 gets a case for finding 1. The sections `attacks with haste`, `the end of a charm` and `overlays in` set their stats by hand and stay.
+`stats_tests.blood:728` (`Enchanted`) stays for the bonus of the dexterity, which no opcode gives, and for its icons until stage 3 has `Icon:Display`. Its comment says so then.
+
+**Vectors.**
+
+| Section | Seed | Inputs and what a line has | Scenario |
+|---|---|---|---|
+| `opcodes of states in {bg2,bg2ee,how,iwd2,pst}` | 7501 | berserk 0 to 2 for a member and a stranger with a bow, invisibility 0 to 3, silence, blindness (0 and 1 in PST), feeblemind, deafness, blur, infravision, nondetection; the target dead, with blood rage, with each of the seven eyes, or with the state already | T755 |
+| `opcodes of charms in {bg2,iwd2}` | 7511 | the kinds 0 to 6 and 1000 to 1005, member or not, caster friend, enemy, door or nobody, a general that fits or not, up to three charms whose ends are apart, with blood rage and protection from evil | T756 |
+| `opcodes of haste and slowness in {bg2,iwd2}` | 7521 | up to three effects of both opcodes with the kinds 0 to 3, free action, aegis, a base state of either | T757 |
+| `opcodes of sleep and panic in {bg2,how,iwd2}` | 7531 | races, is_variable, the kinds 0 and 1; panic with and without a caster, at a tick that begins a round and at others, with an action of its own running: actions, sounds, selection | T758 |
+| `opcodes that cure states in {bg2,iwd2,pst}` | 7541 | each cure of this slice and that of the stun, on somebody with the base state, with effects of it, with its icon, and with those of two others; invisibility with nondetection and with a state override; frozen with 0 and 5 hit points; petrified in IWD2 as a stranger who can join | T759 |
+| known: `a charm behind one that ends (D1036)` | 7512 | two charms, the first ends in the second refresh | T756 |
+| known: `states that last for good in BG2 and BG2 EE (D1029, D1035, D1037, D1038)` | 7522 | invisibility, blindness, haste and slowness with the timing 1, 4 refreshes, then their cure | T755, T757 |
+| known: `the length of a blindness in BG2 EE (D1024)` | 7502 | 1d2 to 3d6, 3 refreshes: end and draws | T755 |
+| known: `a second blur in PST (D1034)` | 7503 | blur of two spells with another effect each, 3 refreshes | T755 |
+| known: `standing up after a sleep in {bg2,pst} (D1040)` | 7532 | a sleep of 1, 5 and 20 rounds and one for good: the effect that stands up and its time | T758 |
+
+#### Slice 3: harm
+
+C++ about 580 lines, Blood about 550.
+
+**`fx/harm.blood`** (T760 to T765)
+
+- `share_per_second(world, fx, actor) -> Option<(i32, i32)>` (HandlePercentageDamage, 958, D1020): the whole damage and the part of a second. At least one second; without an end the part is 0. The callers write it into the effect.
+- `is_repeated(actor, fx) -> bool` (1936, 3157, D1025, D1026): a later live effect of the same opcode, both parameters and the resource is in the list. For a new effect: never.
+- `damage` (1372): the kind of damage from the high word, 3 as a kind of change counts as 0, the trigger "hit by" with the third parameter, invulnerable ones in IWD2. It fills a `Blow` with the critical bonus, the bits of the saving throw and `is_variable`.
+- `death` for `Death`, `Death2`, `Death3` (1418): a death ward stops only `Death2`. No experience in a cutscene, and the event of the plot window if everybody is dead. `kill_kind` (2583) becomes `Death` with the timing 1. With the timing 7 this is the second handler with a new timing: in C++ the target dies in the next refresh.
+- `raise(mut world, owner, target, fx) needs {files}, Effects, GuiRules, Creatures` (Resurrect, 942, D1153): `World.move_between_areas`, which gets `pub`, if the area of the caster is another one, then `World.resurrect`. `cure_death` (2128), `hit_points` (1609, with `special_healing` 1592).
+- `poison` (1921, D1020, D1026, D1029), `disease` (3151, D1025, D1027, D1028), `regeneration` (3478, D1028), `dispel` (2645, D1023), `turn` for `TurnUndead` and `RetreatFrom2` (3683).
+
+**`fx/cures.blood`**: poison (1360), disease (3263).
+
+**Rule 2.** `poison` writes the parameters 1 and 5 and calls `put_back` before `World.damage` (a death ends effects, and a blow casts) and before the copy for the constitution. `disease` lowers the number of dice of a mold touch before the damage. `regeneration` writes the parameter 5 before the healing. `hit_points` raises the dead and removes effects first: it calls `put_back` before, and reads only its own copy after.
+`dispel` takes a thing out of its slot, which refreshes the target, then dispels with its own number, level and first parameter, read before. `damage`, `death`, `kill_kind` and `turn` read everything first. An effect of these that dies with its target must not come back: `put_back` does nothing if the list has no such number.
+
+**Defects.** D1020 (958 to 968), D1023 (2661), D1025 (3157 to 3160), D1026 (1935 to 1939), D1027 (3213, 3214), D1028 (3151 to 3259, 3491 to 3535), D1029 for the envenomed blade (2003), D1153 (944 to 948).
+
+- D1028: the icon and the state "diseased" come right after `is_repeated`, before the kinds. A disease that gives `NotApplied` shows neither. For regeneration the icon comes first, also in the refresh of the first application.
+- D1027: `change_armor(-2, false)` and `change_to_hit(-2, false)`. Both opcodes only do this with `RULES_3ED`.
+- D1029: the poison of an envenomed blade changes the modified constitution in each refresh, also with a permanent timing, by an effect with the timing 0x1000.
+
+**Files for the coders.** Test: 942 to 968, 1360 to 1512, 1592 to 1640, 1921 to 2024, 2128 to 2136, 2583 to 2596, 2645 to 2683, 3151 to 3275, 3478 to 3537, 3683 to 3698; `opcode_params.h`; `Actor.cpp` 4323 to 4470; the comments above `damage in` (`WorldVectors.h` 3200 to 3280), `more deaths in`, `the fallen who are raised in`.
+Implementation: the same C++ lines; `damage.blood` 20 to 140; `death.blood` 50 to 130 and 400 to 440; `effects.blood` 135 to 160 and 197 to 250; `modal.blood` 337 to 376; `party.blood` 580 to 615; `inventory.blood` 828.
+
+**Older tests that change.** None by their lines. `WorldVectors.h:5044` and `waitingDamage` do the damage of effects by hand until stage 7. Tests of sneak attacks, fists and traps with recorded effects tie `Noted` and stay.
+
+**Vectors.**
+
+| Section | Seed | Inputs and what a line has | Scenario |
+|---|---|---|---|
+| `opcodes of damage in {bg2,bg2ee,iwd2,pst}` | 7551 | the kinds of change 0 to 3 with six kinds of damage, dice, third parameter, only with fists, caster a person, a door or nobody, invulnerable | T760 |
+| `opcodes of death in {bg2,iwd2}` | 7561 | the eleven kinds and an unknown one, chunking off, the eye of the spirit, death ward with the three opcodes, in a cutscene, the last member; KillCreatureType that fits or not, with the timings 0, 1 and 7: state, animation of the body, experience, events | T761 |
+| `opcodes of healing and raising in {bg2,iwd2}` | 7571 | the kinds 0 to 5 of CurrentHPModifier with the bits 0x10000 and 0x20000, blood rage, CureDeath on the living and the dead, the caster in the same and in another area | T761 |
+| `opcodes of poison in {bg2,bg2ee,iwd2}` | 7581 | the kinds 0 to 8, amounts 0 to 5, the frequency 0 to 3, haste and slowness, icon, up to two different poisons, the cure of poison in some cases; 40 refreshes, one per tick in some cases: damage and hit points | T762 |
+| `opcodes of diseases in {bg2,how,iwd2}` | 7591 | the kinds 0 to 15 without 13 and 10 in IWD2, one disease of each kind, the cure of diseases in some cases, 40 refreshes at ticks where it works | T763 |
+| `opcodes of regeneration in {bg2,iwd2}` | 7601 | the kinds 0 to 5, amounts, third parameter, frequency, with a check of the hit points pending, 40 refreshes at ticks where it works | T764 |
+| `opcodes that dispel in {bg2,bg2ee}` | 7611 | the kinds 0 to 3 and the high words 0, 1 and 3, a magic weapon with and without the bit against it, up to six effects of three levels | T765 |
+| `opcodes that turn undead in {bg2,how}` | 7621 | owner a cleric, the target itself, a door; the level in the effect or of the owner, a target that cannot be turned | T765 |
+| known: `poison and disease in the last second (D1020)` | 7582 | a percentage with 15 to 60 ticks left and without an end. Less than 15 end C++, so they are only in the test | T762 |
+| known: `two equal diseases and poisons (D1025, D1026)` | 7592 | two equal ones, alone and with a third in front, 20 refreshes | T762, T763 |
+| known: `what a disease takes from a fighter in IWD2 (D1027, D1028)` | 7593 | the kinds 10 and 13, and the icons of all kinds at ticks where nothing happens | T763, T764 |
+| known: `a blade with poison that lasts for good (D1029)` | 7583 | the kind 8 with the timing 1, 3 refreshes | T762 |
+| known: `the dispel of a magic weapon (D1023)` | 7612 | the high word 2 with the levels 1 to 20 on both sides, 200 times | T765 |
+
+D1153 and the cases of D1020 with less than a second end C++: `BLOOD_ONLY`, with D1153 in T761.
+
+#### Slice 4: things
+
+C++ about 690 lines, Blood about 600.
+
+**`gemrb.world`**
+
+- `World.hand_colors(world, fx, target) -> u32` (HackColorEffects, `EffectQueue.cpp:2176`): the second parameter for a thing in the other hand. It is written into the effect.
+- `World.set_script` is there from slice 2, and gets its opcode here.
+- `Spellbook.add_slots` is there. `Spellbook.take_bonus` loses its `shortcut:` (`spellbook.blood:569`): the slots of a level are counted again without the effects that end, by one function `bonus_slots(rules, effects: [Effect], kind, level, slots) -> u16`, which `fx/things.blood` uses too, so the order of doubling and adding is written once.
+- `World.create_item_in(mut world, id, name, slot: u64, charges: [i32; 3]) -> bool` (SetSlotItemRes, `Inventory.cpp:1657`: an empty name empties the slot, an unknown one leaves it).
+- `World.summon(mut world, name, animation, owner: Option<ScriptableRef>, target: Option<ActorId>, at, side: i32, level: i32, end: Option<LiveEffect>, marks: bool = true) -> Option<ActorId> needs {files}, Effects, GuiRules, Creatures` (SummonCreature, `Interface.cpp:1704` to 1843), in a new file `summons.blood`. The limit is `Tables.summoning_limit`, the count `World.count_summons`. Its other callers are in stages 3 and 5.
+
+**`fx/looks.blood`** (T766 to T768)
+
+- `gradient` (1295), `tint(…, kind, speed)` for the six opcodes with a color (1304 to 1341, 2491 to 2522), of which only ColorBriefRGB does not stay. This is the glow of a weapon: `items.blood:408` builds the effect, and a worn weapon now glows.
+- `transparency` (2837), `sparkle` (2274), `animation_id` (2525), `sex` (2947), `ids` (2970), `invert_alignment` (2606, D1041), `change_alignment` (2637), `name` (3586), `portrait` (3649: 2 - kind), `script` (3306, with "spin101" of PST), `experience` (3594), `gold` (3603), `reputation` (3657, D1043).
+
+**`fx/things.blood`** (T769, T770): `bonus_slots(…, kind)` for both books (2291, 2755, D1032, D1033), `remove_curse` (2029, D1030), `create_magic_item` (3713) with `becomes(mut fx, name) -> Result` (MaybeTransformTo, 3700), `remove_item` (3743).
+
+**`fx/summons.blood`** (T771): `summon_creature` (2876), `unsummon` (2900).
+
+**Rule 2.** `create_magic_item` fills the parameters 3 and 4, calls `put_back`, changes the slot (a refresh each time), and `becomes` writes the opcode and the timing after that: safe, as the entry is still in the list with its number and nobody else has ended it. If a nested refresh ended it, it stays ended.
+`remove_curse` takes and puts things, and ends another opcode: it reads the name before. `experience`, `gold` and `reputation` react last. `animation_id` with the kinds 1 and 2 also ends itself, and gives `NotApplied`. `summon_creature` makes the effect that ends the creature before the creature. `unsummon` destroys its own target: `apply_all` finds no actor or one that is leaving, and stops.
+
+**Defects.** D1030 (2042), D1032 (2303 to 2316), D1033 (2769 to 2773), D1041 (2620), D1043 (3666), D1044 (3312).
+
+- D1032 and D1033 are one rule: with 0x200 the level `parameter1 - 1` is doubled and nothing else happens. A level outside of the book does nothing.
+
+**Files for the coders.** Test: 864 to 874, 1295 to 1341, 2029 to 2063, 2274 to 2319, 2491 to 2548, 2606 to 2642, 2755 to 2783, 2837 to 2922, 2947 to 3005, 3306 to 3314, 3586 to 3632, 3649 to 3677, 3700 to 3760; `EffectQueue.cpp` 2176 to 2186; `Interface.cpp` 1703 to 1843; `Scriptable.cpp` 120 to 138; `WorldVectorsBooks.h` 440 to 620; `item_spells_tests.blood` 1 to 170; `spellbook_tests.blood` 1330 to 1400.
+Implementation: the same C++ lines; `spellbook.blood` 176 to 203 and 520 to 589; `items.blood` 366 to 420; `inventory.blood` 520 to 560, 699 to 850 and 1054 to 1100; `actor_drawing.blood` 109 to 150; `journal.blood` 98 to 135; `spawns.blood` 148 to 200; `effects.blood` 100 to 135; `particles.blood` 166.
+
+**Older tests that change.**
+
+- `item_spells_tests.blood:17` (`Equipping`) goes. Its tests and `spawns_tests.blood:827` tie `TiedEffects`: the priest and wizard slots are of this slice, SpellDurationModifier of slice 1. CastingLevelModifier and CastingSpeedModifier (5562 to 5600) are of stage 3, so a small layer `Casting` with only these two stays until then, and says so.
+- `spellbook_tests.blood`, `bonus slots that end`: the lines where a later effect of another thing stays. The committed lines are those of C++, which counts the half too, so the test undoes them if the count anew differs.
+- `stats_tests.blood:885` (`Womanly`) goes: the test gives the actor the effect SexModifier and ties `TiedEffects`.
+
+**Vectors.**
+
+| Section | Seed | Inputs and what a line has | Scenario |
+|---|---|---|---|
+| `opcodes of colors in bg2` | 7631 | the eight opcodes, places 0 to 0x34 and 0xff, speeds, a thing in each hand and none, worn weapons that glow: colors of the stats, changes of the parts, the second parameter | T766 |
+| `opcodes of looks in {bg2,pst}` | 7641 | transparency with the kinds 0 to 3, permanent and not, 5 refreshes; animation ids with the kinds 0 to 2 and 0 as a number; sex 0 to 2 and twice; IDS 0 to 7; alignments with law bits and none at all; names, portraits 0 to 2, scripts 0 to 7; sparkles with their kinds, with and without an area | T767 |
+| `opcodes of riches in {bg1,bg2,bg2ee}` | 7651 | experience, gold and reputation with the kinds 0 to 5, for a member and a stranger, gold 0 to 1000 and more taken than there is | T768 |
+| `opcodes of spell slots in {bg2,how,iwd2}` | 7661 | both books, levels 1 to 9, masks, amounts -2 to 3, doubling up to a level, up to three effects | T769 |
+| `opcodes of things in {bg2,how}` | 7671 | magic weapons for one and two hands with a shield and without, with the bit that forces them, unknown and empty names, charges, the timings 0, 1 and 9; removing with stacks, twice and what is not there, the three sounds; curses in worn and carried slots, with a full backpack and by name with all slots full | T770 |
+| `opcodes of summons in {bg2,iwd2}` | 7681 | the kinds 0 to 7, summoner a member, an enemy, a door, nobody, the limit reached, with and without an animation, an end or none; the vanishing of a stranger, a member, and one without an area | T771 |
+| known: `doubled slots of one level (D1032, D1033)` | 7662 | 0x200 with the levels 0 to 10 for both books | T769 |
+| known: `more reputation lost than there is (D1043)` | 7652 | the kinds 3 with -1 to -25 at 10 to 200 | T768 |
+
+D1030, D1041 and D1044 end C++ or read outside of a table: `BLOOD_ONLY`, in T770 and T767.
+The effect of a summoned creature that hides it while its animation plays is of a later stage. The section leaves the stat `IE_AVATARREMOVAL` out, and its comment names the stage.
+
+#### What waited for stage 2
+
+All rows with "2" in "What waits for WS-12", all of `next-stage.md`, the leftovers of 2.1.14, and what `git grep` finds in `blood/` for `shortcut:.*WS-12` and `WS-12`.
+
+| What | Done in | Or why not, and who |
+|---|---|---|
+| a handler that gives its effect a new timing | slice 1, first (T748) | |
+| a real refresh inside of the handler of an effect that ends by its time (finding 6) | slice 1 (T749) | |
+| the place of `Inserted` in front of the list, compared with C++ | slice 1 (T752) | |
+| `modal.blood:69`, `set_modal` with `Effects.undo_spell` | slice 1 (T772) | |
+| `kit != 0 &&` in `learning.blood:45` (finding 7) | slice 1 | |
+| `s5` of round 1, `u15` of finding 9 | slice 1 (T773) | |
+| `stats_tests.blood:138` (`Undoing`) | slice 1 | the fatigue of C++ stays in it, as the committed lines have D1004 |
+| `stats_tests.blood:727` (`Enchanted`) | | half: the dexterity bonus is of no opcode and stays for good. Its icons go with `Icon:Display`, stage 3 |
+| `stats_tests.blood:884` (`Womanly`) | slice 4 | |
+| somebody who joins the party during a loop (finding 1) | slice 2 (T774) | |
+| to hit and armor class of diseases (D1027) | slice 3 (T763) | |
+| `item_spells_tests.blood:15` (`Equipping`) | slice 4 | two of its opcodes are of stage 3, which removes the rest |
+| the glow of a weapon (`items.blood:408`) | slice 4 (T766) | |
+| bonus slots (D1032, D1033) | slice 4 (T769) | |
+| `spellbook.blood:569`, `shortcut:` | slice 4 (T769) | |
+| `u11` (finding 8) and unsure 28, the place after a teleport | | stage 3, with DimensionDoor and the teleports. See the table above |
+| the undo of D1152 in vectors for Spell:Learn | | stage 3, with that opcode |
+| `actor_loader.blood:142`, `personal_stats_tests.blood:29` | | stage 3: the opcodes Spell:Learn and DisableButton |
+| `death.blood:240`, `stats.blood:350` | | stage 4: ProjectImage and PuppetMarker |
+| `combat_tests.blood:113` | | stage 5: only spells of the Icewind Dales give a bonus of the shield |
+| `dispatch.blood:93`, `shortcut:` | | stage 6, with the last handler |
+| `WorldVectors.h:274`, 572, 5044, `WorldVectors6.h:21`, `waitingDamage` | | stage 7: the sections stay, the ticks get real effects |
