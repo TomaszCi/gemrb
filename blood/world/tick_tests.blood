@@ -809,28 +809,33 @@ priv fn trace_events(mut world: World) -> str needs { Notes, std.Log, gemrb.res.
     std.text.join(shown, "; ")
 }
 
+/// The damage that waits, and then the attacks that wait.
+priv fn take_hits(mut world: World) needs { Wounds, Effects, GuiRules, std.Log, gemrb.res.Resources } fails { NotFound } {
+    for (id, blow) in Wounds.taken() {
+        let health = signed(world.actor(id).get()?.base[gemrb.ie.IE_HITPOINTS.to_u64()])
+        let damage = world.damage(id, blow)
+        // D910
+        add_morale(mut world, id, morale_taken(world, id, health, damage))
+    }
+    let actors: Vec<ActorId> = []
+    for map in world.areas { for id in map.actors { actors.push(id) } }
+    for id in actors {
+        let hit: Option<Projectile> = .None
+        let _ = world.modify_actor(id) { mut a => std.mem.swap(mut a.attack_projectile, mut hit) }
+        let .Some(projectile) = move hit else { continue }
+        let actor = world.actor(id).get()?
+        let (area, place, target) = (actor.core.area.get()?, actor.core.position, actor.core.last.target_persistent)
+        world.launch(move projectile, area, place, .Object(target))
+    }
+}
+
 /// GameTick of WorldVectors.h. `whole`: with World.tick, which also lets the current area follow the party.
 priv fn Trace.game_tick(mut t: Trace, tick: u32, whole: bool = false) needs {
     Creatures, Notes, Wounds, Effects, GuiRules, Scripts, std.Log, gemrb.res.Resources, std.test.Asserts
 } fails { NotFound } {
     t.clock += TICK_MS
     if whole { let _ = t.world.tick(t.clock) } else if t.world.update_timer(t.clock) { t.world.update_scripts(t.clock) }
-    for (id, blow) in Wounds.taken() {
-        let health = signed(t.world.actor(id).get()?.base[gemrb.ie.IE_HITPOINTS.to_u64()])
-        let damage = t.world.damage(id, blow)
-        // D910
-        add_morale(mut t.world, id, morale_taken(t.world, id, health, damage))
-    }
-    let actors: Vec<ActorId> = []
-    for map in t.world.areas { for id in map.actors { actors.push(id) } }
-    for id in actors {
-        let hit: Option<Projectile> = .None
-        let _ = t.world.modify_actor(id) { mut a => std.mem.swap(mut a.attack_projectile, mut hit) }
-        let .Some(projectile) = move hit else { continue }
-        let actor = t.world.actor(id).get()?
-        let (area, place, target) = (actor.core.area.get()?, actor.core.position, actor.core.last.target_persistent)
-        t.world.launch(move projectile, area, place, .Object(target))
-    }
+    take_hits(mut t.world)?
     let drawn = draws(mut t.counted, t.world.rng)
     t.lines.push("$tick time ${t.world.game.time} draws $drawn${trace_events(mut t.world)}")
     for map in t.world.areas {
@@ -901,6 +906,18 @@ priv fn ordered_world(seed: u64) -> (World, AreaId, Vec<ActorId>, ActorId) needs
     (world, area, party, prey)
 }
 
+/// A sword in the hand of a member.
+priv fn give_sword(mut world: World, id: ActorId) -> bool needs { std.Log, gemrb.res.Resources, Effects, GuiRules } {
+    let slot = world.rules.first_slot(MELEE_SLOT).to_u64()
+    // SetSlotItem
+    let _ = world.modify_actor(id) { mut a =>
+        a.inventory.slots[slot] = .Some(plain_item("WSWORD", 0))
+        a.inventory.weigh()
+    }
+    let _ = world.change_base(id, gemrb.ie.IE_ENCUMBRANCE, 4)
+    world.equip_item(id, slot)
+}
+
 /// OrderedTicks of WorldVectors.h, which lists the orders.
 priv fn check_orders() needs { Creatures, Notes, Wounds, Effects, GuiRules, Scripts, std.Log, gemrb.res.Resources, std.sys.Fs, std.test.Asserts } fails {
     AreaError, NotFound, std.sys.IoError, std.Malformed
@@ -913,14 +930,7 @@ priv fn check_orders() needs { Creatures, Notes, Wounds, Effects, GuiRules, Scri
             100 => t.world.walk_to(party[0], place_of(t.world, prey), 0, 20),
             150 => t.world.walk_to(party[2], at(640, 760)),
             199 => {
-                let slot = t.world.rules.first_slot(MELEE_SLOT).to_u64()
-                // SetSlotItem
-                let _ = t.world.modify_actor(party[0]) { mut a =>
-                    a.inventory.slots[slot] = .Some(plain_item("WSWORD", 0))
-                    a.inventory.weigh()
-                }
-                let _ = t.world.change_base(party[0], gemrb.ie.IE_ENCUMBRANCE, 4)
-                let worn = t.world.equip_item(party[0], slot)
+                let worn = give_sword(mut t.world, party[0])
                 t.lines.push("$tick arms ${bit(worn)} ${inventory_text(t.world.actor(party[0]).get()?.inventory)}")
             }
             300 => {
@@ -968,5 +978,265 @@ test "T628 1250 ticks with orders" {
         defer std.r#test.TempDir.close_quiet(move t)
         std.sys.Fs.write("${t.path()}/wsword.itm", std.sys.Fs.read("gemrb/tests/resources/world/wsword.itm")?)?
         provide { gemrb.res.Live(demo_files(t.path())?), Creatures.Files, Noted, DrawingScripts } { provide { Wounding } { check_orders()? } }
+    }
+}
+
+// T629: a long run with orders by chance, which has no lines of C++
+
+const LONG_RUN: u32 = 20000
+
+/// The memory of this tick is what the last one is compared with.
+const WARM: u32 = 2000
+
+/// The orders by their numbers. Those behind the last one start a projectile too.
+const CHANCE_ORDERS: [str; 12] = ["walk", "attack", "door", "take", "put", "area", "rest", "sparkle", "weather", "pause", "select", "projectile"]
+
+priv struct LongRun {
+    world: World
+    party: Vec<ActorId>
+    prey: ActorId
+    clock: u64 = CLOCK_START
+    inputs: gemrb.testkit.Inputs = gemrb.testkit.Inputs.new(629)
+    hunter: Option<ActorId> = .None
+    /// How often each order did something.
+    done: [u32; 12] = [0; 12]
+    kinds: Set<u32> = Set.new()
+}
+
+priv fn resident_kb() -> u64 needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, NotFound } {
+    for line in std.sys.Fs.read_text("/proc/self/status")?.lines() {
+        if line.starts_with("VmRSS:") { return std.num.parse_u64(line.replace("VmRSS:", "").replace("kB", "").trim()) ?? 0 }
+    }
+    fail NotFound {}
+}
+
+/// With `--guard` memory that was freed stays, so its amount says nothing about the world.
+priv fn keeps_freed_memory() -> bool needs { std.sys.Fs, std.test.Asserts } fails { std.sys.IoError, std.Malformed, NotFound } {
+    let before = resident_kb()?
+    for i in 0u64..100000 { assert Vec.filled<u64>(20, i).len() == 20 }
+    // 16 MB in all
+    resident_kb()? > before + 4000
+}
+
+/// The prey, or a new one beside `who` if it is dead or elsewhere.
+priv fn LongRun.living_prey(mut run: LongRun, who: ActorId, area: AreaId) -> ActorId needs { Creatures, GuiRules, Effects, std.Log, gemrb.res.Resources } fails { NotFound } {
+    let is_there = if run.world.actor(run.prey) is .Some(a) { a.core.area == .Some(area) } else { false }
+    if is_there && run.world.is_valid_target(run.prey, GA_NO_DEAD) { return run.prey }
+    run.prey = put_creature(mut run.world, area, .Rabbit, place_of(run.world, who).add(at(60, 0)))?
+    for (stat, value) in [(gemrb.ie.IE_EA, gemrb.ie.EA_ENEMY), (gemrb.ie.IE_MAXHITPOINTS, 6), (gemrb.ie.IE_HITPOINTS, 6)] { let _ = run.world.change_base(run.prey, stat, value) }
+    run.prey
+}
+
+priv fn LongRun.order(mut run: LongRun) needs { Creatures, GuiRules, Effects, std.Log, gemrb.res.Resources } fails { AreaError, NotFound } {
+    let who = run.party[run.inputs.pick(0, 2).to_u64()]
+    let area = run.world.actor(who).get()?.core.area.get()?
+    let size = run.world.area(area).get()?.size()
+    let goal = at(run.inputs.pick(0, size.w - 1), run.inputs.pick(0, size.h - 1))
+    let from = place_of(run.world, who)
+    let near = from.add(at(run.inputs.pick(-200, 200), run.inputs.pick(-200, 200)))
+    let order = std.num.min(run.inputs.pick(0, 15), 11).to_u64()
+    // a pause ends with the next order
+    run.world.control.dialog_flags &= ~DF_FREEZE_SCRIPTS
+    let has_worked = true
+    match CHANCE_ORDERS[order] {
+        "walk" => {
+            if run.hunter == .Some(who) { run.hunter = .None }
+            run.world.walk_to(who, if run.inputs.pick(0, 1) == 0 { goal } else { near })
+        }
+        "attack" => {
+            let prey = run.living_prey(who, area)?
+            run.world.walk_to(who, place_of(run.world, prey), 0, 20)
+            run.hunter = .Some(who)
+        }
+        "door" => {
+            let doors = [(door.core.id, door.open) for door in run.world.area(area).get()?.doors]
+            has_worked = !doors.is_empty()
+            if has_worked {
+                let (id, is_open) = doors[run.inputs.pick(0, doors.len().to_i32() - 1).to_u64()]
+                run.world.set_door_open(DoorId { area, id }, !is_open, true, who.id)
+            }
+        }
+        "take" => {
+            let piles = [pile.core.id for pile in run.world.area(area).get()?.containers if pile.kind == IE_CONTAINER_PILE && !pile.inventory.slots.is_empty()]
+            has_worked = !piles.is_empty()
+            if has_worked {
+                let pile = ContainerId { area, id: piles[0] }
+                if run.world.take_from_container(pile, 0, 0) is .Some(item) {
+                    match run.world.add_item(who, item, .Backpack) {
+                        .Added => {}
+                        .Partial(rest) | .Refused(rest) => run.world.add_to_container(pile, rest),
+                    }
+                }
+                let _ = run.world.clean_piles(area)
+            }
+        }
+        "put" => {
+            has_worked = false
+            // any member who has the ruby, by hand, as `drop_items` leaves what cannot be dropped
+            for id in run.party {
+                let place = run.world.actor(id).get()?.inventory.slots.find_index { slot => if slot is .Some(one) { one.item.name == resource("RUBY") } else { false } }
+                let .Some(slot) = place else { continue }
+                if run.world.take_item(id, slot, 0) is .Some(item) {
+                    run.world.drop_item(area, place_of(run.world, id), item)
+                    has_worked = true
+                }
+            }
+        }
+        "area" => {
+            run.hunter = .None
+            if run.world.area(area).get()?.name == resource("ar0100") { run.world.move_party(resource("ar0110"), at(400, 400), .None)? } else {
+                run.world.move_party(resource("ar0100"), at(600, 900), .None)?
+            }
+        }
+        "rest" => { let _ = run.world.rest_party(0, .Some(0), 0) }
+        "sparkle" => run.world.sparkle(area, run.world.game.time + 60, run.inputs.pick(0, 12).to_u32(), run.inputs.pick(0, 3).to_u32(), near, 0, 0),
+        "weather" => run.world.start_weather(false, [WB_RAIN, WB_SNOW, WB_RAIN | WB_LIGHTNING, 0][run.inputs.pick(0, 3).to_u64()]),
+        "pause" => run.world.control.dialog_flags |= DF_FREEZE_SCRIPTS,
+        "select" => match run.inputs.pick(0, 3) {
+            0 => run.world.select_all(true, SELECT_NORMAL),
+            1 => run.world.select_all(false, SELECT_NORMAL),
+            n => { let _ = run.world.select_actor(who, n == 2, SELECT_NORMAL) }
+        }
+        _ => {
+            let kind = run.inputs.pick(0, 18).to_u32()
+            let _ = run.kinds.insert(kind)
+            let shot = run.world.make_projectile(600 + kind)
+            assert shot.name == resource("KIND$kind") && shot.data.area.is_some()
+            shot.caster = who.id
+            shot.level = 7
+            let target: Target = if run.inputs.pick(0, 1) == 0 { .Place(near) } else { .Object(run.living_prey(who, area)?.id) }
+            run.world.launch(move shot, area, from, target)
+        }
+    }
+    if has_worked { run.done[order] += 1 }
+}
+
+/// All that a window does for its picture, without the pixels.
+priv fn LongRun.picture(mut run: LongRun) needs { Creatures, GuiRules, Effects, std.Log, gemrb.res.Resources } fails { NotFound } {
+    let area = run.world.game.current.get()?
+    let view = run.world.control.viewport
+    let map = run.world.area(area).get()?
+    let shown = map.run_queue.clone()
+    shown.append_copy(map.display_queue)
+    for id in shown { run.world.show_actor(id, run.clock) }
+    run.world.begin_picture(area, run.clock)
+    for item in run.world.draw_list(area, view) {
+        match item.object {
+            .Scripted(i) => { let _ = run.world.draw_compound(area, i, view) }
+            .Projectile(i) => { let _ = run.world.draw_projectile(area, i, view, run.clock) }
+            .Particles(i) => { let _ = run.world.draw_particles(area, i, view.origin()) }
+            _ => {}
+        }
+    }
+    run.world.advance_weather(run.clock)
+}
+
+/// Whoever is in the world has a place in it. Each number that somebody remembers is that of a known object, or nobody has it.
+priv fn check_remembered(world: World, tick: u32) needs { std.test.Asserts } fails { NotFound } {
+    for list in [world.game.party.view_of(), world.game.npcs.view_of(), world.game.selected.view_of()] {
+        for id in list { if world.actor(id).is_none() { std.test.fail_msg("tick $tick: ${id.id} of the party, the NPCs or the selected ones is gone") } }
+    }
+    for map in world.areas {
+        for (name, list) in [("list", map.actors.view_of()), ("run queue", map.run_queue.view_of()), ("display queue", map.display_queue.view_of())] {
+            for id in list {
+                // as in C++, who has left the area stays in its queues until the next tick of the game, and is skipped
+                let is_right = if world.actor(id) is .Some(a) { name != "list" || a.core.area == .Some(AreaId { id: map.core.id }) } else { false }
+                if !is_right { std.test.fail_msg("tick $tick: ${id.id} of the $name of ${res_text(map.name)} is gone or elsewhere") }
+            }
+        }
+    }
+    let cores: Vec<ScriptableRef> = [.Game]
+    for id in world.actors.ids {
+        let who = ActorId { id }
+        cores.push(.Actor(who))
+        let is_placed = match world.actor(who).get()?.core.area {
+            .Some(area) => world.area(area).get()?.actors.contains(who),
+            .None => world.game.party.contains(who) || world.game.npcs.contains(who),
+        }
+        if !is_placed { std.test.fail_msg("tick $tick: the actor $id is in no list") }
+    }
+    let numbers: Vec<u32> = [request.actor.id for request in world.paths.waiting]
+    for map in world.areas {
+        let area = AreaId { id: map.core.id }
+        cores.push(.Area(area))
+        for door in map.doors { cores.push(.Door(DoorId { area, id: door.core.id })) }
+        for container in map.containers { cores.push(.Container(ContainerId { area, id: container.core.id })) }
+        for one in map.regions { cores.push(.Region(RegionId { area, id: one.core.id })) }
+        for shot in map.projectiles { for id in [shot.caster, shot.target, shot.fake_target] { numbers.push(id) } }
+    }
+    for who in cores {
+        let last = world.core(who).get()?.last
+        for id in [
+            last.attacker, last.commander, last.protector, last.protectee, last.hitter, last.help, last.trigger, last.seen, last.talker, last.heard, last.summoner,
+            last.followed, last.marked, last.my_target, last.killed, last.spell_target, last.target, last.target_persistent,
+        ] { numbers.push(id) }
+    }
+    for id in numbers {
+        let .Some(who) = world.find(id) else { continue }
+        if world.core(who).get()?.id != id { std.test.fail_msg("tick $tick: $id is found as another one") }
+    }
+}
+
+priv fn check_long_run() needs {
+    Creatures, Notes, Wounds, Effects, GuiRules, Scripts, std.Log, gemrb.res.Resources, std.sys.Fs, std.test.Asserts
+} fails { AreaError, NotFound, std.sys.IoError, std.Malformed } {
+    let (world, _, party, prey) = ordered_world(629)?
+    for id in party { let _ = give_sword(mut world, id) }
+    let _ = world.select_actor(party[0], true, SELECT_NORMAL)
+    world.control.viewport = gemrb.geom.Region.new(0, 0, 640, 480)
+    let _ = (world.take_events(), Notes.written(), Wounds.taken())
+    let run = LongRun { world, party, prey }
+    let (warm, ticks, deaths) = (0u64, 0u32, 0u32)
+    for tick in 1u32..=LONG_RUN {
+        if run.inputs.pick(1, 12) == 1 { run.order()? }
+        if run.hunter is .Some(who) && run.world.actor(who) is .Some(a) {
+            let is_there = if run.world.actor(run.prey) is .Some(other) { other.core.area == a.core.area } else { false }
+            if !is_there || !run.world.is_valid_target(run.prey, GA_NO_DEAD) {
+                run.hunter = .None
+            } else if !a.is_in_move() && !run.world.is_within_range(who, run.prey, 1) && tick % 30 == 0 {
+                run.world.walk_to(who, place_of(run.world, run.prey), 0, 20)
+            } else if !a.is_in_move() {
+                let prey = run.prey.id
+                let _ = run.world.modify_actor(who) { mut a =>
+                    // a picture lets everybody rest who has no action, and the action of an attack wakes him
+                    a.core.flags &= ~IF_IDLE
+                    a.core.last.target = prey
+                    a.core.last.target_persistent = prey
+                }
+                run.world.perform_attack(who, run.world.game.time)
+            }
+        }
+        run.clock += TICK_MS
+        if run.world.tick(run.clock) { ticks += 1 }
+        take_hits(mut run.world)?
+        if tick % 2 == 0 { run.picture()? }
+        for event in run.world.take_events() { if event is .Message(m) && m.text == .Constant(gemrb.ie.HCStrings.Death) { deaths += 1 } }
+        let _ = Notes.written()
+        if tick % 500 == 0 { check_remembered(run.world, tick)? }
+        if tick == WARM { warm = resident_kb()? }
+    }
+    let end = resident_kb()?
+
+    for i in 0u64..12 { if run.done[i] == 0 { std.test.fail_msg("nothing came of the order ${CHANCE_ORDERS[i]}") } }
+    // the scripts run in every second pass, and not during a pause
+    assert run.kinds.len() == 19 && deaths > 0 && ticks > LONG_RUN / 4
+    assert warm > 0
+    if end > warm + warm / 10 && !keeps_freed_memory()? { std.test.fail_msg("$warm kB after $WARM ticks and $end kB after $LONG_RUN") }
+}
+
+@tag("slow") @timeout(ms: 600000)
+test "T629 20000 ticks with orders by chance" {
+    provide { std.sys.Host, std.Log.Null } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        std.sys.Fs.write("${t.path()}/wsword.itm", std.sys.Fs.read("gemrb/tests/resources/world/wsword.itm")?)?
+        // without the avatars of this folder
+        let folder = "gemrb/tests/resources/projectiles"
+        for entry in std.sys.Fs.list(folder)? {
+            if entry.name.ends_with(".bam") || entry.name.ends_with(".pro") || entry.name == "projectl.ids" {
+                std.sys.Fs.write("${t.path()}/${entry.name}", std.sys.Fs.read("$folder/${entry.name}")?)?
+            }
+        }
+        provide { gemrb.res.Live(demo_files(t.path())?), Creatures.Files, Noted, DrawingScripts } { provide { Wounding } { check_long_run()? } }
     }
 }

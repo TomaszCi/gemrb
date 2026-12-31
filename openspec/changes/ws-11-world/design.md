@@ -2196,6 +2196,7 @@ Areas do not go before WS-14, so the orders use the two areas of the demo only.
 11. Blood only: `update_particles` says "drawn" also if it is too early for a step (D998), so with pictures less than 33 ms apart `WB_INCREASE_STORM` can go one picture earlier than in C++.
 12. For WS-12, plain: in the third edition the penalty to hit of diseases (`FXOpcodes.cpp:3214`) and of level drain (`6229`) is written only to the modified stat, and `ToHitStats::RefreshTotal` (`CombatInfo.cpp:207`) overwrites it before each attack.
 13. For WS-12, unsure: level drain takes away from `IE_TOHIT`, which helps the drained one where a lower value is better.
+14. The comments at `Inventory.cpp:808` and `858` say that `IE_INV_ITEM_UNDROPPABLE` as a flag also drops what cannot be dropped, but the condition then always refuses. Blood has the same condition.
 
 **What is not tested, and why:** the texts of the log; the pixels, the main loop and the options of the window, which are WS-16; the order of more than 16 actors with the same `y`, which C++ does not fix; threads of the path finder, which are not ported.
 

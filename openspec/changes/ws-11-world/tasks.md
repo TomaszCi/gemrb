@@ -56,8 +56,8 @@ The files of each stage are in `design.md`. Which stages may run at the same tim
 - [x] 2.13.4 Stage 13, slice 2 game, implementation: `World.tick`, `update_scripts`, `freeze_timer`, `change_map`, `begin_picture` with spawns and rest, and the weather in `rest.blood`. All tests of `blood/world` are green with `--guard` before the next slice starts.
 - [x] 2.13.5 Stage 13, slice 3 traces, tests: T627 and T628 against the committed lines of `world_ticks.txt`, the ticks of T561 and T564, and T593 and `run_live_frame` without their stand-ins. No new section. The table of known differences in `design.md` gets the ticks that were seen.
 - [x] 2.13.6 Stage 13, slice 3 traces, implementation: what the traces show, each in its own file. No comment in `blood/world` waits for stage 13 any more. All tests of `blood/world` are green with `--guard` before the next slice starts.
-- [ ] 2.13.7 Stage 13, slice 4 checks, tests: `vector_sections_tests` (T625, T626) and the long run T629 with `@tag("slow")`. T625 fails, as rows are missing in `blood/AGENTS.md`.
-- [ ] 2.13.8 Stage 13, slice 4 checks, implementation: the rows from D830 on that are only in `proposal.md` come into `blood/AGENTS.md`, and what T626 and T629 show is corrected.
+- [x] 2.13.7 Stage 13, slice 4 checks, tests: `vector_sections_tests` (T625, T626) and the long run T629 with `@tag("slow")`. T625 fails, as rows are missing in `blood/AGENTS.md`.
+- [x] 2.13.8 Stage 13, slice 4 checks, implementation: the rows from D830 on that are only in `proposal.md` come into `blood/AGENTS.md`, and what T626 and T629 show is corrected.
 - [ ] 2.13.9 Stage 13 review, round 1, over all four slices, with at most 40 wrong versions from the list at the end of "Stage 13" in `design.md`. Each survivor gets a test or a reason.
 - [ ] 2.13.10 Stage 13 review, round 2: the corrections of round 1. Only the survivors run again.
 - [ ] 2.13.11 Stage 13 gate: `blood check`, `blood lint`, `blood test --guard`, `vectors_e2e.py`, one after the other and never beside a build, then `blood/check.sh`.

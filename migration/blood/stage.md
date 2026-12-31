@@ -85,7 +85,7 @@ Then for each slice: test coder, implementation coder, next slice.
    the report. Run the sections with `only.py`. A defect that is found while writing goes to the orchestrator at once,
    and the test asks for the corrected result from the start.
 2. Blood tests from that output. Values that are read from C++ and not run are marked.
-3. Try the tests on a throwaway port in a copy outside the repository, correct helpers and setups, delete the copy.
+3. Try the tests on a throwaway port in a copy outside the repository, correct helpers and setups. The copy stays in the scratchpad (Safe removal).
    The port is not handed over.
 4. In the repository the new tests fail on an assertion, and the older ones pass.
 
@@ -125,6 +125,13 @@ The machine has 8 threads and 14 GB. One build or test run at a time, never a bu
   only if code changed since.
 - A command of more than a minute runs in the background with its output in a file. Wait for the notification:
   no `sleep`, no `tail --pid`. Read only the failures.
+- **Safe removal.** Never `rm -rf` (or `rm -r`, `rm -f`) with a variable, `~`, a wildcard or braces in the path. The safety check stops such a
+  command and waits for the user, also in mode `auto`: in stage 13 a stopped command waited for 8 hours in the night.
+  - Best remove nothing. Every copy and every run gets a new folder with its own name in the scratchpad, and stays there.
+  - If something has to go (disk space, a file in the repository): `rm` or `rm -r` with the full path written out, one folder, as a
+    command of its own. In the repository `git rm` or `git worktree remove`.
+  - The same for overwriting: no `>`, `tar -x`, `rsync` or `sed -i` to a path with a variable. Edits with the edit tool, no generated shell scripts.
+  - One purpose for each command. If one is stopped or refused, do not bring it past the check in another form: leave the step out and report it.
 - Read `blood/AGENTS.md` up to "Differences from C++", from there on only the rows of your D numbers. Read
   `design.md` by the line ranges of your slice.
 

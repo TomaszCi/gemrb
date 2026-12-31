@@ -458,15 +458,114 @@ and a package that uses it writes `Dep { name: "gemrb.host", caps: [.Env, .Fs], 
 | D139 | lights with equal sides take the distance of the wrong octant, so they have a dark band and a dark middle | the light fades from its middle to its edge |
 | D140 | a byte above 127 in a `keymap.ini` that is not UTF-8 is bound as a key | it is ignored |
 | D141 | a screenshot is opaque, and a size of 0 means the whole screen | `Surface.sprite` keeps the alpha, and a size of 0 gives an empty sprite |
+| D830 | taking the mark of an actor off the search map paints its neighbours again within 9 feet (144 by 108 pixels) in immediate searches, but within a circle of 144 pixels, also those outside of their schedule, in queued ones. For a waypoint, the middle of that circle is the end of the path and not the actor | 9 feet around the actor, and only scheduled neighbours, in both modes |
+| D831 | `ClearActions` with 1 or 2 stops at the first action that it has to keep, and keeps all actions behind it too (the run shows 1, the loop is the same for 2) | removes every action that it does not have to keep |
+| D832 | mirroring an animation in true color crashes | mirrors it like the others |
+| D833 | `GetEncounterLink` never ends on some world maps | the way back ends at the area where it began, on every map |
+| D834 | the sneak attack of IWD2 works only on targets that are immune to it, or to the weapon, or that dodge it (`Actor.cpp:9768`) | works on targets that are none of these |
+| D835 | an animation id below the first row of the avatars counts as a found row | there is no avatar for it |
+| D836 | a worn item that cannot be used is lost if the backpack is full | the item goes to the backpack, or to the ground |
+| D837 | an opcode outside of the table crashes `OverrideTarget` | it has no target of its own |
+| D838 | a cone of cold that fills its area crashes | it fills the area |
+| D839 | smoke without an animation clears all travel flags except the one for smoke | clears only the flag for smoke |
+| D840 | a wild surge that rolls again fires nothing if the target is a place | fires the new spell at the place |
+| D841 | with `SaveAsOriginal` 0, the flags of the doors of IWD2 are not converted on loading | always converts them |
+| D842 | an actor that a door pushes away keeps its old tile until it moves again: its mark comes back there when a neighbour leaves | its mark comes back where it stands |
+| D843 | an item on a pile whose file is missing shows the picture that its place had before | it has no picture |
+| D844 | the time of the game in milliseconds wraps around after 4294967 ticks, about 40 days of the game, and a text over a head that shows then vanishes and stays pending | it goes on |
+| D845 | a member whose area name changes while its area is loaded is afterwards in the lists of both areas | it leaves the old area |
+| D846 | resting until all are healed never ends if a rest heals nobody, for example with a lasting penalty on hit points, and closing the gaps in the party never ends if two members share a slot | both end |
+| D847 | a recovery rate of 0 in `intoxcon.2da` divides by zero | it removes no intoxication |
+| D848 | the experience limit of a class in IWD2 is stored by the internal index of the class and read by its number, so each class has the limit of another one (`Actor.cpp:1936` and `8228`) | each class has its own limit |
+| D849 | the bonus of a negative ability is computed from the unsigned number: -4 gives 2147483641 (`Actor.cpp:10425`) | -7, as the formula says |
+| D851 | a creature file with a page of spells whose level or book the game does not have crashes | the page is left out, with a line in the log |
+| D852 | a group of `spawngrp.2da` without anything in it, not even a level, counts below 0 and writes outside of its list (`Map.cpp:69`) | there is no such group |
+| D853 | a `skillsta.2da` whose first row lacks a value makes C++ read outside of a list for every skill (`Actor.cpp:10453`, the run gave 0 instead of 2) | the row has the default value of the table |
+| D854 | until something loads the list of special spells, resting until all are healed rests only once (`Game.cpp:2079`) | the list is always there, so the party rests until all are healed |
+| D855 | with the option `SaveAsOriginal` set to 0 loading an actor of IWD2 crashes (`Actor.cpp:10622`, `CREImporter.cpp:867`) | it is loaded as usual |
+| D860 | a stance that the kind of animation lacks, or an unknown kind, ends the program | there is no picture, and the animation goes on with other stances |
+| D861 | equipment in true color crashes | it is drawn without a palette |
+| D862 | the program ends without `avatars.2da` | an error in the log, and no avatars |
+| D863 | a body or equipment whose first picture is missing crashes | the part has no picture |
+| D864 | more than 8 mirror images are read outside of a table | there are at most 8 |
+| D865 | a paper doll without two different pictures, or in true color, crashes | there is no doll without two pictures, and none in true color with colors |
+| D866 | an actor without an animation crashes the questions about its circle, warmth and visibility | it is above the ground and warm |
+| D867 | "ready" that `stances.2da` maps to turning the head never ends or crashes for a creature of PST without these files | it takes the file for "ready" |
+| D868 | an armor above 3 and a weapon type above 2 are read outside of their tables (the run shows the armor) | the armor counts as 3, and such a weapon type changes nothing |
+| D869 | the digit of a part is written behind the end of a name of 8 letters | the digit is dropped |
+| D870 | a palette from a file is shared, so a change of one animation changes the others, and a pair twice | each animation has its own |
+| D871 | the box and the drawing of a scripted animation that has ended or not begun are read outside of a table | there is no picture |
+| D872 | changing the palette of a scripted animation in true color crashes | nothing changes |
+| D873 | drawing a scripted animation whose picture is missing crashes | it has no part |
+| D874 | a VVC file that is cut off gives undefined values, and offsets or sizes of the light near the ends of `i32` overflow (the second half is to confirm) | it is refused, and these numbers are limited |
+| D877 | the random treasure of a bag is drawn once, when the bag is read first | a bag that is not open is read again at each look, so the treasure can be another one until the bag opens |
+| D878 | charging an item adds with 16 bits, so a counter of 65535 (old saves, see D899) becomes 0 after a rest of one hour | it is filled up |
+| D879 | a store that fills up charges takes the size of a pile for charges, so 12 gems sold to it become one | the size of a pile stays |
+| D880 | an item whose type is above the table of types is looked up outside of it, with a random answer | it fits into no slot |
+| D881 | the average damage of a weapon overflows 32 bits | it is limited |
+| D882 | a ZZ weapon that is read before any item without a proficiency of its own has its bonus against race or alignment 0 | it always has the one of zzweaps.2da |
+| D883 | the glow of a weapon reads an empty list if the picture of the palettes is missing | there is no glow |
+| D884 | IWD2 crashes without `itemabil.2da` | no item is in it, so level and abilities do not count |
+| D885 | gold above 65535 is lost when a creature drops all it has, as a stack counts with 16 bits | it is dropped in up to 16 stacks. What is above that stays with the creature, and all of it if gold has no item |
+| D886 | an item without a row in `itemdial.2da` has a dialog with the name `*` | it has none |
+| D887 | taking an item without a file out of a worn slot stops the program | it is taken off like any other |
+| D888 | ammunition or a thrown weapon without a launcher that fits crashes, if the fist that takes its place is missing, has no file or no ability | the weapon has no ability |
+| D889 | asking for the item of a slot behind the inventory stops the program | there is no item |
+| D890 | a pile bought from a store that fits only in part is given in part, and the store keeps the whole piece | it counts as bought, and what did not fit comes back |
+| D891 | taking more from a bag than it has would make up pieces, but C++ itself only ever takes one | what is there is given |
+| D892 | taking several of an item that is no pile out of a bag would give one and lose the others, but C++ itself only ever takes one | one is taken, and the others stay |
+| D893 | taking a part of a pile out of a bag loses the rest | the rest stays as single pieces |
+| D894 | a store whose entry has a trigger crashes if nobody is selected | the trigger is asked for the game |
+| D895 | a random treasure crashes if its table lacks a row, if it turns into a list that does not exist, or if it is a stack of 0 | there is no item |
+| D896 | a number of the equipped weapon outside of the inventory stops the program when the creature enters its first area | it fights with its fists |
+| D897 | in BG1 and Icewind Dale a leaving member keeps the critical items and gives all others to the first one | the critical items go to the first one, also worn ones and those that cannot be dropped, but not the fist, and the others stay. What finds no room falls to the ground where the first one is (C++ takes the area of the one who leaves), and stays where it was if there is no ground |
+| D898 | an item without a file in the other hand stops the program | the hand counts as empty |
+| D899 | an item for the day that has no charges has 65535 after it is used | it stays at 0 |
+| D900 | a copied spell book shares its spells with its source: when the copy casts, the spell of the source is used up (`Spellbook::CopyFrom`) | the copy has spells of its own |
+| D901 | the list for the action bar keeps its old entries after `CreateSorcererMemory`, `ChargeAllSpells` and `RemoveEquippingEffects` | the list follows the book |
+| D902 | when an effect that gives bonus slots to one level (parameter 2 of 0x200) ends, the memorized spells go from the next level: the opcode counts the level from 1 (`fx_bonus_wizard_spells`, `fx_bonus_priest_spells`), and `RemoveBonusMemorizations` from 0. So the level of the bonus keeps spells without slots, and for the highest level a page is added, which crashes at 17 | the spells go from the level that had the bonus |
+| D903 | in IWD2, learning a known spell again crashes if its level has no page: whether it is known is asked with another level than the one where it is memorized (`Spellbook::LearnSpell`) | no crash: a spell that is known in the level of its list is not learned again, and without a slot it is not memorized |
+| D904 | in BG2, learning a spell crashes if the file of a known spell of the same level is missing | a spell without a file has no name and comes last |
+| D905 | bonus slots for level 17 or above crash | they are ignored |
+| D906 | in IWD2, each spell that a paladin learns brings him a slot: `AddKnownSpell` compares with the number of the book of songs of the older games (3), which is the book of the paladins in IWD2 | only innate abilities (8) and songs (9) bring their own slot in IWD2 |
+| D907 | when bonus slots end, spells go that still have a slot: `RemoveMemo` takes as many spells as there were bonus slots and not as many as have no slot any more, and for a negative bonus it takes all. In a book that needs no memorizing it takes copies of the last spell only, so the others keep copies without a slot | a level whose slots with bonus are not above its own slots loses nothing. In the others the effects that end are undone from the last to the first: a number is taken away, and doubled slots are halved, rounded down. The bonus for the ability is left out of this, as it is added after all effects. A level keeps as many spells as are left then, and never fewer than fit into its own slots. In a book that needs no memorizing the number counts for the copies of each spell |
+| D908 | in IWD2, a spell whose level in the list of its class is not the one of its file, or not the one that was asked for, is learned again each time and then stands several times in the book. The cause is that of D903: `FindSpellType` corrects the level after it was taken for the question | the question uses the level of the list, so the spell stays once in the book and is only memorized |
+| D909 | a number of a spell of -1000 or below reads in front of the table of books, except in IWD2 (`GetType` in `Spellbook.cpp`; read in the source, no run, as the answer is random) | there is no such spell |
+| D910 | damage never lowers the morale at half and a quarter of the hit points, as the damage is added to what is left instead of taken away (`Actor.cpp:4532`) | the morale falls by 2 or 4 when a blow goes below them |
+| D911 | damage to an actor whose highest hit points are 0 divides by zero (`Actor.cpp:4531`) | the morale stays |
+| D912 | a tortoise shell with exactly as many points as the damage breaks, and the whole damage goes through as well (`Actor.cpp:4401` and `4420`) | it breaks and takes the damage, so the blow does nothing, like others that are absorbed |
+| D913 | in PST the armor spell ends with the first blow, which also skips all resistances: its points are looked up with -1 for parameter 2, which no effect has (`Actor.cpp:7773`) | the points of the spell go down, and it ends when they are used up. The damage that is left goes on to the resistances |
+| D914 | in IWD2 a bonus against a kind of damage is lost if the kind can be reduced, as the reduction replaces it (`Actor.cpp:7861` and `7873`) | both count |
+| D915 | in the second edition a target with improved invisibility is easier to hit by 4, as a higher number is worse there (`Actor.cpp:7325`) | it is harder to hit by 4 |
+| D916 | in IWD2 a bonus of the armor class against a kind of creature makes the target easier to hit (`Actor.cpp:7343`) | it makes the target harder to hit |
+| D917 | with two weapons the damage bonus for the left hand counts for both hands, and twice for the left one (`Actor.cpp:6974` and `6999`). The tables of the games have 0 there | each hand has its own bonus once |
+| D918 | without `ProperBackstab` (BG1, both Icewind Dales of the second edition and PST), a backstab never works unless an effect allows it (`Actor.cpp:9828`) | the position does not matter in these games, so an invisible attacker is enough |
+| D919 | with the option for sneak attacks, a thief of the second edition never weakens the victim, and each hit applies a spell with the name `*` instead (`Actor.cpp:9691`) | `*` is no spell |
+| D920 | in IWD2 hamstring and arterial strike work once: then the name of their spell is empty instead of `*`, so no new one is set, and later sneak attacks keep the smaller dice (`Actor.cpp:9797`) | the name is `*` again |
+| D921 | the sound of dying from the tables is played only if the creature has a line for it, and not if it has none (`Actor.cpp:5652`) | it is played if there is no line |
+| D922 | an attacker with a line for the attack plays the sound of the table as well (`Actor.cpp:4992`, `found` never changes) | the sound of the table comes only without a line |
+| D923 | a loss of reputation that is larger than what is left gives the highest reputation, as the number has no sign (`Actor.cpp:5740` and `4512`, `Game.cpp:1396`) | it stays at the lowest |
+| D924 | in IWD2 the bonus of a cleric of Bane looks at the kit of the victim (`Actor.cpp:3364`) | it looks at the kit of the cleric |
+| D925 | the program ends when somebody attacks a target that is dead or cannot be seen (`Actor.cpp:7443`), has the state of a tortoise shell without its effect (`4399`), dies in no area without a killer (`5706`), or dies as no member in a game without a party (`5834`, only in the mode without a protagonist) | there is no attack, no shell, no killer, and the things are dropped |
+| D926 | a product below 0 is divided by 100 without a sign, so -10 percent of the hit points are a damage of 42949666 (`Actor.cpp:4357`), and a saving throw below 0 with a percentage against its school always succeeds (`Actor.cpp:3252`) | the sign stays in both |
+| D927 | in PST Dead Truce and the token make a target easier to hit by 4 and 3, as a higher number is worse there (`Actor.cpp:7331` and `7335`) | they make it harder to hit by 4 and 3, as with D915 |
+| D928 | the number in the message of a healing has no sign, so -5 is 4294967291 (`Actor.cpp:4610`) | the number has its sign |
 | D930 | the row of buttons of the last class that was asked for becomes the default row, so a class without a row of its own gets those of somebody else (`Actor.cpp:10030`) | the default row stays as it is |
 | D931 | a magic device whose ability is missing or has no effects reads outside of a list, and a skill of 0 ends the program (`Actor.cpp:9494` and `9499`) | the level is 0, and somebody without the skill tries with 0 |
 | D932 | the sounds of creatures that stand around divide by the time of the next comment, which ends the program if it is 0 (`Actor.cpp:3893`) | 0 counts as the first run |
 | D933 | hiding looks at the light of the area on the screen, also for somebody in another one, and ends the program without such an area, or in IWD2 without `crelight.2da` (`Actor.cpp:11186` and `11194`) | the light is that of the own area, and without the table the race changes nothing |
 | D934 | a dream that gives a power ends the program if nobody is in the party (`Game.cpp:1748`) | nobody learns it |
 | D935 | with a low reputation, members who are no paladins or rangers, or whose kit is an exception, keep their happiness, as the function ends before it (`Actor.cpp:916` and `922`). So nobody but the fallen gets unhappy at the lowest steps | everybody has the happiness of the table |
-| D838 | a cone of cold that fills its area crashes | it fills the area |
-| D839 | smoke without an animation clears all travel flags except the one for smoke | clears only the flag for smoke |
-| D840 | a wild surge that rolls again fires nothing if the target is a place | fires the new spell at the place |
+| D950 | the block of effects changes the spell itself, so the durations and the bonuses for saving throws grow with each question for the same copy (`Spell::GetEffectBlock`) | each question starts from the file |
+| D951 | casting a spell without an ability for the level crashes: a spell without abilities, or a level below 0 after the modifier of a wild mage or a bonus for the level (a wild mage of level 3 with the modifier -4, or anybody with a low bonus) | a level below 0 counts as 0, so the cast has the time of the first ability, as `GetCastingDistance` has its range. Without abilities the cast takes no time. The effects of the spell itself stay in both cases |
+| D952 | a wild mage without columns in `lvlmodwm.2da` crashes | he has no modifier and draws nothing |
+| D953 | damaged lists of the spells of IWD2: a spell in `listdomn.2da` or `listmage.2da` that `listspll.2da` does not have ends the game with an assertion; if `listdomn.2da` is missing or has only the names, `IsDomain` reads behind the end of an empty list for each row of `listspll.2da` (the run has only the names, the missing file is read from the source); if `listspll.2da` has only the names, each spell gets the book of the wizard | the row is left out; there is no domain; a spell has the book of the first class with level 0 |
+| D954 | the levels of a class whose number `classes.2da` does not have, between those of others (19 and 20 in bg1), are read outside of a list | such a class casts nothing |
+| D955 | the kit of a spell of IWD2 below 0x8000 gives the logarithm of 0 as a whole number, which is undefined (`CREImporter::FindSpellType`) | there is no domain |
+| D956 | the modifier for the duration of songs counts for psionic spells and not for songs, as the kind of the spell is compared with the number of a book (`Spell::GetEffectBlock`) | it counts for songs only |
+| D957 | a stat of `splfocus.2da` from 256 on is read behind the list of the stats (`AddSpellFocusBonus`) | such a school has no bonus |
+| D958 | a BMP with a palette whose file ends before its 16 or 256 colors keeps what the memory held for the missing ones, as `BMPImporter::Import` does not look whether a read succeeded | they are opaque black, like the colors that a file does not declare (D42) |
+| D959 | in IWD2 a creature whose file has the number -1 for the equipped weapon has the bonus slots for an ability twice after loading, until its next refresh: `CREImporter` reads the books before the things there, and the choice of the best weapon refreshes the actor, before `InitStatsOnLoad` adds the slots | they are there once, as in the other games |
 | D960 | all projectiles of a kind share the data of their area, so a web that filled its area once makes all later webs scatter at once, and two walls share the place of the last one (`ProjectileServer.cpp:122`, `Projectile.cpp:1152` and `1711`) | each projectile has its own |
 | D961 | a projectile with the number 0 that makes the one below it makes itself again without an end (`Projectile.cpp:178`) | it makes none |
 | D962 | a line without a way, for example at the place of its caster, reads outside of a list (`Projectile.cpp:1051`) | it hits nobody |
@@ -506,3 +605,7 @@ and a package that uses it writes `Dep { name: "gemrb.host", caps: [.Env, .Fs], 
 | D996 | the projectile of a spell for the dead follows its target, as the distance is compared with another number than the one that means none (`GSUtils.cpp:2050`, `Scriptable.cpp:1069`). One that does not follow gets no goal, so it stays at its start, and explodes there (`Projectile.cpp:845` to `849`) | it flies to the place where the target is at the launch, does not follow it afterwards, and still hits it on arrival |
 | D997 | a negative size of a tile in a PRO file makes the loops for fragments run until their numbers wrap around (`Projectile.cpp:1480`) | 0 or less is 64 |
 | D998 | sparks are removed if their area is updated twice within 33 ms (`Particles.cpp:247`, `Map.cpp:1101`) | they stay as they are until the time is over |
+| D999 | rain and snow end within moments after each new hour: if the roll says that it goes on raining, the mark for "asked in this hour" stays off, so C++ rolls again in each picture until the answer is no (`Game.cpp:1445`, `2387` to `2400`; seen in the run of 2.13.3) | one roll in each hour, and what falls goes on if it says so |
+| D1000 | an actor that leaves an area through an exit still sets off the traps behind the exit in the list of the old area in the same tick, if its new place lies in one of them (`Map.cpp:584` to `592`; seen in the run) | whoever has left the area is skipped, as in the loop for the scripts (`Map.cpp:488`) |
+| D1001 | when the last member leaves the party, `LeaveParty` selects `PCs[0]` of the empty list and reads behind its end (`Game.cpp:354`; read, not run) | nobody is selected |
+| D1002 | the view does not center on an actor who stands exactly at its upper left corner, as `MoveViewportTo` compares his place with the corner before it takes half of the view away (`GameControl.cpp:1782`; read, not run) | it centers |
