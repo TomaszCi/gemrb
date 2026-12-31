@@ -544,7 +544,7 @@ C++ about 650 lines, Blood about 600.
 
 **`fx/states.blood`** (T755 to T758)
 
-- `loses_eye(mut world, target, name: str, spell: u64, bit: u32) -> bool needs {files}, Effects, GuiRules`: the eyes of the mind, of fortitude, of venom and of the spirit end instead of the target being harmed (1159, 1422, 1876, 1928, 2188, 2411, 3060, 3280). The handler gives `Aborted`.
+- `loses_eye(mut world, target, name: str, eye: u32, bit: u32) -> bool needs {files}, Effects, GuiRules`: the eyes of the mind, of fortitude, of venom and of the spirit end instead of the target being harmed (1159, 1422, 1876, 1928, 2188, 2411, 3060, 3280). The handler gives `Aborted`.
 - `state_by_timing(…, bits) -> Result`: the bits in the base if permanent, else in the modified stat; `Permanent`: silence (2184), infravision (2786), nondetection (2925).
 - `berserk` (1078), `charm` for `State:Charmed` and `ControlCreature` (1141, D1036), `haste` (1548, D1038), `slow` (2247, D1035), `invisible` (1736, D1029, D1037), `panic` (1868), `sleep` for `State:Helpless` and `State:Sleep` (2205, D1040), `blind` (3056, D1024, D1029), `feeblemind` (3126), `deaf` (3278), `blur` (2808, D1034).
 
