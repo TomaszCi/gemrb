@@ -21,6 +21,13 @@
   `provide { ... }` wiring at `main`, loop → own loop with
   `Host.poll`, a fixed AI tick (`GameLoop`), a draw pass, `Host.present` and `frame_wait`
   (WS-09 uses SDL2 instead of `ui`, [approved](01-strategy.md#deviation-sdl2-instead-of-ui)).
+- **The layers are tied here**, in one place. The functions of WS-12, WS-13 and WS-15 need `Effects`, `Scripts` and `GuiRules` in a circle, and
+  Blood refuses layers that need each other. So the layers of the engine (`Effects.Engine`, `Scripts.Engine`) have no state, and each of their functions
+  provides the others for the plain function that it calls ([report of the spike](python-spike/REPORT.md#4-what-follows)). Services with state,
+  such as `Resources`, come from `main` through `needs`.
+- **What is not in `World`**, the windows, the variables of `SetVar` and the loaded tables of scripts, is behind a service whose layer has it in a
+  `Mutex`, as a layer cannot hold `mut Gui`. Each function locks only for itself and never calls a script. During an update code gets `mut World` and
+  services, but no `mut Engine` or `mut Gui`.
 - `HandleFlags` (deferred actions: load game, quit, change window) → `Cmds`.
 - `GameControl`: area viewport input (selection, formation, targeting cursors)
   and drawing; uses the `Surface` of WS-09.
@@ -40,20 +47,52 @@ The benchmarks below.
 
 ## Performance and memory
 
-Nothing measures the whole engine yet: the benchmarks so far are movies and the path finder. WS-09 draws
-each frame in software, and tests with `--guard` say nothing about a release build, so the speed of
-a release build is not known. The numbers are **targets, not measurements**. The user
+Nothing measures the whole engine yet: the benchmarks so far are movies, the path finder and one frame of an area.
+WS-09 draws each frame in software. The numbers are **targets, not measurements**. The user
 accepted them on 2026-12-30. They hold on the development machine, with a release build and `blood bench`:
 
 | Benchmark | Target | When |
 |---|---|---|
-| one frame of an area at 1920×1080: tiles, 50 actors, fog, as `gemrb.host` draws them | median at most 16 ms | before WS-12 starts, beside the spike of WS-15, as it needs only WS-09 and fixtures |
+| one frame of an area at 1920×1080: tiles, 50 actors, fog, as `gemrb.host` draws them | median at most 16 ms | done before WS-12: [9.1 ms](#one-frame-of-an-area) |
 | one tick of the game in an area with 30 actors, with scripts and effects | median at most 5 ms | when the loop runs |
 | the demo game for 20000 ticks with a window | memory at the end at most a tenth above that after 2000 ticks, and at most 1 GB | when the loop runs |
 | loading the demo game until the first frame | at most 3 s | when the loop runs |
 
-If the frame misses its target by far, stop and ask the user before WS-12 starts: the ways out
+If the frame misses its target by far once all of it is drawn, stop and ask the user: the ways out
 (drawing only what changed, textures of SDL2 for sprites) change `gemrb.host`.
+
+### One frame of an area
+
+Measured on 2026-12-31 with Blood 0.0.23 in a release build (`-O3`) on the development machine (i5-8365U). No other build or test ran, but the
+editor and the agent did. Each run has 301 frames for each part. The table covers three runs. Two other runs, each just after
+a build, gave 9.3 and 9.4 ms for the whole frame. The parts are drawn alone, so they add up to less than the frame:
+
+| Part | Median | 10 % to 90 % | Slowest frame |
+|---|---|---|---|
+| **whole frame** | **9.1 ms** | 8.8 to 9.7 ms | 11.2 ms |
+| tiles | 2.3 to 2.4 ms | 2.2 to 2.8 ms | 3.7 ms |
+| stencil of the walls | 2.5 to 2.6 ms | 2.4 to 2.7 ms | 5.2 ms |
+| actors, with their animations and the draw list | 0.70 to 0.73 ms | 0.63 to 1.04 ms | 2.0 ms |
+| fog | 2.5 ms | 2.3 to 2.8 ms | 5.0 ms |
+
+```sh
+python3 blood/e2e/frame_bench.py          # alone on the machine; --json gives each sample
+```
+
+The script runs `blood bench` in a copy of the workspace in `build/frame-bench`, with the files of the demo in the source, as a benchmark
+cannot read files. The code is in `blood/frame-bench`.
+
+**The scene** is `ar0110` of the demo, drawn with `update_drawing`, `begin_picture`, `draw_list` and `draw_actor` of `gemrb.world` and `Surface` of `gemrb.host`: tiles on
+the whole screen, 50 people who are all shown with their circles, six of them the party, and fog with parts that are unexplored, explored and visible.
+The area has no walls, so it has the six of `ar0100`. The stencil is drawn anew in each frame, which C++ does only when the view moves.
+
+**Left out**, so that a frame of the game takes longer:
+
+- `Host.present`. Measured once with the software renderer of SDL and its `dummy` driver: a median of 4.5 ms, so about 14 ms together. A renderer on the
+  graphics card was not measured.
+- windows, texts, the pointer, rain and snow, animations of the area, piles, projectiles, sparks, and tiles with water or doors.
+- the global tint at night, grey and sepia pictures, and a stencil of its own for someone between two walls.
+- The people of the demo are one picture each. In the original games weapon, shield and helmet are more pictures, and there are more walls.
 
 ## Inherited obligations
 

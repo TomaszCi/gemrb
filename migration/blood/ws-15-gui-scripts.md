@@ -30,12 +30,15 @@ in the port of a script, never in both at once.
   deleted at the end of 15b.
 - CPython is a third-party C library, so binding it is allowed by the rule
   [No bridge between C++ and Blood](01-strategy.md#no-bridge-between-c-and-blood). Do not link or copy in the C++
-  plugin `GUIScript`. Callbacks from C use `@c_fn`, because `blood/check.sh` refuses `@export`.
+  plugin `GUIScript`. Do not use `@export`, which `blood/check.sh` refuses. A C function that calls back into functions that need the state of the
+  game gets a closure with `std.ffi.Ctx`, as a `@c_fn` cannot get the state (decided by the user on 2026-12-31, see part 3 of the
+  [report](python-spike/REPORT.md#3-the-nested-call)). `@c_fn` stays for callbacks without state. These C functions are private to `gemrb.python`.
 
 ### Design
 
 - Two packages, so that 15b keeps the first and deletes the second:
-  - `gemrb.guiapi`: the `GemRB` functions as typed Blood functions over `mut Engine` / `mut Gui`. They keep the Python
+  - `gemrb.guiapi`: the `GemRB` functions as typed Blood functions that take `mut World` and need services, no `mut Engine` or `mut Gui`: the
+    windows, the variables of `SetVar` and the loaded tables are behind a service (see [WS-16](ws-16-interface-core.md#design-notes)). They keep the Python
     names in snake case (`get_player_stat`, `load_window`, ...). It knows nothing about Python.
   - `gemrb.python`: starts CPython through FFI and a small C file, provides the modules `GemRB` and `_GemRB`, converts
     arguments and results, and calls `gemrb.guiapi`.
@@ -48,19 +51,27 @@ in the port of a script, never in both at once.
 
 ### Calls from the engine to scripts
 
-The engine calls scripts by name (`RunFunction`), and the scripts call back into the engine. Blood allows one
-mutable owner of `Engine`, so this is the main risk of 15a. There are three kinds of calls in C++:
+The engine calls scripts by name (`RunFunction`), and the scripts call back into the engine, while Blood allows one
+mutable owner of the state. There are these kinds of calls in C++:
 
 | Kind | Examples | In Blood |
 |---|---|---|
 | from the main loop | `Interface::HandleEvents`, `OnLoad`, `EnterGame`, control events | called between updates |
-| during an update, and the script changes the game | `LUCommon.ApplyFeats`, `Game.CheckKarachUpgrade` (PST), `Maze.CustomizeArea` (PST), load screens | called at once; a delay would change the behavior |
+| during an update, and the script changes the game | `LUCommon.ApplyFeats`, `Game.CheckKarachUpgrade` (PST) | called at once; a delay would change the behavior. `CheckKarachUpgrade` needs a new function in `GuiRules` |
+| during an update, as an event | `Maze.CustomizeArea` (PST), load screens | events of the world (`World.events`), which the main loop takes after the tick. They stay so (decided by the user on 2026-12-31) |
 | the engine needs the result | `LUCommon.CanLevelUp`, `Console.Exec`, `ToggleInventoryWindow`, `ToggleMapWindow` | called at once |
 
-So a nested call has to work: engine → Python → `GemRB` function → the same engine state. The spike has to show how,
-without undefined behavior, before the rest of 15a is designed.
+So a nested call has to work: engine → Python → `GemRB` function → the same state. The spike showed that it does, with a closure
+that borrows `mut World`, and the compiler checks the borrows ([report](python-spike/REPORT.md#3-the-nested-call)). `gemrb.python` has to keep what the compiler does not check:
+
+- C calls the closure only while Blood waits in a call into Python, and not while a Blood function runs.
+- At most 100 calls of `GemRB` inside of each other. 15a measures the stack of its deepest call.
+- The address of a borrowed Python object is not used after a script ran.
 
 ### Spike
+
+**Done on 2026-12-31, all checks passed:** [report](python-spike/REPORT.md). The rest of this section is the task as it was given, except for the
+check of the callbacks, which asked for `@c_fn` alone.
 
 The spike runs **before WS-12 starts**, as its result can change how WS-12, WS-13 and WS-16 pass the state
 (`mut World` with services). It is a program outside of the engine and a report, in `migration/blood/python-spike/`,
@@ -72,7 +83,7 @@ What it has to show, each with a test that runs with `--guard`:
 | Check | Needs |
 |---|---|
 | CPython starts in a Blood program through FFI and a small C file, imports a module that Blood provides, and ends cleanly | WS-00 |
-| Python calls a Blood function through `@c_fn`, with numbers, text, a tuple and a dictionary as arguments and results | WS-00 |
+| Python calls a Blood function, through `@c_fn` if it needs no state and through a closure with `std.ffi.Ctx` if it does, with numbers, text, a tuple and a dictionary as arguments and results | WS-00 |
 | A nested call: Blood, which holds the state as `mut`, calls Python, and Python calls a Blood function that reads and changes the same state | WS-00 |
 | A Python exception in a callback comes back to Blood with its traceback and ends nothing. An error of the Blood function becomes a Python exception | WS-00 |
 | Reference counts: a stored callable is kept by id and released when its control goes. After 100000 calls and releases the number of live Python objects and the memory of the process do not grow | WS-00 |
@@ -88,13 +99,13 @@ If a check fails, stop and ask the user. The alternative is to start with 15b.
 
 ### Steps
 
-1. **Spike**, see above.
+1. **Spike**, done, see above.
 2. **Oracle:** the trace of the C++ engine does not record `GemRB.*` calls yet. Add them (function, arguments, result)
    to `GEMRB_TRACE`, and record sessions of `demo` and, where the game files are available, of the other games.
 3. **API for `demo`:** the functions that `demo` and the shared scripts it imports call, until `demo` is playable.
    The first of them open the start window from the unchanged `Start.py`. The loop of WS-16 gets its calls to the
    scripts here: WS-16 itself runs without them.
-   What waits for this step in `gemrb.world`: the layer of the service `GuiRules` (`can_level_up`, `apply_feats`) and the event that a script
+   What waits for this step in `gemrb.world`: the layer of the service `GuiRules` (`can_level_up`, which gets `mut World` instead of `World` here, and `apply_feats`) and the event that a script
    has timed with `SetTimedEvent` (`Game.cpp:1652` to `1660`, `world/game.blood`).
 4. **API for the other games**, in the order bg1, bg2, iwd, iwd2, pst. The gate needs only bg1. A function that is not ported yet raises
    a Python error with its name, so that gaps are visible.
@@ -146,7 +157,7 @@ After step 1, each area and each game can go to a different person.
 
 ## Order
 
-- The spike needs WS-00, and WS-07 and WS-09 for one check each. All three are merged. It is done before WS-12 starts.
+- The spike needs WS-00, and WS-07 and WS-09 for one check each. All three are merged. It is done.
 - Steps 2 to 4 of 15a need WS-10, 11, 13, 14 and 16. WS-16 is finished first, with a main loop that calls no script,
   and 15a adds these calls. So neither waits for the other.
 - The gate ends 15a.
