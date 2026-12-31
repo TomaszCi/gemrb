@@ -253,7 +253,7 @@ Decided by the orchestrator in mode `auto`. The user's decisions are not touched
 | 1 | done with T743 in slice 4 |
 | 2 | no code: `clean_up` in `services.blood` and `queue.blood` says that no handler may call it for somebody whose effects are being walked. C++ would go on from an erased element there |
 | 3 | corrected: whoever has left the area or the party since the loop began is passed over |
-| 4 | corrected in the queue for all handlers: an effect that is in the list is written back before its handler runs |
+| 4 | corrected in the queue for all handlers: an effect that is in the list is written back before its handler runs. What is left for stage 2: see "A handler that gives its effect a new timing" in `migration/blood/ws-12-effects.md` |
 | 5 | void, `q8` was caught |
 | 6, 7, 11, 16 to 19 | tests |
 | 8 | D1151: a school above 26 has no specialists, also in the saving throws of IWD2 (`combat.blood:879`) |

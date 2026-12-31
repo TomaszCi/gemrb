@@ -109,3 +109,13 @@ A result that turns out to be a defect gets a D number, a run of C++ and a test,
 
 Decided by the user on 2026-12-31: 8, 17 and the second part of 13 are defects and corrected in Blood, so they left the list. They are D1145 (half damage without a saving throw),
 D1147 (the text of a sequencer) and D1146 (the first spell without a source). 5, 7 and 14 stay as in C++. No other one needs a decision now. 22 came later, with slice 3, and 23 to 27 with slice 4: these five stay as in C++, as the user decided on the same day.
+
+## A handler that gives its effect a new timing
+
+For stage 2, with the first such handler, test first. No handler of stage 1 does it, so no test can show it yet.
+
+`apply_effect` (`blood/fx/queue.blood`) writes an effect back to its list before the handler runs, so that a nested refresh does not run an ending effect twice. `EffectList.put_back` keeps an effect ended once it has ended in the list. So an effect whose time is over in this refresh stays ended, also if its handler sets a live timing.
+
+In C++ the handler has the effect itself, and its timing counts: the effect lives on (`EffectQueue.cpp:1217` and after). Handlers that set their own timing are for example `power_word_stun_iwd2` (`FXOpcodes.cpp:2389`), `MaybeTransformTo` (3706), the maze (6085), `fx_cloak_of_fear` (`IWDOpcodes.cpp:1217`) and `fx_call_lightning` (3084).
+
+Right: if `apply_effect` itself ended the effect and the handler gave it a live timing, that timing goes back to the list. An effect that somebody else ended during the handler stays ended.
