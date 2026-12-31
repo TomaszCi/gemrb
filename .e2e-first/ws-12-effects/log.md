@@ -3,3 +3,4 @@
 2026-12-31 14:26 UTC stage 1: oracle passed on the untouched state. The probe and three surveys are done (probe-report.md, survey-*.md), the pattern works. The planner starts
 2026-12-31 14:44 UTC stage 1: plan written (4 slices, R329 to R338, T726 to T744, D1004 to D1017), checked by the orchestrator against C++, approved by mode auto. Slice 1, vectors and tests start
 2026-12-31 15:16 UTC stage 1: slice 1 vectors and tests done in 31 min: 18 of 19 new tests fail on an assertion, D1018 is new and was checked by the orchestrator. The implementation of slice 1 starts, and beside it the test coder of slice 2 in ../ws-12-next
+2026-12-31 15:26 UTC stage 1: slice 1 implemented in 10 min, 1292 tests of world and formats pass without --guard. The guarded run starts in a clone
