@@ -2004,7 +2004,7 @@ Every place that names stage 13 is here, and every `shortcut:` near the tick. A 
 
 **Fields.** `Area.run_queue: Vec<ActorId>` and `Area.display_queue: Vec<ActorId>`, both in the order in which they run, for slice 2 too. `AP_ENEMY` (7) beside the other constants of `attack.blood:15`.
 
-**Who else changes.** `leave_area` of `world.blood:265` becomes package. `draw_list` keeps its own `actor_queue`, which only reads.
+**Who else changes.** `draw_list` keeps its own `actor_queue`, which only reads.
 
 **Files for the coders.** Test: `blood/e2e/WorldVectorsTick.h` (new), `WorldVectors.h:6509` to `6530`, `tick_tests.blood` (new). Implementation: `tick.blood` (new), `area.blood:243` to `262`, `world.blood:176` to `186` and `265`, `attack.blood:35` to `50`. To read: `Map.cpp:401` to `627`, `1655` to `1700`, `1750` to `1780`, `2374` to `2452`, `Actor.cpp:5815` to `5860`, `8304`, `8415` to `8427`, `10866`.
 
