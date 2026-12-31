@@ -8,7 +8,9 @@
 //   :Seen=n                each byte of the bitmap of what the party sees is n, so the bits are columns of 32 pixels
 //   :Nobody=1              nobody is in the area, for the words behind it
 //   :Elsewhere=1           ar0110 is loaded, and nobody saves the game there. It counts only at the start of a group
-//   :Master=0 or 1  :Enemies=1   whether it is a master area, which ar0100 is; an enemy was in view before
+//   :Masters=1             ar0110 is a master area too, so it comes before ar0100 when it is loaded. It counts only at the start of a group
+//   :Spawn=x,y             a spawn point that waits, and whose time is over
+//   :Master=0 or 1  :Enemies=1  whether it is a master area, which ar0100 is; an enemy was in view before
 //   a%hours=n              the hours of his schedule, as bits
 //   a%check=n              lastScriptCheck
 //   a%stops=n              he stops the time for n ticks
@@ -24,13 +26,16 @@
 //   a%waits=n              his wait
 //   a%attacks=b            he attacks b in each tick, and has no blow left in this round
 //   a%acts=id/n/x.y        he gets this action. "/n" and "/x.y" may be missing
+//   a%leaves=AREA/x.y      he gets the action LeaveArea
+//   a%familiar=1           he is a familiar of the party
 //   /NAME=kind,x,y,w,h,flags,trapped[,AREA,Entrance[,SOUND[,cursor]]]   a region behind the others: 0 trap, 1 info, 2 travel. "_" in the entrance is a space, and "-" is nothing. It launches at 10,10 below its corner
 //   /NAME~id/n             the region gets this action. "area", "door" and "chest" are the area and the first ones there
 // Steps:
 //   queues                 GenerateQueues and SortQueues
 //   tick                   33 ms and one tick of the game later: UpdateScripts of ar0100
+//   spawns                 the method and the next time of each spawn point of ar0100, of which the bit 4 is for one that waits
 //   seen:n                 as above
-//   resume                 the scripts are not frozen any more
+//   resume                the scripts are not frozen any more
 //   dialog:0 or 1          a dialog ends or begins
 //   puts:a:x.y             a stands there now
 //   freeze                 the scripts are frozen, the other way round is "resume"
@@ -140,7 +145,7 @@ static void TickWord(Fight& fight, const std::string& word)
 		for (Actor* who : there) map->RemoveActor(who);
 		return;
 	}
-	if (name == ":Elsewhere") return;
+	if (name == ":Elsewhere" || name == ":Masters") return;
 	if (name == ":Master") {
 		map->MasterArea = value == "1";
 		return;
@@ -151,6 +156,10 @@ static void TickWord(Fight& fight, const std::string& word)
 	}
 	const auto parts = SplitBy(value, ',');
 	const auto number = [&](size_t i) { return int(FieldNumber(parts, i)); };
+	if (name == ":Spawn") {
+		map->AddSpawn(ieVariable("spawn"), Point(number(0), number(1)), {})->Method = SPF_NOSPAWN | SPF_WAIT;
+		return;
+	}
 	Game* game = core->GetGame();
 	if (name == ":View") {
 		core->GetGameControl()->*Get(ViewOf()) = Region(number(0), number(1), number(2), number(3));
@@ -205,6 +214,14 @@ static void TickWord(Fight& fight, const std::string& word)
 		who->AddAction(GenerateActionDirect("NIDSpecial3()", other));
 	} else if (field == "acts") {
 		who->AddAction(OrderIn(value));
+	} else if (field == "leaves") {
+		const auto way = SplitBy(value, '/');
+		const auto action = MakeOrder(91, -1, DottedPoint(way[1]), false);
+		action->resref0Parameter = ResRef(way[0]);
+		who->AddAction(action);
+	} else if (field == "familiar") {
+		Put(who, { { IE_EA, EA_FAMILIAR } });
+		game->AddNPC(who);
 	} else {
 		FightWord(fight, word);
 	}
@@ -442,6 +459,10 @@ static void TickStep(Section& s, TickScene& scene, const std::string& step)
 		++game->Ticks;
 		map->UpdateScripts();
 		ran = fmt::format(" ran {} {} {} {}", map->Ticks, TicksOf(map->TMap->GetDoors()), TicksOf(map->TMap->GetContainers()), TicksOf(map->TMap->GetInfoPoints()));
+	} else if (parts[0] == "spawns") {
+		std::string all;
+		for (unsigned int i = 0; i < map->GetSpawnCount(); ++i) all += fmt::format(" {}@{}", map->GetSpawn(i)->Method, map->GetSpawn(i)->NextSpawn);
+		return s.Line("{} ={}", step, all);
 	} else if (parts[0] == "seen") {
 		map->VisibleBitmap.fill(uint8_t(std::stoi(parts[1])));
 		return s.Line("{}", step);
@@ -472,6 +493,7 @@ static void Ticks(Section& s, const std::vector<FightGroup>& groups)
 	for (const FightGroup& group : groups) {
 		InGame(group.game, CombatFiles(group.folder, "projectiles"), [&](Map* map) {
 			const std::string start = InNumbers(group.start);
+			if (start.find(":Masters") != std::string::npos) core->GetGame()->SetMasterArea(ResRef("ar0110"));
 			if (start.find(":Elsewhere") != std::string::npos) {
 				Map* other = core->GetGame()->GetMap(ResRef("ar0110"), false);
 				Isolate(other);
@@ -606,6 +628,9 @@ static void WhoRuns(Section& s, const std::string& game)
 	     }) cases.push_back(words + all);
 	cases.push_back(waits + all);
 	cases.push_back(waits + ":Dialog=1" + all);
+	// a spawn point that waits: out of sight, in sight, and too near to the party
+	const std::string point = " | spawns tick spawns";
+	for (const char* words : { ":Seen=0 :Spawn=1550,100", ":Spawn=1550,100", ":Seen=0 :Spawn=700,900" }) cases.push_back(words + point);
 	const std::string regions = ":Nobody=1 /inside=1,590,890,20,20,0,0 /beside=1,800,890,20,20,256,0 ";
 	std::vector<std::string> others;
 	for (const char* master : { ":Master=1 ", ":Master=0 " }) {
@@ -613,6 +638,7 @@ static void WhoRuns(Section& s, const std::string& game)
 		others.push_back(fmt::format("{}/area~351{}", master, all));
 		others.push_back(fmt::format("{}b%area=1 c%area=1 /area~83/3 | tick*3", master));
 	}
+	for (const char* master : { ":Master=1 ", ":Master=0 " }) others.push_back(master + std::string(":Seen=0 :Spawn=1550,100") + point);
 	Ticks(s, { { game, "ticks", regions + "a+600,900,p b+640,960 c+700,860 b.EA=128 c.EA=128", cases }, { game, "ticks", regions + "b+640,960 c+700,860 b.EA=128 c.EA=128", others } });
 }
 
@@ -750,7 +776,39 @@ static void Frames(Section& s, const std::string& game)
 	     }) others.push_back(words + some);
 	others.push_back("a%selected=0 :Frozen=1 | frame:66*2 resume frame:66*2");
 	others.push_back("a%selected=0 | black:3 frame:66*6");
+	// the view stays where it is
+	for (const char* words : { "a%selected=0 :Cutscene=1 :Centers=0", "a%selected=0 :Dialog=1 :Centers=0" }) others.push_back(words + some);
 	Ticks(s, { { game, "ticks", start + selected, cases }, { game, "ticks", ":Elsewhere=1 " + start + " b%elsewhere=1" + selected, others } });
+}
+
+// Members of the party in ar0100. One stays there, or C++ drops the area.
+static const std::string membersAtHome = ":Nobody=1 :View=100,200,640,480 a+600,900,p b+640,960,p n+900,700 n.EA=128 a%selected=1 b%selected=1";
+
+// Areas that come in the middle of a tick, and an actor whom another one takes along before his turn (T723)
+static void AreaChanges(Section& s, const std::string& game)
+{
+	// all who are selected go together
+	const std::string out = "/out=2,590,890,20,20,0,0,AR0110,Entrance_1 a%exit=out b%selected=0";
+	const std::vector<std::string> loads { out + " | frame:66*4", out + " b%acts=23/0/560.980 | frame:66*4" };
+	// n is a familiar and goes with the first member. His turn comes after that of a, and in the second case before it
+	const std::vector<std::string> taken { "n%familiar=1 n=660,980 a%leaves=ar0110/400.400 | frame:66*3", "n%familiar=1 a%leaves=ar0110/400.400 | frame:66*3" };
+	Ticks(s, { { game, "ticks", membersAtHome, loads },
+		   { game, "ticks", ":Masters=1 " + membersAtHome, loads },
+		   { game, "ticks", ":Elsewhere=1 " + membersAtHome, taken },
+		   { game, "ticks", ":Masters=1 :Elsewhere=1 " + membersAtHome, taken } });
+}
+
+// Who leaves in his own turn and wants to walk on in the new area, which comes behind ar0100 and then before it (T723)
+static void Leavers(Section& s, const std::string& game)
+{
+	const std::vector<std::string> cases {
+		"a%leaves=ar0110/400.400 a%acts=23/0/500.400 | frame:66*4",
+		"a%leaves=ar0110/400.400 a%acts=23/0/400.500 | frame:66*4",
+		// only the wait for a new path goes on in ar0100
+		"a%backoff=3 a%leaves=ar0110/400.400 a%acts=23/0/500.400 | frame:66*6",
+		"a%leaves=ar0110/400.400 | frame:66*3",
+	};
+	Ticks(s, { { game, "ticks", ":Elsewhere=1 " + membersAtHome, cases }, { game, "ticks", ":Masters=1 :Elsewhere=1 " + membersAtHome, cases } });
 }
 
 // ---- T724 ----
@@ -811,6 +869,17 @@ static void Weathers(Section& s, const std::string& game)
 	// what scripts begin. The storm grows until the first picture
 	for (const char* bits : { "0x1", "0x2", "0x41", "0x141", "0x142", "0x140", "0x0" }) cases.push_back(fmt::format(":Bits=0x200 | storm:{} picture:33*3", bits));
 	cases.push_back(":Bits=0x200 :Time=36001 | storm:0x141 picture:33 storm:0x2 picture:33*2 storm:0x0 picture:33*2");
+	// chances that equal the roll, and then one less. The seed is the number of the case, and the first picture rolls before it draws anything else
+	const auto rolls = [&]() {
+		Seed(cases.size() + 1);
+		const int first = RAND(1, 100);
+		return std::make_pair(first, RAND(1, 100));
+	};
+	for (const int less : { 0, 1 }) {
+		cases.push_back(fmt::format(":Chances={},0,0 | picture:33*2", rolls().first - less));
+		cases.push_back(fmt::format(":Chances=100,0,{} | picture:33*2", rolls().second - less));
+		cases.push_back(fmt::format(":Chances=0,{},0 | picture:33*2", rolls().second - less));
+	}
 	Ticks(s, { { game, "ticks", ":Nobody=1 :View=100,200,640,480 :AreaType=5 :Bits=0", cases } });
 }
 
@@ -826,6 +895,8 @@ static void TickVectors(VectorFile& file)
 		{ "who runs in an area", { "bg2", "iwd2" }, WhoRuns },
 		{ "regions in a tick", { "bg2", "iwd2", "pst" }, RegionTicks },
 		{ "frames of the game", { "bg2", "pst" }, Frames },
+		{ "areas that change in a tick", { "bg2" }, AreaChanges },
+		{ "who leaves in his own turn", { "bg2" }, Leavers },
 		{ "actors that rest", { "bg2", "iwd2" }, WhoRests },
 		{ "weather", { "bg2" }, Weathers },
 	};
