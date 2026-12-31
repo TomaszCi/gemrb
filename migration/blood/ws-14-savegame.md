@@ -26,12 +26,12 @@ grow until WS-11 is merged, and gives each item a requirement or a reason why it
   of the workstream it gives nothing.
 - From `gemrb.formats`: collecting the live state for a save, and its SAV archive ("Game formats" in [blood/AGENTS.md](../../blood/AGENTS.md)).
   The TOH and TOT files of custom strings ([WS-04](ws-04-text-tables.md)).
-- From WS-11 ("Boundaries" in [design.md](../../openspec/changes/ws-11-world/design.md)): when an area is unloaded (`Game::DelMap`, `MAX_MAPS_LOADED`), the familiar
+- From WS-11 ("Boundaries" in [design.md](../../openspec/changes/archive/2026-12-31-ws-11-world/design.md)): when an area is unloaded (`Game::DelMap`, `MAX_MAPS_LOADED`), the familiar
   who comes to the protagonist, saved areas (`SaveGameAREExtractor`), traps in a saved area, and
   `CheckForReplacementActor` with `npclevel.2da` (`world/game.blood`, `world/party.blood`).
 - `World.areas` only grows until this workstream drops areas: `DelMap` (`Game.cpp:750` to `829`). It needs the archive, or
   the changes of the area are lost. `exit_spawns` and `remove_area` exist. In T628 the test drops `ar0110` itself, and takes the file again instead of the saved copy. Two odd results of C++
-  are point 6 of "Unsure" in [design.md](../../openspec/changes/ws-11-world/design.md).
+  are point 6 of "Unsure" in [design.md](../../openspec/changes/archive/2026-12-31-ws-11-world/design.md).
 - Whoever starts or loads a game calls `change_map` once with a member and `forced` (`Interface.cpp:877` to `880`), and makes it `pub`.
   Without it `game.current` stays empty, and no time passes. WS-16 needs the same for its start.
 - For PST, `game.beasts` needs its 260 entries, or the bestiary never changes.

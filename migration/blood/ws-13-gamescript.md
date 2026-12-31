@@ -40,11 +40,11 @@ grow until WS-11 is merged, and gives each item a requirement or a reason why it
 - `git grep -n 'shortcut:.*WS-13' -- blood` lists the places in the code that wait for this workstream. At the end
   of the workstream it gives nothing.
 - The service `Scripts` of `gemrb.world` has only the layer `Scripts.Off`. This workstream writes the layer that
-  runs: `run`, `execute`, `compile`, `check` ("Interfaces to later workstreams" in [design.md](../../openspec/changes/ws-11-world/design.md)). `Action`, `Trigger`
+  runs: `run`, `execute`, `compile`, `check` ("Interfaces to later workstreams" in [design.md](../../openspec/changes/archive/2026-12-31-ws-11-world/design.md)). `Action`, `Trigger`
   and the queue of `ScriptCore` exist, and the parser fills them. The world calls `run` in `update_scriptable` and `execute` in
   `process_actions`, for the game, areas, actors, doors, containers and regions, in the order of C++ (`world/tick.blood`).
 - The end of a dialog when the current area changes (`EndDialog`, `GameControl.cpp:2770`): `change_map` in `world/spawns.blood` does not do it.
-- The differential ticks of WS-11 run without scripts ("Isolation" in [design.md](../../openspec/changes/ws-11-world/design.md)). This workstream turns them on, with
+- The differential ticks of WS-11 run without scripts ("Isolation" in [design.md](../../openspec/changes/archive/2026-12-31-ws-11-world/design.md)). This workstream turns them on, with
   the scripts of the demo areas, which also draw random numbers.
 - From the code: the script of the dream after a rest (`world/rest.blood`), the classes 202 to 209 of spawns
   (`world/spawns.blood`), the action `Interact` (`world/speech.blood`), waiting for the end of a sound

@@ -46,19 +46,19 @@ grow until WS-11 is merged, and gives each item a requirement or a reason why it
 - Who calls them in a tick: `update_timer` calls `refresh_effects` for each actor of the current area, which is `Actor::RefreshEffects` and exists.
   This workstream has only what is inside of `apply_all`. The tick of an area calls `clean_up` before the scripts of
   each actor, also for those who are held, but not for those for whom the time stands still. It also calls it for bodies.
-- Two results of C++ that the review of stage 13 of WS-11 found, points 12 and 13 of "Unsure" in [design.md](../../openspec/changes/ws-11-world/design.md):
+- Two results of C++ that the review of stage 13 of WS-11 found, points 12 and 13 of "Unsure" in [design.md](../../openspec/changes/archive/2026-12-31-ws-11-world/design.md):
   - Plain: the penalty to hit of diseases in the third edition (`FXOpcodes.cpp:3214`) and of level drain (`6229`) is written only to the modified stat,
     and `ToHitStats::RefreshTotal` (`CombatInfo.cpp:207`) overwrites it before each attack. It is fixed here, with a D number.
   - Unsure: level drain takes away from `IE_TOHIT`, which helps the drained one in games where a lower value is better. Ask the user.
 - The C++ engine keeps its defects (decided by the user on 2026-12-31), so the traces with effects undo D910 and the others that they reach in the test, see [Known differences](02-test-parity.md#known-differences).
-- The differential ticks of WS-11 run with empty lists of effects ("Isolation" in [design.md](../../openspec/changes/ws-11-world/design.md)). This workstream turns
+- The differential ticks of WS-11 run with empty lists of effects ("Isolation" in [design.md](../../openspec/changes/archive/2026-12-31-ws-11-world/design.md)). This workstream turns
   them on: the hash `fx=` of the trace, and the stats of a party that wears magic items.
 - From the code: spells that an effect teaches when a creature is loaded (`world/actor_loader.blood`), the things,
   books and effects that a copy of a creature takes from its source (`world/death.blood`), puppets that vanish
   with their master (`world/stats.blood`), permanent changes of a modal spell (`world/modal.blood`), and the
   effect of the glow of a weapon.
 - Two defects of the opcodes for bonus slots (`fx_bonus_wizard_spells`, `fx_bonus_priest_spells`) and
-  `RestoreSpells` (`FXOpcodes.cpp:7259`, see [WS-11](ws-11-world.md#open-points)) are described in [design.md](../../openspec/changes/ws-11-world/design.md). They
+  `RestoreSpells` (`FXOpcodes.cpp:7259`, see [WS-11](ws-11-world.md#open-points)) are described in [design.md](../../openspec/changes/archive/2026-12-31-ws-11-world/design.md). They
   are fixed and noted, not copied (see [Known differences](02-test-parity.md#known-differences)).
 - `SrcMgr.*` (lists of strings in `.src` files, 112 lines) had no owner. Its first user is an opcode
   (`FXOpcodes.cpp:4530`), so it is ported here, next to the tables of `gemrb.formats`. WS-13 uses it for two

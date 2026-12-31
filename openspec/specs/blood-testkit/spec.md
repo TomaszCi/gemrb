@@ -6,10 +6,9 @@ Defines the helpers that the Blood tests of all GemRB packages share.
 
 ## Requirements
 
-### Requirement: R4 Shared test helpers
+### Requirement: R264 Shared helpers without the demo game
 The `gemrb.testkit` package SHALL provide fixture paths and stable hashes for bytes,
-pixels and PCM samples, and MUST report the demo game as unavailable until it is
-implemented.
+pixels and PCM samples, and MUST NOT depend on the packages that it tests.
 
 #### Scenario: T6 Fixture path reads a shared fixture
 - **GIVEN** the workspace root as the working directory
@@ -23,7 +22,21 @@ implemented.
 - **AND** the pixel hash differs for equal bytes with different dimensions
 - **AND** the PCM hash equals the byte hash of the little-endian samples
 
-#### Scenario: T8 Demo game placeholder fails loudly
-- **GIVEN** a Blood test
-- **WHEN** it calls `with_demo_game`
-- **THEN** the call fails with `DemoGameUnavailable` and does not run the body
+#### Scenario: T8 The placeholder of the demo game is gone
+- **GIVEN** the package `gemrb.testkit`
+- **WHEN** its names are listed
+- **THEN** `with_demo_game` and `DemoGameUnavailable` are not among them, and no package of the workspace uses them
+
+### Requirement: R261 Demo game in tests
+The package `gemrb.testkit.world` SHALL start the demo game for a test, without window, sound and scripts of the GUI.
+
+#### Scenario: T621 Starting the demo game
+- **GIVEN** the workspace root as the working directory, without a display and a sound device
+- **WHEN** a test calls `with_demo_game` with a body
+- **THEN** the body gets a `World` made from `demo/` and `gem-demo.gam`, whose first area is `ar0100` with its 3 actors, and can load `ar0110`
+- **AND** a second call in the same test starts with a new game, whose first ids are the same
+
+#### Scenario: T622 A game that is not there
+- **GIVEN** a directory without the demo game
+- **WHEN** the same function starts it
+- **THEN** it fails with an error that names the missing file, and does not run the body

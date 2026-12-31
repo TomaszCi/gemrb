@@ -51,7 +51,7 @@ upstream changes are taken.
 | [06](ws-06-game-formats.md) | Game data formats: CRE ITM SPL EFF STO DLG PRO ARE WED WMP GAM CHU | 04, 05 | done |
 | [09](ws-09-host-render.md) | Window host, renderer, input (replaces SDLVideo) | 01, 05 | done |
 | [08](ws-08-movies.md) | Movie players (BIK, MVE) | 05, 07, 09 | done |
-| [11](ws-11-world.md) | World model: map, pathfinding, actors, inventory, spells, projectiles | 04, 06 | 1, running |
+| [11](ws-11-world.md) | World model: map, pathfinding, actors, inventory, spells, projectiles | 04, 06 | done |
 | [15s](ws-15-gui-scripts.md#spike) | Spike: CPython in a Blood program, calls in both directions | 00; 09 and 07 for one check each | 2, before WS-12 starts |
 | [12](ws-12-effects.md) | Effect queue and opcodes (FX, IWD, PST) | 11 | 3 |
 | [13](ws-13-gamescript.md) | GameScript (BCS actions/triggers/objects), dialogs | 11, 12 | 4 |

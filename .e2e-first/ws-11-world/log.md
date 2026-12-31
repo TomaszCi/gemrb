@@ -274,3 +274,4 @@ The kinds of work are only known for the second part, 10:44 to 11:37, as the tra
 | Wrong versions | at most 5 |
 | ctest and host_e2e | 1 |
 2026-12-31 11:42 UTC stage 13: the user decided that defects are fixed only in Blood, not in the C++ engine, and asked for the merge into blood-migration
+2026-12-31 11:44 UTC stage 13: the user asked to archive the change, 4.1 is ticked with it. Task 2.16 stays open, its points are in migration/blood/ws-11-world.md

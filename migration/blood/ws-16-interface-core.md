@@ -62,7 +62,7 @@ grow until WS-11 is merged, and gives each item a requirement or a reason why it
 
 - `git grep -n 'shortcut:.*WS-16' -- blood` lists the places in the code that wait for this workstream. At the end
   of the workstream it gives nothing.
-- From WS-11 ("Interfaces to later workstreams" in [design.md](../../openspec/changes/ws-11-world/design.md)): take the list `World.events` each tick
+- From WS-11 ("Interfaces to later workstreams" in [design.md](../../openspec/changes/archive/2026-12-31-ws-11-world/design.md)): take the list `World.events` each tick
   (messages, sounds, songs, windows, pauses, fades, the viewport, movies), set `World.control`, and draw the draw
   list of an area (`World.draw_list`) with the parts of its objects (`draw_actor`, `draw_projectile`, `draw_compound`, `draw_particles`,
   `draw_head_texts`), with stencils, the global tint and the weather.
