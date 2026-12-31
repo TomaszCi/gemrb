@@ -1,0 +1,84 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace gemrb.pythonspike
+
+const CALLS: i64 = 200000
+const SAMPLES: u64 = 101
+
+/// Each loop makes the same number of rounds. `empty` is what the loop itself costs.
+const LOOPS: str = r#"
+import GemRB
+def empty(n):
+    f = GemRB.GetStat
+    for i in range(n): pass
+def GetStat(n):
+    f = GemRB.GetStat
+    for i in range(n): f(1, 2)
+def Add(n):
+    f = GemRB.Add
+    for i in range(n): f(i, 2)
+def AddDirect(n):
+    f = GemRB.AddDirect
+    for i in range(n): f(i, 2)
+def SetStat(n):
+    f = GemRB.SetStat
+    for i in range(n): f(1, 2, i)
+def back(a, b):
+    return a + b
+"#
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    provide { Python, Windows.Live, Effects.Engine, Scripts.Engine, GuiRules.Engine } {
+        if !start() { return 1 }
+        let world = World.new()
+        let _ = world.add("one")
+        let status = try {
+            load_module(mut world, "loops", LOOPS)?
+            measure(mut world)?
+            0u8
+        } catch {
+            ScriptError { text } => {
+                std.sys.Stdio.eprintln(text)
+                1
+            }
+            std.sys.IoError { .. } => 1
+        }
+        if Python.stop() != 0 { return 2 }
+        status
+    }
+}
+
+/// Picoseconds for one call, one number for each sample.
+fn measure(mut world: World) needs { Effects, GuiRules, Python, std.sys.Stdio, Windows } fails { ScriptError, std.sys.IoError } {
+    for name in ["GetStat", "Add", "AddDirect", "SetStat"] {
+        let samples: Vec<i64> = []
+        for _ in 0..SAMPLES {
+            let empty = duration(mut world, "empty")?
+            samples.push((duration(mut world, name)? - empty) * 1000 / CALLS)
+        }
+        report("Python calls GemRB.$name", mut samples)?
+    }
+    let samples: Vec<i64> = []
+    for _ in 0..SAMPLES {
+        let start = std.perf.now_ns()
+        for i in 0..CALLS / 20 { let _ = run_function(mut world, "loops", "back", [.Int(i), .Int(2)])? }
+        samples.push((std.perf.now_ns() - start).to_i64() * 1000 / (CALLS / 20))
+    }
+    report("Blood calls a Python function by name", mut samples)?
+}
+
+fn duration(mut world: World, name: str) -> i64 needs { Effects, GuiRules, Python, Windows } fails { ScriptError } {
+    let start = std.perf.now_ns()
+    let _ = run_function(mut world, "loops", name, [.Int(CALLS)])?
+    (std.perf.now_ns() - start).to_i64()
+}
+
+fn report(name: str, mut samples: Vec<i64>) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    samples.sort()
+    let n = samples.len()
+    std.sys.Stdio.write_out(std.bytes.of_str(
+        "$name: median ${samples[n / 2] / 1000} ns, 10 % ${samples[n / 10] / 1000}, 90 % ${samples[n * 9 / 10] / 1000}, min ${samples[0] / 1000}, max ${samples[n - 1] / 1000}\n",
+    ))?
+}

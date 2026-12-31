@@ -1,0 +1,122 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace gemrb.pythonspike
+
+pub struct Actor { pub name: str, pub stats: Vec<i64>, pub refreshed: i64 = 0 }
+
+/// A small gemrb.world.World: ids, an arena and lists that grow.
+pub struct World {
+    pub actors: gemrb.world.Arena<Actor>
+    pub last_id: u32 = 0
+    pub count: i64 = 0
+    pub events: Vec<str> = []
+}
+
+pub fn World.new() -> World { World { actors: gemrb.world.Arena.new() } }
+
+pub fn World.add(mut world: World, name: str) -> i64 {
+    world.last_id += 1
+    world.actors.insert(world.last_id, Actor { name: name.clone(), stats: [0, 0, 0, 0] })
+    world.count += 1
+    world.last_id.to_i64()
+}
+
+pub fn World.stat(world: World, id: i64, stat: i64) -> i64 fails { ApiError } {
+    // a conversion alone would cut the number to one of another actor
+    if id < 0 || id > world.last_id.to_i64() { fail .NoActor { id } }
+    let .Some(actor) = world.actors.get_view(id.to_u32()) else { fail .NoActor { id } }
+    let .Some(value) = actor.stats.get_cloned(stat.to_u64()) else { fail .BadArgument { index: 1, wanted: "a stat" } }
+    value
+}
+
+// The same shape as in gemrb.world: ordinary services whose functions take `mut World`.
+
+pub service Effects { fn refresh(mut world: World, id: i64) }
+pub service Scripts { fn run(mut world: World, id: i64) }
+pub service GuiRules { fn apply_feats(mut world: World, id: i64, depth: i64) }
+
+/// The windows. They are no part of the world, so a script that runs during an update gets them from here.
+/// Each function holds the lock only for itself, and none of them calls a script.
+pub service Windows {
+    fn set_text(control: i64, text: str)
+    fn text(control: i64) -> str
+    /// Gives the callable that was there before, or 0.
+    fn set_action(control: i64, callable: i64) -> i64
+    fn action(control: i64) -> i64
+}
+
+pub layer Windows.Live: Windows {
+    let texts: std.sync.Mutex<Map<i64, str>> = std.sync.Mutex.new(Map.new())
+    let actions: std.sync.Mutex<Map<i64, i64>> = std.sync.Mutex.new(Map.new())
+    fn set_text(control: i64, text: str) { texts.with { mut t => t.insert(control, text.clone()) } }
+    fn text(control: i64) -> str { texts.with { mut t => t.lookup(control) ?? "" } }
+    fn set_action(control: i64, callable: i64) -> i64 {
+        actions.with { mut a =>
+            let old = a.lookup(control) ?? 0
+            if callable == 0 { let _ = a.remove(control) } else { a.insert(control, callable) }
+            old
+        }
+    }
+    fn action(control: i64) -> i64 { actions.with { mut a => a.lookup(control) ?? 0 } }
+}
+
+// What WS-12 and WS-13 write: plain functions that name the services they need, also their own.
+
+pub fn refresh_effects(mut world: World, id: i64) needs { Effects, Scripts } {
+    let _ = world.actors.modify(id.to_u32()) { mut a => a.refreshed += 1 }
+    // an effect that adds an actor, whose own refresh is a nested call of the same service
+    if (world.stat(id, 3) ?? 0) == 77 {
+        let _ = world.set_stat(id, 3, 0) catch { _ => {} }
+        Scripts.run(mut world, id)
+    }
+}
+
+pub fn run_script(mut world: World, id: i64) needs { Effects, GuiRules } {
+    world.events.push("script $id")
+    Effects.refresh(mut world, id)
+    GuiRules.apply_feats(mut world, id, 0)
+}
+
+pub fn World.set_stat(mut world: World, id: i64, stat: i64, value: i64) fails { ApiError } {
+    let _ = world.stat(id, stat)?
+    let _ = world.actors.modify(id.to_u32()) { mut a => a.stats[stat.to_u64()] = value }
+}
+
+// Layers that need each other in a circle are refused (provider_cycle). So the engine ties them here, in one place: each function
+// provides all of them for the function of WS-12, WS-13 or WS-15 that it calls. They have no state, so this costs nothing.
+
+pub layer Effects.Engine: Effects needs { Python, Windows } {
+    fn refresh(mut world: World, id: i64) {
+        provide { Effects.Engine, Scripts.Engine } { refresh_effects(mut world, id) }
+    }
+}
+
+pub layer Scripts.Engine: Scripts needs { Python, Windows } {
+    fn run(mut world: World, id: i64) {
+        provide { Effects.Engine, GuiRules.Engine } { run_script(mut world, id) }
+    }
+}
+
+pub layer GuiRules.Engine: GuiRules needs { Python, Windows } {
+    fn apply_feats(mut world: World, id: i64, depth: i64) {
+        provide { Effects.Engine, GuiRules.Engine } { apply_feats(mut world, id, depth) }
+    }
+}
+
+/// For callers that choose the other services themselves, as tests do.
+pub layer GuiRules.Python: GuiRules needs { Effects, Python, Windows } {
+    fn apply_feats(mut world: World, id: i64, depth: i64) {
+        provide { GuiRules.Python } { apply_feats(mut world, id, depth) }
+    }
+}
+
+pub fn apply_feats(mut world: World, id: i64, depth: i64) needs { Effects, GuiRules, Python, Windows } {
+    let _ = run_function(mut world, "LUCommon", "ApplyFeats", [.Int(id), .Int(depth)]) catch {
+        ScriptError { text } => {
+            world.events.push(text)
+            .None
+        }
+    }
+}

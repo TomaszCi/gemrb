@@ -1,0 +1,202 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace gemrb.pythonspike
+
+priv fn nap(ms: i64) needs { std.tasks.Tasks } { std.tasks.sleep(std.time.Duration { ns: ms * 1000000 }) catch { std.tasks.Cancelled {} => {} } }
+
+/// The threads that a task was on: at its start, after a sleep and after waiting for another task.
+priv fn threads_of_task() -> (u64, u64, u64) needs { std.tasks.Tasks } {
+    let first = std.perf.thread_id()
+    nap(2)
+    let second = std.perf.thread_id()
+    scope {
+        let inner = fork { nap(1) }
+        let _ = std.tasks.Task.join(move inner)
+    }
+    (first, second, std.perf.thread_id())
+}
+
+test "calls into Python stay on its thread while tasks run" {
+    provide { Python, std.tasks.PoolTasks, Windows.Live, Effects.Seven, GuiRules.Python } {
+        assert start()
+        let me = std.perf.thread_id()
+        let world = World.new()
+        load_module(mut world, "LUCommon", NESTED)?
+        let id = world.add("one")
+        let _ = world.add("two")
+        let changed: u64 = 0
+        let on_mine: u64 = 0
+        let rounds = std.sync.Atomic.new(0u64)
+        scope {
+            let token = std.tasks.scope_token()
+            let busy = fork { while !token.is_cancelled() {
+                let _ = rounds.fetch_add(1, .Relaxed)
+                nap(1)
+            } }
+            for _ in 0..20 {
+                GuiRules.apply_feats(mut world, id + 1, 0)
+                assert std.perf.thread_id() == me
+                // the thread of Python joins these, and may run some of them itself
+                for (a, b, c) in std.tasks.par_map(Vec.filled<u64>(40, 0), { _ => threads_of_task() }) {
+                    if a != b || b != c { changed += 1 }
+                    if a == me { on_mine += 1 }
+                }
+                assert std.perf.thread_id() == me
+            }
+            token.cancel()
+            let _ = std.tasks.Task.join(move busy)
+        }
+        let _ = dbg("width ${std.tasks.Tasks.width()}: of 800 tasks $changed changed their thread, $on_mine ran on the thread of Python")
+        assert changed == 0 && rounds.load(.Relaxed) > 0 && world.count > 90000
+        assert Python.strangers() == 0
+        assert Python.stop() == 0
+    }
+}
+
+test "a thread that a script starts cannot reach the engine" {
+    provide { Python, Windows.Live, Effects.Seven, GuiRules.Python } {
+        assert start()
+        let world = World.new()
+        load_module(mut world, "other", r#"
+import GemRB, threading
+seen = []
+def work():
+    try: GemRB.Create("x")
+    except RuntimeError as e: seen.append(str(e))
+def check():
+    t = threading.Thread(target=work)
+    t.start()
+    t.join()
+    GemRB.Create("y")
+    return seen[0]
+"#)?
+        let .Text(text) = run_function(mut world, "other", "check", [])? else { std.test.fail_msg("no text"); return }
+        assert text == "GemRB was called on another thread" && Python.strangers() == 1 && world.count == 1
+        assert Python.stop() == 0
+    }
+}
+
+/// Which calls the tasks of the audio made, and on which threads.
+priv shareable service Watch {
+    fn count(call: str) -> u64
+    fn was_on(thread: u64) -> bool
+}
+
+/// AudioBackend.Null, whose calls are noted.
+priv layer Watched: gemrb.audio.AudioBackend, Watch needs { gemrb.audio.AudioBackend } {
+    let calls: std.sync.Mutex<Vec<(str, u64)>> = std.sync.Mutex.new([])
+    fn count(call: str) -> u64 { calls.with { mut c => c.filter({ x => x.0 == call }).len() } }
+    fn was_on(thread: u64) -> bool { calls.with { mut c => c.find_index({ x => x.1 == thread }).is_some() } }
+    fn create_source(config: gemrb.audio.Playback) -> Option<gemrb.audio.Source> {
+        calls.with { mut c => c.push(("create_source", std.perf.thread_id())) }
+        gemrb.audio.AudioBackend.create_source(config)
+    }
+    fn free_source(source: gemrb.audio.Source) { gemrb.audio.AudioBackend.free_source(source) }
+    fn load(samples: [i16], channels: u8, rate: u32, split: bool) -> Option<gemrb.audio.Buffer> { gemrb.audio.AudioBackend.load(samples, channels, rate, split) }
+    fn free_buffer(buffer: gemrb.audio.Buffer) -> bool { gemrb.audio.AudioBackend.free_buffer(buffer) }
+    fn enqueue(source: gemrb.audio.Source, buffer: gemrb.audio.Buffer) -> bool { gemrb.audio.AudioBackend.enqueue(source, buffer) }
+    fn is_playing(source: gemrb.audio.Source) -> bool { gemrb.audio.AudioBackend.is_playing(source) }
+    fn configure(source: gemrb.audio.Source, config: gemrb.audio.Playback) { gemrb.audio.AudioBackend.configure(source, config) }
+    fn stop(source: gemrb.audio.Source) { gemrb.audio.AudioBackend.stop(source) }
+    fn stop_looping(source: gemrb.audio.Source) { gemrb.audio.AudioBackend.stop_looping(source) }
+    fn set_occluded(source: gemrb.audio.Source, occluded: bool) { gemrb.audio.AudioBackend.set_occluded(source, occluded) }
+    fn set_pitch(source: gemrb.audio.Source, percent: i32) {
+        calls.with { mut c => c.push(("set_pitch", std.perf.thread_id())) }
+        gemrb.audio.AudioBackend.set_pitch(source, percent)
+    }
+    fn set_position(source: gemrb.audio.Source, position: gemrb.geom.Point, height: i32) { gemrb.audio.AudioBackend.set_position(source, position, height) }
+    fn set_volume(source: gemrb.audio.Source, master: i32, channel: i32) { gemrb.audio.AudioBackend.set_volume(source, master, channel) }
+    fn create_stream(config: gemrb.audio.Playback) -> Option<gemrb.audio.Stream> {
+        calls.with { mut c => c.push(("create_stream", std.perf.thread_id())) }
+        gemrb.audio.AudioBackend.create_stream(config)
+    }
+    fn free_stream(stream: gemrb.audio.Stream) { gemrb.audio.AudioBackend.free_stream(stream) }
+    fn feed(stream: gemrb.audio.Stream, samples: [i16], channels: u8, rate: u32) -> bool { gemrb.audio.AudioBackend.feed(stream, samples, channels, rate) }
+    fn has_processed(stream: gemrb.audio.Stream) -> bool { gemrb.audio.AudioBackend.has_processed(stream) }
+    fn pause(stream: gemrb.audio.Stream) { gemrb.audio.AudioBackend.pause(stream) }
+    fn resume(stream: gemrb.audio.Stream) { gemrb.audio.AudioBackend.resume(stream) }
+    fn stop_stream(stream: gemrb.audio.Stream) {
+        calls.with { mut c => c.push(("stop_stream", std.perf.thread_id())) }
+        gemrb.audio.AudioBackend.stop_stream(stream)
+    }
+    fn set_stream_volume(stream: gemrb.audio.Stream, master: i32, channel: i32) { gemrb.audio.AudioBackend.set_stream_volume(stream, master, channel) }
+    fn set_listener(position: gemrb.geom.Point) { gemrb.audio.AudioBackend.set_listener(position) }
+    fn set_reverb(reverb: gemrb.audio.Reverb) { gemrb.audio.AudioBackend.set_reverb(reverb) }
+    fn is_silent() -> bool { gemrb.audio.AudioBackend.is_silent() }
+}
+
+/// Gives a script the counts of the audio as the stats 0 and 1 of the actor.
+priv layer Effects.Counts: Effects needs { Watch } {
+    fn refresh(mut world: World, id: i64) {
+        let _ = world.set_stat(id, 0, Watch.count("set_pitch").to_i64()) catch { _ => {} }
+        let _ = world.set_stat(id, 1, Watch.count("stop_stream").to_i64()) catch { _ => {} }
+    }
+}
+
+/// Runs until both tasks did something, but at most 0.2 s, and only counts what happened inside of this one call.
+const WAITS: str = r#"
+import GemRB, time
+def ApplyFeats(id, depth):
+    def counts():
+        GemRB.Refresh(id)
+        return GemRB.GetStat(id, 0), GemRB.GetStat(id, 1)
+    before = counts()
+    end = time.monotonic() + 0.2
+    while time.monotonic() < end:
+        now = counts()
+        if now[0] > before[0] and now[1] > before[1]:
+            GemRB.Event("both")
+            return
+"#
+
+/// A layer that owns its data, as `run_ambients` cannot use `gemrb.res.Live` in a task. It has no files.
+priv layer NoFiles: gemrb.res.Resources {
+    fn has(_name: str, _format: gemrb.res.Format, _silent: bool) -> bool { false }
+    fn find(_name: str, _format: gemrb.res.Format, _silent: bool) -> Option<gemrb.res.Resource> { .None }
+}
+
+test "the tasks of the audio run beside Python and never call it" {
+    provide { std.sys.Host, gemrb.audio.Vorbis, gemrb.audio.AudioBackend.Null, Watched, NoFiles, std.tasks.PoolTasks, std.Log.Null } {
+        provide { Python, Windows.Live, Effects.Counts, GuiRules.Python } {
+            assert start()
+            let world = World.new()
+            let _ = world.add("one")
+            let id = world.add("two")
+            load_module(mut world, "LUCommon", WAITS)?
+            let me = std.perf.thread_id()
+            let own = gemrb.audio.Ambients.new(gemrb.rng.Rng.new(1), gemrb.audio.Settings.new())
+            own.hours = 1
+            own.set([gemrb.audio.Ambient {
+                name: "a", origin: gemrb.geom.Point.new(0, 0), sounds: [gemrb.strings.ResRef.new("none")], radius: 0, gain: 50, gain_variance: 0,
+                interval: 2, interval_variance: 0, pitch_variance: 20, hours: 0xffffff, flags: gemrb.audio.Ambient.ENABLED | gemrb.audio.Ambient.MAIN,
+            }])
+            let ambients = std.sync.Mutex.new(move own)
+            let music = std.sync.Mutex.new(gemrb.audio.Music.open("demo/music", 100))
+            let opened = Watch.was_on(me)
+            let rounds: u64 = 0
+            scope {
+                let token = std.tasks.scope_token()
+                let first = fork { gemrb.audio.run_ambients(ambients) }
+                let second = fork { gemrb.audio.run_music(music) }
+                let start = std.sys.Clock.now()
+                // the music makes a call only after a change. It can come before the script begins, so not every round counts
+                while world.events.len() < 5 && std.sys.Clock.now() - start < 30000000000 {
+                    let _ = music.with { mut m => m.switch_to(if rounds % 2 == 0 { "theme.mus" } else { "none.mus" }, true) }
+                    GuiRules.apply_feats(mut world, id, 0)
+                    rounds += 1
+                }
+                token.cancel()
+                let _ = std.tasks.Task.join(move first)
+                let _ = std.tasks.Task.join(move second)
+            }
+            let _ = dbg("$rounds scripts, in ${world.events.len()} of which both tasks went on")
+            assert opened && world.events == ["both", "both", "both", "both", "both"]
+            assert Python.strangers() == 0
+            let _ = std.sync.Mutex.into_inner(move ambients)
+            gemrb.audio.Music.close(std.sync.Mutex.into_inner(move music))
+            assert Python.stop() == 0
+        }
+    }
+}

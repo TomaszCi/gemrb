@@ -1,0 +1,201 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+/// CPython in a Blood program: the C functions and the conversion of values.
+namespace gemrb.pythonspike
+
+/// Not `shareable`, so the compiler refuses it in tasks: all calls stay on the thread that started Python.
+/// Objects are addresses as u64. They are 0 if a call failed.
+pub extern service Python {
+    fn add_function(name: [u8], direct: i32) -> i32 = "spike_add_function"
+    fn start() -> i32 = "spike_start"
+    fn stop() -> i32 = "spike_stop"
+    fn strangers() -> u64 = "spike_strangers"
+
+    fn call(answer: (std.ffi.Ctx, i32) -> i32, ctx: std.ffi.Ctx, callable: i64, arguments: u64) -> u64 = "spike_call"
+    fn call_name(answer: (std.ffi.Ctx, i32) -> i32, ctx: std.ffi.Ctx, module: [u8], name: [u8], arguments: u64) -> u64 = "spike_call_name"
+    fn load(answer: (std.ffi.Ctx, i32) -> i32, ctx: std.ffi.Ctx, name: [u8], source: [u8]) -> u64 = "spike_load"
+    fn take_error() -> u64 = "spike_take_error"
+
+    fn keep(callable: u64) -> i64 = "spike_keep"
+    fn release(callable: i64) -> i32 = "spike_release"
+    fn kept() -> i64 = "spike_kept"
+
+    fn count() -> i64 = "spike_count"
+    fn argument(index: i64) -> u64 = "spike_argument"
+    fn kind(object: u64) -> i32 = "spike_kind"
+    fn int(object: u64, @ptr mut out: [i64]) -> i32 = "spike_int"
+    fn float(object: u64) -> f64 = "spike_float"
+    fn text_length(object: u64) -> i64 = "spike_text_length"
+    fn copy_text(object: u64, mut out: [u8]) = "spike_copy_text"
+    fn size(object: u64) -> i64 = "spike_size"
+    fn tuple_item(tuple: u64, index: i64) -> u64 = "spike_tuple_item"
+    fn dict_next(dict: u64, @ptr mut position: [i64], @ptr mut key: [u64], @ptr mut value: [u64]) -> i32 = "spike_dict_next"
+
+    fn new_none() -> u64 = "spike_new_none"
+    fn new_bool(value: i32) -> u64 = "spike_new_bool"
+    fn new_int(value: i64) -> u64 = "spike_new_int"
+    fn new_float(value: f64) -> u64 = "spike_new_float"
+    fn new_text(text: [u8]) -> u64 = "spike_new_text"
+    fn new_tuple(size: i64) -> u64 = "spike_new_tuple"
+    fn new_dict() -> u64 = "spike_new_dict"
+    fn tuple_set(tuple: u64, index: i64, item: u64) = "spike_tuple_set"
+    fn dict_set(dict: u64, key: u64, value: u64) -> i32 = "spike_dict_set"
+    fn drop(object: u64) = "spike_drop"
+    fn give(object: u64) = "spike_give"
+    fn raise(kind: i32, text: [u8]) = "spike_raise"
+}
+
+pub enum Value {
+    None
+    Bool(bool)
+    Int(i64)
+    Float(f64)
+    Text(str)
+    Tuple(Vec<Value>)
+    Dict(Vec<(Value, Value)>)
+    /// A result of a script that has no value here, such as a list. It is no error, as in C++.
+    Other
+}
+
+/// What a GemRB function refuses. It becomes a Python exception.
+@derive(Show)
+pub enum ApiError {
+    NoActor { id: i64 }
+    BadArgument { index: i64, wanted: str }
+}
+
+/// A script ended with an exception. The text has its traceback.
+@derive(Show)
+pub struct ScriptError { pub text: str }
+
+/// A reference that has to be given away exactly once.
+pub linear struct Object { priv raw: u64 }
+
+pub fn Object.of(value: Value) -> Object needs { Python } {
+    let raw = match value {
+        .None | .Other => Python.new_none(),
+        .Bool(b) => Python.new_bool(if b { 1 } else { 0 }),
+        .Int(n) => Python.new_int(n),
+        .Float(x) => Python.new_float(x),
+        .Text(t) => Python.new_text(std.bytes.of_str(t)),
+        .Tuple(items) => {
+            let tuple = Python.new_tuple(items.len().to_i64())
+            for i in 0..items.len() { Python.tuple_set(tuple, i.to_i64(), Object.of(items[i]).into_raw()) }
+            tuple
+        }
+        .Dict(pairs) => {
+            let dict = Python.new_dict()
+            for i in 0..pairs.len() {
+                let key = Object.of(pairs[i].0).into_raw()
+                let _ = Python.dict_set(dict, key, Object.of(pairs[i].1).into_raw())
+            }
+            dict
+        }
+    }
+    Object { raw }
+}
+
+/// For a C function that takes the reference.
+pub fn Object.into_raw(move o: Object) -> u64 {
+    let Object { raw } = move o
+    raw
+}
+
+/// Deeper values are refused, as a dictionary can contain itself. Twice in itself, it doubles the time with each level.
+const DEEPEST: i64 = 10
+
+/// The value of an object that somebody else holds. None for kinds that have no value here.
+pub fn value_of(object: u64, depth: i64 = 0) -> Option<Value> needs { Python } {
+    if depth > DEEPEST { return .None }
+    match Python.kind(object) {
+        0 => .Some(.None),
+        1 => .Some(.Bool((int_of(object) ?? 0) != 0)),
+        2 => if int_of(object) is .Some(n) { .Some(.Int(n)) } else { .None },
+        3 => .Some(.Float(Python.float(object))),
+        4 => if text_of(object) is .Some(t) { .Some(.Text(t.clone())) } else { .None },
+        5 => {
+            let items: Vec<Value> = []
+            for i in 0..Python.size(object) {
+                let .Some(item) = value_of(Python.tuple_item(object, i), depth + 1) else { return .None }
+                items.push(move item)
+            }
+            .Some(.Tuple(move items))
+        }
+        6 => {
+            let pairs: Vec<(Value, Value)> = []
+            let position: [i64; 1] = [0]
+            let key: [u64; 1] = [0]
+            let value: [u64; 1] = [0]
+            while Python.dict_next(object, mut position, mut key, mut value) == 1 {
+                let .Some(k) = value_of(key[0], depth + 1) else { return .None }
+                let .Some(v) = value_of(value[0], depth + 1) else { return .None }
+                pairs.push((move k, move v))
+            }
+            .Some(.Dict(move pairs))
+        }
+        _ => .None,
+    }
+}
+
+pub fn int_of(object: u64) -> Option<i64> needs { Python } {
+    let out: [i64; 1] = [0]
+    if Python.int(object, mut out) == 1 { .Some(out[0]) } else { .None }
+}
+
+pub fn text_of(object: u64) -> Option<str> needs { Python } {
+    let length = Python.text_length(object)
+    if length < 0 { return .None }
+    let bytes = Vec.filled<u8>(length.to_u64(), 0)
+    Python.copy_text(object, mut bytes)
+    try { .Some(std.text.from_utf8(bytes)?) } catch { std.Malformed { .. } => .None }
+}
+
+pub fn int_argument(index: i64) -> i64 needs { Python } fails { ApiError } {
+    let .Some(n) = int_of(Python.argument(index)) else { fail .BadArgument { index, wanted: "a number" } }
+    n
+}
+
+pub fn text_argument(index: i64) -> str needs { Python } fails { ApiError } {
+    let .Some(t) = text_of(Python.argument(index)) else { fail .BadArgument { index, wanted: "a text" } }
+    t
+}
+
+/// Ends a GemRB function: its result or its error goes to Python.
+pub fn finish(move result: Result<Value, ApiError>) -> i32 needs { Python } {
+    match result {
+        .Ok(value) => {
+            Python.give(Object.of(value).into_raw())
+            0
+        }
+        .Err(e) => {
+            match e {
+                .NoActor { id } => Python.raise(0, std.bytes.of_str("no actor $id")),
+                .BadArgument { index, wanted } => Python.raise(1, std.bytes.of_str("argument ${index + 1} is not $wanted")),
+            }
+            1
+        }
+    }
+}
+
+/// Takes what a call into a script gave.
+pub fn outcome(result: u64) -> Value needs { Python } fails { ScriptError } {
+    if result == 0 { fail ScriptError { text: error_text() } }
+    let value = value_of(result) ?? .Other
+    Python.drop(result)
+    value
+}
+
+fn error_text() -> str needs { Python } {
+    let error = Python.take_error()
+    let text = text_of(error) ?? "an error without a text"
+    Python.drop(error)
+    text
+}
+
+/// Starts Python with the module GemRB, whose functions are those of `FUNCTIONS`.
+pub fn start() -> bool needs { Python } {
+    for (name, direct) in FUNCTIONS { if Python.add_function(std.bytes.of_str(name), if direct { 1 } else { 0 }) < 0 { return false } }
+    Python.start() == 0
+}

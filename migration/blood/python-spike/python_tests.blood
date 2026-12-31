@@ -1,0 +1,255 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace gemrb.pythonspike
+
+// Each test is a process of its own, so each starts Python once.
+
+/// The layers that a test chooses, which record that they were used.
+pub layer Effects.Seven: Effects {
+    fn refresh(mut world: World, id: i64) { world.events.push("seven $id") }
+}
+
+pub layer Effects.Eight: Effects {
+    fn refresh(mut world: World, id: i64) { world.events.push("eight $id") }
+}
+
+test "values cross in both directions" {
+    provide { Python, Windows.Live, Effects.Seven, GuiRules.Python } {
+        assert start()
+        let world = World.new()
+        load_module(mut world, "values", r#"
+import GemRB
+both = (None, True, False, 7, -9223372036854775808, 9223372036854775807, 2.5, "", "Zażółć \U0001F409\0x", (), (1, ("a", (2,))), {}, {"a": 1, 2: (3, {"b": None})})
+assert GemRB.EchoDirect(*both) == both, GemRB.EchoDirect(*both)
+assert GemRB.Echo(*both) == both, GemRB.Echo(*both)
+assert [type(x) for x in GemRB.EchoDirect(*both)] == [type(x) for x in both]
+assert GemRB.AddDirect(2, 3) == 5 and GemRB.Add(2, 3) == 5
+def same(*args): return args
+"#)?
+        let sent = Value.Dict([(.Text("k\0ż"), .Tuple([.Int(-5), .None, .Bool(true), .Float(0.5)])), (.Int(1), .Dict([]))])
+        let .Tuple(got) = run_function(mut world, "values", "same", [sent.clone(), .Text("x")])? else { std.test.fail_msg("no tuple"); return }
+        assert got.len() == 2 && show_value(got[0]) == show_value(sent) && show_value(got[1]) == "'x'"
+        assert show_value(sent) == "{'k\0ż': (-5, None, true, 0.5, ), 1: {}, }"
+        assert Python.stop() == 0
+    }
+}
+
+priv fn show_value(v: Value) -> str {
+    match v {
+        .None => "None",
+        .Other => "other",
+        .Bool(b) => "$b",
+        .Int(n) => "$n",
+        .Float(x) => "$x",
+        .Text(t) => "'$t'",
+        .Tuple(items) => {
+            let out = "("
+            for i in items { out.push("${show_value(i)}, ") }
+            out.push(")")
+            out
+        }
+        .Dict(pairs) => {
+            let out = "{"
+            for i in 0..pairs.len() { out.push("${show_value(pairs[i].0)}: ${show_value(pairs[i].1)}, ") }
+            out.push("}")
+            out
+        }
+    }
+}
+
+test "errors in both directions" {
+    provide { Python, Windows.Live, Effects.Seven, GuiRules.Python } {
+        assert start()
+        let world = World.new()
+        // a number that is cut to 32 bits would find this one
+        let _ = world.add("one")
+        load_module(mut world, "wrong", r#"
+import GemRB
+def refused(call, kind, text):
+    try:
+        call()
+    except kind as e:
+        assert str(e) == text, str(e)
+    else:
+        assert False, "no error"
+def check():
+    refused(lambda: GemRB.GetStat(5, 0), RuntimeError, "no actor 5")
+    refused(lambda: GemRB.GetStat((1 << 32) + 1, 0), RuntimeError, "no actor 4294967297")
+    refused(lambda: GemRB.GetStat(-1, 0), RuntimeError, "no actor -1")
+    refused(lambda: GemRB.Add("a", 1), TypeError, "argument 1 is not a number")
+    refused(lambda: GemRB.Add(1), TypeError, "argument 2 is not a number")
+    refused(lambda: GemRB.Add(1, 1 << 64), TypeError, "argument 2 is not a number")
+    refused(lambda: GemRB.AddDirect(1, None), TypeError, "argument 2 is not a number")
+    refused(lambda: GemRB.Create("\ud800"), TypeError, "argument 1 is not a text")
+    refused(lambda: GemRB.Echo([1]), TypeError, "argument 1 is not a value")
+    loop = {}
+    loop["self"] = loop
+    refused(lambda: GemRB.Echo(loop), TypeError, "argument 1 is not a value")
+    refused(lambda: GemRB.SetAction(1, 2), TypeError, "argument 2 is not a callable")
+def listed(): return [1]
+def inner(): raise ValueError("deep ż")
+def outer(): inner()
+def leave(): raise SystemExit(3)
+def unhandled(): GemRB.GetStat(5, 0)
+def endless(): GemRB.ApplyFeats(1, 0)
+"#)?
+        let _ = run_function(mut world, "wrong", "check", [])?
+        assert run_function(mut world, "wrong", "listed", [])? is .Other
+        let text = failure(mut world, "outer")
+        assert text.starts_with("Traceback (most recent call last):") && text.contains("in outer") && text.contains("in inner")
+        assert text.contains("line ") && text.ends_with("ValueError: deep ż\n")
+        assert failure(mut world, "leave").ends_with("SystemExit: 3\n")
+        assert failure(mut world, "unhandled").ends_with("RuntimeError: no actor 5\n")
+        assert failure(mut world, "missing").contains("AttributeError")
+        assert (try load_module(mut world, "broken", "def (")).is_err() && (try load_module(mut world, "zero", "a = 1\0")).is_err()
+        // a key that Python cannot use
+        let key = Value.Dict([(.Dict([]), .None)])
+        assert (try run_function(mut world, "wrong", "check", [key.clone()])).is_err() && !(try run_function(mut world, "wrong", "check", [])).is_err()
+        // a failure deep inside of a nested call is reported there, and the outer script goes on
+        load_module(mut world, "LUCommon", "def ApplyFeats(id, depth): raise KeyError(id)")?
+        load_module(mut world, "goes_on", "import GemRB\nGemRB.ApplyFeats(8, 0)\nGemRB.Event('went on')")?
+        assert world.events.len() == 2 && world.events[0].ends_with("KeyError: 8\n") && world.events[1] == "went on"
+        assert run_function(mut world, "wrong", "check", [])? is .None
+        assert Python.stop() == 0
+    }
+}
+
+priv fn failure(mut world: World, name: str) -> str needs { Effects, GuiRules, Python, std.test.Asserts, Windows } {
+    try {
+        let _ = run_function(mut world, "wrong", name, [])?
+        "no error"
+    } catch { ScriptError { text } => text.clone() }
+}
+
+test "a script outside of a call gets an error" {
+    provide { Python, Windows.Live, Effects.Seven, GuiRules.Python } {
+        assert start()
+        let world = World.new()
+        load_module(mut world, "late", r#"
+import GemRB
+seen = []
+class Late:
+    def __call__(self): pass
+    def __del__(self):
+        try: GemRB.Create("late")
+        except RuntimeError as e: seen.append(str(e))
+def keep(): GemRB.SetAction(1, Late())
+def close(): GemRB.Close(1)
+def result(): return tuple(seen)
+"#)?
+        let _ = run_function(mut world, "late", "keep", [])?
+        // __del__ runs in spike_release, while Blood holds the world, first inside of `answer` and then outside of any script
+        let _ = run_function(mut world, "late", "close", [])?
+        let _ = run_function(mut world, "late", "keep", [])?
+        assert Python.release(Windows.set_action(1, 0)) == 1
+        assert world.count == 0
+        let .Tuple(seen) = run_function(mut world, "late", "result", [])? else { std.test.fail_msg("no tuple"); return }
+        assert seen.len() == 2
+        for s in seen { assert show_value(s) == "'GemRB.Create was called while the engine does not wait for a script'" }
+        assert Python.stop() == 0
+    }
+}
+
+test "a callable can close its own control" {
+    provide { Python, Windows.Live, Effects.Seven, GuiRules.Python } {
+        assert start()
+        let world = World.new()
+        load_module(mut world, "own", """
+            import GemRB
+            class Button:
+                def __init__(self): self.text = "still here " * 20
+                def __call__(self):
+                    GemRB.Close(1)
+                    GemRB.Event(self.text)
+            GemRB.SetAction(1, Button())
+            """)?
+        let _ = run_callable(mut world, Windows.action(1), [])?
+        assert Python.kept() == 0 && world.events.len() == 1 && world.events[0].starts_with("still here ")
+        assert Python.stop() == 0
+    }
+}
+
+test "references and memory do not grow" {
+    provide { std.sys.SystemFs, Python, Windows.Live, Effects.Seven, GuiRules.Python } {
+        assert start()
+        let world = World.new()
+        load_module(mut world, "refs", r#"
+import GemRB, gc, sys, weakref
+def blocks():
+    gc.collect()
+    return sys.getallocatedblocks()
+class Button:
+    def press(self, n): return n
+kept = None
+def one():
+    global kept
+    b = Button()
+    kept = weakref.ref(b)
+    GemRB.SetAction(1, b.press)
+def alive(): return kept() is not None
+def held(f=blocks): return sys.getrefcount(f)
+def callback(n): return {"n": (n, str(n) * 30)}
+def many(n):
+    for i in range(n):
+        big = "x" * 100 + str(i)
+        GemRB.SetAction(2, lambda: big)
+        GemRB.Echo((i, big), {big: i}, 1.5)
+        try: GemRB.Add(None, i)
+        except TypeError: pass
+        try: GemRB.SetAction("no number", lambda: big)
+        except TypeError: pass
+        GemRB.Close(2)
+"#)?
+        // the callable lives as long as its control
+        let _ = run_function(mut world, "refs", "one", [])?
+        assert run_function(mut world, "refs", "alive", [])? is .Bool(true) && Python.kept() == 1
+        let action = Windows.action(1)
+        assert run_callable(mut world, action, [.Int(4)])? is .Int(4)
+        assert Python.release(Windows.set_action(1, 0)) == 1 && Python.release(action) == 0
+        assert run_function(mut world, "refs", "alive", [])? is .Bool(false) && Python.kept() == 0
+        assert (try run_callable(mut world, action, [])).is_err()
+
+        turn(mut world, 2000)?
+        let blocks = number(mut world, "blocks")?
+        let memory = resident()?
+        let before = std.perf.heap_allocs()
+        turn(mut world, 100000)?
+        let allocations = (std.perf.heap_allocs() - before).to_i64()
+        let more = number(mut world, "blocks")? - blocks
+        let grown = resident()? - memory
+        std.test.assert_eq("blocks $more, KiB $grown, kept", Python.kept(), 0)
+        // `--guard` keeps some bytes for each allocation of Blood that was freed. What Blood alone costs there is allowed here too.
+        let tool = held_back()? * allocations / 200000
+        let _ = dbg("100000 rounds: $more more blocks of Python, $grown KiB more memory, $tool KiB of them for $allocations allocations of Blood")
+        assert more < 100 && grown < 4096 + tool + tool / 10
+        assert Python.stop() == 0
+    }
+}
+
+priv fn turn(mut world: World, rounds: i64) needs { Effects, GuiRules, Python, Windows } fails { ScriptError } {
+    let _ = run_function(mut world, "refs", "many", [.Int(rounds)])?
+    for i in 0..rounds {
+        let _ = run_function(mut world, "refs", "callback", [.Int(i)])?
+        if i % 100 == 0 { let _ = (try run_function(mut world, "refs", "missing", [])).is_err() }
+    }
+}
+
+priv fn number(mut world: World, name: str) -> i64 needs { Effects, GuiRules, Python, Windows } fails { ScriptError } {
+    if run_function(mut world, "refs", name, [])? is .Int(n) { n } else { -1 }
+}
+
+/// How much the memory grows, in KiB, while Blood alone allocates and frees 200000 texts: 0 without `--guard`.
+priv fn held_back() -> i64 needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let before = resident()?
+    let length: u64 = 0
+    for i in 0u64..200000 { length += Vec.filled<u8>(100 + i % 7, 1).len() }
+    if length == 0 { return 0 }
+    resident()? - before
+}
+
+/// The memory of the process in KiB.
+priv fn resident() -> i64 needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    std.num.parse_i64(std.sys.Fs.read_text("/proc/self/statm")?.split(" ")[1])? * 4
+}
