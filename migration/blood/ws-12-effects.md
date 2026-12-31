@@ -145,6 +145,10 @@ From the plan of stage 2, all read and not run. Lines are those of `gemrb/plugin
 | 54 | In PST the charm of a mage (source type 2) with an empty source would end all effects without a source (1269 to 1276; read) | no such effect is known in the data | keep |
 | 55 | In IWD2 a malus to hit after a bonus is ignored (+3, then -2 gives 3), but in the other order they add up to 1 (`CombatInfo.cpp:21` to 45; read) | the order of two effects should not matter | keep |
 | 56 | The kind 16 of the armor class replaces the natural one if the total is higher, also in games where a high armor class is good (1015; read) | in IWD2 it lowers a good armor class | keep |
+| 57 | A charm whose file has a number of dice counts as one by an enemy from the second refresh on, also if a friend charms (1186; read) | the field is used as a memory, and the file can have a value there | keep, until a file has one |
+| 58 | A charm with a delay whose caster is a door or is gone takes the target itself as its caster, as the refresh has him as owner (1178; read) | the target is no caster | keep |
+| 59 | Only `State:Charmed` is counted to find the newest charm, so several effects of `ControlCreature` all work (1166; read) | both have the same handler | keep |
+| 60 | `Cure:Sleep` does not end `State:Sleep`, and slowness does not end `State:Haste2` (1070, 2257; read) | these are second names of the same state | keep |
 
 ## A handler that gives its effect a new timing
 
