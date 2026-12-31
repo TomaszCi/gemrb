@@ -41,6 +41,7 @@ Stage 1, found by reading all of `Effect.*`, `EffectQueue.*`, `EffectMgr.h` and 
 | D1145 | "half damage after a failed save" and improved evasion also halve if the effect has no saving throw (1070 to 1077) | they halve only after a saving throw that failed | yes |
 | D1146 | with "only the first spell" an effect without a source does not stop the search, so the next spell ends too (1666, 1681) | such an effect is a spell of its own | yes |
 | D1147 | a sequencer of BG2 that is resisted tells "magic resisted", but it works (989, 1109) | it works without the text | yes |
+| D1148 | any value in `IsVariable` adds the caster level to the number of dice (698), but for damage this field has flags or the kind of a critical hit | for the opcode Damage the caster level adds no dice | yes |
 
 Reserved for the later stages. They come from the surveys and were only read. The planner of the stage confirms each one, its test coder shows it in a run, and one that proves wrong is dropped with a line here.
 Numbers without a description are free.
@@ -54,7 +55,7 @@ Numbers without a description are free.
 | 5 | D1095 to D1114 | to D1102 | `design.md`, "Stage 5" |
 | 6 | D1115 to D1134 | to D1123 | `design.md`, "Stage 6" |
 | 7 | D1135 to D1144 | none | |
-| 1, more | from D1145 | to D1147 | above |
+| 1, more | from D1145 | to D1148 | above |
 
 ## Out of scope
 
@@ -85,8 +86,8 @@ The user switched to the mode `auto` on 2026-12-31: there is no stop after the p
 - **Short rest** (`migration/blood/ws-11-world.md`), stage 4, decided by the user on 2026-12-31: the lowest level comes back first, and wizard before priest.
 - **Unsure results of the queue**, decided by the user on 2026-12-31, with the numbers of `migration/blood/ws-12-effects.md`: 8, 13 and 17 are corrected in Blood (D1145 to D1147, tests T745 to T747, together with slice 3).
   7 stays as in C++: antimagic also skips immunity, magic resistance and saving throws. 14 stays too: a dispel rolls for each effect.
+  5 is corrected as well: the flags of a damage effect add no dice (D1148, T748). Opcodes other than Damage stay as in C++.
 
 ## Open points for the user
 
 1. BG1 and BG2 are not in this container (`/game` is absent). Stage 7 needs both: the recipe `blood-dev-box-game` mounts one folder, and `migration/blood/README.md` says that BG2 is not mounted yet.
-2. The unsure results of the queue are decided (see Decisions), except for number 5 of the list in `migration/blood/ws-12-effects.md`, which stage 2 brings to the user with the damage opcode.

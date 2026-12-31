@@ -78,6 +78,11 @@ A new effect SHALL be tested for its chance, the level of the target, immunity, 
 - **WHEN** a Blood test applies it
 - **THEN** it works with the random draws of C++, and no text says that the magic was resisted (D1147)
 
+#### Scenario: T748 Dice of a damage effect with flags
+- **GIVEN** effects with dice and a value in the field for flags, some of them damage
+- **WHEN** a Blood test applies them
+- **THEN** the caster level adds no dice to damage (D1148), and to the other opcodes it does as in C++
+
 ### Requirement: R333 Targets by table
 The rows of `splprot.2da` SHALL decide which creatures a spell can affect.
 

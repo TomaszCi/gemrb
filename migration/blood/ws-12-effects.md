@@ -85,7 +85,6 @@ A result that turns out to be a defect gets a D number, a run of C++ and a test,
 | 2 | In PST the length of a delayed effect counts in seconds after its delay has counted in ticks (1211), and timing 5 counts in ticks (1187) | the comment at 1189 names timing 5 among those in seconds | keep, there is no PST data to check it |
 | 3 | Undoing a permanent effect applies the opposite number, also for an effect that sets a value or a percentage (1467) | the old value cannot come back in this way. Nothing stores it | keep |
 | 4 | Undoing a spell reads only its first ability (1446) | C++ writes a warning for spells with more of them | keep |
-| 5 | Any value in `IsVariable` adds the caster level to the number of dice (698) | the same field has flags of damage effects, such as "save for half" (1047), so a flag also adds dice | decide with the damage opcode in stage 2 |
 | 6 | If the lowest two bits of the second parameter are 3, a saving throw halves any effect with dice (707) | the rule reads like one for damage, but it holds for all opcodes with dice | keep |
 | 7 | Antimagic on the target ends all checks, so the effect works without immunity, magic resistance and saving throws (1096, 1100) | antimagic should rather protect. The comment for the spell state speaks of level immunities that the spell adds | keep (decided by the user on 2026-12-31) |
 | 9 | If an effect aborts its spell, the whole spell counts as resisted, also if effects before it have worked (678) | the caller cannot tell the two cases apart | keep |
@@ -102,4 +101,4 @@ A result that turns out to be a defect gets a D number, a run of C++ and a test,
 | 21 | The rows 80 and 81 of `splprot.2da` are named `near_enemies` and `not_near_enemies`, but they ask for the relation of owner and target, not for a distance | the names and the values do not fit each other. This is data, not code | keep |
 
 Decided by the user on 2026-12-31: 8, 17 and the second part of 13 are defects and corrected in Blood, so they left the list. They are D1145 (half damage without a saving throw),
-D1147 (the text of a sequencer) and D1146 (the first spell without a source). 7 and 14 stay as in C++. Only 5 still needs a decision, in stage 2.
+D1147 (the text of a sequencer) and D1146 (the first spell without a source). 5 is corrected too: the flags of a damage effect add no dice (D1148). 7 and 14 stay as in C++. No other one needs a decision now.
