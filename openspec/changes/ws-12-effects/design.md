@@ -405,7 +405,7 @@ C++ about 200 lines, Blood about 250.
   and a second question would count protections down twice and lose the draw of an empty list.
 - `apply_queue(mut world, effects, target, caster: Option<ScriptableRef>, at) -> i32 needs {fx}` (`ApplyEffectQueue`, `Interface.cpp:3714`): resisted as a whole is 0. Thrown back is -1 and hits the caster, but 0 if he is no actor, and the target if there is no caster.
   Else 1. Always 0 if `add_all` gives `NotApplied`.
-- `apply_spell(mut world, name, target, caster: ScriptableRef, level) needs {fx}` (3661): `World.spell_effects`, whose effects for the caster come first, then the others, both through `apply_queue`. An empty list draws nothing. If the caster is no actor, those for him reach nobody, but take their draw.
+- `apply_spell(mut world, name, target, caster: Option<ScriptableRef>, level) needs {fx}` (3661): `World.spell_effects`, whose effects for the caster come first, then the others, both through `apply_queue`. An empty list draws nothing. If the caster is no actor, those for him reach nobody, but take their draw.
 - `apply_spell_at(mut world, name, area, at, caster: ScriptableRef, level) needs {fx}` (3675): `World.launch_spell_at`.
 - `undo_spell(mut world, name, target) needs {fx}` (`RemoveAllEffects`, `EffectQueue.cpp:1424` to 1473): ends the effects of the source, then takes back the permanent ones of the first ability whose opcode has `SPECIAL_UNDO`, without resistances (D1004).
 - `add_equipping(mut world, effects, target) needs {fx}` (`Actor::AddEffects`, D1149): `add_all` with the wearer as owner. `remove_equipping(mut world, target, slot: i32) -> bool needs {files}`: `World.remove_equipping_effects`, with -1 for all.
@@ -434,10 +434,11 @@ The committed lines with a fatigue of -1 (sections `refreshing in how` and `refr
 | `effects of things` | 7411 | things put on and taken off, one slot and all, with protections: lists and fatigue after one more refresh (D1149) | T741 |
 | `effects from files` | 7421 | EFF files at the levels -1, 0 and 5, copies on an actor who resists all | T742 |
 | `effects that cast` | 7431 | ApplyEffectItem with and without the thing, first of three effects and last, its spell with a fatigue effect: what else changes the list while the spell works (effects end, two come in front): the list and the fatigue after each of 4 refreshes | T743 |
+| `spells without a caster or a level` | 7392 | `apply_spell`, also behind ApplyEffectItem, by nobody, a door or a person, at the levels -3 to 12, on somebody with protections: lists of all, draws. Added after review round 1 | T739 |
 | known: `permanent changes that end (D1004)` | 7401 | FatigueModifier with both kinds and the numbers 0, 3 and -3 | T740 |
 | known: `a thing that is put on counts twice (D1149)` | 7411 | the fatigue when a thing is put on, and after the next refresh | T741 |
 
-The files are in `gemrb/tests/resources/effects/`: ten SPL (six of them for T740), two EFF and two ITM. `make.py` there writes them, and `REUSE.toml` has their licence. The generator and the Blood tests read the same ones.
+The files are in `gemrb/tests/resources/effects/`: eleven SPL (seven of them for T740), two EFF and two ITM. `make.py` there writes them, and `REUSE.toml` has their licence. The generator and the Blood tests read the same ones.
 The tests are in `blood/world/effect_services_tests.blood`. No handler of stage 1 puts effects in front of a list, so T743 does it behind the spell, in C++ through the hook `appliedSpell` and in Blood in `TiedEffects.apply_spell`.
 
 **Unsure, ported as it is.** The list is in `migration/blood/ws-12-effects.md`, "Open points". New ones go there too, and none stops a slice.

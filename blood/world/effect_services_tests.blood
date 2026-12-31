@@ -96,7 +96,7 @@ test "T739 spells on a target and at a place" {
                         let ticks = world.cast_spell(who, .Actor(target), false, true, true, level)
                         result = "cast ${if ticks is .Some(count) { count.to_i32() } else { -1 }}"
                         let _ = fight_events_text(mut world)
-                    } else { Effects.apply_spell(mut world, name, target, caster, level) }
+                    } else { Effects.apply_spell(mut world, name, target, .Some(caster), level) }
                     let drawn = draws(mut before, world.rng)
                     let flying = ""
                     for pro in world.areas[0].projectiles {
@@ -107,6 +107,47 @@ test "T739 spells on a target and at a place" {
                     v.line("$n $result draws $drawn$flying ${queued_on(mut world, people)?}${fight_events_text(mut world)}")
                 }
                 v.assert_equal("world.txt", "effects of spells")?
+            }
+        }
+    }
+}
+
+test "T739 spells without a caster or a level" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { gemrb.res.Live(game_files("bg2", SERVICE_FILES)?), Creatures.Files, Scripts.Off, Noted } {
+            provide { TiedEffects } {
+                let world = queue_world()?
+                let people = queue_people(mut world)?
+                let bag = slot_at(world, "b0")?
+                for id in people {
+                    put_rolls(mut world, id, [8; 5])
+                    let _ = world.modify_actor(id) { mut a => a.inventory.slots[bag] = .Some(InventoryItem { item: gemrb.formats.CarriedItem { name: resource("RUBY") } }) }
+                }
+                let _ = queued_on(mut world, people)?
+                world.rng = gemrb.rng.Rng.new(7392)
+                let v = gemrb.testkit.Vectors.new()
+                let inputs = gemrb.testkit.Inputs.new(7392)
+                for n in 0..300 {
+                    let is_direct = inputs.pick(0, 1) == 0
+                    let name = resource(["EOWN", "ESIMPLE", "EMIX", "ECAST"][inputs.pick(0, 3).to_u64()])
+                    let level = inputs.pick(-3, 12)
+                    let caster: Option<ScriptableRef> = match inputs.pick(0, 3) { 0 | 1 => .None, 2 => .Some(first_door(world)), _ => .Some(.Actor(people[0])) }
+                    let target = people[inputs.pick(0, 4).to_u64()]
+                    protect(mut world, target, inputs.pick(0, 7))?
+                    let before = world.rng.clone()
+                    if is_direct { Effects.apply_spell(mut world, name, target, caster, level) } else {
+                        let fx = queue_effect(CASTS_WITH_ITEM, 0, 7, to_bits(level))
+                        fx.effect.resource = resource("RUBY")
+                        fx.effect.resource2 = name
+                        fx.effect.resistance = 3
+                        fx.effect.position = at(-1, -1)
+                        fx.effect.source = at(-1, -1)
+                        let _ = gemrb.fx.apply_queue(mut world, EffectList { effects: [fx] }, target, caster, at(-1, -1))
+                    }
+                    let drawn = draws(mut before, world.rng)
+                    v.line("$n draws $drawn ${queued_on(mut world, people)?}${fight_events_text(mut world)}")
+                }
+                v.assert_equal("world.txt", "spells without a caster or a level")?
             }
         }
     }
@@ -124,6 +165,28 @@ test "T739 what the rules cause can be resisted" {
                     put_stats(mut world, who, [(gemrb.ie.IE_FATIGUE, 0)])
                     world.cause(who, other, "FatigueModifier", 3, 0, 9)
                     assert fatigue_text(world, who)? == (if is_immune { "0/0" } else { "0/3" })
+                }
+            }
+        }
+    }
+}
+
+/// ApplyEffect in C++, too (Actor.cpp:5470, read).
+test "T739 undead can resist being turned" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { gemrb.res.Live(game_files("bg2")?), Creatures.Files, Scripts.Off, Noted } {
+            provide { TiedEffects } {
+                let world = queue_world()?
+                let (who, cleric) = two_people(mut world)?
+                put_stats(mut world, who, [(gemrb.ie.IE_GENERAL, gemrb.ie.GEN_UNDEAD), (gemrb.ie.IE_LEVEL, 1), (gemrb.ie.IE_CLASSLEVELSUM, 1)])
+                put_stats(mut world, cleric, [(gemrb.ie.IE_ALIGNMENT, gemrb.ie.AL_CHAOTIC_EVIL)])
+                for is_immune in [false, true] {
+                    put_queue(mut world, who, EffectList {})
+                    let _ = world.modify_actor(who) { mut a => if is_immune { a.immune_projectiles = [true] } else { a.immune_projectiles = [] } }
+                    world.turn_undead(who, .Actor(cleric), 30)
+                    let list = world.actor(who).get()?.effects
+                    // the kind of creature is the first parameter
+                    if list.effects.any({ one => one.effect.parameter1 == gemrb.ie.GEN_UNDEAD }) == is_immune { std.test.fail_msg("immune $is_immune: ${queued_list(list)}") }
                 }
             }
         }
@@ -150,7 +213,7 @@ test "T740 permanent changes are taken back (D1004)" {
                     for step in 0u64..3 {
                         let before = world.rng.clone()
                         match step {
-                            0 => Effects.apply_spell(mut world, spell, who, .Actor(who), 1),
+                            0 => Effects.apply_spell(mut world, spell, who, .Some(.Actor(who)), 1),
                             1 => Effects.undo_spell(mut world, spell, who),
                             _ => {
                                 world.refresh_effects(who)
@@ -170,6 +233,31 @@ test "T740 permanent changes are taken back (D1004)" {
                     }
                 }
                 assert differ == 12
+            }
+        }
+    }
+}
+
+/// Without resistances (EffectQueue.cpp:1470, read). EUNDO6 can be resisted and saved against.
+test "T740 taking back a change cannot be resisted" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { gemrb.res.Live(game_files("bg2", SERVICE_FILES)?), Creatures.Files, Scripts.Off, Noted } {
+            provide { TiedEffects } {
+                let world = queue_world()?
+                let who = protagon(mut world)?
+                // one's own spells are not resisted
+                let caster: Option<ScriptableRef> = .Some(first_door(world))
+                // nobody rolls 30, and each roll is enough for 1
+                put_stats(mut world, who, [(gemrb.ie.IE_FATIGUE, 0), (gemrb.ie.IE_RESISTMAGIC, 0), (gemrb.ie.IE_SAVEVSSPELL, 30)])
+                Effects.apply_spell(mut world, resource("EUNDO6"), who, caster, 1)
+                assert fatigue_text(world, who)? == "3/3"
+                for (resistance, save) in [(100u32, 30u32), (0, 1)] {
+                    put_stats(mut world, who, [(gemrb.ie.IE_FATIGUE, 3), (gemrb.ie.IE_RESISTMAGIC, resistance), (gemrb.ie.IE_SAVEVSSPELL, save)])
+                    Effects.apply_spell(mut world, resource("EUNDO6"), who, caster, 1)
+                    assert fatigue_text(world, who)? == "3/3"
+                    Effects.undo_spell(mut world, resource("EUNDO6"), who)
+                    assert fatigue_text(world, who)? == "0/0"
+                }
             }
         }
     }
@@ -263,6 +351,30 @@ test "T741 a thing that is put on counts once (D1149)" {
                     // C++ has the right number after the next refresh
                     if first != second || second != words[3] { std.test.fail_msg("$place: $first, then $second, C++ has ${lines[i]}") }
                     assert words[2] != words[3]
+                }
+            }
+        }
+    }
+}
+
+/// C++ starts with the base stats (Actor.cpp:2705, read). Worn effects and one's own ignore magic resistance in BG2, so this is about a saving throw.
+test "T741 what the wearer has on does not help him to resist the new thing" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { gemrb.res.Live(game_files("bg2")?), Creatures.Files, Scripts.Off, Noted } {
+            provide { TiedEffects } {
+                let world = queue_world()?
+                let who = protagon(mut world)?
+                // nobody rolls 30, and each roll is enough for 1
+                for (own, now, works) in [(30u32, 1u32, true), (1, 30, false)] {
+                    put_queue(mut world, who, EffectList {})
+                    put_stats(mut world, who, [(gemrb.ie.IE_SAVEVSSPELL, own), (gemrb.ie.IE_FATIGUE, 0)])
+                    let _ = world.modify_actor(who) { mut a => a.modified[gemrb.ie.IE_SAVEVSSPELL.to_u64()] = now }
+                    let fx = queue_effect(FATIGUE, 2, 0, 32)
+                    fx.effect.save_type = 1
+                    Effects.add_equipping(mut world, EffectList { effects: [fx] }, who)
+                    let actor = world.actor(who).get()?
+                    if actor.effects.effects.is_empty() == works { std.test.fail_msg("base $own, now $now: ${queued_list(actor.effects)}") }
+                    assert actor.stat(gemrb.ie.IE_SAVEVSSPELL) == now
                 }
             }
         }
@@ -375,6 +487,74 @@ test "T743 a spell inside of a refresh" {
                     }
                 }
                 v.assert_equal("world.txt", "effects that cast")?
+            }
+        }
+    }
+}
+
+/// Inventory::HasItem without a name (Inventory.cpp:309, read) takes any thing, also the fist.
+test "T743 ApplyEffectItem without the name of a thing" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { gemrb.res.Live(game_files("bg2", SERVICE_FILES)?), Creatures.Files, Scripts.Off, Noted } {
+            provide { TiedEffects } {
+                let world = queue_world()?
+                let who = protagon(mut world)?
+                for (things, casts) in [("ruby", true), ("fist", true), ("none", false)] {
+                    wear(mut world, who, "-")?
+                    let _ = world.modify_actor(who) { mut a => if things != "fist" { a.inventory.slots = Vec.filled(a.inventory.slots.len(), .None) } }
+                    if things == "ruby" { give_item(mut world, who, "RUBY") }
+                    assert world.actor(who).get()?.inventory.slots.any({ slot => slot.is_some() }) == casts
+                    let fx = queue_effect(CASTS_WITH_ITEM, 9, 0, 1)
+                    fx.effect.resource2 = resource("ECAST")
+                    put_stats(mut world, who, [(gemrb.ie.IE_FATIGUE, 0)])
+                    let list = EffectList {}
+                    list.add(fx)
+                    put_queue(mut world, who, list)
+                    world.refresh_effects(who)
+                    let actor = world.actor(who).get()?
+                    let has_ended = actor.effects.effects[0].effect.timing == JUST_EXPIRED
+                    // the permanent 1 of ECAST
+                    if has_ended != casts || (actor.base[gemrb.ie.IE_FATIGUE.to_u64()] == 1) != casts { std.test.fail_msg("$things: ${queued_list(actor.effects)}") }
+                }
+            }
+        }
+    }
+}
+
+/// C++ never ends, as the effect is still alive while it casts (FXOpcodes.cpp:5469 to 5471 and EffectQueue.cpp:1255, read). MOST_CASTS stops the test.
+test "T743 an effect that casts has ended before (D1150)" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { gemrb.res.Live(game_files("bg2", SERVICE_FILES)?), Creatures.Files, Scripts.Off, Noted } {
+            provide { TiedEffects } {
+                let world = queue_world()?
+                let who = protagon(mut world)?
+                let wrong: Vec<str> = []
+                // the timings of the effects that cast, each due now
+                let cases: Vec<Vec<u16>> = [[9], [2], [1], [0x1000], [9, 9], [2, 0x1000, 9]]
+                for timings in cases {
+                    wear(mut world, who, "-")?
+                    give_item(mut world, who, "RUBY")
+                    put_stats(mut world, who, [(gemrb.ie.IE_FATIGUE, 0)])
+                    let list = EffectList {}
+                    for timing in timings {
+                        let fx = queue_effect(CASTS_WITH_ITEM, timing, EFFECT_TIME, 1)
+                        fx.effect.resource = resource("RUBY")
+                        fx.effect.resource2 = resource("ECAST")
+                        list.add(fx)
+                    }
+                    put_queue(mut world, who, list)
+                    world.control.options.insert(CAST_CHANGES.clone(), 4)
+                    world.control.options.insert(CASTS.clone(), 0)
+                    // the second one finds nothing to do
+                    for _ in 0..2 { world.refresh_effects(who) }
+                    let actor = world.actor(who).get()?
+                    let casts = world.control.options.get_cloned(CASTS) ?? 0
+                    let base = signed(actor.base[gemrb.ie.IE_FATIGUE.to_u64()])
+                    let alive = actor.effects.effects.any({ one => one.effect.opcode == CASTS_WITH_ITEM && one.effect.timing != JUST_EXPIRED })
+                    let want = timings.len().to_i32()
+                    if casts != want || base != want || alive { wrong.push("${std.text.join(["$timing" for timing in timings], " ")}: $casts casts instead of $want, fatigue $base") }
+                }
+                if !wrong.is_empty() { std.test.fail_msg(std.text.join(wrong, "\n")) }
             }
         }
     }

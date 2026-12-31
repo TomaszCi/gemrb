@@ -44,7 +44,8 @@ Stage 1, found by reading all of `Effect.*`, `EffectQueue.*`, `EffectMgr.h` and 
 | D1148 | an effect whose number has no name in `effects.ids` ends the program when it is resisted or saved against, as the log writes a null name (755, 759, 990, 1067) | it is resisted like any other | it ends C++ |
 | D1149 | the effects of a thing that somebody puts on count twice until his next refresh, as `Actor::AddEffects` applies them and then refreshes without a reset (`Actor.cpp:2702` to 2718) | they count once | yes |
 | D1150 | an effect that casts a spell when somebody has a thing is still alive while it casts, so a spell that refreshes him makes it cast again without an end (`FXOpcodes.cpp:5469` to 5471, 1255) | it has ended before it casts | it ends C++ |
-| D1151 | a school above 26 shifts the bit of the kit by 32 or more, which gives the bonus of another school (`Actor.cpp:617`) | such a school has no specialists, also in the saving throws of IWD2 | undefined |
+| D1151 | a school above 26 shifts the bit of the kit by 32 or more, which gives the bonus of another school (`Actor.cpp:617`) | such a school has no specialists, also in the saving throws of IWD2 and when a spell is learned | undefined |
+| D1152 | a specialist learns the spells of his own school worse and all others better: the 15 is added to a roll that fails if it is too high (`Actor.cpp:6458` to 6467) | his own school is 15 easier, all others are 15 harder | yes |
 
 Reserved for the later stages. They come from the surveys and were only read. The planner of the stage confirms each one, its test coder shows it in a run, and one that proves wrong is dropped with a line here.
 Numbers without a description are free.
@@ -58,7 +59,7 @@ Numbers without a description are free.
 | 5 | D1095 to D1114 | to D1102 | `design.md`, "Stage 5" |
 | 6 | D1115 to D1134 | to D1123 | `design.md`, "Stage 6" |
 | 7 | D1135 to D1144 | none | |
-| 1, more | from D1145 | to D1151 | above |
+| 1, more | from D1145 | to D1152 | above |
 
 ## Out of scope
 

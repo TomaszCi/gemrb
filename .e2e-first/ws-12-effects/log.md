@@ -19,3 +19,5 @@
 2026-12-31 17:48 UTC stage 1: slice 4 implemented in 11 min, 1325 tests of world, fx and formats pass without --guard. The orchestrator compared it with C++. The guarded run starts, the review of slice 4 reads beside it, then the wrong versions run
 2026-12-31 18:01 UTC stage 1: the guarded run of slice 4 passed, pushed. The wrong versions of round 1 run
 2026-12-31 18:12 UTC stage 1: review round 1: 19 findings, 1 medium and 18 low, 40 wrong versions in 10 min, 33 caught, 7 survived (q10, s3, s4, s5, s7, s8, s10), all missing tests. D1150 and D1151 are new. Tests for the corrections start
+2026-12-31 18:41 UTC stage 1: tests for the corrections of round 1 done in 29 min: 6 fail on assertions, all six survivors are caught. D1152 is new (the 15 for specialists has the wrong sign when a spell is learned), checked by the orchestrator, its test is written now
+2026-12-31 19:07 UTC stage 1: the tests for D1152 are done. 8 tests fail on assertions until the corrections: T733, T735, T737, T739, T743 and three of T696. The implementation of the corrections starts

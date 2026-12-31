@@ -116,6 +116,25 @@ test "T731 chances, levels and dice" {
     }
 }
 
+/// GetSafeStat gives 0 for them (Actor.cpp:453, read), so only the random value 0 is within the chance.
+test "T731 a chance from a stat that does not exist" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { gemrb.res.Live(game_files("bg2")?), Creatures.Files, Noted } {
+            let world = vector_world(1)?
+            let (who, other) = two_people(mut world)?
+            for (stat, random_value, want) in [
+                (256u16, 0u32, "goes on"), (256, 1, "not applied"), (0xFFFF, 0, "goes on"), (0xFFFF, 1, "not applied"), (gemrb.ie.IE_STR.to_u16(), 1, "goes on"),
+            ] {
+                put_stats(mut world, other, [(gemrb.ie.IE_STR, 50)])
+                let fx = LiveEffect { effect: gemrb.formats.Effect { opcode: 44, timing: 1, probability_min: 100, probability_max: stat }, random_value }
+                gemrb.fx.owner_chance(world, mut fx, .Some(.Actor(other)))
+                let answer = resist_text(gemrb.fx.resist(mut world, mut fx, .Some(who)))
+                if answer != want { std.test.fail_msg("stat $stat, random value $random_value: $answer") }
+            }
+        }
+    }
+}
+
 test "T732 immunity and magic resistance" {
     let opcodes = ["Damage", "StrengthModifier", "Sequencer:Activate", "LuckModifier"]
     let (feat_column, feat_bit) = feat_stat(gemrb.ie.Feat.SpellPenetration)
@@ -303,21 +322,30 @@ test "T733 saving throws against effects" {
     }
 }
 
-/// C++ shifts by 32 and more for these schools, which gives the bonus of another one.
-test "T733 a school without a specialist gives no bonus" {
+/// C++ shifts by 32 and more for the schools above 26, which gives the bonus of another one. In IWD2 the bonus is one of the saving throw itself.
+test "T733 a school without a specialist gives no bonus (D1151)" {
+    let wrong: Vec<str> = []
     provide { std.sys.Host, std.Log.Null } {
-        provide { gemrb.res.Live(game_files("bg2")?), Creatures.Files, Noted } {
-            let world = vector_world(1)?
-            let (who, _) = two_people(mut world)?
-            put_stats(mut world, who, [(gemrb.ie.IE_CLASS, 1), (gemrb.ie.IE_LEVEL, 5), (gemrb.ie.IE_KIT, 0xFFFFFFFF), (gemrb.ie.IE_SAVEVSSPELL, 10), (gemrb.ie.IE_LUCK, 0)])
-            for (school, is_saved) in [(1u32, true), (26, true), (27, false), (40, false), (0xFFFFFFFF, false), (0, false)] {
-                put_rolls(mut world, who, [8; 5])
-                let fx = LiveEffect { effect: gemrb.formats.Effect { opcode: 44, timing: 1, probability_max: 100, save_type: 1, primary_type: school } }
-                let answer = gemrb.fx.resist(mut world, mut fx, .Some(who))
-                if answer != (if is_saved { .Some(.NotApplied) } else { .None }) { std.test.fail_msg("school $school: ${resist_text(answer)}") }
+        for game in ["bg2", "iwd2"] {
+            provide { gemrb.res.Live(game_files(game)?), Creatures.Files, Noted } {
+                let world = vector_world(1)?
+                let (who, _) = two_people(mut world)?
+                put_stats(mut world, who, [
+                    (gemrb.ie.IE_CLASS, 1), (gemrb.ie.IE_LEVEL, 5), (gemrb.ie.IE_LEVELMAGE, 5), (gemrb.ie.IE_KIT, 0xFFFFFFFF), (gemrb.ie.IE_RACE, 1), (gemrb.ie.IE_EA, gemrb.ie.EA_PC),
+                    (gemrb.ie.IE_SAVEVSSPELL, if game == "iwd2" { 0 } else { 10 }), (gemrb.ie.IE_LUCK, 0),
+                ])
+                for (school, is_saved) in [(1u32, true), (26, true), (27, false), (28, false), (40, false), (0xFFFFFFFF, false), (0, false)] {
+                    // 0 is the first bit of the kits in IWD2
+                    if school == 0 && game == "iwd2" { continue }
+                    put_rolls(mut world, who, [8; 5])
+                    let fx = LiveEffect { effect: gemrb.formats.Effect { opcode: 44, timing: 1, probability_max: 100, save_type: 1, primary_type: school } }
+                    let answer = gemrb.fx.resist(mut world, mut fx, .Some(who))
+                    if answer != (if is_saved { .Some(.NotApplied) } else { .None }) { wrong.push("$game school $school: ${resist_text(answer)}") }
+                }
             }
         }
     }
+    if !wrong.is_empty() { std.test.fail_msg(std.text.join(wrong, "\n")) }
 }
 
 /// C++ divides the bits of the number without its sign.
@@ -533,15 +561,16 @@ test "T625 rows that end C++ (D1016)" {
                 gemrb.formats.SpellProtection { stat: TWO_ROWS, value: 5, relation: 5 },
                 gemrb.formats.SpellProtection { stat: NOT_TWO_ROWS, value: 7, relation: 7 },
                 gemrb.formats.SpellProtection { stat: TWO_ROWS, value: 4, relation: 0 },
+                gemrb.formats.SpellProtection { stat: NOT_TWO_ROWS, value: 3, relation: 3 },
+                gemrb.formats.SpellProtection { stat: NOT_TWO_ROWS, value: 0, relation: 1 },
             ]
             // with an area the first two fit, and a row that fits is found beside one that names itself
-            for (row, want) in [(0u32, true), (1, true), (2, true), (3, false), (4, false), (5, false), (6, false), (8, true)] {
+            // a row that negates one that fits nobody fits everybody. 7 negates itself: no after 8 steps, and an even number of them negates.
+            for (row, want) in [(0u32, true), (1, true), (2, true), (3, false), (4, false), (5, false), (6, false), (7, false), (8, true), (9, true), (10, false)] {
                 if gemrb.fx.is_targeted(mut world, .None, who, 0, row, LiveEffect {}) != want { std.test.fail_msg("row $row is ${bit(!want)}") }
             }
-            // only that it ends
-            let _ = gemrb.fx.is_targeted(mut world, .None, who, 0, 7, LiveEffect {})
             world.move_actor(who, .None)?
-            for row in [0u32, 1] { assert !gemrb.fx.is_targeted(mut world, .None, who, 0, row, LiveEffect {}) }
+            for (row, want) in [(0u32, false), (1, false), (10, true)] { assert gemrb.fx.is_targeted(mut world, .None, who, 0, row, LiveEffect {}) == want }
         }
     }
 }

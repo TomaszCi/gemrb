@@ -926,6 +926,17 @@ static void AddProtection(Actor* who, const char* name, ieDword first, ieDword s
 	last->Resource = ResRef(resource);
 }
 
+// The protections of EffectsOfSpells and SpellsOfNobody by their numbers.
+static void Protect(Actor* who, int kind)
+{
+	Put(who, { { IE_BOUNCE, kind == 2 ? BNC_LEVEL : kind == 3 ? BNC_RESOURCE : 0 } });
+	if (kind == 0) AddProtection(who, "Protection:Spell", 0, 0, "EMIX");
+	if (kind == 1) AddProtection(who, "Protection:SpellLevel", 3, 0, "");
+	if (kind == 2) AddProtection(who, "Bounce:SpellLevel", 0, 3, "");
+	if (kind == 3) AddProtection(who, "Bounce:Spell", 0, 0, "EMIX");
+	if (kind == 4) AddProtection(who, "Protection:SpellLevelDec", 1, 3, "");
+}
+
 // Inputs 7391, seed 7391, 600 times: way 0..9 (0 and 1 at a place, 2 one effect, 3 a cast, else ApplySpell), spell 0..7 (0 ENONE without a file, 1 and 2 EOWN, 3 and 4 ESIMPLE, else EMIX), level 0..12, caster 0..6 (0 a door, 1 a container,
 // else one of QueuePeople), target 0..4, protection of the target 0..7 and of the first person 0..7 (0 from the spell EMIX, 1 from level 3, 2 and 3 throw back by level and by the name EMIX, 4 once from level 3, else none),
 // whether the saving throws of the target are used 0..1, x 500..900 and y 800..1000 of the place, and for the one effect: kind of target 1..2, whether it can be resisted 0..1, the source EMIX or none 0..1, nobody as caster 0..3 (0 is).
@@ -941,14 +952,6 @@ static void EffectsOfSpells(VectorFile& file)
 	Section s(file, "effects of spells");
 	Seed(7391);
 	Inputs in { 7391 };
-	const auto protect = [](Actor* who, int kind) {
-		Put(who, { { IE_BOUNCE, kind == 2 ? BNC_LEVEL : kind == 3 ? BNC_RESOURCE : 0 } });
-		if (kind == 0) AddProtection(who, "Protection:Spell", 0, 0, "EMIX");
-		if (kind == 1) AddProtection(who, "Protection:SpellLevel", 3, 0, "");
-		if (kind == 2) AddProtection(who, "Bounce:SpellLevel", 0, 3, "");
-		if (kind == 3) AddProtection(who, "Bounce:Spell", 0, 0, "EMIX");
-		if (kind == 4) AddProtection(who, "Protection:SpellLevelDec", 1, 3, "");
-	};
 	for (int n = 0; n < 600; ++n) {
 		const int way = in.pick(0, 9);
 		const int spell = in.pick(0, 7);
@@ -965,8 +968,8 @@ static void EffectsOfSpells(VectorFile& file)
 		const bool canResist = in.pick(0, 1);
 		const bool hasSource = in.pick(0, 1);
 		const bool isNobody = in.pick(0, 3) == 0;
-		protect(target, protection);
-		if (target != people[0]) protect(people[0], own);
+		Protect(target, protection);
+		if (target != people[0]) Protect(people[0], own);
 		target->SetInternalFlag(IF_USEDSAVE, isUsed ? BitOp::OR : BitOp::NAND);
 		const ResRef name(spell == 0 ? "ENONE" : spell < 3 ? "EOWN" : spell < 5 ? "ESIMPLE" : "EMIX");
 		std::string result = "spell";
@@ -1184,6 +1187,48 @@ static void EffectsThatCast(VectorFile& file)
 	}
 }
 
+// Inputs 7392, seed 7392, 300 times: way 0..1 (0 ApplySpell, 1 ApplyEffectItem on somebody who has RUBY), spell 0..3 (EOWN, ESIMPLE, EMIX, ECAST), level -3..12, caster 0..3 (0 and 1 nobody, 2 a door, 3 the first of QueuePeople),
+// target 0..4, its protection 0..7 as in EffectsOfSpells. "number draws number QueuedOn", events. The first rolls of all are 8.
+static void SpellsOfNobody(VectorFile& file)
+{
+	Map* map = ServiceWorld();
+	const auto people = QueuePeople(map);
+	for (Actor* who : people) {
+		for (auto& roll : (who->*Get(SavesOf())).savingThrow) roll = 8;
+		who->inventory.SetSlotItem(ItemOf("RUBY"), SlotOf("b0"));
+	}
+	QueuedOn(people);
+	Section s(file, "spells without a caster or a level");
+	Seed(7392);
+	Inputs in { 7392 };
+	for (int n = 0; n < 300; ++n) {
+		const int way = in.pick(0, 1);
+		const ResRef name(std::vector<const char*> { "EOWN", "ESIMPLE", "EMIX", "ECAST" }[in.pick(0, 3)]);
+		const int level = in.pick(-3, 12);
+		const int by = in.pick(0, 3);
+		Scriptable* caster = by < 2 ? nullptr : by == 2 ? static_cast<Scriptable*>(map->TMap->GetDoor(size_t(0))) : people[0];
+		Actor* target = people[in.pick(0, 4)];
+		Protect(target, in.pick(0, 7));
+		if (way == 0) {
+			core->ApplySpell(name, target, caster, level);
+		} else {
+			auto fx = std::make_unique<Effect>();
+			fx->Opcode = CASTS_WITH_ITEM;
+			fx->Target = FX_TARGET_PRESET;
+			fx->Parameter1 = level;
+			fx->Resource = ResRef("RUBY");
+			fx->Resource2 = name;
+			fx->Duration = 7;
+			fx->ProbabilityRangeMax = 100;
+			fx->Resistance = FX_NO_RESIST_CAN_DISPEL;
+			fx->Pos = fx->Source = Point(-1, -1);
+			core->ApplyEffect(std::move(fx), target, caster);
+		}
+		const int draws = Draws();
+		s.Line("{} draws {} {}{}", n, draws, QueuedOn(people), Events());
+	}
+}
+
 static void EffectVectors(VectorFile& file)
 {
 	for (const char* game : { "bg1", "bg2", "bg2ee", "bgee", "how", "iwd", "iwd2", "pst" }) {
@@ -1213,6 +1258,7 @@ static void EffectVectors(VectorFile& file)
 	Guarded(file, "effect services: things", [&] { EffectsOfThings(file); });
 	Guarded(file, "effect services: files", [&] { EffectsFromFiles(file); });
 	Guarded(file, "effect services: casts", [&] { EffectsThatCast(file); });
+	Guarded(file, "effect services: nobody", [&] { SpellsOfNobody(file); });
 }
 
 // ---- T625 ----

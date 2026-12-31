@@ -6,8 +6,14 @@ namespace gemrb.world
 
 // The queue of gemrb.fx, with the inputs and lines of blood/e2e/WorldVectorsEffects.h.
 
-/// What comes with ECAST, for T743 (appliedSpell of EffectsThatCast): the bit 1 ends the effects of SPWI102, the bit 2 puts two effects in front of the list.
+/// What comes with ECAST. For T743 (appliedSpell of EffectsThatCast): the bit 1 ends the effects of SPWI102, the bit 2 puts two effects in front of the list.
+/// Only here: 4 refreshes the target, 8 takes LEAVER to the last area, and 16 takes him out of the party.
 const CAST_CHANGES: str = "What comes with ECAST"
+const LEAVER: str = "Who leaves with ECAST"
+const CASTS: str = "How often ECAST came"
+
+/// A refresh that casts again without an end stops here.
+const MOST_CASTS: i32 = 10
 
 /// Ties the functions of gemrb.fx. Each of its functions provides the live layers again, as an effect can apply others.
 layer TiedEffects: Effects needs { std.Log, gemrb.res.Resources, Scripts, GuiRules } {
@@ -16,10 +22,18 @@ layer TiedEffects: Effects needs { std.Log, gemrb.res.Resources, Scripts, GuiRul
         provide { TiedEffects, Creatures.Files } { gemrb.fx.apply(mut world, effects, target, caster, at) }
     }
     fn clean_up(mut world: World, actor: ActorId) { gemrb.fx.clean_up(mut world, actor) }
-    fn apply_spell(mut world: World, spell: gemrb.strings.ResRef, target: ActorId, caster: ScriptableRef, level: i32) {
+    fn apply_spell(mut world: World, spell: gemrb.strings.ResRef, target: ActorId, caster: Option<ScriptableRef>, level: i32) {
         provide { TiedEffects, Creatures.Files } { gemrb.fx.apply_spell(mut world, spell, target, caster, level) }
         let changes = world.control.options.get_cloned(CAST_CHANGES) ?? 0
         if changes == 0 || spell != resource("ECAST") { return }
+        let casts = (world.control.options.get_cloned(CASTS) ?? 0) + 1
+        world.control.options.insert(CASTS.clone(), casts)
+        let leaver = ActorId { id: to_bits(world.control.options.get_cloned(LEAVER) ?? 0) }
+        provide { TiedEffects, Creatures.Files } {
+            if changes & 4 != 0 && casts < MOST_CASTS { world.refresh_effects(target) }
+            if changes & 8 != 0 { world.enter_area(leaver, AreaId { id: world.areas[world.areas.len() - 1].core.id }) }
+            if changes & 16 != 0 { let _ = world.leave_party(leaver) }
+        }
         let _ = world.modify_actor(target) { mut a =>
             if changes & 1 != 0 { a.effects.remove_source(resource("SPWI102")) }
             if changes & 2 != 0 {
@@ -422,10 +436,11 @@ test "T737 without an area, or when somebody has left (D1016)" {
                     let fx = queue_effect(MARK, 1, 0)
                     fx.effect.target = kind
                     let _ = gemrb.fx.add_effect(mut world, fx, .Some(.Actor(gone)), .Some(gone), at(0, 0))
-                    // only the party is there without him
-                    let reaches_party = kind == 3 || kind == 6 || kind == 7
-                    let text = queued_on(mut world, people)?
-                    if !reaches_party && text != NOBODY_HAS_IT { std.test.fail_msg("kind $kind of somebody who is gone: $text") }
+                    // only the party is there without him, and those are the first two
+                    let want: Vec<u64> = if kind == 3 || kind == 6 || kind == 7 { [0, 1] } else { [] }
+                    let reached = who_has(world, people, MARK)?
+                    let _ = queued_on(mut world, people)?
+                    if reached != want { std.test.fail_msg("kind $kind of somebody who is gone: ${places_text(reached)}") }
                 }
                 world.areas[0].actors.retain { id => id != gone }
                 world.game.party.retain { id => id != gone }
@@ -446,6 +461,152 @@ test "T737 without an area, or when somebody has left (D1016)" {
                 assert queued_on(mut world, people)? == NOBODY_HAS_IT
                 gemrb.fx.affect_in_range(mut world, list, .None, world.game.current.get()?, at(600, 900), 0, 0, 100, .None)
                 assert queued_on(mut world, people)? != NOBODY_HAS_IT
+            }
+        }
+    }
+}
+
+/// The places of those who have an effect of this opcode in their list.
+priv fn who_has(world: World, people: [ActorId], opcode: u32) -> Vec<u64> fails { NotFound } {
+    let places: Vec<u64> = []
+    for i in 0..people.len() { if world.actor(people[i]).get()?.effects.effects.any({ one => one.effect.opcode == opcode }) { places.push(i) } }
+    places
+}
+
+priv fn places_text(places: [u64]) -> str { list_or_dash(["$place" for place in places]) }
+
+/// C++ takes each one from the list of the area or of the party when it is his turn (EffectQueue.cpp:518, 541, 563, 594, 610, 628 and 2315, read).
+test "T737 whoever has left since the loop began is passed over (D1016)" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { gemrb.res.Live(game_files("bg2", SERVICE_FILES)?), Creatures.Files, Scripts.Off, Noted } {
+            provide { TiedEffects } {
+                let wrong: Vec<str> = []
+                // the kind (0 is all in range), who casts, as the first of the loop, who leaves with it, how (CAST_CHANGES), and who has the effect. Whoever casts never has it.
+                let cases: Vec<(u32, u64, u64, i32, Vec<u64>)> = [
+                    (3, 1, 0, 16, []), (3, 1, 0, 8, [0]), (4, 4, 0, 8, [1, 2, 3]), (4, 4, 0, 16, [0, 1, 2, 3]), (5, 3, 2, 8, []), (6, 4, 2, 8, [3]), (7, 4, 2, 8, [3]),
+                    (8, 4, 0, 8, [1, 2]), (0, 4, 0, 8, [1, 2, 3]),
+                ]
+                for (kind, first, leaver, how, want) in cases {
+                    let world = queue_world()?
+                    let area = world.game.current.get()?
+                    let people = queue_people(mut world)?
+                    let _ = explored_area(mut world, "ar0110")?
+                    for id in people {
+                        put_stats(mut world, id, [(gemrb.ie.IE_SPECIFIC, 1)])
+                        wear(mut world, id, "-")?
+                    }
+                    give_item(mut world, people[first], "RUBY")
+                    world.control.options.insert(CAST_CHANGES.clone(), how)
+                    world.control.options.insert(LEAVER.clone(), people[leaver].id.to_i32())
+                    let fx = queue_effect(CASTS_WITH_ITEM, 1, 0)
+                    fx.effect.resource = resource("RUBY")
+                    fx.effect.resource2 = resource("ECAST")
+                    if kind == 0 { gemrb.fx.affect_in_range(mut world, EffectList { effects: [fx] }, .Some(.Actor(people[3])), area, at(600, 900), 0, 0, 100, .None) } else {
+                        fx.effect.target = kind
+                        assert gemrb.fx.add_effect(mut world, fx, .Some(.Actor(people[3])), .Some(people[2]), at(0, 0)) == .Applied
+                    }
+                    let casts = world.control.options.get_cloned(CASTS) ?? 0
+                    if casts != 1 { std.test.fail_msg("kind $kind, change $how: $casts casts") }
+                    let gone = world.actor(people[leaver]).get()?
+                    assert (gone.core.area == .Some(area)) == (how != 8) && (gone.party_slot != 0) == (leaver == 0 && how != 16)
+                    let reached = who_has(world, people, CASTS_WITH_ITEM)?
+                    if reached != want { wrong.push("kind $kind, change $how: ${places_text(reached)} instead of ${places_text(want)}") }
+                }
+                if !wrong.is_empty() { std.test.fail_msg(std.text.join(wrong, "\n")) }
+            }
+        }
+    }
+}
+
+/// GetBase (EffectQueue.cpp:629, read): a charm changes only the value of now.
+test "T737 a familiar is known by his base" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { gemrb.res.Live(game_files("bg2")?), Creatures.Files, Scripts.Off, Noted } {
+            provide { TiedEffects } {
+                let world = queue_world()?
+                let people = queue_people(mut world)?
+                let _ = queued_on(mut world, people)?
+                let allegiance = gemrb.ie.IE_EA.to_u64()
+                let _ = world.modify_actor(people[4]) { mut a => a.modified[allegiance] = gemrb.ie.EA_ENEMY }
+                let _ = world.modify_actor(people[3]) { mut a => a.modified[allegiance] = gemrb.ie.EA_FAMILIAR }
+                let fx = queue_effect(MARK, 1, 0)
+                fx.effect.target = 5
+                let _ = gemrb.fx.add_effect(mut world, fx, .Some(.Actor(people[0])), .None, at(0, 0))
+                assert who_has(world, people, MARK)? == [2, 3]
+            }
+        }
+    }
+}
+
+/// In C++ the handler works on the entry of the list itself (EffectQueue.cpp:1201 to 1255, read), so a refresh inside of it finds the new timing.
+test "T735 the list has the new timing before the handler works" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { gemrb.res.Live(game_files("bg2")?), Creatures.Files, Scripts.Off, Noted } {
+            provide { TiedEffects } {
+                let world = queue_world()?
+                let who = protagon(mut world)?
+                let wrong: Vec<str> = []
+                // all are due now. MARK changes nothing itself.
+                for (timing, want, end) in [(0x1000u16, JUST_EXPIRED, EFFECT_TIME), (10, JUST_EXPIRED, EFFECT_TIME), (3, 0u16, EFFECT_TIME + 30), (4, 1, EFFECT_TIME + 30), (6, 0, EFFECT_TIME)] {
+                    for is_listed in [true, false] {
+                        let list = EffectList {}
+                        for _ in 0..2 {
+                            let fx = queue_effect(MARK, timing, EFFECT_TIME)
+                            fx.second_delay = 2
+                            list.add(fx)
+                        }
+                        put_queue(mut world, who, list)
+                        let fx = list.effects[1].clone()
+                        if !is_listed { fx.id = 0 }
+                        assert gemrb.fx.apply_effect(mut world, mut fx, .Some(.Actor(who)), .Some(who), false) == .Applied
+                        assert fx.effect.timing == want && fx.effect.duration == end
+                        let got = [(one.effect.timing, one.effect.duration) for one in world.actor(who).get()?.effects.effects]
+                        let old = (timing, EFFECT_TIME)
+                        if got != [old, if is_listed { (want, end) } else { old }] { wrong.push("timing $timing, listed $is_listed: ${got[0].0} and ${got[1].0} ${got[1].1}, want $want $end for the second") }
+                    }
+                }
+                if !wrong.is_empty() { std.test.fail_msg(std.text.join(wrong, "\n")) }
+            }
+        }
+    }
+}
+
+/// Both as in C++ (EffectQueue.cpp:1215 and 1251, read).
+test "T735 an effect that waits goes on in time and needs no source (D1006)" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { gemrb.res.Live(game_files("bg2")?), Creatures.Files, Scripts.Off, Noted } {
+            provide { TiedEffects } {
+                let world = queue_world()?
+                let who = protagon(mut world)?
+                // the sources, the end of the second effect, and the sum, the texts and the timing of the second one in each refresh
+                let cases: [(str, str, u32, [(i32, u64, u16); 4]); 3] = [
+                    ("SPWI101", "SPWI101", 1010, [(1, 1, 0x1000), (1, 0, 0x1000), (1, 0, JUST_EXPIRED), (1, 0, JUST_EXPIRED)]),
+                    ("", "", 100000, [(1, 1, 0x1000), (1, 0, 0x1000), (1, 0, 0x1000), (1, 0, 0x1000)]),
+                    ("", "SPWI101", 100000, [(11, 2, 0x1000), (11, 0, 0x1000), (11, 0, 0x1000), (11, 0, 0x1000)]),
+                ]
+                for (first, second, end, wanted) in cases {
+                    put_stats(mut world, who, [(gemrb.ie.IE_FATIGUE, 0)])
+                    let list = EffectList {}
+                    for (source, amount, last) in [(first.clone(), 1u32, 100000u32), (second.clone(), 10, end)] {
+                        let fx = queue_effect(FATIGUE, 0x1000, last, amount)
+                        fx.effect.first_apply = 1
+                        fx.effect.source_name = resource(source)
+                        fx.effect.save_type = NO_STACKING
+                        list.add(fx)
+                    }
+                    put_queue(mut world, who, list)
+                    let _ = world.take_events()
+                    for n in 0u64..4 {
+                        world.game.time = EFFECT_TIME + 5 * n.to_u32()
+                        world.refresh_effects(who)
+                        let texts: u64 = 0
+                        for event in world.take_events() { if event is .Message(message) && message.text == .Reference(14002) { texts += 1 } }
+                        let actor = world.actor(who).get()?
+                        let got = (signed(actor.stat(gemrb.ie.IE_FATIGUE)), texts, actor.effects.effects[1].effect.timing)
+                        if got != wanted[n] { std.test.fail_msg("'$first' and '$second', refresh $n: ${got.0} ${got.1} ${got.2}") }
+                    }
+                    assert world.actor(who).get()?.effects.effects[1].effect.first_apply == (if second == first { 1 } else { 0 })
+                }
             }
         }
     }

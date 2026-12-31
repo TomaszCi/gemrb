@@ -76,6 +76,8 @@ def main():
         for i, amount in enumerate((0, 3, -3)):
             effects = [effect(FATIGUE, amount, timing=PERMANENT, kind=kind), effect(FATIGUE, 20, duration=100), effect(MARK, 11, timing=PERMANENT)]
             spell(f"eundo{3 * kind + i}.spl", [(1, 0, effects), (5, 0, [effect(FATIGUE, 7, timing=PERMANENT)])])
+    # a permanent change that can be resisted and saved against
+    spell("eundo6.spl", [(1, 0, [effect(FATIGUE, 3, timing=PERMANENT, resistance=RESISTED, save=1)])])
 
     item("ering.itm", "wring.itm", [
         effect(FATIGUE, 1, SELF, WORN), effect(FATIGUE, 2, timing=WORN), effect(MARK, 1, timing=WORN), effect(FATIGUE, 4),
