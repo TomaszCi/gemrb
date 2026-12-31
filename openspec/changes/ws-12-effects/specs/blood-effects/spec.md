@@ -67,7 +67,7 @@ A new effect SHALL be tested for its chance, the level of the target, immunity, 
 - **GIVEN** actors with bonuses, schools and evasion in four games
 - **WHEN** a Blood test applies effects with each kind of saving throw
 - **THEN** who is saved and what is halved are those of C++
-- **AND** half of a negative amount is negative (D1005)
+- **AND** half of a negative amount is negative (D1005), and a school above 26 has no specialists (D1151)
 
 #### Scenario: T745 Half damage without a saving throw
 - **GIVEN** damage that is halved after a failed saving throw, and an actor with improved evasion in IWD2
@@ -111,7 +111,7 @@ An effect SHALL reach the actors that its kind of target means, and the effects 
 - **GIVEN** an area with a party, others and a familiar, and owners that are actors, doors, containers or nobody
 - **WHEN** a Blood test applies an effect with each kind of target
 - **THEN** who has the effect, its caster, source, place and level are those of C++
-- **AND** without a caster, a target or an area nothing happens, and an actor that leaves meanwhile is passed over (D1016)
+- **AND** without a caster, a target or an area nothing happens, and an actor that leaves the area, the party or the game meanwhile is passed over (D1016)
 
 #### Scenario: T738 A block of effects
 - **GIVEN** blocks of effects of which some abort
@@ -153,3 +153,4 @@ The handler of an opcode SHALL be able to cast a spell through the service while
 - **WHEN** a Blood test refreshes him without the thing, then with it
 - **THEN** the effect waits, then casts once and ends, and the list and the stats after each refresh are those of C++
 - **AND** the effects of the spell work in the same refresh
+- **AND** a spell that refreshes the actor again casts only once (D1150)

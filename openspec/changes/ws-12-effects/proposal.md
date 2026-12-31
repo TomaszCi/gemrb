@@ -43,6 +43,8 @@ Stage 1, found by reading all of `Effect.*`, `EffectQueue.*`, `EffectMgr.h` and 
 | D1147 | a sequencer of BG2 that is resisted tells "magic resisted", but it works (989, 1109) | it works without the text | yes |
 | D1148 | an effect whose number has no name in `effects.ids` ends the program when it is resisted or saved against, as the log writes a null name (755, 759, 990, 1067) | it is resisted like any other | it ends C++ |
 | D1149 | the effects of a thing that somebody puts on count twice until his next refresh, as `Actor::AddEffects` applies them and then refreshes without a reset (`Actor.cpp:2702` to 2718) | they count once | yes |
+| D1150 | an effect that casts a spell when somebody has a thing is still alive while it casts, so a spell that refreshes him makes it cast again without an end (`FXOpcodes.cpp:5469` to 5471, 1255) | it has ended before it casts | it ends C++ |
+| D1151 | a school above 26 shifts the bit of the kit by 32 or more, which gives the bonus of another school (`Actor.cpp:617`) | such a school has no specialists, also in the saving throws of IWD2 | undefined |
 
 Reserved for the later stages. They come from the surveys and were only read. The planner of the stage confirms each one, its test coder shows it in a run, and one that proves wrong is dropped with a line here.
 Numbers without a description are free.
@@ -56,7 +58,7 @@ Numbers without a description are free.
 | 5 | D1095 to D1114 | to D1102 | `design.md`, "Stage 5" |
 | 6 | D1115 to D1134 | to D1123 | `design.md`, "Stage 6" |
 | 7 | D1135 to D1144 | none | |
-| 1, more | from D1145 | to D1149 | above |
+| 1, more | from D1145 | to D1151 | above |
 
 ## Out of scope
 
@@ -87,6 +89,7 @@ The user switched to the mode `auto` on 2026-12-31: there is no stop after the p
 - **Short rest** (`migration/blood/ws-11-world.md`), stage 4, decided by the user on 2026-12-31: the lowest level comes back first, and wizard before priest.
 - **Unsure results of the queue**, decided by the user on 2026-12-31, with the numbers of `migration/blood/ws-12-effects.md`: 8, 13 and 17 are corrected in Blood (D1145 to D1147, tests T745 to T747, together with slice 3).
   7 stays as in C++: antimagic also skips immunity, magic resistance and saving throws. 14 stays too: a dispel rolls for each effect. 5 stays as well: any value in `IsVariable` adds the caster level to the dice, also for damage.
+- **Findings of the review, round 1:** the table at the end of `.e2e-first/ws-12-effects/review-stage1-1.md` says what happens with each one.
 
 ## Open points for the user
 

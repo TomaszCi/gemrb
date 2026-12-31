@@ -18,3 +18,4 @@
 2026-12-31 17:39 UTC stage 1: the user decided that the unsure results 23 to 27 stay as in C++
 2026-12-31 17:48 UTC stage 1: slice 4 implemented in 11 min, 1325 tests of world, fx and formats pass without --guard. The orchestrator compared it with C++. The guarded run starts, the review of slice 4 reads beside it, then the wrong versions run
 2026-12-31 18:01 UTC stage 1: the guarded run of slice 4 passed, pushed. The wrong versions of round 1 run
+2026-12-31 18:12 UTC stage 1: review round 1: 19 findings, 1 medium and 18 low, 40 wrong versions in 10 min, 33 caught, 7 survived (q10, s3, s4, s5, s7, s8, s10), all missing tests. D1150 and D1151 are new. Tests for the corrections start
