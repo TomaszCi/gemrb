@@ -84,7 +84,7 @@ The user switched to the mode `auto` on 2026-12-31: there is no stop after the p
 - **Proof of the pattern:** `ApplyEffectItem` (`FXOpcodes.cpp:5466`), as it casts a spell through the service while the queue runs. `FatigueModifier` (3424) and `Protection:Creature` (3556) come with the queue: one gives
   `Permanent` and can be taken back, the other stays. Without them neither the timing nor `undo_spell` could be compared with C++.
 - **Where the tests are:** in `blood/world`, with `gemrb.fx` in its `test_deps`, and the sections in `world.txt` and `known_differences_world.txt`. The fixtures of the world, T625 and T626 then work as they are.
-- **Numbers of stage 1:** requirements R329 to R338, scenarios T726 to T744, differences D1004 to D1019.
+- **Numbers of stage 1:** requirements R329 to R338, scenarios T726 to T747, differences D1004 to D1019 and D1145 to D1152.
 - **Findings 5 and 6 of stage 12 of WS-11** (tests for D989, D991 and D994) are done in stage 3, before the first opcode that casts for a wild mage, as D994 changes the random draws.
 - **SlowPoison** (`FXOpcodes.cpp:8385`, D1086), stage 4, decided by the user on 2026-12-31: it makes poison weaker, with less damage in the same time.
 - **Short rest** (`migration/blood/ws-11-world.md`), stage 4, decided by the user on 2026-12-31: the lowest level comes back first, and wizard before priest.

@@ -24,3 +24,21 @@
 2026-12-31 19:15 UTC stage 1: the corrections of round 1 are done in 8 min, 1339 tests of world, fx and formats pass without --guard. The orchestrator compared them with C++; one gap goes to stage 2 (a handler that gives its effect a new timing). The guarded run, the C++ oracle and the survivors run
 2026-12-31 19:32 UTC stage 1: review round 2: 9 low findings, no high one, 15 wrong versions in 5 min, 13 caught, 2 survived (u11, u15, missing tests). All go to the open points and task 2.1.14. The six survivors of round 1 are caught, the oracle passed on everything
 2026-12-31 19:43 UTC stage 1: the guarded run of the corrections passed, pushed. The gate runs
+2026-12-31 20:09 UTC stage 1: the gate passed: C++ build, `blood/check.sh full` (1717 tests with --guard, 9 slow ones, the oracle, 8 of 8 C++ tests, host_e2e). Stage 1 is done
+
+## Times of stage 1
+
+From 14:01 to 20:09 UTC, 6 h 8 min. Rounded from the lines above. Some parts ran beside each other, so the parts add up to more.
+
+| Phase | Tests and vectors | Code | Guarded run |
+|---|---|---|---|
+| C++ build, oracle, probe, surveys | | 25 min | |
+| plan | | 18 min | |
+| slice 1 list | 31 | 10 | 13 |
+| slice 2 resistances | 44, beside slice 1 | 9 | 15 |
+| slice 3 queue | 31 | 9 | 13 |
+| slice 4 services | 45 | 11 | 13 |
+| corrections of round 1 | 55, with D1152 | 8 | 13, after the oracle (9) |
+| gate | | | 25 |
+
+Wrong versions: 40 in 10 min, 6 again in 2 min, 15 in 5 min.
