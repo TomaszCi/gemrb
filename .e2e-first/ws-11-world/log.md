@@ -259,16 +259,16 @@ Times of stage 13:
 | Documents | 10:58 | 11:02 | 4 | – |
 | Gate | 11:02 | 11:27 | 25 (one run) | 65 (two runs and repeated steps) |
 | Review, round 2, wrong versions and T572 | 11:27 | 11:36 | 9 | 17 |
-| End | 11:36 | 11:40 | 4 | – |
-| All | | | 363 | 568 |
+| End | 11:36 | 11:37 | 1 | – |
+| All | | | 360 | 568 |
 
 Not counted: 490 minutes in the night (waiting for a permission, and the login) and the 73 minutes between the two workspaces.
-The kinds of work are only known for the second part, 10:44 to 11:40, as the transcripts of the first workspace are not in this one:
+The kinds of work are only known for the second part, 10:44 to 11:37, as the transcripts of the first workspace are not in this one:
 
 | Kind of work | Minutes, about |
 |---|---|
 | Blood tests, also in the gate | 18 |
-| Model, scripts and T572 | 15 |
+| Model, scripts and T572 | 12 |
 | Vectors, beside slow tests | 10 |
 | C++ build | 7 |
 | Wrong versions | at most 5 |
