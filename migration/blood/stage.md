@@ -82,7 +82,8 @@ Then for each slice: test coder, implementation coder, next slice.
 **Test coder.**
 1. Generator first. Before the first compilation: fixed seeds for all random draws, the cases of the known
    differences, and a syntax check. One compilation of `blood_vectors` for the slice; a second one needs a reason in
-   the report. Run the sections with `only.py`. A defect that is found while writing goes to the orchestrator at once,
+   the report. Run the sections with `only.py`. A new section goes into the committed file at
+   the place where the generator writes it: `only.py` does not show a wrong order. A defect that is found while writing goes to the orchestrator at once,
    and the test asks for the corrected result from the start.
 2. Blood tests from that output. Values that are read from C++ and not run are marked.
 3. Try the tests on a throwaway port in a copy outside the repository, correct helpers and setups. The copy stays in the scratchpad (Safe removal).
