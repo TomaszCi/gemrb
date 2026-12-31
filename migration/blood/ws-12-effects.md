@@ -149,6 +149,11 @@ From the plan of stage 2, all read and not run. Lines are those of `gemrb/plugin
 | 58 | A charm with a delay whose caster is a door or is gone takes the target itself as its caster, as the refresh has him as owner (1178; read) | the target is no caster | keep |
 | 59 | Only `State:Charmed` is counted to find the newest charm, so several effects of `ControlCreature` all work (1166; read) | both have the same handler | keep |
 | 60 | `Cure:Sleep` does not end `State:Sleep`, and slowness does not end `State:Haste2` (1070, 2257; read) | these are second names of the same state | keep |
+| 61 | A death by petrification sets the state, and the rule for all kinds but cold takes it away at once. The same with the frozen state of the kind 128 (1456, 1464; seen in the vectors) | the body does not look petrified | keep |
+| 62 | The poison of an envenomed blade adds its amount to the constitution instead of taking it away (2003; seen in the run) | a poison should weaken, but a file can have a number below 0 | keep, until a file shows it |
+| 63 | Whoever is raised in another area faces in the direction of the second parameter, which is the kind of change for `CurrentHPModifier` (951; read) | the number means something else there | keep |
+| 64 | If a poison of a percentage hurts in its first application, this part is not taken off the total (1956 to 1962; read) | one part too much | keep |
+| 65 | A disease of the kind "seconds" with the amount 0 hurts in each refresh (3172; read) | the amount is the pause, so 0 is no sensible value | keep |
 
 ## A handler that gives its effect a new timing
 
