@@ -7,3 +7,4 @@
 2026-12-31 15:39 UTC stage 1: the guarded run of slice 1 passed, pushed
 2026-12-31 16:00 UTC stage 1: slice 2 vectors and tests done in 44 min (13 of them waiting for the lock), beside slice 1. D1019 is new and was checked by the orchestrator. Merged into the branch of the stage
 2026-12-31 16:01 UTC stage 1: the merge of the -next branch had one conflict, two ticks next to each other in tasks.md. By stage.md the rest of the stage goes on in one checkout. The second checkout saved about 25 min. The implementation of slice 2 starts
+2026-12-31 16:10 UTC stage 1: slice 2 implemented in 9 min, 1302 tests of world, fx and formats pass without --guard. The guarded run starts in a clone, the test coder of slice 3 reads and writes beside it
