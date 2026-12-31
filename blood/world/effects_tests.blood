@@ -222,3 +222,540 @@ test "T565 changes of random lists" {
     }
     provide { std.sys.SystemFs } { v.assert_equal("world.txt", "effect changes")? }
 }
+
+// ---- T727 to T729, T744: with the inputs and lines of blood/e2e/WorldVectorsEffects.h ----
+
+/// The time of the game in all sections.
+const EFFECT_TIME: u32 = 1000
+
+/// DatedEffects
+priv fn dated_list(mut inputs: gemrb.testkit.Inputs, has_ended: bool) -> EffectList {
+    let list = random_list(mut inputs)
+    for one in mut list.effects {
+        one.effect.duration = (EFFECT_TIME.to_i32() + inputs.pick(-2, 4)).to_u32()
+        if inputs.pick(0, 3) == 0 { one.effect.parameter1 = one.effect.parameter1.wrapping_add(100) }
+        let shift = inputs.pick(0, 3).to_u32()
+        if shift > 1 { one.effect.parameter2 += 3 * (shift - 1) }
+        one.effect.primary_type = inputs.pick(0, 3).to_u32()
+        one.effect.secondary_type = inputs.pick(0, 3).to_u32()
+        one.effect.caster_level = inputs.pick(8, 12).to_u32()
+        if !has_ended && one.effect.timing == JUST_EXPIRED { one.effect.timing = 1 }
+    }
+    list
+}
+
+/// The number of the effect at a place, or 0.
+priv fn id_at(list: EffectList, place: u64) -> u32 { if place < list.effects.len() { list.effects[place].id } else { 0 } }
+
+priv fn timings_text(list: EffectList) -> str { list_or_dash(["$timing" for timing in timings(list)], ",") }
+
+/// C++ takes the highest number for any.
+priv fn unless_any(number: u32) -> Option<u32> { if number == std.u32.MAX { .None } else { .Some(number) } }
+
+test "T727 counts, orders and changes of random lists" {
+    let v = gemrb.testkit.Vectors.new()
+    let inputs = gemrb.testkit.Inputs.new(7271)
+    for n in 0..500 {
+        let start = dated_list(mut inputs, true)
+        let any = inputs.pick(0, 3).to_u32()
+        let parameter1 = bits(inputs.pick(-2, 3))
+        let parameter2 = bits(inputs.pick(-1, 2))
+        let resource = name(mut inputs)
+        let source = name(mut inputs)
+        let opcode = inputs.pick(1, 3).to_u32()
+        let place = inputs.pick(0, 8).to_u64()
+        let current = bits(inputs.pick(-3, 3))
+        let ahead = [0u32, 1, 3, 0xfffffc18, 0xffffffff][inputs.pick(0, 4).to_u64()]
+        let x = inputs.pick(1, 99)
+        let goal = at(x, inputs.pick(1, 99))
+        let count = start.count(if any == 0 { .None } else { .Some(any) }, unless_any(parameter1), unless_any(parameter2), resource, source)
+        v.line("$n $count ${start.order_of(opcode, id_at(start, place))}")
+        for change in 0..6 {
+            let list = start.clone()
+            match change {
+                0 => list.remove_parameter2_and_resource(opcode, parameter2, resource),
+                1 => list.remove_detrimental(opcode, current),
+                2 => list.remove_expired(EFFECT_TIME, ahead),
+                3 => list.remove_non_permanent(),
+                4 => list.move_effect(opcode, goal),
+                _ => list.set_sources(goal),
+            }
+            let line = "$n $change"
+            for one in list.effects {
+                let e = one.effect
+                line.push(" ${e.timing}:${e.parameter1}:${e.parameter3}:${point_text(e.position)}:${point_text(e.source)}")
+            }
+            v.line(line)
+        }
+    }
+    provide { std.sys.SystemFs } { v.assert_equal("world.txt", "effect counts")? }
+}
+
+/// A person in BG2 who is told about schools and types of spells.
+priv fn told_person(mut world: World) -> ActorId needs { Notes, Creatures, Effects, GuiRules, std.Log, std.test.Asserts, gemrb.res.Resources } fails { NotFound } {
+    let id = put_creature(mut world, world.game.current.get()?, .Protagon, at(600, 900))?
+    world.control.options.insert("EnableRollFeedback", 1)
+    // what the world has told and noted until here
+    let _ = fight_events_text(mut world)
+    id
+}
+
+/// The effects whose roll is just their chance work here and not in C++ (D1013). This ends the others.
+priv fn dispelled_by_cpp(start: EffectList, now: EffectList, dispeller: u32, level: u32, move rng: gemrb.rng.Rng) -> EffectList {
+    let list = now.clone()
+    for i in 0..start.effects.len() {
+        let one = start.effects[i]
+        if one.id == dispeller || one.effect.resistance & CAN_DISPEL == 0 { continue }
+        let roll = rng.between(1, 100) ?? 0
+        let lead = level.to_i64() - one.effect.caster_level.to_i64()
+        let chance = 50 + (if lead > 0 { 5 } else { 10 }) * lead
+        if roll == chance && roll != 1 && roll != 100 {
+            assert list.effects[i].effect.timing == JUST_EXPIRED
+            list.effects[i].effect.timing = one.effect.timing
+        }
+    }
+    list
+}
+
+test "T728 levels of effects that are removed or dispelled" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { gemrb.res.Live(game_files("bg2")?), Creatures.Files, Noted } {
+            let world = vector_world(1)?
+            let id = told_person(mut world)?
+            world.rng = gemrb.rng.Rng.new(7281)
+            let v = gemrb.testkit.Vectors.new()
+            let inputs = gemrb.testkit.Inputs.new(7281)
+            for n in 0..500 {
+                let start = dated_list(mut inputs, false)
+                let level = inputs.pick(0, 3).to_u32()
+                let flags = inputs.pick(0, 15).to_u32()
+                let kind = inputs.pick(0, 3).to_u32()
+                let dispel = inputs.pick(5, 16).to_u32()
+                let dispeller = id_at(start, inputs.pick(0, 8).to_u64())
+                let _ = world.modify_actor(id) { mut a => a.effects = start.clone() }
+                world.remove_level_effects(id, level, flags, kind)
+                v.line("$n removed ${timings_text(world.actor(id).get()?.effects)}${fight_events_text(mut world)}")
+
+                let _ = world.modify_actor(id) { mut a => a.effects = start.clone() }
+                let before = world.rng.clone()
+                world.dispel(id, dispeller, dispel)
+                let list = dispelled_by_cpp(start, world.actor(id).get()?.effects, dispeller, dispel, before.clone())
+                v.line("$n dispelled ${timings_text(list)} draws ${draws(mut before, world.rng)}")
+            }
+            v.assert_equal("world.txt", "effect levels")?
+        }
+    }
+}
+
+test "T728 a dispel also rolls for effects that have ended" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { gemrb.res.Live(game_files("bg2")?), Creatures.Files, Noted } {
+            let world = vector_world(1)?
+            let id = told_person(mut world)?
+            let list = EffectList {}
+            for timing in [11u16, 1] {
+                list.add(effect(5, timing))
+                list.effects[list.effects.len() - 1].effect.resistance = 1
+            }
+            let _ = world.modify_actor(id) { mut a => a.effects = list.clone() }
+            let before = world.rng.clone()
+            // 0 is no effect of the list
+            world.dispel(id, 0, 20)
+            assert draws(mut before, world.rng) == 2
+        }
+    }
+}
+
+/// WholeEffect, which has the names in capital letters.
+priv fn whole_text(found: Option<LiveEffect>) -> str {
+    let .Some(one) = found else { return "none" }
+    let e = one.effect
+    let numbers = "${e.opcode} ${e.target} ${e.power} ${e.parameter1} ${e.parameter2} ${e.timing} ${e.resistance} ${e.duration} ${e.probability_max}/${e.probability_min} ${res_text(e.resource).upper()}"
+    let saves = "${e.dice_thrown} ${e.dice_sides} ${e.save_type} ${e.save_bonus} ${e.is_variable} ${e.save_for_half} ${e.primary_type} ${e.min_level} ${e.max_level}"
+    let more = "${e.parameter3} ${e.parameter4} ${e.parameter5} ${e.parameter6} ${res_text(e.resource2).upper()} ${res_text(e.resource3).upper()} ${point_text(e.source)} ${point_text(e.position)}"
+    let source = "${e.source_type} ${res_text(e.source_name).upper()} ${e.source_flags} ${e.projectile} ${e.slot} ${e.caster_level} ${e.first_apply} ${e.secondary_type}"
+    "$numbers $saves $more $source ${one.caster} ${one.random_value} ${one.spell_level} ${one.second_delay}"
+}
+
+/// SF_SIMPLIFIED_DURATION
+const SIMPLIFIED: u32 = 0x40
+
+/// The random effect of EffectCopies.
+priv fn random_effect(mut inputs: gemrb.testkit.Inputs) -> LiveEffect {
+    let one = LiveEffect {}
+    one.effect.opcode = if inputs.pick(0, 3) != 0 { inputs.pick(1, 300).to_u32() } else { 187 }
+    let timing = inputs.pick(0, 14)
+    one.effect.timing = if timing < 13 { timing.to_u16() } else { (0x1000 + timing - 13).to_u16() }
+    one.effect.duration = EFFECT_TIME + (if inputs.pick(0, 3) != 0 { inputs.pick(1, 400).to_u32() } else { 1 })
+    one.effect.resource = name(mut inputs)
+    one.effect.resource2 = name(mut inputs)
+    one.effect.resource3 = name(mut inputs)
+    one.effect.source_name = name(mut inputs)
+    one.effect.source_flags = if inputs.pick(0, 1) != 0 { SIMPLIFIED } else { 0 }
+    let fields: Vec<u32> = [inputs.pick(1, 999).to_u32() for _ in 0..34]
+    one.effect.target = fields[0]
+    one.effect.power = fields[1]
+    one.effect.parameter1 = fields[2]
+    one.effect.parameter2 = fields[3]
+    one.effect.resistance = fields[4]
+    one.effect.dice_thrown = fields[5]
+    one.effect.dice_sides = fields[6]
+    one.effect.save_type = fields[7]
+    one.effect.save_bonus = fields[8]
+    one.effect.primary_type = fields[9]
+    one.effect.min_level = fields[10]
+    one.effect.max_level = fields[11]
+    one.effect.parameter3 = fields[12]
+    one.effect.parameter4 = fields[13]
+    one.effect.parameter5 = fields[14]
+    one.effect.parameter6 = fields[15]
+    one.effect.source_type = fields[16]
+    one.effect.projectile = fields[17]
+    one.effect.caster_level = fields[18]
+    one.effect.first_apply = fields[19]
+    one.effect.secondary_type = fields[20]
+    one.caster = fields[21]
+    one.random_value = fields[22]
+    one.spell_level = fields[23]
+    one.second_delay = fields[24]
+    one.effect.probability_max = fields[25].to_u16()
+    one.effect.probability_min = fields[26].to_u16()
+    one.effect.is_variable = fields[27].to_u16()
+    one.effect.save_for_half = fields[28].to_u16()
+    one.effect.slot = fields[29].to_i32()
+    one.effect.source = at(fields[30].to_i32(), fields[31].to_i32())
+    one.effect.position = at(fields[32].to_i32(), fields[33].to_i32())
+    one
+}
+
+test "T729 effects made from others" {
+    provide { std.sys.Host, std.Log.Null } {
+        for game in ["bg2", "pst"] {
+            provide { gemrb.res.Live(game_files(game)?) } {
+                let tables = gemrb.formats.Tables.new()
+                let rules = Rules.load(mut tables)
+                let v = gemrb.testkit.Vectors.new()
+                let inputs = gemrb.testkit.Inputs.new(7291)
+                for n in 0..300 {
+                    let one = random_effect(mut inputs)
+                    // a copy is in no list, although the first one is
+                    one.id = 7
+                    let opcode = inputs.pick(1, 999).to_u32()
+                    let parameter1 = inputs.pick(1, 999).to_u32()
+                    let parameter2 = inputs.pick(1, 999).to_u32()
+                    v.line("$n made ${whole_text(.Some(made_effect(opcode, parameter1, parameter2, one.effect.timing)))}")
+                    let copy = copy_with(one, opcode, parameter1, parameter2)
+                    assert copy.id == 0
+                    v.line("$n copy ${whole_text(.Some(copy))}")
+                    // where C++ is wrong (D1010, D1011) see below
+                    let is_summon = one.effect.timing & 0xff == 0
+                    let is_known = is_summon && (one.effect.timing == 0 || (game == "pst" && one.effect.source_flags & SIMPLIFIED == 0))
+                    let end = rules.unsummon_effect(one, EFFECT_TIME)
+                    assert end.is_some() == is_summon
+                    if end is .Some(made) { assert made.id == 0 }
+                    v.line("$n unsummon ${if is_known { "known" } else { whole_text(end) }}")
+                    let list = EffectList {}
+                    list.add(one.clone())
+                    v.line("$n saved ${list.saved(rules, EFFECT_TIME).len()}")
+                }
+                v.assert_equal("world.txt", "effect copies in $game")?
+            }
+        }
+    }
+}
+
+test "T729 what a saved game keeps stays in its order" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { gemrb.res.Live(game_files("bg2")?) } {
+            let tables = gemrb.formats.Tables.new()
+            let rules = Rules.load(mut tables)
+            let list = EffectList {}
+            for (opcode, timing) in [(1u32, 1u16), (2, 2), (3, 9), (187, 11), (4, 11), (5, 1)] { list.add(effect(opcode, timing, 0, 8)) }
+            let saved = list.saved(rules, EFFECT_TIME)
+            assert [one.effect.opcode for one in saved] == [1, 3, 187, 5] && saved.all { one => one.effect.parameter2 == 8 }
+        }
+    }
+}
+
+/// When an effect with the timing 4 comes after its first application (EffectQueue.cpp:1171 to 1198), in ticks from now.
+priv fn delay_of(game: str, duration: u32, source_flags: u32) -> u32 {
+    if duration == 0 { 1 } else if game == "pst" && source_flags & SIMPLIFIED == 0 { duration } else { duration * 15 }
+}
+
+/// The end of the effect is a time, and C++ takes it for a length if the timing is 0. PST counts the length in ticks, and C++ gives seconds.
+test "T625 summoned creatures vanish with their effect (D1010, D1011)" {
+    provide { std.sys.Host, std.Log.Null } {
+        for (game, title) in [("bg2", "BG2 (D1010)"), ("pst", "PST (D1010, D1011)")] {
+            let lines = gemrb.testkit.section_lines("known_differences_world.txt", "summoned creatures that vanish in $title")?
+            assert lines.len() == 12
+            provide { gemrb.res.Live(game_files(game)?) } {
+                let tables = gemrb.formats.Tables.new()
+                let rules = Rules.load(mut tables)
+                let wrong: u64 = 0
+                for line in lines {
+                    let parts = line.split(" ")
+                    let numbers: Vec<u32> = [(std.num.parse_u64(parts[i]) ?? 0).to_u32() for i in 0u64..6 if i != 3]
+                    let (timing, flags, ticks) = (numbers[0], numbers[1], numbers[2])
+                    // the rule of this test is that of C++
+                    assert delay_of(game, numbers[3], flags) == numbers[4]
+                    if numbers[4] != ticks { wrong += 1 }
+                    let summon = effect(67, timing.to_u16())
+                    summon.effect.duration = EFFECT_TIME + ticks
+                    summon.effect.source_flags = flags
+                    let made = rules.unsummon_effect(summon, EFFECT_TIME)
+                    assert made.is_some()
+                    let end = made.get()?
+                    assert end.effect.opcode == 68 && end.effect.timing == 4 && end.effect.target == 2
+                    let delay = delay_of(game, end.effect.duration, flags)
+                    if delay != ticks { std.test.fail_msg("$game $line: it vanishes after $delay") }
+                }
+                assert wrong == (if game == "pst" { 9 } else { 6 })
+                // in PST not even a part of a second is lost
+                let summon = effect(67, 0x1000)
+                summon.effect.duration = EFFECT_TIME + 157
+                assert delay_of(game, rules.unsummon_effect(summon, EFFECT_TIME).get()?.effect.duration, 0) == (if game == "pst" { 157 } else { 150 })
+            }
+        }
+    }
+}
+
+/// C++ makes an effect of the opcode -1 there and uses the null pointer that it gets.
+test "T625 a game without a way to end a summoned creature (D1016)" {
+    assert Rules.new().unsummon_effect(effect(67, 0x1000), 0).is_none()
+}
+
+/// Four effects of three spells, as in the section.
+priv fn three_spells() -> EffectList {
+    let list = EffectList {}
+    for source in ["SPWI101", "SPWI101", "SPWI102", "SPWI103"] {
+        let one = effect(1, 1)
+        one.effect.source_name = gemrb.strings.ResRef.new(source)
+        one.effect.primary_type = 1
+        one.effect.secondary_type = 2
+        list.add(one)
+    }
+    list
+}
+
+/// C++ finds the first spell again as long as nothing has cleaned up.
+test "T625 only the first spell, twice (D1012)" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { gemrb.res.Live(game_files("bg2")?), Creatures.Files, Noted } {
+            let world = vector_world(1)?
+            let id = told_person(mut world)?
+            let lines = gemrb.testkit.section_lines("known_differences_world.txt", "the first spell twice (D1012)")?
+            assert lines.len() == 8
+            for (kind, first) in [(2u32, 0u64), (4, 4)] {
+                let _ = world.modify_actor(id) { mut a => a.effects = three_spells() }
+                let (_, told) = halves(lines[first], " | ")
+                // two effects of the first spell, then one of each other
+                for (n, timings, times) in [(0u64, "11,11,1,1", 2u64), (1, "11,11,11,1", 1), (2, "11,11,11,11", 1), (3, "11,11,11,11", 0)] {
+                    assert lines[first + n] == "$kind $n 11,11,1,1 | $told"
+                    world.remove_level_effects(id, 9, kind | 8, if kind == 2 { 1 } else { 2 })
+                    let text = fight_events_text(mut world)
+                    let single = told.replace(" *2", "")
+                    let want = match times { 0 => "", 1 => " | $single", _ => " | $told" }
+                    let got = "${timings_text(world.actor(id).get()?.effects)}$text"
+                    if got != "$timings$want" { std.test.fail_msg("$kind $n: got $got, want $timings$want") }
+                }
+            }
+            // the color, which the vectors do not have, and nothing for a player who does not want to read about rolls
+            for (wanted, count) in [(1i32, 4u64), (0, 0)] {
+                world.control.options.insert("EnableRollFeedback", wanted)
+                let _ = world.modify_actor(id) { mut a => a.effects = three_spells() }
+                world.remove_level_effects(id, 9, 2, 1)
+                let told = messages_of(mut world)
+                assert told.len() == count && told.all { message => message.color == world.rules.colors.get("WHITE") }
+                assert timings(world.actor(id).get()?.effects) == [11, 11, 11, 11]
+            }
+        }
+    }
+}
+
+/// The comment of C++ speaks of 50 in 100, but its roll has to be below the chance.
+test "T625 a dispel at the same level works in half of the cases (D1013)" {
+    provide { std.sys.Host } {
+        let lines = gemrb.testkit.section_lines("known_differences_world.txt", "a dispel at the same level (D1013)")?
+        let world = World.new(Rules.new(), 7282)
+        let changed: u64 = 0
+        for line in lines {
+            let before = world.rng.clone()
+            let roll = before.between(1, 100)?
+            let got = "$roll = ${digit(world.dispels(10, 10))}"
+            let after = world.rng.clone()
+            assert before.next() == after.next()
+            if line == "50 = 0" {
+                changed += 1
+                assert got == "50 = 1"
+            } else if got != line { std.test.fail_msg("got $got, C++ has $line") }
+        }
+        assert lines.len() == 400 && changed > 0
+
+        // the levels of the caster and of the dispel, and how many of 100 rolls work. A 1 always fails and a 100 always works
+        for (caster_level, level, want) in [(10u32, 10u32, 50u64), (10, 11, 55), (10, 9, 40), (10, 5, 1), (10, 1, 1), (10, 20, 99), (10, 30, 99), (0, 9, 95)] {
+            let worked: Set<i64> = Set.new()
+            let rolled: Set<i64> = Set.new()
+            for _ in 0..3000 {
+                let before = world.rng.clone()
+                let roll = before.between(1, 100)?
+                let _ = rolled.insert(roll)
+                if world.dispels(caster_level, level) { let _ = worked.insert(roll) }
+            }
+            assert rolled.len() == 100
+            if worked.len() != want { std.test.fail_msg("$caster_level and $level: ${worked.len()} rolls work, not $want") }
+            assert worked.contains(100) && !worked.contains(1)
+        }
+    }
+}
+
+/// Puts what is applied into the list of the target, as it comes.
+priv layer Listed: Effects {
+    fn apply_all(mut _world: World, _actor: ActorId) {}
+    fn apply(mut world: World, effects: EffectList, target: ActorId, _caster: Option<ScriptableRef>, _at: gemrb.geom.Point) {
+        let _ = world.modify_actor(target) { mut a => for one in effects.effects { a.effects.effects.push(one.clone()) } }
+    }
+    fn clean_up(mut _world: World, _actor: ActorId) {}
+    fn apply_spell(mut _world: World, _spell: gemrb.strings.ResRef, _target: ActorId, _caster: ScriptableRef, _level: i32) {}
+    fn apply_spell_at(mut _world: World, _spell: gemrb.strings.ResRef, _area: AreaId, _at: gemrb.geom.Point, _caster: ScriptableRef, _level: i32) {}
+    fn undo_spell(mut _world: World, _spell: gemrb.strings.ResRef, _target: ActorId) {}
+    fn add_equipping(mut _world: World, _effects: EffectList, _target: ActorId) {}
+    fn remove_equipping(mut _world: World, _target: ActorId, _slot: i32) -> bool { false }
+}
+
+/// CreateEffect gives these fields, and the places that make an effect may change the target. All effects with the opcode are checked.
+priv fn check_made(world: World, effects: EffectList, opcode: str, count: u64, target: u32) needs { std.test.Asserts } fails { NotFound } {
+    let number = world.rules.opcode(opcode).get()?
+    let found = [one.effect.clone() for one in effects.effects if one.effect.opcode == number]
+    if found.len() != count { std.test.fail_msg("$opcode: ${found.len()} effects, not $count") }
+    for e in found {
+        if e.target != target || e.probability_min != 0 || e.probability_max != 100 || e.position != at(-1, -1) {
+            std.test.fail_msg("$opcode: target ${e.target}, chance ${e.probability_min} to ${e.probability_max}, place ${point_text(e.position)}")
+        }
+    }
+}
+
+/// Combat.blood:78, attack.blood:499, modal.blood:363, damage.blood:378, personal_stats.blood:198 and death.blood:230. The values were read in C++ and not run,
+/// as the lines of the vectors have neither the target nor the chance. Actor.cpp: 5660, 9931, 5463, 4159, Actions.cpp:4084, Actor.cpp:4299.
+test "T729 the effects that the world makes work" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { gemrb.res.Live(fight_files("bg2", "-")?), Creatures.Files, Struck } {
+            let ground = fight_world()?
+            {
+                let world = ground.clone()
+                let fight = fight_with(mut world, "bg2", "a+600,900 t+620,900")?
+                let id = person_of(fight, "t")?
+                provide { Listed } { world.cause(id, id, "Cure:Poison", 3, 4, 1, 5) }
+                let list = world.actor(id).get()?.effects
+                check_made(world, list, "Cure:Poison", 1, 1)?
+                let last = list.effects[list.effects.len() - 1]
+                assert last.caster == id.id && (last.effect.parameter1, last.effect.parameter2, last.effect.timing, last.effect.duration) == (3, 4, 1, 5)
+            }
+            {
+                let world = ground.clone()
+                let fight = fight_with(mut world, "bg2", "a+600,900 t+620,900 a>12 t>4 a@w0:wsword/w0 a.${gemrb.ie.IE_HITBONUS}=50")?
+                let _ = step_result(mut world, fight, "attack:a:t")?
+                let .Some(blow) = world.actor(person_of(fight, "a")?).get()?.attack_projectile else { fail NotFound {} }
+                // the sword has another one in its file
+                check_made(world, EffectList { effects: [blow.effects.effects[0].clone()] }, "Damage", 1, 2)?
+            }
+            {
+                let world = ground.clone()
+                let fight = fight_with(mut world, "bg2", "a+600,900,p t+640,900 a.147=28 t.147=28 a.232=3 a.34=9 t.0=30 t.1=30 t.233=4 t.232=2 a.217=19 t.34=1")?
+                provide { Listed } { let _ = step_result(mut world, fight, "turned:t:a:10")? }
+                check_made(world, world.actor(person_of(fight, "t")?).get()?.effects, "ControlCreature", 1, 2)?
+            }
+            {
+                let world = ground.clone()
+                let fight = fight_with(mut world, "bg2", "a+600,900 t+620,900")?
+                let id = person_of(fight, "t")?
+                put_stats(mut world, id, [(gemrb.ie.IE_STATE_ID, gemrb.ie.STATE_SLEEP)])
+                world.get_hit(id, 1, false)
+                check_made(world, world.actor(id).get()?.effects, "Cure:Sleep", 1, 1)?
+                world.remove_paladin_hood(id)
+                check_made(world, world.actor(id).get()?.effects, "DisableButton", 2, 1)?
+            }
+            {
+                let world = ground.clone()
+                let fight = fight_with(mut world, "bg2", "m+700,1000,p a+600,900 t+620,900 t.0=20 t.1=20 t.43=100 t.45=50 m.232=2 t.232=2 :Gore=1")?
+                let first = world.next_id + 1
+                let _ = step_result(mut world, fight, "damage:t:200:0:a")?
+                let _ = step_result(mut world, fight, "die:t:a")?
+                let pieces: u64 = 0
+                for id in first..world.next_id + 1 {
+                    if world.actor(ActorId { id }) is .Some(piece) {
+                        check_made(world, piece.effects, "RemoveCreature", 1, 1)?
+                        pieces += 1
+                    }
+                }
+                assert pieces > 0
+            }
+        }
+    }
+}
+
+/// The comment in C++ (Actor.cpp:9701) says that the victim suffers, but the target of the two effects is the one who causes them (9703 to 9709). Read, not run.
+test "T625 a sneak attack hinders the victim (D1018)" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { gemrb.res.Live(fight_files("bg2", "-")?), Creatures.Files, Struck } {
+            let world = fight_world()?
+            let fight = fight_with(mut world, "bg2", "a+600,900 t+620,900")?
+            let (id, target) = (person_of(fight, "a")?, person_of(fight, "t")?)
+            provide { Listed } { world.cause(target, id, "ToHitModifier", bits(-1), 0, 0, 60) }
+            check_made(world, world.actor(target).get()?.effects, "ToHitModifier", 1, 2)?
+        }
+    }
+}
+
+test "T744 effects have numbers and are walked by them" {
+    let list = EffectList {}
+    for opcode in 1u32..4 { list.add(effect(opcode, 1)) }
+    list.add_first(effect(4, 1))
+    assert [(one.id, one.effect.opcode) for one in list.effects] == [(4, 4), (1, 1), (2, 2), (3, 3)]
+    assert list.place_of(4) == .Some(0) && list.place_of(3) == .Some(3) && list.place_of(5) == .None
+
+    // the handler of 1 adds two in front and one at the end, ends 3 and itself, and then an older copy of it comes back
+    let visited: Vec<u32> = []
+    let next: u64 = 1
+    while next < list.effects.len() {
+        let one = list.effects[next].clone()
+        visited.push(one.effect.opcode)
+        if one.effect.opcode == 1 {
+            list.add_first(effect(5, 1))
+            list.add_first(effect(6, 1))
+            list.add(effect(7, 1))
+            list.remove_opcode(3)
+            list.remove_opcode(1)
+        }
+        one.effect.parameter1 = 100 + one.effect.opcode
+        list.put_back(one)
+        next = list.place_of(one.id).get()? + 1
+    }
+    assert visited == [1, 2, 3, 7]
+    assert [(one.effect.opcode, one.effect.timing, one.effect.parameter1) for one in list.effects] == [
+        (6, 1, 0), (5, 1, 0), (4, 1, 0), (1, 11, 101), (2, 1, 102), (3, 11, 103), (7, 1, 107),
+    ]
+    assert [one.id for one in list.effects] == [6, 5, 4, 1, 2, 3, 7]
+}
+
+test "T744 numbers for effects from files" {
+    let list = EffectList {}
+    list.add(effect(1, 1))
+    for opcode in [2u32, 3] { list.effects.push(effect(opcode, 1)) }
+    // an effect without a number is not found, and does not take the place of another one without
+    assert list.place_of(0) == .None
+    list.put_back(effect(9, 1))
+    assert [one.effect.opcode for one in list.effects] == [1, 2, 3]
+    list.number_all()
+    list.add(effect(4, 1))
+    assert [one.id for one in list.effects] == [1, 2, 3, 4]
+    // an effect that somebody has taken out does not come back, and its number is not given again
+    let gone = list.effects.pop()?
+    list.put_back(gone)
+    list.add(gone)
+    assert [one.id for one in list.effects] == [1, 2, 3, 5]
+    // a handler can end its own effect
+    let one = list.effects[0].clone()
+    one.effect.timing = JUST_EXPIRED
+    list.put_back(one)
+    assert timings(list) == [11, 1, 1, 1]
+}

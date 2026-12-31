@@ -16,9 +16,9 @@ The probe of the pattern and the three surveys of the opcodes are in `.e2e-first
 
 ## Data model
 
-**Opcodes.** The number of an opcode belongs to the game, the name to the handler (EQ:65 to 122). 515 names are registered (FX:403 to 781, IWD:157 to 286, PST:53 to 80), 415 numbers are used, and 117 of these have different names in different games.
+**Opcodes.** The number of an opcode belongs to the game, the name to the handler (EQ:65 to 122). 513 names are registered (FX:403 to 781, IWD:157 to 286, PST:53 to 80), 415 numbers are used, and 117 of these have different names in different games.
 
-- `pub enum Opcode` has a variant for each name and `None`. The constant `OPCODE_NAMES: [(str, Opcode, u8); 515]` has the names in lower case with the flags of `EffectQueue.h:146` to 153. In a constant write `Opcode.X`, not `.X`.
+- `pub enum Opcode` has a variant for each name and `None`. The constant `OPCODE_NAMES: [(str, Opcode, u8); 513]` has the names in lower case with the flags of `EffectQueue.h:146` to 153. In a constant write `Opcode.X`, not `.X`.
 - `Rules.effects: Vec<EffectRules>` is filled once in `Rules.load`, by number. `EffectRules { opcode, flags, text }`, where `text` is the reference of `efftext.2da`. A number without a name is `.None`.
 - Handlers are found by `match` over `Opcode`. There is no `_` arm, so the compiler names a missing one. Several names can share an arm.
 - Opcodes without a handler yet share one arm, `not_ported`, which gives `.Applied` and changes nothing. It has a `shortcut:` until stage 6. `.None` gives `.Aborted`, as C++ does.
@@ -150,13 +150,13 @@ Each stage starts after the one before it is ticked in `tasks.md`.
   | D1083 | 8445 | without `smtables.2da` a null pointer is used |
   | D1084 | `Map.cpp:3480` | a random enemy in an empty area is read outside of a list |
   | D1085 | `Map.cpp:3398` | in the second edition more skill makes tracking worse |
-  | D1086 | 8385 | slow poison makes poison stronger. The right numbers are a question for the user |
+  | D1086 | 8385 | slow poison makes poison stronger. It shall do less damage in the same time (decided by the user) |
   | D1087 | 7153 | 0xff on a familiar without a member in slot 1 uses a null pointer |
   | D1088 | `Actor.cpp:9346` | giving back spells of all books finds none, as the mask leaves all books out. The mask is 0 |
   | D1089 | `Actor.cpp:9349` | giving back spells asks for the highest level each time. It goes down |
   | D1090 | `Actor.cpp:9339` | in IWD2 the masks for wizard and priest mean bard and cleric. No game of ours reaches it |
 
-- **Open points:** U1 to U18 of `survey-fx-2.md`, the numbers of D1086, and the order of books and levels for a short rest (`rest.blood`, `refresh_actor`), which uses the same function.
+- **Open points:** U1 to U18 of `survey-fx-2.md`. A short rest (`rest.blood`, `refresh_actor`) uses the same function: the lowest level first, wizard before priest (decided by the user).
 
 ### Stage 5
 
@@ -273,6 +273,7 @@ The signatures were not compiled, except for those of the probe. The test coder 
 **What the world makes itself.** `CreateEffect` (307) sets the target 1, a probability up to 100 and a place that is not set. These places of Blood build their effect by hand and leave some of that out:
 `combat.blood:78` (`World.cause`), `attack.blood:499`, `modal.blood:363`, `damage.blood:378`, `personal_stats.blood:198`, `death.blood:230`. No test noticed, as the text of an effect in the vectors has neither target nor probability.
 With the real queue such an effect has an unknown target, or works in 1 of 100 cases. Slice 1 gives them `made_effect`, and T729 checks them. It is a mistake of the port and has no D number.
+`World.cause` has the target 1 if the target is the caster, else 2: the only caller with two actors is the malus of a sneak attack, which hits the attacker in C++ (D1018).
 
 #### Slice 1: list
 
@@ -280,7 +281,7 @@ C++ about 450 lines, Blood about 850, of which 520 are the table of names.
 
 **`opcodes.blood`** (T726), new
 
-- `pub enum Opcode`, `pub struct EffectRules { opcode: Opcode = .None, flags: u8 = 0, text: u32 }`, the constant `OPCODE_NAMES` (FX:403 to 781, IWD:157 to 286, PST:53 to 80).
+- `pub enum Opcode`, `pub struct EffectRules { opcode: Opcode = .None, flags: u8 = 0, text: u32 }`, the constant `OPCODE_NAMES` (FX:403 to 781, IWD:157 to 286, PST:53 to 80), without the two names that are commented out there (FX:496, IWD:260). `text` is `0xFFFFFFFF` where there is none.
 - `Rules.effects: Vec<EffectRules>`, filled by `Rules.load` (`Globals::Init`, 65 to 122), names without regard to case. `text` is column 1 of `efftext.2da`, whose last row with the number counts (105 to 117).
 - `pub Rules.effect(rules, number: u32) -> EffectRules`: a number of 512 or more is `.None` without flags (D1016).
 
@@ -299,7 +300,7 @@ C++ about 450 lines, Blood about 850, of which 520 are the table of names.
 **`text_lists.blood`** in `gemrb.formats` (T730), new
 
 - `pub struct WeightedText { text: u32, weight: u32 }`, `pub read_text_list(name: ResRef) -> Vec<WeightedText> needs {files}` (`SrcMgr.cpp:26`). The entries are stored from the last to the first. A file that is cut off gives the entries it has.
-- `World.random_text(mut, texts: [WeightedText]) -> Option<u32>` (`RandomRef`, `SrcMgr.cpp:47`): D1015. One draw, none for an empty list.
+- `World.random_text(mut, texts: [WeightedText]) -> Option<u32>` (`RandomRef`, `SrcMgr.cpp:47`), in `speech.blood`: D1015. One draw, none for an empty list.
 
 **Files for the coders.** Test: `EffectQueue.cpp` 34 to 135, 307 to 455, 1535 to 1732, 2189 to 2275; `Effect.cpp`; `SrcMgr.cpp`; `WorldVectors.h` 850 to 1000 (lists of effects) and 6380 to 6539 (list of sections); `WorldVectorsProjectiles.h` only as the model of a file that is joined; `effects_tests.blood`; `vector_sections_tests.blood` 1 to 90.
 Implementation: the same C++ lines; `effects.blood`; `rules.blood` 200 to 290 and 399 to 406; `scratchpad/probe-effects/blood/world/{opcodes,effects}.blood` if it is still there; `formats/{rules,binary}.blood`. The six places above.
@@ -313,9 +314,9 @@ Implementation: the same C++ lines; `effects.blood`; `rules.blood` 200 to 290 an
 | `effect names in <game>`, eight games | none | each number below 512: name, flags, text | T726 |
 | `effect counts` | 7271 | 500 random lists: counts with each part left out, the order, the point, what the four new removals end | T727 |
 | `effect levels` | 7281 | 500 random lists with school, kind and level: `RemoveLevelEffects` with all flags, texts, `DispelEffects` with its draws, once for a list without ended effects | T728 |
-| `effect copies` | 7291 | made effects, copies, unsummon effects of each timing, what a saved game keeps, in bg2 and pst | T729 |
+| `effect copies in bg2`, `effect copies in pst` | 7291 | made effects, copies, unsummon effects of each timing, what a saved game keeps, in bg2 and pst | T729 |
 | `lists of texts` | 7301 | files with equal weights, with a weight of 1 each, and a cut off one: the entries, and 40 draws of the list with a weight of 1 each | T730 |
-| known: `a dispel at the same level (D1013)`, `the first spell twice (D1012)`, `summoned creatures that vanish (D1010, D1011)`, `weights of texts (D1015)` | 7282, 7292, 7302 | the inputs above that reach the defects | T728 to T730 |
+| known: `a dispel at the same level (D1013)`, `the first spell twice (D1012)`, `summoned creatures that vanish in BG2 (D1010)`, `summoned creatures that vanish in PST (D1010, D1011)`, `weights of texts (D1015)` | 7282, none, none, none, 7302 | the inputs above that reach the defects | T728 to T730 |
 
 #### Slice 2: resistances
 

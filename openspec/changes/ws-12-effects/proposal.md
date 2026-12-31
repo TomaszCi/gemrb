@@ -36,13 +36,14 @@ Stage 1, found by reading all of `Effect.*`, `EffectQueue.*`, `EffectMgr.h` and 
 | D1015 | the weights of a list of texts are shifted by one: the first text comes for only one number, and the end of the list ends the program. Weights whose sum is the length of the list are ignored (`SrcMgr.cpp:47`) | each text has its own weight. An empty list, or weights of 0, give no text | in part |
 | D1016 | these end the program or read outside of a list: an opcode of 512 or more in a list (437, 696, 715, 1451, 2340, 2360), a timing that does not exist (1226), an effect without a target that must not stack (1251), no caster, no target or no area for the target kinds (494 to 640), somebody who leaves during the loop over an area or the party, an unsummon effect where `effects.ids` does not have it (396), a stat outside of the list, a target without an area or a row that names itself in `splprot.2da` (2418, 2426, 2450, 2504) | the effect ends or nobody is met. The loops take their ids before they start and skip who is gone | no |
 | D1017 | a very long duration wraps in 32 bits, so the effect ends at once (`Effect.cpp:183`, 1194) | it stays at the highest number | yes |
+| D1018 | the malus of a sneak attack without a spell of its own, which the victim shall have according to the comment, hits the attacker (`Actor.cpp:9701` to 9709) | the victim has it | no |
 
 Reserved for the later stages. They come from the surveys and were only read. The planner of the stage confirms each one, its test coder shows it in a run, and one that proves wrong is dropped with a line here.
 Numbers without a description are free.
 
 | Stage | Numbers | Used so far | Where they are described |
 |---|---|---|---|
-| 1 | D1004 to D1019 | to D1017 | above |
+| 1 | D1004 to D1019 | to D1018 | above |
 | 2 | D1020 to D1044 | to D1035 | `design.md`, "Stage 2" |
 | 3 | D1045 to D1069 | to D1056 | `design.md`, "Stage 3" |
 | 4 | D1070 to D1094 | to D1090 | `design.md`, "Stage 4" |
@@ -67,18 +68,18 @@ The user switched to the mode `auto` on 2026-12-31: there is no stop after the p
 - **Level drain** (`FXOpcodes.cpp:6229`), stage 3: it makes hitting harder in all games. Both the lost change and the sign are corrected (D1056). In the second edition a hit is roll + defense > tohit, so a lower number is
   better there, and C++ lowers it. Saving throws and skills get penalties in the same function, so a bonus cannot be meant. The recommended option was taken for the user. It can be taken back in stage 3.
 - **Concealment** (`FXOpcodes.cpp:8081`, `Actor.cpp:7540`, copied in `attack.blood:326`), stage 4, one number for both places (D1077): the value is a percentage from 0 to 100, not a mask with `0x64`. Stage 4 has the opcode that writes the stat first.
-- **Opcodes:** an enum with all 515 names and a `match`, not a table of functions. The number of an opcode belongs to the game and the name to the handler: 117 of 415 numbers have different names in different games.
+- **Opcodes:** an enum with all 513 names and a `match`, not a table of functions. The number of an opcode belongs to the game and the name to the handler: 117 of 415 numbers have different names in different games.
 - **Opcodes that are not ported yet** stay in the list and change nothing. A `shortcut:` marks the one arm for them, and stage 6 removes it.
 - **Effects are values:** a handler gets a copy with a number, and the queue writes it back. Before a nested call that could reach the same effect, the handler writes back itself and takes the effect again after it.
 - **Proof of the pattern:** `ApplyEffectItem` (`FXOpcodes.cpp:5466`), as it casts a spell through the service while the queue runs. `FatigueModifier` (3424) and `Protection:Creature` (3556) come with the queue: one gives
   `Permanent` and can be taken back, the other stays. Without them neither the timing nor `undo_spell` could be compared with C++.
 - **Where the tests are:** in `blood/world`, with `gemrb.fx` in its `test_deps`, and the sections in `world.txt` and `known_differences_world.txt`. The fixtures of the world, T625 and T626 then work as they are.
-- **Numbers of stage 1:** requirements R329 to R338, scenarios T726 to T744, differences D1004 to D1017.
+- **Numbers of stage 1:** requirements R329 to R338, scenarios T726 to T744, differences D1004 to D1018.
 - **Findings 5 and 6 of stage 12 of WS-11** (tests for D989, D991 and D994) are done in stage 3, before the first opcode that casts for a wild mage, as D994 changes the random draws.
+- **SlowPoison** (`FXOpcodes.cpp:8385`, D1086), stage 4, decided by the user on 2026-12-31: it makes poison weaker, with less damage in the same time.
+- **Short rest** (`migration/blood/ws-11-world.md`), stage 4, decided by the user on 2026-12-31: the lowest level comes back first, and wizard before priest.
 
 ## Open points for the user
 
 1. BG1 and BG2 are not in this container (`/game` is absent). Stage 7 needs both: the recipe `blood-dev-box-game` mounts one folder, and `migration/blood/README.md` says that BG2 is not mounted yet.
-2. SlowPoison (`FXOpcodes.cpp:8385`, D1086, stage 4) makes poison stronger. That this is wrong is certain, the right numbers are not. Recommended: less damage in the same time.
-3. Fifteen results of the queue are unsure and ported as they are. They are listed under "Stage 1" in `design.md`.
-4. How many levels a short rest gives back, and in which order of books (`migration/blood/ws-11-world.md`), belongs to the function that stage 4 corrects. Recommended: the lowest level first, wizard before priest.
+2. Fifteen results of the queue are unsure and ported as they are. They are listed under "Stage 1" in `design.md`.
