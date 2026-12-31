@@ -70,3 +70,37 @@ grow until WS-11 is merged, and gives each item a requirement or a reason why it
   actions (`Actions.cpp:1714`, `1732`).
 - At least one test with the tag `game`, see [Game data on the machine](README.md#game-data-on-the-machine):
   every SPL, ITM and EFF file of BG1 and BG2 is applied in both engines.
+
+## Open points
+
+### Unsure results of the queue
+
+Each one looks odd in C++, but it is not certain that it is a defect. Blood does the same as C++ until the user decides (see [Known differences](02-test-parity.md#known-differences)).
+All of them come from stage 1 and from reading the code. Nobody has looked at how the original games behave. Lines without a file are those of `gemrb/core/EffectQueue.cpp`.
+A result that turns out to be a defect gets a D number, a run of C++ and a test, and leaves this list. The later stages add their own points here.
+
+| No. | What C++ and Blood do | Why it is unsure | Recommended |
+|---|---|---|---|
+| 1 | An effect with timing 6 uses one time as its start and as its end, so it ends in the refresh after the one in which it starts (1201 to 1218) | the timing is described as a delay with a duration | keep, until a game file with this timing is found |
+| 2 | In PST the length of a delayed effect counts in seconds after its delay has counted in ticks (1211), and timing 5 counts in ticks (1187) | the comment at 1189 names timing 5 among those in seconds | keep, there is no PST data to check it |
+| 3 | Undoing a permanent effect applies the opposite number, also for an effect that sets a value or a percentage (1467) | the old value cannot come back in this way. Nothing stores it | keep |
+| 4 | Undoing a spell reads only its first ability (1446) | C++ writes a warning for spells with more of them | keep |
+| 5 | Any value in `IsVariable` adds the caster level to the number of dice (698) | the same field has flags of damage effects, such as "save for half" (1047), so a flag also adds dice | decide with the damage opcode in stage 2 |
+| 6 | If the lowest two bits of the second parameter are 3, a saving throw halves any effect with dice (707) | the rule reads like one for damage, but it holds for all opcodes with dice | keep |
+| 7 | Antimagic on the target ends all checks, so the effect works without immunity, magic resistance and saving throws (1096, 1100) | antimagic should rather protect. The comment for the spell state speaks of level immunities that the spell adds | ask, this is the most likely defect of the list |
+| 8 | "Half damage after a failed save" and improved evasion also halve if the effect has no saving throw at all. In IWD2 both can halve the same damage (1070 to 1077) | nothing was failed then | change: only after a saving throw |
+| 9 | If an effect aborts its spell, the whole spell counts as resisted, also if effects before it have worked (678) | the caller cannot tell the two cases apart | keep |
+| 10 | An opcode without a handler aborts the rest of its spell (1235) | one unknown effect stops effects that are known | keep, all known opcodes have a handler at the end |
+| 11 | `CountEffects` also counts effects that have ended and wait for the clean up (2214) | the other questions about the list pass over them | keep, until an opcode shows a wrong number |
+| 12 | `RemoveExpiredEffects` also removes delayed effects that have not started (1637) | a FIXME asks this too, and thinks it is right | keep |
+| 13 | `RemoveLevelEffects` also ends worn and permanent effects (1658). With "only the first spell", an effect without a source does not stop the search, so the next spell ends too (1666, 1681) | the comment says that whole spells are removed | change the second part, keep the first |
+| 14 | A dispel rolls for each effect and not for each spell, so a part of a spell can stay (1700) | a spell is one thing for the player | ask |
+| 15 | `RemoveAllDetrimentalEffects` ends every effect whose second parameter is above 5, also one that helps (1557) | the kind is unknown there | keep |
+| 16 | The evasion of `splprot.2da` looks only at levels: a thief of level 7 outside of IWD2, where a monk never has it, and a thief of level 2 or any monk in IWD2 (2457 to 2472) | a FIXME asks to check for evasion itself | keep |
+| 17 | A sequencer of BG2 that is resisted tells the player "magic resisted", but it works (989, 1109) | the text is wrong for the player | change: no text |
+| 18 | In IWD2 the bonus of the effect itself is taken out of the bonus for the saving throw (1035) | a FIXME calls it a guess | keep, there is no IWD2 data to check it |
+| 19 | The time after which a summoned creature vanishes is cut to whole seconds, so it can go up to 14 ticks early (402) | less than a second, and the field has seconds | keep |
+| 20 | Copying an effect with `IsVariable` takes the name of the variable and not the resources (`Effect.cpp:75` to `80`), so the end of `Resource4` is lost. Blood does not have this field | both share their memory, and no use of the lost part is known | keep |
+| 21 | The rows 80 and 81 of `splprot.2da` are named `near_enemies` and `not_near_enemies`, but they ask for the relation of owner and target, not for a distance | the names and the values do not fit each other. This is data, not code | keep |
+
+"Change" and "ask" need a decision: 7, 8, 13, 14 and 17, and 5 in stage 2. All others can stay without one.

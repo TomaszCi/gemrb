@@ -424,23 +424,5 @@ The committed lines with a fatigue of -1 (sections `refreshing in how` and `refr
 
 New small files (three SPL, two EFF, one ITM) go to `gemrb/tests/resources/effects/`. The generator and the Blood tests read the same ones.
 
-**Unsure, ported as it is.** Points for the user, none stops a slice:
-
-1. Timing 6 takes its delay also as its length, so it ends after one refresh, though the comment speaks of a duration.
-2. In PST the second part of a delayed effect counts seconds, though the file has ticks, and timing 5 counts ticks though the comment at 1189 says seconds.
-3. Undoing an effect that sets a value or a percentage cannot bring the old value back (1467).
-4. Undoing reads only the first ability of the spell.
-5. `is_variable` adds the caster level to the dice (698), but the same field has flags of the damage in the enhanced editions.
-6. Kind 3 makes any effect with dice one that a saving throw halves (707).
-7. Antimagic of the target skips its immunity, magic resistance and also its saving throws (1096).
-8. `FailForHalf` and improved evasion also halve if there was no saving throw to make (1070).
-9. An aborted spell counts as resisted, also if its first effects worked (678).
-10. An opcode without a handler aborts the rest of its spell, but stays in the list (1231).
-11. `count` also counts effects that have ended (2214).
-12. `remove_expired` ends delayed effects that have not come yet (1637).
-13. `remove_level` also takes worn and permanent effects, and with "only the first" an effect without a source removes all (1661).
-14. A dispel rolls for each effect and not for each spell (1700).
-15. `remove_detrimental` removes all effects of an unknown kind (1552).
-16. Evasion looks only at levels: a thief of 7 and never a monk in BG, a thief of 2 or a monk in IWD2. A FIXME at 2460 asks for evasion itself.
-17. The sequencer of BG2 tells that the magic was resisted, though it goes on (989, 1108).
+**Unsure, ported as it is.** The list is in `migration/blood/ws-12-effects.md`, "Open points". New ones go there too, and none stops a slice.
 

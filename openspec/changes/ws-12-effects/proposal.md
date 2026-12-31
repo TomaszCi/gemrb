@@ -83,4 +83,4 @@ The user switched to the mode `auto` on 2026-12-31: there is no stop after the p
 ## Open points for the user
 
 1. BG1 and BG2 are not in this container (`/game` is absent). Stage 7 needs both: the recipe `blood-dev-box-game` mounts one folder, and `migration/blood/README.md` says that BG2 is not mounted yet.
-2. Seventeen results of the queue are unsure and ported as they are. They are listed under "Stage 1" in `design.md`.
+2. 21 results of the queue are unsure and ported as they are: `migration/blood/ws-12-effects.md`, "Open points". Five need a decision (7, 8, 13, 14 and 17), and 5 needs one in stage 2.
