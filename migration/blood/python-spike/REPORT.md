@@ -8,12 +8,15 @@ Measured on 2026-12-31 with Blood 0.0.23, CPython 3.13.5 and clang 19 on Linux x
 functions that change the same state, also when this is nested. The compiler checks the borrows on this way. Conditions:
 
 1. Functions that need the state are given to C as a **closure with `std.ffi.Ctx`**, not as `@c_fn`. **This departs from the rule
-   "Callbacks from C use `@c_fn`"** of the plan. It is not `@export` either, and has no symbol. A `@c_fn` cannot get the state, see part 3. You have to accept this.
+   "Callbacks from C use `@c_fn`"** of the plan. It is not `@export` either, and has no symbol. A `@c_fn` cannot get the state, see part 3.
 2. The compiler does not check three things, which `gemrb.python` has to keep: the rule of the window, the limit of depth (both in part 3), and
    that the address of a borrowed Python object is not used after a script ran. So the C functions stay private to that package.
 3. The layers of WS-12, WS-13 and WS-15 need each other in a circle, which Blood refuses. They are tied in one place of the engine, see part 4.
 4. During an update a script gets `mut World` and services, but no `mut Engine` or `mut Gui`. Everything else that it needs is behind services.
 5. `GuiRules.can_level_up` gets `mut World`.
+
+**Decided by the user on 2026-12-31:** the closure is accepted for functions that need the state (1). `GuiRules.can_level_up` gets `mut World` (5). Load screens and
+`CustomizeArea` stay events of the world, and are not called at once.
 
 ## 2. Checks
 
@@ -112,7 +115,7 @@ pub layer Effects.Engine: Effects needs { Python, Windows } {
 **`gemrb.world`:** one interface has to change: `GuiRules.can_level_up(world: World, ...)` becomes `mut world`, as a script needs one `answer` for all functions. In a copy
 this was a change of 7 lines, and `blood check gemrb.world` passed. The 15 tests of
 `services_tests`, `game_tests`, `fights_tests` and `journal_tests` passed there too; the others did not run. `CheckKarachUpgrade` needs a new function in `GuiRules`. `CustomizeArea` and the load screens
-are events of the world today, but the plan calls them at once.
+are events of the world and stay so (part 1), although the plan calls them at once.
 
 **`gemrb.python`**
 
