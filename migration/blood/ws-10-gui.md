@@ -20,6 +20,9 @@
   So windows are drawn on a `gemrb.host.Surface`, and input comes from `gemrb.host.Events`.
 - Immediate-mode style: each frame is drawn from GUI state; GemRB's retained `Window`/`Control` objects become plain data
   (`WindowState`, `ControlState`) owned by `Gui`.
+- `Gui` is behind a service, whose layer has it in a `Mutex`, as a layer cannot hold `mut Gui` and the windows are not in `World`
+  ([report of the spike](python-spike/REPORT.md#4-what-follows), `Windows.Live` there). Scripts change windows during an update
+  through this service. Each function locks only for itself, and never calls a script while it holds the lock.
 - Callbacks (`Control::SetAction`, script callbacks) become `Msg` variants:
   `Msg.Control { window, control, event }`. WS-15 handles them, first with Python callables, later in Blood.
 - CHU controls: drawn from BAM/MOS sprites at CHU rects.

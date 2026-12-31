@@ -52,7 +52,7 @@ upstream changes are taken.
 | [09](ws-09-host-render.md) | Window host, renderer, input (replaces SDLVideo) | 01, 05 | done |
 | [08](ws-08-movies.md) | Movie players (BIK, MVE) | 05, 07, 09 | done |
 | [11](ws-11-world.md) | World model: map, pathfinding, actors, inventory, spells, projectiles | 04, 06 | done |
-| [15s](ws-15-gui-scripts.md#spike) | Spike: CPython in a Blood program, calls in both directions | 00; 09 and 07 for one check each | 2, before WS-12 starts |
+| [15s](ws-15-gui-scripts.md#spike) | Spike: CPython in a Blood program, calls in both directions | 00; 09 and 07 for one check each | done |
 | [12](ws-12-effects.md) | Effect queue and opcodes (FX, IWD, PST) | 11 | 3 |
 | [13](ws-13-gamescript.md) | GameScript (BCS actions/triggers/objects), dialogs | 11, 12 | 4 |
 | [14](ws-14-savegame.md) | Save/load, writers | 06, 11 | 5 |
@@ -113,7 +113,7 @@ graph TD
   WS08 --> WS17
 ```
 
-The dotted line is an order, not a need of code: the spike can change the design of WS-12 to WS-16.
+The dotted line is an order, not a need of code: the result of the spike changed the design of WS-12 to WS-16 ([report](python-spike/REPORT.md)).
 
 Critical path: 11 → 15s → 12 → 13 → 16 → 15a → 15b → 17. WS-14 and WS-10 must be merged before WS-16.
 

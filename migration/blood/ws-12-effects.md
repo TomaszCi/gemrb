@@ -15,8 +15,11 @@
 
 ## Design notes
 
-- Opcode handlers: `fn(mut Engine, mut Effect, target: ActorId) -> FxResult`;
-  registry is a `const` table built per game type (no plugin loading).
+- Opcode handlers are plain functions: `fn(mut World, mut Effect, target: ActorId) -> FxResult`, with `needs` for the services that
+  they use. There is no `mut Engine` during an update.
+- The registry is a `match` over the opcode (no plugin loading). A table of `fn` cannot hold functions that need services, which the
+  compiler refuses ([report of the spike](python-spike/REPORT.md#4-what-follows)). Where the games differ in an opcode, the `match` asks for the game.
+- Never keep a view of the world across a call of `Effects`, `Scripts` or `GuiRules`. The compiler refuses it.
 - Handler order and timing modes must match exactly; effects apply on stat
   recalculation each tick.
 
@@ -39,8 +42,10 @@ grow until WS-11 is merged, and gives each item a requirement or a reason why it
 
 - `git grep -n 'shortcut:.*WS-12' -- blood` lists the places in the code that wait for this workstream. At the end
   of the workstream it gives nothing.
-- The service `Effects` of `gemrb.world` has only the layer `Effects.Off`. This workstream writes the layer that
-  applies: `apply_all`, `apply`, `clean_up`, `apply_spell` and `apply_spell_at` with `launch_spell_at` and the limit of traps,
+- The service `Effects` of `gemrb.world` has only the layer `Effects.Off`. This workstream writes plain functions that do its work and
+  name the services they need, also `Effects` itself. It writes no layer that needs another live one: effects, scripts and GUI scripts need
+  each other in a circle, which Blood refuses, so [WS-16](ws-16-interface-core.md#design-notes) ties the layers. Its tests provide a layer of their own that calls the functions.
+  The functions are for `apply_all`, `apply`, `clean_up`, `apply_spell` and `apply_spell_at` with `launch_spell_at` and the limit of traps,
   `undo_spell`, `add_equipping` and `remove_equipping` ("World" in [blood/AGENTS.md](../../blood/AGENTS.md)). `EffectList` is
   extended here, not written again.
 - Who calls them in a tick: `update_timer` calls `refresh_effects` for each actor of the current area, which is `Actor::RefreshEffects` and exists.

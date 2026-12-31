@@ -21,6 +21,13 @@
   `provide { ... }` wiring at `main`, loop → own loop with
   `Host.poll`, a fixed AI tick (`GameLoop`), a draw pass, `Host.present` and `frame_wait`
   (WS-09 uses SDL2 instead of `ui`, [approved](01-strategy.md#deviation-sdl2-instead-of-ui)).
+- **The layers are tied here**, in one place. The functions of WS-12, WS-13 and WS-15 need `Effects`, `Scripts` and `GuiRules` in a circle, and
+  Blood refuses layers that need each other. So the layers of the engine (`Effects.Engine`, `Scripts.Engine`) have no state, and each of their functions
+  provides the others for the plain function that it calls ([report of the spike](python-spike/REPORT.md#4-what-follows)). Services with state,
+  such as `Resources`, come from `main` through `needs`.
+- **What is not in `World`**, the windows, the variables of `SetVar` and the loaded tables of scripts, is behind a service whose layer has it in a
+  `Mutex`, as a layer cannot hold `mut Gui`. Each function locks only for itself and never calls a script. During an update code gets `mut World` and
+  services, but no `mut Engine` or `mut Gui`.
 - `HandleFlags` (deferred actions: load game, quit, change window) → `Cmds`.
 - `GameControl`: area viewport input (selection, formation, targeting cursors)
   and drawing; uses the `Surface` of WS-09.

@@ -15,8 +15,10 @@
 
 ## Design notes
 
-- Triggers and actions are tables of `fn` pointers indexed by IDS id
-  (`trigger.ids`, `action.ids`); keep the flag table (instant, blocking, ...).
+- Triggers and actions are plain functions that take `mut World` and an id, not `mut Engine`, with `needs` for the services that they use.
+  Two `match`es over the IDS id (`trigger.ids`, `action.ids`) call them. A table of `fn` cannot hold functions that need services, which
+  the compiler refuses ([report of the spike](python-spike/REPORT.md#4-what-follows)). Keep the table of flags (instant, blocking, ...), as it holds only data.
+- Never keep a view of the world across a call of `Effects`, `Scripts` or `GuiRules`. The compiler refuses it.
 - Blocking actions and the per-scriptable action queue: model as state machines
   in `ScriptCore`, not as tasks — tick order must match the C++ engine.
 - Object selection (`[PC]`, `LastAttackerOf`, ...) operates on ids.
@@ -39,8 +41,9 @@ grow until WS-11 is merged, and gives each item a requirement or a reason why it
 
 - `git grep -n 'shortcut:.*WS-13' -- blood` lists the places in the code that wait for this workstream. At the end
   of the workstream it gives nothing.
-- The service `Scripts` of `gemrb.world` has only the layer `Scripts.Off`. This workstream writes the layer that
-  runs: `run`, `execute`, `compile`, `check` ("Interfaces to later workstreams" in [design.md](../../openspec/changes/archive/2026-12-31-ws-11-world/design.md)). `Action`, `Trigger`
+- The service `Scripts` of `gemrb.world` has only the layer `Scripts.Off`. This workstream writes plain functions that do its work and
+  name the services they need, and no layer that needs another live one, as in [WS-12](ws-12-effects.md#inherited-obligations).
+  [WS-16](ws-16-interface-core.md#design-notes) ties the layers. The functions are for `run`, `execute`, `compile`, `check` ("Interfaces to later workstreams" in [design.md](../../openspec/changes/archive/2026-12-31-ws-11-world/design.md)). `Action`, `Trigger`
   and the queue of `ScriptCore` exist, and the parser fills them. The world calls `run` in `update_scriptable` and `execute` in
   `process_actions`, for the game, areas, actors, doors, containers and regions, in the order of C++ (`world/tick.blood`).
 - The end of a dialog when the current area changes (`EndDialog`, `GameControl.cpp:2770`): `change_map` in `world/spawns.blood` does not do it.
