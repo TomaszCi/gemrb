@@ -16,3 +16,4 @@
 2026-12-31 17:04 UTC stage 1: the guarded run of slice 3 passed, pushed
 2026-12-31 17:37 UTC stage 1: slice 4 vectors and tests done in 45 min, one compilation: 8 new tests fail on assertions. D1149 is new, unsure results 23 to 27 are listed. The sections of the stage stood in another order than the generator writes them; they are moved to their place, and no line of blood-migration changes. The implementation of slice 4 starts
 2026-12-31 17:39 UTC stage 1: the user decided that the unsure results 23 to 27 stay as in C++
+2026-12-31 17:48 UTC stage 1: slice 4 implemented in 11 min, 1325 tests of world, fx and formats pass without --guard. The orchestrator compared it with C++. The guarded run starts, the review of slice 4 reads beside it, then the wrong versions run

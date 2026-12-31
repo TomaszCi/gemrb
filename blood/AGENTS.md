@@ -483,7 +483,7 @@ What the world asks others for, and who fills it in:
 
 | Interface | For | Who |
 |---|---|---|
-| service `Effects`, now only `Effects.Off` | `apply_all` is the middle of `refresh_effects`, which the tick calls for each actor of the current area. `clean_up` comes before the scripts of an actor, and for bodies. `apply`, `apply_spell` and `apply_spell_at` apply effects, `undo_spell`, `add_equipping` and `remove_equipping` take them back or belong to worn items | WS-12, which also extends `EffectList`. WS-16 ties the layer |
+| service `Effects`, with the layer `Effects.Off`. The functions behind it are plain ones in `gemrb.fx` | `apply_all` is the middle of `refresh_effects`, which the tick calls for each actor of the current area. `clean_up` comes before the scripts of an actor, and for bodies. `apply`, `apply_spell` and `apply_spell_at` apply effects, `undo_spell`, `add_equipping` and `remove_equipping` take them back or belong to worn items. `apply` asks for no protections, `World.apply_list` does | WS-16 ties the live layer over `gemrb.fx` |
 | service `Scripts`, now only `Scripts.Off` | `run` a script, `execute` an action, `compile` a text into an `Action`, `check` a trigger. `execute` ends an action with `release_action` | WS-13. WS-16 ties the layer |
 | service `GuiRules`, now only `GuiRules.Off` | `can_level_up` and `apply_feats`, whose results the world needs at once. `can_level_up` will get `mut World`, as a script needs it (decided on 2026-12-31, not in the code yet) | WS-15 |
 | service `Creatures`, layers `Creatures.Files` and `Creatures.Off` | makes an actor from a CRE file | done |

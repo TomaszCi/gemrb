@@ -5,58 +5,127 @@
 /// Effect queue and opcodes. Here are the functions behind the service `Effects`. `apply_all` and `clean_up` are in queue.blood.
 namespace gemrb.fx
 
+/// The number 0 is nobody.
+priv fn somebody(id: gemrb.world.ActorId) -> Option<gemrb.world.ActorId> { if id.id == 0 { .None } else { .Some(id) } }
+
 /// The effects of a list on somebody. Whoever calls it has asked for his protections (`World.apply_list`) or needs none. The number 0 is nobody.
 pub fn apply(
     mut world: gemrb.world.World, effects: gemrb.world.EffectList, target: gemrb.world.ActorId, caster: Option<gemrb.world.ScriptableRef>, at: gemrb.geom.Point,
 ) needs {
     std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.Scripts, gemrb.world.GuiRules, gemrb.world.Creatures
 } {
-    let _ = add_all(mut world, effects, caster, if target.id == 0 { .None } else { .Some(target) }, at)
+    let _ = add_all(mut world, effects, caster, somebody(target), at)
 }
 
 /// ApplyEffectQueue: 0 if nothing works, -1 if the list is thrown back, else 1. A list that is thrown back works on the caster.
 pub fn apply_queue(
-    mut _world: gemrb.world.World, _effects: gemrb.world.EffectList, _target: gemrb.world.ActorId, _caster: Option<gemrb.world.ScriptableRef>, _at: gemrb.geom.Point,
+    mut world: gemrb.world.World, effects: gemrb.world.EffectList, target: gemrb.world.ActorId, caster: Option<gemrb.world.ScriptableRef>, at: gemrb.geom.Point,
 ) -> i32 needs {
     std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.Scripts, gemrb.world.GuiRules, gemrb.world.Creatures
-} { 0 }
+} {
+    let (answer, hit) = match world.check_immunity(effects, target) {
+        .Resisted => return 0
+        .Hit => (1i32, target)
+        .Bounced => match caster {
+            .Some(.Actor(id)) => (-1i32, id)
+            .Some(_) => return 0
+            .None => (-1i32, target)
+        }
+    }
+    if add_all(mut world, effects, caster, somebody(hit), at) == .NotApplied { 0 } else { answer }
+}
 
 /// ApplySpell
 pub fn apply_spell(
-    mut _world: gemrb.world.World, _name: gemrb.strings.ResRef, _target: gemrb.world.ActorId, _caster: gemrb.world.ScriptableRef, _level: i32,
+    mut world: gemrb.world.World, name: gemrb.strings.ResRef, target: gemrb.world.ActorId, caster: gemrb.world.ScriptableRef, level: i32,
 ) needs {
     std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.Scripts, gemrb.world.GuiRules, gemrb.world.Creatures
-} {}
+} {
+    let .Some(spell) = world.spell(name) else { return }
+    let ability = spell.ability_index(level)
+    let place = if world.actor(target) is .Some(actor) { actor.core.position } else { return }
+    let block = world.spell_effects(name, ability, level, .Some(caster), place, 0)
+    if !block.caster.effects.is_empty() {
+        let own = if caster is .Actor(id) { id } else { gemrb.world.ActorId { id: 0 } }
+        let _ = apply_queue(mut world, block.caster, own, .Some(caster), NOWHERE)
+    }
+    // those for the caster can have moved him
+    let now = if world.actor(target) is .Some(actor) { actor.core.position } else { return }
+    let _ = apply_queue(mut world, block.projectile, target, .Some(caster), now)
+}
 
 /// ApplySpellPoint
 pub fn apply_spell_at(
-    mut _world: gemrb.world.World, _name: gemrb.strings.ResRef, _area: gemrb.world.AreaId, _at: gemrb.geom.Point, _caster: gemrb.world.ScriptableRef, _level: i32,
-) needs {
-    std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.Scripts, gemrb.world.GuiRules, gemrb.world.Creatures
-} {}
+    mut world: gemrb.world.World, name: gemrb.strings.ResRef, area: gemrb.world.AreaId, at: gemrb.geom.Point, caster: gemrb.world.ScriptableRef, level: i32,
+) needs { std.Log, gemrb.res.Resources, gemrb.world.Effects } {
+    world.launch_spell_at(name, area, at, caster, level, 0)
+}
 
 /// RemoveAllEffects: the effects of the spell end, and the permanent changes of its first ability are taken back (D1004).
-pub fn undo_spell(mut _world: gemrb.world.World, _name: gemrb.strings.ResRef, _target: gemrb.world.ActorId) needs {
+pub fn undo_spell(mut world: gemrb.world.World, name: gemrb.strings.ResRef, target: gemrb.world.ActorId) needs {
     std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.Scripts, gemrb.world.GuiRules, gemrb.world.Creatures
-} {}
+} {
+    if world.actor(target).is_none() { return }
+    let _ = world.modify_actor(target) { mut a => a.effects.remove_source(name) }
+    let .Some(spell) = world.spell(name) else { return }
+    if spell.data.abilities.len() > 1 { gemrb.log.warning("EffectQueue", "Only the first ability of the spell ${name.to_str() ?? ""} is taken back") }
+    let .Some(ability) = spell.ability(0) else { return }
+    let effects = ability.effects.clone()
+    for effect in effects {
+        if effect.timing != PERMANENT || world.rules.effect(effect.opcode).flags & SPECIAL_UNDO == 0 { continue }
+        let fx = gemrb.world.LiveEffect { effect: effect.clone() }
+        fx.effect.parameter1 = 0u32.wrapping_sub(effect.parameter1)
+        let _ = apply_effect(mut world, mut fx, .Some(.Actor(target)), .Some(target), true, false)
+    }
+}
 
 /// AddEffects of an actor, for a thing that he puts on. The caller refreshes him, so nothing counts twice (D1149).
-pub fn add_equipping(mut _world: gemrb.world.World, _effects: gemrb.world.EffectList, _target: gemrb.world.ActorId) needs {
+pub fn add_equipping(mut world: gemrb.world.World, effects: gemrb.world.EffectList, target: gemrb.world.ActorId) needs {
     std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.Scripts, gemrb.world.GuiRules, gemrb.world.Creatures
-} {}
+} {
+    let .Some(actor) = world.actor(target) else { return }
+    let (before, at) = (actor.modified.clone(), actor.core.position)
+    // ResetStats: what he has on already does not help him to resist the new thing
+    let _ = world.modify_actor(target) { mut a =>
+        a.previous = before.clone()
+        a.modified = a.base.clone()
+        a.spell_states = Vec.filled(a.spell_states.len(), 0)
+    }
+    let _ = add_all(mut world, effects, .Some(.Actor(target)), .Some(target), at)
+    // the refresh compares with the stats before the thing
+    let _ = world.modify_actor(target) { mut a =>
+        a.previous = []
+        a.modified = before.clone()
+    }
+}
 
 /// RemoveEquippingEffects. -1 stands for all slots.
-pub fn remove_equipping(mut _world: gemrb.world.World, _target: gemrb.world.ActorId, _slot: i32) -> bool needs { std.Log, gemrb.res.Resources } { false }
+pub fn remove_equipping(mut world: gemrb.world.World, target: gemrb.world.ActorId, slot: i32) -> bool needs { std.Log, gemrb.res.Resources } {
+    world.remove_equipping_effects(target, if slot == -1 { .None } else { .Some(slot) })
+}
 
 /// GetEffect: an EFF file at this level. -1 keeps the power of the file, and 0 is 1.
-pub fn load_effect(_world: gemrb.world.World, _name: gemrb.strings.ResRef, _level: i32, _at: gemrb.geom.Point) -> Option<gemrb.world.LiveEffect> needs {
+pub fn load_effect(world: gemrb.world.World, name: gemrb.strings.ResRef, level: i32, at: gemrb.geom.Point) -> Option<gemrb.world.LiveEffect> needs {
     std.Log, gemrb.res.Resources
-} { .None }
+} { world.effect_from_file(name, level, at) }
 
 /// ApplyEffectCopy: the effect with another opcode, without its chance, levels and saving throws. An unknown name does nothing.
 pub fn apply_copy(
-    mut _world: gemrb.world.World, _fx: gemrb.world.LiveEffect, _name: str, _owner: Option<gemrb.world.ScriptableRef>, _target: gemrb.world.ActorId,
-    _parameter1: u32, _parameter2: u32,
+    mut world: gemrb.world.World, fx: gemrb.world.LiveEffect, name: str, owner: Option<gemrb.world.ScriptableRef>, target: gemrb.world.ActorId,
+    parameter1: u32, parameter2: u32,
 ) needs {
     std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.Scripts, gemrb.world.GuiRules, gemrb.world.Creatures
-} {}
+} {
+    let .Some(opcode) = world.rules.opcode(name) else {
+        gemrb.log.error("Actor", "Failed to create effect copy for $name")
+        return
+    }
+    let copy = gemrb.world.copy_with(fx, opcode, parameter1, parameter2)
+    copy.effect.probability_min = 0
+    copy.effect.probability_max = 100
+    copy.effect.min_level = 0
+    copy.effect.max_level = 0
+    copy.effect.save_type = 0
+    copy.effect.resistance = CANNOT_RESIST
+    let _ = apply_queue(mut world, gemrb.world.EffectList { effects: [copy] }, target, owner, NOWHERE)
+}
