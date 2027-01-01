@@ -5,6 +5,8 @@
 **Phases** (since 2027-01-01, see [03-phases.md](03-phases.md#what-moved-out-of-phase-1)): the stages 1 to 4 and 7 are phase 1, and
 WS-13 starts after stage 7. Stage 5 (`IWDOpcodes`) is phase 3 and stage 6 (`PSTOpcodes`) phase 4, as no `effects.ids` of BG1 or BG2
 names one of their opcodes. Until stage 6 the arm `not_ported` and its `shortcut:` stay.
+The stages 5 to 7 port nothing that only the enhanced editions reach, and test with the original games only
+([rule](03-phases.md#the-enhanced-editions-are-not-ported)). Stage 4 may finish as it is planned.
 
 ## Scope
 

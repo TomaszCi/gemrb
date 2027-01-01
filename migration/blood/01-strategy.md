@@ -6,8 +6,8 @@
   Python GUI scripts on the Blood engine are a temporary stage on the way there.
 - `ui` (Blood's native GPU UI package) was to replace SDL for windows, rendering,
   input and GUI. WS-09 uses SDL2 instead, see [below](#deviation-sdl2-instead-of-ui).
-- The order of delivery is the six phases of [03-phases.md](03-phases.md): first demo and the original BG1 and BG2, then
-  IWD, PST, IWD2, and last BGEE and BG2EE.
+- The order of delivery is the five phases of [03-phases.md](03-phases.md): first demo, BG1 and BG2, then
+  IWD, PST and IWD2.
 - Same game data, same save files, same behavior as the C++ engine, measured by
   the existing tests plus differential tests.
 
@@ -16,13 +16,15 @@
 - New features or gameplay changes.
 - Platforms Blood cannot target: Vita, Amiga, SDL 1.2 builds. Android is open
   (see [WS-17](ws-17-platforms-release.md)).
-- IWD EE and PST EE beyond what the shared code gives them. BGEE and BG2EE are [phase 6](03-phases.md#the-enhanced-editions),
-  as far as the C++ engine supports them. WS-08 leaves out the movies of all enhanced editions (VLC).
+- The enhanced editions: BGEE, BG2EE, IWD EE and PST EE. The user decided on 2027-01-01 that they are not ported.
+  Code that only they reach is left out from then on, and what is ported already is removed in
+  [WS-17](ws-17-platforms-release.md#removal-of-the-code-of-the-enhanced-editions): see
+  [03-phases.md](03-phases.md#the-enhanced-editions-are-not-ported).
 - Visual redesign of the original game GUI (see UI kit mapping below).
 
 ## Three phases
 
-The phases A to C say which code is ported together. They are not the phases 1 to 6 of
+The phases A to C say which code is ported together. They are not the phases 1 to 5 of
 [03-phases.md](03-phases.md), which say which game runs when: phase 1 there ends inside of phase C, with 15a.
 
 ### No bridge between C++ and Blood
@@ -89,8 +91,7 @@ The user decided this order on 2026-12-29 (see [WS-15](ws-15-gui-scripts.md)):
 3. Only then the GUI scripts are ported to Blood modules per game, and CPython is removed.
 
 Since 2027-01-01 this is done for demo, BG1 and BG2 first (phases 1 and 2), and then once for each of IWD, PST
-and IWD2 (phases 3 to 5). BGEE and BG2EE use the scripts of `bg2` and are checked last (phase 6). CPython is removed
-at the end of phase 6.
+and IWD2 (phases 3 to 5). CPython is removed when the last game has switched, at the end of phase 5.
 
 Then CMake, the C++ tree, the plugin system and Python are removed.
 
@@ -120,7 +121,7 @@ The user approved SDL2 for WS-09 on 2026-12-27. **The use of `ui` stays open** a
 `Host` is a small service, so a layer for `ui` can replace SDL2 later.
 
 On 2027-01-01 the user decided that "migrate the UI" in the [phases](03-phases.md) is the port of the GUI scripts
-(WS-15b), and that a move to `ui` as a whole is "to be determined by further testing". So SDL2 is the plan for all six
+(WS-15b), and that a move to `ui` as a whole is "to be determined by further testing". So SDL2 is the plan for all five
 phases, and no phase or estimate has `ui` in it.
 
 State of `ui` 0.0.23 on Linux:

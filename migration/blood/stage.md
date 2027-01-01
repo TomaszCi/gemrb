@@ -42,6 +42,9 @@ it is a defect or meant: port it as it is and note it as an open point for the u
 The C++ engine is not changed (decided by the user on 2026-12-31): where a trace reaches such a fix, the test undoes the difference. Details are in `migration/blood/02-test-parity.md`, "Known differences". Every role reports
 what it found of both kinds, and the last message lists them.
 
+Code that only the enhanced editions reach is not ported, and new vectors use the original games only: the rule is in
+`migration/blood/03-phases.md`, "The enhanced editions are not ported".
+
 ## Roles
 
 You are the orchestrator. One agent that writes or runs commands at a time. Agents that only read may run beside it:

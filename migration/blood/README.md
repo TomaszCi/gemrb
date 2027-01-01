@@ -6,17 +6,17 @@ for windowing, rendering and input. This deviates from the first plan, which use
 Blood's `ui` package, and [the user approved it](01-strategy.md#deviation-sdl2-instead-of-ui).
 The use of `ui` stays open until it is tested further.
 
-The work has six phases, in the order that the user set on 2027-01-01 (see [03-phases.md](03-phases.md),
+The work has five phases, in the order that the user set on 2027-01-01 (see [03-phases.md](03-phases.md),
 with the estimates):
 
-1. demo and the original BG1 and BG2 run on the Blood engine with the existing Python GUI scripts, unchanged.
+1. demo, BG1 and BG2 run on the Blood engine with the existing Python GUI scripts, unchanged.
 2. The GUI scripts of these games are ported to Blood ([WS-15b](ws-15-gui-scripts.md)).
 3. IWD and HoW.
 4. PST.
 5. IWD2.
-6. BGEE and BG2EE, which the user put at the very end.
 
-The phases 3 to 6 each need the files of their game from the user.
+The phases 3 to 5 each need the files of their game from the user. The enhanced editions (BGEE, BG2EE, IWD EE, PST EE)
+are out of scope: see [03-phases.md](03-phases.md#the-enhanced-editions-are-not-ported).
 
 Toolchain observed on the dev machine: Blood **v0.0.23** (`~/.blood`). Blood is
 pre-alpha with no backward compatibility before 1.0, so the toolchain is pinned
@@ -33,7 +33,7 @@ upstream changes are taken.
 | [00-architecture.md](00-architecture.md) | Current GemRB architecture and main concepts |
 | [01-strategy.md](01-strategy.md) | Migration strategy, no C++/Blood bridge, UI kit mapping, risks |
 | [02-test-parity.md](02-test-parity.md) | Existing tests and how they gate each workstream |
-| [03-phases.md](03-phases.md) | The six phases, their exit checks, what the user has to supply, and the estimates |
+| [03-phases.md](03-phases.md) | The five phases, their exit checks, what the user has to supply, and the estimates |
 | [stage.md](stage.md) | How an agent runs one stage of a workstream, and the prompt that starts it |
 | `ws-NN-*.md` | One file per workstream: scope, inputs, deliverables, acceptance tests |
 
@@ -73,12 +73,11 @@ upstream changes are taken.
 | [15b](ws-15-gui-scripts.md#15b-port-of-the-scripts-to-blood) | Port the shared GUIScripts and those of demo, BG1 and BG2 to Blood | 15a and the user's approval | 10, phase 2 |
 | 12, 15a, 15b | IWD and HoW: `IWDOpcodes` (WS-12 stage 5), then the scripts of `iwd` with Python and in Blood | phase 2, the game files | 11, phase 3 |
 | 12, 15a, 15b | PST: `PSTOpcodes` (WS-12 stage 6), then the scripts of `pst` with Python and in Blood | phase 3, the game files | 12, phase 4 |
-| 15a, 15b | IWD2: the scripts of `iwd2` with Python and in Blood | phase 4, the game files | 13, phase 5 |
-| – | BGEE and BG2EE: tests and fixes on their files, with the scripts of `bg2`. Then Python is removed | phase 5, the game files | 14, phase 6 |
-| [17](ws-17-platforms-release.md) | Platforms, packaging, tools, C++ removal | all | 15, after phase 6, a proposal |
+| 15a, 15b | IWD2: the scripts of `iwd2` with Python and in Blood, then Python is removed | phase 4, the game files | 13, phase 5 |
+| [17](ws-17-platforms-release.md) | Platforms, packaging, tools, C++ removal | all | 14, after phase 5, a proposal |
 
 WS-16 needs WS-12 through WS-13. WS-10 and WS-14 depend on nothing after WS-11, so either can move
-forward in the order, for example when a decision of the other one is open. The phases 3 to 6 keep their
+forward in the order, for example when a decision of the other one is open. The phases 3 to 5 keep their
 order also if the files of a game are missing: see [03-phases.md](03-phases.md#what-the-user-has-to-supply).
 
 ## Dependency graph
@@ -128,9 +127,8 @@ graph TD
   WS12 -.->|stage 5| P3
   P3 --> P4[phase 4: PST]
   WS12 -.->|stage 6| P4
-  P4 --> P5[phase 5: IWD2]
-  P5 --> P6[phase 6: BGEE, BG2EE, Python removed]
-  P6 --> WS17[17 platforms/release]
+  P4 --> P5[phase 5: IWD2, Python removed]
+  P5 --> WS17[17 platforms/release]
   WS16 --> WS17
   WS08 --> WS17
 ```
@@ -139,7 +137,7 @@ The dotted line from the spike is an order, not a need of code: the result of th
 The dotted lines from WS-12 are its stages 5 and 6, which wait for the phase of their game. WS-13 needs only the stages 1 to 4 and 7.
 The upgrade to Blood 0.0.30 is not in the graph: it runs between WS-12 (stage 7) and WS-13.
 
-Critical path: 11 → 15s → 12 (stages 1 to 4, 7) → 13 → 16 → 15a → 15b → phase 3 → phase 4 → phase 5 → phase 6 → 17. WS-14 and WS-10 must be merged before WS-16.
+Critical path: 11 → 15s → 12 (stages 1 to 4, 7) → 13 → 16 → 15a → 15b → phase 3 → phase 4 → phase 5 → 17. WS-14 and WS-10 must be merged before WS-16.
 
 ## Order of work on one machine
 
@@ -165,7 +163,8 @@ The limits of the container and the open tasks for the box are in
 | demo | in the repository (`demo/`) | all automated tests. It has no spell, store, effect or projectile file |
 | BG1 (original) | on the machine, mounted at `/game` by the recipe `blood-dev-box-game` | to be used, see below |
 | BG2 (original) | on the machine, not mounted | to be used, see below. Phase 1 needs it mounted from stage 7 of WS-12 on |
-| IWD, HoW, IWD2, PST, the enhanced editions | none | nothing |
+| IWD, HoW, IWD2, PST | none | nothing |
+| BGEE, BG2EE, IWD EE, PST EE | none | nothing. They are out of scope |
 
 - **BG1 and BG2:** from WS-12 on, each workstream adds tests with the tag `game` that run both engines
   on the files of an installed game: every file of the formats it reads, and at least one trace of a
@@ -174,7 +173,7 @@ The limits of the container and the open tasks for the box are in
 - **Games without files** are ported from the C++ code and tested with the tables of
   `gemrb/unhardcoded` and with fixtures. Their state is called "ported, not verified with game data" in
   every report, and they have no play-through until somebody supplies the files. No workstream may
-  claim more for them. The user supplies the files for the phases 3 to 6, each by the start of its phase
+  claim more for them. The user supplies the files for the phases 3 to 5, each by the start of its phase
   ([03-phases.md](03-phases.md#what-the-user-has-to-supply)).
 
 ## Branch workflow
