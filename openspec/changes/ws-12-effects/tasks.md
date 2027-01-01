@@ -22,7 +22,7 @@ Stages 1 to 3 are split. The planner of each later stage adds its slices to `des
 - [x] 2.1.11 Stage 1 review, round 2: the corrections of round 1, with at most 15 wrong versions
 - [x] 2.1.12 Stage 1 gate: `vectors_e2e.py`, then `blood/check.sh full`
 - [x] 2.1.13 Stage 1 commit, with `next-stage.md` for stage 2
-- [ ] 2.1.14 What the second review of stage 1 left: the section "Left from the second review of stage 1" in `migration/blood/ws-12-effects.md`. Findings 6, 7, `u15` and `s5` go with 2.2.1 and 2.2.2, finding 1 with 2.2.3 and 2.2.4, finding 8 and the undo of D1152 with stage 3
+- [x] 2.1.14 What the second review of stage 1 left: the section "Left from the second review of stage 1" in `migration/blood/ws-12-effects.md`. Findings 6, 7, `u15` and `s5` go with 2.2.1 and 2.2.2, finding 1 with 2.2.3 and 2.2.4, finding 8 and the undo of D1152 with stage 3
 - [x] 2.2.1a Stage 2, slice 1 stats, the new timing, vectors and tests: `WorldVectorsOpcodes.h` with its common line form, the section `a stun that begins with a delay in ...`, T748 and T749
 - [x] 2.2.1b The new timing, implementation: `is_over` in `queue.blood` and `effects.blood`, the handler of State:Stun
 - [x] 2.2.1c Stage 2, slice 1 stats, the others, vectors and tests: T750 to T754, T772 and T773, with D1021, D1022, D1029, D1031, D1034, D1039 and D1042
@@ -47,7 +47,7 @@ Stages 1 to 3 are split. The planner of each later stage adds its slices to `des
 - [x] 2.3.6 Stage 3, slice 3 bodies, implementation: `fx/{bodies,things,basics}.blood`, the cache of a polymorph, and the trigger of a death out of `death.blood`
 - [x] 2.3.7 Stage 3, slice 4 places, vectors and tests: first T801 (finding 8 of 2.1.14), then T789 to T793 with D1046, D1053, D1065, D1068, D1069 and D1165
 - [x] 2.3.8 Stage 3, slice 4 places, implementation: the place of the target in `queue.blood`, `fx/{movement,pictures}.blood`, lists from 2DA files
-- [ ] 2.3.9 Stage 3, slice 5 spells, vectors and tests: first T800 for D989, D991 and D994, then T794 to T798 and T802 with D1061, D1067 and D1068, and the undo of D1152 (the last finding of 2.1.14)
+- [x] 2.3.9 Stage 3, slice 5 spells, vectors and tests: first T800 for D989, D991 and D994, then T794 to T798 and T802 with D1061, D1067 and D1068, and the undo of D1152 (the last finding of 2.1.14)
 - [ ] 2.3.10 Stage 3, slice 5 spells, implementation: `fx/{spells,familiars,summons}.blood`, and the spells that an effect teaches in `actor_loader.blood`
 - [ ] 2.3.11 Stage 3 documents: `blood/AGENTS.md`, `migration/blood/ws-12-effects.md` with what stages 1 and 2 left, and row 28 there
 - [ ] 2.3.12 Stage 3 review, round 1, with wrong versions for each handler in the table "The handlers that refresh" of `design.md`

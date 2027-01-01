@@ -505,7 +505,7 @@ The opcodes 0x71 to 0xe6 that cast, teach or take a spell, or bring monsters and
 - **WHEN** a Blood test finds a familiar, refreshes it, upgrades it and lets it die
 - **THEN** the familiar, its effects and the harm to the first member are those of C++
 - **AND** the game knows whose familiar it is (D1067)
-- **AND** an owner that is no person and a missing area end nothing (D1068)
+- **AND** an owner that is no person ends nothing (D1068), and without an area there is no familiar, as in C++
 
 ### Requirement: R351 What earlier stages left to the opcodes from 0x71 on
 What the reviews of earlier stages left without a test SHALL have one.

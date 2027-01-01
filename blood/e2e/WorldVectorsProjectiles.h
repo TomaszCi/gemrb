@@ -398,6 +398,21 @@ static Scriptable* ObjectNamed(const Fight& fight, const std::string& name)
 	return CasterOf(fight, name);
 }
 
+// What the projectiles of an area have besides the line of a fight, see CastText
+static std::string FlyingText(Map* map)
+{
+	std::string text;
+	for (const auto& pro : map->*Get(ProjectilesOf())) {
+		text += fmt::format("; {} from {} to {} speed {} level {}", pro->GetType(), Str(pro->GetPos()), Str(pro->GetDestination()), pro->Speed, (*pro).*Get(FlightLevel()));
+		const EffectQueue& queue = pro->GetEffects();
+		auto iter = queue.GetFirstEffect();
+		while (const Effect* fx = queue.GetNextEffect(iter)) {
+			text += fmt::format(" {}:{}d{} save {:x}+{}{} target {} slot {}", fx->Opcode, fx->DiceThrown, fx->DiceSides, fx->SavingThrowType, int32_t(fx->SavingThrowBonus), fx->IsSaveForHalfDamage ? " half" : "", int(fx->Target), int32_t(fx->InventorySlot));
+		}
+	}
+	return text;
+}
+
 // The spell and its ability, the target and the place, the ticks of the aura and the changes of a wild surge. Then who has a last trigger or was the target of a spell, and what he says above his head, the favourite spell, and what the projectiles have besides the line:
 // number, place, goal, speed, level, and for each effect its opcode, dice, saving throw with its bonus, "half" if it halves, target and slot
 static std::string CastText(const Fight& fight, const Scriptable* caster)
@@ -416,15 +431,7 @@ static std::string CastText(const Fight& fight, const Scriptable* caster)
 		if (!other->overHead.GetText().empty()) text += fmt::format(" {} says {}", one.first, Shown(other->overHead.GetText()));
 	}
 	if (who && who->PCStats) text += fmt::format(" favourite {}*{}", Text(who->PCStats->FavouriteSpells[0].first), who->PCStats->FavouriteSpells[0].second);
-	for (const auto& pro : fight.map->*Get(ProjectilesOf())) {
-		text += fmt::format("; {} from {} to {} speed {} level {}", pro->GetType(), Str(pro->GetPos()), Str(pro->GetDestination()), pro->Speed, (*pro).*Get(FlightLevel()));
-		const EffectQueue& queue = pro->GetEffects();
-		auto iter = queue.GetFirstEffect();
-		while (const Effect* fx = queue.GetNextEffect(iter)) {
-			text += fmt::format(" {}:{}d{} save {:x}+{}{} target {} slot {}", fx->Opcode, fx->DiceThrown, fx->DiceSides, fx->SavingThrowType, int32_t(fx->SavingThrowBonus), fx->IsSaveForHalfDamage ? " half" : "", int(fx->Target), int32_t(fx->InventorySlot));
-		}
-	}
-	return text;
+	return text + FlyingText(fight.map);
 }
 
 // False if this is none of these steps

@@ -102,8 +102,8 @@ Stage 1, found by reading all of `Effect.*`, `EffectQueue.*`, `EffectMgr.h` and 
 | D1064 | a sanctuary writes over the overlays of other effects, as they share the stat, and its cure takes them all away (5008, 5114) | it sets and takes only its own | yes |
 | D1065 | whoever finds an illusion asks for the levels 0 to 8 one after the other, so the text of the school comes up to nine times, and effects of the power 9 stay (4910 to 4914, `EffectQueue.cpp:1658`) | one question for all levels | yes |
 | D1066 | a level drain lowers skills below 0, where a test without a sign takes them for very high ones, and with no hit points left its limit wraps (6214 to 6217, 6232 to 6235) | a skill falls to 0 at most, as the comment says | yes |
-| D1067 | the owner of a familiar is never noted, as its marker is cast by the familiar itself (5795 to 5798) | its summoner | read |
-| D1068 | a missing owner, area, target or first member ends the program (4002 to 4005, 4036, 4047, 4064, 4750, 4773 to 4779, 4807, 5641 to 5650, 6031, 6044) | nothing happens | read |
+| D1067 | the owner of a familiar is never noted, as its marker is cast by the familiar itself (5795 to 5798) | its summoner | yes |
+| D1068 | a missing owner, area, target or first member ends the program (4002 to 4005, 4036, 4047, 4064, 4750, 4773 to 4779, 4807, 5647 to 5649, 6031, 6044) | nothing happens | read |
 | D1069 | an unknown kind of a dimension door moves the target to the free place nearest to the corner of the area (4029 to 4056) | nobody moves | yes |
 | D1162 | a PowerWordStun that looks at the stat 1 or 2 hands this number on as the kind of the stun, which then rolls its own end (6022) | the rolled end counts, as for the sleep | yes |
 | D1163 | a button from 16 on turns off all buttons, as the stat is cut to 65535, and from 32 on the shift is undefined (4683, 4685) | such a button does nothing | yes |

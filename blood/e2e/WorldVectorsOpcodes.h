@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-// The vectors for the handlers of the opcodes up to 0x70 (T748 to T793, T801). WorldVectors.h includes this file behind WorldVectorsEffects.h.
+// The vectors for the handlers of the opcodes up to 0x70 (T748 to T798, T801, T802). WorldVectors.h includes this file behind WorldVectorsEffects.h.
 //
 // The common form of a line is what OpcodeFacts writes: "draws number", the list of effects (OpcodeEffects), what is not as before the case (Changed), events.
 // Changed on one person: "stat=base/modified" for each stat of which one of the two differs, then only if they differ
@@ -3325,6 +3325,374 @@ static void SoundOpcodes(VectorFile& file, const std::string& game)
 	}
 }
 
+// ---- stage 3, slice 5: spells (T794 to T798, T802) ----
+
+// The files of gemrb/tests/resources/effects/spells, and those of "folders"
+static Files SpellFiles(const std::vector<std::string>& folders)
+{
+	Files files;
+	std::vector<std::string> all { "gemrb/tests/resources/effects/spells" };
+	all.insert(all.end(), folders.begin(), folders.end());
+	for (const auto& folder : all) {
+		for (const char* end : { ".2da", ".cre", ".spl", ".pro", ".bam", ".ids" }) {
+			for (const auto& path : FilesIn(folder, end)) files.emplace(path.substr(path.rfind('/') + 1), ReadAll(RepoPath(path)));
+		}
+	}
+	return files;
+}
+
+// "; is" spell and ability of the cast that runs, its target and place, whether he acts at once, his actions as in Orders with their names, his triggers, and the projectiles as in CastText with their targets
+static std::string CasterMore(const Scriptable* owner)
+{
+	std::string names;
+	for (const auto& action : owner->GetActionQueue()) names += " " + Text(action->string0Parameter);
+	return fmt::format("; is {}/{} to {} at {} now {} orders {}{} triggers {}{}", Text(owner->SpellResRef), owner->SpellHeader, Id(ScriptID(owner->objects.LastSpellTarget)), Str(owner->objects.LastTargetPos), owner->GetInternalFlag() & IF_FORCEUPDATE ? 1 : 0,
+			   Orders(owner), names, Triggers(owner), FlyingText(core->GetGame()->GetCurrentArea()));
+}
+
+// A door at 760,900, which opens from 770,905 and 850,910, a chest at 550,800 and a trap at 500,1000, all of the area, and somebody neutral.
+// Inputs 7741, 400 times, each with the seed 7741 + number: a place as the goal 0..2 (0 is), kind 0..2, spell 0..3 (SPWI301, SPWI302, SPPR301, one without a file), first parameter 0..20, level of the caster 0..20, owner 0..4 (0 and 1 the enemy, a mage, 2 the
+// member, 3 the enemy, who is dead, 4 a door), a target 0..2 (0 has none, if a place is no goal), where 0..5 (at the door, the chest, the trap, in front of the door, nowhere, where the target is), the neutral one stands there 0..3 (0 does), the trap is known 0..1, a spell of the owner
+// runs 0..1 (SPWI302 at the neutral one, level 12), WaitingTime. Without a target and without an object at the place the kind is 0, as the others use a null pointer (D1068).
+// The lines of StepsAt with laterTicks: OpcodeFacts of the target, or of the neutral one without it, and CasterMore. Then "number ends CasterMore" and events for the spell of the owner.
+static void CastOpcodes(VectorFile& file, const std::string& game)
+{
+	const OpcodePeople people = LaterWorld(game, false, SpellFiles({ "gemrb/tests/resources/projectiles/casting", "gemrb/tests/resources/projectiles" }));
+	Map* map = people.who->GetCurrentArea();
+	Scriptable* const owners[] = { people.other, people.other, people.who, people.other, map->TMap->GetDoor(size_t(0)) };
+	const std::vector<const char*> names { "SPWI301", "SPWI302", "SPPR301", "NOFILE" };
+	PlacedDoor(map, "NEAR", 760)->toOpen[0] = Point(770, 905);
+	map->AddContainer("chest", 2, Box(530, 780, 40, 40))->SetPos(Point(550, 800));
+	const auto trap = map->TMap->AddInfoPoint(ieVariable("trap"), 0, Box(480, 980, 40, 40));
+	trap->SetMap(map);
+	trap->SetPos(Point(500, 1000));
+	trap->Trapped = true;
+	trap->Flags = TRAP_DETECTABLE;
+	trap->SetScript(ResRef("AR0100"), 0);
+	const Point spots[] = { Point(770, 905), Point(550, 800), Point(500, 1000), Point(850, 910), Point(900, 1000), Point(700, 900) };
+	for (Actor* one : { people.who, people.other, people.neutral }) Emptied(one);
+	Events();
+	Section s(file, "opcodes that cast in " + game);
+	Inputs in { 7741 };
+	for (int n = 0; n < 400; ++n) {
+		const bool isAtPlace = in.pick(0, 2) == 0;
+		int kind = in.pick(0, 2);
+		const char* name = names[in.pick(0, 3)];
+		const int first = in.pick(0, 20);
+		const int level = in.pick(0, 20);
+		const int by = in.pick(0, 4);
+		const bool hasTarget = in.pick(0, 2) != 0 || isAtPlace;
+		const int where = in.pick(0, 5);
+		const bool stands = in.pick(0, 3) == 0;
+		const bool isKnown = in.pick(0, 1) != 0;
+		const bool runs = in.pick(0, 1) != 0;
+		const WaitingTime time(in);
+		if (!hasTarget && (where > 3 || (where == 2 && !isKnown))) kind = 0;
+		Scriptable* owner = owners[by];
+		people.neutral->SetPosition(stands ? spots[where] : Point(600, 940), false);
+		trap->TrapDetected = isKnown ? 1 : 0;
+		for (Actor* one : { people.who, people.other }) Put(one, { { IE_HITPOINTS, 40 }, { IE_STATE_ID, by == 3 && one == people.other ? STATE_DEAD : 0 } });
+		owner->SetSpellResRef(ResRef(runs ? "SPWI302" : ""));
+		owner->SpellHeader = runs ? 0 : -1;
+		owner->objects.LastSpellTarget = runs ? people.neutral->GetGlobalID() : 0;
+		owner->objects.LastTargetPos = runs ? people.neutral->Pos : Point(-1, -1);
+		owner->SetInternalFlag(IF_FORCEUPDATE, BitOp::NAND);
+		Actor* who = NewTarget(map, 7741 + n, {});
+		for (Scriptable* one : std::vector<Scriptable*> { people.who, people.other, people.neutral, owner }) (one->*Get(TriggersOf())).clear();
+		const SavedPerson before(hasTarget ? who : people.neutral);
+		auto fx = OpcodeEffect(OpcodeNumber(isAtPlace ? "Spell:CastPoint" : "Spell:Cast"), first, kind, time.timing, time.duration);
+		fx->Resource = ResRef(name);
+		fx->CasterLevel = level;
+		fx->Pos = spots[where];
+		EffectQueue queue;
+		queue.SetOwner(owner);
+		const std::string result = ResultName(queue.AddEffect(std::move(fx), owner, hasTarget ? who : nullptr, spots[where]));
+		StepsAt(s, n, result, before.who, laterTicks, [&] { return OpcodeFacts(before) + CasterMore(owner); });
+		if (runs) {
+			(map->*Get(ProjectilesOf())).clear();
+			owner->CastSpellEnd(12, false);
+			const std::string more = CasterMore(owner);
+			s.Line("{} ends{}{}", n, more, Events());
+		}
+		(map->*Get(ProjectilesOf())).clear();
+		owner->ClearActions();
+		for (Actor* one : { people.who, people.other, people.neutral }) Emptied(one);
+		Gone(map, who);
+	}
+}
+
+// Puts a spell into the book as it is in the file, with nine slots for its level, and memorizes it so many times
+static void PutInBook(Actor* who, const char* name, int pieces, bool isOneUsed)
+{
+	const Spell* spell = gamedata->GetSpell(ResRef(name));
+	const auto page = MakeHolder<CREKnownSpell>();
+	page->SpellResRef = ResRef(name);
+	page->Level = spell->SpellLevel - 1;
+	page->Type = spell->SpellType == IE_SPL_PRIEST ? IE_SPELL_TYPE_PRIEST : spell->SpellType == IE_SPL_INNATE ? IE_SPELL_TYPE_INNATE : IE_SPELL_TYPE_WIZARD;
+	(who->spellbook.*Get(AddKnown()))(page, 0);
+	who->spellbook.SetMemorizableSpellsCount(9, page->Type, page->Level, false);
+	for (int i = 0; i < pieces; ++i) who->spellbook.MemorizeSpell(page, true);
+	if (isOneUsed) who->spellbook.HaveSpell(ResRef(name), HS_DEPLETE);
+}
+
+// Inputs 7742, 500 times, each with the seed 7742 + number: opcode 0..5 (0 to 2 Spell:Learn, 3 Spell:Add, else Spell:Remove), spell 0..7 of "names" (the last one has no file), known 0..2 (0 is not), 0..3 pieces of it, one of them is used 0..1, LPLAIN is known
+// and memorized too, the flags 0..31 (the first parameter for Spell:Learn, the second one for Spell:Add), kind 0..3 and number 0..4 of what goes, difficulty 0..5, intelligence 3..25, the specialist for the school 1 0..3 (0 is, not in IWD2), a member 0..1,
+// WaitingTime. The lines of StepsAt with laterTicks: OpcodeFacts, BookOfActor and the experience of the first member.
+static void KnownSpellOpcodes(VectorFile& file, const std::string& game)
+{
+	const bool isIwd2 = game == "iwd2";
+	const OpcodePeople people = LaterWorld(game, false, SpellFiles({ "gemrb/tests/resources/state/learning" }));
+	Map* map = people.who->GetCurrentArea();
+	const std::vector<const char*> names { "LABJURE", "LCONJURE", "LINNATE", "LPRAY", "LSONG", "LABJURE", "LHIGH", "NOFILE" };
+	Section s(file, "opcodes of known spells in " + game);
+	Inputs in { 7742 };
+	for (int n = 0; n < 500; ++n) {
+		const int which = in.pick(0, 5);
+		const int spell = in.pick(0, 7);
+		const bool isKnown = in.pick(0, 2) != 0;
+		const int pieces = in.pick(0, 3);
+		const bool isUsed = in.pick(0, 1) != 0;
+		const int flags = in.pick(0, 31);
+		const int kind = in.pick(0, 3);
+		const int number = in.pick(0, 4);
+		const int difficulty = in.pick(0, 5);
+		const int intelligence = in.pick(3, 25);
+		const bool isSpecialist = in.pick(0, 3) == 0;
+		const bool joins = in.pick(0, 1) != 0;
+		const WaitingTime time(in);
+		Put(people.who, { { IE_XP, 1000 } });
+		StatValues stats { { IE_CLASS, isIwd2 ? 11 : 1 }, { IE_LEVEL, 5 }, { IE_INT, intelligence }, { IE_LUCK, 0 }, { IE_KIT, isSpecialist && !isIwd2 ? 0x40 : 0 } };
+		if (isIwd2) stats.insert(stats.end(), { { IE_LEVELMAGE, 5 }, { IE_LEVELCLERIC, 3 }, { IE_LEVELFIGHTER, 0 }, { IE_CLASSLEVELSUM, 8 } });
+		Actor* who = NewTarget(map, 7742 + n, stats, joins);
+		core->GetDictionary().Set("Difficulty Level", difficulty);
+		PutInBook(who, "LPLAIN", 1, false);
+		// the songs have no page of their own here
+		// the class has LCONJURE and LHIGH in another level than their files, where IWD2 learns them again (D908)
+		const bool isTwice = isIwd2 && which < 4 && (spell == 1 || spell == 6);
+		if (isKnown && spell != 4 && spell != 7 && !isTwice) PutInBook(who, names[spell], pieces, isUsed);
+		Events();
+		Seed(7742 + n);
+		const SavedPerson before(who);
+		auto fx = OpcodeEffect(OpcodeNumber(which < 3 ? "Spell:Learn" : which == 3 ? "Spell:Add" : "Spell:Remove"), which < 3 ? flags : number, which < 3 ? 0 : which == 3 ? flags : kind, time.timing, time.duration);
+		fx->Resource = ResRef(names[spell]);
+		const std::string result = AddedBy(people.other, who, std::move(fx));
+		StepsAt(s, n, result, who, laterTicks, [&] { return fmt::format("{}; book {} member {}", OpcodeFacts(before), BookOfActor(who), StatOf(people.who, IE_XP)); });
+		Gone(map, who);
+	}
+}
+
+// The creatures ETEACH and ETEACH2 with effects that teach LABJURE and LPLAIN and add LINNATE, a book of their own with LCONJURE and LHIGH, and a sword in the second slot for weapons. The first one has the slot -1 in use, so that its loading takes the sword and refreshes it, the second one the sword.
+// "name loaded book; list", and the same after a refresh in the area
+static void TaughtCreatures(VectorFile& file, const std::string& game)
+{
+	const OpcodePeople people = LaterWorld(game, false, SpellFiles({ "gemrb/tests/resources/state/learning" }));
+	Map* map = people.who->GetCurrentArea();
+	Section s(file, "creatures that their effects teach in " + game, Section::ALL);
+	for (const char* name : { "ETEACH", "ETEACH2" }) {
+		Seed(1);
+		Actor* who = gamedata->GetCreature(ResRef(name));
+		if (!who) Fail(__LINE__);
+		s.Line("{} loaded {}; {}", name, BookOfActor(who), OpcodeEffects(who->fxqueue));
+		map->AddActor(who, true);
+		who->SetPosition(Point(700, 900), false);
+		who->RefreshEffects();
+		s.Line("{} refreshed {}; {}", name, BookOfActor(who), OpcodeEffects(who->fxqueue));
+		Gone(map, who);
+	}
+}
+
+// Inputs 7743, 300 times, each with the seed 7743 + number: opcode 0..3 (0 and 1 CastFromList, 2 Identify, 3 Variable:StoreLocalVariable), list 0..4 of "lists" (a list with a star, a missing and a double one, one with one spell, an empty one, one without a file,
+// none), second parameter 0..1, first parameter -5..5, name 0..2 of the variable (one with the length of two resources, one with the length of all three, one that is there already), a member 0..1, he knows LABJURE and LPLAIN 0..1, WaitingTime.
+// The lines of StepsAt with laterTicks: OpcodeFacts, "list" as in ListText, the values for the action bar, the variables of the target
+static void SpellListOpcodes(VectorFile& file, const std::string& game)
+{
+	const OpcodePeople people = LaterWorld(game, false, SpellFiles({ "gemrb/tests/resources/state/learning" }));
+	Map* map = people.who->GetCurrentArea();
+	const std::vector<const char*> lists { "ESPLLIST", "ESPLONE", "ESPLNONE", "NOFILE", "" };
+	const std::vector<const char*> variables { "SPRITE_IS_DEADX", "AVARIABLENAMEOF24LETTERS", "OLD" };
+	auto& vars = core->GetDictionary();
+	Section s(file, "opcodes of spell lists in " + game);
+	Inputs in { 7743 };
+	for (int n = 0; n < 300; ++n) {
+		const int which = in.pick(0, 3);
+		const char* list = lists[in.pick(0, 4)];
+		const int second = in.pick(0, 1);
+		const int first = in.pick(-5, 5);
+		const char* variable = variables[in.pick(0, 2)];
+		const bool joins = in.pick(0, 1) != 0;
+		const bool hasBook = in.pick(0, 1) != 0;
+		const WaitingTime time(in);
+		Actor* who = NewTarget(map, 7743 + n, { { IE_CLASS, 1 }, { IE_LEVEL, 5 } }, joins);
+		if (hasBook) {
+			PutInBook(who, "LABJURE", 2, false);
+			PutInBook(who, "LPLAIN", 1, false);
+		}
+		who->locals["OLD"] = 7;
+		vars.Set("ActionLevel", 0);
+		vars.Set("Type", 0);
+		Events();
+		Seed(7743 + n);
+		const SavedPerson before(who);
+		auto fx = OpcodeEffect(OpcodeNumber(which < 2 ? "CastFromList" : which == 2 ? "Identify" : "Variable:StoreLocalVariable"), first, second, time.timing, time.duration);
+		if (which == 3) fx->VariableName = ieVariable(variable); else fx->Resource = ResRef(list);
+		const std::string result = AddedBy(people.other, who, std::move(fx));
+		StepsAt(s, n, result, who, laterTicks, [&] { return fmt::format("{}; list{} action {} {}; {}", OpcodeFacts(before), ListText(who->spellbook), vars.Get("ActionLevel", 0), vars.Get("Type", 0), Variables(who->locals)); });
+		Gone(map, who);
+	}
+}
+
+// Inputs 7744, 300 times, each with the seed 7744 + number: kind 0..11, a table with a name 0..3 (from 1 on none, else 0..2 of "tables"), level 0..5 of "levels", an animation 0..1, one for the end 0..1, owner 0..3 (the member, the enemy, a door, nobody), a target
+// 0..3 (0 has none), which is an enemy 0..1, the target without an area 0..5 (0 is), WaitingTime.
+// "number added result OpcodeFacts; triggers of the owner", the newcomers and the animations of the area, and the same in refreshes of the target and the newcomers after laterTicks.
+static void MonsterOpcodes(VectorFile& file, const std::string& game)
+{
+	Files files = SpellFiles({});
+	const Files pictures = CombatFiles("-", "projectiles");
+	files.insert(pictures.begin(), pictures.end());
+	const OpcodePeople people = LaterWorld(game, false, files);
+	Map* map = people.who->GetCurrentArea();
+	Scriptable* const owners[] = { people.who, people.other, map->TMap->GetDoor(size_t(0)), nullptr };
+	const std::vector<const char*> tables { "ESUMMON", "MONSUM02", "NOFILE" };
+	const int levels[] = { 0, 9, 10, 500, 3000, 5000 };
+	Section s(file, "summoned monsters in " + game);
+	Inputs in { 7744 };
+	for (int n = 0; n < 300; ++n) {
+		const int kind = in.pick(0, 11);
+		const bool hasTable = in.pick(0, 3) == 0;
+		const char* table = tables[in.pick(0, 2)];
+		const int level = levels[in.pick(0, 5)];
+		const bool hasPicture = in.pick(0, 1) != 0;
+		const bool hasEnd = in.pick(0, 1) != 0;
+		Scriptable* owner = owners[in.pick(0, 3)];
+		const bool hasTarget = in.pick(0, 3) != 0;
+		const bool isEnemy = in.pick(0, 1) != 0;
+		const bool isAway = in.pick(0, 5) == 0 && hasTarget;
+		const WaitingTime time(in);
+		Actor* who = NewTarget(map, 7744 + n, { { IE_EA, isEnemy ? EA_ENEMY : EA_PC } });
+		if (owner) (owner->*Get(TriggersOf())).clear();
+		const SavedPerson before(who);
+		auto fx = OpcodeEffect(OpcodeNumber("MonsterSummoning"), level, kind, time.timing, time.duration);
+		if (hasTable) fx->Resource = ResRef(table);
+		if (hasPicture) fx->Resource2 = ResRef("SPFIREPI");
+		if (hasEnd) fx->Resource3 = ResRef("SPBOOM");
+		if (isAway) map->RemoveActor(who);
+		const size_t count = map->GetAllActors().size();
+		EffectQueue queue;
+		queue.SetOwner(owner);
+		const std::string result = ResultName(queue.AddEffect(std::move(fx), owner, hasTarget ? who : nullptr, Point(700, 900)));
+		const auto facts = [&] { return fmt::format("{}; triggers {}{}; {}", OpcodeFacts(before), owner ? Triggers(owner) : "-", NewcomersText(map, count), CellsText(map)); };
+		s.Line("{} added {} {}", n, result, facts());
+		for (const int ticks : laterTicks) {
+			core->GetGame()->GameTime = EFFECT_TIME + ticks;
+			const auto actors = map->GetAllActors();
+			who->RefreshEffects();
+			for (size_t i = count; i < actors.size(); ++i) actors[i]->RefreshEffects();
+			s.Line("{} {} {}", n, ticks, facts());
+		}
+		while (map->GetAllActors().size() > count) map->RemoveActor(map->GetAllActors().back());
+		(map->*Get(CellsOf())).clear();
+		if (!isAway) Gone(map, who);
+		Events();
+	}
+}
+
+// Those of the game besides the party leave it and the area
+static void WithoutFamiliars(Map* map, size_t from)
+{
+	Game* game = core->GetGame();
+	while (map->GetAllActors().size() > from) {
+		Actor* one = map->GetAllActors().back();
+		if (game->InStore(one) >= 0) game->DelNPC(game->InStore(one));
+		map->RemoveActor(one);
+	}
+}
+
+// Inputs 7745, 400 times, each with the seed 7745 + number: opcode 0..5 (0 to 2 FindFamiliar, 3 FamiliarBond, else FamiliarMarker), kind 0..2, alignment 0..9 of "alignments" (the last one is none; its number for the kind 1), creature 0..3 of "creatures" for the
+// kind 2, Throne of Bhaal 0..1, familiars are blocked 0..3 (0), the target is the first member 0..2 (from 1 on, only for FindFamiliar), all are protagonists 0..3 (0), he has no area 0..5 (0, only a stranger) until 61 ticks later, owner 0..3 (the first member, the
+// enemy, the target, nobody), an animation 0..2 of "pictures", first parameter 0..12 for the bond and 0..2 for the marker, the target is dead 0..1 for these two, and his name 0..3 of "creatures", what happens to what is new after 60 ticks 0..3 (0 it dies, 1 Throne
+// of Bhaal begins), WaitingTime. The familiars of the game are "named".
+// "number added result OpcodeFacts of the target; of the first member; whether familiars are blocked and how many are in the game", the newcomers and the animations of the area, and the same in refreshes of the target, the first member and the newcomers after
+// laterTicks, until the target leaves. Whose familiar it is the line leaves out (D1067).
+static void FamiliarOpcodes(VectorFile& file, const std::string& game)
+{
+	Files files = SpellFiles({});
+	const Files more = CombatFiles("-", "projectiles");
+	files.insert(more.begin(), more.end());
+	const OpcodePeople people = LaterWorld(game, false, files);
+	Actor* const member = people.who;
+	Map* map = member->GetCurrentArea();
+	Game* const play = core->GetGame();
+	const int alignments[] = { 0x11, 0x12, 0x13, 0x21, 0x22, 0x23, 0x31, 0x32, 0x33, 0 };
+	const std::vector<const char*> creatures { "EFAMA", "EFAMILAR", "NOFILE", "" };
+	const std::vector<const char*> named { "EFAMA", "EFAMILAR", "NOFILE", "EFAMILAR", "EFAMA", "EFAMA", "EFAMILAR", "EFAMA", "EFAMILAR" };
+	const std::vector<const char*> pictures { "", "SPFIREPI", "NOFILE" };
+	for (size_t i = 0; i < named.size(); ++i) play->SetFamiliar(ResRef(named[i]), i);
+	const SavedPerson start(member);
+	Section s(file, "familiars in " + game);
+	Inputs in { 7745 };
+	for (int n = 0; n < 400; ++n) {
+		const int which = in.pick(0, 5);
+		const int kind = in.pick(0, 2);
+		const int alignment = in.pick(0, 9);
+		const char* creature = creatures[in.pick(0, 3)];
+		const bool isLate = in.pick(0, 1) != 0;
+		const bool isBlocked = in.pick(0, 3) == 0;
+		const bool isFirst = in.pick(0, 2) != 0 && which < 3;
+		const bool isTeam = in.pick(0, 3) == 0;
+		const bool isAway = in.pick(0, 5) == 0 && !isFirst;
+		const int by = in.pick(0, 3);
+		const char* picture = pictures[in.pick(0, 2)];
+		const int points = in.pick(0, 12);
+		const int marker = in.pick(0, 2);
+		const bool isDead = in.pick(0, 1) != 0 && which > 2;
+		const int fate = in.pick(0, 3);
+		const WaitingTime time(in);
+		start.Restore();
+		Prepared(member);
+		Put(member, { { IE_ALIGNMENT, alignments[alignment] } });
+		const size_t count = map->GetAllActors().size();
+		Actor* who = isFirst ? member : NewTarget(map, 7745 + n, { { IE_ALIGNMENT, alignments[alignment] }, { IE_STATE_ID, isDead ? STATE_DEAD : 0 } });
+		const size_t from = map->GetAllActors().size();
+		if (!isFirst) who->SetScriptName(ieVariable(creature));
+		play->Expansion = isLate ? GAME_TOB : 0;
+		play->familiarBlock = isBlocked;
+		play->SetProtagonistMode(isTeam ? ProtagonistMode::Team : ProtagonistMode::Yes);
+		Events();
+		Seed(7745 + n);
+		const SavedPerson before(who);
+		const SavedPerson beforeMember(member);
+		if (isAway) map->RemoveActor(who);
+		Scriptable* const owners[] = { member, people.other, who, nullptr };
+		auto fx = OpcodeEffect(OpcodeNumber(which < 3 ? "FindFamiliar" : which == 3 ? "FamiliarBond" : "FamiliarMarker"), which < 3 ? alignment : which == 3 ? points : marker, which < 3 ? kind : 0, time.timing, time.duration);
+		if (which < 3) fx->Resource = ResRef(creature);
+		fx->Resource2 = ResRef(picture);
+		const size_t first = from - (isAway ? 1 : 0);
+		const auto facts = [&] {
+			const std::string own = OpcodeFacts(before);
+			return fmt::format("{}; member {}{}; blocked {} kept {}{}; {}", own, OpcodeEffects(member->fxqueue), Changed(beforeMember), int(play->familiarBlock), play->GetNPCCount(), NewcomersText(map, first), CellsText(map));
+		};
+		const std::string result = AddedBy(owners[by], who, std::move(fx));
+		s.Line("{} added {} {}", n, result, facts());
+		for (const int ticks : laterTicks) {
+			if (who->GetInternalFlag() & IF_CLEANUP) break;
+			play->GameTime = EFFECT_TIME + ticks;
+			const auto actors = map->GetAllActors();
+			if (ticks == 61 && isAway) map->AddActor(who, true);
+			if (ticks == 60 && fate == 1) play->Expansion = GAME_TOB;
+			who->RefreshEffects();
+			if (who != member) member->RefreshEffects();
+			for (size_t i = first; i < actors.size(); ++i) {
+				if (ticks == 60 && fate == 0) actors[i]->BaseStats[IE_STATE_ID] |= STATE_DEAD;
+				actors[i]->RefreshEffects();
+			}
+			s.Line("{} {} {}", n, ticks, facts());
+		}
+		(map->*Get(CellsOf())).clear();
+		WithoutFamiliars(map, count);
+		Events();
+	}
+}
+
 static void OpcodeVectors(VectorFile& file)
 {
 	for (const char* game : { "bg2", "iwd2" }) Guarded(file, fmt::format("opcodes: delayed stuns in {}", game), [&] { DelayedStuns(file, game); });
@@ -3401,6 +3769,14 @@ static void OpcodeVectors(VectorFile& file)
 		{ "locks", { "bg2", "iwd2" }, LockOpcodes },
 		{ "pictures", { "bg2", "how", "pst" }, PictureOpcodes },
 		{ "sounds", { "bg2", "pst" }, SoundOpcodes },
+	});
+	run({
+		{ "casts", { "bg2", "bg2ee", "iwd2" }, CastOpcodes },
+		{ "known spells", { "bg2", "how", "iwd2" }, KnownSpellOpcodes },
+		{ "taught creatures", { "bg2" }, TaughtCreatures },
+		{ "spell lists", { "bg2" }, SpellListOpcodes },
+		{ "monsters", { "bg2", "how" }, MonsterOpcodes },
+		{ "familiars", { "bg2", "bg2ee" }, FamiliarOpcodes },
 	});
 }
 
@@ -4431,6 +4807,24 @@ static void KnownOpcodes(VectorFile& file)
 			AddedBy(people.other, who, std::move(fx));
 			s.Line("{} = {}", kind, Str(who->Pos));
 			Gone(map, who);
+		}
+	});
+	// Three members where all are protagonists, and each one finds a familiar for himself: "member = its owner", blocked
+	const std::string owners = "whose familiar it is (D1067)";
+	Guarded(file, "opcodes: " + owners, [&] {
+		const OpcodePeople people = LaterWorld("bg2", false, SpellFiles({}));
+		Map* map = people.who->GetCurrentArea();
+		Game* const play = core->GetGame();
+		Section s(file, owners, Section::ALL);
+		Actor* const members[] = { people.who, AddMember(map, Point(700, 900)), AddMember(map, Point(700, 1000)) };
+		play->SetProtagonistMode(ProtagonistMode::Team);
+		for (Actor* who : members) {
+			play->familiarBlock = false;
+			play->FamiliarOwner = 0;
+			auto fx = OpcodeEffect(OpcodeNumber("FindFamiliar"), 0, 2, FX_DURATION_INSTANT_PERMANENT, 0);
+			fx->Resource = ResRef("EFAMA");
+			AddedBy(who, who, std::move(fx));
+			s.Line("{} = {} blocked {}", int(who->InParty), play->FamiliarOwner, int(play->familiarBlock));
 		}
 	});
 }

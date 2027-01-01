@@ -3,10 +3,11 @@
 #
 # SPDX-License-Identifier: GPL-2.0-or-later
 
-"""Writes the files next to this script: spells, items and effects for BG2, with few opcodes, and the files in bodies and places.
+"""Writes the files next to this script: spells, items and effects for BG2, with few opcodes, and the files in bodies, places and spells.
 
 blood/e2e/WorldVectorsEffects.h and blood/world/effect_services_tests.blood use them. Those in bodies are for ApplyEffect, in blood/e2e/WorldVectorsOpcodes.h and blood/world/opcode_bodies_tests.blood.
 Those in places are for the opcodes of movement, pictures and texts, in the same header and blood/world/opcode_places_tests.blood.
+Those in spells are for the opcodes of spells, summoned monsters and familiars, in the same header and blood/world/opcode_spells_tests.blood.
 """
 
 import struct
@@ -16,6 +17,7 @@ HERE = Path(__file__).parent
 
 CHARISMA, CONSTITUTION, FATIGUE, MARK, DIMENSION_DOOR, SPELL_HIT = 6, 10, 93, 100, 124, 141
 DAMAGE, STRENGTH, CREATE_MAGIC, REVEAL_AREA, CREATE_INVENTORY, AID = 12, 44, 111, 117, 122, 129
+LEARN, ADD_SPELL = 147, 171
 # kinds of targets
 SELF, PRESET, PARTY = 1, 2, 3
 # timings
@@ -57,9 +59,9 @@ def item(name, model, effects):
     (HERE / name).write_bytes(bytes(head) + b"".join(effects))
 
 
-def table(name, columns, rows):
+def table(name, columns, rows, folder="places"):
     lines = [f"{row} {' '.join(str(value) for value in values)}" for row, values in rows]
-    (HERE / "places" / name).write_text("\n".join(["2DA V1.0", "*", " " + " ".join(columns), *lines]) + "\n")
+    (HERE / folder / name).write_text("\n".join(["2DA V1.0", "*", " " + " ".join(columns), *lines]) + "\n")
 
 
 def places():
@@ -90,6 +92,55 @@ def places():
         )
     # the name that the protection from a text looks for
     (HERE / "places" / "spconfus.bam").write_bytes((HERE.parent / "projectiles" / "pictures" / "loop.bam").read_bytes())
+
+
+def creature(name, script="", worth=0, experience=0, points=2, weapon=None, effects=(), known=()):
+    """The rabbit of the demo with these fields. weapon: the slot in use, with a sword in the second one for weapons. known: (name, level, kind) of each known spell, which is memorized once."""
+    data = bytearray((HERE.parents[3] / "demo" / "override" / "rabbit.cre").read_bytes())
+    struct.pack_into("<II", data, 0x14, worth, experience)
+    struct.pack_into("<HH", data, 0x24, points, points)
+    struct.pack_into("<32s", data, 0x280, script.encode())
+    data[0x33] = 0  # effects of 48 bytes
+    if weapon is not None:
+        slots_at = struct.unpack_from("<I", data, 0x2B8)[0]
+        struct.pack_into("<h", data, slots_at + 20, 0)
+        struct.pack_into("<h", data, slots_at + 76, weapon)
+        struct.pack_into("<II", data, 0x2BC, len(data), 1)
+        data += struct.pack("<8sHHHHI", b"WSWORD", 0, 1, 0, 0, 1)
+    struct.pack_into("<II", data, 0x2C4, len(data), len(effects))
+    data += b"".join(effects)
+    struct.pack_into("<II", data, 0x2A0, len(data), len(known))
+    data += b"".join(struct.pack("<8sHH", spell.encode(), level, kind) for spell, level, kind in known)
+    struct.pack_into("<II", data, 0x2A8, len(data), len(known))
+    data += b"".join(struct.pack("<HHHHII", level, 2, 2, kind, i, 1) for i, (_, level, kind) in enumerate(known))
+    struct.pack_into("<II", data, 0x2B0, len(data), len(known))
+    data += b"".join(struct.pack("<8sI", spell.encode(), 1) for spell, _, _ in known)
+    (HERE / "spells" / name).write_bytes(data)
+
+
+def spells():
+    """Creatures with more and less experience, the tables of the summoned monsters, two kinds of familiars with their later ones, creatures that their effects teach, and lists of spells."""
+    for i, experience in enumerate((0, 10, 1000, 3000)):
+        creature(f"emon{i}.cre", f"EMON{i}", 50, experience)
+    # with one to three columns and rows
+    monsters = [["EMON0"], ["EMON1", "SPFIREPI"], ["EMON2", "*", "SPBOOM"], ["EMON3", "NOFILE", "SPBOOM"], ["NOFILE", "SPFIREPI"]]
+    for name, columns, rows in (
+        ("monsum01", 1, (0,)), ("monsum02", 2, (1, 2)), ("monsum03", 3, (1, 2, 3)), ("anisum01", 1, (1, 2, 3)), ("anisum02", 2, (4,)), ("anisum03", 3, (3, 0)), ("esummon", 2, (1, 3, 2)),
+    ):
+        table(f"{name}.2da", ["MONSTER", "HIT", "AREAHIT"][:columns], [(i, (monsters[row] + ["*", "*"])[:columns]) for i, row in enumerate(rows)], "spells")
+
+    # the name of the later one has the first six letters
+    for name, later, points in (("EFAMA", "EFAMA25", 20), ("EFAMILAR", "EFAMIL25", 12)):
+        creature(f"{name.lower()}.cre", name, 100, points=points)
+        creature(f"{later.lower()}.cre", later, 200, points=2 * points)
+
+    # 4 takes the roll for learning away. LPLAIN gets on the page that the file has for LHIGH, and the others on new ones.
+    teaching = [effect(LEARN, 4, timing=PERMANENT, resource=b"LABJURE"), effect(LEARN, 4, timing=PERMANENT, resource=b"LPLAIN"), effect(ADD_SPELL, 0, timing=PERMANENT, resource=b"LINNATE")]
+    for name, weapon in (("eteach", -1), ("eteach2", 1)):
+        creature(f"{name}.cre", name.upper(), weapon=weapon, effects=teaching, known=[("LCONJURE", 2, 1), ("LHIGH", 1, 1)])
+
+    for name, names in (("espllist", ["LABJURE", "*", "LPRAY", "NOFILE", "LABJURE"]), ("esplone", ["LINNATE"]), ("esplnone", [])):
+        table(f"{name}.2da", ["SPELL"], [(i, [spell]) for i, spell in enumerate(names)], "spells")
 
 
 def main():
@@ -147,6 +198,7 @@ def main():
     }.items():
         (HERE / "bodies" / f"{name}.eff").write_bytes(data)
     places()
+    spells()
 
 
 if __name__ == "__main__":

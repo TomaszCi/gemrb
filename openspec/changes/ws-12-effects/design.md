@@ -1007,9 +1007,9 @@ C++ about 510 lines, Blood about 420. First, before any handler casts, the tests
 
 **`fx/familiars.blood`** (T798): `make_familiar(mut world, owner: Option<ScriptableRef>, target, name, at, animation) -> Option<ActorId> needs {files}, Effects, Scripts, GuiRules, Creatures` (5609, D1068), `find_familiar` (5671), `familiar_bond` (5741), `familiar_marker` (5768, D1067). The fields `familiars`, `familiar_owner` and `familiar_blocked` are in `game_state.blood`.
 
-**`actor_loader.blood:142`** (T802): a creature whose file has a Spell:Learn or Spell:Add learns it in the refresh inside of `fill_inventory`, and the loader then puts the books of the file over it. C++ adds both (`CREImporter.cpp:917`). The loader merges: what the refresh has learned beside the empty books of before goes into those of the file. The `shortcut:` goes.
+**`actor_loader.blood:142`** (T802): a creature whose file has a Spell:Learn or Spell:Add learns it in the refresh inside of `fill_inventory`, and the loader then puts the books of the file over it. C++ adds both (`CREImporter.cpp:917`). C++ learns there only if the loader equips a weapon (the slot -1), otherwise at the first refresh in an area, and the taught spells stand before those of the file (both seen by the tests of slice 5). The loader merges: what the refresh has learned beside the empty books of before goes into those of the file. The `shortcut:` goes.
 
-**Defects.** D1061 for the two that cast (see slice 3), D1067 (5795 to 5798), D1068 (4750, 4773, 4779, 4807, 5641).
+**Defects.** D1061 for the two that cast (see slice 3), D1067 (5795 to 5798), D1068 (4750, 4773, 4779, 4807, and 5647 to 5649, which take a door for a creature). A missing area is no defect here (5623).
 
 - D1067: the marker is applied by the familiar itself, so its caster is the familiar, which is never in the party, and `FamiliarOwner` stays 0 for ever. Blood asks for its summoner (`last.summoner`, which 5619 sets). After the upgrade to Throne of Bhaal there is none, and the number of before stays.
 
@@ -1028,6 +1028,7 @@ Implementation: the same lines of `FXOpcodes.cpp`; `casting.blood` 495 to 550; `
 | `summoned monsters in {bg2,how}` | 7744 | the kinds 0 to 11, a table with a name, tables with one to three columns and rows, experience 0 to 3000 of the creatures against levels 0 to 5000, caster and owner different: creatures, sides, picture, end | T797 |
 | `familiars in {bg2,bg2ee}` | 7745 | the nine alignments and one that does not fit, the kinds 0 to 2, both expansions, blocked, not the protagonist, without an area; the death of the familiar and its upgrade; the marker in later refreshes; the line leaves out the owner of D1067 | T798 |
 | known: `whose familiar it is (D1067)` | none | the members 1 to 3 as the owner | T798 |
+| `creatures that their effects teach in bg2` | none | creature files with effects that teach, with and without a weapon that the loader equips: the book after loading and after a refresh | T802 |
 
 D1061 for the casts and D1068 end C++: `BLOOD_ONLY`, in T794 and T798.
 
