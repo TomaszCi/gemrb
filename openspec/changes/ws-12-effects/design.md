@@ -798,7 +798,7 @@ C++ about 620 lines, Blood about 450. First the four tests that the second revie
 
 **`gemrb.world`**: `Actor.hide_icon(mut a, icon: i8)` (DisableState, `PCStatStruct.cpp:264`: the first one with this number, if there is one). The level of a monk is `world.class_level(actor, IS_MONK)`, as in `attack.blood:444`.
 
-**Defects.** D1045 (4196), D1050 (4710), D1055 (4227 to 4234, 4258, 6222 to 6226), D1056 (6229), D1066 (6214, 6232 to 6236), D1163 (4683 to 4685). Rules that need more than a sentence:
+**Defects.** D1045 (4196), D1050 (4710), D1055 (4227 to 4234, 4258, 6222 to 6226), D1056 (6229), D1066 (6214, 6232 to 6235), D1163 (4683 to 4685). Rules that need more than a sentence:
 
 - D1055 and D1045: as decided for D1029. Only the modified stats change, the effect stays in the list, and its end or its cure takes everything away. The hit points of aid and of level drain still change the base in the first application, as there is only one number for them.
 - D1056: `change_to_hit(-(levels / 2), false)`. Saving throws: `add_bonus(…, -levels, false)`.

@@ -101,7 +101,7 @@ Stage 1, found by reading all of `Effect.*`, `EffectQueue.*`, `EffectMgr.h` and 
 | D1063 | an imprisonment tells of a death in each refresh, and each time the morale of the neighbours changes (6050) | only when it starts | read |
 | D1064 | a sanctuary writes over the overlays of other effects, as they share the stat, and its cure takes them all away (5008, 5114) | it sets and takes only its own | read |
 | D1065 | whoever finds an illusion asks for the levels 0 to 8 one after the other, so the text of the school comes up to nine times, and effects of the power 9 stay (4910 to 4914, `EffectQueue.cpp:1658`) | one question for all levels | read |
-| D1066 | a level drain lowers skills below 0, where a test without a sign takes them for very high ones, and with no hit points left its limit wraps (6214 to 6217, 6232 to 6236) | a skill falls to 0 at most, as the comment says | yes |
+| D1066 | a level drain lowers skills below 0, where a test without a sign takes them for very high ones, and with no hit points left its limit wraps (6214 to 6217, 6232 to 6235) | a skill falls to 0 at most, as the comment says | yes |
 | D1067 | the owner of a familiar is never noted, as its marker is cast by the familiar itself (5795 to 5798) | its summoner | read |
 | D1068 | a missing owner, area, target or first member ends the program (4002 to 4005, 4036, 4047, 4064, 4750, 4773 to 4779, 4807, 5641 to 5650, 6031, 6044) | nothing happens | read |
 | D1069 | an unknown kind of a dimension door moves the target to 0.0 (4031 to 4056) | nobody moves | read |

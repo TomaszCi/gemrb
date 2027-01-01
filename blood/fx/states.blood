@@ -242,9 +242,7 @@ fn invisible(mut world: gemrb.world.World, mut fx: gemrb.world.LiveEffect, owner
         _ => {}
     }
     if kind > 0 && is_enhanced {
-        for stat in [gemrb.ie.IE_SAVEVSDEATH, gemrb.ie.IE_SAVEVSWANDS, gemrb.ie.IE_SAVEVSPOLY, gemrb.ie.IE_SAVEVSBREATH, gemrb.ie.IE_SAVEVSSPELL] {
-            add_bonus(mut world, target, stat, 4, false)
-        }
+        for stat in SAVING_THROWS { add_bonus(mut world, target, stat, 4, false) }
     }
     set_to(mut world, target, gemrb.ie.IE_TRANSLUCENT, shade, false)
     .Applied
@@ -418,39 +416,112 @@ fn blur(mut world: gemrb.world.World, mut fx: gemrb.world.LiveEffect, target: ge
 /// fx_hold_creature, and without an icon fx_hold_creature_no_icon
 fn hold(mut world: gemrb.world.World, fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId, shows_icon: bool) -> Result needs {
     std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.GuiRules
-} { .Applied }
+} {
+    let .Some(actor) = world.actor(target) else { return .NotApplied }
+    if has_state(world, target, gemrb.ie.STATE_DEAD) { return .NotApplied }
+    let is_safe = if shows_icon {
+        [gemrb.ie.SS_FREEACTION, gemrb.ie.SS_BLOODRAGE, gemrb.ie.SS_AEGIS].any { one => actor.has_spell_state(one) }
+    } else { world.is_in_cutscene() }
+    if is_safe || !world.matches_ids(target, fx.effect.parameter2, fx.effect.parameter1) { return .NotApplied }
+    let _ = world.modify_actor(target) { mut a => let _ = a.set_spell_state(gemrb.ie.SS_HELD) }
+    set_to(mut world, target, gemrb.ie.IE_HELD, 1, false)
+    if shows_icon { show_icon(mut world, target, gemrb.ie.PI.HELD) } else { set_state(mut world, target, gemrb.ie.STATE_HELPLESS) }
+    .Applied
+}
 
 /// fx_set_confused_state
-fn confused(mut world: gemrb.world.World, fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId) -> Result needs {
-    std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.GuiRules
-} { .Applied }
+fn confused(mut world: gemrb.world.World, fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId) -> Result {
+    let .Some(actor) = world.actor(target) else { return .NotApplied }
+    if actor.has_spell_state(gemrb.ie.SS_BLOODRAGE) { return .NotApplied }
+    set_state(mut world, target, gemrb.ie.STATE_CONFUSED)
+    if world.rules.has(gemrb.ie.GFFlags.ENHANCED_EFFECTS) { show_icon(mut world, target, gemrb.ie.PI.CONFUSED) }
+    .Applied
+}
 
 /// fx_pause_target
 fn pause_target(mut world: gemrb.world.World, mut fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId) -> Result needs {
     std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.GuiRules
-} { .Applied }
+} {
+    // BG2 leaves it empty
+    if fx.effect.parameter1 == 0 { fx.effect.parameter1 = 1 }
+    let _ = in_list(mut world, fx, target, gemrb.ie.IE_CASTERHOLD)
+    .Permanent
+}
+
+/// Whoever is protected from this text does not show a confusion: the enraged berserkers.
+const CONFUSION_TEXT: u32 = 14782
 
 /// fx_display_portrait_icon
-fn display_icon(mut world: gemrb.world.World, fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId) -> Result needs {
-    std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.GuiRules
-} { .Applied }
+fn display_icon(mut world: gemrb.world.World, fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId) -> Result {
+    let .Some(actor) = world.actor(target) else { return .NotApplied }
+    let icon = fx.effect.parameter2.to_u8()
+    let is_silent = if world.rules.opcode("Protection:String") is .Some(opcode) { actor.effects.find_parameters(opcode, CONFUSION_TEXT, 0).is_some() } else { false }
+    if icon == gemrb.ie.PI.CONFUSED && is_silent { return .NotApplied }
+    let is_hidden = if world.rules.opcode("Icon:Disable") is .Some(opcode) { actor.effects.find_parameter2(opcode, fx.effect.parameter2).is_some() } else { false }
+    if !is_hidden { show_icon(mut world, target, icon) }
+    .Applied
+}
 
 /// fx_disable_portrait_icon
-fn disable_icon(mut world: gemrb.world.World, fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId) -> Result needs {
-    std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.GuiRules
-} { .Applied }
+fn disable_icon(mut world: gemrb.world.World, fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId) -> Result {
+    let _ = world.modify_actor(target) { mut a => a.hide_icon(fx.effect.parameter2.to_i8()) }
+    .Applied
+}
 
 /// fx_animation_stance
-fn animation_stance(mut world: gemrb.world.World, fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId) -> Result needs {
+fn animation_stance(mut world: gemrb.world.World, fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId) -> Result {
+    if !has_state(world, target, gemrb.ie.STATE_DEAD) { world.set_stance(target, std.num.min(fx.effect.parameter2, 255).to_u8()) }
+    .NotApplied
+}
+
+/// STAT_BIT_OR
+priv fn add_bits(mut world: gemrb.world.World, target: gemrb.world.ActorId, stat: u32, bits: u32) needs {
     std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.GuiRules
-} { .Applied }
+} { set_to(mut world, target, stat, number_of(world, target, stat, false) | bits, false) }
+
+/// Whether the buttons of somebody whom the player controls change now.
+priv fn is_new_to_player(world: gemrb.world.World, fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId) -> bool {
+    fx.effect.first_apply != 0 && number_of(world, target, gemrb.ie.IE_EA, false) < gemrb.ie.EA_CONTROLLABLE
+}
 
 /// fx_disable_button
 fn disable_button(mut world: gemrb.world.World, fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId) -> Result needs {
     std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.GuiRules
-} { .Applied }
+} {
+    // IWD2 has other buttons from 6 on, and there is no button from 16 on (D1163)
+    let count = if world.rules.has(gemrb.ie.GFFlags.HAS_SPELLLIST) { 6 } else { 16 }
+    if fx.effect.parameter2 < count { add_bits(mut world, target, gemrb.ie.IE_DISABLEDBUTTON, 1u32 << fx.effect.parameter2) }
+    if is_new_to_player(world, fx, target) { world.report(.Refresh(gemrb.world.EF_ACTION)) }
+    .Applied
+}
+
+// The bits of IE_CASTING for the kinds from -1 on: 1 things, 2 clerics, 4 mages, 8 innate ones, 16 those of the class. In IWD2 2 is for mages and 3 for clerics (D1050).
+const STOPPED_MAGIC: [u32; 7] = [1, 4, 2, 8, 16, 14, 6]
+const STOPPED_IN_IWD2: [u32; 7] = [1, 14, 6, 4, 2, 8, 16]
+
+/// The books of bards, sorcerers and wizards in IWD2.
+const MAGE_BOOKS: u32 = 1 << 0 | 1 << 5 | 1 << 6
 
 /// fx_disable_spellcasting
 fn disable_casting(mut world: gemrb.world.World, fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId) -> Result needs {
     std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.GuiRules
-} { .Applied }
+} {
+    let .Some(actor) = world.actor(target) else { return .NotApplied }
+    let kind = fx.effect.parameter2
+    let is_iwd2 = world.rules.has(gemrb.ie.GFFlags.HAS_SPELLLIST)
+    let stops_mage = if is_iwd2 { kind <= 2 && gemrb.world.books_of_classes(actor) & MAGE_BOOKS != 0 } else {
+        kind == 0 && actor.spellbook.known_count(.Some(1), .Some(0)) != 0
+    }
+    // from the kind -1 on
+    let place = kind.wrapping_add(1).to_u64()
+    let bits = if is_iwd2 { STOPPED_IN_IWD2 } else { STOPPED_MAGIC }
+    if place < bits.len() { add_bits(mut world, target, gemrb.ie.IE_CASTING, bits[place]) }
+    if !is_new_to_player(world, fx, target) { return .Applied }
+    if stops_mage {
+        world.report(.Message(gemrb.world.Message {
+            text: .Constant(gemrb.ie.HCStrings.DisabledMageSpells), color: world.rules.colors.get("RED"), speaker: .Some(.Actor(target)),
+        }))
+    }
+    world.report(.Refresh(gemrb.world.EF_ACTION))
+    .Applied
+}
