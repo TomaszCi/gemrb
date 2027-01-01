@@ -11,7 +11,7 @@ Stage 1 is split. The planner of stage 2 adds its slices to `design.md`, its req
 ## 2. Stages
 
 - [x] 2.1.1 Stage 1, slice 1 creatures, vectors and tests: `WorldVectorsSaves.h` with its sections and the files in `gemrb/tests/resources/world/saved`, `only.py`. Then the stubs, `assert_same_file`, `as_cpp` and T840 to T843 with D1203
-- [ ] 2.1.2 Stage 1, slice 1 creatures, implementation: `actor_writer.blood`
+- [x] 2.1.2 Stage 1, slice 1 creatures, implementation: `actor_writer.blood`
 - [ ] 2.1.3 Stage 1, slice 2 areas, vectors and tests: first the list of values that differ after loading and saving, then T844 to T847
 - [ ] 2.1.4 Stage 1, slice 2 areas, implementation: `area_writer.blood`, and the fields that the live area dropped
 - [ ] 2.1.5 Stage 1, slice 3 game, vectors and tests: T848, T849, T851 and T852 with D1194

@@ -5,17 +5,306 @@
 /// Makes the files of creatures and exported characters from actors.
 namespace gemrb.world
 
+/// IE_SPELL_TYPE_PRIEST
+const PLAIN_PRIEST_BOOK: u64 = 0
+
+/// Books of IWD2 that cast what they know.
+const BARD_BOOK: u64 = 0
+const SORCERER_BOOK: u64 = 5
+
+const IWD2_TEXTS: u64 = 64
+
 /// PutActor: what is written for an actor, with the version of the file he came from. None if there is no such actor.
 pub fn World.save_actor(mut world: World, id: ActorId) -> Option<gemrb.formats.Creature> needs { std.Log, gemrb.res.Resources } {
-    let .Some(actor) = world.actor(id) else { return .None }
-    .Some(gemrb.formats.Creature { version: actor.version })
+    let .Some((creature, _)) = world.file_creature(id, false) else { return .None }
+    .Some(creature)
 }
 
 /// WriteChrHeader, and the creature behind it. None without personal stats.
 pub fn World.save_character(mut world: World, id: ActorId, encoding: str) -> Option<gemrb.formats.Character> needs {
     std.Log, gemrb.res.Resources, gemrb.strings.Iconv
 } fails { gemrb.strings.EncodingError } {
-    let _ = gemrb.strings.encode("", encoding)?
-    let .Some(creature) = world.save_actor(id) else { return .None }
-    .Some(gemrb.formats.Character { creature })
+    let .Some((creature, counts_long_effects)) = world.file_creature(id, true) else { return .None }
+    let .Some(actor) = world.actor(id) else { return .None }
+    let .Some(personal) = actor.personal else { return .None }
+    let name = gemrb.strings.encode(world.shown_name(actor.short_name, actor.short_name_ref), encoding)?
+    let folder = gemrb.strings.encode(personal.sound_folder, encoding)?
+    .Some(gemrb.formats.Character {
+        name: gemrb.strings.VarName.from_field(name), quick: file_quick(personal, actor.version), creature,
+        sound_folder: gemrb.strings.VarName.from_field([std.text.ascii_lower(byte) for byte in folder]), sound_set: personal.sound_set,
+        extra_settings: personal.extra_settings.to_vec(), counts_long_effects,
+    })
+}
+
+/// The name that an actor has of his own, or the text of the game.
+priv fn World.shown_name(world: World, own: str, text: u32) -> str {
+    if !own.is_empty() { return own.clone() }
+    let .Some(texts) = world.texts else { return "" }
+    gemrb.strings.trim(texts.get_cloned(text.to_u64()) ?? "")
+}
+
+priv fn Actor.byte(actor: Actor, stat: u32) -> u8 { (base_of(actor, stat.to_u64()) & 0xff).to_u8() }
+
+priv fn Actor.signed_byte(actor: Actor, stat: u32) -> i8 { actor.byte(stat).to_i8() }
+
+priv fn Actor.word(actor: Actor, stat: u32) -> u16 { low_word(base_of(actor, stat.to_u64())) }
+
+priv fn Actor.signed_word(actor: Actor, stat: u32) -> i16 { actor.word(stat).to_i16() }
+
+priv fn low_word(number: u32) -> u16 { (number & 0xffff).to_u16() }
+
+/// The creature, with values also in fields that its version does not write, and whether its effects are short although they need to be long, as those
+/// of an exported character of BG1 or PST are.
+priv fn World.file_creature(mut world: World, id: ActorId, exported: bool) -> Option<(gemrb.formats.Creature, bool)> needs { std.Log, gemrb.res.Resources } {
+    let .Some(first) = world.actor(id) else { return .None }
+    let version = first.version
+    let levels = signed_of(world.xp_level(first, false))
+    let wisdom = signed_of(first.stat(gemrb.ie.IE_WIS))
+    let hit_points = world.hit_point_bonus(id, levels, false)
+    let attacks = world.file_attacks(id)
+    let (items, slots) = world.file_items(id, slot_count(version))
+    let bonuses = if world.has_bonus_slots(id) { world.tables.bonus_spells(wisdom, world.rules.levels.highest, world.rules.has(gemrb.ie.GFFlags.RULES_3ED)) } else { [] }
+    let iwd2_pages: Vec<gemrb.formats.Iwd2Page> = if version == .Iwd2 { world.file_iwd2_books(id) } else { [] }
+
+    let .Some(actor) = world.actor(id) else { return .None }
+    let (known_spells, spell_pages) = file_books(actor, bonuses)
+    let is_long = !actor.core.locals.is_empty() || actor.effects.effects.any { one => one.effect.opcode == gemrb.formats.VARIABLE_OPCODE }
+    let is_short = (version == .Bg1 || version == .Pst) && (exported || !is_long)
+    let effects = [file_effect(one, if is_short { .V1 } else { .V2 }) for one in actor.effects.saved(world.rules, world.game.time)]
+    let count = effects.len()
+    effects.append_move(file_variables(actor))
+
+    let creature = gemrb.formats.Creature {
+        // only the version tells the writer that a creature of BG1 has long effects
+        version: if version == .Bg1 && !is_short { .Bg2 } else { version }, effect_version: if is_short { 0 } else { 1 },
+        long_name: actor.long_name_ref, short_name: actor.short_name_ref, flags: base_of(actor, gemrb.ie.IE_MC_FLAGS.to_u64()),
+        xp_value: if version == .Iwd2 { actor.saved.xp_value } else { base_of(actor, gemrb.ie.IE_XPVALUE.to_u64()) },
+        xp: base_of(actor, gemrb.ie.IE_XP.to_u64()), gold: base_of(actor, gemrb.ie.IE_GOLD.to_u64()), state: base_of(actor, gemrb.ie.IE_STATE_ID.to_u64()),
+        hit_points: actor.word(gemrb.ie.IE_HITPOINTS).wrapping_sub(low_word(to_bits(hit_points))).to_i16(), max_hit_points: actor.word(gemrb.ie.IE_MAXHITPOINTS),
+        animation: base_of(actor, gemrb.ie.IE_ANIMATION_ID.to_u64()),
+        colors: if version == .Pst { actor.saved.pst_bg1_colors.clone() } else { [actor.byte(gemrb.ie.IE_COLORS + i) for i in 0u32..7] },
+        small_portrait: actor.small_portrait, large_portrait: actor.large_portrait, reputation: actor.byte(gemrb.ie.IE_REPUTATION),
+        hide_in_shadows: actor.byte(gemrb.ie.IE_HIDEINSHADOWS), armor_class: low_word(to_bits(actor.armor_class.natural)).to_i16(),
+        ac_crushing: actor.signed_word(gemrb.ie.IE_ACCRUSHINGMOD), ac_missile: actor.signed_word(gemrb.ie.IE_ACMISSILEMOD),
+        ac_piercing: actor.signed_word(gemrb.ie.IE_ACPIERCINGMOD), ac_slashing: actor.signed_word(gemrb.ie.IE_ACSLASHINGMOD),
+        thac0: (to_bits(actor.to_hit.base) & 0xff).to_u8().to_i8(), attack_rate: attacks, save_death: actor.signed_byte(gemrb.ie.IE_SAVEVSDEATH),
+        save_wands: actor.signed_byte(gemrb.ie.IE_SAVEVSWANDS), save_poly: actor.signed_byte(gemrb.ie.IE_SAVEVSPOLY),
+        save_breath: actor.signed_byte(gemrb.ie.IE_SAVEVSBREATH), save_spell: actor.signed_byte(gemrb.ie.IE_SAVEVSSPELL),
+        resist_fire: actor.signed_byte(gemrb.ie.IE_RESISTFIRE), resist_cold: actor.signed_byte(gemrb.ie.IE_RESISTCOLD),
+        resist_electricity: actor.signed_byte(gemrb.ie.IE_RESISTELECTRICITY), resist_acid: actor.signed_byte(gemrb.ie.IE_RESISTACID),
+        resist_magic: actor.signed_byte(gemrb.ie.IE_RESISTMAGIC), resist_magic_fire: actor.signed_byte(gemrb.ie.IE_RESISTMAGICFIRE),
+        resist_magic_cold: actor.signed_byte(gemrb.ie.IE_RESISTMAGICCOLD), resist_slashing: actor.signed_byte(gemrb.ie.IE_RESISTSLASHING),
+        resist_crushing: actor.signed_byte(gemrb.ie.IE_RESISTCRUSHING), resist_piercing: actor.signed_byte(gemrb.ie.IE_RESISTPIERCING),
+        resist_missile: actor.signed_byte(gemrb.ie.IE_RESISTMISSILE), detect_illusions: actor.byte(gemrb.ie.IE_DETECTILLUSIONS),
+        set_traps: actor.byte(gemrb.ie.IE_SETTRAPS), lore: actor.byte(gemrb.ie.IE_LORE), lockpicking: actor.byte(gemrb.ie.IE_LOCKPICKING),
+        stealth: actor.byte(gemrb.ie.IE_STEALTH), traps: actor.byte(gemrb.ie.IE_TRAPS), pickpocket: actor.byte(gemrb.ie.IE_PICKPOCKET),
+        fatigue: actor.byte(gemrb.ie.IE_FATIGUE), intoxication: actor.byte(gemrb.ie.IE_INTOXICATION), luck: actor.signed_byte(gemrb.ie.IE_LUCK),
+        proficiencies: [actor.byte(gemrb.ie.IE_PROFICIENCYBASTARDSWORD + i) for i in 0u32..26], tracking: actor.byte(gemrb.ie.IE_TRACKING),
+        texts: if version == .Iwd2 { actor.texts[..IWD2_TEXTS].to_vec() } else { actor.texts.to_vec() },
+        levels: if version == .Iwd2 { [actor.byte(stat) for stat in IWD2_LEVELS] } else { [actor.byte(stat) for stat in PLAIN_LEVELS] },
+        gender: actor.saved.gender, strength: actor.byte(gemrb.ie.IE_STR), strength_extra: actor.byte(gemrb.ie.IE_STREXTRA),
+        intelligence: actor.byte(gemrb.ie.IE_INT), wisdom: actor.byte(gemrb.ie.IE_WIS), dexterity: actor.byte(gemrb.ie.IE_DEX),
+        constitution: actor.byte(gemrb.ie.IE_CON), charisma: actor.byte(gemrb.ie.IE_CHR), morale: actor.byte(gemrb.ie.IE_MORALE),
+        morale_break: actor.byte(gemrb.ie.IE_MORALEBREAK),
+        hated_races: [actor.byte(if i == 0 { gemrb.ie.IE_HATEDRACE } else { gemrb.ie.IE_HATEDRACE2 + i - 1 }) for i in 0u32..8],
+        morale_recovery: actor.byte(gemrb.ie.IE_MORALERECOVERYTIME) / (if version == .Iwd2 { 60 } else { 1 }),
+        kit_value: base_of(actor, gemrb.ie.IE_KIT.to_u64()), scripts: [actor.core.scripts[place] for place in CREATURE_SCRIPTS],
+        allegiance: actor.byte(gemrb.ie.IE_EA), general: actor.byte(gemrb.ie.IE_GENERAL), race: actor.byte(gemrb.ie.IE_RACE),
+        class: actor.byte(gemrb.ie.IE_CLASS), specific: actor.byte(gemrb.ie.IE_SPECIFIC), sex: actor.byte(gemrb.ie.IE_SEX),
+        alignment: actor.byte(gemrb.ie.IE_ALIGNMENT), global_id: actor.saved.global_id, local_id: actor.saved.local_id, script_name: actor.saved.original_name,
+        dialog: if version == .Bg1 && actor.core.dialog.is_empty() { gemrb.strings.ResRef.new("NONE") } else { actor.core.dialog },
+        known_spells, spell_pages, slots, items, equipped: file_equipped(actor.inventory.equipped, version), equipped_ability: actor.inventory.equipped_header,
+        variables: (effects.len() - count).to_u32(), effects,
+        // PST
+        free_proficiencies: actor.byte(gemrb.ie.IE_FREESLOTS), pst_unknown: actor.saved.pst_unknown.clone(), overlay_offset: actor.saved.pst_overlay_offset,
+        xp_mage: base_of(actor, gemrb.ie.IE_XP_MAGE.to_u64()), xp_thief: base_of(actor, gemrb.ie.IE_XP_THIEF.to_u64()),
+        internals: [actor.word(gemrb.ie.IE_INTERNAL_0 + i) for i in 0u32..10], death_counters: actor.death_counters.to_vec(), kill_var: actor.kill_var,
+        dialog_range: actor.byte(gemrb.ie.IE_DIALOGRANGE), personal_space: actor.saved.pst_personal_space, color_count: actor.byte(gemrb.ie.IE_COLORCOUNT),
+        appearance: actor.appearance_flags, pst_colors: [actor.word(gemrb.ie.IE_COLORS + i) for i in 0u32..6], color_places: actor.saved.pst_colors.clone(),
+        pst_words: actor.saved.pst_words.clone(), species: actor.byte(gemrb.ie.IE_SPECIES), team: actor.byte(gemrb.ie.IE_TEAM),
+        faction: actor.byte(gemrb.ie.IE_FACTION),
+        // IWD and IWD2
+        hidden: actor.byte(gemrb.ie.IE_AVATARREMOVAL), sets_death_var: actor.sets_death_var, counts_kill: actor.counts_kill, iwd_byte: actor.saved.iwd_byte,
+        kill_counter: actor.kill_counter, auto_save: actor.saved.iwd_auto_save, saved_x: actor.word(gemrb.ie.IE_SAVEDXPOS),
+        saved_y: actor.word(gemrb.ie.IE_SAVEDYPOS), saved_face: actor.word(gemrb.ie.IE_SAVEDFACE), iwd_unknown: actor.saved.iwd_unknown.clone(),
+        iwd_unknown2: actor.saved.iwd_unknown2.clone(),
+        // IWD2
+        resist_magic_damage: actor.signed_byte(gemrb.ie.IE_MAGICDAMAGERESISTANCE), total_level: actor.byte(gemrb.ie.IE_CLASSLEVELSUM),
+        specifics_script: script_or_none(actor.core.scripts[2]), area_script: script_or_none(actor.core.scripts[1]), enchantment: actor.saved.enchantment,
+        feats: [base_of(actor, (gemrb.ie.IE_FEATS1 + i).to_u64()) for i in 0u32..3], skills: [actor.byte(stat) for stat in IWD2_SKILLS],
+        challenge_rating: actor.byte(gemrb.ie.IE_CR), subrace: actor.byte(gemrb.ie.IE_SUBRACE), translucency: actor.byte(gemrb.ie.IE_TRANSLUCENT),
+        special_flags: actor.byte(gemrb.ie.IE_SPECFLAGS), skill_points: actor.byte(gemrb.ie.IE_UNUSED_SKILLPTS),
+        class_copy: actor.byte(gemrb.ie.IE_CLASS).to_u16(), class_mask: world.class_mask(actor), iwd2_pages,
+    }
+    // the halves change places in the same way in both directions
+    creature.kit_value = creature.kit()
+    .Some((creature, is_short && is_long))
+}
+
+priv fn script_or_none(name: gemrb.strings.ResRef) -> gemrb.strings.ResRef { if name.is_empty() { gemrb.strings.ResRef.new("None") } else { name } }
+
+/// The attacks without those for the weapons of a member, as `Creature.attacks` reads them.
+priv fn World.file_attacks(mut world: World, id: ActorId) -> u8 needs { std.Log, gemrb.res.Resources } {
+    let .Some(actor) = world.actor(id) else { return 0 }
+    let rate = actor.byte(gemrb.ie.IE_NUMBEROFATTACKS)
+    if actor.version == .Iwd2 { return rate }
+    if actor.party_slot != 0 && world.has_player_class(actor) {
+        let more = world.style_attacks(id).0 + if world.is_dual_wielding(id) { 2 } else { 0 }
+        rate = rate.wrapping_sub((to_bits(more) & 0xff).to_u8())
+    }
+    if rate % 2 != 0 { rate / 2 + 6 } else { rate / 2 }
+}
+
+// effects
+
+/// PutEffects and PutEffectV2: an effect as it is in a file, in the version that all effects of the creature have.
+fn file_effect(one: LiveEffect, version: gemrb.formats.EffectVersion) -> gemrb.formats.Effect {
+    let effect = one.effect.clone()
+    effect.version = version
+    effect.timing_high = 0
+    if version == .V1 { return effect }
+    effect.first_apply = 0
+    if effect.save_type & (gemrb.formats.IGNORE_DIFFICULTY | gemrb.formats.LIMIT_STACKING) != 0 {
+        effect.save_type = (effect.save_type & ~gemrb.formats.LIMIT_STACKING) | gemrb.formats.IGNORE_DIFFICULTY
+    }
+    if effect.is_variable != 0 || effect.opcode == gemrb.formats.VARIABLE_OPCODE {
+        let none = gemrb.strings.ResRef.new("")
+        effect.resource = none
+        effect.resource2 = none
+        effect.resource3 = none
+        effect.variable = upper_name(effect.variable)
+    } else {
+        effect.variable = gemrb.strings.VarName.new("")
+    }
+    effect
+}
+
+priv fn upper_name(name: gemrb.strings.VarName) -> gemrb.strings.VarName {
+    gemrb.strings.VarName.from_field([std.text.ascii_upper(byte) for byte in name.to_bytes()])
+}
+
+/// PutVariables: the local variables are effects too. One that an effect still waits to store with the same value is there already.
+priv fn file_variables(actor: Actor) -> Vec<gemrb.formats.Effect> {
+    let opcode = gemrb.formats.VARIABLE_OPCODE
+    let effects: Vec<gemrb.formats.Effect> = []
+    for name in actor.core.locals.keys_view() {
+        let value = actor.core.locals.get_cloned(name) ?? 0
+        if actor.effects.effects.any({ one => one.effect.opcode == opcode && one.effect.parameter1 == value && one.effect.variable == name }) { continue }
+        effects.push(gemrb.formats.Effect { opcode, parameter1: value, timing: 1, is_variable: 1, variable: upper_name(name) })
+    }
+    effects
+}
+
+// things
+
+/// The things of a creature with their places in the file, which the column SAVEORDER of slottype.2da gives.
+priv fn World.file_items(mut world: World, id: ActorId, count: u64) -> (Vec<gemrb.formats.CarriedItem>, Vec<u16>) needs { std.Log, gemrb.res.Resources } {
+    let items: Vec<gemrb.formats.CarriedItem> = []
+    let slots: Vec<u16> = Vec.filled(count, NO_QUICK_SLOT)
+    let rows: Vec<u64> = []
+    if world.tables.load("slottype", true) is .Some(table) {
+        if table.column_index("SAVEORDER") is .Some(column) {
+            for i in 0..count { if table.find_int(column, i.to_i64(), 0) is .Some(row) { rows.push(row) } }
+        }
+    }
+    let .Some(actor) = world.actor(id) else { return (items, slots) }
+    let is_magic = world.rules.has(gemrb.ie.GFFlags.MAGICBIT)
+    let is_iwd = actor.version == .Iwd || actor.version == .Iwd2
+    let mask = (if is_iwd || world.shown_name(actor.long_name, actor.long_name_ref) == "Cespenar" { ACQUIRED } else { UNDROPPABLE }) - 1
+    for row in rows {
+        // the first row is the fist, which is in no file
+        if row == 0 || row > count { continue }
+        let slot = if world.rules.slots.get_view(row) is .Some(rules) { rules.slot } else { 0 }
+        let .Some(entry) = world.carried(id, slot.to_u64()) else { continue }
+        let item = entry.item.clone()
+        if is_magic { item.flags = if item.flags & MAGIC_BIT != 0 { item.flags | UNDROPPABLE } else { item.flags & ~UNDROPPABLE } }
+        item.flags &= mask
+        slots[row - 1] = items.len().to_u16()
+        items.push(item)
+    }
+    (items, slots)
+}
+
+/// The weapon sets of IWD2 have two slots each.
+priv fn file_equipped(equipped: i16, version: gemrb.formats.CreatureVersion) -> i16 { if version == .Iwd2 && equipped > 0 && equipped <= 3 { equipped * 2 } else { equipped } }
+
+// spells
+
+/// Whether the second number of slots has the bonus by the wisdom. Only BG1 and the first IWD write it.
+priv fn World.has_bonus_slots(world: World, id: ActorId) -> bool {
+    let .Some(actor) = world.actor(id) else { return false }
+    // shortcut: of the two games with creatures of IWD only HoW has this feature, until `Rules` knows the type of the game
+    let is_how = world.rules.has(gemrb.ie.GFFlags.SELECTIVE_MAGIC_RES)
+    (actor.version == .Bg1 || (actor.version == .Iwd && !is_how)) && (world.class_level(actor, IS_CLERIC) != 0 || world.class_level(actor, IS_DRUID) != 0)
+}
+
+/// Known spells and pages. `bonuses`: the slots for the wisdom by level, if the file has them.
+priv fn file_books(actor: Actor, bonuses: Vec<i32>) -> (Vec<gemrb.formats.KnownSpell>, Vec<gemrb.formats.SpellPage>) {
+    let known: Vec<gemrb.formats.KnownSpell> = []
+    let pages: Vec<gemrb.formats.SpellPage> = []
+    for kind in 0..actor.spellbook.books.len() {
+        for level in 0..actor.spellbook.books[kind].len() {
+            let one = actor.spellbook.books[kind][level].clone()
+            for i in 0..one.known.len() { known.push(one.known[one.known.len() - 1 - i]) }
+            let page = one.page
+            page.level = level.to_u16()
+            page.kind = kind.to_u16()
+            page.slots_with_bonus = page.slots
+            if page.slots != 0 && kind == PLAIN_PRIEST_BOOK { page.slots_with_bonus = page.slots.wrapping_add(low_word(to_bits(bonuses.get(level) ?? 0))) }
+            pages.push(page)
+        }
+    }
+    (known, pages)
+}
+
+/// PutIWD2Spellpage: the files have the numbers of the spells in their lists instead of names.
+priv fn World.file_iwd2_books(mut world: World, id: ActorId) -> Vec<gemrb.formats.Iwd2Page> needs { std.Log, gemrb.res.Resources } {
+    let pages: Vec<gemrb.formats.Iwd2Page> = []
+    let .Some(actor) = world.actor(id) else { return pages }
+    let book = actor.spellbook.clone()
+    for kind in 0..BOOKS {
+        for level in 0..(if kind < INNATE_BOOK { IWD2_SPELL_LEVELS } else { 1 }) {
+            let page = gemrb.formats.Iwd2Page {}
+            if level < book.level_count(kind) {
+                for spell in book.books[kind][level].known {
+                    page.spells.push(gemrb.formats.Iwd2Spell {
+                        index: if world.list_row(spell_list(kind), spell.name) is .Some(row) { row.to_u32() } else { std.u32.MAX },
+                        total: book.count_spell(spell.name, .Some(kind), false).to_u32(), remaining: book.count_spell(spell.name, .Some(kind), true).to_u32(),
+                    })
+                }
+            }
+            if kind != DOMAIN_BOOK { page.slots = book.slots(kind, level, false).to_u32() }
+            if kind == BARD_BOOK || kind == SORCERER_BOOK || kind == SHAPE_BOOK {
+                page.slots_with_bonus = std.num.min(book.slots(kind, level, true).to_u32(), page.slots)
+            }
+            pages.push(page)
+        }
+    }
+    pages
+}
+
+// buttons
+
+/// A quick slot block, for CHR and GAM.
+fn file_quick(personal: PersonalStats, version: gemrb.formats.CreatureVersion) -> gemrb.formats.QuickSlots {
+    let quick = personal.quick.clone()
+    // of those that nobody has set the first one is empty, and the writer makes the others 0
+    mark_first(mut quick.weapons)
+    mark_first(mut quick.weapon_abilities)
+    mark_first(mut quick.items)
+    mark_first(mut quick.item_abilities)
+    if version != .Iwd2 { return quick }
+    let kinds = quick.spell_kinds.clone()
+    quick.spell_kinds = [if kind >= QUICK_SONG { 0u8 } else { kind } for kind in kinds]
+    quick.innates = names_of_kind(quick.spells, kinds, QUICK_INNATE)
+    quick.songs = names_of_kind(quick.spells, kinds, QUICK_SONG)
+    quick.buttons = [button.to_u32() for button in personal.buttons[FIXED_BUTTONS..]]
+    quick
+}
+
+priv fn mark_first(mut slots: Vec<u16>) { if slots.is_empty() { slots.push(NO_QUICK_SLOT) } }
+
+/// The quick spells of a kind at their places, and nothing at the others.
+priv fn names_of_kind(names: [gemrb.strings.ResRef], kinds: Vec<u8>, kind: u8) -> Vec<gemrb.strings.ResRef> {
+    [if (kinds.get(i) ?? 0) == kind { names[i] } else { gemrb.strings.ResRef.new("") } for i in 0..names.len()]
 }
