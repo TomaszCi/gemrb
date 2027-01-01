@@ -139,6 +139,26 @@ priv fn opcode_skins(game: str) needs {
     v.assert_equal("world.txt", "opcodes of skins, states and eyes in $game")?
 }
 
+/// From 28 on C++ shifts a bit out of the stat, which is not defined from 32 on (FXOpcodes.cpp:8534, read and not run).
+test "T807 an eye with a number that is too high sets no bit" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { Without(state_files("bg2ee")?, "fistweap"), Creatures.Files, Scripts.Off, Noted } {
+            provide { TiedEffects } {
+                let (world, _, other, _) = last_world()?
+                for (eye, bits) in [(6u16, gemrb.ie.EXTSTATE_EYE_MIND << 6), (27, gemrb.ie.EXTSTATE_EYE_MIND << 27), (28, 0), (31, 0), (32, 0), (std.u16.MAX, 0)] {
+                    let who = new_target(mut world, [(gemrb.ie.IE_EXTSTATE_ID, 0)])?
+                    let fx = opcode_effect(world.rules.opcode("SevenEyes").get()?, gemrb.ie.SS_KAI, 0, PERMANENT_AFTER_BONUSES, 0)
+                    fx.effect.is_variable = eye
+                    assert added_by(mut world, other, who, fx) == "applied"
+                    let now = world.actor(who).get()?.base[gemrb.ie.IE_EXTSTATE_ID.to_u64()]
+                    if now != bits { std.test.fail_msg("eye $eye: $now and not $bits") }
+                    gone(mut world, who)
+                }
+            }
+        }
+    }
+}
+
 priv fn bit_text(is_set: bool) -> str { if is_set { "1" } else { "0" } }
 
 test "T807 skins, states by their number, modal states and eyes" { provide { std.sys.Host, std.Log.Null } { check_opcodes("skins", ["bg2", "bg2ee", "how", "iwd2"])? } }
@@ -216,6 +236,20 @@ priv fn opcode_songs(game: str) needs {
 
 test "T805 songs of bards" { provide { std.sys.Host, std.Log.Null } { check_opcodes("songs", ["bg2", "iwd2"])? } }
 
+/// What C++ has in the list instead of a bonus that does not fit the weapon: the entry ends, and one without a delay never joins. The port keeps both (D1180).
+priv fn ended_bonuses(world: World, who: ActorId, opcode: u32, waits: bool) -> EffectList needs { std.test.Asserts } fails { NotFound } {
+    let list = world.actor(who).get()?.effects.clone()
+    let i = list.effects.find_index({ one => one.effect.opcode == opcode }).get()?
+    let e = list.effects[i].effect
+    // its time has not come
+    if e.first_apply != 0 { return list }
+    let has_end = e.timing == 0 || e.timing == UNTIL_TIME
+    if e.timing == JUST_EXPIRED && e.duration > world.game.time { std.test.fail_msg("the bonus has ended: ${opcode_effects(list)}") }
+    if has_end { assert e.duration > world.game.time }
+    if waits { list.effects[i].effect.timing = JUST_EXPIRED } else { let _ = list.effects.try_remove(i) }
+    list
+}
+
 priv fn opcode_criticals(game: str) needs {
     Notes, Effects, Scripts, GuiRules, Creatures, std.Log, gemrb.res.Resources, std.sys.Fs, std.test.Asserts
 } fails { AreaError, NotFound, std.Malformed, std.sys.IoError } {
@@ -244,13 +278,20 @@ priv fn opcode_criticals(game: str) needs {
         fx.effect.parameter3 = item_type
         fx.effect.is_variable = variable
         let result = added_by(mut world, other, who, fx)
+        let waits = timing == 3 || timing == AFTER_DELAY || timing == 7
         for step in 0..LATER_TICKS.len() + 1 {
+            let (is_left_now, weapons) = { let a = world.actor(who).get()?; (a.used_left_hand, a.weapons) }
+            let fits = world.is_about_weapon(who, weapons[if is_left_now { 1u64 } else { 0 }], fx.effect)
+            if !fits && !waits && step == 0 {
+                assert result == "applied"
+                result = "not applied"
+            }
             let head = begin_step(mut world, who, result, LATER_TICKS, step)
-            let a = world.actor(who).get()?
+            let effects = if fits { world.actor(who).get()?.effects.clone() } else { ended_bonuses(world, who, opcode, waits)? }
             // only what the sword does itself has the name of its file as somebody first asked for it
-            let parts = [if part.starts_with("$opcode(") { part.replace("wsword", "WSWORD") } else { part.clone() } for part in opcode_effects(a.effects).split(" ")]
+            let parts = [if part.starts_with("$opcode(") { part.replace("wsword", "WSWORD") } else { part.clone() } for part in opcode_effects(effects).split(" ")]
             let list = std.text.join(parts, " ")
-            v.line("$n $head hand ${bit_text(a.used_left_hand)} = ${stat_text(world, who, gemrb.ie.IE_CRITICALHITBONUS)?}; $list")
+            v.line("$n $head hand ${bit_text(is_left_now)} = ${stat_text(world, who, gemrb.ie.IE_CRITICALHITBONUS)?}; $list")
         }
         gone(mut world, who)
     }
@@ -259,7 +300,7 @@ priv fn opcode_criticals(game: str) needs {
 
 test "T805 critical hits by weapon" { provide { std.sys.Host, std.Log.Null } { check_opcodes("critical hits", ["bg2"])? } }
 
-/// Without a file of the weapon a bonus for everything works as in C++, and one that asks for the weapon ends. C++ uses a null pointer for the latter (D1176).
+/// Without a file of the weapon a bonus for everything works as in C++. One that asks for the weapon does not fit, so it waits like any other (D1180). C++ uses a null pointer for the latter (D1176).
 test "T805 critical hits without a weapon (D1176)" {
     provide { std.sys.Host, std.Log.Null } {
         provide { Without(state_files("bg2")?, "fistweap"), Creatures.Files, Scripts.Off, Noted } {
@@ -277,7 +318,103 @@ test "T805 critical hits without a weapon (D1176)" {
                     got.push("${added_by(mut world, other, who, fx)} ${stat_text(world, who, gemrb.ie.IE_CRITICALHITBONUS)?}")
                     gone(mut world, who)
                 }
-                assert got == ["applied 0/3", "not applied 0/0", "not applied 0/0", "not applied 0/0", "not applied 0/0", "not applied 0/0"]
+                assert got == ["applied 0/3", "applied 0/0", "applied 0/0", "applied 0/0", "applied 0/0", "applied 0/0"]
+            }
+        }
+    }
+}
+
+/// ApplyCriticalEffect (Actor.cpp:7363, read): like a bonus, a spell that asks nothing of the weapon is cast with any. Without a file of the weapon there is no blow (PerformAttack), so no critical one either.
+test "T805 spells for critical hits and misses by weapon" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { Without(game_files("bg2ee", "gemrb/tests/resources/combat/ee", BODY_FILES, SERVICE_FILES)?, "fistweap"), Creatures.Files, Scripts.Off, Noted } {
+            provide { TiedEffects } {
+                let (world, _, _, _) = last_world()?
+                let lucky = [(gemrb.ie.IE_HITBONUS, 50u32), (gemrb.ie.IE_CRITICALHITBONUS, 30)]
+                let unlucky = [(gemrb.ie.IE_LUCK, to_bits(-30)), (gemrb.ie.IE_CRITICALHITBONUS, 0)]
+                for (name, is_lucky) in [("CastSpellOnCriticalHit", true), ("CastSpellOnCriticalMiss", false)] {
+                    // the type of a dagger is 16
+                    for (is_armed, item_type, attack, casts) in [(true, 0u32, 0u16, 1u64), (true, 16, 1, 1), (true, 20, 0, 0), (true, 0, 2, 0), (false, 0, 0, 0)] {
+                        for happens in [true, false] {
+                            let who = new_target(mut world, [])?
+                            let target = new_target(mut world, [])?
+                            if is_armed { wear_and_hold(mut world, who, "w0:wdagger", "w0")? } else { let _ = world.modify_actor(who) { mut a => a.weapons = [WeaponInfo {}, WeaponInfo {}] } }
+                            put_stats(mut world, who, if happens == is_lucky { lucky } else { unlucky })
+                            let fx = opcode_effect(world.rules.opcode(name).get()?, 0, 0, PERMANENT_AFTER_BONUSES, 0)
+                            fx.effect.resource = resource("ECAST")
+                            fx.effect.parameter3 = item_type
+                            fx.effect.is_variable = attack
+                            let now = world.game.time
+                            let _ = world.modify_actor(who) { mut a =>
+                                a.effects.add(fx.clone())
+                                a.core.last.target = target.id
+                                a.attacks_left = 4
+                                a.attacks_per_round = 4
+                                a.timers.round_start = now
+                                a.timers.next_attack = now
+                                a.timers.last_attack = 0
+                            }
+                            world.perform_attack(who, now)
+                            // ECAST leaves the mark 10
+                            let (count, left) = ([one.id for one in world.actor(target).get()?.effects.effects if matches(one.effect, MARK) && one.effect.parameter1 == 10].len(), world.actor(who).get()?.attacks_left)
+                            if count != (if happens { casts } else { 0 }) || (left == 3) != is_armed {
+                                std.test.fail_msg("$name, type $item_type, attack $attack, armed $is_armed, it happens $happens: $count casts, $left blows left")
+                            }
+                            gone(mut world, target)
+                            gone(mut world, who)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The bonus to critical hits after a refresh that also takes ended effects out of the list, and whether the effect is still there.
+priv fn bonus_now(mut world: World, who: ActorId, opcode: u32) -> str needs { Effects, GuiRules, std.Log, gemrb.res.Resources } fails { NotFound } {
+    world.refresh_effects(who)
+    Effects.clean_up(mut world, who)
+    "${world.actor(who).get()?.stat(gemrb.ie.IE_CRITICALHITBONUS)} ${bit_text(world.actor(who).get()?.effects.find_opcode(opcode).is_some())}"
+}
+
+/// C++ ends the effect in the refresh after the change (FXOpcodes.cpp:7853, read and not run), and it does not come back.
+test "T805 a bonus to critical hits works again with its weapon (D1180)" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { Without(body_files("bg2")?, "fistweap"), Creatures.Files, Scripts.Off, Noted } {
+            provide { TiedEffects } {
+                let (world, _, other, _) = last_world()?
+                let opcode = world.rules.opcode("CriticalHitModifier").get()?
+                // for blows, for the dagger by its type, and for a source with its name. Each is there for good or for a time
+                for (kind, item_type, attack) in [(0u32, 0u32, 1u16), (0, 16, 0), (1, 0, 0)] {
+                    for (timing, duration) in [(PERMANENT_AFTER_BONUSES, 0u32), (UNTIL_TIME, EFFECT_TIME + 1000)] {
+                        let who = new_target(mut world, [])?
+                        wear_and_hold(mut world, who, "w0:wdagger w1:wbows q0:warrow*5", "w0")?
+                        let fx = opcode_effect(opcode, 3, kind, timing, duration)
+                        fx.effect.parameter3 = item_type
+                        fx.effect.is_variable = attack
+                        fx.effect.source_name = resource("WDAGGER")
+                        assert added_by(mut world, other, who, fx) == "applied"
+                        let got: Vec<str> = [bonus_now(mut world, who, opcode)?]
+                        for place in ["q0", "w0", "q0"] {
+                            let _ = world.set_equipped(who, number_at_place(world, place)?, 0)
+                            got.push(bonus_now(mut world, who, opcode)?)
+                        }
+                        if got != ["3 1", "0 1", "3 1", "0 1"] { std.test.fail_msg("kind $kind, type $item_type, attack $attack, timing $timing: ${std.text.join(got, ", ")}") }
+                        gone(mut world, who)
+                    }
+                }
+                // the sword in the left hand, which strikes now and then
+                let who = new_target(mut world, [])?
+                wear_for_real(mut world, who, "w0:wdagger s0:wsword", "w0")?
+                let fx = opcode_effect(opcode, 3, 0, PERMANENT_AFTER_BONUSES, 0)
+                fx.effect.parameter3 = 16
+                let _ = added_by(mut world, other, who, fx)
+                let got: Vec<str> = []
+                for is_left in [false, true, false] {
+                    let _ = world.modify_actor(who) { mut a => a.used_left_hand = is_left }
+                    got.push(bonus_now(mut world, who, opcode)?)
+                }
+                assert got == ["3 1", "0 1", "3 1"]
             }
         }
     }
@@ -339,6 +476,32 @@ priv fn opcode_usability(game: str) needs {
 }
 
 test "T808 things that only some may use" { provide { std.sys.Host, std.Log.Null } { check_opcodes("usability", ["bg2", "bg2ee"])? } }
+
+/// fx_item_usability with the kind 10 compares the texts behind the numbers (FXOpcodes.cpp:8180, read). In the vectors no two numbers have the same text.
+test "T808 a thing for somebody with this text as his name" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { Without(state_files("bg2")?, "fistweap"), Creatures.Files, Scripts.Off, Noted } {
+            provide { TiedEffects } {
+                let (world, _, other, _) = last_world()?
+                world.texts = .Some(["Jan", "Zoe", "Zoe", "Zo", "Minsc"])
+                let opcode = world.rules.opcode("Usability:ItemUsability").get()?
+                // a name of his own, the number of his name, the number of the effect, and whether it is about him
+                for (own, name, text, is_meant) in [("", 1u32, 1u32, true), ("", 1, 2, true), ("", 1, 3, false), ("", 1, 0, false), ("Zoe", 0, 2, true), ("Zoe", 0, 0, false)] {
+                    let who = new_target(mut world, [(gemrb.ie.IE_CANUSEANYITEM, 0)])?
+                    let _ = world.modify_actor(who) { mut a =>
+                        a.long_name = own.clone()
+                        a.long_name_ref = name
+                    }
+                    let fx = opcode_effect(opcode, text, 10, PERMANENT_AFTER_BONUSES, 0)
+                    fx.effect.source_name = resource("WSWORD")
+                    let _ = added_by(mut world, other, who, fx)
+                    if may_use(world, who) != (if is_meant { "00" } else { "11" }) { std.test.fail_msg("name '$own' or $name, text $text: ${may_use(world, who)}") }
+                    gone(mut world, who)
+                }
+            }
+        }
+    }
+}
 
 // ---- the known differences ----
 

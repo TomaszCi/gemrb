@@ -94,7 +94,7 @@ Each stage starts after the one before it is ticked in `tasks.md`.
 - **C++:** FX:6448 to 8686, and the functions of the core that these opcodes call: `GetNearestEnemyOf`, `GetNearestOf` (`GSUtils.cpp:1950`, 1994), `GetRandomEnemySeen`, `DisplayTrackString` (`Map.cpp:3471`, 3385), `RestoreSpellLevel`, `CopySelf`, `CheckPuppet` (`Actor.cpp:9333`, 10707, 2638).
 - **Fills in:** the rest of the above, removing map notes, a copy of an actor with all that he has, puppets, and a mark for an effect whose handler goes on after a nested call (`is_working`). The five slices, the vectors, what each handler does after a nested call and what waited for this stage are in the section "Stage 4" at the end of this file. 0xe8 (6457 to 6713) with 0xea and 0x100 to 0x102 is a slice of its own.
 - **From WS-11:** `death.blood:240` with ProjectImage (6836), `stats.blood:407` with PuppetMarker (6890), and the short rest (`rest.blood:455`).
-- **Defects:** D1070 to D1094 and D1172 to D1176. D1070 to D1090 were confirmed by reading the lines, and none was dropped. D1077 is corrected in both places. The table is in `proposal.md`.
+- **Defects:** D1070 to D1094 and D1172 to D1180. D1070 to D1090 were confirmed by reading the lines, and none was dropped. D1077 is corrected in both places. The table is in `proposal.md`.
 - **Open points:** 104 to 125 in `migration/blood/ws-12-effects.md`. 101 is settled in slice 2. Level drain (D1056), slow poison (D1086) and the order of a short rest were decided by the user.
 
 ### Stage 5
@@ -1167,7 +1167,7 @@ With code of their own:
 - `explore(u)` (7348), `disable_summons(u)` (7403), `chaos_shield(u)` (7827: the amount, one of two icons, the overlay of a bounce).
 - `force_surge(u)` (7596) is `change(…, 1, parameter2, false)`. The value is always 1 and the kind is the second parameter, see open point 107.
 - `scripting_state(u)` (7612): the numbers 0 to 99. C++ allows 100, which is the stat 256 and changes nothing. `change_stat` refuses it too.
-- `critical_bonus(u)` (7849, D1176): `World.is_about_weapon` of `attack.blood:222`, which loses its `priv`, with the weapon in use. The weapon counts only if the effect asks for it: the kind 1, a type of thing, or `is_variable` 1 to 3. Then an effect without a file of the weapon ends. A plain bonus works without any file, as T784 needs.
+- `critical_bonus(u)` (7849, D1176): `World.is_about_weapon` of `attack.blood:222`, which loses its `priv`, with the weapon in use. The weapon counts only if the effect asks for it: the kind 1, a type of thing, or `is_variable` 1 to 3. While the weapon does not fit, the effect stays in the list and adds nothing (D1180). That is so for a weapon without a file too: it does not fit. A plain bonus works without any file, as T784 needs.
 - `concealment(u)` (8078, D1077) and `uncanny_dodge(u)` (8098, D1079, D1080), see below.
 - `set_stat(mut world, mut fx, target)` (8137): the kind of the change is the high word. 387 to 399 become DamageBonusModifier2 with the second parameter of the table `4, 2, 9, 3, 1, 8, 6, 5, 10, 7, 11, 12, 13`, 400 is the encumbrance, and all others from 256 on end.
 - `save_bonus(u)` (8271): the five of `SAVING_THROWS`, each with `change`.
@@ -1178,7 +1178,7 @@ With code of their own:
 
 **`gemrb.world`**: `attack.blood:352` reads the concealment without the mask (D1077).
 
-**Defects.** D1077 (8081, `Actor.cpp:7540`), D1078 (7583), D1079 (8103), D1080 (8102), D1082 (8197), D1176 for the weapon (7852).
+**Defects.** D1077 (8081, `Actor.cpp:7540`), D1078 (7583), D1079 (8103), D1080 (8102), D1082 (8197), D1176 for the weapon (7852), D1180 (7853).
 
 - D1077: the amount is held between 0 and 100. The low byte of the stat is the concealment of the target, and what is above it is the malus of the attacker. The low byte never gets more than 100, as two effects would carry into the malus. `attack.blood:352` is `(stat >> 8) + (stat & 0xff)`. Each half is held at 100 where a handler adds to it, and not where the blow reads it, as T681 puts a malus of 101 into the stat. The committed fights have 36 (`& 0x64` leaves it at 36) and 0x3200, so they stay.
   The stat has a limit of 255 (`Actor.cpp:1504`, `HIGHEST` in `stat_changes.blood`), which cuts every malus. So the handler writes the modified stat itself, as `immunity` does for D1164, and the limit for all others stays.
@@ -1233,7 +1233,7 @@ C++ about 360 lines and 100 of `GSUtils.cpp`, Blood about 330. First `is_working
 - D1071: the conditions 16 to 18 (somebody dies, the target dies, is turned) keep what they have found. The limit of half a second then counts for all conditions of this kind. Died has no mark for what a refresh has seen, so without the limit it would cast in each refresh until the trigger is cleared. A refusal takes the marker away in C++. For these three conditions it stays, or every second refresh would cast.
 - D1072: the distance is measured to the nearest one. The kind "extra" (14) does this already.
 - D1091: "the origin sees" asks whether the origin sees the other one. So somebody who is blind or has a short sight does not find an enemy only because the enemy sees him. Somebody dead finds nobody with this question, as in C++, where nobody sees a dead one.
-- D1093: a contingency ends before it casts. Any other effect writes the one whom it aims at and the time into the parameters 4 and 5, holds its entry and then casts. In C++ the marker comes after the cast.
+- D1093: a contingency ends before it casts. Any other effect writes the one whom it aims at and the time into the parameters 4 and 5, holds its entry and then casts. In C++ the marker comes after the cast. This holds for the entry itself. The loop outside goes on behind it, so what stands there works in the nested refresh and once more, as in C++ (open point 137).
 - D1173: `GetSpellDistance` with a place gives pixels, and `WithinPersonalRange` takes feet and multiplies again. Blood asks `is_within_range` with the feet of `casting_distance`. So a fire shield no longer answers an archer at the other end of the screen, which the comment "fire shields also have a range check" asks for. A spell with the range 0 still fails.
 - D1174: the hit points have a sign. Somebody with less than 0 hit points has less than half.
 - D1172: the names and the level are read, then the stored sequencer and the own entry end, then the spells are cast. Afterwards the owner goes on with the spell that he was casting (unlike C++, open point 117).
@@ -1274,7 +1274,7 @@ C++ about 200 lines and 150 of `Actor.cpp`, Blood about 380.
 
 **Defects.** D1076 (7156), D1087 (7153), D1088 (`Actor.cpp:9346`), D1089 (`Actor.cpp:9349`), D1090 (`Actor.cpp:9339`), D1094 (6840, `Actor.cpp:10760`, 2702), D1175 for DropWeapon, D1176 for MassRaiseDead without an owner, D1178 (8632 to 8634).
 
-- D1094: in C++ each effect of the list is applied to the copy **for the first time**. So the aid of a cleric adds its hit points to a base that has them already, dice are rolled again, an effect with a delay counts it again from a number that is already a time of the game, and an effect for the whole party reaches the party a second time. A ProjectImage that waited is in the list and makes a copy of the copy, without end. Blood gives the copy the entries as they are, without those that have ended, and refreshes it.
+- D1094: in C++ each effect of the list is applied to the copy **for the first time**. So the aid of a cleric adds its hit points to a base that has them already, dice are rolled again, an effect with a delay counts it again from a number that is already a time of the game, and an effect for the whole party reaches the party a second time. A ProjectImage that waited is in the list and makes a copy of the copy, without end. Blood gives the copy the entries as they are, without those that have ended and without all of ProjectImage, and refreshes it. Another ProjectImage that still waits would make one more image from each copy.
   The vectors compare copies with effects that do nothing else the first time.
 - In C++ the caster of the effects of an image is the image, as each one is added anew. In Blood it stays the one of the entry (a part of D1094). The test replaces it.
 - The script of a mislead image: only its name counts. The AI flag that C++ hands on has no effect, as its slot is not that of the AI script (`Scriptable.cpp:135`).
@@ -1335,8 +1335,8 @@ C++ about 420 lines, Blood about 380.
 **Defects.** D1081 (7994 to 8005), D1083 (8445), D1084 (`Map.cpp:3480`), D1086 (8385), D1092 (8521), D1175, D1176 for a wish without rows and a list for a place without an area.
 
 - D1086, decided by the user: poison gets weaker and does not get longer. The changes, with the numbers of `RPD_*`:
-  "each second" (2) and "one point every n rounds" (3) multiply the parameter 4, the frequency, by 8, where 0 counts as 1. So it hurts 8 times less often with the same amount, and its end stays. "Each round" (4) becomes "each turn" (5) as in C++. In the enhanced editions the amount of 4 is in the parameter 3, which goes into the parameter 1, where 5 reads it.
-  "Each turn" and a percentage stay as they are (open point 122). C++ makes 3 stronger: one point every n rounds becomes n points each round.
+  all kinds that hurt by the parameter 4, the frequency, multiply it by 8, where 0 counts as 1: one point each second (0 and unknown kinds), a percentage (1), points each second (2), one point every n rounds (3), "each turn" (5) and points every n seconds (7). So it hurts 8 times less often with the same amount, and its end stays. "Each round" (4) becomes "each turn" (5) as in C++. In the enhanced editions the amount of 4 is in the parameter 3, which goes into the parameter 1, where 5 reads it.
+  A snake bite (6) and an envenomed blade (8) do not hurt by it and stay as they are (open point 122). A percentage keeps its sum, which it may still reach. C++ makes 3 stronger: one point every n rounds becomes n points each round.
   A wound (`BleedingWounds`, only in IWD2) never reads the parameter 4 (`IWDOpcodes.cpp:2383`). Its kind 2, one point every n seconds, has the seconds in the parameter 1, which is multiplied by 8. The kinds 0 and 1 stay, as in C++ (open point 134).
 - D1081: from a random row down, and after the first one on from the last, each row once. If none fits, nothing is cast. C++ casts the row at which it stops, without a test. With one row C++ asks for the row -1.
 - D1084: without a neighbour there is nobody. The draw stays one for the whole list, also if it meets a friend (open point 114).
@@ -1377,18 +1377,19 @@ C++ about 570 lines and 60 of `Map.cpp`, Blood about 480.
 - `remove_projectiles(mut world, fx, owner, target: Option<ActorId>)` (7475, D1070): each one in the area with this number and within its radius expires, and the effects of the target with this number end.
 - `alter_animations(mut world, fx, owner)` (8577), in `pictures.blood` with `visual_spell_hit(mut world, fx, owner, target)` (8298).
 - `time_stop(mut world, fx, target)` (6448), `weather(mut world, fx)` (8066, with the two lowest bits of parameter1), `shake(mut world, fx)` (7360, D1075), `start_cutscene(mut world, fx)` (7776).
-- `change_variable(mut world, mut fx, target: Option<ActorId>)` for the global (7304) and the local one (7944, D1073, D1074). The name is `variable` if `is_variable` is set, or else the three resources one after the other, each without its zeros. Then the effect keeps the name in `variable`, with `is_variable` 1, as in C++.
+- `change_variable(mut world, mut fx, target: Option<ActorId>)` for the global (7304) and the local one (7944, D1073, D1074). The name is `variable` if `is_variable` is set, or else the three resources one after the other. As in C++, where they go to the bytes 0, 8 and 16, the name ends behind the first one that has fewer than 8 letters. Then the effect keeps the name in `variable`, with `is_variable` 1, as in C++.
 - `float_text(mut world, mut fx, target)` (8399), with `set_head_text`.
 
 **`fx/movement.blood`** (T825): `wing_buffet(mut world, mut fx, target)` (6757), `jump_to_enemy(mut world, fx, target)` (7528, D1179). The list of the enemies there is `actors_who` (public now) with exactly `EA_ENEMY`, see open point 110.
 
-**Defects.** D1070 (7486), D1073 (7320, 7954), D1074 (7317), D1075 (7365), D1085 (`Map.cpp:3398`), D1091 for the trap, D1175 for the trap, D1176 (7127 to 7145, 7475, 8577 without an owner), D1179 (7540).
+**Defects.** D1070 (7486), D1073 (7320, 7954), D1074 (7317), D1075 (7365), D1085 (`Map.cpp:3398`), D1091 for the trap, D1175 for the trap, D1176 (7130, 7141, 7478 without an owner and a target, 8579 without an owner), D1179 (7540).
 
 - D1085: in the second edition the tracker finds something if 1d100 plus the difficulty of the area is **not more** than the skill.
 - D1075: the constant of the line is the timing 2 (while equipped), which shakes for a round. The timings 1 and 9 have no end either and shake for one round too.
 - D1091: C++ asks twice whether the enemy sees the thief (`GSUtils.cpp:1968`, 1973), and never whether the thief sees the enemy. Here both must see each other, so a thief with a short sight sets his trap.
 - D1179: without a living enemy nobody jumps, and no random number is drawn.
-- D1073: a name has up to 32 letters and is not cut after the ninth. The name `RETURN_TO_LONELYWOOD` is for an empty resource (D1074).
+- A projectile whose own effect removes its number while it explodes: `Cleanup` (`Projectile.cpp:2090`) empties its effects at once, so only the first target gets any. The explosion goes on to its end with the state after that, so the sound of the area comes and not the first picture. With explosions left the projectile is gone after the step, and after the last one it burns down. One that flies through its targets is gone too. No difference from C++.
+- D1073: a name has up to 24 letters and is not cut after the ninth. The name `RETURN_TO_LONELYWOOD` is for an empty resource (D1074).
 
 **Files for the coders.** Test: 6448 to 6454, 6757 to 6833, 6928 to 6958, 7070 to 7146, 7304 to 7330, 7360 to 7391, 7475 to 7553, 7776 to 7824, 7909 to 7933, 7944 to 7963, 8066 to 8071, 8298 to 8331, 8399 to 8437, 8577 to 8611; `Map.cpp` 868 to 884, 2755 to 2774 and 3385 to 3415; `GameData.cpp` 512 to 531; `Orientation.h` 95 to 112; `WorldVectorsOpcodes.h` from `LaterWorld with the PlaceFiles` (2911) 120 lines; `opcode_places_tests.blood` 60 to 230.
 Implementation: the same lines; `fx/movement.blood`, its first 80 lines; `fx/pictures.blood`, `spell_hit` only; `area_queries.blood` 475 to 485; `area_loader.blood` 420 to 436; `explosion.blood` 48 to 60; `fog.blood` 45 to 100; `rest.blood` 182 to 232; `timer.blood` 129 to 142; `overhead.blood` 50 to 75; `modal.blood` 376 to 400; `effects.blood` 426 to 433; `events.blood` 90 to 105; `levels.blood`, `kit_name` and `class_name` only.
@@ -1431,7 +1432,7 @@ All rows with "4" in "What waits for WS-12", all of `next-stage.md`, task 2.3.16
 | slow poison (D1086) | slice 4 (T820) | |
 | the limit of traps (7081), `GetTrapLimit`, the caller of traps for `apply_spell_at` | slice 5 (T823) | the trap is cast with `cast_directly_at`. `apply_spell_at` gets its caller through ApplyEffectsList in slice 4. The line 7487 that `next-stage.md` names is RemoveProjectile and asks for no limit |
 | the stand-ins `ApplyEffectCurse`, `Cure:CasterHold`, `Icon:Remove` | slice 4: real in new sections | the old sections keep theirs |
-| the comments `WorldVectorsOpcodes.h:1701` and 2827 | slice 1 and slice 3 correct them (comments only) | |
+| the comments `WorldVectorsOpcodes.h:1703` and 2829 | corrected after the first review (comments only) | |
 | the stand-ins for the eyes, `DeathWard`, `Bane` | | stage 5 |
 | `combat_tests.blood:113` | | stage 5: only spells of the Icewind Dales give a bonus of the shield |
 | `dispatch.blood:304`, `shortcut:` | slices 1 to 5 take their names out of the arm | stage 6, with the last handler |

@@ -223,7 +223,7 @@ Numbers in brackets are lines of `gemrb/plugins/FXOpcodes/FXOpcodes.cpp`. They w
 | 119 | A time stop without an end has a duration below the time of the game, which wraps, so it lasts very long (6451) | no file is known that does it | keep |
 | 120 | A contingency casts with the power of its effect as the level, and a sequencer with the level of the caster (6698, 7220) | the power is the level of the spell, so a fire shield of a high mage casts like a low one. Another call that stands there as a comment does the same | keep, compare with the original game |
 | 121 | FloatText of the kind 2 never speaks alone, as it needs the bit that one of the kind 1 sets (8420) | the kind 2 could be meant to speak by itself | keep |
-| 122 | SlowPoison leaves a percentage and a poison per turn as they are (8368) | the decision of the user says "weaker" for all poison | keep |
+| 122 | SlowPoison leaves the kinds 6 (snake bite) and 8 (envenomed blade) as they are (8368). Both do nothing by the frequency: they hold the target or take constitution in each refresh, and do no damage (1994, 2008). A poison of the kind 7 with the time 0 and one of the kind 3 with the amount 0 hurt in each refresh, whatever their frequency is | the decision of the user says "weaker" for all poison | keep |
 | 123 | AlterAnimation always adds a projectile, also for the number 0 (8594) | the comment calls it optional | keep |
 | 124 | State:Set with the number 64 sets the luck of the damage to 255 in all games, also where this number is no state (8347) | the number is that of a state of IWD2 | keep |
 | 125 | Giving back spells for a spell trap gives back one spell, of at most the level that it has taken (7235) | the comment says "recall spells" | keep |
@@ -238,6 +238,8 @@ Numbers in brackets are lines of `gemrb/plugins/FXOpcodes/FXOpcodes.cpp`. They w
 | 134 | SlowPoison also slows a wound of IWD2 (8361, `IWDOpcodes.cpp:2383`) | the decision of the user (D1086) spoke of poison, and it is used for wounds in the same sense: one point every n seconds gets 8 times as many seconds, and its end stays. The kinds 0 and 1 stay as in C++ | keep |
 | 135 | StaticCharge uses up a charge also if no enemy is near or there is no area (8489 to 8503). The last one then waits once more with 0 charges and ends without a strike. Its delay is ten times a number in 16 bits, so it wraps from 6554 on (8486) | the text says that the charge dissipates, and no file has such a delay | keep |
 | 136 | RemoveEffectsByResource adds its second parameter to a byte (8208, `EffectQueue.cpp:1476`), so 244 to 255 mean a real timing and not one of the three kinds | no file of a game has such a number | keep |
+| 137 | If the spell of a contingency or a fire shield refreshes its caster, all effects behind it in the list work twice in this refresh: in the nested one, and when the loop outside goes on (`EffectQueue.cpp`, ApplyAllEffects). Blood has the same order, and D1093 is only about the entry itself | a bonus counts double until the next refresh. To stop the outer loop would change every nested refresh | keep |
+| 138 | Who looks for tracks once sees the marks until he leaves the area. `SetTracker` (`GameControl.cpp:94`) has one caller, only the drawing takes the tracker back (572), and the end of Reveal:Tracks does not. In Blood `control.tracker` stays too | the effect has a duration | keep |
 
 ## A handler that gives its effect a new timing
 

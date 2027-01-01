@@ -118,7 +118,7 @@ Stage 1, found by reading all of `Effect.*`, `EffectQueue.*`, `EffectMgr.h` and 
 | D1070 | RemoveProjectile looks only at the first projectile of the area, as the loop never goes on (7486) | each one that fits | yes |
 | D1071 | the conditions 16 to 18 of a contingency (a death, a turning) never hold, as what they found is written over (6662) | they hold, with the same limit of half a second | yes |
 | D1072 | "somebody within 4 or 10 feet" measures to the target of the spell and not to the nearest one (6573, 6578) | to the nearest one | yes |
-| D1073 | the names of variables are cut after 9 bytes (7320, 7954) | the whole name, up to 32 letters | yes |
+| D1073 | the names of variables are cut after 9 bytes (7320, 7954) | the whole name, up to 24 letters in three parts. As in C++ it ends behind the first part that has fewer than 8 letters | yes |
 | D1074 | the variable for an empty name is `RETURN_TO` and not `RETURN_TO_LONELYWOOD`, by the same cut (7317) | the whole name | yes |
 | D1075 | a shaking without an end compares its timing with a result, so nothing shakes (7365) | one round | yes |
 | D1076 | the end of a thing that lasts for days is a number of ticks, cut to 16 bits, where an hour is meant (7156, `Inventory.cpp:2229`) | the hour in which the effect ends. Without an end the thing stays | yes |
@@ -131,23 +131,24 @@ Stage 1, found by reading all of `Effect.*`, `EffectQueue.*`, `EffectMgr.h` and 
 | D1083 | without `smtables.2da` a null pointer is used (8445) | no monster comes | read |
 | D1084 | a random enemy of an area without neighbours is read outside of a list (`Map.cpp:3480`) | there is none | read |
 | D1085 | in the second edition more skill makes tracking worse, as the comparison is the wrong way round (`Map.cpp:3398`) | 1d100 and the difficulty must not be more than the skill | yes |
-| D1086 | slow poison makes poison stronger: seven times the damage for a longer time, or several points instead of one (8370 to 8391). In the enhanced editions the amount of a poison per round is lost too | less damage in the same time (decided by the user). Points per second and one point for some rounds come 8 times less often, and per round becomes per turn | yes |
+| D1086 | slow poison makes poison stronger: seven times the damage for a longer time, or several points instead of one (8370 to 8391). In the enhanced editions the amount of a poison per round is lost too | less damage in the same time (decided by the user). Every kind that hurts by the frequency in the parameter 4 comes 8 times less often, and per round becomes per turn | yes |
 | D1087 | a thing for a familiar without a member 1 uses a null pointer (7153) | nobody gets it | read |
 | D1088 | giving back spells of all books finds none, as the mask leaves all books out (`Actor.cpp:9346`). So a short rest gives back nothing | all books count, wizard before priest | yes |
 | D1089 | giving back spells asks for the highest level each time (`Actor.cpp:9349`) | it goes down level by level | yes |
 | D1090 | in IWD2 the kind for wizards gives back only the spells of a cleric, and the kind for priests only those of a bard (`Actor.cpp:9339`, 9342, `Spellbook.cpp:819`) | the books of all wizards, and those of all priests | yes |
-| D1091 | "the origin sees the enemy" asks whether the enemy sees the origin (`GSUtils.cpp:1973`, 2009). Contingencies and traps use it | the sight of the origin counts | yes |
+| D1091 | "the origin sees the enemy" asks whether the enemy sees the origin (`GSUtils.cpp:1973`, 2009). Contingencies and traps use it | the sight of the origin counts. For a trap both must see each other | yes |
 | D1092 | StaticCharge hands its kind of saving throw on as the critical bonus of the damage, as D1119 in PST (8521). Outside of PST this bonus is set to 0 (`Actor.cpp:4337`), so the value is lost, and no blow is critical | it goes into the flags of the blow, as for the opcode of damage. There is no new roll | yes |
-| D1093 | a contingency or a fire shield whose spell refreshes its caster casts without end, as the effect is in the list, and its marker comes after the cast (6698 to 6710) | once | read |
+| D1093 | a contingency or a fire shield whose spell refreshes its caster casts without end, as the effect is in the list, and its marker comes after the cast (6698 to 6710) | once for the entry itself. What stands behind it works twice, as in C++ (open point 137) | read |
 | D1094 | an image gets each effect of its master for the first time again: hit points are added twice, dice are rolled anew, delays count from a time and not from a length, and effects for the party reach it again. An image with a delay copies itself without end (6840, `Actor.cpp:2702`, 10760) | the copy has the same effects with the same numbers and times. One image | yes |
 | D1172 | Sequencer:Activate ends the stored sequencer only after its casts, so a spell that refreshes the caster starts it again, and the pointer to the stored one can be gone (7213 to 7227) | both end before the casts | read |
 | D1173 | the range of an answer to a hit is turned from feet into pixels twice, so it is never too far (6686 to 6691, `GSUtils.cpp:2060`, `Core.cpp:213`) | in feet | yes |
 | D1174 | conditions for low hit points compare without a sign, so hit points below 0 are never low (6547 to 6555, 6627, 6631) | they are | yes |
 | D1175 | effects that waited work again inside of the refresh that they cause: ApplyEffectCurse, ApplyEffectRepeat, StaticCharge, GenerateWish, ApplyEffectsList, SetTrap and DropWeapon (7070, 7284, 7421, 7627, 7975, 8282, 8467), as D1061 and D1062 | once | DropWeapon yes, the others read |
-| D1176 | a missing owner, area or weapon, or a table without rows ends the program (6511, 6648, 6677, 7130, 7141, 7478, 7852, 7885, 7991, 8291, 8594) | nothing happens. A cast on a condition stays and casts nothing. MassRaiseDead raises the members where they are, as D1153 | read |
+| D1176 | a missing owner, area or weapon, or a table without rows ends the program (6511, 6648, 6677, 7130, 7141, 7478, 7852, 7885, 7991, 8291, 8579). Without an area the notes, projectiles and animations are safe in C++ | nothing happens. A cast on a condition stays and casts nothing, and a critical bonus stays too (D1180). MassRaiseDead raises the members where they are, as D1153 | read |
 | D1177 | the malus of the blind in IWD2, 50 above the low byte, is cut to 255 (3109, `Actor.cpp:1504`). So they have a concealment of 99 percent and no malus | half of their own blows miss, and they have no concealment by it | yes |
 | D1178 | a swap of hit points compares them without a sign, so whoever is below 0 has more than anybody above (8632 to 8634) | with their sign | yes |
 | D1179 | TeleportToTarget without a living enemy asks for a random number from 1 to 0, as the list of the targets is empty and never null (7540, `Matching.cpp:251`, `RNG.h:55`). With asserts the program ends, without them one number is drawn | nothing happens, and nothing is drawn | read |
+| D1180 | CriticalHitModifier ends for good when its owner changes to a weapon that it does not fit (7853) | it stays, adds nothing meanwhile, and works again with its weapon | yes |
 
 Lines without a file are those of `FXOpcodes.cpp`. The test coder writes "yes" when a run has shown them.
 
@@ -159,12 +160,12 @@ Numbers without a description are free.
 | 1 | D1004 to D1019 | to D1019 | above |
 | 2 | D1020 to D1044, D1153 to D1161 | all | above |
 | 3 | D1045 to D1069, D1162 to D1171 | all | above |
-| 4 | D1070 to D1094, D1172 to D1179 | all | above |
+| 4 | D1070 to D1094, D1172 to D1180 | all | above |
 | 5 | D1095 to D1114 | to D1102 | `design.md`, "Stage 5" |
 | 6 | D1115 to D1134 | to D1123 | `design.md`, "Stage 6" |
 | 7 | D1135 to D1144 | none | |
 | 1, more | D1145 to D1152 | all | above |
-| free for any stage | from D1179 | none | |
+| free for any stage | from D1181 | none | |
 
 ## Out of scope
 
@@ -227,11 +228,11 @@ The user switched to the mode `auto` on 2026-12-31: there is no stop after the p
 - **The upgrade of Blood to 0.0.30** (`openspec/changes/blood-0-0-30`) comes after WS-12, decided by the user on 2027-01-01. The stages 4 to 7 run with 0.0.23.
 - **Experience of summoned creatures** (open point 68): as in C++, which has a comment that doubts it.
 - **The seven eyes** and the other stand-ins (`AvatarRemovalModifier`, `DeathWard`, `ApplyEffectCurse`, `Icon:Remove`, `Cure:CasterHold`) stay for the stages that port them.
-- **Numbers of stage 4:** requirements R353 to R358, scenarios T804 to T826, differences D1070 to D1094 and D1172 to D1179, open points 104 to 136. None of D1070 to D1090 was dropped. D1091 to D1094 and D1172 to D1176 were found while planning, D1177 to D1179 by the test coders.
+- **Numbers of stage 4:** requirements R353 to R358, scenarios T804 to T826, differences D1070 to D1094 and D1172 to D1180, open points 104 to 138. None of D1070 to D1090 was dropped. D1091 to D1094 and D1172 to D1176 were found while planning, D1177 to D1179 by the test coders, D1180 and the open points 137 and 138 in the first review.
 - **Slices of stage 4:** numbers, contingencies, copies, effects, area. Five, as the contingencies are a slice of their own and four would give slices of more than 20 handlers with code of their own.
 - **An effect whose handler goes on after a nested call** (open point 101), stage 4, slice 2: its entry stays live with the mark `is_working`, and a nested refresh passes it over. So what ends it meanwhile wins, as in C++. The alternative, to compare the entry after the call with what it was, does not work: an entry that has ended already cannot be ended again, so nothing would show.
 - **An image takes the list of its master as it is** (D1094). The alternative, to apply each effect again and correct only the delays, would still add hit points twice.
-- **SlowPoison in numbers** (D1086): 8 times less often. 8 is the factor by which C++ makes the time longer. Poison per round becomes poison per turn as in C++, which is 10 times less. A percentage and a poison per turn stay (open point 122).
+- **SlowPoison in numbers** (D1086): 8 times less often. 8 is the factor by which C++ makes the time longer. Poison per round becomes poison per turn as in C++, which is 10 times less. All other kinds that hurt by the frequency get it 8 times less often, also a percentage and a poison per turn. A snake bite and an envenomed blade do not hurt by it and stay (open point 122).
 - **Books for RestoreSpells** (D1088 to D1090): within a kind the level counts before the book. "All" means wizards, then priests, then innate spells, songs and shapes, which follows the order that the user gave for a short rest.
 - **The level of a short rest:** it stops when its 10 levels for each hour are used up, and the last spell may have a higher level than what is left, as the loop of C++ does.
 - **Somebody dead finds nobody** (D1091): C++ gets this from the swapped question, as nobody sees a dead one. With the question the right way round Blood asks it of its own, so a contingency of a dead one for "an enemy is near" does not cast.

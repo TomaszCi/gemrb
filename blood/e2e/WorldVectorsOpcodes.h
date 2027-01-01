@@ -1700,7 +1700,7 @@ static std::string LeavingMore(const Actor* who)
 // (0 is, and is no member) for the vanishing.
 // Summoning: "number added result OpcodeFacts; triggers of the summoner", the newcomers and the animations of the area, then for 3 refreshes of the newcomers at once, one tick before the end and at the end "number ticks newcomers; animations", events.
 // Vanishing: the lines of OpcodeSteps with the animations of the area, until he leaves.
-// AvatarRemovalModifier, which hides a creature while its animation plays, stays in the list and does nothing, as its handler belongs to stage 4.
+// AvatarRemovalModifier, which hides a creature while its animation plays, stays in the list and does nothing, as these lines are from before its handler was ported and the tests keep the stand-in.
 static void SummonOpcodes(VectorFile& file, const std::string& game)
 {
 	const OpcodePeople people = OpcodeWorld(game, CombatFiles("-", "projectiles"));
@@ -2826,7 +2826,7 @@ static void TypesInUse(VectorFile& file, const std::string& game)
 // Inputs 7726, 400 times, each with the seed 7726 + number: opcode 0..5 (0 to 2 ReplaceCreature, 3 RemoveCreature, else ForceVisible), kind of the replacement 0..3, its creature 0..3 (0 has no file, 1 PROTAGON, else RABBIT; no file in IWD2, as these files have fewer slots than it needs and C++ ends), one who has just died 0..3 (0 is), a name
 // of a dead one that counts 0..1, a corpse that stays 0..1, a member 0..3 (0 is, and not just dead), caster 0..3 (the member, an enemy, a door, nobody), the allegiance 0..1 (enemy, neutral), a name to remove 0..3 (none twice, BODYGUAR, NOBODY), a target of
 // the removal 0..1, kinds 0..2 of an invisibility in the list 0..3 (from 3 on none), the state in the base 0..1, a puppet 0..3 (0 has none, else IE_PUPPETTYPE 1 or 2), WaitingTime. The bodyguard, who is the puppet, is new in each case, has the
-// marker in his list, is dead, so that the refresh does not ask for him (CheckPuppet, stage 4), and nobody refreshes him. A stranger is worth 100 points.
+// marker in his list, is dead, so that the refresh does not ask for him (CheckPuppet), and nobody refreshes him. A stranger is worth 100 points.
 // "number added result OpcodeFacts HarmMore BodyMore; bodyguard and his list; party, experience of the member", the variables of the game and the newcomers, and the same in refreshes after laterTicks, until he leaves.
 static void ReplaceOpcodes(VectorFile& file, const std::string& game)
 {

@@ -19,7 +19,7 @@ HERE = Path(__file__).parent
 
 CHARISMA, CONSTITUTION, FATIGUE, MARK, DIMENSION_DOOR, SPELL_HIT = 6, 10, 93, 100, 124, 141
 DAMAGE, STRENGTH, CREATE_MAGIC, REVEAL_AREA, CREATE_INVENTORY, AID = 12, 44, 111, 117, 122, 129
-LEARN, ADD_SPELL = 147, 171
+LEARN, ADD_SPELL, SET_TRAP = 147, 171, 252
 # kinds of targets
 SELF, PRESET, PARTY = 1, 2, 3
 # timings
@@ -205,6 +205,8 @@ def area():
         spell(f"area/{name}.spl", [(1, SNARE, [effect(MARK, 20 + i)]), (9, SNARE, [effect(MARK, 30 + i), effect(FATIGUE, 1)])])
     for i, name in enumerate(("etrapf", "etraplnf", "spcl9trf")):
         spell(f"area/{name}.spl", [(1, 0, [effect(MARK, 40 + i), effect(MARK, 50 + i, SELF)])])
+    # the spell of a thief that sets one
+    spell("area/ethief.spl", [(1, 0, [effect(SET_TRAP, 0, timing=PERMANENT, resource=b"ETRAP"), effect(MARK, 60, timing=PERMANENT)])])
 
     # the other kits and classes have the 2 of the second line
     (HERE / "area" / "traplimt.2da").write_text("2DA V1.0\n2\n LIMIT\nTHIEF 4\nKIT_ONE 6\nKIT_TWO 1\n")

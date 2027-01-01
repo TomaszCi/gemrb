@@ -562,6 +562,7 @@ The opcodes from 0xe7 on SHALL change stats, states and the use of things as in 
 - **GIVEN** each opcode that changes a stat, sets a stat or names a song or a spell for a backstab, and critical hits for a kind of weapon
 - **WHEN** a Blood test applies them with each kind of change, with and without a delay, and refreshes the target
 - **THEN** the stats, the song, the list and the results are those of C++
+- **AND** a bonus for a kind of weapon stays while another one is in use, adds nothing then, and works again when its weapon is back (D1180)
 
 #### Scenario: T806 Concealment, a bonus to hit and a dodge
 - **GIVEN** concealments of 0 to 100 percent on both sides of a blow, a bonus to hit that lasts for good, and dodges with their special bits
@@ -595,7 +596,7 @@ Spells that wait for a condition or an order SHALL be cast once for each time th
 #### Scenario: T810 A cast that refreshes its target
 - **GIVEN** a contingency and a fire shield whose spell refreshes the one who casts it
 - **WHEN** a Blood test lets their condition hold
-- **THEN** each spell is cast once, the contingency ends and the shield stays (D1093)
+- **THEN** each spell of the effect itself is cast once, the contingency ends and the shield stays (D1093)
 
 #### Scenario: T811 Sequencers
 - **GIVEN** a member and a stranger, and a sequencer with one to three spells
@@ -616,7 +617,7 @@ Images SHALL follow their master, and things, hit points and used spells SHALL c
 - **GIVEN** a caster with things, a book and effects, and each kind of image
 - **WHEN** a Blood test makes the image
 - **THEN** its stats, things, book, script, spell and end are those of C++
-- **AND** its effects are those of the caster with the same numbers and times, they do not reach the party, and an image with a delay is made once (D1094)
+- **AND** its effects are those of the caster with the same numbers and times, they do not reach the party, and an image with a delay is made once, also if another one waits (D1094)
 
 #### Scenario: T814 Images and their masters
 - **GIVEN** a master with an image of each kind
@@ -660,8 +661,8 @@ Effects SHALL find, end and change other effects as in C++, and an effect that a
 #### Scenario: T820 Slow poison
 - **GIVEN** each kind of poison, and a wound
 - **WHEN** a Blood test slows it and runs its whole time
-- **THEN** a poison with points per second, per round or for some rounds does less damage and ends when it would have ended (D1086)
-- **AND** a percentage and a poison per turn stay as they are
+- **THEN** each kind that hurts by its frequency does less damage and ends when it would have ended (D1086)
+- **AND** a percentage that is small still comes to its sum, only later, and a snake bite and an envenomed blade stay as they are
 
 #### Scenario: T821 Static charge
 - **GIVEN** a charge with and without a spell, with a neighbour and without
@@ -683,6 +684,7 @@ Effects SHALL change the area, its projectiles and pictures, the map, the weathe
 - **WHEN** a Blood test sets traps, writes and removes notes, looks far away and looks for tracks
 - **THEN** texts, traps, notes, explored places, events and random draws are those of C++
 - **AND** an enemy counts if each of the two sees the other (D1091), and a trap that waited is set once (D1175)
+- **AND** a trap that comes from a spell of the thief is set where he stands, and the other effects of the spell reach him
 - **AND** in the second edition more skill makes tracking better (D1085)
 
 #### Scenario: T824 Projectiles and animations of an area
@@ -690,15 +692,18 @@ Effects SHALL change the area, its projectiles and pictures, the map, the weathe
 - **WHEN** a Blood test removes projectiles, shows hits and changes animations
 - **THEN** projectiles, pictures and the list of the target are those of C++
 - **AND** each projectile of the area that fits is removed (D1070), and a missing owner ends nothing (D1176)
+- **AND** a projectile that removes its own number has no effects for its further targets, and is gone or burns down as in C++
 
 #### Scenario: T825 Pushing and jumping
 - **GIVEN** creatures of several sizes, a wind in each direction, and enemies near and far
 - **WHEN** a Blood test refreshes them for some ticks, and lets one jump to an enemy
 - **THEN** places, colors and random draws are those of C++
-- **AND** without a living enemy nobody jumps and nothing is drawn (D1179)
+- **AND** without a living enemy whom he sees nobody jumps and nothing is drawn (D1179)
 
 #### Scenario: T826 Time, weather, shaking, cutscenes, variables and texts
 - **GIVEN** a game with variables, a party and a list of texts
 - **WHEN** a Blood test stops the time, changes the weather, shakes the screen, begins a cutscene, sets and adds to variables and shows texts over a head
 - **THEN** the state of the game, its events and the action of the cutscene are those of C++
-- **AND** long names of variables are whole (D1073, D1074), and a shaking without an end lasts one round (D1075)
+- **AND** long names of variables are whole, and a part with fewer than 8 letters ends them (D1073, D1074)
+- **AND** a spoken line over the head uses the channel and the place of any other one
+- **AND** a shaking without an end lasts one round (D1075)
