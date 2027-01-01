@@ -125,7 +125,7 @@ Rules without a version:
 
 | Finding | Decision |
 |---|---|
-| 1 | a defect, with the next free D number: a bonus that is lost for good when its owner changes the weapon is plainly wrong. The effect stays in the list and adds nothing while the weapon does not fit. The committed lines stay, and the test undoes the difference |
+| 1 | a defect, D1180: a bonus that is lost for good when its owner changes the weapon is plainly wrong. The effect stays in the list and adds nothing while the weapon does not fit. The committed lines stay, and the test undoes the difference |
 | 2 | stays as in C++, as an open point. To stop the outer loop would change every nested refresh of the stages 2 to 4. The text of D1093 says that it holds for the entry itself |
 | 3 | corrected: the image does not get entries of ProjectImage. A second entry that waits goes into T813 |
 | 4 | corrected in the sense of the user's decision, weaker for all poison: every kind whose handler reads the fourth parameter as its frequency gets slower in the same way. Open point 122 names exactly those that are left |
