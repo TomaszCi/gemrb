@@ -648,7 +648,7 @@ C++ about 690 lines, Blood about 600.
 - `World.set_script` is there from slice 2, and gets its opcode here.
 - `Spellbook.add_slots` is there. `Spellbook.take_bonus` loses its `shortcut:` (`spellbook.blood:569`): from the last effect back to the first one that ends all are undone, and then those that stay are applied again. What an effect does to a level is in one function `slots_change(e: Effect, level) -> Option<i32>` (0 doubles), which `fx/things.blood` uses too. Without a later effect that stays this is the rule of D907. A count from the slots alone is not enough, as slots can have a bonus that no effect of the list gave.
 - `World.set_position` gets a last parameter `circle: bool = false`, which hands the size of the circle to `Terrain.adjust_position`: SummonCreature places with it (`Interface.cpp:1801`), and draws other random numbers without it.
-- `World.create_item_in(mut world, id, name, slot: u64, charges: [i32; 3]) -> bool` (SetSlotItemRes, `Inventory.cpp:1657`: an empty name empties the slot, and a thing without a file comes into it).
+- `World.create_item_in(mut world, id, name, slot: u64, charges: [i32; 3])` (SetSlotItemRes, `Inventory.cpp:1657`: an empty name empties the slot, and a thing without a file comes into it).
 - `World.summon(mut world, name, animation, owner: Option<ScriptableRef>, target: Option<ActorId>, at, side: i32, level: i32, end: Option<LiveEffect>, marks: bool = true) -> Option<ActorId> needs {files}, Effects, GuiRules, Creatures` (SummonCreature, `Interface.cpp:1704` to 1843), in a new file `summons.blood`. The limit is `Tables.summoning_limit`, the count `World.count_summons`. Its other callers are in stages 3 and 5.
 
 **`fx/looks.blood`** (T766 to T768)

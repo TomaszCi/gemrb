@@ -154,6 +154,11 @@ From the plan of stage 2, all read and not run. Lines are those of `gemrb/plugin
 | 63 | Whoever is raised in another area faces in the direction of the second parameter, which is the kind of change for `CurrentHPModifier` (951; read) | the number means something else there | keep |
 | 64 | If a poison of a percentage hurts in its first application, this part is not taken off the total (1956 to 1962; read) | one part too much | keep |
 | 65 | A disease of the kind "seconds" with the amount 0 hurts in each refresh (3172; read) | the amount is the pause, so 0 is no sensible value | keep |
+| 66 | A change of the party's reputation of the kinds 4 and up with a number below 0 gives the highest reputation (3666 to 3672; read) | D1043 corrects only the kind 3 | keep, until a file has such a number |
+| 67 | Gold by a percentage is counted in 32 bits and wraps with much gold (3622; read) | 43 million gold with 100 per cent are needed | keep |
+| 68 | `SummonCreature` takes the experience (`IE_XP`) of a creature from the level and not its value (`Interface.cpp:1836`, with a FIXME there; read) | creatures of a file mostly have no experience, so only one comes | look again in stage 3, whose opcodes give a level |
+| 69 | A magic weapon for two hands beside a shield destroys what was in the magic slot, although the spell fails (3721 to 3729; read) | the spell should change nothing | keep |
+| 70 | A delayed `Item:Remove` of a worn thing may take a second one, as taking it off refreshes and runs the effect again (3747; read) | the same pattern as D1158 | see review round 1 |
 
 ## A handler that gives its effect a new timing
 

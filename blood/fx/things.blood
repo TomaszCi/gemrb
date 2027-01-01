@@ -5,22 +5,94 @@
 /// Handlers of effects for spell slots and for things that are made, removed and freed from a curse.
 namespace gemrb.fx
 
-// shortcut: nothing here works yet, task 2.2.8 of WS-12 writes the handlers
+/// The kind of a removal whose sound is the second resource.
+const OWN_SOUND: u32 = 2
 
 /// fx_bonus_priest_spell_slots (kind 0) and fx_bonus_wizard_spell_slots (1)
-fn bonus_slots(mut _world: gemrb.world.World, _fx: gemrb.world.LiveEffect, _target: gemrb.world.ActorId, _kind: u64) -> Result needs { std.Log, gemrb.res.Resources } { .Applied }
+fn bonus_slots(mut world: gemrb.world.World, fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId, kind: u64) -> Result needs { std.Log, gemrb.res.Resources } {
+    let books = world.rules.books()
+    let _ = world.modify_actor(target) { mut a =>
+        for level in 0u64..gemrb.world.HIGHEST_SPELL_LEVEL {
+            if gemrb.world.slots_change(fx.effect, level) is .Some(count) { a.spellbook.add_slots(books, kind, level, count) }
+        }
+    }
+    .Applied
+}
 
-/// fx_remove_curse
-fn remove_curse(mut _world: gemrb.world.World, _fx: gemrb.world.LiveEffect, _target: gemrb.world.ActorId) -> Result needs {
+/// fx_remove_curse: only from the things with this name, if there is one. Kind 1 is that of PST.
+fn remove_curse(mut world: gemrb.world.World, fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId) -> Result needs {
     std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.GuiRules
-} { .Applied }
+} {
+    if fx.effect.parameter2 == 1 {
+        world.end_effects(target, "JumbleCurse")
+        return .NotApplied
+    }
+    let name = fx.effect.resource
+    let i = if world.actor(target) is .Some(actor) { actor.inventory.slots.len() } else { 0 }
+    while i > 0 {
+        i -= 1
+        if world.rules.slot_effects(i) == 0 { continue }
+        // C++ has no check for an empty slot (D1030)
+        let .Some(entry) = world.carried(target, i) else { continue }
+        if (!name.is_empty() && entry.item.name != name) || entry.item.flags & gemrb.world.CURSED == 0 { continue }
+        world.put_away(target, i)
+    }
+    world.end_effects(target, "ApplyEffectCurse")
+    .NotApplied
+}
+
+/// MaybeTransformTo: an effect for a time stays as one with this opcode, which works when the time is over.
+priv fn becomes(world: gemrb.world.World, mut fx: gemrb.world.LiveEffect, name: str) -> Result {
+    if fx.effect.timing & 0xff != 0 { return .NotApplied }
+    let .Some(opcode) = world.rules.opcode(name) else { return .NotApplied }
+    fx.effect.opcode = opcode
+    fx.effect.timing = gemrb.world.AFTER_DELAY
+    .Applied
+}
 
 /// fx_create_magic_item: becomes the opcode Item:Remove if its time ends.
-fn create_magic_item(mut _world: gemrb.world.World, mut _fx: gemrb.world.LiveEffect, _target: gemrb.world.ActorId) -> Result needs {
+fn create_magic_item(mut world: gemrb.world.World, mut fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId) -> Result needs {
     std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.GuiRules
-} { .Applied }
+} {
+    if fx.effect.parameter3 == 0 { fx.effect.parameter3 = fx.effect.parameter1 }
+    if fx.effect.parameter4 == 0 { fx.effect.parameter4 = fx.effect.parameter1 }
+    keep(mut world, target, fx)
+    let slot = world.rules.first_slot(gemrb.world.MAGIC_SLOT).to_u64()
+    let charges = [gemrb.world.signed_of(fx.effect.parameter1), gemrb.world.signed_of(fx.effect.parameter3), gemrb.world.signed_of(fx.effect.parameter4)]
+    world.create_item_in(target, fx.effect.resource, slot, charges)
+    // any second parameter allows one for two hands beside a shield
+    if fx.effect.parameter2 == 0 && needs_free_hand(world, target, slot) {
+        let _ = world.take_item(target, slot, 0)
+        world.report(.Message(gemrb.world.Message {
+            text: .Constant(gemrb.ie.HCStrings.SpellFailed), speaker: .Some(.Actor(target)),
+            tokens: [gemrb.world.Token { name: "REASON", value: "${gemrb.ie.HCStrings.OffhandUsed}" }],
+        }))
+        return .NotApplied
+    }
+    let .Some(item) = world.load_item(fx.effect.resource) else { return .NotApplied }
+    // a weapon without effects must not refresh the wearer, or the spell of some mods never ends
+    let _ = world.set_equipped(target, world.rules.number_of(slot), 0, item.effects.is_empty())
+    becomes(world, mut fx, "Item:Remove")
+}
+
+/// The thing in this slot needs both hands, and something is in the other one.
+priv fn needs_free_hand(world: gemrb.world.World, target: gemrb.world.ActorId, slot: u64) -> bool {
+    let .Some(actor) = world.actor(target) else { return false }
+    let .Some(entry) = world.carried(target, slot) else { return false }
+    let other = world.rules.shield_slot(actor.inventory.equipped)
+    entry.item.flags & gemrb.world.NEEDS_TWO_HANDS != 0 && other >= 0 && world.carried(target, other.to_u64()).is_some()
+}
 
 /// fx_remove_item
-fn remove_item(mut _world: gemrb.world.World, _fx: gemrb.world.LiveEffect, _target: gemrb.world.ActorId) -> Result needs {
+fn remove_item(mut world: gemrb.world.World, fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId) -> Result needs {
     std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.GuiRules
-} { .Applied }
+} {
+    if world.destroy_items(target, fx.effect.resource, 0, 1) == 0 { return .NotApplied }
+    world.check_quick_slots(target)
+    let kind = fx.effect.parameter1
+    if kind == 0 { world.default_sound(gemrb.ie.DS_ITEM_GONE, "GUI") } else if kind <= OWN_SOUND {
+        let name = if kind == OWN_SOUND { fx.effect.resource2 } else { gemrb.strings.ResRef.new("AMB_D02B") }
+        world.report(.Sound(gemrb.world.Sound { name, preset: .ScreenAction, channel: "GUI" }))
+    }
+    .NotApplied
+}

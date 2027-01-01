@@ -5,75 +5,258 @@
 /// Handlers of effects that change how somebody looks, who he is, and what he has earned.
 namespace gemrb.fx
 
-// shortcut: nothing here works yet, task 2.2.8 of WS-12 writes the handlers
+/// All places of a figure in a change of its color.
+const EVERYWHERE: u32 = 0xff
 
-/// fx_set_color_gradient
-fn gradient(mut _world: gemrb.world.World, mut _fx: gemrb.world.LiveEffect, _target: gemrb.world.ActorId) -> Result needs { std.Log, gemrb.res.Resources } { .Applied }
+/// The stats that AIIdentifierModifier sets, by its kind.
+const IDENTITY: [u32; 7] = [
+    gemrb.ie.IE_EA, gemrb.ie.IE_GENERAL, gemrb.ie.IE_RACE, gemrb.ie.IE_CLASS, gemrb.ie.IE_SPECIFIC, gemrb.ie.IE_SEX, gemrb.ie.IE_ALIGNMENT,
+]
+
+// the masks of an alignment, AL_GE_MASK and AL_LC_MASK
+const MORAL_PART: u32 = 3
+const LAW_PART: u32 = 0x30
+
+// what an alignment becomes, by its law part from 0 and then its moral part
+const BOTH_TURNED: [u32; 12] = [0, 0x33, 0x32, 0x31, 0, 0x23, 0x22, 0x21, 0, 0x13, 0x12, 0x11]
+const GOOD_TURNED: [u32; 12] = [0, 0x13, 0x12, 0x11, 0, 0x23, 0x22, 0x21, 0, 0x33, 0x32, 0x31]
+const LAW_TURNED: [u32; 12] = [0, 0x31, 0x32, 0x33, 0, 0x21, 0x22, 0x23, 0, 0x11, 0x12, 0x13]
+
+// kinds of a reputation from here on change that of the party
+const PARTY_ADD: u32 = 3
+const PARTY_SET: u32 = 4
+const LOWEST_REPUTATION: u32 = 100
+
+/// Color::FromBGRA
+priv fn color_of(bits: u32) -> gemrb.image.Color {
+    gemrb.image.Color { r: (bits >> 8 & 0xff).to_u8(), g: (bits >> 16 & 0xff).to_u8(), b: (bits >> 24).to_u8(), a: (bits & 0xff).to_u8() }
+}
+
+priv fn speed_of(fx: gemrb.world.LiveEffect) -> i32 { (fx.effect.parameter2 >> 16 & 0xff).to_i32() }
+
+/// SetColorMod
+priv fn change_color(mut world: gemrb.world.World, target: gemrb.world.ActorId, place: u32, kind: gemrb.world.ColorChange, speed: i32, color: u32, phase: i32 = -1) {
+    let _ = world.modify_actor(target) { mut a => a.modify_animation() { mut animation => animation.change_color(place, kind, speed, color_of(color), phase) } }
+}
+
+/// fx_set_color_gradient, with SetColor
+fn gradient(mut world: gemrb.world.World, mut fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId) -> Result needs { std.Log, gemrb.res.Resources } {
+    fx.effect.parameter2 = world.hand_colors(fx, target)
+    let (color, index, part) = (fx.effect.parameter1 & 0xff, fx.effect.parameter2 & 15, fx.effect.parameter2 >> 4 & 0xff)
+    if index > 6 { return .Applied }
+    let _ = world.modify_actor(target) { mut a =>
+        let is_locked = if a.drawing.animation is .Some(animation) { animation.locked } else { false }
+        if !is_locked {
+            let first = gemrb.ie.IE_COLORS.to_u64()
+            if part == 15 {
+                for i in 0u64..7 { a.modified[first + i] = color * 0x01010101 }
+            } else if part <= 3 {
+                let place = first + index.to_u64()
+                a.modified[place] = (a.modified[place] & ~(0xffu32 << (part * 8))) | (color << (part * 8))
+            }
+        }
+    }
+    .Applied
+}
 
 /// fx_set_color_rgb, fx_set_color_pulse_rgb, fx_darken_rgb and fx_glow_rgb: one place, or all with 0xff. A pulse has its speed in the second parameter.
-fn tint(mut _world: gemrb.world.World, mut _fx: gemrb.world.LiveEffect, _target: gemrb.world.ActorId, _kind: gemrb.world.ColorChange, _pulses: bool) -> Result needs {
+fn tint(mut world: gemrb.world.World, mut fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId, kind: gemrb.world.ColorChange, pulses: bool) -> Result needs {
     std.Log, gemrb.res.Resources
-} { .Applied }
+} {
+    fx.effect.parameter2 = world.hand_colors(fx, target)
+    change_color(mut world, target, fx.effect.parameter2 & 0xff, kind, if pulses { speed_of(fx) } else { -1 }, fx.effect.parameter1)
+    .Applied
+}
 
 /// fx_set_color_rgb_global and fx_set_color_pulse_rgb_global
-fn tint_all(mut _world: gemrb.world.World, _fx: gemrb.world.LiveEffect, _target: gemrb.world.ActorId, _pulses: bool) -> Result needs { std.Log, gemrb.res.Resources } { .Applied }
+fn tint_all(mut world: gemrb.world.World, fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId, pulses: bool) -> Result needs { std.Log, gemrb.res.Resources } {
+    change_color(mut world, target, EVERYWHERE, .Add, if pulses { speed_of(fx) } else { -1 }, fx.effect.parameter1)
+    .Applied
+}
 
 /// fx_brief_rgb
-fn flash(mut _world: gemrb.world.World, _fx: gemrb.world.LiveEffect, _target: gemrb.world.ActorId) -> Result needs { std.Log, gemrb.res.Resources } { .Applied }
+fn flash(mut world: gemrb.world.World, fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId) -> Result needs { std.Log, gemrb.res.Resources } {
+    change_color(mut world, target, EVERYWHERE, .Add, speed_of(fx), fx.effect.parameter1, 0)
+    .NotApplied
+}
 
-/// fx_transparency_modifier
-fn transparency(mut _world: gemrb.world.World, mut _fx: gemrb.world.LiveEffect, _target: gemrb.world.ActorId) -> Result needs {
+/// fx_transparency_modifier: kind 1 fades in and kind 2 fades out, a step for each refresh. A permanent one ends when it is done.
+fn transparency(mut world: gemrb.world.World, mut fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId) -> Result needs {
     std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.GuiRules
-} { .Applied }
+} {
+    let permanent = fx.effect.timing == PERMANENT
+    let old = number_of(world, target, gemrb.ie.IE_TRANSLUCENT, permanent)
+    let step = std.num.max(fx.effect.parameter1, 1)
+    let (value, is_done) = match fx.effect.parameter2 {
+        1 => (old.saturating_sub(step), old <= step),
+        2 => (old.wrapping_add(step), old.wrapping_add(step) >= 255),
+        _ => (fx.effect.parameter1, true),
+    }
+    if !permanent {
+        let _ = world.change_stat(target, gemrb.ie.IE_TRANSLUCENT, value, true)
+        return .Applied
+    }
+    let _ = world.change_base(target, gemrb.ie.IE_TRANSLUCENT, value)
+    if is_done { .Permanent } else { .Applied }
+}
 
 /// fx_sparkle
-fn sparkle(mut _world: gemrb.world.World, _fx: gemrb.world.LiveEffect, _target: gemrb.world.ActorId) -> Result needs { std.Log, gemrb.res.Resources } { .Applied }
+fn sparkle(mut world: gemrb.world.World, fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId) -> Result needs { std.Log, gemrb.res.Resources } {
+    let .Some(area) = world.area_of(target) else { return .Applied }
+    let e = fx.effect
+    world.sparkle(area, e.duration, e.parameter1, e.parameter2, e.position, e.parameter3, 0)
+    .NotApplied
+}
 
-/// fx_animation_id_modifier
-fn animation_id(mut _world: gemrb.world.World, _fx: gemrb.world.LiveEffect, _target: gemrb.world.ActorId) -> Result needs {
+/// fx_animation_id_modifier: kind 1 ends the changes for a time, and kind 2 also changes the base.
+fn animation_id(mut world: gemrb.world.World, fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId) -> Result needs {
     std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.GuiRules
-} { .Applied }
+} {
+    let id = fx.effect.parameter1
+    if fx.effect.parameter2 != 1 && fx.effect.parameter2 != 2 {
+        let _ = world.change_stat(target, gemrb.ie.IE_ANIMATION_ID, id, true)
+        return .Applied
+    }
+    if fx.effect.parameter2 == 2 {
+        // nobody can have no animation
+        let _ = if id != 0 { world.change_base(target, gemrb.ie.IE_ANIMATION_ID, id) } else { world.change_base(target, gemrb.ie.IE_AVATARREMOVAL, 1) }
+    }
+    world.end_effects(target, "AnimationIDModifier")
+    .NotApplied
+}
 
 /// fx_sex_modifier
-fn sex(mut _world: gemrb.world.World, _fx: gemrb.world.LiveEffect, _target: gemrb.world.ActorId) -> Result needs {
+fn sex(mut world: gemrb.world.World, fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId) -> Result needs {
     std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.GuiRules
-} { .Applied }
+} {
+    let value = fx.effect.parameter1
+    if fx.effect.parameter2 == 0 {
+        if number_of(world, target, gemrb.ie.IE_SEX_CHANGED, false) != 0 { return .NotApplied }
+        set_to(mut world, target, gemrb.ie.IE_SEX_CHANGED, 1, false)
+        value = if number_of(world, target, gemrb.ie.IE_SEX, false) == gemrb.ie.SEX_MALE { gemrb.ie.SEX_FEMALE } else { gemrb.ie.SEX_MALE }
+    }
+    set_to(mut world, target, gemrb.ie.IE_SEX, value, false)
+    .Applied
+}
 
 /// fx_ids_modifier
-fn ids(mut _world: gemrb.world.World, _fx: gemrb.world.LiveEffect, _target: gemrb.world.ActorId) -> Result needs {
+fn ids(mut world: gemrb.world.World, fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId) -> Result needs {
     std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.GuiRules
-} { .Applied }
+} {
+    let kind = fx.effect.parameter2.to_u64()
+    if kind >= IDENTITY.len() { return .NotApplied }
+    set_to(mut world, target, IDENTITY[kind], fx.effect.parameter1, fx.effect.timing == PERMANENT)
+    .Permanent
+}
 
-/// fx_alignment_invert
-fn invert_alignment(mut _world: gemrb.world.World, _fx: gemrb.world.LiveEffect, _target: gemrb.world.ActorId) -> Result needs {
+/// fx_alignment_invert: both parts, or with kind 1 only good and evil, and with kind 2 only law and chaos.
+fn invert_alignment(mut world: gemrb.world.World, fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId) -> Result needs {
     std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.GuiRules
-} { .Applied }
+} {
+    let old = number_of(world, target, gemrb.ie.IE_ALIGNMENT, false)
+    // without a law part there is nothing to turn (D1041)
+    if old & LAW_PART == 0 { return .Applied }
+    let place = ((old & MORAL_PART) | (((old & LAW_PART) - 0x10) >> 2)).to_u64()
+    let new = match fx.effect.parameter2 {
+        1 => GOOD_TURNED[place],
+        2 => LAW_TURNED[place],
+        _ => BOTH_TURNED[place],
+    }
+    set_to(mut world, target, gemrb.ie.IE_ALIGNMENT, new, false)
+    .Applied
+}
 
 /// fx_alignment_change
-fn change_alignment(mut _world: gemrb.world.World, _fx: gemrb.world.LiveEffect, _target: gemrb.world.ActorId) -> Result needs {
+fn change_alignment(mut world: gemrb.world.World, fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId) -> Result needs {
     std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.GuiRules
-} { .Applied }
+} {
+    set_to(mut world, target, gemrb.ie.IE_ALIGNMENT, fx.effect.parameter2, false)
+    .Applied
+}
 
 /// fx_change_name
-fn name(mut _world: gemrb.world.World, _fx: gemrb.world.LiveEffect, _target: gemrb.world.ActorId) -> Result needs { std.Log, gemrb.res.Resources } { .Applied }
+fn name(mut world: gemrb.world.World, fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId) -> Result needs { std.Log, gemrb.res.Resources } {
+    let _ = world.modify_actor(target) { mut a =>
+        a.long_name = ""
+        a.short_name = ""
+        a.long_name_ref = fx.effect.parameter1
+        a.short_name_ref = fx.effect.parameter1
+    }
+    .NotApplied
+}
 
-/// fx_portrait_change
-fn portrait(mut _world: gemrb.world.World, _fx: gemrb.world.LiveEffect, _target: gemrb.world.ActorId) -> Result needs { std.Log, gemrb.res.Resources } { .Applied }
+/// fx_portrait_change, with SetPortrait: 0 is the small one, 1 the large one, and 2 both, whose names then end with S and M.
+fn portrait(mut world: gemrb.world.World, fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId) -> Result needs { std.Log, gemrb.res.Resources } {
+    let (picture, kind) = (fx.effect.resource, fx.effect.parameter2)
+    let .Some(actor) = world.actor(target) else { return .NotApplied }
+    if picture.is_empty() { return .NotApplied }
+    if actor.party_slot != 0 { world.report(.Refresh(gemrb.world.EF_PORTRAIT)) }
+    let _ = world.modify_actor(target) { mut a =>
+        if kind != 1 { a.small_portrait = if kind == 2 { with_letter(picture, 'S') } else { picture } }
+        if kind != 0 { a.large_portrait = if kind == 2 { with_letter(picture, 'M') } else { picture } }
+    }
+    .NotApplied
+}
+
+priv fn with_letter(name: gemrb.strings.ResRef, letter: u8) -> gemrb.strings.ResRef {
+    let bytes = name.to_bytes()
+    bytes.truncate(7)
+    bytes.push(letter)
+    gemrb.strings.ResRef.from_bytes(bytes)
+}
 
 /// fx_set_ai_script. The spell SPIN101 names itself as the script if the effect has no name.
-fn script(mut _world: gemrb.world.World, mut _fx: gemrb.world.LiveEffect, _target: gemrb.world.ActorId) -> Result needs { std.Log, gemrb.res.Resources } { .Applied }
+fn script(mut world: gemrb.world.World, mut fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId) -> Result needs { std.Log, gemrb.res.Resources } {
+    if fx.effect.resource.is_empty() && fx.effect.source_name == gemrb.strings.ResRef.new("spin101") { fx.effect.resource = fx.effect.source_name }
+    world.set_script(.Actor(target), fx.effect.resource, fx.effect.parameter2)
+    .NotApplied
+}
 
 /// fx_experience_modifier
-fn experience(mut _world: gemrb.world.World, _fx: gemrb.world.LiveEffect, _target: gemrb.world.ActorId) -> Result needs {
+fn experience(mut world: gemrb.world.World, fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId) -> Result needs {
     std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.GuiRules
-} { .Applied }
+} {
+    change(mut world, target, gemrb.ie.IE_XP, fx.effect.parameter1, fx.effect.parameter2, true)
+    .NotApplied
+}
 
-/// fx_gold_modifier
-fn gold(mut _world: gemrb.world.World, _fx: gemrb.world.LiveEffect, _target: gemrb.world.ActorId) -> Result needs {
+/// fx_gold_modifier: the gold of a member is that of the party.
+@overflow(wrap)
+fn gold(mut world: gemrb.world.World, fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId) -> Result needs {
     std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.GuiRules
-} { .Applied }
+} {
+    let .Some(actor) = world.actor(target) else { return .NotApplied }
+    let (amount, kind, own) = (fx.effect.parameter1, fx.effect.parameter2, world.game.gold)
+    if actor.party_slot == 0 {
+        change(mut world, target, gemrb.ie.IE_GOLD, amount, kind, false)
+        return .NotApplied
+    }
+    let more = match kind {
+        ADD => if world.rules.has(gemrb.ie.GFFlags.FIXED_MORALE_OPCODE) { 0u32 - amount } else { amount },
+        SET => amount - own,
+        PERCENT => own * amount / 100 - own,
+        _ => 0u32 - amount,
+    }
+    world.add_gold(gemrb.world.signed_of(more))
+    .NotApplied
+}
 
 /// fx_reputation_modifier
-fn reputation(mut _world: gemrb.world.World, _fx: gemrb.world.LiveEffect, _target: gemrb.world.ActorId) -> Result needs {
+@overflow(wrap)
+fn reputation(mut world: gemrb.world.World, fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId) -> Result needs {
     std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.GuiRules
-} { .Applied }
+} {
+    let (amount, kind, old) = (fx.effect.parameter1, fx.effect.parameter2, world.game.reputation)
+    if kind < PARTY_ADD {
+        change(mut world, target, gemrb.ie.IE_REPUTATION, amount, kind, false)
+        return .NotApplied
+    }
+    let new = match kind {
+        // a loss of more than there is gives the lowest one (D1043)
+        PARTY_ADD => gemrb.world.to_bits(std.num.max(gemrb.world.signed_of(old + amount * 10), 0)),
+        PARTY_SET => amount * 10,
+        _ => old * amount / 100,
+    }
+    world.set_reputation(new, LOWEST_REPUTATION)
+    .NotApplied
+}
