@@ -116,8 +116,8 @@ Stage 1, found by reading all of `Effect.*`, `EffectQueue.*`, `EffectMgr.h` and 
 | D1170 | a type of thing that was worn once counts as worn for good, as its bit is never cleared (`Inventory.cpp:184`, 251). ApplyEffectItemType asks for it | it counts while a thing of this type is in use. Ammunition of IWD2 counts until it is taken off, as its mark stays | yes |
 | D1171 | a member who leaves the party by a petrification or a replacement after a delay, and loses a worn critical thing with it, is refreshed inside of the handler, and the effect works a second time (4341, 4984, `Game.cpp:382`) | once | yes |
 | D1070 | RemoveProjectile looks only at the first projectile of the area, as the loop never goes on (7486) | each one that fits | read |
-| D1071 | the conditions 16 to 18 of a contingency (a death, a turning) never hold, as what they found is written over (6662) | they hold, with the same limit of half a second | read |
-| D1072 | "somebody within 4 or 10 feet" measures to the target of the spell and not to the nearest one (6573, 6578) | to the nearest one | read |
+| D1071 | the conditions 16 to 18 of a contingency (a death, a turning) never hold, as what they found is written over (6662) | they hold, with the same limit of half a second | yes |
+| D1072 | "somebody within 4 or 10 feet" measures to the target of the spell and not to the nearest one (6573, 6578) | to the nearest one | yes |
 | D1073 | the names of variables are cut after 9 bytes (7320, 7954) | the whole name, up to 32 letters | read |
 | D1074 | the variable for an empty name is `RETURN_TO` and not `RETURN_TO_LONELYWOOD`, by the same cut (7317) | the whole name | read |
 | D1075 | a shaking without an end compares its timing with a result, so nothing shakes (7365) | one round | read |
@@ -136,15 +136,15 @@ Stage 1, found by reading all of `Effect.*`, `EffectQueue.*`, `EffectMgr.h` and 
 | D1088 | giving back spells of all books finds none, as the mask leaves all books out (`Actor.cpp:9346`). So a short rest gives back nothing | all books count, wizard before priest | read |
 | D1089 | giving back spells asks for the highest level each time (`Actor.cpp:9349`) | it goes down level by level | read |
 | D1090 | in IWD2 the masks for wizard and priest mean bard and cleric (`Actor.cpp:9339`, 9342) | the books of all wizards, and those of all priests | read |
-| D1091 | "the origin sees the enemy" asks whether the enemy sees the origin (`GSUtils.cpp:1973`, 2009). Contingencies and traps use it | the sight of the origin counts | read |
+| D1091 | "the origin sees the enemy" asks whether the enemy sees the origin (`GSUtils.cpp:1973`, 2009). Contingencies and traps use it | the sight of the origin counts | yes |
 | D1092 | StaticCharge hands its kind of saving throw on as the critical bonus of the damage, as D1119 in PST (8521) | a saving throw | read |
 | D1093 | a contingency or a fire shield whose spell refreshes its caster casts without end, as the effect is in the list, and its marker comes after the cast (6698 to 6710) | once | read |
 | D1094 | an image gets each effect of its master for the first time again: hit points are added twice, dice are rolled anew, delays count from a time and not from a length, and effects for the party reach it again. An image with a delay copies itself without end (6840, `Actor.cpp:2702`, 10760) | the copy has the same effects with the same numbers and times. One image | read |
 | D1172 | Sequencer:Activate ends the stored sequencer only after its casts, so a spell that refreshes the caster starts it again, and the pointer to the stored one can be gone (7213 to 7227) | both end before the casts | read |
-| D1173 | the range of an answer to a hit is turned from feet into pixels twice, so it is never too far (6686 to 6691, `GSUtils.cpp:2060`, `Core.cpp:213`) | in feet | read |
-| D1174 | conditions for low hit points compare without a sign, so hit points below 0 are never low (6547 to 6555, 6627, 6631) | they are | read |
+| D1173 | the range of an answer to a hit is turned from feet into pixels twice, so it is never too far (6686 to 6691, `GSUtils.cpp:2060`, `Core.cpp:213`) | in feet | yes |
+| D1174 | conditions for low hit points compare without a sign, so hit points below 0 are never low (6547 to 6555, 6627, 6631) | they are | yes |
 | D1175 | effects that waited work again inside of the refresh that they cause: ApplyEffectCurse, ApplyEffectRepeat, StaticCharge, GenerateWish, ApplyEffectsList, SetTrap and DropWeapon (7070, 7284, 7421, 7627, 7975, 8282, 8467), as D1061 and D1062 | once | read |
-| D1176 | a missing owner, area or weapon, or a table without rows ends the program (7130, 7141, 7478, 7852, 7885, 7994, 8291, 8594) | nothing happens. MassRaiseDead raises the members where they are, as D1153 | read |
+| D1176 | a missing owner, area or weapon, or a table without rows ends the program (6511, 6648, 6677, 7130, 7141, 7478, 7852, 7885, 7994, 8291, 8594) | nothing happens. A cast on a condition stays and casts nothing. MassRaiseDead raises the members where they are, as D1153 | read |
 | D1177 | the malus of the blind in IWD2, 50 above the low byte, is cut to 255 (3109, `Actor.cpp:1504`). So they have a concealment of 99 percent and no malus | half of their own blows miss, and they have no concealment by it | yes |
 
 Lines without a file are those of `FXOpcodes.cpp`. The test coder writes "yes" when a run has shown them.
@@ -225,13 +225,14 @@ The user switched to the mode `auto` on 2026-12-31: there is no stop after the p
 - **The upgrade of Blood to 0.0.30** (`openspec/changes/blood-0-0-30`) comes after WS-12, decided by the user on 2027-01-01. The stages 4 to 7 run with 0.0.23.
 - **Experience of summoned creatures** (open point 68): as in C++, which has a comment that doubts it.
 - **The seven eyes** and the other stand-ins (`AvatarRemovalModifier`, `DeathWard`, `ApplyEffectCurse`, `Icon:Remove`, `Cure:CasterHold`) stay for the stages that port them.
-- **Numbers of stage 4:** requirements R353 to R358, scenarios T804 to T826, differences D1070 to D1094 and D1172 to D1176, open points 104 to 126. None of D1070 to D1090 was dropped. D1091 to D1094 and D1172 to D1176 were found while planning.
+- **Numbers of stage 4:** requirements R353 to R358, scenarios T804 to T826, differences D1070 to D1094 and D1172 to D1176, open points 104 to 129. None of D1070 to D1090 was dropped. D1091 to D1094 and D1172 to D1176 were found while planning.
 - **Slices of stage 4:** numbers, contingencies, copies, effects, area. Five, as the contingencies are a slice of their own and four would give slices of more than 20 handlers with code of their own.
 - **An effect whose handler goes on after a nested call** (open point 101), stage 4, slice 2: its entry stays live with the mark `is_working`, and a nested refresh passes it over. So what ends it meanwhile wins, as in C++. The alternative, to compare the entry after the call with what it was, does not work: an entry that has ended already cannot be ended again, so nothing would show.
 - **An image takes the list of its master as it is** (D1094). The alternative, to apply each effect again and correct only the delays, would still add hit points twice.
 - **SlowPoison in numbers** (D1086): 8 times less often. 8 is the factor by which C++ makes the time longer. Poison per round becomes poison per turn as in C++, which is 10 times less. A percentage and a poison per turn stay (open point 122).
 - **Books for RestoreSpells** (D1088 to D1090): within a kind the level counts before the book. "All" means wizards, then priests, then innate spells, songs and shapes, which follows the order that the user gave for a short rest.
 - **The level of a short rest:** it stops when its 10 levels for each hour are used up, and the last spell may have a higher level than what is left, as the loop of C++ does.
+- **Somebody dead finds nobody** (D1091): C++ gets this from the swapped question, as nobody sees a dead one. With the question the right way round Blood asks it of its own, so a contingency of a dead one for "an enemy is near" does not cast.
 - **CutScene2** adds the action StartCutScene to the game and does not run the script at once, as scripts come with WS-13. The cutscene mode and the locations of the party are set at once.
 - **Resource4** (open point 20) stays without a field. Contingencies and sequencers have three spells, as neither a file nor the window fills the fourth.
 - **A refused answer to a death or a turning** (D1071) keeps its marker, unlike the other conditions, as Died has no mark for what was seen.

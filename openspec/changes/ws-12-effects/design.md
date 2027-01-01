@@ -1225,14 +1225,14 @@ C++ about 360 lines and 100 of `GSUtils.cpp`, Blood about 330. First `is_working
 - `is_met(mut world, fx, target, aim) -> bool` (6545 to 6646) and `waits_for_round(kind: u32) -> bool`. A trigger is found with `matching_trigger` and the mark `PROCESSED_EFFECTS`.
 - `stored_spells(fx) -> Vec<ResRef>`: the resources that are not empty. C++ has four. Blood has three, as no file, save or window fills the fourth (open point 20).
 - `use_up_stored(mut world, fx, target)` for 6481 and 7167: `Spellbook.cast` for each name that has a file.
-- `offer_sequencer(mut world, fx, target, is_sequencer: bool)` for CreateContingency (6731) and Sequencer:Create (7185): a second one from the same source is refused with a text, and only a member gets the window. In a cutscene only the contingency does nothing.
+- `offer_sequencer(mut world, fx, target, is_sequencer: bool)` for CreateContingency (6731) and Sequencer:Create (7185): a second one from the same source is refused with a text, and only a member gets the window. In a cutscene only the contingency does nothing. For a member the contingency also writes the number of the spell it comes from into `last.spell_on_me` (6751).
 - `store_sequencer` (7162), `activate_sequencer(mut world, fx, owner, target)` (7206).
 
-**Defects.** D1071 (6662), D1072 (6573, 6578), D1091 (`GSUtils.cpp:1973`, 2009), D1093 (6698 to 6705), D1172 (7222 to 7228), D1173 (6686 to 6693), D1174 (6547 to 6555, 6627, 6631).
+**Defects.** D1071 (6662), D1072 (6573, 6578), D1091 (`GSUtils.cpp:1973`, 2009), D1093 (6698 to 6705), D1172 (7222 to 7228), D1173 (6686 to 6693), D1174 (6547 to 6555, 6627, 6631), D1176 for a cast on a condition without an owner (6511, 6648, 6677 to 6704): the effect stays and casts nothing.
 
 - D1071: the conditions 16 to 18 (somebody dies, the target dies, is turned) keep what they have found. The limit of half a second then counts for all conditions of this kind. Died has no mark for what a refresh has seen, so without the limit it would cast in each refresh until the trigger is cleared. A refusal takes the marker away in C++. For these three conditions it stays, or every second refresh would cast.
 - D1072: the distance is measured to the nearest one. The kind "extra" (14) does this already.
-- D1091: "the origin sees" asks whether the origin sees the other one. So somebody who is blind or has a short sight does not find an enemy only because the enemy sees him.
+- D1091: "the origin sees" asks whether the origin sees the other one. So somebody who is blind or has a short sight does not find an enemy only because the enemy sees him. Somebody dead finds nobody with this question, as in C++, where nobody sees a dead one.
 - D1093: a contingency ends before it casts. Any other effect writes the one whom it aims at and the time into the parameters 4 and 5, holds its entry and then casts. In C++ the marker comes after the cast.
 - D1173: `GetSpellDistance` with a place gives pixels, and `WithinPersonalRange` takes feet and multiplies again. Blood asks `is_within_range` with the feet of `casting_distance`. So a fire shield no longer answers an archer at the other end of the screen, which the comment "fire shields also have a range check" asks for. A spell with the range 0 still fails.
 - D1174: the hit points have a sign. Somebody with less than 0 hit points has less than half.
@@ -1247,14 +1247,15 @@ Implementation: the same lines; `fx/queue.blood` 115 to 210; `fx/basics.blood` 4
 
 | Section | Seed | Inputs and what a line has | Scenario |
 |---|---|---|---|
-| `casts on a condition in {bg2,bg2ee,iwd2}` | 7811 | the conditions 0 to 22 without 8, 9 and 16 to 18, the aims 0 to 3, one to three spells with a file and without, a contingency or not, hit points from 0 on, triggers that a refresh has seen and new ones, the owner the target, a door; hasted and slow, 6 refreshes at ticks where a round begins and others: casts, icons, book, parameters 4 and 5. Enemies see the target and he sees them (D1091). The distance is small or the spell has the range 0 (D1173) | T809 |
-| `sequencers in {bg2,iwd2}` | 7812 | the window for a member and a stranger, twice from the same source, in a cutscene; storing one to three spells that the book has or not; activating with one, two and no stored ones, owner a person or a door, on himself and another: casts, list, book, events | T811 |
-| known: `a contingency for the distance of an enemy (D1072, D1091)` | none | enemies at 3, 6 and 20 feet and a friend nearer, the sight of the target 14 and 2 | T809 |
+| `casts on a condition in {bg2,bg2ee,iwd2}` | 7811 | the conditions 0 to 22 without 8, 9 and 16 to 18, the aims 0 to 3, one to three spells with a file and without, a contingency or not, hit points from 0 on (from 5 on where somebody has to be near, as nobody sees the dead, D1091), triggers that a refresh has seen and new ones, the owner the target, a door; hasted and slow, 6 refreshes at ticks where a round begins and others: casts, icons, book, parameters 4 and 5. Enemies see the target and he sees them (D1091). The distance is small or the spell has the range 0 (D1173) | T809 |
+| `sequencers in {bg2,bg2ee}` | 7812 | the window for a member and a stranger, twice from the same source, in a cutscene; storing one to three spells that the book has or not; activating with one, two and no stored ones, owner a person or a door, on himself and another: casts, list, book, events | T811 |
+| `contingencies for a time of the day in bg2` | none | the four times, at the start of six hours and a tick before, on himself and on an enemy | T809 |
+| known: `a contingency for the distance of an enemy (D1072, D1091)` | none | enemies at 3, 6, 20 and 26 feet and a friend nearer, the sight of the target and of the enemy 30 and 2 | T809 |
 | known: `contingencies for a death and for a turning (D1071)` | none | the conditions 16 to 18 with and without their trigger, twice in one tick | T809 |
 | known: `a contingency below 0 hit points (D1174)` | none | the hit points -5, 0 and 5 with the five conditions | T809 |
-| known: `the range of an answer to a hit (D1173)` | none | a spell of 5 and of 30 feet, a hitter at 4, 20 and 60 feet | T809 |
+| known: `the range of an answer to a hit (D1173)` | none | a spell of 5 and of 30 feet, a sight of 14 and 40, a hitter at 4, 10, 20 and 60 feet | T809 |
 
-D1093 and D1172 are endless in C++: `BLOOD_ONLY`, in T810 and T811. The spell for both is one with an effect on the caster that refreshes him, such as Item:Equip. T812 has no vectors: its case works in C++, and the test names the lines.
+D1093 and D1172 are endless in C++: `BLOOD_ONLY`, in T810 and T811. The missing owner (D1176) ends C++: Blood only, in T809. The spell for both is one with an effect on the caster that refreshes him, such as Item:Equip. T812 has no vectors: its case works in C++, and the test names the lines.
 
 #### Slice 3: copies
 

@@ -228,6 +228,9 @@ Numbers in brackets are lines of `gemrb/plugins/FXOpcodes/FXOpcodes.cpp`. They w
 | 124 | State:Set with the number 64 sets the luck of the damage to 255 in all games, also where this number is no state (8347) | the number is that of a state of IWD2 | keep |
 | 125 | Giving back spells for a spell trap gives back one spell, of at most the level that it has taken (7235) | the comment says "recall spells" | keep |
 | 126 | A concealment of n percent misses in n - 1 of 100 blows, and 100 percent still hits with a roll of 100 (`Actor.cpp:7541`) | the roll from 1 to 100 is compared with "less than" | keep, the committed fights have it |
+| 127 | CriticalHitModifier uses its second parameter both for "only with this weapon" and as the kind of the change, so a bonus for one weapon sets the stat and does not add to it (7855, `Actor.cpp:3449`) | the same number has two meanings | keep |
+| 128 | SevenEyes shifts its bit by a number of the file without a limit (8534): from 7 on it is the bit of no eye, and from 32 on the result is not defined. Blood sets nothing from 28 on | no file of a game has such a number | keep |
+| 129 | A name with a space at either end never matches in Usability:ItemUsability, as the name is trimmed and the text is not (8180, `Actor.cpp:325`). Blood trims neither, so it matches | not meant, and nobody can see why a thing is refused | keep as in Blood |
 
 ## A handler that gives its effect a new timing
 
