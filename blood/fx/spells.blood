@@ -5,26 +5,138 @@
 /// The opcodes that cast, teach and offer spells, and two small ones beside them.
 namespace gemrb.fx
 
-/// fx_cast_spell
-fn cast(mut world: gemrb.world.World, fx: gemrb.world.LiveEffect, owner: Option<gemrb.world.ScriptableRef>, target: Option<gemrb.world.ActorId>) -> Result needs { std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.GuiRules, gemrb.world.Scripts } { .Applied }
+// kinds of a cast. All others cast at once at the level of the first parameter.
+const AS_ACTION: u32 = 0
+const AT_CASTER_LEVEL: u32 = 1
 
-/// fx_cast_spell_point
-fn cast_at(mut world: gemrb.world.World, fx: gemrb.world.LiveEffect, owner: Option<gemrb.world.ScriptableRef>, target: gemrb.world.ActorId) -> Result needs { std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.GuiRules, gemrb.world.Scripts } { .Applied }
+// kinds of fx_remove_spell. All others forget the spell.
+const USE_UP_ALL: u32 = 1
+const USE_UP_SOME: u32 = 2
 
-/// fx_learn_spell
-fn learn(mut world: gemrb.world.World, fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId) -> Result needs { std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.GuiRules } { .Applied }
+// what the action bar shows (UAW_*)
+const ALL_MAGE_SPELLS: i32 = 5
+const LISTED_SPELLS: i32 = 11
+
+/// fx_cast_spell. Nobody casts without an owner, nor at once without a target (D1068).
+fn cast(mut world: gemrb.world.World, fx: gemrb.world.LiveEffect, owner: Option<gemrb.world.ScriptableRef>, target: Option<gemrb.world.ActorId>) -> Result needs {
+    std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.GuiRules
+} {
+    let .Some(who) = owner else { return .NotApplied }
+    let .Some(core) = world.core(who) else { return .NotApplied }
+    let home = core.area
+    // a spell that repeats ends with its caster
+    if who is .Actor(id) && world.actor(id) is .Some(actor) && !world.is_target(actor, gemrb.world.GA_NO_DEAD, .None) { return .NotApplied }
+    let goal: Option<gemrb.world.ScriptableRef> = if target is .Some(id) { .Some(.Actor(id)) } else { .None }
+    let is_thing = false
+    if target.is_none() && home is .Some(area) {
+        let at = fx.effect.position
+        is_thing = world.container_placed_at(area, at).is_some() || world.door_opened_from(area, at).is_some() || world.region_at(area, at, false).is_some()
+        if is_thing { goal = world.object_at(area, at, gemrb.world.GA_DEFAULT) }
+    }
+    let .Some(aim) = goal else { return .NotApplied }
+    if fx.effect.parameter2 == AS_ACTION || is_thing {
+        let selector = gemrb.world.ObjectSelector {}
+        selector.fields[0] = -1
+        if world.core(aim) is .Some(other) { selector.fields[1] = gemrb.world.signed_of(other.id) }
+        order_cast(mut world, fx, who, "forcespellres", NOWHERE, .Some(selector))
+    } else { cast_now(mut world, fx, who, target, .Some(aim)) }
+    .NotApplied
+}
+
+/// fx_cast_spell_point. Nobody casts without an owner (D1068).
+fn cast_at(mut world: gemrb.world.World, fx: gemrb.world.LiveEffect, owner: Option<gemrb.world.ScriptableRef>, target: gemrb.world.ActorId) -> Result needs {
+    std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.GuiRules
+} {
+    let .Some(who) = owner else { return .NotApplied }
+    if fx.effect.parameter2 == AS_ACTION { order_cast(mut world, fx, who, "forcespellpointres", fx.effect.position, .None) } else { cast_now(mut world, fx, who, .Some(target), .None) }
+    .NotApplied
+}
+
+/// The owner casts as his next action, and acts at once.
+priv fn order_cast(
+    mut world: gemrb.world.World, fx: gemrb.world.LiveEffect, who: gemrb.world.ScriptableRef, name: str, point: gemrb.geom.Point, object: Option<gemrb.world.ObjectSelector>,
+) {
+    if world.named_action(name, gemrb.world.signed_of(fx.effect.parameter1), object) is .Some(action) {
+        world.add_action_in_front(who, gemrb.world.Action { text0: std.text.ascii_lower_str(gemrb.world.name_of(fx.effect.resource)), point, ..action })
+    }
+    let _ = world.modify_core(who) { mut c => c.flags |= gemrb.world.IF_FORCEUPDATE }
+}
+
+/// Casts at somebody, or without an aim at the place of the effect. Afterwards the owner goes on with the spell that he was casting.
+priv fn cast_now(
+    mut world: gemrb.world.World, fx: gemrb.world.LiveEffect, who: gemrb.world.ScriptableRef, target: Option<gemrb.world.ActorId>,
+    aim: Option<gemrb.world.ScriptableRef>,
+) needs { std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.GuiRules } {
+    let .Some(core) = world.core(who) else { return }
+    let before = core.spell.name
+    // the spell can refresh the target (D1061)
+    if target is .Some(id) { end_entry(mut world, id, fx) }
+    let (name, level) = (fx.effect.resource, gemrb.world.signed_of(if fx.effect.parameter2 == AT_CASTER_LEVEL { fx.effect.caster_level } else { fx.effect.parameter1 }))
+    if aim is .Some(goal) { world.cast_directly(who, goal, name, level, true, false) } else { world.cast_directly_at(who, fx.effect.position, name, level, true, false) }
+    let _ = world.modify_core(who) { mut c => c.spell.name = before }
+}
+
+/// fx_learn_spell: by default the intelligence counts.
+fn learn(mut world: gemrb.world.World, fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId) -> Result needs {
+    std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.GuiRules
+} {
+    let _ = world.teach_spell(target, fx.effect.resource, fx.effect.parameter1 ^ gemrb.world.LS_STATS)
+    .NotApplied
+}
 
 /// fx_add_innate
-fn add_spell(mut world: gemrb.world.World, fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId) -> Result needs { std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.GuiRules } { .Applied }
+fn add_spell(mut world: gemrb.world.World, fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId) -> Result needs {
+    std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.GuiRules
+} {
+    // only IWD2 asks for the books. With two of them it looks for the right one.
+    let books = 1u32 << gemrb.world.INNATE_BOOK.to_u32() | 1u32 << gemrb.world.SHAPE_BOOK.to_u32()
+    let _ = world.teach_spell(target, fx.effect.resource, fx.effect.parameter2 | gemrb.world.LS_MEMO, .Some(books))
+    .NotApplied
+}
 
-/// fx_remove_spell
-fn forget_spell(mut world: gemrb.world.World, mut fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId) -> Result needs { std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.GuiRules } { .Applied }
+/// fx_remove_spell: a name of 8 letters leaves what is memorized.
+fn forget_spell(mut world: gemrb.world.World, mut fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId) -> Result {
+    let (name, kind) = (fx.effect.resource, fx.effect.parameter2)
+    let left = if kind == USE_UP_SOME { fx.effect.parameter1 } else { std.u32.MAX }
+    let _ = world.modify_actor(target) { mut a =>
+        if kind == USE_UP_ALL || kind == USE_UP_SOME { while left > 0 && a.spellbook.cast(name) { left -= 1 } } else { a.spellbook.forget(name, name.len() == 8) }
+    }
+    // C++ counts down in the effect, to -1
+    if kind == USE_UP_SOME { fx.effect.parameter1 = std.u32.MAX }
+    .NotApplied
+}
 
 /// fx_identify
-fn identify(mut world: gemrb.world.World, target: gemrb.world.ActorId) -> Result needs { std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.GuiRules } { .Applied }
+fn identify(mut world: gemrb.world.World, target: gemrb.world.ActorId) -> Result needs {
+    std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.GuiRules
+} {
+    let .Some(actor) = world.actor(target) else { return .NotApplied }
+    if actor.party_slot == 0 { return .NotApplied }
+    set_to(mut world, target, gemrb.ie.IE_IDENTIFYMODE, 1, true)
+    world.report(.Refresh(gemrb.world.EF_IDENTIFY))
+    .NotApplied
+}
 
 /// fx_local_variable
-fn store_variable(mut world: gemrb.world.World, fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId) -> Result needs { std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.GuiRules } { .Applied }
+fn store_variable(mut world: gemrb.world.World, fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId) -> Result {
+    let _ = world.modify_actor(target) { mut a => a.core.locals.insert(fx.effect.variable, fx.effect.parameter1) }
+    .NotApplied
+}
 
-/// fx_select_spell
-fn select_spell(mut world: gemrb.world.World, fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId) -> Result needs { std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.GuiRules } { .Applied }
+/// fx_select_spell: the action bar offers all known spells, or without a second parameter those of a table.
+fn select_spell(mut world: gemrb.world.World, fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId) -> Result needs { std.Log, gemrb.res.Resources } {
+    if fx.effect.parameter2 == 0 {
+        let names: Vec<gemrb.strings.ResRef> = []
+        if world.tables.load(gemrb.world.name_of(fx.effect.resource)) is .Some(table) {
+            for row in 0..table.row_count() {
+                let field = table.field(row, 0)
+                if !field.starts_with("*") { names.push(gemrb.strings.ResRef.new(field)) }
+            }
+        }
+        world.choose_spells(target, names, fx.effect.source_name, 0)
+    }
+    world.control.options.insert("ActionLevel", if fx.effect.parameter2 != 0 { ALL_MAGE_SPELLS } else { LISTED_SPELLS })
+    world.control.options.insert("Type", -1)
+    world.report(.Refresh(gemrb.world.EF_ACTION))
+    .NotApplied
+}

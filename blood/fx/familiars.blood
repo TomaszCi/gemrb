@@ -5,11 +5,128 @@
 /// Familiars: how a member of the party gets one, and what binds them.
 namespace gemrb.fx
 
-/// fx_find_familiar
-fn find_familiar(mut world: gemrb.world.World, mut fx: gemrb.world.LiveEffect, owner: Option<gemrb.world.ScriptableRef>, target: gemrb.world.ActorId) -> Result needs { std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.Scripts, gemrb.world.GuiRules, gemrb.world.Creatures } { .Applied }
+/// The expansion Throne of Bhaal (GAME_TOB), whose familiars have names of their own.
+const THRONE_OF_BHAAL: u32 = 5
 
-/// fx_familiar_constitution_loss
-fn familiar_bond(mut world: gemrb.world.World, fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId) -> Result needs { std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.Scripts, gemrb.world.GuiRules, gemrb.world.Creatures } { .Applied }
+/// The first parameter of the marker of a familiar that needs no upgrade.
+const UPGRADED: u32 = 2
 
-/// fx_familiar_marker
-fn familiar_marker(mut world: gemrb.world.World, mut fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId) -> Result needs { std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.Scripts, gemrb.world.GuiRules, gemrb.world.Creatures } { .Applied }
+// kinds of fx_find_familiar. All others take the alignment of the target.
+const BY_ALIGNMENT: u32 = 1
+const BY_NAME: u32 = 2
+
+/// The kind of MaximumHPModifier that leaves the hit points.
+const ONLY_MAXIMUM: u32 = 3
+
+/// The familiar of Throne of Bhaal for this one.
+priv fn upgraded_name(name: [u8]) -> gemrb.strings.ResRef {
+    let bytes = name[..std.num.min(name.len(), 6)].to_vec()
+    bytes.push('2')
+    bytes.push('5')
+    gemrb.strings.ResRef.from_bytes(bytes)
+}
+
+/// A new effect of somebody on himself, for good.
+priv fn affect_self(mut world: gemrb.world.World, id: gemrb.world.ActorId, name: str, parameter1: u32, parameter2: u32) needs { gemrb.world.Effects } {
+    let .Some(opcode) = world.rules.opcode(name) else { return }
+    world.apply_list(gemrb.world.EffectList { effects: [gemrb.world.made_effect(opcode, parameter1, parameter2, PERMANENT)] }, id, .Actor(id))
+}
+
+/// GetFamiliar: false without the creature or an area. After an upgrade there is no owner.
+priv fn make_familiar(
+    mut world: gemrb.world.World, fx: gemrb.world.LiveEffect, name: gemrb.strings.ResRef, owner: Option<gemrb.world.ScriptableRef>, target: gemrb.world.ActorId,
+) -> bool needs {
+    std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.GuiRules, gemrb.world.Creatures
+} {
+    let .Some(id) = gemrb.world.Creatures.create(mut world, name) else { return false }
+    let _ = world.change_base(id, gemrb.ie.IE_EA, gemrb.ie.EA_FAMILIAR)
+    if owner is .Some(who) && world.core(who) is .Some(core) {
+        let summoner = core.id
+        let _ = world.modify_actor(id) { mut a => a.core.last.summoner = summoner }
+    }
+    let .Some(area) = world.area_of(target) else {
+        let _ = world.remove_actor(id)
+        return false
+    }
+    world.enter_area(id, area)
+    world.set_position(id, fx.effect.position)
+    world.refresh_effects(id)
+    let _ = world.add_npc(id)
+
+    let half = number_of(world, id, gemrb.ie.IE_HITPOINTS, true) / 2
+    affect_self(mut world, id, "FamiliarBond", half, 0)
+    affect_self(mut world, id, "FamiliarMarker", if world.game.expansion == THRONE_OF_BHAAL { UPGRADED } else { 0 }, 0)
+    // a door has no hit points (D1068)
+    if owner is .Some(.Actor(master)) { affect_self(mut world, master, "MaximumHPModifier", half, ADD) }
+
+    let made = world.load_scripted_animation(fx.effect.resource2, false)
+    if move made is .Some(found) && world.actor(id) is .Some(actor) {
+        let cell = move found
+        cell.set_position(actor.core.position)
+        cell.play_once()
+        world.add_compound(area, gemrb.world.single_compound(move cell, world.game.time))
+    }
+    true
+}
+
+/// fx_find_familiar: waits for an area. Only the protagonist can have one, and only one at a time.
+fn find_familiar(mut world: gemrb.world.World, mut fx: gemrb.world.LiveEffect, owner: Option<gemrb.world.ScriptableRef>, target: gemrb.world.ActorId) -> Result needs {
+    std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.GuiRules, gemrb.world.Creatures
+} {
+    if owner.is_none() { return .NotApplied }
+    if world.area_of(target).is_none() { return .Applied }
+    let refusal: Option<u32> = if world.game.familiar_blocked { .Some(gemrb.ie.HCStrings.FamiliarBlock) } else if
+        world.game.protagonist != .Team && world.party_member(0, false) != .Some(target) { .Some(gemrb.ie.HCStrings.FamiliarProtagonistOnly) } else { .None }
+    if refusal is .Some(text) {
+        world.report(.Message(gemrb.world.Message { text: .Constant(text), color: world.rules.colors.get("RED"), speaker: .Some(.Actor(target)) }))
+        return .NotApplied
+    }
+
+    if fx.effect.parameter2 != BY_NAME {
+        // the nine alignments from lawful good on
+        let place = fx.effect.parameter1
+        if fx.effect.parameter2 != BY_ALIGNMENT {
+            let alignment = number_of(world, target, gemrb.ie.IE_ALIGNMENT, false)
+            place = (((alignment & gemrb.ie.AL_LC_MASK) >> 4) * 3 + (alignment & gemrb.ie.AL_GE_MASK)).wrapping_sub(4)
+        }
+        if place.to_u64() >= world.game.familiars.len() { return .NotApplied }
+        let name = world.game.familiars[place.to_u64()]
+        fx.effect.resource = if world.game.expansion == THRONE_OF_BHAAL { upgraded_name(name.to_bytes()) } else { name }
+        fx.effect.parameter2 = BY_NAME
+    }
+    let _ = make_familiar(mut world, fx, fx.effect.resource, owner, target)
+    .NotApplied
+}
+
+/// fx_familiar_constitution_loss: the death of a familiar hurts the first member, who loses what he got for it.
+fn familiar_bond(mut world: gemrb.world.World, fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId) -> Result needs { gemrb.world.Effects } {
+    if !has_state(world, target, gemrb.ie.STATE_NOSAVE) { return .Applied }
+    let .Some(master) = world.member_in_slot(1) else { return .NotApplied }
+    let points = fx.effect.parameter1
+    affect_self(mut world, master, "ConstitutionModifier", gemrb.world.to_bits(-1), ADD)
+    affect_self(mut world, master, "MaximumHPModifier", 0u32.wrapping_sub(points), ONLY_MAXIMUM)
+    affect_self(mut world, master, "Damage", points, gemrb.ie.DAMAGE_CRUSHING << 16)
+    .NotApplied
+}
+
+/// fx_familiar_marker: no other familiar comes while this one lives. In Throne of Bhaal a better one takes its place.
+fn familiar_marker(mut world: gemrb.world.World, mut fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId) -> Result needs {
+    std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.GuiRules, gemrb.world.Creatures
+} {
+    let .Some(actor) = world.actor(target) else { return .NotApplied }
+    let (name, summoner) = (actor.core.name, gemrb.world.ActorId { id: actor.core.last.summoner })
+    if fx.effect.parameter1 != UPGRADED && world.game.expansion == THRONE_OF_BHAAL {
+        // only once, also if there is no better one
+        fx.effect.parameter1 = UPGRADED
+        keep(mut world, target, fx)
+        if make_familiar(mut world, fx, upgraded_name(name.to_bytes()), .None, target) {
+            world.destroy_actor(target)
+            return .NotApplied
+        }
+    }
+    world.game.familiar_blocked = !has_state(world, target, gemrb.ie.STATE_NOSAVE)
+    if !world.game.familiar_blocked { return .NotApplied }
+    // the familiar itself is the caster, so its summoner is asked (D1067)
+    if fx.effect.first_apply != 0 && world.actor(summoner) is .Some(master) && master.party_slot != 0 { world.game.familiar_owner = master.party_slot.to_u32() - 1 }
+    .Applied
+}
