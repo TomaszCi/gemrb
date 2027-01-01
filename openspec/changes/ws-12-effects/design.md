@@ -61,7 +61,7 @@ What the probe found about nested calls gives three rules for each handler:
 
 ## Stages
 
-Each stage starts after the one before it is ticked in `tasks.md`.
+Each stage starts after the one that the column "After" names is ticked in `tasks.md`. Since 2027-01-01 stage 7 follows stage 4, and the stages 5 and 6 wait for the phases 3 and 4 of `migration/blood/03-phases.md`.
 
 | Stage | C++ | After | Files in Blood | Oracle |
 |---|---|---|---|---|
@@ -69,9 +69,9 @@ Each stage starts after the one before it is ticked in `tasks.md`.
 | 2 opcodes up to 0x70 | FX:862 to 3761, 115 handlers | 1 | `fx/{stats,states,harm,cures,looks,things,summons}.blood` | one section for each group, on an actor of the fixture |
 | 3 opcodes 0x71 to 0xe6 | FX:3762 to 6447, 115 handlers | 2 | `fx/{protections,bodies,movement,spells,familiars}.blood` and more of the above | the same |
 | 4 opcodes from 0xe7 | FX:6448 to 8686, 103 handlers | 3 | `fx/{contingencies,copies,area}.blood` and more of the above | the same |
-| 5 Icewind Dale | IWD, 3,372 lines | 4 | `fx/{iwd_harm,iwd_auras,iwd_states,iwd_feats}.blood` | the same, without game data |
-| 6 Planescape and leftovers | PST, 1,256 lines | 5 | `fx/{pst,pst_overlays}.blood` | the same, without game data |
-| 7 ticks and game files | `Trace.cpp:336` to 406 | 6 | tests only, and what they show | sections in `world_ticks.txt`, and tests with the tag `game` |
+| 5 Icewind Dale | IWD, 3,372 lines | 7, in phase 3 | `fx/{iwd_harm,iwd_auras,iwd_states,iwd_feats}.blood` | the same, without game data |
+| 6 Planescape and leftovers | PST, 1,256 lines | 5, in phase 4 | `fx/{pst,pst_overlays}.blood` | the same, without game data |
+| 7 ticks and game files | `Trace.cpp:336` to 406 | 4 | tests only, and what they show | sections in `world_ticks.txt`, and tests with the tag `game` |
 
 ### Stage 2
 

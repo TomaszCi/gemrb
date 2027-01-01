@@ -2,6 +2,10 @@
 
 **Depends on:** all · **Unblocks:** release
 
+It comes after [phase 5](03-phases.md). This place is a proposal: the user's list of phases does not name this
+workstream. The Linux package can move to the end of phase 2. The removal of C++ cannot, as the C++ engine is the
+oracle for the opcodes and scripts of the phases 3 to 5.
+
 ## Scope
 
 - `platforms/` (android, apple, linux, windows, vita, amiga): Linux is the only target that is
@@ -25,7 +29,7 @@
 ## Acceptance
 
 - All ported tests pass; differential trace suite passes on demo, BG1 and BG2.
-- Full play-through checklist for BG1 and BG2 (manual, tracked as issues). The other games are
-  released as "ported, not verified with game data", see
-  [Game data on the machine](README.md#game-data-on-the-machine), unless their files came in.
+- Full play-through checklist for BG1 and BG2 (manual, tracked as issues), and for each other game whose
+  phase was reached. A game whose files never came in is released as "ported, not verified with game data", see
+  [Game data on the machine](README.md#game-data-on-the-machine).
 - No C++ or Python in the repository except third-party FFI headers.

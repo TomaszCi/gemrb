@@ -6,6 +6,8 @@
   Python GUI scripts on the Blood engine are a temporary stage on the way there.
 - `ui` (Blood's native GPU UI package) was to replace SDL for windows, rendering,
   input and GUI. WS-09 uses SDL2 instead, see [below](#deviation-sdl2-instead-of-ui).
+- The order of delivery is the five phases of [03-phases.md](03-phases.md): first demo, BG1 and BG2, then
+  IWD, PST and IWD2.
 - Same game data, same save files, same behavior as the C++ engine, measured by
   the existing tests plus differential tests.
 
@@ -19,6 +21,9 @@
 - Visual redesign of the original game GUI (see UI kit mapping below).
 
 ## Three phases
+
+The phases A to C say which code is ported together. They are not the phases 1 to 5 of
+[03-phases.md](03-phases.md), which say which game runs when: phase 1 there ends inside of phase C, with 15a.
 
 ### No bridge between C++ and Blood
 
@@ -83,6 +88,9 @@ The user decided this order on 2026-12-29 (see [WS-15](ws-15-gui-scripts.md)):
 2. The user decides whether the game works well enough.
 3. Only then the GUI scripts are ported to Blood modules per game, and CPython is removed.
 
+Since 2027-01-01 this is done for demo, BG1 and BG2 first (phases 1 and 2), and then once for each of IWD, PST
+and IWD2 (phases 3 to 5). CPython is removed when the last game has switched.
+
 Then CMake, the C++ tree, the plugin system and Python are removed.
 
 ## Mapping C++ concepts to Blood
@@ -109,6 +117,10 @@ Then CMake, the C++ tree, the plugin system and Python are removed.
 
 The user approved SDL2 for WS-09 on 2026-12-27. **The use of `ui` stays open** and needs more tests.
 `Host` is a small service, so a layer for `ui` can replace SDL2 later.
+
+On 2027-01-01 the user decided that "migrate the UI" in the [phases](03-phases.md) is the port of the GUI scripts
+(WS-15b), and that a move to `ui` as a whole is "to be determined by further testing". So SDL2 is the plan for all five
+phases, and no phase or estimate has `ui` in it.
 
 State of `ui` 0.0.23 on Linux:
 
@@ -179,7 +191,7 @@ triggers take `mut World` and an id. What the world needs from later workstreams
 | `ui` on Linux needs Clang 19+, Vulkan, `wgpu-native` v29 in `/usr/local`, Wayland/XCB dev packages | Not needed while WS-09 uses SDL2, which has its `dummy` driver for tests |
 | No `dyn`, no generic trait methods | Enums + services, decided per workstream (see table above) |
 | Second-class closures | GUI and engine callbacks become message enums |
-| Python GUI scripts (42k lines) must be rewritten | Run them unchanged on the Blood engine first, then port per game; keep a script-call trace as oracle |
+| Python GUI scripts (42k lines) must be rewritten | Run them unchanged on the Blood engine first, then port per game, in the order of the [phases](03-phases.md); keep a script-call trace as oracle |
 | Scripts call the engine while the engine calls them, but Blood allows one mutable owner of `Engine`. No C code calls Blood yet | Spike before WS-12 starts (see [WS-15](ws-15-gui-scripts.md#spike)) |
 | Actor/Effect/GameScript behavior is large and under-tested | Differential runs against the C++ engine with recorded inputs. Defects of C++ are fixed and noted, never copied, see [Known differences](02-test-parity.md#known-differences) |
 | Windows support in Blood is experimental, and there is no machine with macOS or Windows | Linux is the only target that is tested; see [WS-17](ws-17-platforms-release.md) |

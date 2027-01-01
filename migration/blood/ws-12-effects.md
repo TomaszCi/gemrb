@@ -2,6 +2,10 @@
 
 **Depends on:** WS-11 (11e actor, 11f items). It starts after the [spike of WS-15](ws-15-gui-scripts.md#spike) · **Unblocks:** 13, 15
 
+**Phases** (since 2027-01-01, see [03-phases.md](03-phases.md#what-moved-out-of-phase-1)): the stages 1 to 4 and 7 are phase 1, and
+WS-13 starts after stage 7. Stage 5 (`IWDOpcodes`) is phase 3 and stage 6 (`PSTOpcodes`) phase 4, as no `effects.ids` of BG1 or BG2
+names one of their opcodes. Until stage 6 the arm `not_ported` and its `shortcut:` stay.
+
 ## Scope
 
 | Source | Lines |

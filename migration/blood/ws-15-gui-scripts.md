@@ -8,6 +8,10 @@ The user decided on 2026-12-29 to do this in two parts:
 - **15b:** the scripts are ported to Blood, and Python is removed. It starts only when the user
   accepts the [gate](#gate-between-15a-and-15b).
 
+Since 2027-01-01 both parts follow the [phases](03-phases.md): 15a and the gate for demo, BG1 and BG2 are phase 1, and
+15b for the shared scripts and these three games is phase 2. This is "migrate the UI" in the user's list. Then `iwd`
+(phase 3), `pst` (phase 4) and `iwd2` (phase 5) each run with Python first and are ported after it.
+
 This way the engine is proved with scripts that are known to work, and a fault is either in the engine or
 in the port of a script, never in both at once.
 
@@ -107,28 +111,31 @@ If a check fails, stop and ask the user. The alternative is to start with 15b.
    scripts here: WS-16 itself runs without them.
    What waits for this step in `gemrb.world`: the layer of the service `GuiRules` (`can_level_up`, which gets `mut World` instead of `World` here, and `apply_feats`) and the event that a script
    has timed with `SetTimedEvent` (`Game.cpp:1652` to `1660`, `world/game.blood`).
-4. **API for the other games**, in the order bg1, bg2, iwd, iwd2, pst. The gate needs only bg1. A function that is not ported yet raises
-   a Python error with its name, so that gaps are visible.
+4. **API for the other games**, in the order bg1, bg2 (phase 1), iwd (phase 3), pst (phase 4), iwd2 (phase 5). The gate needs bg1 and bg2.
+   A function that is not ported yet raises a Python error with its name, so that gaps are visible. Of the 280 functions, 24 are named
+   only by the scripts of `iwd`, `pst` or `iwd2` and wait for the phase of their game: see
+   [03-phases.md](03-phases.md#what-moved-out-of-phase-1).
 
 ### Gate between 15a and 15b
 
 Proposed criteria. The user can change them, and **the user decides** whether the result is good enough. Until then no
-script is ported.
+script is ported. The gate is the exit of [phase 1](03-phases.md), so since 2027-01-01 it asks for BG2 as well.
 
 - `demo`, automated: start, new game, walk, open inventory and map, save, load and quit, without a Python error.
-- BG1, automated on the machine with its files: a recorded session of the steps below replays without a Python
+- BG1 and BG2, each automated on the machine with its files: a recorded session of the steps below replays without a Python
   error, and the report lists which of the `GemRB` functions that the scripts of bg1 and the shared ones call
-  (`grep -rhoE '\bGemRB\.[A-Za-z_]+' gemrb/GUIScripts/bg1 gemrb/GUIScripts/*.py | sort -u`) the session reached.
+  (`grep -rhoE '\bGemRB\.[A-Za-z_]+' gemrb/GUIScripts/bg1 gemrb/GUIScripts/*.py | sort -u`, and the same with `bg2`) the session reached.
   `demo` alone reaches only a small part of them, and has no spell, store or effect.
 - `demo`: `RunTests` of `GUIScripts/demo/Tests.py` passes, and the `GemRB.*` call trace equals the one of the C++ engine.
-- BG1, by hand on a machine with the game files: create a character, enter the first area, talk, fight, level up,
+- BG1 and BG2, by hand on a machine with the game files: create a character, enter the first area, talk, fight, level up,
   trade, rest, save and load.
 - `git diff` shows no change in `gemrb/GUIScripts` since the start of 15a.
 - Known faults are listed, and none of them loses data or blocks progress in the game.
 
-The other games do not block the gate. Each one has to run with Python before its own scripts are ported. BG2 has
-files on the machine. For IWD, IWD2 and PST there are none, so "runs" cannot be shown for them: see
-[Game data on the machine](README.md#game-data-on-the-machine).
+IWD, PST and IWD2 do not block the gate. Each one has to run with Python before its own scripts are ported, and has
+this gate for itself in its phase, with its own recorded session and play by hand. There are no files of them on the
+machine, so the user supplies them by the start of the phase, or "runs" cannot be shown: see
+[03-phases.md](03-phases.md#what-the-user-has-to-supply).
 
 ## 15b: port of the scripts to Blood
 
@@ -149,9 +156,11 @@ files on the machine. For IWD, IWD2 and PST there are none, so "runs" cannot be 
 1. `demo` scripts end to end (smallest, testable headless).
 2. Shared scripts by area: start/load/save, options, inventory, records/char
    sheet, spellbooks, journal/map, stores/containers, level-up, char-gen.
-3. Per game: bg1 → bg2 → iwd → iwd2 → pst (pst and iwd2 diverge most).
-4. When the last game has switched: delete `gemrb.python` and its CPython dependency. WS-17 deletes `gemrb/GUIScripts`
-   with the C++ tree, which needs it until then.
+3. Per game: bg1 → bg2. This ends phase 2.
+4. iwd (phase 3) → pst (phase 4) → iwd2 (phase 5), each after it ran with Python. Shared scripts that only these games
+   use are ported with the first game that needs them.
+5. When the last game has switched, at the end of phase 5: delete `gemrb.python` and its CPython dependency. WS-17 deletes
+   `gemrb/GUIScripts` with the C++ tree, which needs it until then.
 
 After step 1, each area and each game can go to a different person.
 
@@ -160,5 +169,6 @@ After step 1, each area and each game can go to a different person.
 - The spike needs WS-00, and WS-07 and WS-09 for one check each. All three are merged. It is done.
 - Steps 2 to 4 of 15a need WS-10, 11, 13, 14 and 16. WS-16 is finished first, with a main loop that calls no script,
   and 15a adds these calls. So neither waits for the other.
-- The gate ends 15a.
-- 15b follows the gate, and WS-17 follows 15b.
+- The gate ends 15a for demo, BG1 and BG2, which is phase 1.
+- 15b for these games follows the gate. Then 15a and 15b run once more for each of iwd, pst and iwd2.
+- WS-17 follows the last game.
