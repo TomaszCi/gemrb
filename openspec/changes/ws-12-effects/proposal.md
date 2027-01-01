@@ -122,12 +122,12 @@ Stage 1, found by reading all of `Effect.*`, `EffectQueue.*`, `EffectMgr.h` and 
 | D1074 | the variable for an empty name is `RETURN_TO` and not `RETURN_TO_LONELYWOOD`, by the same cut (7317) | the whole name | read |
 | D1075 | a shaking without an end compares its timing with a result, so nothing shakes (7365) | one round | read |
 | D1076 | the end of a thing that lasts for days is a number of ticks, cut to 16 bits, where an hour is meant (7156, `Inventory.cpp:2229`) | the hour in which the effect ends. Without an end the thing stays | read |
-| D1077 | the concealment is masked with `0x64` instead of held below 100, so 20 percent give 4 (8081, `Actor.cpp:7540`) | the percentage itself, 0 to 100, in the opcode and in the attack | read |
-| D1078 | a bonus to hit (0x116) for good is gone after one refresh, as it changes only the modified stat (7583) | it stays in the list | read |
-| D1079 | a dodge loses its special bits with a new number, as they are not shifted back (8103, 8111) | they stay | read |
-| D1080 | a dodge stays after its end, as it reads the value of the refresh before (8102) | it starts from the value of this refresh | read |
+| D1077 | the concealment is masked with `0x64` instead of held below 100, so 20 percent give 4, and as a malus it is cut to 255, which is none (8081, `Actor.cpp:7540`, 1504) | the percentage itself, 0 to 100, in the opcode and in the attack, without the limit of the stat | yes |
+| D1078 | a bonus to hit (0x116) for good is gone after one refresh, as it changes only the modified stat (7583) | it stays in the list | yes |
+| D1079 | a dodge never has its special bits, as the stat is cut to 255, and a new number would lose them too, as they are not shifted back (8103, 8111, `Actor.cpp:1504`) | no limit, and they stay | yes |
+| D1080 | a dodge stays after its end, as it reads the value of the refresh before (8102) | it starts from the value of this refresh | read, D1079 hides it in the run |
 | D1081 | the search for a wish casts the row at which it stops without a test, and can ask for the row -1 (7994 to 8005) | each row is asked once. If none fits, nothing is cast | read |
-| D1082 | the mark of a thing that may not be used is never taken back (8197) | it is written in each application | read |
+| D1082 | the mark of a thing that may not be used is never taken back (8197) | it is written in each application | yes |
 | D1083 | without `smtables.2da` a null pointer is used (8445) | no monster comes | read |
 | D1084 | a random enemy of an area without neighbours is read outside of a list (`Map.cpp:3480`) | there is none | read |
 | D1085 | in the second edition more skill makes tracking worse, as the comparison is the wrong way round (`Map.cpp:3398`) | 1d100 and the difficulty must not be more than the skill | read |
@@ -145,6 +145,7 @@ Stage 1, found by reading all of `Effect.*`, `EffectQueue.*`, `EffectMgr.h` and 
 | D1174 | conditions for low hit points compare without a sign, so hit points below 0 are never low (6547 to 6555, 6627, 6631) | they are | read |
 | D1175 | effects that waited work again inside of the refresh that they cause: ApplyEffectCurse, ApplyEffectRepeat, StaticCharge, GenerateWish, ApplyEffectsList, SetTrap and DropWeapon (7070, 7284, 7421, 7627, 7975, 8282, 8467), as D1061 and D1062 | once | read |
 | D1176 | a missing owner, area or weapon, or a table without rows ends the program (7130, 7141, 7478, 7852, 7885, 7994, 8291, 8594) | nothing happens. MassRaiseDead raises the members where they are, as D1153 | read |
+| D1177 | the malus of the blind in IWD2, 50 above the low byte, is cut to 255 (3109, `Actor.cpp:1504`). So they have a concealment of 99 percent and no malus | half of their own blows miss, and they have no concealment by it | yes |
 
 Lines without a file are those of `FXOpcodes.cpp`. The test coder writes "yes" when a run has shown them.
 
@@ -156,12 +157,12 @@ Numbers without a description are free.
 | 1 | D1004 to D1019 | to D1019 | above |
 | 2 | D1020 to D1044, D1153 to D1161 | all | above |
 | 3 | D1045 to D1069, D1162 to D1171 | all | above |
-| 4 | D1070 to D1094, D1172 to D1176 | all | above |
+| 4 | D1070 to D1094, D1172 to D1177 | all | above |
 | 5 | D1095 to D1114 | to D1102 | `design.md`, "Stage 5" |
 | 6 | D1115 to D1134 | to D1123 | `design.md`, "Stage 6" |
 | 7 | D1135 to D1144 | none | |
 | 1, more | D1145 to D1152 | all | above |
-| free for any stage | from D1177 | none | |
+| free for any stage | from D1178 | none | |
 
 ## Out of scope
 
@@ -224,7 +225,7 @@ The user switched to the mode `auto` on 2026-12-31: there is no stop after the p
 - **The upgrade of Blood to 0.0.30** (`openspec/changes/blood-0-0-30`) comes after WS-12, decided by the user on 2027-01-01. The stages 4 to 7 run with 0.0.23.
 - **Experience of summoned creatures** (open point 68): as in C++, which has a comment that doubts it.
 - **The seven eyes** and the other stand-ins (`AvatarRemovalModifier`, `DeathWard`, `ApplyEffectCurse`, `Icon:Remove`, `Cure:CasterHold`) stay for the stages that port them.
-- **Numbers of stage 4:** requirements R353 to R358, scenarios T804 to T826, differences D1070 to D1094 and D1172 to D1176, open points 104 to 125. None of D1070 to D1090 was dropped. D1091 to D1094 and D1172 to D1176 were found while planning.
+- **Numbers of stage 4:** requirements R353 to R358, scenarios T804 to T826, differences D1070 to D1094 and D1172 to D1176, open points 104 to 126. None of D1070 to D1090 was dropped. D1091 to D1094 and D1172 to D1176 were found while planning.
 - **Slices of stage 4:** numbers, contingencies, copies, effects, area. Five, as the contingencies are a slice of their own and four would give slices of more than 20 handlers with code of their own.
 - **An effect whose handler goes on after a nested call** (open point 101), stage 4, slice 2: its entry stays live with the mark `is_working`, and a nested refresh passes it over. So what ends it meanwhile wins, as in C++. The alternative, to compare the entry after the call with what it was, does not work: an entry that has ended already cannot be ended again, so nothing would show.
 - **An image takes the list of its master as it is** (D1094). The alternative, to apply each effect again and correct only the delays, would still add hit points twice.

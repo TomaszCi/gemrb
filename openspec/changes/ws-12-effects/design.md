@@ -1156,7 +1156,7 @@ Each of them has to fail on its wrong version in `mutants-stage3-2.txt`.
 
 - `in_list(u, stat)`: DamageLuck (7042), VisualRange (7263), HideInShadows (7556), DetectIllusions (7564), SetTraps (7572), ToHitBonus (7579, D1078), WildSurge (7604), MeleeHit (7657), MeleeDamage (7665), MissileDamage (7673), FistHit (7689), FistDamage (7697), NPCBump (7841), OffhandHit (7891), RightHit (7900), Protection:Tracking (7936), TurnLevel (8216).
 - `sets(u, stat)`, the second parameter into the stat: CheckForBerserk (7011), BerserkStage1 (7018), DisableOverlay (7720), ExistanceDelay (7750), DisableChunk (7759), Protection:Turn (7768), CanUseAnyItem (7860), AlwaysBackstab (7870), TimelessState (7966), AvatarRemoval (8040). NoCircle (7681) sets 1, and Title (7706) the first parameter into one of two stats.
-- `NotApplied`: fx_crash with its four names (7249), and Unknown (8676), which writes an error into the log. The resource of ChangeBackstab (8614) goes into `backstab_spell`. Protection:String (7341) writes 0 over its second parameter, so it takes `mut fx`.
+- `NotApplied`: fx_crash with its four names (7249: `*Crash*`, `DisplayEyesOverlay`, `MakeUnselectable`, `Spell:ApplySpellOnMove`), and Unknown (8676, which no `effects.ids` names), which writes an error into the log. The resource of ChangeBackstab (8614) goes into `backstab_spell`. Protection:String (7341) writes 0 over its second parameter, so it takes `mut fx`.
 
 With code of their own:
 
@@ -1167,7 +1167,7 @@ With code of their own:
 - `explore(u)` (7348), `disable_summons(u)` (7403), `chaos_shield(u)` (7827: the amount, one of two icons, the overlay of a bounce).
 - `force_surge(u)` (7596) is `change(…, 1, parameter2, false)`. The value is always 1 and the kind is the second parameter, see open point 107.
 - `scripting_state(u)` (7612): the numbers 0 to 99. C++ allows 100, which is the stat 256 and changes nothing. `change_stat` refuses it too.
-- `critical_bonus(u)` (7849, D1176): `World.is_about_weapon` of `attack.blood:222`, which loses its `priv`, with the weapon in use. Without a file of the weapon the effect ends.
+- `critical_bonus(u)` (7849, D1176): `World.is_about_weapon` of `attack.blood:222`, which loses its `priv`, with the weapon in use. The weapon counts only if the effect asks for it: the kind 1, a type of thing, or `is_variable` 1 to 3. Then an effect without a file of the weapon ends. A plain bonus works without any file, as T784 needs.
 - `concealment(u)` (8078, D1077) and `uncanny_dodge(u)` (8098, D1079, D1080), see below.
 - `set_stat(mut world, mut fx, target)` (8137): the kind of the change is the high word. 387 to 399 become DamageBonusModifier2 with the second parameter of the table `4, 2, 9, 3, 1, 8, 6, 5, 10, 7, 11, 12, 13`, 400 is the encumbrance, and all others from 256 on end.
 - `save_bonus(u)` (8271): the five of `SAVING_THROWS`, each with `change`.
@@ -1180,10 +1180,11 @@ With code of their own:
 
 **Defects.** D1077 (8081, `Actor.cpp:7540`), D1078 (7583), D1079 (8103), D1080 (8102), D1082 (8197), D1176 for the weapon (7852).
 
-- D1077: the amount is held between 0 and 100. The low byte of the stat is the concealment of the target, and what is above it is the malus of the attacker. The low byte never gets more than 100, as two effects would carry into the malus. `attack.blood:352` is `(stat >> 8) + (stat & 0xff)`. The committed fights have 36 (`& 0x64` leaves it at 36) and 0x3200, so they stay.
-  The blindness of IWD2 (`states.blood:376`) adds 50 to the malus and stays as it is.
+- D1077: the amount is held between 0 and 100. The low byte of the stat is the concealment of the target, and what is above it is the malus of the attacker. The low byte never gets more than 100, as two effects would carry into the malus. `attack.blood:352` is `(stat >> 8) + (stat & 0xff)`. Each half is held at 100 where a handler adds to it, and not where the blow reads it, as T681 puts a malus of 101 into the stat. The committed fights have 36 (`& 0x64` leaves it at 36) and 0x3200, so they stay.
+  The stat has a limit of 255 (`Actor.cpp:1504`, `HIGHEST` in `stat_changes.blood`), which cuts every malus. So the handler writes the modified stat itself, as `immunity` does for D1164, and the limit for all others stays.
+- D1177: the blindness of IWD2 (`states.blood:376`) adds 50 to the malus in the same way, without the limit, and the malus is at most 100. C++ has 255 there, which is a concealment of the blind and no malus. `changed_person` in `opcode_stats_tests.blood` undoes exactly this for the older sections.
 - D1078: the handler gives `Applied`, as the nine bonuses around it do. The flag `SPECIAL_UNDO` of the opcode stays, as `undo_spell` reads it.
-- D1079, D1080: the handler reads the value of **this** refresh and not of the one before. Up to 0xff the amount takes the place of the low byte and the two bits stay. Above, the bits are added. 0 clears both. Below 0 nothing changes but a line in the log.
+- D1079, D1080: the handler reads the value of **this** refresh and not of the one before. Up to 0xff the amount takes the place of the low byte and the two bits stay. Above, the bits are added. 0 clears both. Below 0 nothing changes but a line in the log. This stat has the limit of 255 too, so the handler writes the modified stat itself.
 - D1082: the marker is written in each application, as 1 or as 0.
 
 **Files for the coders.** Test: 6716 to 6727, 7011 to 7066, 7249 to 7282, 7341 to 7356, 7403 to 7412, 7556 to 7585, 7596 to 7623, 7657 to 7774, 7827 to 7873, 7891 to 7906, 7936 to 7942, 7966 to 7972, 8022 to 8046, 8073 to 8202, 8216 to 8220, 8271 to 8280, 8333 to 8353, 8528 to 8541, 8614 to 8618, 8652 to 8682; `Actor.cpp` 3406 to 3460, 7347 to 7361 and 7530 to 7560; `WorldVectorsOpcodes.h` 560 to 600 and 1700 to 1830; `opcode_stats_tests.blood` 1 to 445; `opcode_numbers_tests.blood` 1 to 70.
@@ -1196,12 +1197,13 @@ Implementation: the same lines of `FXOpcodes.cpp`; `fx/stats.blood` 40 to 135 an
 | Section | Seed | Inputs and what a line has | Scenario |
 |---|---|---|---|
 | `last opcodes of numbers in {bg2,bg2ee,how,iwd2}` | 7801 | the 33 plain ones without ToHitBonus, and proficiency, berserk, backstab, explore, summons, chaos shield, surge, scripting states 0 to 101, saves; kinds 0 to 5, amounts -30 to 130; each with a delay | T805 |
-| `opcodes of skins, states and eyes in {bg2,how,iwd2}` | 7802 | stone skin of a golem 0 to 3 with its sound, on the living and the dead; State:Set 0 to 12 and 64 with `is_variable` 0 and 1; the modal check with each state; the eyes 0 to 6, twice, with and without a spell | T807 |
+| `opcodes of skins, states and eyes in {bg2,bg2ee,how,iwd2}` | 7802 | stone skin of a golem 0 to 3 with its sound, on the living and the dead; State:Set 0 to 12 and 64 with `is_variable` 0 and 1; the modal check with each state; the eyes 0 to 6, twice, with and without a spell | T807 |
 | `stats set by their number in {bg2,bg2ee}` | 7803 | the numbers 0 to 401 with the kinds 0 to 5: stats, the opcode that the effect has afterwards | T807 |
 | `songs in {bg2,iwd2}` | 7804 | up to three songs with the numbers 0 to 3, a book of songs or none: the song, the list | T805 |
 | `critical hits by weapon in bg2` | 7805 | the kinds 0 and 1, types of things, `is_variable` 0 to 3, a weapon for each hand | T805 |
-| `things that may be used in {bg2,iwd2}` | 7806 | the kinds 2 to 11, the powers 0 to 2, a member who can be exported, names that fit or not; whether the thing may be used | T808 |
+| `things that may be used in {bg2,bg2ee}` | 7806 | the kinds 2 to 11, the powers 0 to 2, a member who can be exported, names that fit or not; whether the thing may be used | T808 |
 | known: `concealment of 0 to 100 in percent (D1077)` | none | the amounts 0, 20, 36, 50 and 100 in both halves, two effects, and then 20 blows | T806 |
+| known: `the blind in IWD2 (D1177)` | none | one or two blindnesses, alone and with a concealment of 20 in each half, and then 20 blows by and against the blind | T806 |
 | known: `a bonus to hit for good (D1078)` | none | the timings 0, 1 and 9, 4 refreshes | T806 |
 | known: `bits and end of an uncanny dodge (D1079, D1080)` | none | 0x100 and then 5, 0x200 that ends, 0 behind both, 4 refreshes | T806 |
 | known: `somebody who fits no longer may use a thing (D1082)` | none | the allegiance changes between two refreshes | T808 |

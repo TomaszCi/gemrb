@@ -54,8 +54,8 @@ Stages 1 to 4 are split. The planner of each later stage adds its slices to `des
 - [x] 2.3.13 Stage 3 review, round 2: the corrections of round 1, with at most 15 wrong versions
 - [x] 2.3.14 Stage 3 gate: `vectors_e2e.py`, then `blood/check.sh full`
 - [x] 2.3.15 Stage 3 commit, with `next-stage.md` for stage 4
-- [ ] 2.3.16 The four tests that round 2 left, in slice 1 of stage 4: "Left from the second review of stage 3" in `migration/blood/ws-12-effects.md`
-- [ ] 2.4.1 Stage 4, slice 1 numbers, vectors and tests: first T804, the four tests of 2.3.16, then `LastWorld` and T805 to T808 with D1077 to D1080, D1082 and D1176. `stay_in_list` for AvatarRemovalModifier in the old test of the summons
+- [x] 2.3.16 The four tests that round 2 left, in slice 1 of stage 4: "Left from the second review of stage 3" in `migration/blood/ws-12-effects.md`
+- [x] 2.4.1 Stage 4, slice 1 numbers, vectors and tests: first T804, the four tests of 2.3.16, then `LastWorld` and T805 to T808 with D1077 to D1080, D1082 and D1176. `stay_in_list` for AvatarRemovalModifier in the old test of the summons
 - [ ] 2.4.2 Stage 4, slice 1 numbers, implementation: more of `fx/{stats,states,protections}.blood`, and the concealment in `attack.blood`. At the end `blood check`, then `blood lint`
 - [ ] 2.4.3 Stage 4, slice 2 contingencies, vectors and tests: first T812 (open point 101), then T809 to T811 with D1071, D1072, D1091, D1093 and D1172 to D1174
 - [ ] 2.4.4 Stage 4, slice 2 contingencies, implementation: `is_working` and `hold_entry`, `fx/contingencies.blood`, who is nearest. At the end `blood check`, then `blood lint`

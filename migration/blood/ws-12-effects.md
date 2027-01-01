@@ -227,6 +227,7 @@ Numbers in brackets are lines of `gemrb/plugins/FXOpcodes/FXOpcodes.cpp`. They w
 | 123 | AlterAnimation always adds a projectile, also for the number 0 (8594) | the comment calls it optional | keep |
 | 124 | State:Set with the number 64 sets the luck of the damage to 255 in all games, also where this number is no state (8347) | the number is that of a state of IWD2 | keep |
 | 125 | Giving back spells for a spell trap gives back one spell, of at most the level that it has taken (7235) | the comment says "recall spells" | keep |
+| 126 | A concealment of n percent misses in n - 1 of 100 blows, and 100 percent still hits with a roll of 100 (`Actor.cpp:7541`) | the roll from 1 to 100 is compared with "less than" | keep, the committed fights have it |
 
 ## A handler that gives its effect a new timing
 

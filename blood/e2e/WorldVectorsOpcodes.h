@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-// The vectors for the handlers of the opcodes up to 0x70 (T748 to T798, T801, T802). WorldVectors.h includes this file behind WorldVectorsEffects.h.
+// The vectors for the handlers of the opcodes (T748 to T798, T801, T802, T805 to T808). WorldVectors.h includes this file behind WorldVectorsEffects.h.
 //
 // The common form of a line is what OpcodeFacts writes: "draws number", the list of effects (OpcodeEffects), what is not as before the case (Changed), events.
 // Changed on one person: "stat=base/modified" for each stat of which one of the two differs, then only if they differ
@@ -3720,6 +3720,307 @@ static void FamiliarOpcodes(VectorFile& file, const std::string& game)
 	}
 }
 
+// ---- stage 4, slice 1: numbers (T805 to T808) ----
+
+// LaterWorld, where only what belongs to stage 5 stays in the list and does nothing itself
+static OpcodePeople LastWorld(const std::string& game, const Files& more = {})
+{
+	Files files = StateFiles(game);
+	files.insert(more.begin(), more.end());
+	const OpcodePeople people = OpcodeWorld(game, files);
+	StayInList(eyeOpcodes);
+	StayInList({ "DeathWard", "Bane" });
+	return people;
+}
+
+// WaitingTime, where half of the cases have a delay: 0..4 more behind it (0 is the timing 3), and its length 1..6
+static WaitingTime LastTime(Inputs& in)
+{
+	WaitingTime time(in);
+	const bool isLater = in.pick(0, 4) == 0;
+	const int length = in.pick(1, 6);
+	if (isLater) {
+		time.timing = FX_DURATION_DELAY_LIMITED;
+		time.duration = length;
+	}
+	return time;
+}
+
+static const std::vector<std::pair<const char*, int>> lastNumberOpcodes = {
+	{ "DamageLuckModifier", IE_DAMAGELUCK }, { "VisualRangeModifier", IE_VISUALRANGE }, { "HideInShadowsModifier", IE_HIDEINSHADOWS }, { "DetectIllusionsModifier", IE_DETECTILLUSIONS }, { "SetTrapsModifier", IE_SETTRAPS },
+	{ "WildSurgeModifier", IE_SURGEMOD }, { "MeleeHitModifier", IE_MELEETOHIT }, { "MeleeDamageModifier", IE_MELEEDAMAGE }, { "MissileDamageModifier", IE_MISSILEDAMAGE }, { "FistHitModifier", IE_FISTHIT }, { "FistDamageModifier", IE_FISTDAMAGE },
+	{ "NPCBump", IE_NPCBUMP }, { "OffhandHitModifier", IE_HITBONUSLEFT }, { "RightHitModifier", IE_HITBONUSRIGHT }, { "Protection:Tracking", IE_NOTRACKING }, { "TurnLevelModifier", IE_TURNUNDEADLEVEL },
+	{ "CheckForBerserkModifier", IE_CHECKFORBERSERK }, { "BerserkStage1Modifier", IE_BERSERKSTAGE1 }, { "DisableOverlay", IE_DISABLEOVERLAY }, { "ExistanceDelayModifier", IE_EXISTANCEDELAY }, { "DisableChunk", IE_DISABLECHUNKING },
+	{ "Protection:Turn", IE_NOTURNABLE }, { "CanUseAnyItem", IE_CANUSEANYITEM }, { "AlwaysBackstab", IE_ALWAYSBACKSTAB }, { "TimelessState", IE_DISABLETIMESTOP }, { "AvatarRemovalModifier", IE_AVATARREMOVAL },
+	{ "NoCircleState", IE_NOCIRCLE }, { "TitleModifier", IE_TITLE1 }, { "*Crash*", IE_TITLE2 }, { "DisplayEyesOverlay", IE_TITLE2 }, { "MakeUnselectable", IE_TITLE2 }, { "Spell:ApplySpellOnMove", IE_TITLE2 },
+	{ "ChangeBackstab", IE_BACKSTABDAMAGEMULTIPLIER }, { "Protection:String", IE_TITLE2 }, { "BerserkStage2Modifier", IE_BERSERKSTAGE2 }, { "BackstabModifier", IE_BACKSTABDAMAGEMULTIPLIER }, { "ExploreModifier", IE_EXPLORE },
+	{ "SummonDisable", IE_SUMMONDISABLE }, { "ChaosShieldModifier", IE_CHAOSSHIELD }, { "ForceSurgeModifier", IE_FORCESURGE }, { "SaveBonus", IE_SAVEVSDEATH }, { "Proficiency", IE_PROFICIENCYBASTARDSWORD },
+	{ "ScriptingState", IE_SCRIPTINGSTATE1 }, { "ScriptingState", IE_SCRIPTINGSTATE1 },
+};
+
+// Inputs 7801, 800 times, each with the seed 7801 + number: row of lastNumberOpcodes, kind 0..5, amount -30..130, base stat 0..20, the scripting state 0..101 that is the second parameter of ScriptingState, 0..3 for Proficiency (0 to 2 are the first proficiencies, 3 is 256),
+// a member 0..1, LastTime, then 0..2 more effects of the opcode in the list, both with an amount of -5..5 and the kind 0. The resource is SPWI101.
+// "number name -" for an opcode that the game does not have, else the lines of StepsAt with laterTicks: OpcodeFacts, StateMore and the spell of a backstab.
+static void LastNumberOpcodes(VectorFile& file, const std::string& game)
+{
+	const OpcodePeople people = LastWorld(game);
+	Map* map = people.who->GetCurrentArea();
+	Section s(file, "last opcodes of numbers in " + game);
+	Inputs in { 7801 };
+	for (int n = 0; n < 800; ++n) {
+		const auto& row = lastNumberOpcodes[in.pick(0, int(lastNumberOpcodes.size()) - 1)];
+		const std::string name = row.first;
+		ieDword second = in.pick(0, 5);
+		const int amount = in.pick(-30, 130);
+		const int base = in.pick(0, 20);
+		const int state = in.pick(0, 101);
+		const int proficiency = in.pick(0, 3);
+		const bool joins = in.pick(0, 1) != 0;
+		const WaitingTime time = LastTime(in);
+		const int others = in.pick(0, 2);
+		const int first = in.pick(-5, 5);
+		const int amounts[] = { first, in.pick(-5, 5) };
+		const int opcode = OpcodeNumber(name);
+		if (opcode < 0) {
+			s.Line("{} {} -", n, name);
+			continue;
+		}
+		if (name == "ScriptingState") second = state;
+		if (name == "Proficiency") second = proficiency == 3 ? 256 : IE_PROFICIENCYBASTARDSWORD + proficiency;
+		Actor* who = NewTarget(map, 7801 + n, { { row.second, base } }, joins);
+		const SavedPerson before(who);
+		for (int i = 0; i < others; ++i) InList(who, opcode, amounts[i], name == "Proficiency" || name == "ScriptingState" ? second : 0);
+		auto fx = OpcodeEffect(opcode, amount, second, time.timing, time.duration);
+		fx->Resource = ResRef("SPWI101");
+		const std::string result = AddedBy(people.other, who, std::move(fx));
+		StepsAt(s, n, result, who, laterTicks, [&] { return OpcodeFacts(before) + StateMore(who) + " stab " + Text(who->BackstabResRef); });
+		Gone(map, who);
+	}
+}
+
+// Inputs 7802, 400 times, each with the seed 7802 + number: opcode 0..5 (StoneSkin2Modifier, State:Set, ModalStateCheck, SevenEyes, OffscreenAIModifier, Protection:Backstab), skins 0..3, state 0..13 (13 is 64), is_variable 0..1 for State:Set and 0..5 as the modal state
+// that is asked for, his modal state 0..5, eye 0..6 (the first parameter) and its bit 0..6, dead 0..3 (0 is), with LABJURE or without a spell 0..1, twice 0..1, a member 0..1, LastTime. He is a mage of the level 5 with LPLAIN in his book, and not active.
+// "number -" for an opcode that the game does not have, else the lines of StepsAt with laterTicks: OpcodeFacts, StateMore, HeldMore, whether he is active, BookOfActor.
+static void SkinOpcodes(VectorFile& file, const std::string& game)
+{
+	const OpcodePeople people = LastWorld(game, SpellFiles({ "gemrb/tests/resources/state/learning" }));
+	Map* map = people.who->GetCurrentArea();
+	const std::vector<const char*> names { "StoneSkin2Modifier", "State:Set", "ModalStateCheck", "SevenEyes", "OffscreenAIModifier", "Protection:Backstab" };
+	Section s(file, "opcodes of skins, states and eyes in " + game);
+	Inputs in { 7802 };
+	for (int n = 0; n < 400; ++n) {
+		const int which = in.pick(0, 5);
+		const int skins = in.pick(0, 3);
+		const int state = in.pick(0, 13);
+		const int variable = in.pick(0, 1);
+		const int asked = in.pick(0, 5);
+		const int modal = in.pick(0, 5);
+		const int eye = in.pick(0, 6);
+		const int bit = in.pick(0, 6);
+		const bool isDead = in.pick(0, 3) == 0;
+		const bool hasSpell = in.pick(0, 1) != 0;
+		const bool isTwice = in.pick(0, 1) != 0;
+		const bool joins = in.pick(0, 1) != 0;
+		const WaitingTime time = LastTime(in);
+		const int opcode = OpcodeNumber(names[which]);
+		if (opcode < 0) {
+			s.Line("{} -", n);
+			continue;
+		}
+		StatValues stats { { IE_CLASS, game == "iwd2" ? 11 : 1 }, { IE_LEVEL, 5 }, { IE_INT, 18 }, { IE_LUCK, 0 }, { IE_KIT, 0 } };
+		if (game == "iwd2") {
+			for (const auto& one : StatValues { { IE_LEVELMAGE, 5 }, { IE_LEVELCLERIC, 0 }, { IE_LEVELFIGHTER, 0 }, { IE_CLASSLEVELSUM, 5 } }) stats.push_back(one);
+		}
+		Actor* who = NewTarget(map, 7802 + n, stats, joins);
+		PutInBook(who, "LPLAIN", 1, false);
+		if (isDead) Put(who, { { IE_STATE_ID, STATE_DEAD } });
+		(who->*Get(ModalOf())).State = Modal(modal);
+		who->Deactivate();
+		Events();
+		Seed(7802 + n);
+		const SavedPerson before(who);
+		std::string results;
+		for (int i = 0; i < (isTwice ? 2 : 1); ++i) {
+			auto fx = OpcodeEffect(opcode, which == 0 ? skins : which == 3 ? eye : 0, which == 1 ? (state == 13 ? 64 : state) : ieDword(variable), time.timing, time.duration);
+			fx->IsVariable = ieWord(which == 1 ? variable : which == 2 ? asked : which == 3 ? bit : 0);
+			if (which == 3 && hasSpell) fx->Resource = ResRef("LABJURE");
+			results += (i ? "," : "") + AddedBy(people.other, who, std::move(fx));
+		}
+		StepsAt(s, n, results, who, laterTicks, [&] { return fmt::format("{}{}{}; active {} book {}", OpcodeFacts(before), StateMore(who), HeldMore(who), int((who->GetInternalFlag() & IF_ACTIVE) != 0), BookOfActor(who)); });
+		Gone(map, who);
+	}
+}
+
+// Inputs 7803, twice for each number 0..401 in the low word of the second parameter, each with the seed 7803 + line: the kind 0..5 in the high word, amount -30..130, a member 0..1, LastTime. Without the two stats of a puppet, whose master the refresh looks for, and
+// without the animation, as StateMore needs one that is there.
+// The lines of StepsAt with laterTicks: OpcodeFacts, where the list shows the opcode that takes over, and StateMore.
+static void NumberedStats(VectorFile& file, const std::string& game)
+{
+	const OpcodePeople people = LastWorld(game);
+	Map* map = people.who->GetCurrentArea();
+	Section s(file, "stats set by their number in " + game);
+	Inputs in { 7803 };
+	for (int n = 0; n < 804; ++n) {
+		const int number = n / 2;
+		const int kind = in.pick(0, 5);
+		const int amount = in.pick(-30, 130);
+		const bool joins = in.pick(0, 1) != 0;
+		const WaitingTime time = LastTime(in);
+		if (number == IE_PUPPETTYPE || number == IE_PUPPETID || number == IE_ANIMATION_ID) continue;
+		Actor* who = NewTarget(map, 7803 + n, {}, joins);
+		const SavedPerson before(who);
+		const std::string result = AddedBy(people.other, who, OpcodeEffect(OpcodeNumber("Stat:SetStat"), amount, ieDword(kind << 16 | number), time.timing, time.duration));
+		StepsAt(s, n, result, who, laterTicks, [&] { return OpcodeFacts(before) + StateMore(who); });
+		Gone(map, who);
+	}
+}
+
+// Inputs 7804, 300 times: 0..3 memorized songs (LSONG, LABJURE, LCONJURE) in the page of the songs of IWD2, in BG2 in that of a mage, the first one is used 0..3 (0 is), then three times whether there is a song 0..2 (0 is none), its number 0..3 and LastTime.
+// The songs are BARDA to BARDC. "number step results = song; list" when they are added and in refreshes after laterTicks.
+static void SongOpcodes(VectorFile& file, const std::string& game)
+{
+	const OpcodePeople people = LastWorld(game, SpellFiles({ "gemrb/tests/resources/state/learning" }));
+	Map* map = people.who->GetCurrentArea();
+	const int type = game == "iwd2" ? int(IE_IWD2_SPELL_SONG) : int(IE_SPELL_TYPE_WIZARD);
+	Section s(file, "songs in " + game);
+	Inputs in { 7804 };
+	for (int n = 0; n < 300; ++n) {
+		const int songs = in.pick(0, 3);
+		const bool isUsed = in.pick(0, 3) == 0;
+		Actor* who = NewTarget(map, 7804 + n, {});
+		for (int i = 0; i < songs; ++i) {
+			const auto page = MakeHolder<CREKnownSpell>();
+			page->SpellResRef = ResRef(std::vector<const char*> { "LSONG", "LABJURE", "LCONJURE" }[i]);
+			page->Level = 0;
+			page->Type = ieWord(type);
+			(who->spellbook.*Get(AddKnown()))(page, 0);
+			who->spellbook.SetMemorizableSpellsCount(9, type, 0, false);
+			who->spellbook.MemorizeSpell(page, true);
+		}
+		if (isUsed) who->spellbook.HaveSpell(ResRef("LSONG"), HS_DEPLETE);
+		who->BardSong = ResRef();
+		std::string results;
+		for (int i = 0; i < 3; ++i) {
+			const bool isThere = in.pick(0, 2) != 0;
+			const int number = in.pick(0, 3);
+			const WaitingTime time = LastTime(in);
+			if (!isThere) continue;
+			auto fx = OpcodeEffect(OpcodeNumber("ChangeBardSong"), 0, number, time.timing, time.duration);
+			fx->Resource = ResRef(std::vector<const char*> { "BARDA", "BARDB", "BARDC" }[i]);
+			results += (results.empty() ? "" : ",") + AddedBy(people.other, who, std::move(fx));
+		}
+		StepsAt(s, n, results.empty() ? "-" : results, who, laterTicks, [&] { return fmt::format("= {}; {}", Text(who->BardSong), OpcodeEffects(who->fxqueue)); });
+		Gone(map, who);
+	}
+}
+
+// Inputs 7805, 300 times: weapons 0..3 of "gears", the hand 0..1 that hit last (1 only with a weapon there), kind 0..1, amount 1..5, source 0..2 (none, WDAGGER, WSWORD), type of the thing 0..3 (0 is none, else 16, 20 and 15), is_variable 0..3, LastTime.
+// "number added result = critical bonus; list" and the same in refreshes after laterTicks. Always with a weapon, as C++ ends without one (D1176).
+static void CriticalOpcodes(VectorFile& file, const std::string& game)
+{
+	Files files = BodyFiles();
+	files["wbows.itm"] = ReadAll(RepoPath("gemrb/tests/resources/effects/bodies/wbows.itm"));
+	const OpcodePeople people = LastWorld(game, files);
+	Map* map = people.who->GetCurrentArea();
+	const std::vector<std::pair<const char*, const char*>> gears { { "w0:wdagger", "w0" }, { "w0:wsword s0:wdagger", "w0" }, { "w0:wdagger s0:wsword", "w0" }, { "w0:wbows q0:warrow*5", "q0" } };
+	Section s(file, "critical hits by weapon in " + game);
+	Inputs in { 7805 };
+	for (int n = 0; n < 300; ++n) {
+		const auto& gear = gears[in.pick(0, 3)];
+		const bool isLeft = in.pick(0, 1) != 0;
+		const int kind = in.pick(0, 1);
+		const int amount = in.pick(1, 5);
+		const int source = in.pick(0, 2);
+		const int type = in.pick(0, 3);
+		const int variable = in.pick(0, 3);
+		const WaitingTime time = LastTime(in);
+		Actor* who = NewTarget(map, 7805 + n, {});
+		WearForReal(who, gear.first, gear.second);
+		who->RefreshEffects();
+		who->usedLeftHand = isLeft && who->weaponInfo[1].extHeader;
+		if (!who->weaponInfo[who->usedLeftHand].item) Fail(__LINE__);
+		Events();
+		auto fx = OpcodeEffect(OpcodeNumber("CriticalHitModifier"), amount, kind, time.timing, time.duration);
+		fx->SourceRef = ResRef(std::vector<const char*> { "", "WDAGGER", "WSWORD" }[source]);
+		fx->Parameter3 = std::vector<ieDword> { 0, 16, 20, 15 }[type];
+		fx->IsVariable = ieWord(variable);
+		const std::string result = AddedBy(people.other, who, std::move(fx));
+		StepsAt(s, n, result, who, laterTicks, [&] { return fmt::format("hand {} = {}; {}", int(who->usedLeftHand), StatOf(who, IE_CRITICALHITBONUS), OpcodeEffects(who->fxqueue)); });
+		Gone(map, who);
+	}
+}
+
+// Two digits: whether he may use WSWORD if nothing is against it, and if it is not for fighters
+static std::string MayUse(const Actor* who)
+{
+	std::string text;
+	for (const ieDword bits : { 0u, 0xffffffffu }) {
+		Item item;
+		item.Name = ResRef("WSWORD");
+		item.UsabilityBitmask = bits;
+		text += who->Unusable(&item) == HCStrings::count ? '1' : '0';
+	}
+	return text;
+}
+
+// Inputs 7806, 500 times: kind 2..11, power 0..2, value 0..4 of "values" for the kinds 2 to 9 (0 is everybody), name 0..3 of the kind 10 (-1, 5, 6, 7), name 0..4 of the kind 11 (none, ZOE, zoe, ZOEANDAL, JAN), a member who can be exported 0..1, his script name 0..1 (ZOE, ZOEANDALL),
+// whether the effect is for WSWORD or WDAGGER 0..3 (0 is the dagger), LastTime. He has the name 5, class 2, race 1, sex 1, alignment 0x11 and is for the party. "number added result = MayUse; list" and the same in refreshes after laterTicks
+static void UsabilityOpcodes(VectorFile& file, const std::string& game)
+{
+	const OpcodePeople people = LastWorld(game);
+	Map* map = people.who->GetCurrentArea();
+	const std::vector<std::vector<ieDword>> values { { 0, EA_PC, EA_GOODCUTOFF, EA_EVILCUTOFF, EA_ENEMY }, { 0, 1, 2, 4, 255 }, { 0, 1, 2, 3, 4 }, { 0, 2, 1, 3, 4 }, { 0, 1, 2, 3, 255 }, { 0, 1, 2, 3, 4 }, { 0, 0x11, 0x10, 0x01, 0x23 }, { 0, 1, 2, 0x4000, 0x80000000 } };
+	const std::vector<const char*> names { "", "ZOE", "zoe", "ZOEANDAL", "JAN" };
+	Section s(file, "things that may be used in " + game);
+	Inputs in { 7806 };
+	for (int n = 0; n < 500; ++n) {
+		const int kind = in.pick(2, 11);
+		const int power = in.pick(0, 2);
+		const int value = in.pick(0, 4);
+		const int text = in.pick(0, 3);
+		const int name = in.pick(0, 4);
+		const bool isExportable = in.pick(0, 1) != 0;
+		const bool isLong = in.pick(0, 1) != 0;
+		const bool isOther = in.pick(0, 3) == 0;
+		const WaitingTime time = LastTime(in);
+		Actor* who = NewTarget(map, 7806 + n, { { IE_EA, EA_PC }, { IE_GENERAL, 1 }, { IE_RACE, 1 }, { IE_SPECIFIC, 1 }, { IE_SEX, 1 }, { IE_ALIGNMENT, 0x11 }, { IE_KIT, 0 }, { IE_LEVEL, 5 }, { IE_CANUSEANYITEM, 0 }, { IE_MC_FLAGS, isExportable ? MC_EXPORTABLE : 0 } });
+		who->SetName(ieStrRef(5), 0);
+		who->SetScriptName(ieVariable(isLong ? "ZOEANDALL" : "ZOE"));
+		const ieDword first = kind == 10 ? std::vector<ieDword> { 0xffffffff, 5, 6, 7 }[text] : kind == 11 ? 0 : values[kind - 2][value];
+		auto fx = OpcodeEffect(OpcodeNumber("Usability:ItemUsability"), first, kind, time.timing, time.duration);
+		fx->Power = power;
+		fx->SourceRef = ResRef(isOther ? "WDAGGER" : "WSWORD");
+		if (kind == 11) fx->Resource = ResRef(names[name]);
+		const std::string result = AddedBy(people.other, who, std::move(fx));
+		StepsAt(s, n, result, who, laterTicks, [&] { return fmt::format("= {}; {}", MayUse(who), OpcodeEffects(who->fxqueue)); });
+		Gone(map, who);
+	}
+}
+
+// 20 blows, each with the seed 7807 + number: a digit for each, 1 if it misses because of a concealment
+static std::string ConcealedBlows(Actor* who, Actor* target)
+{
+	Game* const play = core->GetGame();
+	std::string text;
+	const std::string miss = fmt::format("$H{}", int(HCStrings::ConcealedMiss));
+	for (int n = 0; n < 20; ++n) {
+		const auto stats = target->BaseStats;
+		const auto modified = target->Modified;
+		Events();
+		Seed(7807 + n);
+		who->objects.LastTarget = target->GetGlobalID();
+		who->attackcount = who->*Get(RoundAttacks()) = 4;
+		who->Timers.roundStart = who->Timers.nextAttack = ++play->GameTime;
+		who->Timers.lastAttack = 0;
+		who->PerformAttack(play->GameTime);
+		(who->*Get(AttackProjectile())).reset();
+		text += Events().find(miss) != std::string::npos ? '1' : '0';
+		target->BaseStats = stats;
+		target->Modified = modified;
+	}
+	return text;
+}
+
 static void OpcodeVectors(VectorFile& file)
 {
 	for (const char* game : { "bg2", "iwd2" }) Guarded(file, fmt::format("opcodes: delayed stuns in {}", game), [&] { DelayedStuns(file, game); });
@@ -3805,6 +4106,14 @@ static void OpcodeVectors(VectorFile& file)
 		{ "spell lists", { "bg2" }, SpellListOpcodes },
 		{ "monsters", { "bg2", "how" }, MonsterOpcodes },
 		{ "familiars", { "bg2", "bg2ee" }, FamiliarOpcodes },
+	});
+	run({
+		{ "last numbers", { "bg2", "bg2ee", "how", "iwd2" }, LastNumberOpcodes },
+		{ "skins", { "bg2", "bg2ee", "how", "iwd2" }, SkinOpcodes },
+		{ "numbered stats", { "bg2", "bg2ee" }, NumberedStats },
+		{ "songs", { "bg2", "iwd2" }, SongOpcodes },
+		{ "critical hits", { "bg2" }, CriticalOpcodes },
+		{ "usability", { "bg2", "bg2ee" }, UsabilityOpcodes },
 	});
 }
 
@@ -4853,6 +5162,127 @@ static void KnownOpcodes(VectorFile& file)
 			fx->Resource = ResRef("EFAMA");
 			AddedBy(who, who, std::move(fx));
 			s.Line("{} = {} blocked {}", int(who->InParty), play->FamiliarOwner, int(play->familiarBlock));
+		}
+	});
+	// A SetConcealment of 0 to 100, one or two of them, on the target (kind 0) or on the attacker (1), for good: "amount kind count = stat misses; right" with ConcealedBlows, and behind it those of the right percentage as a malus that is put into the attacker, which C++ reads without a mask
+	const std::string concealment = "concealment of 0 to 100 in percent (D1077)";
+	Guarded(file, "opcodes: " + concealment, [&] {
+		const OpcodePeople people = LastWorld("iwd2");
+		Map* map = people.who->GetCurrentArea();
+		Section s(file, concealment, Section::ALL);
+		core->SetFeedbackLevel(0xffffffff);
+		for (const int amount : { 0, 20, 36, 50, 100 }) {
+			for (const int kind : { 0, 1 }) {
+				for (const int count : { 1, 2 }) {
+					Actor* who = NewTarget(map, 1, { { IE_ETHEREALNESS, 0 } });
+					Actor* target = NewTarget(map, 1, { { IE_ETHEREALNESS, 0 } });
+					WearForReal(who, "w0:wdagger", "w0");
+					who->RefreshEffects();
+					target->RefreshEffects();
+					Actor* one = kind ? who : target;
+					for (int i = 0; i < count; ++i) AddedBy(people.other, one, OpcodeEffect(OpcodeNumber("SetConcealment"), amount, kind, FX_DURATION_INSTANT_PERMANENT_AFTER_BONUSES, 0));
+					one->RefreshEffects();
+					const std::string stat = StatOf(one, IE_ETHEREALNESS);
+					const std::string misses = ConcealedBlows(who, target);
+					target->Modified[IE_ETHEREALNESS] = 0;
+					who->Modified[IE_ETHEREALNESS] = ieDword(std::min(amount * count, 100) << 8);
+					s.Line("{} {} {} = {} {}; {}", amount, kind, count, stat, misses, ConcealedBlows(who, target));
+					Gone(map, target);
+					Gone(map, who);
+				}
+			}
+		}
+	});
+	// Somebody in IWD2 who is blind once or twice, with a SetConcealment of 20 or without one, which is for him (kind 0) or against him (1), for good: "count kind = stat, misses of his blows, misses of the blows against him; right", where the last ones are those of the right malus, put into him
+	const std::string blinded = "the blind in IWD2 (D1177)";
+	Guarded(file, "opcodes: " + blinded, [&] {
+		const OpcodePeople people = LastWorld("iwd2");
+		Map* map = people.who->GetCurrentArea();
+		Section s(file, blinded, Section::ALL);
+		core->SetFeedbackLevel(0xffffffff);
+		for (const int count : { 1, 2 }) {
+			for (const int kind : { -1, 0, 1 }) {
+				Actor* who = NewTarget(map, 1, { { IE_ETHEREALNESS, 0 } });
+				Actor* target = NewTarget(map, 1, { { IE_ETHEREALNESS, 0 } });
+				for (Actor* one : { who, target }) {
+					WearForReal(one, "w0:wdagger", "w0");
+					one->RefreshEffects();
+				}
+				for (int i = 0; i < count; ++i) AddedBy(people.other, who, OpcodeEffect(OpcodeNumber("State:Blind"), 0, 0, FX_DURATION_INSTANT_PERMANENT_AFTER_BONUSES, 0));
+				if (kind >= 0) AddedBy(people.other, who, OpcodeEffect(OpcodeNumber("SetConcealment"), 20, kind, FX_DURATION_INSTANT_PERMANENT_AFTER_BONUSES, 0));
+				who->RefreshEffects();
+				const std::string stat = StatOf(who, IE_ETHEREALNESS);
+				const std::string misses = ConcealedBlows(who, target);
+				const std::string missed = ConcealedBlows(target, who);
+				who->Modified[IE_ETHEREALNESS] = ieDword(std::min(50 * count + (kind == 1 ? 20 : 0), 100) << 8);
+				s.Line("{} {} = {} {} {}; {}", count, kind, stat, misses, missed, ConcealedBlows(who, target));
+				Gone(map, target);
+				Gone(map, who);
+			}
+		}
+	});
+	// A ToHitBonusModifier of 3 with the timings 0 (for 2 seconds), 1 and 9: "timing step = stat; list" when it is added and in refreshes after 0, 3, 7 and 60 ticks
+	const std::string bonus = "a bonus to hit for good (D1078)";
+	Guarded(file, "opcodes: " + bonus, [&] {
+		const OpcodePeople people = LastWorld("bg2");
+		Map* map = people.who->GetCurrentArea();
+		Section s(file, bonus, Section::ALL);
+		for (const int timing : { FX_DURATION_INSTANT_LIMITED, FX_DURATION_INSTANT_PERMANENT, FX_DURATION_INSTANT_PERMANENT_AFTER_BONUSES }) {
+			Actor* who = NewTarget(map, 1, {});
+			const auto line = [&](const std::string& step) { s.Line("{} {} = {}; {}", timing, step, StatOf(who, IE_HITBONUS), OpcodeEffects(who->fxqueue)); };
+			AddedBy(people.other, who, OpcodeEffect(OpcodeNumber("ToHitBonusModifier"), 3, 0, timing, timing == FX_DURATION_INSTANT_LIMITED ? 2 : 0));
+			line("added");
+			for (const int ticks : { 0, 3, 7, 60 }) {
+				core->GetGame()->GameTime = EFFECT_TIME + ticks;
+				who->RefreshEffects();
+				line(std::to_string(ticks));
+			}
+			Gone(map, who);
+		}
+	});
+	// One or two UncannyDodge, of which the first one lasts for a second or for good: "first second timing step = stat; list" when they are added and in refreshes after 0, 3, 15 and 16 ticks
+	const std::string dodge = "bits and end of an uncanny dodge (D1079, D1080)";
+	Guarded(file, "opcodes: " + dodge, [&] {
+		const OpcodePeople people = LastWorld("iwd2");
+		Map* map = people.who->GetCurrentArea();
+		Section s(file, dodge, Section::ALL);
+		for (const auto& pair : std::vector<std::pair<int, int>> { { 0x100, 5 }, { 0x200, 0x100 }, { 0x200, -2 }, { 0x300, 0 }, { 5, 0 }, { 5, 7 }, { 5, 0x200 }, { 5, -2 } }) {
+			for (const int timing : { FX_DURATION_INSTANT_LIMITED, FX_DURATION_INSTANT_PERMANENT_AFTER_BONUSES }) {
+				Actor* who = NewTarget(map, 1, { { IE_UNCANNY_DODGE, 0 } });
+				const auto line = [&](const std::string& step) { s.Line("{} {} {} {} = {}; {}", pair.first, pair.second, timing, step, StatOf(who, IE_UNCANNY_DODGE), OpcodeEffects(who->fxqueue)); };
+				AddedBy(people.other, who, OpcodeEffect(OpcodeNumber("UncannyDodge"), pair.first, 0, timing, timing == FX_DURATION_INSTANT_LIMITED ? 1 : 0));
+				// -2 is no second one
+				if (pair.second != -2) AddedBy(people.other, who, OpcodeEffect(OpcodeNumber("UncannyDodge"), pair.second, 0, FX_DURATION_INSTANT_PERMANENT_AFTER_BONUSES, 0));
+				line("added");
+				for (const int ticks : { 0, 3, 15, 16 }) {
+					core->GetGame()->GameTime = EFFECT_TIME + ticks;
+					who->RefreshEffects();
+					line(std::to_string(ticks));
+				}
+				Gone(map, who);
+			}
+		}
+	});
+	// An Usability:ItemUsability for WSWORD and the allegiance of the party, with the power 0 or 1, on somebody who is for the party, an enemy, and for the party again: "power step = MayUse; list"
+	const std::string changing = "somebody who fits no longer may use a thing (D1082)";
+	Guarded(file, "opcodes: " + changing, [&] {
+		const OpcodePeople people = LastWorld("bg2");
+		Map* map = people.who->GetCurrentArea();
+		Section s(file, changing, Section::ALL);
+		for (const int power : { 0, 1 }) {
+			Actor* who = NewTarget(map, 1, { { IE_EA, EA_PC }, { IE_KIT, 0 }, { IE_LEVEL, 5 }, { IE_CANUSEANYITEM, 0 } });
+			const auto line = [&](const std::string& step) { s.Line("{} {} = {}; {}", power, step, MayUse(who), OpcodeEffects(who->fxqueue)); };
+			auto fx = OpcodeEffect(OpcodeNumber("Usability:ItemUsability"), EA_PC, 2, FX_DURATION_INSTANT_PERMANENT_AFTER_BONUSES, 0);
+			fx->Power = power;
+			fx->SourceRef = ResRef("WSWORD");
+			AddedBy(people.other, who, std::move(fx));
+			line("added");
+			for (const auto& side : std::vector<std::pair<const char*, int>> { { "enemy", EA_ENEMY }, { "party", EA_PC }, { "enemy", EA_ENEMY } }) {
+				who->BaseStats[IE_EA] = side.second;
+				who->RefreshEffects();
+				line(side.first);
+			}
+			Gone(map, who);
 		}
 	});
 }
