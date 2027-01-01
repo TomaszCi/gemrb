@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-// The vectors for the handlers of the opcodes (T748 to T798, T801, T802, T805 to T809, T811). WorldVectors.h includes this file behind WorldVectorsEffects.h.
+// The vectors for the handlers of the opcodes (T748 to T798, T801, T802, T805 to T809, T811, T813 to T817). WorldVectors.h includes this file behind WorldVectorsEffects.h.
 //
 // The common form of a line is what OpcodeFacts writes: "draws number", the list of effects (OpcodeEffects), what is not as before the case (Changed), events.
 // Changed on one person: "stat=base/modified" for each stat of which one of the two differs, then only if they differ
@@ -4303,6 +4303,338 @@ static size_t Flying(Map* map)
 	return count;
 }
 
+// ---- stage 4, slice 3: copies (T813 to T817) ----
+
+// The numbers of these wherever they stand, in stats and parameters too, as in Id
+static std::string ImageIds(std::string text, const std::vector<Actor*>& people)
+{
+	for (const Actor* one : people) {
+		const std::string number = std::to_string(one->GetGlobalID());
+		for (size_t at = text.find(number); at != std::string::npos; at = text.find(number)) text.replace(at, number.size(), Id(one));
+	}
+	return text;
+}
+
+// "id name place orientation stance", scripts, what differs from the master before the image (Changed), list, things, book, and " leaves" if it goes
+static std::string CopyText(SavedPerson master, Actor* copy)
+{
+	master.who = copy;
+	return fmt::format("{} {} {} {} {} scripts {}{}; {}; {} book {}{}", Id(copy), Text(copy->GetScriptName()), Str(copy->Pos), int(copy->GetOrientation()), int(copy->GetStance()), ScriptsOf(copy), Changed(master), OpcodeEffects(copy->fxqueue),
+			   InventoryLine(copy->inventory), BookOfActor(copy), copy->GetInternalFlag() & IF_CLEANUP ? " leaves" : "");
+}
+
+// Inputs 7821, 300 times, each with the seed 7821 + number: kind 0..3, a member, an enemy or a neutral one 0..3 (0 and 1 are the member), things 0..3 of "gears" (none with effects, as those of worn things count twice in C++, D1094), 0..2 pieces of SPWI301 and of SPPR301, one is used 0..1, effects in the list 0..3 (the resistance to fire for good from 1 on, the one to magical fire
+// until 30 ticks later from 2 on, one that has ended for 3), all with the kind 1, as C++ counts the others twice (D1094), the class script WARRIOR8 0..1, level 0..11, direction 0..15, a spell 0..2 of "spells" for the kind 0, timing 0..4 (0 with 1..4 seconds, 10 with 20..50 ticks, 1, 9, 0x1000 with 20..50 ticks;
+// no delay, as such an image copies itself without end), caster 0..5 (0 to 3 himself, 4 the enemy, 5 a door), a picture 0..1, what happens 0..5 (0 and 1 nothing, 2 the image dies, 3 the master dies, 4 a cast of the master is cut off, 5 the image is gone).
+// The master is the caster, or he himself for the door. The random numbers begin anew behind the image, as C++ has drawn some for the effects of the copy (D1094). LevelDrainModifier stays in the list and does nothing, as C++ would repeat it (D1055).
+// "number step OpcodeFacts of the master; CopyText; animations": made, two refreshes of the master, one of the image, one of the master, what happens with a refresh of the master and one of the image, then the image one tick before the end and at it.
+static void ProjectedImages(VectorFile& file, const std::string& game)
+{
+	const OpcodePeople people = ContingencyWorld(game);
+	StayInList({ "LevelDrainModifier" });
+	Map* map = people.who->GetCurrentArea();
+	Scriptable* door = map->TMap->GetDoor(size_t(0));
+	using Gear = std::pair<const char*, const char*>;
+	const std::vector<Gear> gears { { "-", "-" }, { "w0:wdagger b0:wpotion*2", "w0" }, { "b0:warrow*5 b1:wsword^1000", "-" }, { "w0:wtwohan b3:wquest", "w0" } };
+	const std::vector<const char*> spells { "", "SIMULACR", "NOFILE" };
+	Section s(file, "projected images in " + game);
+	Inputs in { 7821 };
+	for (int n = 0; n < 300; ++n) {
+		const int kind = in.pick(0, 3);
+		const int role = in.pick(0, 3);
+		const Gear& gear = gears[in.pick(0, 3)];
+		const int pieces[] = { in.pick(0, 2), in.pick(0, 2) };
+		const bool isOneUsed = in.pick(0, 1) != 0;
+		const int listed = in.pick(0, 3);
+		const bool hasScript = in.pick(0, 1) != 0;
+		const int level = in.pick(0, 11);
+		const int face = in.pick(0, 15);
+		const char* spell = spells[in.pick(0, 2)];
+		const int timing = std::vector<int> { FX_DURATION_INSTANT_LIMITED, FX_DURATION_INSTANT_LIMITED_TICKS, FX_DURATION_INSTANT_PERMANENT, FX_DURATION_INSTANT_PERMANENT_AFTER_BONUSES, FX_DURATION_ABSOLUTE }[in.pick(0, 4)];
+		const int seconds = in.pick(1, 4);
+		const int ticks = in.pick(20, 50);
+		const int by = in.pick(0, 5);
+		const bool hasPicture = in.pick(0, 1) != 0;
+		const int happens = in.pick(0, 5);
+		Actor* who = NewTarget(map, 7821 + n, { { IE_LEVEL, level } }, role < 2);
+		if (role > 1) Put(who, { { IE_EA, role == 2 ? EA_ENEMY : EA_NEUTRAL } });
+		Actor* master = by == 4 ? people.other : who;
+		Scriptable* owner = by == 5 ? door : static_cast<Scriptable*>(master);
+		WearAndHold(who, gear.first, gear.second);
+		PutInBook(who, "SPWI301", pieces[0], isOneUsed);
+		PutInBook(who, "SPPR301", pieces[1], isOneUsed);
+		who->SetScript(ResRef(hasScript ? "WARRIOR8" : ""), SCR_CLASS, false);
+		who->SetOrientation(ClampToOrientation(face), false);
+		if (listed > 0) InList(who, OpcodeNumber("FireResistanceModifier"), 33, 1);
+		if (listed > 1) who->fxqueue.AddEffect(OpcodeEffect(OpcodeNumber("MagicalFireResistanceModifier"), 22, 1, FX_DURATION_ABSOLUTE, EFFECT_TIME + 30));
+		if (listed > 2) who->fxqueue.AddEffect(OpcodeEffect(OpcodeNumber("MagicalColdResistanceModifier"), 11, 1, FX_DURATION_JUST_EXPIRED, 0));
+		who->RefreshEffects();
+		Events();
+		Seed(7821 + n);
+		const SavedPerson source(who);
+		const SavedPerson before(master);
+		const size_t count = map->GetAllActors().size();
+		auto fx = OpcodeEffect(OpcodeNumber("ProjectImage"), 0, kind, timing, timing == FX_DURATION_INSTANT_LIMITED ? seconds : timing == FX_DURATION_INSTANT_LIMITED_TICKS ? ticks : timing == FX_DURATION_ABSOLUTE ? EFFECT_TIME + ticks : 0);
+		fx->Resource = ResRef(spell);
+		fx->CasterLevel = 9;
+		if (hasPicture) fx->Resource3 = ResRef("SPFIREPI");
+		const std::string result = AddedBy(owner, who, std::move(fx));
+		if (map->GetAllActors().size() != count + 1) Fail(__LINE__);
+		Actor* copy = map->GetAllActors().back();
+		Seed(7821 + n);
+		const auto line = [&](const std::string& step) { s.Line("{}", ImageIds(fmt::format("{} {} {}; {}; {}", n, step, OpcodeFacts(before), CopyText(source, copy), CellsText(map)), { who, people.other, copy })); };
+		line("made " + result);
+		for (Actor* one : { master, master, copy, master }) {
+			one->RefreshEffects();
+			line(one == copy ? "image" : "master");
+		}
+		if (happens == 2) Put(copy, { { IE_STATE_ID, STATE_DEAD } });
+		if (happens == 3) Put(master, { { IE_STATE_ID, STATE_DEAD } });
+		if (happens == 4) master->InterruptCasting = true;
+		if (happens == 5) map->RemoveActor(copy);
+		master->RefreshEffects();
+		line(fmt::format("happens {}", happens));
+		master->InterruptCasting = false;
+		if (happens != 5) {
+			for (const int after : { 0, 15 * seconds - 1, 15 * seconds, 60 }) {
+				core->GetGame()->GameTime = EFFECT_TIME + after;
+				copy->RefreshEffects();
+				line(std::to_string(after));
+			}
+			map->RemoveActor(copy);
+		}
+		(map->*Get(CellsOf())).clear();
+		before.Restore();
+		Gone(map, who);
+	}
+}
+
+// The end of each thing that has one in the lists is 1, as its number is wrong in C++ (D1076)
+static void EndsAtOne(Inventory& inventory)
+{
+	for (int slot = 0; slot < inventory.GetSlotCount(); ++slot) {
+		CREItem* item = inventory.GetSlotItem(slot);
+		if (item && item->Expired) item->Expired = 1;
+	}
+}
+
+// Inputs 7822, 300 times, each with the seed 7822 + number: opcode 0..3 (0 and 1 DropWeapon, 2 Item:CreateDays, 3 DrainItems), a member 0..1, things 0..7 of "gears" ("drained" for DrainItems), a name 0..5 for what falls (none up to 2), kind 0..2, the number of a slot 0..5 (-1, the weapon, the one behind it, the armor, a
+// high one, any) 0..40, a name 0..2 for what is made, charges 0..3 for each kind, a familiar 0..2 (0 is, if he is no member), a full backpack 0..2 (0 is), the third part of the games works like Throne of Bhaal 0..3 (0 does, where DrainItems does nothing), WaitingTime, which is one of 0, 1 and 9 for DropWeapon (D1175).
+// The lines of StepsAt with laterTicks: OpcodeFacts, and ThingsMore of him and of the first member, to whom the things of a familiar go. Then "number piles" with what lies at both places. The end of what is made for days is 1, or none for an effect that stays for good from exactly this tick on (D1076).
+static void LostThings(VectorFile& file, const std::string& game)
+{
+	const OpcodePeople people = LastWorld(game);
+	Map* map = people.who->GetCurrentArea();
+	using Gear = std::pair<const char*, const char*>;
+	const std::vector<Gear> gears { { "w0:wsword b0:wsword", "w0" }, { "m0:wsword", "m0" }, { "w0:wdagger s0:wshield i0:wpotion*2", "w0" }, { "w0:wsword^1000 i0:wring", "w0" }, { "w0:wdagger^8 w1:wsword", "w1" }, { "-", "-" }, { "a:warmor r0:wring h:whelm", "-" }, { "b0:warrow*5 i0:wpotion*2", "-" } };
+	const std::vector<Gear> drained { { "w0:wsword*3/2^4020 b0:wpotion*2^4020", "w0" }, { "b0:wring*1^4000 b1:wpotion*3^20 b2:wquest*2^4120 b3:wquest*2^4020", "-" }, { "b0:NOFILE*4^4020 b1:wpotion*3/2^4020", "-" }, { "q0:warrow*5^4020 s0:wshield*2^4020", "-" } };
+	const std::vector<const char*> falls { "", "", "", "WSWORD", "WARROW", "NOFILE" };
+	const std::vector<const char*> makes { "WPOTION", "WARROW", "WSWORD" };
+	Section s(file, "lost and made things in " + game);
+	Inputs in { 7822 };
+	for (int n = 0; n < 300; ++n) {
+		const int which = in.pick(0, 3);
+		const bool joins = in.pick(0, 1) != 0;
+		const int worn = in.pick(0, 7);
+		const char* name = falls[in.pick(0, 5)];
+		const int kind = in.pick(0, 2);
+		const int where = in.pick(0, 5);
+		const int any = in.pick(0, 40);
+		const char* made = makes[in.pick(0, 2)];
+		const int charges[] = { in.pick(0, 3), in.pick(0, 3), in.pick(0, 3) };
+		const bool isFamiliar = in.pick(0, 2) == 0 && !joins;
+		const bool isFull = in.pick(0, 2) == 0 && which == 2;
+		const bool isLater = in.pick(0, 3) == 0;
+		WaitingTime time(in);
+		if (which < 2) {
+			time.timing = std::vector<int> { FX_DURATION_INSTANT_LIMITED, FX_DURATION_INSTANT_PERMANENT, FX_DURATION_INSTANT_PERMANENT_AFTER_BONUSES }[any % 3];
+			time.duration = time.timing == FX_DURATION_INSTANT_LIMITED ? 2 : 0;
+		}
+		Actor* who = NewTarget(map, 7822 + n, { { IE_EA, isFamiliar ? EA_FAMILIAR : EA_PC } }, joins);
+		const Gear& gear = which == 3 ? drained[worn % 4] : gears[worn];
+		WearAndHold(people.who, "-", "-");
+		WearAndHold(who, gear.first, gear.second);
+		if (isFull) FillSlots(isFamiliar ? people.who : who, true);
+		who->RefreshEffects();
+		people.who->RefreshEffects();
+		Events();
+		Seed(7822 + n);
+		if (isLater) core->SetFeature(GFFlags::FIXED_MORALE_OPCODE);
+		else
+			core->ClearFeature(GFFlags::FIXED_MORALE_OPCODE);
+		const SavedPerson before(who);
+		const int slots[] = { -1, Inventory::GetWeaponSlot(), Inventory::GetWeaponSlot() + 1, Inventory::GetArmorSlot(), 1000, any };
+		auto fx = OpcodeEffect(OpcodeNumber(which < 2 ? "DropWeapon" : which == 2 ? "Item:CreateDays" : "DrainItems"), which < 2 ? slots[where] : which == 2 ? charges[0] : kind, which < 2 ? kind : 0, time.timing, time.duration);
+		if (which < 2) fx->Resource = ResRef(name);
+		if (which == 2) {
+			fx->Resource = ResRef(made);
+			fx->Parameter3 = charges[1];
+			fx->Parameter4 = charges[2];
+		}
+		const std::string result = AddedBy(people.other, who, std::move(fx));
+		StepsAt(s, n, result, who, laterTicks, [&] {
+			EndsAtOne(who->inventory);
+			EndsAtOne(people.who->inventory);
+			return OpcodeFacts(before) + ThingsMore(who) + ThingsMore(people.who);
+		});
+		for (const Actor* one : { who, people.who }) EndsAtOne(map->GetPile(one->Pos)->inventory);
+		const std::string own = Pile(map, who->Pos);
+		s.Line("{} piles {} and {}", n, own, Pile(map, people.who->Pos));
+		Gone(map, who);
+	}
+}
+
+// The members of the party: "id area place orientation stance", state and hit points, general kind
+static std::string MembersText()
+{
+	const Game* game = core->GetGame();
+	std::string text;
+	for (int i = 0; i < game->GetPartySize(false); ++i) {
+		const Actor* one = game->GetPC(i, false);
+		text += fmt::format("; {} {} {} {} {} {} {} {}", Id(one), Text(one->GetCurrentArea()->GetScriptRef()), Str(one->Pos), int(one->GetOrientation()), int(one->GetStance()), StatOf(one, IE_STATE_ID), StatOf(one, IE_HITPOINTS), StatOf(one, IE_GENERAL));
+	}
+	return text;
+}
+
+static void Dies(Actor* who)
+{
+	who->Die(nullptr);
+	Put(who, { { IE_STATE_ID, STATE_DEAD }, { IE_HITPOINTS, 0 } });
+	(who->*Get(TriggersOf())).clear();
+}
+
+// Inputs 7823, 300 times, each with the seed 7823 + number: opcode 0..2 (MassRaiseDead, SwapHP, Disintegrate; MassRaiseDead for one that the game does not have), owner 0..3 (the enemy, himself, a door, the member), the member is dead 0..1, a second one 0..2 (0 is not there, 1 in the area, 2 in ar0110), who is dead 0..1,
+// he himself is a member 0..1 and dead 0..1 (only for MassRaiseDead), a place 0..1, a direction 0..15, hit points 1..60 of him and of the owner, kind 0..1 for SwapHP, a table of IDS 0..1 (general, race), whether it fits 0..3 (0 does not), no pieces 0..3 (0 has the stat), WaitingTime. He is worth 100 points.
+// The lines of StepsAt with laterTicks: OpcodeFacts, HarmMore, the experience of the member, the hit points of the enemy and MembersText.
+static void RaisedAndSwapped(VectorFile& file, const std::string& game)
+{
+	const OpcodePeople people = LastWorld(game);
+	Map* map = people.who->GetCurrentArea();
+	Map* other = core->GetGame()->GetMap(ResRef("ar0110"), false);
+	if (!other) Fail(__LINE__);
+	Isolate(other);
+	core->GetGame()->SetProtagonistMode(ProtagonistMode::Team);
+	Scriptable* door = map->TMap->GetDoor(size_t(0));
+	const std::vector<const char*> names { "MassRaiseDead", "SwapHP", "Disintegrate" };
+	Section s(file, "raising, swapping and disintegrating in " + game);
+	Inputs in { 7823 };
+	for (int n = 0; n < 300; ++n) {
+		int which = in.pick(0, 2);
+		const int by = in.pick(0, 3);
+		const bool isMemberDead = in.pick(0, 1) != 0;
+		const int second = in.pick(0, 2);
+		const bool isSecondDead = in.pick(0, 1) != 0;
+		const bool joins = in.pick(0, 1) != 0;
+		const bool isDead = in.pick(0, 1) != 0;
+		const Point place = in.pick(0, 1) ? Point(650, 950) : Point(500, 800);
+		const int face = in.pick(0, 15);
+		const int points = in.pick(1, 60);
+		const int hisPoints = in.pick(1, 60);
+		const int kind = in.pick(0, 1);
+		const int table = in.pick(3, 4);
+		const bool fits = in.pick(0, 3) != 0;
+		const int noPieces = in.pick(0, 3) == 0;
+		const WaitingTime time(in);
+		if (OpcodeNumber(names[which]) < 0) which = 0;
+		for (Actor* one : { people.who, people.other }) Put(one, { { IE_XP, 1000 }, { IE_STATE_ID, 0 }, { IE_HITPOINTS, hisPoints }, { IE_MAXHITPOINTS, 60 } });
+		people.who->SetPosition(Point(600, 900), false);
+		Actor* who = NewTarget(map, 7823 + n, { { IE_GENERAL, 1 }, { IE_RACE, 1 }, { IE_DISABLECHUNKING, noPieces }, { IE_XPVALUE, 100 }, { IE_HITPOINTS, points } }, joins);
+		if (!joins) Put(who, { { IE_EA, EA_ENEMY } });
+		Actor* more = nullptr;
+		if (second && which == 0) {
+			more = AddMember(second == 1 ? map : other, second == 1 ? Point(800, 900) : Point(400, 400));
+			Put(more, { { IE_HITPOINTS, 30 }, { IE_MAXHITPOINTS, 60 } });
+			if (isSecondDead) Dies(more);
+		}
+		if (which == 0 && isMemberDead) Dies(people.who);
+		if (which == 0 && isDead) Dies(who);
+		for (Actor* one : { people.who, people.other, who }) (one->*Get(TriggersOf())).clear();
+		Events();
+		Seed(7823 + n);
+		Scriptable* owner = std::vector<Scriptable*> { people.other, who, door, people.who }[by];
+		const SavedPerson before(who);
+		auto fx = OpcodeEffect(OpcodeNumber(names[which]), which == 2 ? (fits ? 1 : 2) : 0, which == 0 ? face : which == 1 ? kind : table, time.timing, time.duration);
+		fx->Pos = place;
+		const std::string result = AddedBy(owner, who, std::move(fx));
+		StepsAt(s, n, result, who, laterTicks, [&] {
+			return fmt::format("{}{}; {} {}{}", OpcodeFacts(before), HarmMore(who), StatOf(people.who, IE_XP), StatOf(people.other, IE_HITPOINTS), MembersText());
+		});
+		for (Actor* one : { people.who, people.other }) Emptied(one);
+		if (more) Gone(more->GetCurrentArea(), more);
+		Gone(who->GetCurrentArea(), who);
+	}
+}
+
+// A spell without a file in the book, of this kind and level (from 1 on), so many times, of which the first ones are used
+static void PutOnPage(Actor* who, int type, int level, const std::string& name, int pieces, int used)
+{
+	const auto page = MakeHolder<CREKnownSpell>();
+	page->SpellResRef = ResRef(name);
+	page->Level = level - 1;
+	page->Type = type;
+	who->spellbook.SetMemorizableSpellsCount(9, type, level - 1, false);
+	for (int i = 0; i < pieces; ++i) who->spellbook.MemorizeSpell(page, i >= used);
+}
+
+// Inputs 7824, 300 times, each with the seed 7824 + number: opcode 0..3 (DrainSpells, RestoreSpells, SpellTrap, MagicalRest; MagicalRest for one that the game does not have), for the books of a priest and of a wizard and for the levels 1 to 4 each 0..2 pieces, of which 0..2 are used, 0..2 innate spells of which one is used, a number
+// 0..5 (how many go, or the level), kind 0..1 (the book), what a spell trap still takes 0..3, dead 0..3 (0 is), fatigue 0..10 and intoxication 0..50, effects in the list 0..1 (a FatigueModifier, the icons of fatigue and of haste), things without charges 0..1, WaitingTime.
+// Spells are given back from the highest level only, as C++ asks for no other one (D1089): if that level has no used spell, the lower ones have none too.
+// The lines of StepsAt with laterTicks: OpcodeFacts, BookOfActor, ThingsMore and the time of the last rest.
+static void SpellsGivenBack(VectorFile& file, const std::string& game)
+{
+	const OpcodePeople people = LastWorld(game);
+	Map* map = people.who->GetCurrentArea();
+	const std::vector<const char*> names { "DrainSpells", "RestoreSpells", "SpellTrap", "MagicalRest" };
+	Section s(file, "spells used up and given back in " + game);
+	Inputs in { 7824 };
+	for (int n = 0; n < 300; ++n) {
+		int which = in.pick(0, 3);
+		int pieces[2][4];
+		int used[2][4];
+		for (int book = 0; book < 2; ++book) {
+			for (int level = 0; level < 4; ++level) {
+				pieces[book][level] = in.pick(0, 2);
+				used[book][level] = std::min(pieces[book][level], in.pick(0, 2));
+			}
+		}
+		const int innate = in.pick(0, 2);
+		const int number = in.pick(0, 5);
+		const int kind = in.pick(0, 1);
+		const int left = in.pick(0, 3);
+		const bool isDead = in.pick(0, 3) == 0;
+		const int fatigue = in.pick(0, 10);
+		const int intoxication = in.pick(0, 50);
+		const bool isListed = in.pick(0, 1) != 0;
+		const bool hasThings = in.pick(0, 1) != 0;
+		const WaitingTime time(in);
+		if (OpcodeNumber(names[which]) < 0) which = 3;
+		const int asked = which == 2 ? IE_SPELL_TYPE_WIZARD : kind ? IE_SPELL_TYPE_PRIEST : IE_SPELL_TYPE_WIZARD;
+		if ((which == 1 || which == 2) && number && (number > 4 || !used[asked][number - 1])) {
+			for (int level = 0; level < std::min(number, 4); ++level) used[asked][level] = 0;
+		}
+		Actor* who = NewTarget(map, 7824 + n, { { IE_STATE_ID, isDead ? STATE_DEAD : 0 }, { IE_FATIGUE, fatigue }, { IE_INTOXICATION, intoxication } });
+		WearAndHold(who, hasThings ? "w0:wsword*0 b0:wpotion*0" : "-", hasThings ? "w0" : "-");
+		for (int book = 0; book < 2; ++book) {
+			for (int level = 0; level < 4; ++level) PutOnPage(who, book, level + 1, fmt::format("{}{}01", book ? "SPWI" : "SPPR", level + 1), pieces[book][level], used[book][level]);
+		}
+		PutOnPage(who, IE_SPELL_TYPE_INNATE, 1, "SPIN101", innate, 1);
+		who->Timers.lastRested = 0;
+		Events();
+		Seed(7824 + n);
+		const SavedPerson before(who);
+		if (isListed) {
+			InList(who, OpcodeNumber("FatigueModifier"), 3, 0);
+			InList(who, OpcodeNumber("Icon:Display"), 0, ieDword(PI::FATIGUE));
+			InList(who, OpcodeNumber("Icon:Display"), 0, 38);
+		}
+		auto fx = OpcodeEffect(OpcodeNumber(names[which]), which == 2 ? left : number, which == 1 || which == 0 ? kind : 0, time.timing, time.duration);
+		if (which == 2) fx->Parameter3 = number;
+		const std::string result = AddedBy(people.other, who, std::move(fx));
+		StepsAt(s, n, result, who, laterTicks, [&] { return fmt::format("{}; book {}{}; rested {}", OpcodeFacts(before), BookOfActor(who), ThingsMore(who), who->Timers.lastRested); });
+		Gone(map, who);
+	}
+}
+
 static void OpcodeVectors(VectorFile& file)
 {
 	for (const char* game : { "bg2", "iwd2" }) Guarded(file, fmt::format("opcodes: delayed stuns in {}", game), [&] { DelayedStuns(file, game); });
@@ -4400,6 +4732,12 @@ static void OpcodeVectors(VectorFile& file)
 	run({ { "conditions", { "bg2", "bg2ee", "iwd2" }, ConditionOpcodes } });
 	Guarded(file, "opcodes: hours of a contingency", [&] { ConditionHours(file); });
 	run({ { "sequencers", { "bg2", "bg2ee" }, SequencerOpcodes } });
+	run({
+		{ "projected images", { "bg2", "bg2ee" }, ProjectedImages },
+		{ "lost things", { "bg2", "bg2ee" }, LostThings },
+		{ "raised and swapped", { "bg2", "bg2ee" }, RaisedAndSwapped },
+		{ "spells given back", { "bg2", "how" }, SpellsGivenBack },
+	});
 }
 
 // ---- T625 ----
@@ -5676,6 +6014,154 @@ static void KnownOpcodes(VectorFile& file)
 					s.Line("{} {} {} = {}{}", spell, sight, feet, casts, Events());
 					Gone(map, who);
 				}
+			}
+		}
+	});
+	// A WSWORD of Item:CreateDays from the hours 0, 100 and 5000 on for 1, 24 and 100 hours and for good: "start hours = end", then whether it is there after so many more hours
+	const std::string days = "a thing that lasts for days (D1076)";
+	Guarded(file, "opcodes: " + days, [&] {
+		const OpcodePeople people = LastWorld("bg2");
+		Map* map = people.who->GetCurrentArea();
+		const ieDword hour = core->Time.hour_size;
+		Section s(file, days, Section::ALL);
+		for (const int start : { 0, 100, 5000 }) {
+			for (const int hours : { 1, 24, 100, 0 }) {
+				Actor* who = NewTarget(map, 1, {});
+				WearAndHold(who, "-", "-");
+				core->GetGame()->GameTime = start * hour;
+				auto fx = OpcodeEffect(OpcodeNumber("Item:CreateDays"), 1, 0, hours ? FX_DURATION_INSTANT_LIMITED : FX_DURATION_INSTANT_PERMANENT, hours * core->Time.hour_sec);
+				fx->Resource = ResRef("WSWORD");
+				AddedBy(people.other, who, std::move(fx));
+				const int slot = Inventory::GetInventorySlot();
+				if (!who->inventory.GetSlotItem(slot)) Fail(__LINE__);
+				std::string text;
+				const int end = who->inventory.GetSlotItem(slot)->Expired;
+				for (const int after : { 0, 1, 2, 23, 24, 25, 99, 100, 101, 2000 }) {
+					who->inventory.CheckExpiry(start + after);
+					text += fmt::format(" {}", int(who->inventory.GetSlotItem(slot) != nullptr));
+				}
+				s.Line("{} {} = {} there{}", start, hours, end, text);
+				Gone(map, who);
+			}
+		}
+	});
+	// One used spell of each level 1 to 4 in the books of a priest and of a wizard and an innate one. RestoreSpells of the kinds 0 to 2 with the levels 1 to 5, and a rest of 1, 2 and 7 hours: "kind level = book", "rest hours = book"
+	const std::string given = "spells given back below the level and of all books (D1088, D1089)";
+	Guarded(file, "opcodes: " + given, [&] {
+		const OpcodePeople people = LastWorld("bg2");
+		Map* map = people.who->GetCurrentArea();
+		Section s(file, given, Section::ALL);
+		const auto reader = [&](int from) {
+			Actor* who = NewTarget(map, 1, {});
+			for (int book = 0; book < 2; ++book) {
+				for (int level = from; level <= 4; ++level) PutOnPage(who, book, level, fmt::format("{}{}01", book ? "SPWI" : "SPPR", level), 1, 1);
+			}
+			PutOnPage(who, IE_SPELL_TYPE_INNATE, 1, "SPIN101", 1, 1);
+			return who;
+		};
+		for (const int kind : { 0, 1, 2 }) {
+			for (const int level : { 1, 2, 3, 4, 5 }) {
+				Actor* who = reader(1);
+				AddedBy(people.other, who, OpcodeEffect(OpcodeNumber("RestoreSpells"), level, kind, FX_DURATION_INSTANT_PERMANENT, 0));
+				s.Line("{} {} = {}", kind, level, BookOfActor(who));
+				Gone(map, who);
+			}
+		}
+		for (const int from : { 1, 3 }) {
+			for (const int hours : { 1, 2, 7 }) {
+				Actor* who = reader(from);
+				who->Rest(hours);
+				s.Line("rest {} {} = {}", from, hours, BookOfActor(who));
+				Gone(map, who);
+			}
+		}
+	});
+	// IWD2, which has no RestoreSpells: one used spell of the level 1 in each of the eleven books, and RestoreSpellLevel for the level 1 and the kinds 0 to 2 until it finds none: "kind = results; books that have their spell back"
+	const std::string books = "books of wizards and priests in IWD2 (D1090)";
+	Guarded(file, "opcodes: " + books, [&] {
+		const OpcodePeople people = LastWorld("iwd2");
+		Map* map = people.who->GetCurrentArea();
+		Section s(file, books, Section::ALL);
+		for (const int kind : { 0, 1, 2 }) {
+			Actor* who = NewTarget(map, 1, {});
+			// he has a book of his own, whose spells do not count here
+			who->spellbook.ChargeAllSpells();
+			for (int book = 0; book < NUM_IWD2_SPELLTYPES; ++book) PutOnPage(who, book, 1, fmt::format("SPBOOK{}", book), 1, 1);
+			std::string results;
+			for (int i = 0; i < 12; ++i) {
+				const int result = who->RestoreSpellLevel(1, kind);
+				results += fmt::format(" {}", result);
+				if (!result) break;
+			}
+			std::string back;
+			for (int book = 0; book < NUM_IWD2_SPELLTYPES; ++book) {
+				if (who->spellbook.GetMemorizedSpell(book, 0, who->spellbook.GetMemorizedSpellsCount(book, 0, false) - 1)->Flags) back += fmt::format(" {}", book);
+			}
+			s.Line("{} ={}; back{}", kind, results, back);
+			Gone(map, who);
+		}
+	});
+	// An image of a member with a MaximumHPModifier of 10, an acid resistance with a delay of 10 seconds from the tick before on, and a cold resistance of 5 for the whole party, each added: "who step = hit points, most hit points, acid, cold; list" of him, the other member and the image, when it is made and in a refresh of all
+	const std::string again = "the effects of an image (D1094)";
+	Guarded(file, "opcodes: " + again, [&] {
+		const OpcodePeople people = LastWorld("bg2");
+		Map* map = people.who->GetCurrentArea();
+		Section s(file, again, Section::ALL);
+		Emptied(people.who);
+		Actor* who = NewTarget(map, 1, {}, true);
+		AddedBy(who, who, OpcodeEffect(OpcodeNumber("MaximumHPModifier"), 10, 0, FX_DURATION_INSTANT_PERMANENT_AFTER_BONUSES, 0));
+		AddedBy(who, who, OpcodeEffect(OpcodeNumber("AcidResistanceModifier"), 7, 0, FX_DURATION_DELAY_LIMITED, 10));
+		auto wide = OpcodeEffect(OpcodeNumber("ColdResistanceModifier"), 5, 0, FX_DURATION_INSTANT_PERMANENT_AFTER_BONUSES, 0);
+		wide->Target = FX_TARGET_PARTY;
+		AddedBy(who, who, std::move(wide));
+		core->GetGame()->GameTime += 1;
+		std::vector<Actor*> all { who, people.who };
+		for (Actor* one : all) one->RefreshEffects();
+		const auto lines = [&](const std::string& step) {
+			for (const Actor* one : all) {
+				s.Line("{} {} = {} {} {} {}; {}", one == who ? "master" : one == people.who ? "member" : "image", step, StatOf(one, IE_HITPOINTS), StatOf(one, IE_MAXHITPOINTS), StatOf(one, IE_RESISTACID), StatOf(one, IE_RESISTCOLD), ImageIds(OpcodeEffects(one->fxqueue), { who }));
+			}
+		};
+		lines("before");
+		AddedBy(who, who, OpcodeEffect(OpcodeNumber("ProjectImage"), 0, 0, FX_DURATION_INSTANT_PERMANENT, 0));
+		all.push_back(map->GetAllActors().back());
+		lines("made");
+		for (Actor* one : all) one->RefreshEffects();
+		lines("refreshed");
+	});
+	// A DropWeapon with the kinds 0 and 1 after a second, for somebody with three swords and a dagger: "kind step = how many lie there"
+	const std::string falling = "a weapon that falls after a delay (D1175)";
+	Guarded(file, "opcodes: " + falling, [&] {
+		const OpcodePeople people = LastWorld("bg2");
+		Map* map = people.who->GetCurrentArea();
+		Section s(file, falling, Section::ALL);
+		for (const int kind : { 0, 1 }) {
+			Actor* who = NewTarget(map, 1, {});
+			WearAndHold(who, "w0:wsword w1:wsword w2:wsword w3:wdagger", "w0");
+			who->RefreshEffects();
+			AddedBy(people.other, who, OpcodeEffect(OpcodeNumber("DropWeapon"), 0, kind, FX_DURATION_DELAY_PERMANENT, 1));
+			for (const int ticks : { 0, 15, 16 }) {
+				core->GetGame()->GameTime = EFFECT_TIME + ticks;
+				who->RefreshEffects();
+				s.Line("{} {} = {}", kind, ticks, map->GetPile(who->Pos)->inventory.GetSlotCount());
+			}
+			Pile(map, who->Pos);
+			Gone(map, who);
+		}
+	});
+	// SwapHP of the kind 0 with -5, 0 and 5 hit points of the caster and of the target: "caster target = both"
+	const std::string swapped = "a swap of hit points below 0 (D1178)";
+	Guarded(file, "opcodes: " + swapped, [&] {
+		const OpcodePeople people = LastWorld("bg2ee");
+		Map* map = people.who->GetCurrentArea();
+		Section s(file, swapped, Section::ALL);
+		for (const int his : { -5, 0, 5 }) {
+			for (const int points : { -5, 0, 5 }) {
+				Actor* who = NewTarget(map, 1, { { IE_HITPOINTS, points } });
+				Put(people.other, { { IE_HITPOINTS, his } });
+				AddedBy(people.other, who, OpcodeEffect(OpcodeNumber("SwapHP"), 0, 0, FX_DURATION_INSTANT_PERMANENT, 0));
+				s.Line("{} {} = {} {}", his, points, StatOf(people.other, IE_HITPOINTS), StatOf(who, IE_HITPOINTS));
+				Gone(map, who);
 			}
 		}
 	});

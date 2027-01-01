@@ -231,6 +231,8 @@ Numbers in brackets are lines of `gemrb/plugins/FXOpcodes/FXOpcodes.cpp`. They w
 | 127 | CriticalHitModifier uses its second parameter both for "only with this weapon" and as the kind of the change, so a bonus for one weapon sets the stat and does not add to it (7855, `Actor.cpp:3449`) | the same number has two meanings | keep |
 | 128 | SevenEyes shifts its bit by a number of the file without a limit (8534): from 7 on it is the bit of no eye, and from 32 on the result is not defined. Blood sets nothing from 28 on | no file of a game has such a number | keep |
 | 129 | A name with a space at either end never matches in Usability:ItemUsability, as the name is trimmed and the text is not (8180, `Actor.cpp:325`). Blood trims neither, so it matches | not meant, and nobody can see why a thing is refused | keep as in Blood |
+| 132 | An image of the kind Mislead whose source has no class script gets the name `Nonem`, as `GetScript` gives "None" for it (6858). No such script exists, so it has none (seen in the vectors) | not meant, but nobody can see it | keep |
+| 133 | The armor class of an image is 0 and its bonuses, as only the importer of creatures sets the natural one (`Actor.cpp:10707`, `CREImporter.cpp:941`; seen in the vectors). So in BG2 an image is hard to hit, and in IWD2 easy | the image should have that of its source. Mirror images and the older copies of Blood have it too | keep |
 
 ## A handler that gives its effect a new timing
 
