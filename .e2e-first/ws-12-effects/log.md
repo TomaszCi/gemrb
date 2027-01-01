@@ -165,3 +165,25 @@ What cost time: `blood lint` runs only in the gate, so a warning of slice 2 was 
 2027-01-01 21:13 UTC stage 4: wrong versions of round 2: 13 of 15 caught. k03 and k04 survived as the reviewer expected, a missing test and no mistake of the code: open point 140, task 2.4.16. Only the high finding is left
 2027-01-01 21:15 UTC stage 4: the test of the high finding is written in 36 min, nearly all of it waiting for the gate: 15 of 16 pass, the new one fails on its assertion (8 images in place of 1) and passes with the planned correction. New: open point 143. The code of the correction starts
 2027-01-01 21:23 UTC stage 4: the code of the high finding is written in 8 min: an image does not get the entry that is working. 1485 of 1485 tests of world and fx pass, blood check and blood lint are clean. The second full gate starts
+2027-01-01 21:55 UTC stage 4: the second full gate passed on b7355c8ee in 31 min: blood check, lint, 1967 of 1967 tests with --guard, 9 of 9 slow ones with and without it, the vectors, 8 of 8 C++ tests, host_e2e. The C++ engine is unchanged, and no committed vector line changed (3895 new ones). The stage is ready for the user, who merges it
+
+## Times of stage 4
+
+From 12:28 to 21:55 UTC, 9 h 27 min. Stage 3 took 8 h 58 min. In minutes, rounded from the lines above. Some parts ran beside each other, so the parts add up to more.
+
+| Phase | Tests and vectors | Code | Guarded run |
+|---|---|---|---|
+| plan, beside the C++ build and the oracle | | 20 | |
+| slice 1 numbers | 50 | 31, partly waiting for the lock | 20 |
+| slice 2 contingencies | 77, beside slice 1 | 11 | 21 |
+| slice 3 copies | 77, beside slice 2 | 12 | 19 |
+| slice 4 effects | 65, partly beside | 12 | 20 |
+| slice 5 area | 58, partly beside | 29, partly waiting for the wrong versions | 18 |
+| corrections of round 1 | 49, partly waiting for the lock | 14 | in the gate |
+| the high finding of round 2 | 36, nearly all of it waiting for the first gate | 8 | in the gate |
+| gate | | | 32 and 31 |
+| sum | 412 (stage 3: 335) | 117 (115) | 98 without the gate (88) |
+
+Reviews: 9 and 7 min for the two parts of round 1, 6 min for round 2. Wrong versions: 40 in round 1, 39 caught at once and the last one after the corrections, in about 17 min. 15 in round 2, 13 caught, in 6 min.
+The oracle took 10 min at the start, 12 before the corrections and 13 in each gate.
+What cost time: round 2 found a high defect while the gate ran, so the gate had to run twice. Round 2 took only 6 min to read: if it came before the gate, one gate would be enough.

@@ -68,8 +68,8 @@ Stages 1 to 4 are split. The planner of each later stage adds its slices to `des
 - [x] 2.4.11 Stage 4 documents: `blood/AGENTS.md`, the results of runs in `proposal.md`, `migration/blood/ws-12-effects.md`, and the short rest out of the open points of `migration/blood/ws-11-world.md`
 - [x] 2.4.12 Stage 4 review, round 1, with wrong versions for each handler with a defect in the table "The handlers that refresh" of `design.md`, "Stage 4"
 - [x] 2.4.13 Stage 4 review, round 2: the corrections of round 1, with at most 15 wrong versions
-- [ ] 2.4.14 Stage 4 gate: `vectors_e2e.py`, then `blood/check.sh full`
-- [ ] 2.4.15 Stage 4 commit, with `next-stage.md` for stage 5
+- [x] 2.4.14 Stage 4 gate: `vectors_e2e.py`, then `blood/check.sh full`
+- [x] 2.4.15 Stage 4 commit, with `next-stage.md` for stage 5
 - [ ] 2.4.16 Left from the second review of stage 4: the open points 139 to 143 of `migration/blood/ws-12-effects.md`, and the wrong versions of round 2 that survived
 - [ ] 2.5 Stage 5: `IWDOpcodes.cpp`
 - [ ] 2.6 Stage 6: `PSTOpcodes.cpp`. No `shortcut:` for WS-12 is left
