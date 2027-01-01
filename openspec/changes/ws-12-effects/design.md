@@ -1370,22 +1370,24 @@ C++ about 570 lines and 60 of `Map.cpp`, Blood about 480.
 
 **`fx/area.blood`** (T823, T824, T826)
 
-- `set_trap(mut world, fx, owner, target)` (7070): the limit with `traps_of(area, true)` and `Tables.trap_limit`, the enemies with `nearest_enemy_of` of slice 2 (both see), the roll, then the cast. The row of the limit is the name of the kit, or of the class for the kit 0x4000. Both functions are in `levels.blood:411` and 414.
+- `set_trap(mut world, fx, owner, target)` (7070): the limit with `traps_of(area, true)` and `Tables.trap_limit`, the enemies with `nearest_enemy_of` of slice 2 (both see), the roll, then the cast. The row of the limit is the name of the kit, or of the class for the kit 0x4000. Both functions are in `levels.blood:411` and 414, and public now.
 - `add_note` and `remove_note(mut world, fx, owner, target: Option<ActorId>)` (7127, 7138). New: `Area.remove_note(mut area, at)`, the first half of `Area.add_note`.
 - `farsee(mut world, mut fx, target)` (6928): the window event `.MapChoice` for a member, or `World.explore`.
 - `tracks(mut world, mut fx, target)` (7909, D1085). New: `World.tell_tracks(mut world, id) -> bool` (`Map.cpp:3385`), and `tracker: Option<(ActorId, u32)>` in `world.control`, for the GUI.
 - `remove_projectiles(mut world, fx, owner, target: Option<ActorId>)` (7475, D1070): each one in the area with this number and within its radius expires, and the effects of the target with this number end.
 - `alter_animations(mut world, fx, owner)` (8577), in `pictures.blood` with `visual_spell_hit(mut world, fx, owner, target)` (8298).
-- `time_stop(u)` (6448), `weather(mut world, fx)` (8066), `shake(mut world, fx)` (7360, D1075), `start_cutscene(mut world, fx)` (7776).
-- `change_variable(mut world, fx, target: Option<ActorId>)` for the global (7304) and the local one (7944, D1073, D1074). The name is `variable`, or else the three resources one after the other, each without its zeros.
+- `time_stop(mut world, fx, target)` (6448), `weather(mut world, fx)` (8066, with the two lowest bits of parameter1), `shake(mut world, fx)` (7360, D1075), `start_cutscene(mut world, fx)` (7776).
+- `change_variable(mut world, mut fx, target: Option<ActorId>)` for the global (7304) and the local one (7944, D1073, D1074). The name is `variable` if `is_variable` is set, or else the three resources one after the other, each without its zeros. Then the effect keeps the name in `variable`, with `is_variable` 1, as in C++.
 - `float_text(mut world, mut fx, target)` (8399), with `set_head_text`.
 
-**`fx/movement.blood`** (T825): `wing_buffet(mut world, mut fx, target)` (6757), `jump_to_enemy(u)` (7528). The list of the enemies there is `actors_who` with exactly `EA_ENEMY`, see open point 110.
+**`fx/movement.blood`** (T825): `wing_buffet(mut world, mut fx, target)` (6757), `jump_to_enemy(mut world, fx, target)` (7528, D1179). The list of the enemies there is `actors_who` (public now) with exactly `EA_ENEMY`, see open point 110.
 
-**Defects.** D1070 (7486), D1073 (7320, 7954), D1074 (7317), D1075 (7365), D1085 (`Map.cpp:3398`), D1091 for the trap, D1175 for the trap, D1176 (7127 to 7145, 7475, 8577 without an owner).
+**Defects.** D1070 (7486), D1073 (7320, 7954), D1074 (7317), D1075 (7365), D1085 (`Map.cpp:3398`), D1091 for the trap, D1175 for the trap, D1176 (7127 to 7145, 7475, 8577 without an owner), D1179 (7540).
 
 - D1085: in the second edition the tracker finds something if 1d100 plus the difficulty of the area is **not more** than the skill.
-- D1075: an effect without an end shakes for one round.
+- D1075: the constant of the line is the timing 2 (while equipped), which shakes for a round. The timings 1 and 9 have no end either and shake for one round too.
+- D1091: C++ asks twice whether the enemy sees the thief (`GSUtils.cpp:1968`, 1973), and never whether the thief sees the enemy. Here both must see each other, so a thief with a short sight sets his trap.
+- D1179: without a living enemy nobody jumps, and no random number is drawn.
 - D1073: a name has up to 32 letters and is not cut after the ninth. The name `RETURN_TO_LONELYWOOD` is for an empty resource (D1074).
 
 **Files for the coders.** Test: 6448 to 6454, 6757 to 6833, 6928 to 6958, 7070 to 7146, 7304 to 7330, 7360 to 7391, 7475 to 7553, 7776 to 7824, 7909 to 7933, 7944 to 7963, 8066 to 8071, 8298 to 8331, 8399 to 8437, 8577 to 8611; `Map.cpp` 868 to 884, 2755 to 2774 and 3385 to 3415; `GameData.cpp` 512 to 531; `Orientation.h` 95 to 112; `WorldVectorsOpcodes.h` from `LaterWorld with the PlaceFiles` (2911) 120 lines; `opcode_places_tests.blood` 60 to 230.
@@ -1397,17 +1399,18 @@ Implementation: the same lines; `fx/movement.blood`, its first 80 lines; `fx/pic
 
 | Section | Seed | Inputs and what a line has | Scenario |
 |---|---|---|---|
-| `opcodes that set traps in {bg2,bg2ee}` | 7841 | skills 0 to 120, a limit by kit and by class, 0 to 7 traps there, an enemy who sees and is seen or none, a name with SPCL9, owner a person or a door: texts, cast, draws | T823 |
-| `opcodes of the map in {bg2,iwd2}` | 7842 | notes at 2 places, twice, one that cannot be changed; Farsee with its bits, member or not, explored places or not; tracks in IWD2 with the difficulties 0 to 100: notes, explored bits, events, texts | T823 |
-| `opcodes of the area in {bg2,how,bg2ee}` | 7843 | RemoveProjectile with its kinds and one projectile; spell hits with and without a target and a place; animations by 7 and 8 letters, all kinds of change, with a range in the enhanced editions: projectiles, animations, list | T824 |
-| `opcodes that push and jump in {bg2,how}` | 7844 | WingBuffet with the kinds 2 to 7, strengths -10 to 30, sizes of the circle, 6 refreshes; TeleportToTarget with 0 to 3 enemies near and far, dead ones: place, color, draws | T825 |
-| `opcodes of the game in {bg2,how}` | 7845 | time stop of 1 to 20 seconds; weather 0 to 3; shaking with the kinds 0 to 3 and an end; the locations of a cutscene with the kinds 0 to 2; variables with names of up to 8 letters, set and added; float texts of each kind, 6 refreshes | T826 |
-| known: `two projectiles in the air (D1070)` | none | two of the same number, and one of another before them | T824 |
+| `opcodes that set traps in {bg2,bg2ee}` | 7841 | skills 0 to 120, a limit by kit and by class, 0 to 7 traps there, an enemy near, far, dead or neutral, his sight 30 or 2, a name with SPCL9, owner a person or a door: texts, cast, draws | T823 |
+| `opcodes of the map in {bg2,iwd2}` | 7842 | IWD2 has only the tracks. Notes at 2 places, twice, one that cannot be changed; Farsee with its bits, member or not, explored places or not; tracks in IWD2 with the difficulties 0 to 100: notes, explored bits, events, texts | T823 |
+| `opcodes of the area in {bg2,how,bg2ee}` | 7843 | BG2 has only RemoveProjectile, and HoW only hits and animations. RemoveProjectile with its kinds and one projectile; spell hits with and without a target and a place; animations by 7 and 8 letters, all kinds of change, with a range in the enhanced editions: projectiles, animations, list | T824 |
+| `opcodes that push and jump in {bg2,bg2ee}` | 7844 | WingBuffet with the kinds 2 to 7, strengths -10 to 30, sizes of the circle, 6 refreshes; TeleportToTarget with 1 to 4 enemies near and far, dead ones: place, color, draws | T825 |
+| `opcodes of the game in {bg2,how,bg2ee}` | 7845 | HoW has only the time stop, the global variable and the texts, and BG2 no texts. Time stop of 1 to 20 seconds; weather 0 to 3; shaking with the kinds 0 to 3 and an end; the locations of a cutscene with the kinds 0 to 2; variables with names of up to 8 letters, set and added; float texts of each kind, 6 refreshes | T826 |
+| known: `two projectiles in the air (D1070)` | none | one alone, two of the same number, one of another before them, and some out of reach | T824 |
 | known: `long names of variables (D1073, D1074)` | none | names of 9, 16 and 24 letters and none, set and added | T826 |
-| known: `a shaking without an end (D1075)` | none | the timings 1 and 9 | T826 |
+| known: `a shaking without an end (D1075)` | none | the timings 1, 2, 4 and 9 | T826 |
 | known: `tracks in the second edition (D1085)` | 7846 | skills 0 to 100 against the difficulties 0 to 100, 200 times | T823 |
+| known: `a trap in front of an enemy (D1091)` | none | the sight of the thief and of the enemy 30 and 2 | T823 |
 
-The missing owner (D1176) and the trap that works again (D1175) are `BLOOD_ONLY`, in T823 and T824.
+The missing owner (D1176, T824), the trap that works again (D1175, T823) and the jump without an enemy (D1179, T825) are `BLOOD_ONLY`. The files are in `gemrb/tests/resources/effects/area`.
 
 #### What waited for stage 4
 

@@ -115,12 +115,12 @@ Stage 1, found by reading all of `Effect.*`, `EffectQueue.*`, `EffectMgr.h` and 
 | D1169 | a cure of a sanctuary that works at once takes its bit without the reaction, so the next refresh sees no change and the picture stays for good (5114, `Actor.cpp:2871`) | the picture goes with the cure, as in `CureSanctuary` (`Actor.cpp:10997`) | yes |
 | D1170 | a type of thing that was worn once counts as worn for good, as its bit is never cleared (`Inventory.cpp:184`, 251). ApplyEffectItemType asks for it | it counts while a thing of this type is in use. Ammunition of IWD2 counts until it is taken off, as its mark stays | yes |
 | D1171 | a member who leaves the party by a petrification or a replacement after a delay, and loses a worn critical thing with it, is refreshed inside of the handler, and the effect works a second time (4341, 4984, `Game.cpp:382`) | once | yes |
-| D1070 | RemoveProjectile looks only at the first projectile of the area, as the loop never goes on (7486) | each one that fits | read |
+| D1070 | RemoveProjectile looks only at the first projectile of the area, as the loop never goes on (7486) | each one that fits | yes |
 | D1071 | the conditions 16 to 18 of a contingency (a death, a turning) never hold, as what they found is written over (6662) | they hold, with the same limit of half a second | yes |
 | D1072 | "somebody within 4 or 10 feet" measures to the target of the spell and not to the nearest one (6573, 6578) | to the nearest one | yes |
-| D1073 | the names of variables are cut after 9 bytes (7320, 7954) | the whole name, up to 32 letters | read |
-| D1074 | the variable for an empty name is `RETURN_TO` and not `RETURN_TO_LONELYWOOD`, by the same cut (7317) | the whole name | read |
-| D1075 | a shaking without an end compares its timing with a result, so nothing shakes (7365) | one round | read |
+| D1073 | the names of variables are cut after 9 bytes (7320, 7954) | the whole name, up to 32 letters | yes |
+| D1074 | the variable for an empty name is `RETURN_TO` and not `RETURN_TO_LONELYWOOD`, by the same cut (7317) | the whole name | yes |
+| D1075 | a shaking without an end compares its timing with a result, so nothing shakes (7365) | one round | yes |
 | D1076 | the end of a thing that lasts for days is a number of ticks, cut to 16 bits, where an hour is meant (7156, `Inventory.cpp:2229`) | the hour in which the effect ends. Without an end the thing stays | yes |
 | D1077 | the concealment is masked with `0x64` instead of held below 100, so 20 percent give 4, and as a malus it is cut to 255, which is none (8081, `Actor.cpp:7540`, 1504) | the percentage itself, 0 to 100, in the opcode and in the attack, without the limit of the stat | yes |
 | D1078 | a bonus to hit (0x116) for good is gone after one refresh, as it changes only the modified stat (7583) | it stays in the list | yes |
@@ -130,7 +130,7 @@ Stage 1, found by reading all of `Effect.*`, `EffectQueue.*`, `EffectMgr.h` and 
 | D1082 | the mark of a thing that may not be used is never taken back (8197) | it is written in each application | yes |
 | D1083 | without `smtables.2da` a null pointer is used (8445) | no monster comes | read |
 | D1084 | a random enemy of an area without neighbours is read outside of a list (`Map.cpp:3480`) | there is none | read |
-| D1085 | in the second edition more skill makes tracking worse, as the comparison is the wrong way round (`Map.cpp:3398`) | 1d100 and the difficulty must not be more than the skill | read |
+| D1085 | in the second edition more skill makes tracking worse, as the comparison is the wrong way round (`Map.cpp:3398`) | 1d100 and the difficulty must not be more than the skill | yes |
 | D1086 | slow poison makes poison stronger: seven times the damage for a longer time, or several points instead of one (8370 to 8391). In the enhanced editions the amount of a poison per round is lost too | less damage in the same time (decided by the user). Points per second and one point for some rounds come 8 times less often, and per round becomes per turn | yes |
 | D1087 | a thing for a familiar without a member 1 uses a null pointer (7153) | nobody gets it | read |
 | D1088 | giving back spells of all books finds none, as the mask leaves all books out (`Actor.cpp:9346`). So a short rest gives back nothing | all books count, wizard before priest | yes |
@@ -147,6 +147,7 @@ Stage 1, found by reading all of `Effect.*`, `EffectQueue.*`, `EffectMgr.h` and 
 | D1176 | a missing owner, area or weapon, or a table without rows ends the program (6511, 6648, 6677, 7130, 7141, 7478, 7852, 7885, 7991, 8291, 8594) | nothing happens. A cast on a condition stays and casts nothing. MassRaiseDead raises the members where they are, as D1153 | read |
 | D1177 | the malus of the blind in IWD2, 50 above the low byte, is cut to 255 (3109, `Actor.cpp:1504`). So they have a concealment of 99 percent and no malus | half of their own blows miss, and they have no concealment by it | yes |
 | D1178 | a swap of hit points compares them without a sign, so whoever is below 0 has more than anybody above (8632 to 8634) | with their sign | yes |
+| D1179 | TeleportToTarget without a living enemy asks for a random number from 1 to 0, as the list of the targets is empty and never null (7540, `Matching.cpp:251`, `RNG.h:55`). With asserts the program ends, without them one number is drawn | nothing happens, and nothing is drawn | read |
 
 Lines without a file are those of `FXOpcodes.cpp`. The test coder writes "yes" when a run has shown them.
 
@@ -158,7 +159,7 @@ Numbers without a description are free.
 | 1 | D1004 to D1019 | to D1019 | above |
 | 2 | D1020 to D1044, D1153 to D1161 | all | above |
 | 3 | D1045 to D1069, D1162 to D1171 | all | above |
-| 4 | D1070 to D1094, D1172 to D1178 | all | above |
+| 4 | D1070 to D1094, D1172 to D1179 | all | above |
 | 5 | D1095 to D1114 | to D1102 | `design.md`, "Stage 5" |
 | 6 | D1115 to D1134 | to D1123 | `design.md`, "Stage 6" |
 | 7 | D1135 to D1144 | none | |
@@ -226,7 +227,7 @@ The user switched to the mode `auto` on 2026-12-31: there is no stop after the p
 - **The upgrade of Blood to 0.0.30** (`openspec/changes/blood-0-0-30`) comes after WS-12, decided by the user on 2027-01-01. The stages 4 to 7 run with 0.0.23.
 - **Experience of summoned creatures** (open point 68): as in C++, which has a comment that doubts it.
 - **The seven eyes** and the other stand-ins (`AvatarRemovalModifier`, `DeathWard`, `ApplyEffectCurse`, `Icon:Remove`, `Cure:CasterHold`) stay for the stages that port them.
-- **Numbers of stage 4:** requirements R353 to R358, scenarios T804 to T826, differences D1070 to D1094 and D1172 to D1178, open points 104 to 136. None of D1070 to D1090 was dropped. D1091 to D1094 and D1172 to D1176 were found while planning, D1177 and D1178 by the test coders.
+- **Numbers of stage 4:** requirements R353 to R358, scenarios T804 to T826, differences D1070 to D1094 and D1172 to D1179, open points 104 to 136. None of D1070 to D1090 was dropped. D1091 to D1094 and D1172 to D1176 were found while planning, D1177 to D1179 by the test coders.
 - **Slices of stage 4:** numbers, contingencies, copies, effects, area. Five, as the contingencies are a slice of their own and four would give slices of more than 20 handlers with code of their own.
 - **An effect whose handler goes on after a nested call** (open point 101), stage 4, slice 2: its entry stays live with the mark `is_working`, and a nested refresh passes it over. So what ends it meanwhile wins, as in C++. The alternative, to compare the entry after the call with what it was, does not work: an entry that has ended already cannot be ended again, so nothing would show.
 - **An image takes the list of its master as it is** (D1094). The alternative, to apply each effect again and correct only the delays, would still add hit points twice.

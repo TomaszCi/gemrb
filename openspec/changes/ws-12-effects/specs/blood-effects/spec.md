@@ -695,6 +695,7 @@ Effects SHALL change the area, its projectiles and pictures, the map, the weathe
 - **GIVEN** creatures of several sizes, a wind in each direction, and enemies near and far
 - **WHEN** a Blood test refreshes them for some ticks, and lets one jump to an enemy
 - **THEN** places, colors and random draws are those of C++
+- **AND** without a living enemy nobody jumps and nothing is drawn (D1179)
 
 #### Scenario: T826 Time, weather, shaking, cutscenes, variables and texts
 - **GIVEN** a game with variables, a party and a list of texts

@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-// The vectors for the handlers of the opcodes (T748 to T798, T801, T802, T805 to T809, T811, T813 to T822). WorldVectors.h includes this file behind WorldVectorsEffects.h.
+// The vectors for the handlers of the opcodes (T748 to T798, T801, T802, T805 to T809, T811, T813 to T826). WorldVectors.h includes this file behind WorldVectorsEffects.h.
 //
 // The common form of a line is what OpcodeFacts writes: "draws number", the list of effects (OpcodeEffects), what is not as before the case (Changed), events.
 // Changed on one person: "stat=base/modified" for each stat of which one of the two differs, then only if they differ
@@ -4918,6 +4918,422 @@ static void LastLists(VectorFile& file, const std::string& game)
 	}
 }
 
+// ---- stage 4, slice 5: area (T823 to T826) ----
+
+OPEN(NotesOf, &Map::mapnotes, std::vector<MapNote> Map::*);
+OPEN(TrackerOf, &GameControl::trackerID, ieDword GameControl::*);
+OPEN(TrackedRange, &GameControl::distance, ieDword GameControl::*);
+OPEN(StopEnd, &Game::timestopEnd, ieDword Game::*);
+OPEN(ShakeTicks, &GlobalTimer::shakeCounter, int GlobalTimer::*);
+OPEN(ShakeOf, &GlobalTimer::shakeVec, Point GlobalTimer::*);
+OPEN(WindowsOf, &Interface::winmgr, std::unique_ptr<WindowManager> Interface::*);
+
+// Traps, lists of projectiles and of texts
+static const std::string areaFiles = "gemrb/tests/resources/effects/area";
+
+// For each projectile of the area FlightLine, its goal, level, caster and the opcodes with the first parameter of its effects. With "countsWaiting" those that wait for somebody are only counted.
+static std::string AirText(Map* map, bool countsWaiting = false)
+{
+	std::string text;
+	int waiting = 0;
+	for (const auto& pro : map->*Get(ProjectilesOf())) {
+		if (countsWaiting && pro->IsWaitingForTrigger()) {
+			++waiting;
+			continue;
+		}
+		text += fmt::format("; {} goal {} level {} by {}", FlightLine(*pro), Str(pro->GetDestination()), (*pro).*Get(FlightLevel()), Id(ScriptID(pro->GetCaster())));
+		const EffectQueue& queue = pro->GetEffects();
+		auto iter = queue.GetFirstEffect();
+		while (const Effect* fx = queue.GetNextEffect(iter)) text += fmt::format(" {}:{}", fx->Opcode, int32_t(fx->Parameter1));
+	}
+	return countsWaiting ? fmt::format("; {} wait{}", waiting, text) : text;
+}
+
+// A projectile in the air of an area at this place
+static void PutInAir(Map* map, int number, const Point& place, ProjectileState state)
+{
+	Projectile* pro = map->AddProjectile(core->GetProjectileServer()->GetProjectileByIndex(number), place, place);
+	pro->GetEffects().AddEffect(OpcodeEffect(OpcodeNumber("Protection:Creature"), 5, 0, FX_DURATION_INSTANT_PERMANENT, 0));
+	pro->SetState(state);
+}
+
+// Inputs 7841, 300 times, each with the seed 7841 + number: owner 0..3 (0 and 1 the target itself, the member, a door), class 0..1 (thief, fighter), kit 0..5 of "kits", level 1..14, skill 0..120, luck -2..2, the name of the spell 0..3 of "names", 0..7 traps of the area that wait for somebody, one more
+// projectile that flies 0..1, the enemy 0..4 (0 is at 740,900, 1 is there and dead, 2 is neutral, else he is far away), what the target is 0..4 (1 has no area, 2 is silent, 3 is an enemy, 4 neutral), its text for a trap 0..1, the place x 500..900 and y 700..1000, power 0..12, the sight of the enemy 0..3 (2 for 0, else 30), WaitingTime.
+// The lines of StepsAt with laterTicks: OpcodeFacts, AirText that counts who waits, the spell of the owner and the list of the member.
+static void TrapOpcodes(VectorFile& file, const std::string& game)
+{
+	const OpcodePeople people = ContingencyWorld(game, { areaFiles });
+	Map* map = people.who->GetCurrentArea();
+	Scriptable* door = map->TMap->GetDoor(size_t(0));
+	const int kits[] = { 0x4000, 0x4000, 0x4000, 1, 0x40, 4 };
+	const std::vector<const char*> names { "ETRAP", "ETRAPLNG", "SPCL9TRP", "NOFILE" };
+	Section s(file, "opcodes that set traps in " + game);
+	Inputs in { 7841 };
+	for (int n = 0; n < 300; ++n) {
+		const int by = in.pick(0, 3);
+		const bool isFighter = in.pick(0, 1) != 0;
+		const int kit = kits[in.pick(0, 5)];
+		const int level = in.pick(1, 14);
+		const int skill = in.pick(0, 120);
+		const int luck = in.pick(-2, 2);
+		const char* name = names[in.pick(0, 3)];
+		const int traps = in.pick(0, 7);
+		const bool hasOther = in.pick(0, 1) != 0;
+		const int enemy = in.pick(0, 4);
+		const int what = in.pick(0, 4);
+		const bool speaks = in.pick(0, 1) != 0;
+		const int x = in.pick(500, 900);
+		const int y = in.pick(700, 1000);
+		const int power = in.pick(0, 12);
+		const int his = in.pick(0, 3) ? 30 : 2;
+		const WaitingTime time(in);
+		BeforeCast(people, people.who, false);
+		Put(people.other, { { IE_EA, enemy == 2 ? EA_NEUTRAL : EA_ENEMY }, { IE_STATE_ID, enemy == 1 ? STATE_DEAD : 0 }, { IE_VISUALRANGE, his } });
+		people.other->SetPosition(enemy < 3 ? Point(740, 900) : Point(100, 200), false);
+		people.who->SetPosition(Point(500, 200), false);
+		const StatValues skills { { IE_CLASS, isFighter ? 2 : 4 }, { IE_KIT, kit }, { IE_LEVEL, level }, { IE_SETTRAPS, skill } };
+		Put(people.who, skills);
+		for (int i = 0; i < traps; ++i) PutInAir(map, 621, Point(300 + 20 * i, 300), ProjectileState::AWAITING_TRIGGER);
+		if (hasOther) PutInAir(map, 621, Point(300, 320), ProjectileState::TRAVELLING);
+		Actor* who = NewTarget(map, 7841 + n, skills);
+		Put(who, { { IE_EA, what == 3 ? EA_ENEMY : what == 4 ? EA_NEUTRAL : EA_PC }, { IE_LUCK, luck }, { IE_VISUALRANGE, 30 }, { IE_STATE_ID, what == 2 ? STATE_SILENCED : 0 } });
+		if (speaks) who->StrRefs[Verbal::TrapSet] = ieStrRef(7001);
+		if (what == 1) map->RemoveActor(who);
+		Scriptable* owner = std::vector<Scriptable*> { who, who, people.who, door }[by];
+		owner->SetSpellResRef(ResRef("SPWI302"));
+		Events();
+		Seed(7841 + n);
+		const SavedPerson before(who);
+		auto fx = OpcodeEffect(OpcodeNumber("SetTrap"), 0, 0, time.timing, time.duration);
+		fx->Resource = ResRef(name);
+		fx->Pos = Point(x, y);
+		fx->Power = power;
+		const std::string result = AddedBy(owner, who, std::move(fx));
+		StepsAt(s, n, result, who, laterTicks, [&] { return fmt::format("{}{}; is {}; {}", OpcodeFacts(before), AirText(map, true), Text(owner->SpellResRef), OpcodeEffects(people.who->fxqueue)); });
+		(map->*Get(ProjectilesOf())).clear();
+		if (what == 1) Events();
+		else
+			Gone(map, who);
+	}
+}
+
+// Inputs 7842, 400 times, each with the seed 7842 + number: opcode 0..3 of "names" (in IWD2 always the last one), 0..3 notes that are there, each at the place 0..1 and read-only 0..1, the place 0..1 of the effect, its color 0..7, a target 0..3 (0 has none, only for a note), a target without an area 0..7 (0 is),
+// bits of the far sight 0..15, its range 0..12 and the visual range 2..30, a member 0..1, the place x 40..1200 and y 40..900, explored 0..3 (0 nothing, 1 the place, else all), skill 0..40, wisdom 3..18, level 1..14, difficulty of the area 0..100, its text with the constant 0..1, whether the tracks are told 0..1 (not in BG2, D1085),
+// the range of the tracks 0..200, WaitingTime.
+// The lines of StepsAt with laterTicks: OpcodeFacts, the notes, the hash of what is explored, who tracks and how far, and the token CREATURE.
+static void MapOpcodes(VectorFile& file, const std::string& game)
+{
+	const OpcodePeople people = LastWorld(game);
+	Map* map = people.who->GetCurrentArea();
+	GameControl* gc = core->GetGameControl();
+	const std::vector<const char*> names { "SetMapNote", "RemoveMapNote", "Farsee", "Reveal:Tracks" };
+	const Point places[] = { Point(600, 900), Point(700, 800) };
+	auto& tokens = core->GetTokenDictionary();
+	Section s(file, "opcodes of the map in " + game);
+	Inputs in { 7842 };
+	for (int n = 0; n < 400; ++n) {
+		const int drawn = in.pick(0, 3);
+		const int which = game == "iwd2" ? 3 : drawn;
+		auto& notes = map->*Get(NotesOf());
+		notes.clear();
+		const int count = in.pick(0, 3);
+		for (int i = 0; i < count; ++i) {
+			const Point place = places[in.pick(0, 1)];
+			const bool readonly = in.pick(0, 1) != 0;
+			notes.emplace_back(ieStrRef(100 + i), ieWord(i), readonly);
+			notes.back().Pos = place;
+		}
+		const Point noted = places[in.pick(0, 1)];
+		const int color = in.pick(0, 7);
+		const bool hasTarget = in.pick(0, 3) != 0 || which > 1;
+		const bool isAway = in.pick(0, 7) == 0;
+		const int bits = in.pick(0, 15);
+		const int range = in.pick(0, 12);
+		const int sight = in.pick(2, 30);
+		const bool joins = in.pick(0, 1) != 0 && !isAway;
+		const int x = in.pick(40, 1200);
+		const int y = in.pick(40, 900);
+		const int explored = in.pick(0, 3);
+		const int skill = in.pick(0, 40);
+		const int wisdom = in.pick(3, 18);
+		const int level = in.pick(1, 14);
+		const int difficulty = in.pick(0, 100);
+		const bool isConstant = in.pick(0, 1) != 0;
+		const bool isTold = in.pick(0, 1) != 0 || game != "iwd2";
+		const int tracked = in.pick(0, 200);
+		const WaitingTime time(in);
+		map->FillExplored(explored > 1);
+		if (explored == 1) map->ExploreTile(FogPoint(SearchmapPoint(Point(x, y))), true);
+		gc->*Get(TrackerOf()) = gc->*Get(TrackedRange()) = 0;
+		tokens["CREATURE"] = u"-";
+		Actor* who = NewTarget(map, 7842 + n, { { IE_VISUALRANGE, sight }, { IE_TRACKING, skill }, { IE_WIS, wisdom }, { IE_LEVEL, level } }, joins);
+		auto& tracking = map->*Get(TrackingOf());
+		tracking.text = ieStrRef(812);
+		tracking.enabled = isConstant;
+		tracking.difficulty = difficulty;
+		if (isAway) map->RemoveActor(who);
+		const SavedPerson before(who);
+		auto fx = OpcodeEffect(OpcodeNumber(names[which]), which == 0 ? 300 + n : which == 2 ? range : tracked, which == 0 ? color : which == 2 ? bits : isTold, time.timing, time.duration);
+		fx->Pos = which < 2 ? noted : Point(x, y);
+		EffectQueue queue;
+		queue.SetOwner(people.other);
+		const std::string result = ResultName(queue.AddEffect(std::move(fx), people.other, hasTarget ? who : nullptr, who->Pos));
+		StepsAt(s, n, result, who, laterTicks, [&] {
+			std::string text = OpcodeFacts(before) + "; notes";
+			for (const auto& note : map->*Get(NotesOf())) text += fmt::format(" {}:{}:{}:{}", Str(note.Pos), ieDword(note.strref), note.color, int(note.readonly));
+			return fmt::format("{}; map {:016x}; tracks {} {}; {}", text, BitsHash(map->ExploredBitmap), Id(ScriptID(gc->*Get(TrackerOf()))), gc->*Get(TrackedRange()), Utf8(tokens["CREATURE"]));
+		});
+		if (isAway) Events();
+		else
+			Gone(map, who);
+	}
+}
+
+// Inputs 7843, 400 times, each with the seed 7843 + number: opcode 0..2 of "names" (the other one of HoW for the first, and only the first one in BG2), owner 0..2 (the enemy, the member, a door), a target 0..2 (0 has none), a target without an area 0..7 (0 is), its two effects from the projectiles 0..3 of "numbers",
+// the projectile in the air 0..3 of them, its state 0..7, 0, 60 or 120 pixels away 0..2, the kind 0..3, a list 0..2 of "lists", the number 0..3 for the kind 2; for a hit its number 0..260, the fourth parameter 0..1 and the level of the caster 0..20; for the animations the name 0..4 of "animated", the way of the change 0..5 (5 is none), its bits 0..7,
+// a number 0..5 of "shown", the range 0..3 of "ranges", and whether the picture has all cycles 0..1; WaitingTime.
+// The lines of StepsAt with laterTicks: OpcodeFacts, AirText, and for each animation its cycle, its frame and the frame of each part.
+static void PlaceOpcodes(VectorFile& file, const std::string& game)
+{
+	const OpcodePeople people = ContingencyWorld(game, { areaFiles });
+	Map* map = people.who->GetCurrentArea();
+	Scriptable* const owners[] = { people.other, people.who, map->TMap->GetDoor(size_t(0)) };
+	const std::vector<const char*> names { "RemoveProjectile", "IWDVisualSpellHit", "AlterAnimation" };
+	const int numbers[] = { 621, 602, 94, 186 };
+	const std::vector<const char*> lists { "", "ECLEAR", "NOFILE" };
+	const std::vector<const char*> animated { "BURNABL", "BURNABL1", "burnabl", "OTHER", "" };
+	const int shown[] = { 0, 12, 94, 621, 0x1001, 0x1010 };
+	const int ranges[] = { 0, 50, 150, 1000 };
+	Section s(file, "opcodes of the area in " + game);
+	Inputs in { 7843 };
+	for (int n = 0; n < 400; ++n) {
+		int which = in.pick(0, 2);
+		Scriptable* owner = owners[in.pick(0, 2)];
+		const bool hasTarget = in.pick(0, 2) != 0;
+		const bool isAway = in.pick(0, 7) == 0;
+		const int first = numbers[in.pick(0, 3)];
+		const int second = numbers[in.pick(0, 3)];
+		const int flying = numbers[in.pick(0, 3)];
+		const int state = in.pick(0, 7);
+		const int distance = 60 * in.pick(0, 2);
+		const int kind = in.pick(0, 3);
+		const char* list = lists[in.pick(0, 2)];
+		const int number = numbers[in.pick(0, 3)];
+		const int hit = in.pick(0, 260);
+		const int fourth = in.pick(0, 1);
+		const int level = in.pick(0, 20);
+		const char* name = animated[in.pick(0, 4)];
+		const int way = in.pick(0, 5);
+		const int bits = in.pick(0, 7);
+		const int picture = shown[in.pick(0, 5)];
+		const int range = ranges[in.pick(0, 3)];
+		const bool hasAll = in.pick(0, 1) != 0;
+		const WaitingTime time(in);
+		if (game == "bg2") which = 0;
+		if (game == "how" && which == 0) which = 1;
+		auto& animations = map->*Get(AnimationsOf());
+		animations.clear();
+		int height = 0;
+		for (const char* one : { "BURNABL1", "BURNABL2", "BURNABLE", "OTHER" }) {
+			AreaAnimation a;
+			a.Name = ieVariable(one);
+			a.BAM = ResRef("FCYCLE");
+			a.Pos = Point(700 + 100 * height, 900);
+			a.flags = AreaAnimation::Flags(hasAll ? 1 | 512 : 1);
+			a.originalFlags = a.flags;
+			a.sequence = height;
+			a.frame = 2;
+			a.height = ++height;
+			a.appearance = 0xffffffff;
+			map->AddAnimation(a);
+		}
+		Actor* who = NewTarget(map, 7843 + n, {});
+		for (const int from : { first, second }) {
+			auto one = OpcodeEffect(OpcodeNumber("Protection:Creature"), from, 0, FX_DURATION_INSTANT_PERMANENT_AFTER_BONUSES, 0);
+			one->Projectile = from;
+			who->fxqueue.AddEffect(std::move(one));
+		}
+		(map->*Get(ProjectilesOf())).clear();
+		if (which == 0) PutInAir(map, flying, Point(700 + distance, 900), ProjectileState(state));
+		if (isAway) map->RemoveActor(who);
+		const SavedPerson before(who);
+		auto fx = OpcodeEffect(OpcodeNumber(names[which]), which == 0 ? number : which == 2 ? bits << 16 | way : 0, which == 0 ? kind : which == 1 ? hit : picture, time.timing, time.duration);
+		fx->Pos = Point(700, 900);
+		fx->CasterLevel = level;
+		if (which == 0) fx->Resource = ResRef(list);
+		if (which == 1) fx->Parameter4 = fourth;
+		if (which == 2) {
+			fx->Resource = ResRef(name);
+			fx->IsVariable = range;
+		}
+		EffectQueue queue;
+		queue.SetOwner(owner);
+		const std::string result = ResultName(queue.AddEffect(std::move(fx), owner, hasTarget ? who : nullptr, Point(700, 900)));
+		StepsAt(s, n, result, who, laterTicks, [&] {
+			std::string text = OpcodeFacts(before) + AirText(map) + ";";
+			for (const auto& a : map->*Get(AnimationsOf())) {
+				text += fmt::format(" {}/{}", a.sequence, a.frame);
+				for (const auto& part : a.animation) text += fmt::format("/{}", part.GetCurrentFrameIndex());
+			}
+			return text;
+		});
+		(map->*Get(ProjectilesOf())).clear();
+		if (isAway) Events();
+		else
+			Gone(map, who);
+	}
+}
+
+// Three more at 700,900, whose allegiance and place change. Inputs 7844, 400 times, each with the seed 7844 + number: TeleportToTarget 0..2 (0 is), else WingBuffet of the kind 1..8, strength -10..30, direction 0..20 for the kind 5, its source x 600..800 and y 800..1000, an animation 0..5 of "figures", the direction of the target 0..15, no area 0..9
+// (0 has none), dead 0..5 (0 is), then for each of the three whether it is an enemy 0..3 (0 is none, 1 a dead one) and where 0..3 of "spots"; the enemy of the world is always one. WaitingTime that is StartedOnce.
+// The lines of StepsAt with laterTicks: OpcodeFacts, StateMore and Where.
+static void PushOpcodes(VectorFile& file, const std::string& game)
+{
+	const OpcodePeople people = LastWorld(game);
+	Map* map = people.who->GetCurrentArea();
+	// circles of 2, 3, 5, 7, 3 and 4, the last two without a wind (wingbuff.2da)
+	const int figures[] = { 0x6100, 0x7900, 0xe230, 0x1200, 0x1100, 0x1300 };
+	const Point spots[] = { Point(705, 905), Point(740, 910), Point(900, 700), Point(300, 850) };
+	std::vector<Actor*> others;
+	for (int i = 0; i < 3; ++i) others.push_back(AddCreature(map, "protagon", spots[0]));
+	Events();
+	Section s(file, "opcodes that push and jump in " + game);
+	Inputs in { 7844 };
+	for (int n = 0; n < 400; ++n) {
+		const bool jumps = in.pick(0, 2) == 0;
+		const int kind = in.pick(1, 8);
+		const int strength = in.pick(-10, 30);
+		const int fixed = in.pick(0, 20);
+		const int x = in.pick(600, 800);
+		const int y = in.pick(800, 1000);
+		const int figure = figures[in.pick(0, 5)];
+		const int face = in.pick(0, 15);
+		const bool isAway = in.pick(0, 9) == 0;
+		const bool isDead = in.pick(0, 5) == 0;
+		for (Actor* one : others) {
+			const int side = in.pick(0, 3);
+			Put(one, { { IE_EA, side ? EA_ENEMY : EA_EVILCUTOFF }, { IE_STATE_ID, side == 1 ? STATE_DEAD : 0 } });
+			one->SetPosition(spots[in.pick(0, 3)], false);
+		}
+		const WaitingTime time = StartedOnce(WaitingTime(in));
+		Actor* who = NewTarget(map, 7844 + n, { { IE_STATE_ID, isDead ? STATE_DEAD : 0 }, { IE_ANIMATION_ID, figure } });
+		who->SetAnimationID(figure);
+		who->SetOrientation(orient_t(face), false);
+		if (isAway) map->RemoveActor(who);
+		Events();
+		Seed(7844 + n);
+		const SavedPerson before(who);
+		auto fx = OpcodeEffect(OpcodeNumber(jumps ? "TeleportToTarget" : "WingBuffet"), jumps ? 0 : strength, jumps ? 0 : kind, time.timing, time.duration);
+		fx->Parameter3 = jumps ? 0 : fixed;
+		fx->Source = Point(x, y);
+		const std::string result = AddedBy(people.other, who, std::move(fx));
+		StepsAt(s, n, result, who, laterTicks, [&] { return fmt::format("{}{}; {}", OpcodeFacts(before), StateMore(who), Where(who)); });
+		if (isAway) Events();
+		else
+			Gone(map, who);
+	}
+}
+
+// The value of a variable, "-" without one
+static std::string ValueOf(const ieVarsMap& vars, const std::string& name)
+{
+	for (const auto& var : vars) {
+		if (name == var.first.c_str()) return fmt::format("{}", var.second);
+	}
+	return "-";
+}
+
+static std::string ShakeText() { return fmt::format("shakes {} {}", Str(core->timer.*Get(ShakeOf())), core->timer.*Get(ShakeTicks())); }
+
+// Inputs 7845, 400 times, each with the seed 7845 + number: opcode 0..6 of "names" (ModifyGlobalVariable for one that the game does not have), a target 0..3 (0 has none, only for 1 to 4), a member 0..1, the weather 0..7, the kind 0..3 of a shaking, its strength 0..3 of "strengths", the locations 0..3 of a cutscene, its script 0..1 (1 is ECUT), a cutscene that runs 0..3
+// (0 does), a name of a variable with 8 letters or fewer 0..1, its value before 0..2 (none, 7, the highest), the amount 0..2 of "amounts", whether it is added 0..1, the kind 0..4 of a text, its list 0..2 of "lists", the amount 0..3 for the kinds 1 and 2, a text 0..2 of "texts", the number 0..3 of his own text for the kind 3, whether his texts
+// run already 0..4 (0 does), WaitingTime, and for the first and the third opcode only the timings 0, 3 and 7 with 1..20 seconds.
+// The lines of StepsAt with laterTicks: OpcodeFacts without the window that a cutscene closes and the flag EF_CONTROL, who stops the time and until when, bits, phase and kind of the weather, ShakeText, the cutscene mode, both lists of places, both variables and the text over the head.
+static void GameOpcodes(VectorFile& file, const std::string& game)
+{
+	const OpcodePeople people = ContingencyWorld(game, { areaFiles });
+	Map* map = people.who->GetCurrentArea();
+	Game* const play = core->GetGame();
+	// The vectors have no windows, and a cutscene only writes the feedback of the cursor there
+	alignas(WindowManager) static unsigned char noWindows[sizeof(WindowManager)];
+	auto& windows = core->*Get(WindowsOf());
+	windows.reset(static_cast<WindowManager*>(static_cast<void*>(noWindows)));
+	const std::vector<const char*> names { "Timestop", "ChangeWeather", "ScreenShake", "CutScene2", "ModifyGlobalVariable", "ModifyLocalVariable", "FloatText" };
+	const int strengths[] = { 0, 5, -7, 0x30004 };
+	const ieDword amounts[] = { 0, 3, ieDword(-2) };
+	const std::vector<const char*> lists { "", "ETEXTS", "NOFILE" };
+	const ieDword texts[] = { 14001, 14782, ieDword(ieStrRef::INVALID) };
+	Section s(file, "opcodes of the game in " + game);
+	Inputs in { 7845 };
+	for (int n = 0; n < 400; ++n) {
+		int which = in.pick(0, 6);
+		const bool hasTarget = in.pick(0, 3) != 0;
+		const bool joins = in.pick(0, 1) != 0;
+		const int weather = in.pick(0, 7);
+		const int kind = in.pick(0, 3);
+		const int strength = strengths[in.pick(0, 3)];
+		const int places = in.pick(0, 3);
+		const int script = in.pick(0, 1);
+		const bool runs = in.pick(0, 3) == 0;
+		const std::string name = in.pick(0, 1) ? fmt::format("EVAR{:04}", n) : fmt::format("EV{}", n);
+		const int old = in.pick(0, 2);
+		const ieDword amount = amounts[in.pick(0, 2)];
+		const int adds = in.pick(0, 1);
+		const int shown = in.pick(0, 4);
+		const char* list = lists[in.pick(0, 2)];
+		const int left = in.pick(0, 3);
+		const ieDword text = texts[in.pick(0, 2)];
+		const int line = in.pick(0, 3);
+		const bool speaks = in.pick(0, 4) == 0;
+		WaitingTime time(in);
+		const int timed = in.pick(0, 2);
+		const int seconds = in.pick(1, 20);
+		if (OpcodeNumber(names[which]) < 0) which = 4;
+		if (which == 0 || which == 2) {
+			time.timing = timed == 0 ? FX_DURATION_INSTANT_LIMITED : timed == 1 ? FX_DURATION_DELAY_LIMITED : FX_DURATION_AFTER_EXPIRES;
+			time.duration = timed == 2 ? EFFECT_TIME + seconds : seconds;
+		}
+		Actor* who = NewTarget(map, 7845 + n, { { IE_EXTSTATE_ID, speaks ? EXTSTATE_FLOATTEXTS : 0 } }, joins);
+		for (int i = 0; i < 3; ++i) who->StrRefs[Verbal(i)] = i == 2 ? ieStrRef::INVALID : ieStrRef(7001 + i);
+		if (old) play->locals[ieVariable(name)] = who->locals[ieVariable(name)] = old == 1 ? 7 : 0xffffffff;
+		play->TimeStop(nullptr, 0);
+		play->ClearSavedLocations();
+		play->ClearPlaneLocations();
+		core->timer.*Get(ShakeTicks()) = 0;
+		core->timer.*Get(ShakeOf()) = Point();
+		core->SetCutSceneMode(runs);
+		Events();
+		Seed(7845 + n);
+		const SavedPerson before(who);
+		const ieDword firsts[] = { 0, ieDword(weather), ieDword(strength), ieDword(places), amount, amount, shown == 0 || shown == 4 ? text : shown == 3 ? ieDword(line) : ieDword(left) };
+		const int seconds2[] = { 0, 0, kind, script, adds, adds, shown };
+		auto fx = OpcodeEffect(OpcodeNumber(names[which]), firsts[which], seconds2[which], time.timing, time.duration);
+		if (which > 2) fx->Resource = which == 3 ? ResRef("ECUT") : which == 6 ? ResRef(list) : ResRef(name);
+		EffectQueue queue;
+		queue.SetOwner(people.other);
+		const bool isForNobody = !hasTarget && which > 0 && which < 5;
+		const std::string result = ResultName(queue.AddEffect(std::move(fx), people.other, isForNobody ? nullptr : who, who->Pos));
+		StepsAt(s, n, result, who, laterTicks, [&] {
+			core->*Get(EventFlags()) &= ~EF_CONTROL;
+			std::string facts = OpcodeFacts(before);
+			const std::string closes = " | gui GUICommonWindows.CloseTopWindow()";
+			const size_t at = facts.find(closes);
+			if (at != std::string::npos) facts.replace(at, closes.size() + 1, facts.compare(at + closes.size(), 1, ";") ? "" : " |");
+			facts += fmt::format("; stop {} {}; weather {:x} {} {}; {}; cutscene {}; places", Id(play->GetTimestopOwner()), play->*Get(StopEnd()), play->WeatherBits, play->weather->GetPhase(), (*play->weather).*Get(TypeOfSparks()), ShakeText(), int(core->InCutSceneMode()));
+			for (unsigned int i = 0; i < play->GetSavedLocationCount(); ++i) facts += fmt::format(" {}:{}", Text(play->GetSavedLocationEntry(i)->AreaResRef), Str(play->GetSavedLocationEntry(i)->Pos));
+			facts += " planes";
+			for (unsigned int i = 0; i < play->GetPlaneLocationCount(); ++i) facts += fmt::format(" {}:{}", Text(play->GetPlaneLocationEntry(i)->AreaResRef), Str(play->GetPlaneLocationEntry(i)->Pos));
+			return fmt::format("{}; variables {} {}; head {}", facts, ValueOf(play->locals, name), ValueOf(who->locals, name), HeadText(who));
+		});
+		core->SetCutSceneMode(false);
+		// C++ would give away the fist too, and number the pile that it lies in
+		if (joins) play->LeaveParty(who, false);
+		Gone(map, who);
+	}
+	play->TimeStop(nullptr, 0);
+	(void) windows.release();
+}
+
 static void OpcodeVectors(VectorFile& file)
 {
 	for (const char* game : { "bg2", "iwd2" }) Guarded(file, fmt::format("opcodes: delayed stuns in {}", game), [&] { DelayedStuns(file, game); });
@@ -5026,6 +5442,13 @@ static void OpcodeVectors(VectorFile& file)
 		{ "repeats and curses", { "bg2", "bg2ee" }, RepeatingOpcodes },
 		{ "static charges", { "how", "iwd2", "bg2ee" }, StaticCharges },
 		{ "last lists", { "bg2", "bg2ee", "iwd2" }, LastLists },
+	});
+	run({
+		{ "traps", { "bg2", "bg2ee" }, TrapOpcodes },
+		{ "map", { "bg2", "iwd2" }, MapOpcodes },
+		{ "places", { "bg2", "how", "bg2ee" }, PlaceOpcodes },
+		{ "pushes", { "bg2", "bg2ee" }, PushOpcodes },
+		{ "game", { "bg2", "how", "bg2ee" }, GameOpcodes },
 	});
 }
 
@@ -6544,6 +6967,120 @@ static void KnownOpcodes(VectorFile& file)
 						Gone(map, who);
 					}
 				}
+			}
+		}
+	});
+	// The SNARE is removed at 700,900 from an area with the projectiles of each case, "number*state distance": "case = state of each one, from the first"
+	const std::string inAir = "two projectiles in the air (D1070)";
+	Guarded(file, "opcodes: " + inAir, [&] {
+		const OpcodePeople people = ContingencyWorld("bg2", { areaFiles });
+		Map* map = people.who->GetCurrentArea();
+		Section s(file, inAir, Section::ALL);
+		const auto burning = ProjectileState::EXPLODING;
+		const std::vector<std::vector<std::pair<int, int>>> cases { { { 621, 0 } }, { { 621, 0 }, { 621, 0 } }, { { 602, 0 }, { 621, 0 } }, { { 621, 120 }, { 621, 60 } }, { { 602, 0 }, { 621, 0 }, { 621, 60 }, { 621, 120 } } };
+		for (size_t i = 0; i < cases.size(); ++i) {
+			auto& all = map->*Get(ProjectilesOf());
+			all.clear();
+			// AddProjectile puts each one before those of its height
+			for (auto one = cases[i].rbegin(); one != cases[i].rend(); ++one) PutInAir(map, one->first, Point(700 + one->second, 900), burning);
+			Actor* who = NewTarget(map, 7843, {});
+			auto fx = OpcodeEffect(OpcodeNumber("RemoveProjectile"), 621, 2, FX_DURATION_INSTANT_PERMANENT, 0);
+			fx->Pos = Point(700, 900);
+			AddedBy(people.other, who, std::move(fx));
+			std::string states;
+			for (const auto& pro : all) states += fmt::format(" {}@{}*{}", pro->GetType(), pro->GetPos().x, int((*pro).*Get(FlightState())));
+			s.Line("{} ={}{}", i, states, Events());
+			Gone(map, who);
+		}
+	});
+	// Names of 9, 16 and 24 letters for both opcodes, and none for the variable of the game, set to 5 and then 5 more: "opcode letters = the names and values that are there"
+	const std::string longNames = "long names of variables (D1073, D1074)";
+	Guarded(file, "opcodes: " + longNames, [&] {
+		const OpcodePeople people = LastWorld("bg2");
+		Map* map = people.who->GetCurrentArea();
+		Section s(file, longNames, Section::ALL);
+		const std::string letters = "ABCDEFGHIJKLMNOPQRSTUVWX";
+		for (const bool isLocal : { false, true }) {
+			for (const int length : { 0, 9, 16, 24 }) {
+				if (isLocal && !length) continue;
+				Actor* who = NewTarget(map, 7845, {});
+				ieVarsMap& vars = isLocal ? who->locals : core->GetGame()->locals;
+				vars = ieVarsMap();
+				for (const int adds : { 0, 1 }) {
+					auto fx = OpcodeEffect(OpcodeNumber(isLocal ? "ModifyLocalVariable" : "ModifyGlobalVariable"), 5, adds, FX_DURATION_INSTANT_PERMANENT, 0);
+					const std::string name = letters.substr(0, length);
+					fx->Resource = ResRef(name.substr(0, 8));
+					if (length > 8) fx->Resource2 = ResRef(name.substr(8, 8));
+					if (length > 16) fx->Resource3 = ResRef(name.substr(16, 8));
+					AddedBy(people.other, who, std::move(fx));
+				}
+				s.Line("{} {} = {}{}", isLocal ? "local" : "global", length, Variables(vars), Events());
+				Gone(map, who);
+			}
+		}
+	});
+	// The strength 5 with the timings 1, 2, 4 (after a second) and 9: "timing = ShakeText", and "later" the same after 16 ticks
+	const std::string endless = "a shaking without an end (D1075)";
+	Guarded(file, "opcodes: " + endless, [&] {
+		const OpcodePeople people = LastWorld("bg2");
+		Map* map = people.who->GetCurrentArea();
+		Section s(file, endless, Section::ALL);
+		for (const int timing : { FX_DURATION_INSTANT_PERMANENT, FX_DURATION_INSTANT_WHILE_EQUIPPED, FX_DURATION_DELAY_PERMANENT, FX_DURATION_INSTANT_PERMANENT_AFTER_BONUSES }) {
+			core->timer.*Get(ShakeTicks()) = 0;
+			core->timer.*Get(ShakeOf()) = Point();
+			Actor* who = NewTarget(map, 7845, {});
+			AddedBy(people.other, who, OpcodeEffect(OpcodeNumber("ScreenShake"), 5, 0, timing, timing == FX_DURATION_DELAY_PERMANENT ? 1 : 0));
+			const std::string first = ShakeText();
+			core->GetGame()->GameTime = EFFECT_TIME + 16;
+			who->RefreshEffects();
+			s.Line("{} = {} later {}", timing, first, ShakeText());
+			Gone(map, who);
+		}
+	});
+	// Inputs 7846, 200 times, each with the seed 7846 + number: skill 0..100, difficulty of the area 0..100, wisdom 3..18, level 1..14, its text with the constant 0..1. "number skill difficulty wisdom level = result draws who tracks and how far", events
+	const std::string tracks = "tracks in the second edition (D1085)";
+	Guarded(file, "opcodes: " + tracks, [&] {
+		const OpcodePeople people = LastWorld("bg2");
+		Map* map = people.who->GetCurrentArea();
+		GameControl* gc = core->GetGameControl();
+		Section s(file, tracks, Section::ALL);
+		Inputs in { 7846 };
+		for (int n = 0; n < 200; ++n) {
+			const int skill = in.pick(0, 100);
+			const int difficulty = in.pick(0, 100);
+			const int wisdom = in.pick(3, 18);
+			const int level = in.pick(1, 14);
+			const bool isConstant = in.pick(0, 1) != 0;
+			Actor* who = NewTarget(map, 7846 + n, { { IE_TRACKING, skill }, { IE_WIS, wisdom }, { IE_LEVEL, level } });
+			auto& tracking = map->*Get(TrackingOf());
+			tracking.text = ieStrRef(812);
+			tracking.enabled = isConstant;
+			tracking.difficulty = difficulty;
+			gc->*Get(TrackerOf()) = gc->*Get(TrackedRange()) = 0;
+			const std::string result = AddedBy(people.other, who, OpcodeEffect(OpcodeNumber("Reveal:Tracks"), 50, 0, FX_DURATION_INSTANT_LIMITED, 5));
+			const int draws = Draws();
+			s.Line("{} {} {} {} {} = {} {} {} {}{}", n, skill, difficulty, wisdom, level, result, draws, Id(ScriptID(gc->*Get(TrackerOf()))), gc->*Get(TrackedRange()), Events());
+			Gone(map, who);
+		}
+	});
+	// The sight of the target and of the enemy at 740,900, 30 or 2: "sights = projectiles", events
+	const std::string watched = "a trap in front of an enemy (D1091)";
+	Guarded(file, "opcodes: " + watched, [&] {
+		const OpcodePeople people = ContingencyWorld("bg2", { areaFiles });
+		Map* map = people.who->GetCurrentArea();
+		people.other->SetPosition(Point(740, 900), false);
+		people.who->SetPosition(Point(500, 200), false);
+		Section s(file, watched, Section::ALL);
+		for (const int own : { 30, 2 }) {
+			for (const int his : { 30, 2 }) {
+				Put(people.other, { { IE_VISUALRANGE, his } });
+				Actor* who = NewTarget(map, 7841, { { IE_EA, EA_PC }, { IE_SETTRAPS, 200 }, { IE_KIT, 0x4000 }, { IE_VISUALRANGE, own } });
+				auto fx = OpcodeEffect(OpcodeNumber("SetTrap"), 0, 0, FX_DURATION_INSTANT_PERMANENT, 0);
+				fx->Resource = ResRef("ETRAP");
+				AddedBy(who, who, std::move(fx));
+				s.Line("{} {} ={}{}", own, his, AirText(map), Events());
+				(map->*Get(ProjectilesOf())).clear();
+				Gone(map, who);
 			}
 		}
 	});

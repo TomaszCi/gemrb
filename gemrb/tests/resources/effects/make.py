@@ -9,6 +9,7 @@ blood/e2e/WorldVectorsEffects.h and blood/world/effect_services_tests.blood use 
 Those in places are for the opcodes of movement, pictures and texts, in the same header and blood/world/opcode_places_tests.blood.
 Those in spells are for the opcodes of spells, summoned monsters and familiars, in the same header and blood/world/opcode_spells_tests.blood.
 Those in lists are for static charges, lists, wishes and tables of monsters, in the same header and blood/world/opcode_effects_tests.blood.
+Those in area are for traps, lists of projectiles and texts, in the same header and blood/world/opcode_area_tests.blood.
 """
 
 import struct
@@ -26,6 +27,8 @@ LIMITED, PERMANENT, WORN, DELAYED = 0, 1, 2, 4
 # kinds of resistance
 RESISTED, ALWAYS = 1, 3
 LEVEL = 3
+# the number of snare.pro in ../projectiles/projectl.ids
+SNARE = 621
 
 
 def effect(opcode, amount, target=PRESET, timing=LIMITED, duration=3, kind=0, chance=(100, 0), resistance=ALWAYS, save=0, levels=(0, 0), power=LEVEL, resource=b""):
@@ -196,6 +199,19 @@ def lists():
     table("smtables.2da", ["TABLE"], [(i, [name]) for i, name in enumerate(("ESUMMON", "MONSUM03", "NOFILE", "ANISUM01"))], "lists")
 
 
+def area():
+    """Traps with the projectile that waits (snare.pro), and the spells of their failures, an F behind the first seven letters. Then limits of traps, a list of projectiles and one of texts."""
+    for i, name in enumerate(("etrap", "etraplng", "spcl9trp")):
+        spell(f"area/{name}.spl", [(1, SNARE, [effect(MARK, 20 + i)]), (9, SNARE, [effect(MARK, 30 + i), effect(FATIGUE, 1)])])
+    for i, name in enumerate(("etrapf", "etraplnf", "spcl9trf")):
+        spell(f"area/{name}.spl", [(1, 0, [effect(MARK, 40 + i), effect(MARK, 50 + i, SELF)])])
+
+    # the other kits and classes have the 2 of the second line
+    (HERE / "area" / "traplimt.2da").write_text("2DA V1.0\n2\n LIMIT\nTHIEF 4\nKIT_ONE 6\nKIT_TWO 1\n")
+    table("eclear.2da", ["PROJECTILE"], [("SNARE", [SNARE]), ("KIND2", [602])], "area")
+    table("etexts.2da", ["STRREF"], [(i, [14041 + i]) for i in range(5)], "area")
+
+
 def main():
     # by level: others only, both with a chance and a saving throw, and the party
     spell("emix.spl", [
@@ -257,6 +273,7 @@ def main():
     places()
     spells()
     lists()
+    area()
 
 
 if __name__ == "__main__":
