@@ -43,7 +43,7 @@ Stages 1 to 3 are split. The planner of each later stage adds its slices to `des
 - [x] 2.3.2 Stage 3, slice 1 numbers, implementation: more of `fx/{stats,states,cures}.blood`, and turning off an icon
 - [x] 2.3.3 Stage 3, slice 2 protections, vectors and tests: T780 to T783 with D1047 to D1049, D1051, D1057, D1064 and D1164
 - [x] 2.3.4 Stage 3, slice 2 protections, implementation: `fx/protections.blood` and `fx/looks.blood`
-- [ ] 2.3.5 Stage 3, slice 3 bodies, vectors and tests: T784 to T788 with D1052, D1054, D1058 to D1063, D1068, D1162 and D1166. Each handler that refreshes its own target has a case that waits in the list. Also the comment in `WorldVectorsOpcodes.h` on AvatarRemovalModifier
+- [x] 2.3.5 Stage 3, slice 3 bodies, vectors and tests: T784 to T788 with D1052, D1054, D1058 to D1063, D1068, D1162 and D1166. Each handler that refreshes its own target has a case that waits in the list. Also the comment in `WorldVectorsOpcodes.h` on AvatarRemovalModifier
 - [ ] 2.3.6 Stage 3, slice 3 bodies, implementation: `fx/{bodies,things,basics}.blood`, the cache of a polymorph, and the trigger of a death out of `death.blood`
 - [ ] 2.3.7 Stage 3, slice 4 places, vectors and tests: first T801 (finding 8 of 2.1.14), then T789 to T793 with D1046, D1053, D1065, D1068, D1069 and D1165
 - [ ] 2.3.8 Stage 3, slice 4 places, implementation: the place of the target in `queue.blood`, `fx/{movement,pictures}.blood`, lists from 2DA files

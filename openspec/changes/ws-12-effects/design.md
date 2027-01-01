@@ -899,14 +899,14 @@ C++ about 560 lines, Blood about 550. The handlers here take, make or put on a t
 
 **`fx/bodies.blood`** (T785, T786, T788)
 
-- `polymorph(mut world, fx, target)` (4400, D1054, D1060). `World.polymorph_stats(mut world, target, name) -> Option<Vec<u32>> needs {files}, Creatures`: the cache in the actor (`polymorph: Option<PolymorphCache>`, name and numbers), or a new creature, read and removed at once. `Rules.polymorph_stats: Vec<u32>` from `polystat.2da`. The creature needs its modified stats, so it is refreshed as `GetCreature` does. The cache is not saved.
+- `polymorph(mut world, fx, target)` (4400, D1054, D1060). `World.polymorph_stats(mut world, target, name) -> Option<Vec<u32>> needs {files}, Creatures`: the cache in the actor (`polymorph: Option<PolymorphCache>`, name and numbers), or a new creature, read and removed at once. `Rules.polymorph_stats: Vec<u32>` from `polystat.2da`. The creature is not refreshed, as `GameData::GetCreature` (`GameData.cpp:49`) does not do it either (found by the tests of slice 3). The cache is not saved.
 - `power_word_kill` (5972), `power_word_stun` (5998, D1162), `power_word_sleep` (6250). The last two end in `stun` and `sleep` of `states.blood`.
 - `petrified` (4328): `loses_eye`, the base state, out of the party, the trigger, the end of the game if all are like this.
 - `imprisoned` (6026, D1063, D1068) with the four kinds for familiars, `freed` (6057), `in_maze` (6066, D1166).
 - `force_visible` (4461), `replace_creature` (4943), `remove_creature(mut world, fx, target: Option<ActorId>)` (5202).
 - `World.send_died(mut world, id)` is cut out of `death.blood:130` to 160 (`SendDiedTrigger`, `Actor.cpp:5566`), and `World.party_ended(mut world)` is the question of `death` in `harm.blood` for the plot window. Both move, no copies.
 
-**`fx/basics.blood`** (T787): `apply_file_effect(mut world, mut fx, owner, target: Option<ActorId>) needs {files}, Effects, Scripts, GuiRules, Creatures` (5378, D1062) and `apply_effect_item_type` (5478, D1061) beside `apply_effect_item`.
+**`fx/basics.blood`** (T787): `apply_file_effect(mut world, mut fx, owner, target: Option<ActorId>) needs {files}, Effects, Scripts, GuiRules, Creatures` (5378, D1062) and `apply_effect_item_type` (5478, D1061) beside `apply_effect_item`. A type of thing counts while it is in use (D1170).
 The inner effect takes timing, duration, caster, source and the parameter 6, draws a number of its own in each refresh, and in the enhanced editions keeps three fields of the outer one for the 30 numbers of 5415. It joins the list itself only in the first application with `is_variable` or the timing 9.
 
 **Defects.** D1052 (3996 to 4011), D1054 (4449), D1058 (3763), D1059 (4015), D1060 (4412), D1061 (5478 to 5485, 4771 to 4779, 4816 to 4824), D1062 (5378 to 5457), D1063 (6050), D1162 (6022), D1166 (6079, 6080), and of D1068 the lines 4002 to 4005, 6031 and 6044.
@@ -916,7 +916,7 @@ The inner effect takes timing, duration, caster, source and the parameter 6, dra
 - D1060: all **other** polymorphs end. One with a delay ended itself, and was gone after one refresh.
 - D1063: only in the first application.
 - D1162: the second parameter becomes 0, as 6271 does for the sleep.
-- D1166: the columns of `intmod.2da` are first the number of dice and then their sides, as `GetIntelligenceBonus` (`Interface.cpp:3989`) and the header of the table say. The handler takes them in the other order, so 5d4 becomes 4d5. Both draw another number of times.
+- D1166: the columns of `intmod.2da` are first the number of dice and then their sides, as `GetIntelligenceBonus` (`Interface.cpp:3989`) and the header of the table say. The handler takes them in the other order, so 5d4 becomes 4d5. Both draw another number of times. `Rules.intelligence` keeps four columns, and the maze needs the fifth one.
 
 **Files for the coders.** Test: 3700 to 3778, 3992 to 4023, 4328 to 4492, 4665 to 4672, 4943 to 4987, 5202 to 5229, 5378 to 5487, 5972 to 6095, 6250 to 6272; `Inventory.cpp` 165 to 200, 327 to 475, 477 to 530, 921 to 1030 and 1290 to 1380; `Actor.cpp` 5566 to 5588; `Game.cpp` 338 to 400; `opcode_things_tests.blood` 480 to 700.
 Implementation: the same lines of `FXOpcodes.cpp`; `inventory.blood` 541 to 715, 773 to 850 and 1088 to 1165; `fx/things.blood`; `fx/harm.blood` 110 to 160; `death.blood` 50 to 150 and 283; `party.blood` 282 to 330; `summons.blood` 20 to 95; `rules.blood` 210 to 300; `fx/fx.blood` 105 to 132; `spells.blood` 234 to 250.
@@ -940,7 +940,7 @@ Implementation: the same lines of `FXOpcodes.cpp`; `inventory.blood` 541 to 715,
 | known: `a stun by another stat (D1162)` | 7728 | the stats 1 and 2 as the second parameter: end and draws | T786 |
 | known: `the dice of a maze (D1166)` | 7729 | an intelligence of 3 to 18 with a table with 5d4 to 1d4: end and draws | T786 |
 
-D1054 reads outside of a table. D1058, D1061 and D1062 have no end in C++, and D1068 ends it: `BLOOD_ONLY`, in T785, T784 and T787. The tests use a thing with an equipping effect, the timings 4 and 7, and for D1062 an EFF file with `Item:CreateMagic`.
+D1054 reads outside of a table. D1058, D1061 and D1062 have no end in C++, and D1068 ends it: `BLOOD_ONLY`, in T785, T784 and T787. The tests use a thing with an equipping effect, the timings 4 and 7 (with 7 ApplyEffect does nothing in C++ either, as its inner effect gets the timing 11), and for D1062 an EFF file with `Item:CreateMagic`.
 
 #### Slice 4: places
 

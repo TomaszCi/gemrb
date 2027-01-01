@@ -1698,7 +1698,7 @@ static std::string LeavingMore(const Actor* who)
 // (0 is, and is no member) for the vanishing.
 // Summoning: "number added result OpcodeFacts; triggers of the summoner", the newcomers and the animations of the area, then for 3 refreshes of the newcomers at once, one tick before the end and at the end "number ticks newcomers; animations", events.
 // Vanishing: the lines of OpcodeSteps with the animations of the area, until he leaves.
-// AvatarRemovalModifier, which hides a creature while its animation plays, stays in the list and does nothing, as its handler belongs to stage 3.
+// AvatarRemovalModifier, which hides a creature while its animation plays, stays in the list and does nothing, as its handler belongs to stage 4.
 static void SummonOpcodes(VectorFile& file, const std::string& game)
 {
 	const OpcodePeople people = OpcodeWorld(game, CombatFiles("-", "projectiles"));
@@ -1811,10 +1811,11 @@ static void ManySummons(VectorFile& file, const std::string& game)
 
 // ---- stage 3, slice 1: numbers (T775 to T779) ----
 
-// OpcodeWorld with the StateFiles, where only what belongs to stages 4 and 5 stays in the list and does nothing itself. With the pictures of the overlays if "hasPictures".
-static OpcodePeople LaterWorld(const std::string& game, bool hasPictures = false)
+// OpcodeWorld with the StateFiles, where only what belongs to stages 4 and 5 stays in the list and does nothing itself. With the pictures of the overlays if "hasPictures", and "more" files.
+static OpcodePeople LaterWorld(const std::string& game, bool hasPictures = false, const Files& more = {})
 {
 	Files files = StateFiles(game);
+	files.insert(more.begin(), more.end());
 	if (hasPictures) {
 		for (const auto& path : FilesIn("gemrb/tests/resources/projectiles/overlays", ".bam")) files[path.substr(path.rfind('/') + 1)] = ReadAll(RepoPath(path));
 	}
@@ -2442,6 +2443,430 @@ static void RevealOpcodes(VectorFile& file, const std::string& game)
 	}
 }
 
+// ---- stage 3, slice 3: bodies (T784 to T788) ----
+
+// The effects of gemrb/tests/resources/effects/bodies, and ECAST
+static Files BodyFiles()
+{
+	Files files { { "ecast.spl", ReadAll(RepoPath("gemrb/tests/resources/effects/ecast.spl")) } };
+	for (const auto& path : FilesIn("gemrb/tests/resources/effects/bodies", ".eff")) files[path.substr(path.rfind('/') + 1)] = ReadAll(RepoPath(path));
+	return files;
+}
+
+// WearAndHold, where also what is no weapon has its effects
+static void WearForReal(Actor* who, const std::string& things, const std::string& used)
+{
+	WearAndHold(who, things, used);
+	for (int slot = 0; slot < who->inventory.GetSlotCount(); ++slot) {
+		const int effect = core->QuerySlotEffects(slot);
+		const bool isWorn = effect == SLOT_EFFECT_ITEM || effect == SLOT_EFFECT_HEAD || effect == SLOT_EFFECT_LEFT;
+		if (isWorn && !who->inventory.IsSlotEmpty(slot)) who->inventory.EquipItem(slot);
+	}
+}
+
+static std::string PartyText()
+{
+	const Game* game = core->GetGame();
+	std::string text;
+	for (int i = 0; i < game->GetPartySize(false); ++i) text += fmt::format("{}{}", i ? "," : "", Id(game->GetPC(i, false)));
+	return text.empty() ? "-" : text;
+}
+
+// Inputs 7721, 400 times, each with the seed 7721 + number: opcode 0..3 (Item:Equip, CreateInventory, RemoveInventory, CreateInSlot), things and what is in use 0..8 of "gears" (only the first five for an effect that waits or has an end, as a second thing in use
+// shows D1059 and D1161 there), armor and daggers instead of the things in IWD2 whose opcode of the armor class is of a later stage, a place 0..13 of "places" for Item:Equip, the last four as numbers, and its header 0..1, count of the names 1..3, the first one 0..4 of "names", the next ones behind it, charges 0..3, a row 0..the number of slots + 1 of
+// slottype.2da for CreateInSlot (not the one of the fists), its name 0..3 (0 has none, 1 WQUEST, else WDART), what goes 0..8 (0 to 5 by name, 6 and 7 by the flags 1000, 8 everything), a member 0..1, a familiar 0..3 (0 is, if he is no member), a full
+// backpack 0..3 (0 is), WaitingTime. Item:Equip works at once only, with one of the timings 0, 1 and 9 (D1058), and CreateInSlot without a name has no end, as Item:Remove would then take anything.
+// The lines of StepsAt with laterTicks: OpcodeFacts, ThingsMore, and for a familiar those of the first member; then with a full backpack "number pile" with what lies at their places.
+static void CarriedOpcodes(VectorFile& file, const std::string& game)
+{
+	const OpcodePeople people = LaterWorld(game);
+	Map* map = people.who->GetCurrentArea();
+	std::vector<std::pair<std::string, std::string>> gears {
+		{ "-", "-" }, { "w0:wsword^1000", "w0" }, { "r0:wring b0:wring i0:wpotion*2", "-" }, { "a:warmor b0:warmor^1000 b1:wdagger^1000", "-" }, { "b0:wsword b1:warrow*5 b2:wpotion*3 i0:wpotion*2", "-" },
+		{ "w0:wsword^1000 r0:wring^1000 h:whelm b0:wring", "w0" }, { "w0:wbow w1:wsword q0:warrow*5 b0:warrow*3", "w0" }, { "w0:wdagger w1:wsword b0:wsword s0:wshield", "w1" }, { "m0:wdagger w0:wsword a:warmor h:whelm^1000", "m0" },
+	};
+	if (game == "iwd2") {
+		for (auto& gear : gears) {
+			for (const auto& other : std::vector<std::pair<std::string, std::string>> { { "wsword", "wdagger" }, { "wring", "warmor" }, { "whelm", "warmor" }, { "s0:wshield", "b1:wdagger" } }) {
+				for (size_t at; (at = gear.first.find(other.first)) != std::string::npos;) gear.first.replace(at, other.first.size(), other.second);
+			}
+		}
+	}
+	const std::vector<const char*> places { "w0", "w1", "s0", "q0", "h", "a", "r0", "i0", "b0", "m0" };
+	const std::vector<ieDword> codes { 65536, 65537, 65535, 1000 };
+	const std::vector<const char*> names { "wring", "wpotion", "wquest", "warrow", "wdagger", "wring", "wpotion" };
+	const std::vector<const char*> taken { "wsword", "warrow", "wpotion", "wring", "wdagger", "warmor" };
+	const char* const opcodes[] = { "Item:Equip", "Item:CreateInventory", "Item:RemoveInventory", "Item:CreateInSlot" };
+	Section s(file, "opcodes of carried things in " + game);
+	Inputs in { 7721 };
+	for (int n = 0; n < 400; ++n) {
+		const int which = in.pick(0, 3);
+		size_t worn = in.pick(0, 8);
+		const size_t place = in.pick(0, 13);
+		const int header = in.pick(0, 1);
+		const int count = in.pick(1, 3);
+		const int first = in.pick(0, 4);
+		const int charges[] = { in.pick(0, 3), in.pick(0, 3), in.pick(0, 3) };
+		ieDword row = in.pick(0, core->GetInventorySize() + 1);
+		const int made = in.pick(0, 3);
+		const int gone = in.pick(0, 8);
+		const bool joins = in.pick(0, 1) != 0;
+		const bool isFamiliar = in.pick(0, 3) == 0 && !joins;
+		const bool isFull = in.pick(0, 3) == 0;
+		WaitingTime time(in);
+		if (which == 0 && time.timing != FX_DURATION_INSTANT_PERMANENT && time.timing != FX_DURATION_INSTANT_PERMANENT_AFTER_BONUSES) time.timing = FX_DURATION_INSTANT_LIMITED;
+		if (which == 3 && made == 0) {
+			if (time.timing == FX_DURATION_INSTANT_LIMITED || time.timing == FX_DURATION_INSTANT_LIMITED_TICKS) time.timing = FX_DURATION_INSTANT_PERMANENT;
+			if (time.timing == FX_DURATION_DELAY_LIMITED) time.timing = FX_DURATION_DELAY_PERMANENT;
+		}
+		const bool isAtOnce = time.timing == FX_DURATION_INSTANT_PERMANENT || time.timing == FX_DURATION_INSTANT_WHILE_EQUIPPED || time.timing == FX_DURATION_INSTANT_PERMANENT_AFTER_BONUSES;
+		if (which && !isAtOnce) worn = std::min<size_t>(worn, 4);
+		// An arrow in use must stay one
+		if (which == 3 && worn == 6) worn = 0;
+		if (core->QuerySlot(row) == ieDword(Inventory::GetFistSlot())) ++row;
+		Actor* who = NewTarget(map, 7721 + n, { { IE_EA, isFamiliar ? EA_FAMILIAR : joins ? EA_PC : EA_NEUTRAL } }, joins);
+		if (!joins) {
+			// those of the creature in IWD2 come from its file
+			who->PCStats->QuickWeaponSlots = { 0xffff };
+			who->PCStats->QuickWeaponHeaders = { 0xffff };
+		}
+		Wear(people.who, "-");
+		if (which) WearForReal(who, gears[worn].first, gears[worn].second); else WearAndHold(who, gears[worn].first, gears[worn].second);
+		if (isFull) FillSlots(isFamiliar ? people.who : who, true);
+		who->RefreshEffects();
+		Events();
+		Seed(7721 + n);
+		const SavedPerson before(who);
+		auto fx = OpcodeEffect(OpcodeNumber(opcodes[which]), 0, 0, time.timing, time.duration);
+		if (which == 0) {
+			fx->Parameter1 = header;
+			fx->Parameter2 = place < places.size() ? ieDword(SlotOf(places[place])) : codes[place - places.size()];
+		} else if (which == 2) {
+			if (gone < 6) fx->Resource = ResRef(taken[gone]);
+			if (gone == 6 || gone == 7) {
+				fx->Parameter1 = IE_INV_ITEM_CURSED;
+				fx->Parameter2 = 1;
+			}
+		} else {
+			fx->Parameter1 = charges[0];
+			fx->Parameter3 = charges[1];
+			fx->Parameter4 = charges[2];
+			if (which == 1) {
+				fx->Resource = ResRef(names[first]);
+				if (count > 1) fx->Resource2 = ResRef(names[first + 1]);
+				if (count > 2) fx->Resource3 = ResRef(names[first + 2]);
+			} else {
+				fx->Parameter2 = row;
+				if (made) fx->Resource = ResRef(made == 1 ? "wquest" : "wdart");
+			}
+		}
+		const auto facts = [&] { return OpcodeFacts(before) + ThingsMore(who) + (isFamiliar ? ThingsMore(people.who) : ""); };
+		StepsAt(s, n, AddedBy(people.other, who, std::move(fx)), who, laterTicks, facts);
+		if (isFull) {
+			const std::string pile = Pile(map, who->Pos);
+			s.Line("{} pile {} {}", n, pile, Pile(map, people.who->Pos));
+		}
+		if (who->InParty) core->GetGame()->LeaveParty(who, false); // else the first member gets his fists in HOW
+		Gone(map, who);
+	}
+}
+
+// "; slot in use, stance", then "leaves" if so
+static std::string BodyMore(const Actor* who)
+{
+	return fmt::format("; slot {} stance {}{}", who->inventory.GetEquipped(), int(who->GetStance()), who->GetInternalFlag() & IF_CLEANUP ? " leaves" : "");
+}
+
+// Inputs 7722, 300 times, each with the seed 7722 + number: a mage 0..1, a member 0..1, things and what is in use 0..2 of "gears" (the sword changes the armor class with an opcode of its own in IWD2, which is of a later stage), 1..3 polymorphs, each with a creature 0..2 (RABBIT, RIDDLER, one without a file), a kind 0..1 (always 0 in IWD2, D1054) and
+// WaitingTime, which is 0 instead of 3 and 9 instead of 4 for a creature with a file (D1060). The lines of StepsAt with refreshes after 0, 7, 60 and 91 ticks: OpcodeFacts and BodyMore.
+static void PolymorphOpcodes(VectorFile& file, const std::string& game)
+{
+	const OpcodePeople people = LaterWorld(game);
+	Map* map = people.who->GetCurrentArea();
+	const std::vector<std::pair<const char*, const char*>> gears { { "-", "-" }, { game == "iwd2" ? "w0:wdagger" : "w0:wsword", "w0" }, { game == "iwd2" ? "m0:wdagger w0:wdagger" : "m0:wdagger w0:wsword", "m0" } };
+	const std::vector<const char*> creatures { "RABBIT", "RIDDLER", "NOFILE" };
+	Section s(file, "polymorphs in " + game);
+	Inputs in { 7722 };
+	for (int n = 0; n < 300; ++n) {
+		const bool isMage = in.pick(0, 1) != 0;
+		const bool joins = in.pick(0, 1) != 0;
+		const auto& gear = gears[in.pick(0, 2)];
+		const int count = in.pick(1, 3);
+		Actor* who = NewTarget(map, 7722 + n, { { IE_CLASS, isMage ? 1 : 2 } }, joins);
+		WearAndHold(who, gear.first, gear.second);
+		who->RefreshEffects();
+		Events();
+		Seed(7722 + n);
+		const SavedPerson before(who);
+		std::string results;
+		for (int i = 0; i < count; ++i) {
+			const int creature = in.pick(0, 2);
+			const int kind = in.pick(0, 1);
+			WaitingTime time(in);
+			if (creature < 2 && time.timing == FX_DURATION_DELAY_LIMITED) time.timing = FX_DURATION_INSTANT_LIMITED;
+			if (creature < 2 && time.timing == FX_DURATION_DELAY_PERMANENT) time.timing = FX_DURATION_INSTANT_PERMANENT_AFTER_BONUSES;
+			auto fx = OpcodeEffect(OpcodeNumber("Polymorph"), 0, game == "iwd2" ? 0 : kind, time.timing, time.duration);
+			fx->Resource = ResRef(creatures[creature]);
+			results += (i ? "," : "") + AddedBy(people.other, who, std::move(fx));
+		}
+		StepsAt(s, n, results, who, { 0, 7, 60, 91 }, [&] { return OpcodeFacts(before) + BodyMore(who); });
+		Gone(map, who);
+	}
+}
+
+// Inputs 7723, 400 times, each with the seed 7723 + number: opcode 0..2 of "words", limit 0..3 (0 has none, else 1..100), hit points 1..120, 0..4 (0 is the limit itself), the stat 0..5 (0 strength, 1 constitution, 2 and 3 the
+// highest hit points and the kind 2 of IE, but the constitution for the stun, D1162, else hit points), sides or rounds 0..6, one of the seven eyes 0..13 (from 7 on none), blood rage 0..5 (0 has it), a dead one 0..7 (0 is), a cutscene 0..7
+// (0 is), a member 0..1, caster 0..3 (the member, an enemy, a door, nobody), WaitingTime. A stranger is an enemy that is worth 100 points. The second parameter of a State:Stun in the list is written as "-", as Blood clears it (D1162).
+// The lines of StepsAt with refreshes after 0, 7, 61, 120, 600 and 1900 ticks: OpcodeFacts, HarmMore and the experience of the member.
+static void WordOpcodes(VectorFile& file, const std::string& game)
+{
+	const OpcodePeople people = LaterWorld(game);
+	Map* map = people.who->GetCurrentArea();
+	Scriptable* const casters[] = { people.who, people.other, map->TMap->GetDoor(size_t(0)), nullptr };
+	const char* const words[] = { "PowerWordKill", "PowerWordStun", "PowerWordSleep" };
+	const int limits[] = { 60, 90, 20 };
+	Section s(file, "power words in " + game);
+	Inputs in { 7723 };
+	for (int n = 0; n < 400; ++n) {
+		const int which = in.pick(0, 2);
+		const bool hasLimit = in.pick(0, 3) != 0;
+		const int limit = in.pick(1, 100);
+		const int points = in.pick(1, 120);
+		const bool isLimit = in.pick(0, 4) == 0;
+		const int kind = in.pick(0, 5);
+		const int sides = in.pick(0, 6);
+		const int eye = in.pick(0, 13);
+		const bool isRaging = in.pick(0, 5) == 0;
+		const bool isDead = in.pick(0, 7) == 0;
+		const bool isCutscene = in.pick(0, 7) == 0;
+		const bool joins = in.pick(0, 1) != 0;
+		Scriptable* caster = casters[in.pick(0, 3)];
+		const WaitingTime time(in);
+		const int stat = kind == 0 ? IE_STR : kind == 1 || (kind < 4 && which == 1) ? IE_CON : kind < 4 ? kind - 1 : 0;
+		const int used = hasLimit ? limit : limits[which];
+		Put(people.who, { { IE_XP, 1000 } });
+		Actor* who = NewTarget(map, 7723 + n, { { IE_MAXHITPOINTS, 120 }, { IE_HITPOINTS, isLimit ? used : points }, { IE_XPVALUE, 100 }, { IE_STATE_ID, isDead ? STATE_DEAD : 0 }, { IE_EXTSTATE_ID, eye < 7 ? EXTSTATE_EYE_MIND << eye : 0 } }, joins);
+		if (!joins) Put(who, { { IE_EA, EA_ENEMY } });
+		if (isRaging) who->SetSpellState(SS_BLOODRAGE);
+		const SavedPerson before(who);
+		if (eye < 7 && OpcodeNumber(eyeOpcodes[eye]) >= 0) InList(who, OpcodeNumber(eyeOpcodes[eye]), 0, 0);
+		if (isCutscene) core->GetGameControl()->SetScreenFlags(ScreenFlags::Cutscene, BitOp::OR);
+		const ieDword first = hasLimit ? limit : 0;
+		const ieDword second = ieDword(sides << 16 | stat);
+		const int opcode = OpcodeNumber(words[which]);
+		const std::string result = opcode < 0 ? "-" : AddedBy(caster, who, OpcodeEffect(opcode, first, second, time.timing, time.duration));
+		const std::string stun = fmt::format("{}({},", OpcodeNumber("State:Stun"), first);
+		StepsAt(s, n, result, who, { 0, 7, 61, 120, 600, 1900 }, [&] {
+			std::string text = OpcodeFacts(before) + HarmMore(who) + "; " + StatOf(people.who, IE_XP);
+			const size_t at = text.find(stun);
+			if (at != std::string::npos) text.replace(at + stun.size(), text.find(')', at) - at - stun.size(), "-");
+			return text;
+		});
+		core->GetGameControl()->SetScreenFlags(ScreenFlags::Cutscene, BitOp::NAND);
+		if (who->InParty) core->GetGame()->LeaveParty(who, false); // else the first member gets his fists in HOW
+		Gone(map, who);
+	}
+}
+
+// Inputs 7724, 400 times, each with the seed 7724 + number: opcode 0..4 (State:Petrification, State:Imprisonment twice, Maze, Cure:Imprisonment), who it is 0..4 (0 a member, 1 a member whose party is dead, 2 and 3 a familiar, else a stranger), is_variable 0..3,
+// a fight 0..1, a cutscene 0..3 (0 is), the eye of stone 0..3 (0 has it), the allegiance of a stranger 0..1 (neutral, enemy), an action that waits 0..1, what the cure meets 0..3 (a prison and a maze in the list, by its bits), WaitingTime. The maze has the
+// second parameter 1 (D1166). Before each case the block of familiars is set and the owner of the familiar is 3.
+// "number added result OpcodeFacts BodyMore; party, block of familiars, owner, whether he is in the area and among those outside of the party", then the triggers and the morale of the member and the enemy, and the same in refreshes after laterTicks, until he is out of
+// the area. Once a prison has worked, only its first line has the triggers and the morale, also his own (D1063).
+static void PrisonOpcodes(VectorFile& file, const std::string& game)
+{
+	const OpcodePeople people = LaterWorld(game);
+	Map* map = people.who->GetCurrentArea();
+	Game* const play = core->GetGame();
+	const char* const names[] = { "State:Petrification", "State:Imprisonment", "State:Imprisonment", "Maze", "Cure:Imprisonment" };
+	Section s(file, "stone, prison and maze in " + game);
+	Inputs in { 7724 };
+	for (int n = 0; n < 400; ++n) {
+		const int which = in.pick(0, 4);
+		const int role = in.pick(0, 4);
+		const int isVariable = in.pick(0, 3);
+		const bool isFight = in.pick(0, 1) != 0;
+		const bool isCutscene = in.pick(0, 3) == 0;
+		const bool hasEye = in.pick(0, 3) == 0;
+		const int allegiance = in.pick(0, 1) ? EA_ENEMY : EA_NEUTRAL;
+		const bool isBusy = in.pick(0, 1) != 0;
+		const int held = in.pick(0, 3);
+		const WaitingTime time(in);
+		const bool isFamiliar = role == 2 || role == 3;
+		Put(people.who, { { IE_STATE_ID, role == 1 ? STATE_DEAD : 0 }, { IE_MORALE, 10 } });
+		Put(people.other, { { IE_MORALE, 10 } });
+		Actor* who = NewTarget(map, 7724 + n, { { IE_MORALE, 10 }, { IE_EXTSTATE_ID, hasEye ? EXTSTATE_EYE_STONE : 0 } }, role < 2);
+		if (role > 1) Put(who, { { IE_EA, isFamiliar ? EA_FAMILIAR : allegiance } });
+		if (isFamiliar) play->AddNPC(who);
+		play->familiarBlock = true;
+		play->FamiliarOwner = 3;
+		play->CombatCounter = isFight ? 150 : 0;
+		for (Actor* one : { people.who, people.other, who }) (one->*Get(TriggersOf())).clear();
+		Events();
+		const SavedPerson before(who);
+		if (hasEye && OpcodeNumber("EyeOfStone") >= 0) InList(who, OpcodeNumber("EyeOfStone"), 0, 0);
+		if (which == 4 && held & 1) InList(who, OpcodeNumber("State:Imprisonment"), 0, 0, 1);
+		if (which == 4 && held & 2) InList(who, OpcodeNumber("Maze"), 0, 1);
+		if (isBusy) who->AddActionInFront(MakeOrder(63, 0, Point(), false));
+		if (isCutscene) core->GetGameControl()->SetScreenFlags(ScreenFlags::Cutscene, BitOp::OR);
+		bool isTold = false;
+		const auto facts = [&] {
+			const auto prison = who->fxqueue.HasOpcode(OpcodeNumber("State:Imprisonment"));
+			std::string text = OpcodeFacts(before) + BodyMore(who);
+			if (isTold) text = WithoutWord(text, fmt::format(" {}=", int(IE_MORALE)));
+			text += fmt::format("; party {} {} {} {} {}", PartyText(), int(play->familiarBlock), play->FamiliarOwner, int(who->GetCurrentArea() != nullptr), int(play->InStore(who) >= 0));
+			if (!isTold) text += fmt::format("; {} {} {} {} {}", Triggers(who), Triggers(people.who), StatOf(people.who, IE_MORALE), Triggers(people.other), StatOf(people.other, IE_MORALE));
+			if (prison && !prison->FirstApply) isTold = true;
+			return text;
+		};
+		auto fx = OpcodeEffect(OpcodeNumber(names[which]), 0, which == 3 ? 1 : 0, time.timing, time.duration);
+		fx->IsVariable = isVariable;
+		const std::string result = AddedBy(people.other, who, std::move(fx));
+		s.Line("{} added {} {}", n, result, facts());
+		for (const int ticks : laterTicks) {
+			if (!who->GetCurrentArea()) break;
+			play->GameTime = EFFECT_TIME + ticks;
+			who->RefreshEffects();
+			s.Line("{} {} {}", n, ticks, facts());
+		}
+		core->GetGameControl()->SetScreenFlags(ScreenFlags::Cutscene, BitOp::NAND);
+		if (isFamiliar && play->InStore(who) >= 0) play->DelNPC(play->InStore(who));
+		if (who->GetCurrentArea()) Gone(map, who);
+		Events();
+	}
+	play->CombatCounter = 0;
+}
+
+// Inputs 7725, 400 times, each with the seed 7725 + number: opcode 0..5 (0 ApplyEffectItemType with ECAST, else ApplyEffect), a file 0..5 of "effects" (the last one is missing), a table of IDS 0..2 (general, race, class), whether it fits 0..3 (0 does not, 1 fits, else
+// any), the third to fifth parameter 0..1, is_variable 0..2 (only 1 is), a target 0..3 (0 has none; never for ApplyEffectItemType), a type of thing 0..3 (ring, sword, armor, wand), things 0..3 of "gears", caster 0..2 (the member, an enemy, nobody),
+// WaitingTime. He has so many hit points that no damage reaches his morale (D910), and EBAID has 9 instead of 1 and 3 instead of 4 (D1055). "-" for an opcode that the game does not have. The lines of StepsAt with laterTicks: OpcodeFacts and, for what makes things, ThingsMore and the hash of the known map.
+static void AppliedOpcodes(VectorFile& file, const std::string& game)
+{
+	const OpcodePeople people = LaterWorld(game, false, BodyFiles());
+	Map* map = people.who->GetCurrentArea();
+	Scriptable* const casters[] = { people.who, people.other, nullptr };
+	const std::vector<const char*> effects { "EBSTR", "EBAID", "EBDAM", "EBITEM", "EBAREA", "NOFILE" };
+	const std::vector<std::pair<const char*, const char*>> gears { { "-", "-" }, { "w0:wsword r0:wring", "w0" }, { "b0:wring b1:wsword b2:wwand", "-" }, { "a:warmor w0:wdagger w1:wsword", "w0" } };
+	const int types[] = { 10, 20, 2, 35 };
+	Section s(file, "effects that apply a file in " + game);
+	Inputs in { 7725 };
+	for (int n = 0; n < 400; ++n) {
+		const bool isByThing = in.pick(0, 5) == 0;
+		const int effect = in.pick(0, 5);
+		const int table = in.pick(3, 5);
+		const int fits = in.pick(0, 3);
+		const int third = in.pick(0, 1);
+		const int fourth = in.pick(0, 1);
+		const int fifth = in.pick(0, 1);
+		const bool isVariable = in.pick(0, 2) == 1;
+		const bool hasTarget = in.pick(0, 3) != 0 || isByThing;
+		const int type = types[in.pick(0, 3)];
+		const auto& gear = gears[in.pick(0, 3)];
+		Scriptable* caster = casters[in.pick(0, 2)];
+		WaitingTime time(in);
+		if (!isByThing && effect == 1) {
+			if (time.timing == FX_DURATION_INSTANT_PERMANENT) time.timing = FX_DURATION_INSTANT_PERMANENT_AFTER_BONUSES;
+			if (time.timing == FX_DURATION_DELAY_PERMANENT) time.timing = FX_DURATION_DELAY_LIMITED;
+		}
+		Actor* who = NewTarget(map, 7725 + n, { { IE_MAXHITPOINTS, 1000 }, { IE_HITPOINTS, 900 }, { IE_GENERAL, 1 }, { IE_RACE, 1 }, { IE_LEVEL, 2 }, { IE_EA, EA_ENEMY } });
+		if (isByThing) WearForReal(who, gear.first, gear.second);
+		who->RefreshEffects();
+		map->FillExplored(false);
+		Events();
+		Seed(7725 + n);
+		const SavedPerson before(who);
+		const int opcode = OpcodeNumber(isByThing ? "ApplyEffectItemType" : "ApplyEffect");
+		std::string result = "-";
+		if (opcode >= 0) {
+			auto fx = OpcodeEffect(opcode, isByThing ? 5 : fits == 0 ? 99 : fits == 1 ? (table == 5 ? 2 : 1) : 0, isByThing ? type : table, time.timing, time.duration);
+			fx->Resource = ResRef(isByThing ? "ECAST" : effects[effect]);
+			fx->Parameter3 = third;
+			fx->Parameter4 = fourth;
+			fx->Parameter5 = fifth;
+			fx->IsVariable = isVariable;
+			EffectQueue queue;
+			queue.SetOwner(caster);
+			result = ResultName(queue.AddEffect(std::move(fx), caster, hasTarget ? who : nullptr, who->Pos));
+		}
+		StepsAt(s, n, result, who, laterTicks, [&] {
+			const std::string more = isByThing || effect < 3 ? "" : ThingsMore(who) + fmt::format(" map {:016x}", BitsHash(map->ExploredBitmap));
+			return OpcodeFacts(before) + more;
+		});
+		Gone(map, who);
+	}
+}
+
+// Inputs 7726, 400 times, each with the seed 7726 + number: opcode 0..5 (0 to 2 ReplaceCreature, 3 RemoveCreature, else ForceVisible), kind of the replacement 0..3, its creature 0..3 (0 has no file, 1 PROTAGON, else RABBIT; no file in IWD2, as these files have fewer slots than it needs and C++ ends), one who has just died 0..3 (0 is), a name
+// of a dead one that counts 0..1, a corpse that stays 0..1, a member 0..3 (0 is, and not just dead), caster 0..3 (the member, an enemy, a door, nobody), the allegiance 0..1 (enemy, neutral), a name to remove 0..3 (none twice, BODYGUAR, NOBODY), a target of
+// the removal 0..1, kinds 0..2 of an invisibility in the list 0..3 (from 3 on none), the state in the base 0..1, a puppet 0..3 (0 has none, else IE_PUPPETTYPE 1 or 2), WaitingTime. The bodyguard, who is the puppet, is new in each case, has the
+// marker in his list, is dead, so that the refresh does not ask for him (CheckPuppet, stage 4), and nobody refreshes him. A stranger is worth 100 points.
+// "number added result OpcodeFacts HarmMore BodyMore; bodyguard and his list; party, experience of the member", the variables of the game and the newcomers, and the same in refreshes after laterTicks, until he leaves.
+static void ReplaceOpcodes(VectorFile& file, const std::string& game)
+{
+	const OpcodePeople people = LaterWorld(game);
+	StayInList({ "PuppetMarker" });
+	Map* map = people.who->GetCurrentArea();
+	Game* const play = core->GetGame();
+	const auto variables = play->locals;
+	Scriptable* const casters[] = { people.who, people.other, map->TMap->GetDoor(size_t(0)), nullptr };
+	const char* const names[] = { "ReplaceCreature", "ReplaceCreature", "ReplaceCreature", "RemoveCreature", "ForceVisible", "ForceVisible" };
+	const int marker = OpcodeNumber("PuppetMarker");
+	Section s(file, "opcodes that replace and remove in " + game);
+	Inputs in { 7726 };
+	for (int n = 0; n < 400; ++n) {
+		const int which = in.pick(0, 5);
+		const int kind = in.pick(0, 3);
+		const int creature = in.pick(0, 3);
+		const bool isNamed = in.pick(0, 1) != 0;
+		const bool keepsCorpse = in.pick(0, 1) != 0;
+		const bool hasDied = in.pick(0, 3) == 0;
+		const bool joins = in.pick(0, 3) == 0 && !hasDied;
+		Scriptable* caster = casters[in.pick(0, 3)];
+		const int allegiance = in.pick(0, 1) ? EA_NEUTRAL : EA_ENEMY;
+		const int name = in.pick(0, 3);
+		const bool hasTarget = in.pick(0, 1) != 0 || which != 3;
+		const int invisibility = in.pick(0, 3);
+		const bool isInvisible = in.pick(0, 1) != 0;
+		const int puppet = in.pick(0, 3);
+		const WaitingTime time(in);
+		play->locals = variables;
+		Put(people.who, { { IE_XP, 1000 } });
+		Actor* guard = AddCreature(map, "protagon", Point(500, 900));
+		guard->SetScriptName(ieVariable("Bodyguard"));
+		Put(guard, { { IE_STATE_ID, STATE_DEAD } });
+		if (marker >= 0) InList(guard, marker, 0, 1);
+		Actor* who = NewTarget(map, 7726 + n, { { IE_XPVALUE, 100 }, { IE_MC_FLAGS, keepsCorpse ? MC_KEEP_CORPSE : 0 }, { IE_STATE_ID, which > 3 && isInvisible ? STATE_INVISIBLE : 0 } }, joins);
+		if (!joins) Put(who, { { IE_EA, allegiance } });
+		who->SetScriptName(ieVariable(isNamed ? "Victim" : ""));
+		who->KillVar = ieVariable("KILLED");
+		if (hasDied) who->SetInternalFlag(IF_REALLYDIED, BitOp::OR);
+		if (which > 3 && puppet) Put(who, { { IE_PUPPETTYPE, puppet > 1 ? 2 : 1 }, { IE_PUPPETID, guard->GetGlobalID() } });
+		const SavedPerson before(who);
+		if (which > 3 && invisibility < 3) InList(who, OpcodeNumber("State:Invisible"), 0, invisibility);
+		const size_t count = map->GetAllActors().size();
+		auto fx = OpcodeEffect(OpcodeNumber(names[which]), 0, which < 3 ? kind : 0, time.timing, time.duration);
+		if (which < 3) fx->Resource = ResRef(creature == 0 || game == "iwd2" ? "NOFILE" : creature == 1 ? "PROTAGON" : "RABBIT");
+		if (which == 3 && name > 1) fx->Resource = ResRef(name == 2 ? "BODYGUAR" : "NOBODY");
+		const auto facts = [&] {
+			return OpcodeFacts(before) + HarmMore(who) + BodyMore(who) + fmt::format("; guard{} {}; party {} {}; {}{}", guard->GetInternalFlag() & IF_CLEANUP ? " leaves" : "", OpcodeEffects(guard->fxqueue), PartyText(), StatOf(people.who, IE_XP), Variables(play->locals),
+												   NewcomersText(map, count));
+		};
+		EffectQueue queue;
+		queue.SetOwner(caster);
+		const std::string result = ResultName(queue.AddEffect(std::move(fx), caster, hasTarget ? who : nullptr, who->Pos));
+		s.Line("{} added {} {}", n, result, facts());
+		for (const int ticks : laterTicks) {
+			if (who->GetInternalFlag() & IF_CLEANUP) break;
+			play->GameTime = EFFECT_TIME + ticks;
+			who->RefreshEffects();
+			s.Line("{} {} {}", n, ticks, facts());
+		}
+		while (map->GetAllActors().size() > count) map->RemoveActor(map->GetAllActors().back());
+		Gone(map, who);
+		Gone(map, guard);
+	}
+}
+
 static void OpcodeVectors(VectorFile& file)
 {
 	for (const char* game : { "bg2", "iwd2" }) Guarded(file, fmt::format("opcodes: delayed stuns in {}", game), [&] { DelayedStuns(file, game); });
@@ -2502,6 +2927,14 @@ static void OpcodeVectors(VectorFile& file)
 		{ "images", { "bg2", "how", "pst" }, ImageOpcodes },
 		{ "schools", { "bg2", "iwd2" }, SchoolOpcodes },
 		{ "reveals", { "bg2", "pst" }, RevealOpcodes },
+	});
+	run({
+		{ "carried", { "bg2", "how", "iwd2" }, CarriedOpcodes },
+		{ "polymorphs", { "bg2", "iwd2" }, PolymorphOpcodes },
+		{ "words", { "bg2", "bg2ee", "how", "iwd2" }, WordOpcodes },
+		{ "prisons", { "bg2", "iwd2" }, PrisonOpcodes },
+		{ "applied", { "bg1", "bg2", "bg2ee" }, AppliedOpcodes },
+		{ "replaced", { "bg2", "iwd2" }, ReplaceOpcodes },
 	});
 }
 
@@ -3310,6 +3743,177 @@ static void KnownOpcodes(VectorFile& file)
 				who->RefreshEffects();
 				s.Line("{} {}{}", name, ticks, PicturesMore(who));
 			}
+			Gone(map, who);
+		}
+	});
+	// An Item:CreateInventory with the names WQUEST, none and WDART for a second, 20 times with the seed 7727 + number: "number ticks draws number = things" when it is added and in refreshes after 14, 15 and 16 ticks
+	const std::string names = "one of two names (D1052)";
+	Guarded(file, "opcodes: " + names, [&] {
+		const OpcodePeople people = LaterWorld("bg2");
+		Map* map = people.who->GetCurrentArea();
+		Section s(file, names, Section::ALL);
+		for (int n = 0; n < 20; ++n) {
+			Actor* who = NewTarget(map, 7727 + n, {});
+			Wear(who, "b0:wring b1:wpotion*2");
+			Seed(7727 + n);
+			const auto line = [&](const std::string& step) {
+				const int draws = Draws();
+				s.Line("{} {} draws {} = {}", n, step, draws, InventoryLine(who->inventory));
+			};
+			auto fx = OpcodeEffect(OpcodeNumber("Item:CreateInventory"), 1, 0, FX_DURATION_INSTANT_LIMITED, 1);
+			fx->Resource = ResRef("WQUEST");
+			fx->Resource3 = ResRef("WDART");
+			AddedBy(people.other, who, std::move(fx));
+			line("added");
+			for (const int ticks : { 14, 15, 16 }) {
+				core->GetGame()->GameTime = EFFECT_TIME + ticks;
+				who->RefreshEffects();
+				line(std::to_string(ticks));
+			}
+			Gone(map, who);
+		}
+	});
+	// Of a member, for good after a second: what is cursed (two worn things and one in the backpack), and a sword in use with another one in the backpack: "case ticks = things", events, when it is added and in refreshes after 14, 15 and 16 ticks
+	const std::string losses = "a removal with a delay that takes two worn things (D1059)";
+	Guarded(file, "opcodes: " + losses, [&] {
+		const OpcodePeople people = LaterWorld("bg2");
+		Map* map = people.who->GetCurrentArea();
+		Section s(file, losses, Section::ALL);
+		for (const bool isByName : { false, true }) {
+			Actor* who = NewTarget(map, 1, {}, true);
+			if (isByName) WearForReal(who, "w0:wsword b0:wsword b1:wquest", "w0"); else WearForReal(who, "r0:wring^1000 h:whelm^1000 b0:wdagger^1000 b1:wquest", "-");
+			Events();
+			const auto line = [&](const std::string& step) {
+				std::string things;
+				for (int slot = 0; slot < who->inventory.GetSlotCount(); ++slot) {
+					const CREItem* item = who->inventory.GetSlotItem(slot);
+					if (item && slot != Inventory::GetFistSlot()) things += fmt::format(" {}={}", slot, Text(item->ItemResRef));
+				}
+				s.Line("{} {} ={}{}", isByName ? "name" : "flags", step, things, Events());
+			};
+			auto fx = OpcodeEffect(OpcodeNumber("Item:RemoveInventory"), isByName ? 0u : ieDword(IE_INV_ITEM_CURSED), isByName ? 0 : 1, FX_DURATION_DELAY_PERMANENT, 1);
+			if (isByName) fx->Resource = ResRef("WSWORD");
+			AddedBy(people.other, who, std::move(fx));
+			line("added");
+			for (const int ticks : { 14, 15, 16 }) {
+				core->GetGame()->GameTime = EFFECT_TIME + ticks;
+				who->RefreshEffects();
+				line(std::to_string(ticks));
+			}
+			Gone(map, who);
+		}
+	});
+	// Into a RABBIT after a second, for a second (timing 3) or for good (4), alone (0) or with a RIDDLER for good (1): "timing older ticks = polymorphed, strength; polymorphs that are live" when it is added and in refreshes after 14, 15, 16 and 31 ticks
+	const std::string polymorph = "a polymorph with a delay (D1060)";
+	Guarded(file, "opcodes: " + polymorph, [&] {
+		const OpcodePeople people = LaterWorld("bg2");
+		Map* map = people.who->GetCurrentArea();
+		Section s(file, polymorph, Section::ALL);
+		for (const int timing : { FX_DURATION_DELAY_LIMITED, FX_DURATION_DELAY_PERMANENT }) {
+			for (const bool hasOlder : { false, true }) {
+				Actor* who = NewTarget(map, 1, { { IE_STR, 16 } });
+				const auto add = [&](const char* name, int when, ieDword duration) {
+					auto fx = OpcodeEffect(OpcodeNumber("Polymorph"), 0, 0, when, duration);
+					fx->Resource = ResRef(name);
+					AddedBy(people.other, who, std::move(fx));
+				};
+				const auto line = [&](const std::string& step) {
+					std::string live;
+					auto iter = who->fxqueue.GetFirstEffect();
+					while (const Effect* fx = who->fxqueue.GetNextEffect(iter)) {
+						if (fx->TimingMode != FX_DURATION_JUST_EXPIRED) live += " " + Text(fx->Resource);
+					}
+					s.Line("{} {} {} = {} {};{}", timing, int(hasOlder), step, StatOf(who, IE_POLYMORPHED), StatOf(who, IE_STR), live.empty() ? " -" : live);
+				};
+				if (hasOlder) add("RIDDLER", FX_DURATION_INSTANT_PERMANENT_AFTER_BONUSES, 0);
+				add("RABBIT", timing, 1);
+				line("added");
+				for (const int ticks : { 14, 15, 16, 31 }) {
+					core->GetGame()->GameTime = EFFECT_TIME + ticks;
+					who->RefreshEffects();
+					line(std::to_string(ticks));
+				}
+				Gone(map, who);
+			}
+		}
+	});
+	// A prison for good on somebody of the allegiance of the party, near a member (ally) and an enemy, whose morale is 10: "ticks = triggers and morale of the ally; of the enemy" when it is added and in refreshes after 0, 3, 7 and 60 ticks
+	const std::string prison = "a prison tells of a death again and again (D1063)";
+	Guarded(file, "opcodes: " + prison, [&] {
+		const OpcodePeople people = LaterWorld("bg2");
+		Map* map = people.who->GetCurrentArea();
+		Section s(file, prison, Section::ALL);
+		Actor* who = NewTarget(map, 1, { { IE_EA, EA_PC } });
+		for (Actor* one : { people.who, people.other }) {
+			Put(one, { { IE_MORALE, 10 } });
+			(one->*Get(TriggersOf())).clear();
+		}
+		const auto line = [&](const std::string& step) { s.Line("{} = {} {}; {} {}", step, Triggers(people.who), StatOf(people.who, IE_MORALE), Triggers(people.other), StatOf(people.other, IE_MORALE)); };
+		AddedBy(people.other, who, OpcodeEffect(OpcodeNumber("State:Imprisonment"), 0, 0, FX_DURATION_INSTANT_PERMANENT_AFTER_BONUSES, 0));
+		line("added");
+		for (const int ticks : { 0, 3, 7, 60 }) {
+			core->GetGame()->GameTime = EFFECT_TIME + ticks;
+			who->RefreshEffects();
+			line(std::to_string(ticks));
+		}
+		Gone(map, who);
+	});
+	// A PowerWordStun of IWD2 without a limit, whose second parameter is the stat 1 or 2 and has 0 or 6 sides, each with the seed 7728 + number: "stat sides step draws number = stunned 0..1, awake 0..1; list" when it is added and in refreshes after 0 and 3 ticks
+	const std::string stun = "a stun by another stat (D1162)";
+	Guarded(file, "opcodes: " + stun, [&] {
+		const OpcodePeople people = LaterWorld("iwd2");
+		Map* map = people.who->GetCurrentArea();
+		Section s(file, stun, Section::ALL);
+		int n = 0;
+		for (const int stat : { 1, 2 }) {
+			for (const int sides : { 0, 6 }) {
+				Actor* who = NewTarget(map, 7728 + n++, {});
+				const auto line = [&](const std::string& step) {
+					const int draws = Draws();
+					s.Line("{} {} {} draws {} = {} {}; {}", stat, sides, step, draws, int((who->Modified[IE_STATE_ID] & STATE_STUNNED) != 0), int(who->HasSpellState(SS_AWAKE)), OpcodeEffects(who->fxqueue));
+				};
+				AddedBy(people.other, who, OpcodeEffect(OpcodeNumber("PowerWordStun"), 0, ieDword(sides << 16 | stat), FX_DURATION_INSTANT_PERMANENT, 0));
+				line("added");
+				for (const int ticks : { 0, 3 }) {
+					core->GetGame()->GameTime = EFFECT_TIME + ticks;
+					who->RefreshEffects();
+					line(std::to_string(ticks));
+				}
+				Gone(map, who);
+			}
+		}
+	});
+	// A maze without the second parameter for an intelligence of 3 to 18, each with the seed 7729 + intelligence, with a table of 5d4 to 1d4 (gemrb/tests/resources/effects/maze): "intelligence draws number = ticks until the end"
+	const std::string maze = "the dice of a maze (D1166)";
+	Guarded(file, "opcodes: " + maze, [&] {
+		const OpcodePeople people = LaterWorld("bg2", false, { { "intmod.2da", ReadAll(RepoPath("gemrb/tests/resources/effects/maze/intmod.2da")) } });
+		Map* map = people.who->GetCurrentArea();
+		Section s(file, maze, Section::ALL);
+		for (int intelligence = 3; intelligence < 19; ++intelligence) {
+			Actor* who = NewTarget(map, 7729 + intelligence, { { IE_INT, intelligence } });
+			AddedBy(people.other, who, OpcodeEffect(OpcodeNumber("Maze"), 0, 0, FX_DURATION_INSTANT_LIMITED, 1));
+			const int draws = Draws();
+			s.Line("{} draws {} = {}", intelligence, draws, who->fxqueue.HasOpcode(OpcodeNumber("Maze"))->Duration - EFFECT_TIME);
+			Gone(map, who);
+		}
+	});
+	// An ApplyEffectItemType with ECAST for rings (type 10) on somebody who has worn one and has put it into the backpack: "result, effects of the spell that are there"
+	const std::string type = "a type of thing that was worn once (D1170)";
+	Guarded(file, "opcodes: " + type, [&] {
+		const OpcodePeople people = LaterWorld("bg2", false, BodyFiles());
+		Map* map = people.who->GetCurrentArea();
+		Section s(file, type, Section::ALL);
+		for (int step = 0; step < 3; ++step) {
+			Actor* who = NewTarget(map, 1, {});
+			if (step) WearForReal(who, "r0:wring", "-"); else WearForReal(who, "b0:wring", "-");
+			if (step == 2) {
+				CREItem* ring = who->inventory.RemoveItem(SlotOf("r0"));
+				who->inventory.SetSlotItem(ring, SlotOf("b0"));
+			}
+			auto fx = OpcodeEffect(OpcodeNumber("ApplyEffectItemType"), 5, 10, FX_DURATION_INSTANT_PERMANENT_AFTER_BONUSES, 0);
+			fx->Resource = ResRef("ECAST");
+			const std::string result = AddedBy(people.other, who, std::move(fx));
+			s.Line("{} = {} {}", step == 0 ? "never" : step == 1 ? "now" : "before", result, StatOf(who, IE_FATIGUE));
 			Gone(map, who);
 		}
 	});

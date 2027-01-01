@@ -3,9 +3,9 @@
 #
 # SPDX-License-Identifier: GPL-2.0-or-later
 
-"""Writes the files next to this script: spells, items and effects for BG2, with few opcodes.
+"""Writes the files next to this script: spells, items and effects for BG2, with few opcodes, and the effects in bodies.
 
-blood/e2e/WorldVectorsEffects.h and blood/world/effect_services_tests.blood use them.
+blood/e2e/WorldVectorsEffects.h and blood/world/effect_services_tests.blood use them. Those in bodies are for ApplyEffect, in blood/e2e/WorldVectorsOpcodes.h and blood/world/opcode_bodies_tests.blood.
 """
 
 import struct
@@ -14,6 +14,7 @@ from pathlib import Path
 HERE = Path(__file__).parent
 
 CHARISMA, CONSTITUTION, FATIGUE, MARK = 6, 10, 93, 100
+DAMAGE, STRENGTH, CREATE_MAGIC, REVEAL_AREA, CREATE_INVENTORY, AID = 12, 44, 111, 117, 122, 129
 # kinds of targets
 SELF, PRESET, PARTY = 1, 2, 3
 # timings
@@ -23,9 +24,9 @@ RESISTED, ALWAYS = 1, 3
 LEVEL = 3
 
 
-def effect(opcode, amount, target=PRESET, timing=LIMITED, duration=3, kind=0, chance=(100, 0), resistance=ALWAYS, save=0, levels=(0, 0), power=LEVEL):
+def effect(opcode, amount, target=PRESET, timing=LIMITED, duration=3, kind=0, chance=(100, 0), resistance=ALWAYS, save=0, levels=(0, 0), power=LEVEL, resource=b""):
     """The 48 bytes of version 1. kind: the second parameter. levels: from and to, in the place of the dice."""
-    return struct.pack("<HBBiIBBIBB8xIIIIHH", opcode, target, power, amount, kind, timing, resistance, duration, *chance, levels[1], levels[0], save, 0, 0, 0)
+    return struct.pack("<HBBiIBBIBB8sIIIIHH", opcode, target, power, amount, kind, timing, resistance, duration, *chance, resource, levels[1], levels[0], save, 0, 0, 0)
 
 
 def spell(name, abilities, own=(), flags=0, times=(0, 0)):
@@ -98,6 +99,17 @@ def main():
         + b"SPWI102\0" + struct.pack("<IIIIHHIIIII", 0, 0, 2, 1, 0, 1, 3, 0, 4, 6, RESISTED) + struct.pack("<4I", 11, 12, 13, 14)
         + b"SPWI103\0" + b"SPWI104\0" + struct.pack("<4iI", 21, 22, 23, 24, 2) + b"SPWI101\0" + struct.pack("<IIi32xIII60x", 0x400, 15, 3, 7, 1, 6)
     )
+
+    # the effects that ApplyEffect applies: their own timing does not count, the first two can fail, the strength can be resisted and saved against
+    for name, data in {
+        "ebstr": effect(STRENGTH, 3, chance=(59, 0), resistance=RESISTED, save=1),
+        "ebaid": effect(AID, 2, chance=(100, 30)),
+        "ebdam": effect(DAMAGE, 4, kind=2 << 16, levels=(3, 2)),
+        "ebitem": effect(CREATE_INVENTORY, 1, resource=b"WPOTION"),
+        "ebarea": effect(REVEAL_AREA, 1),
+        "ebmagic": effect(CREATE_MAGIC, 0, resource=b"WSWORD"),
+    }.items():
+        (HERE / "bodies" / f"{name}.eff").write_bytes(data)
 
 
 if __name__ == "__main__":

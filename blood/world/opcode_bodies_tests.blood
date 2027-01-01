@@ -1,0 +1,872 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace gemrb.world
+
+// The opcodes that take, make or put on a thing, apply another effect or remove their own target, with the inputs and lines of stage 3, slice 3 in blood/e2e/WorldVectorsOpcodes.h.
+// The common line form is in opcode_stats_tests.blood.
+
+/// The effects that ApplyEffect applies, and a table with the dice of a maze.
+const BODY_FILES: str = "gemrb/tests/resources/effects/bodies"
+const MAZE_FILES: str = "gemrb/tests/resources/effects/maze"
+
+/// The files of BodyFiles behind those of `state_files`. ECAST is in `SERVICE_FILES`.
+priv fn body_files(game: str) -> gemrb.res.Manager needs { std.Log, std.sys.Fs } fails { std.sys.IoError } {
+    game_files(game, if game == "bg2ee" { "gemrb/tests/resources/effects/ee" } else { "gemrb/tests/resources/state/orders" }, BODY_FILES, SERVICE_FILES)?
+}
+
+/// WearForReal
+priv fn wear_for_real(mut world: World, id: ActorId, things: str, used: str) needs { std.Log, gemrb.res.Resources, Effects, GuiRules } fails { NotFound } {
+    wear_and_hold(mut world, id, things, used)?
+    for i in 0..world.rules.slots.len() {
+        let effects = world.rules.slots[i].effects
+        if (effects == WORN_SLOT || effects == LEFT_SLOT || effects == HEAD_SLOT) && world.carried(id, i).is_some() { let _ = world.equip_item(id, i) }
+    }
+}
+
+/// BodyMore
+priv fn body_facts(world: World, id: ActorId) -> str fails { NotFound } {
+    let a = world.actor(id).get()?
+    "; slot ${a.inventory.equipped} stance ${a.motion.stance}${leaving_text(a)}"
+}
+
+/// PartyText
+priv fn members_text(world: World) -> str { list_or_dash([id_text(id.id) for id in world.game.party], ",") }
+
+/// gears, places, codes, names and taken of CarriedOpcodes
+const CARRIED_GEAR: [(str, str); 9] = [
+    ("-", "-"), ("w0:wsword^1000", "w0"), ("r0:wring b0:wring i0:wpotion*2", "-"), ("a:warmor b0:warmor^1000 b1:wdagger^1000", "-"),
+    ("b0:wsword b1:warrow*5 b2:wpotion*3 i0:wpotion*2", "-"), ("w0:wsword^1000 r0:wring^1000 h:whelm b0:wring", "w0"), ("w0:wbow w1:wsword q0:warrow*5 b0:warrow*3", "w0"),
+    ("w0:wdagger w1:wsword b0:wsword s0:wshield", "w1"), ("m0:wdagger w0:wsword a:warmor h:whelm^1000", "m0"),
+]
+const EQUIP_PLACES: [str; 10] = ["w0", "w1", "s0", "q0", "h", "a", "r0", "i0", "b0", "m0"]
+const EQUIP_CODES: [u32; 4] = [65536, 65537, 65535, 1000]
+const MADE_NAMES: [str; 7] = ["wring", "wpotion", "wquest", "warrow", "wdagger", "wring", "wpotion"]
+const TAKEN_NAMES: [str; 6] = ["wsword", "warrow", "wpotion", "wring", "wdagger", "warmor"]
+const CARRIED_OPCODES: [str; 4] = ["Item:Equip", "Item:CreateInventory", "Item:RemoveInventory", "Item:CreateInSlot"]
+
+priv fn opcode_carried(game: str) needs {
+    Notes, Effects, Scripts, GuiRules, Creatures, std.Log, gemrb.res.Resources, std.sys.Fs, std.test.Asserts
+} fails { AreaError, NotFound, std.Malformed, std.sys.IoError } {
+    let (world, first_member, other, _) = later_world()?
+    // the vectors have the buttons without SetDefaultActions, as in damage_lines of damage_tests.blood
+    if game == "iwd2" { for i in 0u8..3 { world.rules.default_buttons[8 + i.to_u64()] = 80 + i } }
+    let v = gemrb.testkit.Vectors.new()
+    let inputs = gemrb.testkit.Inputs.new(7721)
+    for n in 0u64..400 {
+        let which = inputs.pick(0, 3).to_u64()
+        let worn = inputs.pick(0, 8).to_u64()
+        let place = inputs.pick(0, 13).to_u64()
+        let header = inputs.pick(0, 1).to_u32()
+        let count = inputs.pick(1, 3)
+        let first = inputs.pick(0, 4).to_u64()
+        let charges = [inputs.pick(0, 3).to_u32(), inputs.pick(0, 3).to_u32(), inputs.pick(0, 3).to_u32()]
+        let row = inputs.pick(0, world.rules.slots.len().to_i32()).to_u64()
+        let made = inputs.pick(0, 3)
+        let goes = inputs.pick(0, 8).to_u64()
+        let joins = inputs.pick(0, 1) != 0
+        let is_familiar = inputs.pick(0, 3) == 0 && !joins
+        let is_full = inputs.pick(0, 3) == 0
+        let (timing, duration) = waiting_time(mut inputs)
+        if which == 0 && timing != 1 && timing != PERMANENT_AFTER_BONUSES { timing = 0 }
+        if which == 3 && made == 0 {
+            if timing == 0 || timing == 10 { timing = 1 }
+            if timing == 3 { timing = AFTER_DELAY }
+        }
+        if which != 0 && timing != 1 && timing != 2 && timing != PERMANENT_AFTER_BONUSES { worn = std.num.min(worn, 4) }
+        if which == 3 && worn == 6 { worn = 0 }
+        if row < world.rules.slots.len() && world.rules.slots[row].slot.to_u64() == world.rules.first_slot(FIST_SLOT).to_u64() { row += 1 }
+        let allegiance = if is_familiar { gemrb.ie.EA_FAMILIAR } else if joins { gemrb.ie.EA_PC } else { gemrb.ie.EA_NEUTRAL }
+        let who = new_target(mut world, [(gemrb.ie.IE_EA, allegiance)], joins)?
+        if !joins { make_quick_weapons(mut world, who, [NO_QUICK_SLOT, 0, 0, 0, 0, 0, 0, 0], [NO_QUICK_SLOT, 0, 0, 0, 0, 0, 0, 0]) }
+        wear(mut world, first_member, "-")?
+        let (gear, held) = CARRIED_GEAR[worn]
+        // the others change the armor class by an opcode of IWD2 that comes later
+        let things = if game == "iwd2" { gear.replace("wsword", "wdagger").replace("wring", "warmor").replace("whelm", "warmor").replace("s0:wshield", "b1:wdagger") } else { gear.clone() }
+        if which == 0 { wear_and_hold(mut world, who, things, held)? } else { wear_for_real(mut world, who, things, held)? }
+        if is_full { fill_places(mut world, if is_familiar { first_member } else { who }, true)? }
+        world.refresh_effects(who)
+        let _ = fight_events_text(mut world)
+        world.rng = gemrb.rng.Rng.new(7721 + n)
+        let rng = world.rng.clone()
+        let before = saved_person(world, who)?
+        let fx = opcode_effect(world.rules.opcode(CARRIED_OPCODES[which]).get()?, 0, 0, timing, duration)
+        match which {
+            0 => {
+                fx.effect.parameter1 = header
+                fx.effect.parameter2 = if place < EQUIP_PLACES.len() { slot_at(world, EQUIP_PLACES[place])?.to_u32() } else { EQUIP_CODES[place - EQUIP_PLACES.len()] }
+            }
+            2 => {
+                if goes < 6 { fx.effect.resource = resource(TAKEN_NAMES[goes]) }
+                if goes == 6 || goes == 7 {
+                    fx.effect.parameter1 = CURSED_ITEM
+                    fx.effect.parameter2 = 1
+                }
+            }
+            _ => {
+                fx.effect.parameter1 = charges[0]
+                fx.effect.parameter3 = charges[1]
+                fx.effect.parameter4 = charges[2]
+                if which == 1 {
+                    fx.effect.resource = resource(MADE_NAMES[first])
+                    if count > 1 { fx.effect.resource2 = resource(MADE_NAMES[first + 1]) }
+                    if count > 2 { fx.effect.resource3 = resource(MADE_NAMES[first + 2]) }
+                } else {
+                    fx.effect.parameter2 = row.to_u32()
+                    if made != 0 { fx.effect.resource = resource(if made == 1 { "wquest" } else { "wdart" }) }
+                }
+            }
+        }
+        let result = added_by(mut world, other, who, fx)
+        for step in 0..LATER_TICKS.len() + 1 {
+            let head = begin_step(mut world, who, result, LATER_TICKS, step)
+            let facts = "${opcode_facts(mut world, before, mut rng)?}${facts_of_things(world, who, "things")?}"
+            v.line("$n $head $facts${if is_familiar { facts_of_things(world, first_member, "things")? } else { "" }}")
+        }
+        if is_full {
+            let (here, there) = (world.actor(who).get()?.core.position, world.actor(first_member).get()?.core.position)
+            let pile = pile_text(mut world, here)?
+            v.line("$n pile $pile ${pile_text(mut world, there)?}")
+        }
+        gone(mut world, who)
+    }
+    v.assert_equal("world.txt", "opcodes of carried things in $game")?
+}
+
+test "T784 things that are put on, made and removed" { provide { std.sys.Host, std.Log.Null } { check_opcodes("carried", ["bg2", "how", "iwd2"])? } }
+
+priv fn one_of_the_names() needs {
+    Notes, Effects, Scripts, GuiRules, Creatures, std.Log, gemrb.res.Resources, std.sys.Fs, std.test.Asserts
+} fails { AreaError, NotFound, std.Malformed, std.sys.IoError } {
+    let lines = known_lines("one of two names (D1052)")?
+    let (world, _, other, _) = later_world()?
+    let opcode = world.rules.opcode("Item:CreateInventory").get()?
+    let (got, want): (Vec<str>, Vec<str>) = ([], [])
+    let thirds = 0u64
+    for n in 0u64..20 {
+        let who = new_target(mut world, [])?
+        wear(mut world, who, "b0:wring b1:wpotion*2")?
+        let things = carried_text(world, who)?
+        world.rng = gemrb.rng.Rng.new(7727 + n)
+        // the same number chooses, between the two names that are there
+        let is_third = world.draw(0, 1) == 1
+        world.rng = gemrb.rng.Rng.new(7727 + n)
+        let rng = world.rng.clone()
+        if is_third { thirds += 1 }
+        let fx = opcode_effect(opcode, 1, 0, 0, 1)
+        fx.effect.resource = resource("WQUEST")
+        fx.effect.resource3 = resource("WDART")
+        let _ = added_by(mut world, other, who, fx)
+        for step in 0u64..4 {
+            let head = begin_step(mut world, who, "", [14, 15, 16], step).trim()
+            let text = "$n $head draws ${draws(mut rng, world.rng)}"
+            got.push("$text = ${carried_text(world, who)?}")
+            // C++ makes the first name in the same way
+            want.push(if step > 1 { "$text = $things" } else if is_third { "$text = ${with_dart(mut world, who, things)?}" } else { lines[want.len()].clone() })
+        }
+        gone(mut world, who)
+    }
+    // the third name came a few times, each with a wrong thing in two lines and with the loss of all things in two
+    assert thirds > 3 && thirds < 17
+    assert compare_known(got, want, lines) == thirds * 4
+}
+
+/// These things and a WDART in the third place of the backpack.
+priv fn with_dart(mut world: World, id: ActorId, things: str) -> str needs { std.Log, gemrb.res.Resources } fails { NotFound } {
+    let place = slot_at(world, "b2")?
+    let dart = world.new_item(resource("WDART"), [1, 0, 0]).get()?
+    dart.item.flags |= ACQUIRED
+    let weight_of_one = world.load_item(dart.item.name).get()?.weight.to_i32()
+    dart.weight = weight_of_one
+    let words = things.split(" ")
+    let weight = number_of(words[3]) + dart.weight
+    "${words[0]} ${words[1]} ${words[2]} $weight ${std.text.join(words[4..].to_vec(), " ")} $place=${item_text(.Some(dart))}"
+}
+
+test "T784 one of the names that are there is made (D1052)" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { Without(state_files("bg2")?, "fistweap"), Creatures.Files, Scripts.Off, Noted } { provide { TiedEffects } { one_of_the_names()? } }
+    }
+}
+
+test "T784 a removal with a delay tells once of what is lost (D1059)" {
+    provide { std.sys.Host, std.Log.Null } {
+        let lines = known_lines("a removal with a delay that takes two worn things (D1059)")?
+        provide { Without(state_files("bg2")?, "fistweap"), Creatures.Files, Scripts.Off, Noted } {
+            provide { TiedEffects } {
+                let (world, _, other, _) = later_world()?
+                let (got, want): (Vec<str>, Vec<str>) = ([], [])
+                for is_by_name in [false, true] {
+                    let who = new_target(mut world, [], true)?
+                    if is_by_name { wear_for_real(mut world, who, "w0:wsword b0:wsword b1:wquest", "w0")? } else { wear_for_real(mut world, who, "r0:wring^1000 h:whelm^1000 b0:wdagger^1000 b1:wquest", "-")? }
+                    let _ = fight_events_text(mut world)
+                    let fx = opcode_effect(world.rules.opcode("Item:RemoveInventory").get()?, if is_by_name { 0 } else { CURSED_ITEM }, if is_by_name { 0 } else { 1 }, AFTER_DELAY, 1)
+                    if is_by_name { fx.effect.resource = resource("WSWORD") }
+                    let _ = added_by(mut world, other, who, fx)
+                    for step in 0u64..4 {
+                        let head = begin_step(mut world, who, "", [14, 15, 16], step).trim()
+                        let fist = world.rules.first_slot(FIST_SLOT).to_u64()
+                        let inventory = world.actor(who).get()?.inventory
+                        let things = [" $i=${res_text(entry.item.name)}" for i in 0..inventory.slots.len() if i != fist && world.carried(who, i) is .Some(entry)]
+                        let line = "${if is_by_name { "name" } else { "flags" }} $head =${std.text.join(things, "")}"
+                        got.push("$line${fight_events_text(mut world)}")
+                        // the same things and events, but the text that something is lost comes once
+                        want.push(lines[want.len()].replace(" *2", ""))
+                    }
+                    gone(mut world, who)
+                }
+                // only the two lines in which the time of the delay is over
+                assert compare_known(got, want, lines) == 2
+            }
+        }
+    }
+}
+
+/// D1058 has no end in C++: the thing that was put on refreshes its wearer, who puts it on again (FXOpcodes.cpp:3763 to 3776, read and not run).
+test "T784 a thing is put on once after a delay (D1058)" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { Without(state_files("bg2")?, "fistweap"), Creatures.Files, Scripts.Off, Noted } {
+            provide { TiedEffects } {
+                let (world, _, other, _) = later_world()?
+                let equip = world.rules.opcode("Item:Equip").get()?
+                // a ring by its slot, and a sword by the number of the weapon, which the table of slots does not have; after a second, and at a tick
+                for (place, things, parameter) in [("r0", "r0:wring", slot_at(world, "r0")?.to_u32()), ("w0", "w0:wsword", 65536u32)] {
+                    for (timing, duration) in [(AFTER_DELAY, 1u32), (3, 1), (7, EFFECT_TIME + 15)] {
+                        let who = new_target(mut world, [])?
+                        wear_and_hold(mut world, who, things, "-")?
+                        let slot = slot_at(world, place)?
+                        let own = find_item(resource(things[3..])).get()?
+                        world.control.options.insert(EQUIPS.clone(), 0)
+                        let _ = added_by(mut world, other, who, opcode_effect(equip, 0, parameter, timing, duration))
+                        for (ticks, is_on) in [(14u32, false), (15, true), (16, true), (31, true)] {
+                            world.game.time = EFFECT_TIME + ticks
+                            world.refresh_effects(who)
+                            let a = world.actor(who).get()?
+                            let worn = [one.effect.opcode for one in a.effects.effects if one.effect.timing == WHILE_EQUIPPED && one.effect.slot == slot.to_i32()].len()
+                            let waits = a.effects.effects.any { one => one.effect.opcode == equip && one.effect.timing != JUST_EXPIRED }
+                            let equips = world.control.options.get_cloned(EQUIPS) ?? -1
+                            if worn != (if is_on { own.effects.len() } else { 0 }) || waits == is_on || equips != (if is_on { 1 } else { 0 }) {
+                                std.test.fail_msg("$place, timing $timing, $ticks: $worn effects, put on $equips times, waits $waits")
+                            }
+                        }
+                        gone(mut world, who)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// C++ uses the null pointer of the first member (FXOpcodes.cpp:4002 to 4005, read and not run).
+test "T784 a familiar without a first member gets nothing (D1068)" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { Without(state_files("bg2")?, "fistweap"), Creatures.Files, Scripts.Off, Noted } {
+            provide { TiedEffects } {
+                let (world, first_member, other, _) = later_world()?
+                let create = world.rules.opcode("Item:CreateInventory").get()?
+                let remove = world.rules.opcode("Item:RemoveInventory").get()?
+                let who = new_target(mut world, [(gemrb.ie.IE_EA, gemrb.ie.EA_FAMILIAR)])?
+                let (own, his) = (carried_text(world, who)?, carried_text(world, first_member)?)
+                let fx = opcode_effect(create, 1, 0, 0, 1)
+                fx.effect.resource = resource("WQUEST")
+                // with the first member it is he who gets the thing
+                let _ = added_by(mut world, other, who, fx)
+                assert carried_text(world, first_member)? != his && carried_text(world, who)? == own
+                let _ = world.leave_party(first_member)
+                let his_now = carried_text(world, first_member)?
+                let _ = added_by(mut world, other, who, fx)
+                assert carried_text(world, first_member)? == his_now && carried_text(world, who)? == own
+                // both wait as the removal
+                assert [one.effect.opcode for one in world.actor(who).get()?.effects.effects if one.effect.timing != JUST_EXPIRED] == [remove, remove]
+            }
+        }
+    }
+}
+
+priv fn opcode_polymorphs(game: str) needs {
+    Notes, Effects, Scripts, GuiRules, Creatures, std.Log, gemrb.res.Resources, std.sys.Fs, std.test.Asserts
+} fails { AreaError, NotFound, std.Malformed, std.sys.IoError } {
+    let (world, _, other, _) = later_world()?
+    let opcode = world.rules.opcode("Polymorph").get()?
+    let v = gemrb.testkit.Vectors.new()
+    let inputs = gemrb.testkit.Inputs.new(7722)
+    // the armor class of the sword is an opcode of IWD2 that comes later
+    let sword = if game == "iwd2" { "wdagger" } else { "wsword" }
+    for n in 0u64..300 {
+        let is_mage = inputs.pick(0, 1) != 0
+        let joins = inputs.pick(0, 1) != 0
+        let (things, held) = [("-", "-"), ("w0:$sword", "w0"), ("m0:wdagger w0:$sword", "m0")][inputs.pick(0, 2).to_u64()]
+        let count = inputs.pick(1, 3)
+        let who = new_target(mut world, [(gemrb.ie.IE_CLASS, if is_mage { 1 } else { 2 })], joins)?
+        wear_and_hold(mut world, who, things, held)?
+        world.refresh_effects(who)
+        let _ = fight_events_text(mut world)
+        world.rng = gemrb.rng.Rng.new(7722 + n)
+        let rng = world.rng.clone()
+        let before = saved_person(world, who)?
+        let results: Vec<str> = []
+        for _ in 0..count {
+            let creature = inputs.pick(0, 2).to_u64()
+            let kind = inputs.pick(0, 1).to_u32()
+            let (timing, duration) = waiting_time(mut inputs)
+            if creature < 2 && timing == 3 { timing = 0 }
+            if creature < 2 && timing == AFTER_DELAY { timing = PERMANENT_AFTER_BONUSES }
+            let fx = opcode_effect(opcode, 0, if game == "iwd2" { 0 } else { kind }, timing, duration)
+            fx.effect.resource = resource(["RABBIT", "RIDDLER", "NOFILE"][creature])
+            results.push(added_by(mut world, other, who, fx))
+        }
+        let ticks = [0u32, 7, 60, 91]
+        for step in 0..ticks.len() + 1 {
+            let head = begin_step(mut world, who, std.text.join(results, ","), ticks, step)
+            v.line("$n $head ${opcode_facts(mut world, before, mut rng)?}${body_facts(world, who)?}")
+        }
+        gone(mut world, who)
+    }
+    v.assert_equal("world.txt", "polymorphs in $game")?
+}
+
+test "T785 polymorphs" { provide { std.sys.Host, std.Log.Null } { check_opcodes("polymorphs", ["bg2", "iwd2"])? } }
+
+test "T785 a polymorph with a delay ends only the others (D1060)" {
+    provide { std.sys.Host, std.Log.Null } {
+        let lines = known_lines("a polymorph with a delay (D1060)")?
+        provide { Without(state_files("bg2")?, "fistweap"), Creatures.Files, Scripts.Off, Noted } {
+            provide { TiedEffects } {
+                let (world, _, other, _) = later_world()?
+                let opcode = world.rules.opcode("Polymorph").get()?
+                let (got, want): (Vec<str>, Vec<str>) = ([], [])
+                for timing in [3u16, AFTER_DELAY] {
+                    for has_older in [false, true] {
+                        let who = new_target(mut world, [(gemrb.ie.IE_STR, 16)])?
+                        let older = opcode_effect(opcode, 0, 0, PERMANENT_AFTER_BONUSES, 0)
+                        older.effect.resource = resource("RIDDLER")
+                        let fx = opcode_effect(opcode, 0, 0, timing, 1)
+                        fx.effect.resource = resource("RABBIT")
+                        if has_older { let _ = added_by(mut world, other, who, older) }
+                        let _ = added_by(mut world, other, who, fx)
+                        // the line of the first refresh in which it works, with its strength
+                        let first = want.len() + 2
+                        for step in 0u64..5 {
+                            let head = begin_step(mut world, who, "", [14, 15, 16, 31], step).trim()
+                            let live = [" ${res_text(one.effect.resource)}" for one in world.actor(who).get()?.effects.effects if one.effect.timing != JUST_EXPIRED]
+                            let start = "$timing ${if has_older { "1" } else { "0" }} $head = "
+                            got.push("$start${stat_text(world, who, gemrb.ie.IE_POLYMORPHED)?} ${stat_text(world, who, gemrb.ie.IE_STR)?};${if live.is_empty() { " -" } else { std.text.join(live, "") }}")
+                            let stats = lines[first].split(" = ")[1].split(";")[0].clone()
+                            want.push(if step < 2 { lines[want.len()].clone() } else { "$start$stats; ${if timing == 3 && step == 4 { "-" } else { "RABBIT" }}" })
+                        }
+                        gone(mut world, who)
+                    }
+                }
+                // all lines from the moment when it starts. With an end it works a last time in the refresh that ends it.
+                assert compare_known(got, want, lines) == 12
+            }
+        }
+    }
+}
+
+/// The number of the animation is in the last row of polystat.2da, and C++ always reads the 24th (FXOpcodes.cpp:4449, read and not run). That of IWD2 has 23.
+test "T785 the look of a creature alone (D1054)" {
+    provide { std.sys.Host, std.Log.Null } {
+        for game in ["bg2", "iwd2"] {
+            provide { Without(state_files(game)?, "fistweap"), Creatures.Files, Scripts.Off, Noted } {
+                provide { TiedEffects } {
+                    let (world, _, other, _) = later_world()?
+                    let who = new_target(mut world, [])?
+                    world.refresh_effects(who)
+                    let before = world.actor(who).get()?.modified.clone()
+                    let rabbit = Creatures.create(mut world, resource("RABBIT")).get()?
+                    let look = world.actor(rabbit).get()?.stat(gemrb.ie.IE_ANIMATION_ID)
+                    assert look != before[gemrb.ie.IE_ANIMATION_ID.to_u64()]
+                    let fx = opcode_effect(world.rules.opcode("Polymorph").get()?, 0, 1, PERMANENT_AFTER_BONUSES, 0)
+                    fx.effect.resource = resource("RABBIT")
+                    let _ = added_by(mut world, other, who, fx)
+                    let now = world.actor(who).get()?.modified.clone()
+                    let changed = [i for i in 0..now.len() if now[i] != before[i]]
+                    // the speed follows the animation
+                    if changed != [gemrb.ie.IE_ANIMATION_ID.to_u64(), gemrb.ie.IE_MOVEMENTRATE.to_u64()] { std.test.fail_msg("$game: the stats $changed changed") }
+                    for _ in 0..3 {
+                        assert world.actor(who).get()?.stat(gemrb.ie.IE_ANIMATION_ID) == look
+                        world.game.time += 1
+                        world.refresh_effects(who)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn opcode_words(game: str) needs {
+    Notes, Effects, Scripts, GuiRules, Creatures, std.Log, gemrb.res.Resources, std.sys.Fs, std.test.Asserts
+} fails { AreaError, NotFound, std.Malformed, std.sys.IoError } {
+    let (world, killer, other, _) = later_world()?
+    let casters: [Option<ScriptableRef>; 4] = [.Some(.Actor(killer)), .Some(.Actor(other)), .Some(first_door(world)), .None]
+    let stun = world.rules.opcode("State:Stun").get()?
+    let v = gemrb.testkit.Vectors.new()
+    let inputs = gemrb.testkit.Inputs.new(7723)
+    for n in 0u64..400 {
+        let which = inputs.pick(0, 2).to_u64()
+        let has_limit = inputs.pick(0, 3) != 0
+        let limit = inputs.pick(1, 100).to_u32()
+        let points = inputs.pick(1, 120).to_u32()
+        let is_limit = inputs.pick(0, 4) == 0
+        let kind = inputs.pick(0, 5)
+        let sides = inputs.pick(0, 6).to_u32()
+        let eye = inputs.pick(0, 13).to_u64()
+        let is_raging = inputs.pick(0, 5) == 0
+        let is_dead = inputs.pick(0, 7) == 0
+        let is_cutscene = inputs.pick(0, 7) == 0
+        let joins = inputs.pick(0, 1) != 0
+        let caster = casters[inputs.pick(0, 3).to_u64()]
+        let (timing, duration) = waiting_time(mut inputs)
+        let stat: u32 = if kind == 0 { gemrb.ie.IE_STR } else if kind == 1 || (kind < 4 && which == 1) { gemrb.ie.IE_CON } else if kind < 4 { (kind - 1).to_u32() } else { 0 }
+        put_stats(mut world, killer, [(gemrb.ie.IE_XP, 1000)])
+        let who = new_target(mut world, [
+            (gemrb.ie.IE_MAXHITPOINTS, 120), (gemrb.ie.IE_HITPOINTS, if !is_limit { points } else if has_limit { limit } else { [60u32, 90, 20][which] }), (gemrb.ie.IE_XPVALUE, 100),
+            (gemrb.ie.IE_STATE_ID, if is_dead { gemrb.ie.STATE_DEAD } else { 0 }), (gemrb.ie.IE_EXTSTATE_ID, if eye < 7 { gemrb.ie.EXTSTATE_EYE_MIND << eye.to_u32() } else { 0 }),
+        ], joins)?
+        world.rng = gemrb.rng.Rng.new(7723 + n)
+        let rng = world.rng.clone()
+        if !joins { put_stats(mut world, who, [(gemrb.ie.IE_EA, gemrb.ie.EA_ENEMY)]) }
+        if is_raging { let _ = world.modify_actor(who) { mut a => let _ = a.set_spell_state(gemrb.ie.SS_BLOODRAGE) } }
+        let before = saved_person(world, who)?
+        if eye < 7 && world.rules.opcode(EYE_OPCODES[eye]) is .Some(own) { in_list(mut world, who, own, 0) }
+        if is_cutscene { world.control.screen_flags |= SCREEN_CUTSCENE }
+        let first = if has_limit { limit } else { 0 }
+        let result = "-"
+        if world.rules.opcode(["PowerWordKill", "PowerWordStun", "PowerWordSleep"][which]) is .Some(opcode) {
+            result = added_from(mut world, caster, who, opcode_effect(opcode, first, (sides << 16) | stat, timing, duration))
+        }
+        let ticks = [0u32, 7, 61, 120, 600, 1900]
+        for step in 0..ticks.len() + 1 {
+            let head = begin_step(mut world, who, result, ticks, step)
+            let facts = "${opcode_facts(mut world, before, mut rng)?}${harm_facts(world, who, "harm")?}"
+            // the second parameter of the stun, see D1162
+            let parts = facts.split("$stun($first,")
+            if parts.len() > 1 { facts = "${parts[0]}$stun($first,-${parts[1][parts[1].find(")") ?? 0..]}" }
+            v.line("$n $head $facts; ${stat_text(world, killer, gemrb.ie.IE_XP)?}")
+        }
+        world.control.screen_flags &= ~SCREEN_CUTSCENE
+        gone(mut world, who)
+    }
+    v.assert_equal("world.txt", "power words in $game")?
+}
+
+test "T786 words that kill, stun and bring sleep" { provide { std.sys.Host, std.Log.Null } { check_opcodes("words", ["bg2", "bg2ee", "how", "iwd2"])? } }
+
+/// What these dice give with the seed, which starts again after it. Each one loses the luck of the target, and gives 1 at least.
+priv fn rolled(mut world: World, seed: u64, dice: i32, sides: i32, luck: i32 = 0) -> i32 {
+    world.rng = gemrb.rng.Rng.new(seed)
+    let sum = 0i32
+    for _ in 0..dice { sum += std.num.max(world.draw(1, sides) - luck, 1) }
+    world.rng = gemrb.rng.Rng.new(seed)
+    sum
+}
+
+test "T786 a stun by another stat is an ordinary one (D1162)" {
+    provide { std.sys.Host, std.Log.Null } {
+        let lines = known_lines("a stun by another stat (D1162)")?
+        provide { Without(state_files("iwd2")?, "fistweap"), Creatures.Files, Scripts.Off, Noted } {
+            provide { TiedEffects } {
+                let (world, _, other, _) = later_world()?
+                let (word, stun) = (world.rules.opcode("PowerWordStun").get()?, world.rules.opcode("State:Stun").get()?)
+                let (got, want): (Vec<str>, Vec<str>) = ([], [])
+                let n = 0u64
+                for stat in [1u32, 2] {
+                    for sides in [0u32, 6] {
+                        let who = new_target(mut world, [])?
+                        let dice = (signed(world.actor(who).get()?.stat(stat)) * 3 + 89) / 90
+                        let rounds = rolled(mut world, 7728 + n, dice, if sides == 0 { 4 } else { 6 })
+                        n += 1
+                        let rng = world.rng.clone()
+                        let end = EFFECT_TIME + rounds.to_u32() * world.rules.time.round_size
+                        let _ = added_by(mut world, other, who, opcode_effect(word, 0, (sides << 16) | stat, 1, 0))
+                        for step in 0u64..3 {
+                            let head = begin_step(mut world, who, "", [0, 3], step).trim()
+                            let a = world.actor(who).get()?
+                            let is_stunned = a.stat(gemrb.ie.IE_STATE_ID) & gemrb.ie.STATE_STUNNED != 0
+                            let start = "$stat $sides $head draws "
+                            got.push("$start${draws(mut rng, world.rng)} = ${if is_stunned { "1" } else { "0" }} ${if a.has_spell_state(gemrb.ie.SS_AWAKE) { "1" } else { "0" }}; ${opcode_effects(a.effects)}")
+                            // place, source and caster are those of C++
+                            let tail = "@${lines[want.len()].split("@")[1..].to_vec()[0]}"
+                            want.push("$start${if step == 0 { dice } else { 0 }} = 1 0; $stun(0,0)t${UNTIL_TIME}d$end+0f0k2$tail")
+                        }
+                        gone(mut world, who)
+                    }
+                }
+                assert compare_known(got, want, lines) == 12
+            }
+        }
+    }
+}
+
+priv fn opcode_prisons(game: str) needs {
+    Notes, Effects, Scripts, GuiRules, Creatures, std.Log, gemrb.res.Resources, std.sys.Fs, std.test.Asserts
+} fails { AreaError, NotFound, std.Malformed, std.sys.IoError } {
+    let (world, first_member, other, _) = later_world()?
+    let prison = world.rules.opcode("State:Imprisonment").get()?
+    let v = gemrb.testkit.Vectors.new()
+    let inputs = gemrb.testkit.Inputs.new(7724)
+    for n in 0u64..400 {
+        let which = inputs.pick(0, 4).to_u64()
+        let role = inputs.pick(0, 4)
+        let variable = inputs.pick(0, 3).to_u16()
+        let is_fight = inputs.pick(0, 1) != 0
+        let is_cutscene = inputs.pick(0, 3) == 0
+        let has_eye = inputs.pick(0, 3) == 0
+        let allegiance = if inputs.pick(0, 1) != 0 { gemrb.ie.EA_ENEMY } else { gemrb.ie.EA_NEUTRAL }
+        let is_busy = inputs.pick(0, 1) != 0
+        let held = inputs.pick(0, 3)
+        let (timing, duration) = waiting_time(mut inputs)
+        let is_familiar = role == 2 || role == 3
+        put_stats(mut world, first_member, [(gemrb.ie.IE_STATE_ID, if role == 1 { gemrb.ie.STATE_DEAD } else { 0 }), (gemrb.ie.IE_MORALE, 10)])
+        put_stats(mut world, other, [(gemrb.ie.IE_MORALE, 10)])
+        let who = new_target(mut world, [(gemrb.ie.IE_MORALE, 10), (gemrb.ie.IE_EXTSTATE_ID, if has_eye { gemrb.ie.EXTSTATE_EYE_STONE } else { 0 })], role < 2)?
+        world.rng = gemrb.rng.Rng.new(7724 + n)
+        let rng = world.rng.clone()
+        if role > 1 { put_stats(mut world, who, [(gemrb.ie.IE_EA, if is_familiar { gemrb.ie.EA_FAMILIAR } else { allegiance })]) }
+        if is_familiar { let _ = world.add_npc(who) }
+        world.game.familiar_blocked = true
+        world.game.familiar_owner = 3
+        world.game.combat_counter = if is_fight { 150 } else { 0 }
+        for id in [first_member, other, who] { without_triggers(mut world, id) }
+        let _ = fight_events_text(mut world)
+        let before = saved_person(world, who)?
+        if has_eye && world.rules.opcode("EyeOfStone") is .Some(eye) { in_list(mut world, who, eye, 0) }
+        if which == 4 && held & 1 != 0 { in_list(mut world, who, prison, 0, 0, 1) }
+        if which == 4 && held & 2 != 0 { in_list(mut world, who, world.rules.opcode("Maze").get()?, 0, 1) }
+        if is_busy { world.add_action_in_front(.Actor(who), Action { id: 63 }) }
+        if is_cutscene { world.control.screen_flags |= SCREEN_CUTSCENE }
+        let fx = opcode_effect(world.rules.opcode(["State:Petrification", "State:Imprisonment", "State:Imprisonment", "Maze", "Cure:Imprisonment"][which]).get()?, 0, if which == 3 { 1 } else { 0 }, timing, duration)
+        fx.effect.is_variable = variable
+        let result = added_by(mut world, other, who, fx)
+        let is_told = false
+        for step in 0..LATER_TICKS.len() + 1 {
+            if step != 0 && world.actor(who).get()?.core.area.is_none() { break }
+            let head = begin_step(mut world, who, result, LATER_TICKS, step)
+            let text = "${opcode_facts(mut world, before, mut rng)?}${body_facts(world, who)?}"
+            // in C++ a prison tells of a death in each refresh (D1063), which also lowers his own morale
+            if is_told { text = without_word(text, " ${gemrb.ie.IE_MORALE}=") }
+            let a = world.actor(who).get()?
+            let places = "${if a.core.area.is_some() { "1" } else { "0" }} ${if world.game.npcs.contains(who) { "1" } else { "0" }}"
+            text.push("; party ${members_text(world)} ${if world.game.familiar_blocked { "1" } else { "0" }} ${world.game.familiar_owner} $places")
+            if !is_told {
+                text.push("; ${triggers_text(world, .Actor(who))}")
+                for id in [first_member, other] { text.push(" ${triggers_text(world, .Actor(id))} ${stat_text(world, id, gemrb.ie.IE_MORALE)?}") }
+            }
+            if a.effects.effects.any({ one => one.effect.opcode == prison && one.effect.timing != JUST_EXPIRED && one.effect.first_apply == 0 }) { is_told = true }
+            v.line("$n $head $text")
+        }
+        world.control.screen_flags &= ~SCREEN_CUTSCENE
+        gone(mut world, who)
+    }
+    v.assert_equal("world.txt", "stone, prison and maze in $game")?
+}
+
+test "T786 stone, prison and maze" { provide { std.sys.Host, std.Log.Null } { check_opcodes("prisons", ["bg2", "iwd2"])? } }
+
+test "T786 a prison tells once of a death (D1063)" {
+    provide { std.sys.Host, std.Log.Null } {
+        let lines = known_lines("a prison tells of a death again and again (D1063)")?
+        provide { Without(state_files("bg2")?, "fistweap"), Creatures.Files, Scripts.Off, Noted } {
+            provide { TiedEffects } {
+                let (world, first_member, other, _) = later_world()?
+                let who = new_target(mut world, [(gemrb.ie.IE_EA, gemrb.ie.EA_PC)])?
+                for id in [first_member, other] {
+                    put_stats(mut world, id, [(gemrb.ie.IE_MORALE, 10)])
+                    without_triggers(mut world, id)
+                }
+                let _ = added_by(mut world, other, who, opcode_effect(world.rules.opcode("State:Imprisonment").get()?, 0, 0, PERMANENT_AFTER_BONUSES, 0))
+                let (got, want): (Vec<str>, Vec<str>) = ([], [])
+                for step in 0u64..5 {
+                    let head = begin_step(mut world, who, "", [0, 3, 7, 60], step).trim()
+                    let sides = ["${triggers_text(world, .Actor(id))} ${stat_text(world, id, gemrb.ie.IE_MORALE)?}" for id in [first_member, other]]
+                    got.push("$head = ${std.text.join(sides, "; ")}")
+                    // as when it was added
+                    want.push("$head = ${lines[0].split(" = ")[1]}")
+                }
+                assert compare_known(got, want, lines) == 4
+            }
+        }
+    }
+}
+
+test "T786 a maze rolls the dice of its table (D1166)" {
+    provide { std.sys.Host, std.Log.Null } {
+        let lines = known_lines("the dice of a maze (D1166)")?
+        provide { Without(game_files("bg2", "gemrb/tests/resources/state/orders", MAZE_FILES)?, "fistweap"), Creatures.Files, Scripts.Off, Noted } {
+            provide { TiedEffects } {
+                let (world, _, other, _) = later_world()?
+                let maze = world.rules.opcode("Maze").get()?
+                let (got, want): (Vec<str>, Vec<str>) = ([], [])
+                for intelligence in 3u32..19 {
+                    let who = new_target(mut world, [(gemrb.ie.IE_INT, intelligence)])?
+                    // 5d4 up to 5, then a die less for each 3, and 1d4 from 15 on
+                    let dice = std.num.max(5 - (intelligence - 3) / 3, 1)
+                    let rounds = rolled(mut world, 7729 + intelligence.to_u64(), dice.to_i32(), 4, signed(world.actor(who).get()?.stat(gemrb.ie.IE_LUCK)))
+                    let rng = world.rng.clone()
+                    let _ = added_by(mut world, other, who, opcode_effect(maze, 0, 0, 0, 1))
+                    let live = [one.effect.duration for one in world.actor(who).get()?.effects.effects if one.effect.opcode == maze]
+                    got.push("$intelligence draws ${draws(mut rng, world.rng)} = ${live[0] - EFFECT_TIME}")
+                    want.push("$intelligence draws $dice = ${rounds.to_u32() * world.rules.time.round_size}")
+                    gone(mut world, who)
+                }
+                // 4d4 is the same in both orders
+                assert compare_known(got, want, lines) == 13
+            }
+        }
+    }
+}
+
+/// C++ uses the null pointer of the area (FXOpcodes.cpp:6031 and 6044, read and not run).
+test "T786 a familiar without an area in a prison (D1068)" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { Without(state_files("bg2")?, "fistweap"), Creatures.Files, Scripts.Off, Noted } {
+            provide { TiedEffects } {
+                let (world, _, other, _) = later_world()?
+                let prison = world.rules.opcode("State:Imprisonment").get()?
+                for variable in [0u16, 1] {
+                    let who = new_target(mut world, [(gemrb.ie.IE_EA, gemrb.ie.EA_FAMILIAR)])?
+                    let _ = world.add_npc(who)
+                    world.move_actor(who, .None)?
+                    world.game.familiar_blocked = true
+                    world.game.familiar_owner = 3
+                    let fx = opcode_effect(prison, 0, 0, PERMANENT_AFTER_BONUSES, 0)
+                    fx.effect.is_variable = variable
+                    assert added_by(mut world, other, who, fx) == "not applied"
+                    assert world.game.familiar_blocked == (variable == 1) && world.game.familiar_owner == (if variable == 1 { 3 } else { 0 })
+                    assert world.game.npcs.contains(who)
+                }
+            }
+        }
+    }
+}
+
+/// effects, gears and types of AppliedOpcodes
+const APPLIED_EFFECTS: [str; 6] = ["EBSTR", "EBAID", "EBDAM", "EBITEM", "EBAREA", "NOFILE"]
+const APPLIED_GEAR: [(str, str); 4] = [("-", "-"), ("w0:wsword r0:wring", "w0"), ("b0:wring b1:wsword b2:wwand", "-"), ("a:warmor w0:wdagger w1:wsword", "w0")]
+
+priv fn opcode_applied(game: str) needs {
+    Notes, Effects, Scripts, GuiRules, Creatures, std.Log, gemrb.res.Resources, std.sys.Fs, std.test.Asserts
+} fails { AreaError, NotFound, std.Malformed, std.sys.IoError } {
+    let (world, first_member, other, _) = later_world()?
+    let area = world.find_area(world.game.current.get()?).get()?
+    let casters: [Option<ScriptableRef>; 3] = [.Some(.Actor(first_member)), .Some(.Actor(other)), .None]
+    let v = gemrb.testkit.Vectors.new()
+    let inputs = gemrb.testkit.Inputs.new(7725)
+    for n in 0u64..400 {
+        let is_by_thing = inputs.pick(0, 5) == 0
+        let effect = inputs.pick(0, 5).to_u64()
+        let table = inputs.pick(3, 5).to_u32()
+        let fits = inputs.pick(0, 3)
+        let third = inputs.pick(0, 1).to_u32()
+        let fourth = inputs.pick(0, 1).to_u32()
+        let fifth = inputs.pick(0, 1).to_u32()
+        let is_variable = inputs.pick(0, 2) == 1
+        let has_target = inputs.pick(0, 3) != 0 || is_by_thing
+        let kind = [10u32, 20, 2, 35][inputs.pick(0, 3).to_u64()]
+        let (things, held) = APPLIED_GEAR[inputs.pick(0, 3).to_u64()]
+        let caster = casters[inputs.pick(0, 2).to_u64()]
+        let (timing, duration) = waiting_time(mut inputs)
+        // a permanent aid is another one in Blood (D1055)
+        if !is_by_thing && effect == 1 {
+            if timing == 1 { timing = PERMANENT_AFTER_BONUSES }
+            if timing == AFTER_DELAY { timing = 3 }
+        }
+        let who = new_target(mut world, [(gemrb.ie.IE_MAXHITPOINTS, 1000), (gemrb.ie.IE_HITPOINTS, 900), (gemrb.ie.IE_GENERAL, 1), (gemrb.ie.IE_RACE, 1), (gemrb.ie.IE_LEVEL, 2), (gemrb.ie.IE_EA, gemrb.ie.EA_ENEMY)])?
+        make_quick_weapons(mut world, who, [NO_QUICK_SLOT, 0, 0, 0, 0, 0, 0, 0], [NO_QUICK_SLOT, 0, 0, 0, 0, 0, 0, 0])
+        if is_by_thing { wear_for_real(mut world, who, things, held)? }
+        world.refresh_effects(who)
+        world.areas[area].fill_explored(false)
+        let _ = fight_events_text(mut world)
+        world.rng = gemrb.rng.Rng.new(7725 + n)
+        let rng = world.rng.clone()
+        let before = saved_person(world, who)?
+        let result = "-"
+        if world.rules.opcode(if is_by_thing { "ApplyEffectItemType" } else { "ApplyEffect" }) is .Some(opcode) {
+            let value: u32 = if is_by_thing { 5 } else if fits == 0 { 99 } else if fits == 1 { if table == 5 { 2 } else { 1 } } else { 0 }
+            let fx = opcode_effect(opcode, value, if is_by_thing { kind } else { table }, timing, duration)
+            fx.effect.resource = resource(if is_by_thing { "ECAST" } else { APPLIED_EFFECTS[effect] })
+            fx.effect.parameter3 = third
+            fx.effect.parameter4 = fourth
+            fx.effect.parameter5 = fifth
+            fx.effect.is_variable = if is_variable { 1 } else { 0 }
+            let target: Option<ActorId> = if has_target { .Some(who) } else { .None }
+            result = result_text(gemrb.fx.add_effect(mut world, fx, caster, target, at(700, 900)))
+        }
+        for step in 0..LATER_TICKS.len() + 1 {
+            let head = begin_step(mut world, who, result, LATER_TICKS, step)
+            let facts = opcode_facts(mut world, before, mut rng)?
+            let more = if is_by_thing || effect < 3 { "" } else { "${facts_of_things(world, who, "things")?} map ${hash_text(world.areas[area].explored)}" }
+            v.line("$n $head $facts$more")
+        }
+        gone(mut world, who)
+    }
+    v.assert_equal("world.txt", "effects that apply a file in $game")?
+}
+
+test "T787 effects that apply another effect or a spell" { provide { std.sys.Host, std.Log.Null } { check_opcodes("applied", ["bg1", "bg2", "bg2ee"])? } }
+
+/// D1061 has no end in C++: the spell refreshes the target, where the same effect casts it again (FXOpcodes.cpp:5478 to 5485, read and not run).
+test "T787 an effect that waits for a type of thing casts once (D1061)" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { Without(body_files("bg2")?, "fistweap"), Creatures.Files, Scripts.Off, Noted } {
+            provide { TiedEffects } {
+                let (world, _, other, _) = later_world()?
+                let opcode = world.rules.opcode("ApplyEffectItemType").get()?
+                for (timing, duration) in [(AFTER_DELAY, 1u32), (7, EFFECT_TIME + 15)] {
+                    let who = new_target(mut world, [(gemrb.ie.IE_FATIGUE, 0)])?
+                    wear_for_real(mut world, who, "r0:wring", "-")?
+                    // ECAST refreshes the target
+                    world.control.options.insert(CAST_CHANGES.clone(), 4)
+                    world.control.options.insert(CASTS.clone(), 0)
+                    let fx = opcode_effect(opcode, 5, 10, timing, duration)
+                    fx.effect.resource = resource("ECAST")
+                    let _ = added_by(mut world, other, who, fx)
+                    for (ticks, want) in [(14u32, 0i32), (15, 1), (16, 1)] {
+                        world.game.time = EFFECT_TIME + ticks
+                        world.refresh_effects(who)
+                        let a = world.actor(who).get()?
+                        let casts = world.control.options.get_cloned(CASTS) ?? 0
+                        let base = signed(a.base[gemrb.ie.IE_FATIGUE.to_u64()])
+                        let waits = a.effects.effects.any { one => one.effect.opcode == opcode && one.effect.timing != JUST_EXPIRED }
+                        // the permanent 1 of ECAST
+                        if casts != want || base != want || waits != (want == 0) { std.test.fail_msg("timing $timing, $ticks: $casts casts instead of $want, fatigue $base, waits $waits") }
+                    }
+                    gone(mut world, who)
+                }
+            }
+        }
+    }
+}
+
+/// D1062 has no end in C++: the magic weapon refreshes its wearer, where the same effect makes it again (FXOpcodes.cpp:5378 to 5457, read and not run).
+test "T787 an effect with a delay applies a magic weapon once (D1062)" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { Without(body_files("bg2")?, "fistweap"), Creatures.Files, Scripts.Off, Noted } {
+            provide { TiedEffects } {
+                let (world, _, other, _) = later_world()?
+                let apply = world.rules.opcode("ApplyEffect").get()?
+                // an effect that is over after its delay gives this timing to the one in the file, so that one does not start, as in C++
+                for (timing, duration, count) in [(AFTER_DELAY, 1u32, 1i32), (7, EFFECT_TIME + 15, 0)] {
+                    let who = new_target(mut world, [])?
+                    wear_and_hold(mut world, who, "-", "-")?
+                    world.control.options.insert(EQUIPS.clone(), 0)
+                    let fx = opcode_effect(apply, 0, 0, timing, duration)
+                    fx.effect.resource = resource("EBMAGIC")
+                    let _ = added_by(mut world, other, who, fx)
+                    for ticks in [14u32, 15, 16] {
+                        world.game.time = EFFECT_TIME + ticks
+                        world.refresh_effects(who)
+                        let want = if ticks < 15 { 0 } else { count }
+                        let a = world.actor(who).get()?
+                        let equips = world.control.options.get_cloned(EQUIPS) ?? -1
+                        let has_sword = if world.carried(who, slot_at(world, "m0")?) is .Some(entry) { entry.item.name == resource("WSWORD") } else { false }
+                        let waits = a.effects.effects.any { one => one.effect.opcode == apply && one.effect.timing != JUST_EXPIRED }
+                        if equips != want || has_sword != (want != 0) || waits != (ticks < 15) { std.test.fail_msg("timing $timing, $ticks: put on $equips times, a sword $has_sword, waits $waits") }
+                    }
+                    gone(mut world, who)
+                }
+            }
+        }
+    }
+}
+
+test "T787 a type of thing counts while one is worn (D1170)" {
+    provide { std.sys.Host, std.Log.Null } {
+        let lines = known_lines("a type of thing that was worn once (D1170)")?
+        provide { Without(body_files("bg2")?, "fistweap"), Creatures.Files, Scripts.Off, Noted } {
+            provide { TiedEffects } {
+                let (world, _, other, _) = later_world()?
+                let got: Vec<str> = []
+                for (name, things) in [("never", "b0:wring"), ("now", "r0:wring"), ("before", "r0:wring")] {
+                    let who = new_target(mut world, [])?
+                    wear_for_real(mut world, who, things, "-")?
+                    if name == "before" {
+                        let ring = world.take_item(who, slot_at(world, "r0")?, 0)
+                        let place = slot_at(world, "b0")?
+                        let _ = world.modify_actor(who) { mut a => a.inventory.slots[place] = ring.clone() }
+                    }
+                    let fx = opcode_effect(world.rules.opcode("ApplyEffectItemType").get()?, 5, 10, PERMANENT_AFTER_BONUSES, 0)
+                    fx.effect.resource = resource("ECAST")
+                    let result = added_by(mut world, other, who, fx)
+                    got.push("$name = $result ${stat_text(world, who, gemrb.ie.IE_FATIGUE)?}")
+                    gone(mut world, who)
+                }
+                let want = [lines[0].clone(), lines[1].clone(), lines[0].replace("never", "before")]
+                assert compare_known(got, want, lines) == 1
+            }
+        }
+    }
+}
+
+priv fn opcode_replacements(game: str) needs {
+    Notes, Effects, Scripts, GuiRules, Creatures, std.Log, gemrb.res.Resources, std.sys.Fs, std.test.Asserts
+} fails { AreaError, NotFound, std.Malformed, std.sys.IoError } {
+    let (world, killer, other, _) = later_world()?
+    stay_in_list(mut world, ["PuppetMarker"])
+    let home = world.game.current.get()?
+    let variables = world.game.core.locals.clone()
+    let casters: [Option<ScriptableRef>; 4] = [.Some(.Actor(killer)), .Some(.Actor(other)), .Some(first_door(world)), .None]
+    let v = gemrb.testkit.Vectors.new()
+    let inputs = gemrb.testkit.Inputs.new(7726)
+    for n in 0u64..400 {
+        let which = inputs.pick(0, 5)
+        let kind = inputs.pick(0, 3).to_u32()
+        let creature = inputs.pick(0, 3)
+        let is_named = inputs.pick(0, 1) != 0
+        let keeps_corpse = inputs.pick(0, 1) != 0
+        let has_died = inputs.pick(0, 3) == 0
+        let joins = inputs.pick(0, 3) == 0 && !has_died
+        let caster = casters[inputs.pick(0, 3).to_u64()]
+        let allegiance = if inputs.pick(0, 1) != 0 { gemrb.ie.EA_NEUTRAL } else { gemrb.ie.EA_ENEMY }
+        let name = inputs.pick(0, 3)
+        let has_target = inputs.pick(0, 1) != 0 || which != 3
+        let invisibility = inputs.pick(0, 3).to_u32()
+        let is_invisible = inputs.pick(0, 1) != 0
+        let puppet = inputs.pick(0, 3)
+        let (timing, duration) = waiting_time(mut inputs)
+        world.game.core.locals = variables.clone()
+        put_stats(mut world, killer, [(gemrb.ie.IE_XP, 1000)])
+        let guard = put_creature(mut world, home, .Protagon, at(500, 900))?
+        let _ = world.modify_actor(guard) { mut a => a.core.name = variable("Bodyguard") }
+        put_stats(mut world, guard, [(gemrb.ie.IE_STATE_ID, gemrb.ie.STATE_DEAD)])
+        if world.rules.opcode("PuppetMarker") is .Some(marker) { in_list(mut world, guard, marker, 0, 1) }
+        let who = new_target(mut world, [
+            (gemrb.ie.IE_XPVALUE, 100), (gemrb.ie.IE_MC_FLAGS, if keeps_corpse { gemrb.ie.MC_KEEP_CORPSE } else { 0 }),
+            (gemrb.ie.IE_STATE_ID, if which > 3 && is_invisible { gemrb.ie.STATE_INVISIBLE } else { 0 }),
+        ], joins)?
+        world.rng = gemrb.rng.Rng.new(7726 + n)
+        let rng = world.rng.clone()
+        if !joins { put_stats(mut world, who, [(gemrb.ie.IE_EA, allegiance)]) }
+        let _ = world.modify_actor(who) { mut a =>
+            a.core.name = variable(if is_named { "Victim" } else { "" })
+            a.kill_var = variable("KILLED")
+            if has_died { a.core.flags |= IF_REALLYDIED }
+        }
+        if which > 3 && puppet != 0 { put_stats(mut world, who, [(gemrb.ie.IE_PUPPETTYPE, if puppet > 1 { 2 } else { 1 }), (gemrb.ie.IE_PUPPETID, guard.id)]) }
+        let before = saved_person(world, who)?
+        if which > 3 && invisibility < 3 { in_list(mut world, who, world.rules.opcode("State:Invisible").get()?, 0, invisibility) }
+        let count = world.area(home).get()?.actors.len()
+        let opcode = world.rules.opcode(if which < 3 { "ReplaceCreature" } else if which == 3 { "RemoveCreature" } else { "ForceVisible" }).get()?
+        let fx = opcode_effect(opcode, 0, if which < 3 { kind } else { 0 }, timing, duration)
+        if which < 3 { fx.effect.resource = resource(if creature == 0 || game == "iwd2" { "NOFILE" } else if creature == 1 { "PROTAGON" } else { "RABBIT" }) }
+        if which == 3 && name > 1 { fx.effect.resource = resource(if name == 2 { "BODYGUAR" } else { "NOBODY" }) }
+        let target: Option<ActorId> = if has_target { .Some(who) } else { .None }
+        let result = result_text(gemrb.fx.add_effect(mut world, fx, caster, target, at(700, 900)))
+        for step in 0..LATER_TICKS.len() + 1 {
+            if step != 0 && world.actor(who).get()?.core.flags & IF_CLEANUP != 0 { break }
+            let head = begin_step(mut world, who, result, LATER_TICKS, step)
+            let facts = "${opcode_facts(mut world, before, mut rng)?}${harm_facts(world, who, "harm")?}${body_facts(world, who)?}"
+            let keeper = world.actor(guard).get()?
+            let others = "; guard${leaving_text(keeper)} ${opcode_effects(keeper.effects)}; party ${members_text(world)} ${stat_text(world, killer, gemrb.ie.IE_XP)?}; ${variables_text(world.game.core)}"
+            v.line("$n $head $facts$others${newcomers_text(world, count)?}")
+        }
+        for id in world.area(home).get()?.actors[count..].to_vec() { let _ = world.remove_actor(id) }
+        gone(mut world, who)
+        gone(mut world, guard)
+    }
+    v.assert_equal("world.txt", "opcodes that replace and remove in $game")?
+}
+
+test "T788 who is replaced, removed and made visible" { provide { std.sys.Host, std.Log.Null } { check_opcodes("replaced", ["bg2", "iwd2"])? } }
