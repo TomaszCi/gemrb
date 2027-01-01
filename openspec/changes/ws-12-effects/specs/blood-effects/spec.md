@@ -537,3 +537,9 @@ An effect SHALL find the world as the effects before it have left it.
 - **GIVEN** a creature file with an effect that teaches a spell and with a book of its own
 - **WHEN** a Blood test loads it
 - **THEN** the creature knows the spells of its book and the one of the effect, as in C++
+- **AND** in IWD2 a spell that the book has already is not known twice, and a new innate spell keeps its slot
+
+#### Scenario: T803 A member who loses a worn critical thing on leaving the party
+- **GIVEN** a game that makes critical things sellable, and a member who wears one with an effect
+- **WHEN** a Blood test petrifies, imprisons or replaces the member by an effect with a delay, and refreshes them after it
+- **THEN** the effect works once (D1171): one death is told, and one creature comes

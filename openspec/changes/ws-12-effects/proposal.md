@@ -114,6 +114,7 @@ Stage 1, found by reading all of `Effect.*`, `EffectQueue.*`, `EffectMgr.h` and 
 | D1168 | in the enhanced editions an overlay with a picture of its own stays on the person after its effect has ended, as the name of this picture is asked of the effect, which is already over (`Actor.cpp:1289` to 1322, 9300) | the picture goes | yes |
 | D1169 | a cure of a sanctuary that works at once takes its bit without the reaction, so the next refresh sees no change and the picture stays for good (5114, `Actor.cpp:2871`) | the picture goes with the cure, as in `CureSanctuary` (`Actor.cpp:10997`) | yes |
 | D1170 | a type of thing that was worn once counts as worn for good, as its bit is never cleared (`Inventory.cpp:184`, 251). ApplyEffectItemType asks for it | it counts while a thing of this type is in use | yes |
+| D1171 | a member who leaves the party by a petrification or a replacement after a delay, and loses a worn critical thing with it, is refreshed inside of the handler, and the effect works a second time (4341, 4984, `Game.cpp:382`) | once | yes |
 
 Lines without a file are those of `FXOpcodes.cpp`. The test coder writes "yes" when a run has shown them.
 
@@ -124,13 +125,13 @@ Numbers without a description are free.
 |---|---|---|---|
 | 1 | D1004 to D1019 | to D1019 | above |
 | 2 | D1020 to D1044, D1153 to D1161 | all | above |
-| 3 | D1045 to D1069, D1162 to D1170 | all | above |
+| 3 | D1045 to D1069, D1162 to D1171 | all | above |
 | 4 | D1070 to D1094 | to D1090 | `design.md`, "Stage 4" |
 | 5 | D1095 to D1114 | to D1102 | `design.md`, "Stage 5" |
 | 6 | D1115 to D1134 | to D1123 | `design.md`, "Stage 6" |
 | 7 | D1135 to D1144 | none | |
 | 1, more | D1145 to D1152 | all | above |
-| free for any stage | from D1167 | none | |
+| free for any stage | from D1172 | none | |
 
 ## Out of scope
 
@@ -176,7 +177,7 @@ The user switched to the mode `auto` on 2026-12-31: there is no stop after the p
 - **A permanent slowness on somebody with haste** (review 1, finding 6) ends the haste and then slows him until it is cured. In C++ it only ends the haste, as it lasts one refresh (D1035), but a slowness for a time does both there too.
 - **Effects that refresh their own target** (D1158, D1160, D1161): the handler ends its entry in the list before it takes or puts a thing, as D1150 does. C++ runs the same entry again. With D1160 this has no end, so no file can need it. D1161 happens at the end of each magic weapon for a time, and then takes things that the player wants to keep.
 - **Joining the party during a loop** (finding 1) comes in slice 2, with the cure of a petrified member in IWD2. The place after a teleport (28, `u11`) stays with stage 3.
-- **Numbers of stage 3:** requirements R346 to R352, scenarios T775 to T802, differences D1045 to D1069 and D1162 to D1166, open points 74 to 97, seeds 7701 to 7745. None of D1045 to D1056 was dropped. All were read and not run. The tests of slice 1 added D1167 and open point 98, those of slice 2 D1168, D1169 and the open points 99 and 100, those of slice 3 D1170.
+- **Numbers of stage 3:** requirements R346 to R352, scenarios T775 to T802, differences D1045 to D1069 and D1162 to D1166, open points 74 to 97, seeds 7701 to 7745. None of D1045 to D1056 was dropped. All were read and not run. The tests of slice 1 added D1167 and open point 98, those of slice 2 D1168, D1169 and the open points 99 and 100, those of slice 3 D1170. Review 1 added D1171, T803 and the open points 101 to 103.
 - **Slices of stage 3:** five, numbers, protections, bodies, places and spells, as slice 4 of stage 2 was too mixed. Each has at most 20 handlers with code of their own.
 - **Stand-ins of stage 2:** the old sections keep their stand-ins for `Icon:Display`, `AnimationStateChange`, `State:HoldNoIcon` and `Cure:Hold`, and the Blood tests get the same through `stay_in_list`. New sections run the real handlers. So no committed line changes.
 - **The place of the target after a move** (open point 28): as in C++, each effect of a block gets the place where the target is then. The queue knows it by comparing the place with that of the target at the start, so the callers do not change. A place that is the same by chance follows the target too.
@@ -187,7 +188,9 @@ The user switched to the mode `auto` on 2026-12-31: there is no stop after the p
 - **Skills under a level drain** (D1066) fall to 0 at most. One that is below 0 already stays as it is.
 - **Sanctuary** (D1064) shares its stat with other overlays, so it adds and takes only its own bits.
 - **Effects of this stage that refresh their own target** (D1058, D1059, D1061, D1062) end their entry first, as decided for D1158. ApplyEffect gives its timing back after it, as it goes on.
-- **The owner of a familiar** (D1067) is its summoner. After the upgrade to Throne of Bhaal, which has no summoner, the number of before stays.
+- **The owner of a familiar** (D1067) is the caster of its marker if they are in the party, otherwise its summoner. After the upgrade to Throne of Bhaal, which has no summoner, the number of before stays.
+- **Review 1 of stage 3:** the table at the end of `.e2e-first/ws-12-effects/review-stage3-1.md` says what happens with each finding.
+- **The books of IWD2** (T802) are read before the things, as in C++, and those of the other games after them.
 - **Experience of summoned creatures** (open point 68): as in C++, which has a comment that doubts it.
 - **The seven eyes** and the other stand-ins (`AvatarRemovalModifier`, `DeathWard`, `ApplyEffectCurse`, `Icon:Remove`, `Cure:CasterHold`) stay for the stages that port them.
 

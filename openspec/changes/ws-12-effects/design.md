@@ -766,9 +766,11 @@ An entry that waited in the list is live while its handler works. This was found
 | ApplyEffect | the handler of the inner effect, which has no number of its own (id 0), so its `end_entry` reaches nothing | `end_entry(…, true)` before the inner call, and the handler gives its live timing back | D1062 |
 | MirrorImage | writes into another entry of the list | its own one is over then (NotApplied) | |
 | PowerWordStun, PowerWordSleep, Maze | none, but they give a new opcode, timing and duration | nothing: an entry that is over takes them through `is_over` (T748) | |
-| PowerWordKill, ReplaceCreature | `World.die` ends effects and can cast | reads before | |
-| MoveToArea | `move_between_areas` refreshes, as the actor settles in | writes the parameter 6 and `keep` before it moves | |
-| State:Imprisonment, State:Petrification | `leave_party` | reads before. The first is marked by `first_apply`, which `keep` has to hold as 0 before the trigger and the leaving | D1063 |
+| PowerWordKill | `World.die` ends effects and can cast | reads before | |
+| ReplaceCreature | the same, and `leave_party`, which refreshes a member who loses a worn critical thing | reads before, then `end_entry` | D1171 |
+| MoveToArea | `move_between_areas` refreshes, as the actor settles in | writes the parameter 6 and `keep`, then `end_entry`, before it moves. Only somebody who was in no area before is refreshed | |
+| State:Imprisonment | `leave_party` | is marked by `first_apply`, which `keep` has to hold as 0 before the trigger and the leaving | D1063 |
+| State:Petrification | `leave_party` | reads before, then `end_entry` | D1171 |
 | FamiliarMarker, FindFamiliar | the new familiar refreshes, not the target. The upgrade destroys its own target | `FamiliarMarker` sets the parameter 1 and calls `keep` before it makes the new one | |
 | FamiliarBond | three effects on the first member, who can be the target only in a broken file | nothing | |
 | AidNonCumulative, LevelDrain | the change of the base hit points reacts | the roll is written and kept first | |
@@ -1007,7 +1009,7 @@ C++ about 510 lines, Blood about 420. First, before any handler casts, the tests
 
 **`fx/familiars.blood`** (T798): `make_familiar(mut world, owner: Option<ScriptableRef>, target, name, at, animation) -> Option<ActorId> needs {files}, Effects, Scripts, GuiRules, Creatures` (5609, D1068), `find_familiar` (5671), `familiar_bond` (5741), `familiar_marker` (5768, D1067). The fields `familiars`, `familiar_owner` and `familiar_blocked` are in `game_state.blood`.
 
-**`actor_loader.blood:142`** (T802): a creature whose file has a Spell:Learn or Spell:Add learns it in the refresh inside of `fill_inventory`, and the loader then puts the books of the file over it. C++ adds both (`CREImporter.cpp:917`). C++ learns there only if the loader equips a weapon (the slot -1), otherwise at the first refresh in an area, and the taught spells stand before those of the file (both seen by the tests of slice 5). The loader merges: what the refresh has learned beside the empty books of before goes into those of the file. The `shortcut:` goes.
+**`actor_loader.blood:142`** (T802): a creature whose file has a Spell:Learn or Spell:Add learns it in the refresh inside of `fill_inventory`, and the loader then puts the books of the file over it. C++ adds both (`CREImporter.cpp:917`). C++ learns there only if the loader equips a weapon (the slot -1), otherwise at the first refresh in an area, and the taught spells stand before those of the file (both seen by the tests of slice 5). The loader merges: what the refresh has learned stays in front of the books of the file. IWD2 is the other way round: C++ reads its pages before the things (`CREImporter.cpp:1667` to `1680`), so the loader fills the books first and the taught spells come behind them (review 1, finding 13). The `shortcut:` goes.
 
 **Defects.** D1061 for the two that cast (see slice 3), D1067 (5795 to 5798), D1068 (4750, 4773, 4779, 4807, and 5647 to 5649, which take a door for a creature). A missing area is no defect here (5623).
 
@@ -1029,6 +1031,8 @@ Implementation: the same lines of `FXOpcodes.cpp`; `casting.blood` 495 to 550; `
 | `familiars in {bg2,bg2ee}` | 7745 | the nine alignments and one that does not fit, the kinds 0 to 2, both expansions, blocked, not the protagonist, without an area; the death of the familiar and its upgrade; the marker in later refreshes; the line leaves out the owner of D1067 | T798 |
 | known: `whose familiar it is (D1067)` | none | the members 1 to 3 as the owner | T798 |
 | `creatures that their effects teach in bg2` | none | creature files with effects that teach, with and without a weapon that the loader equips: the book after loading and after a refresh | T802 |
+| `creatures that their effects teach in iwd2` | none | the same for a creature file of IWD2 whose loader equips a weapon: a taught spell that its pages have too, a new innate one and a new one of a class | T802 |
+| `types of things in use in {bg2,iwd2}` | none | ApplyEffectItemType for a dagger, a bow, arrows and a ring: with the dagger or the arrows in use, and in IWD2 with arrows put on beside the dagger | T787, D1170 |
 
 D1061 for the casts and D1068 end C++: `BLOOD_ONLY`, in T794 and T798.
 

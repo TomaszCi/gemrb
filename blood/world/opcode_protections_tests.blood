@@ -406,8 +406,8 @@ priv fn many_bounces(game: str) needs {
         let (names, bounces, globe, answers) = cases[n]
         restore_person(mut world, start)
         for name in names {
-            let .Some(opcode) = world.rules.opcode(name) else { continue }
-            let fx = opcode_effect(opcode, 3, 1, PERMANENT_AFTER_BONUSES, 0)
+            if name == "" { continue }
+            let fx = opcode_effect(world.rules.opcode(name).get()?, 3, 1, PERMANENT_AFTER_BONUSES, 0)
             fx.effect.resource = resource("SPWI101")
             let _ = added_by(mut world, other, who, fx)
         }
@@ -479,8 +479,8 @@ priv fn counting_protections(game: str) needs {
     let (world, who, other, _) = later_world()?
     let start = saved_person(world, who)?
     let (got, want): (Vec<str>, Vec<str>) = ([], [])
-    for (name, bit) in [("Protection:SpellLevelDec", 0x400u32), ("Protection:SchoolDec", 0x800), ("Protection:SecondaryTypeDec", 0x1000), ("Protection:SpellDec", 0x2000)] {
-        let .Some(opcode) = world.rules.opcode(name) else { continue }
+    for (name, bit) in [("Protection:SpellLevelDec", 0x400u32), ("Protection:SchoolDec", 0x800), ("Protection:SecondaryTypeDec", 0x1000)] {
+        let opcode = world.rules.opcode(name).get()?
         for beside in 0u32..2 {
             restore_person(mut world, start)
             if beside == 1 { add_for_good(mut world, other, who, "Protection:School", 0, 1) }
@@ -502,6 +502,44 @@ test "T780 a counting protection in the stat (D1164)" {
         for game in ["bg2"] {
             provide { Without(state_files(game)?, "fistweap"), Creatures.Files, Scripts.Off, Noted } {
                 provide { TiedEffects } { counting_protections(game)? }
+            }
+        }
+    }
+}
+
+/// Bounce:SpellDec and Protection:SpellDec have a number only in the names of `counted`, so C++ has no lines for them.
+test "T780 a bounce and a protection that count a spell (D1049, D1164)" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { Without(game_files("bg2", "gemrb/tests/resources/projectiles/counted", "gemrb/tests/resources/state/orders")?, "fistweap"), Creatures.Files, Scripts.Off, Noted } {
+            provide { TiedEffects } {
+                let (world, who, other, _) = later_world()?
+                let start = saved_person(world, who)?
+                // the one beside it, the stat with the bits of both, and the answers to a projectile, a school, a type, the spell and a level
+                for (name, beside, stat, answers) in [
+                    ("Bounce:SpellDec", "Bounce:School", gemrb.ie.IE_BOUNCE, "hbhbh"), ("Protection:SpellDec", "Protection:School", gemrb.ie.IE_IMMUNITY, "hrhrh"),
+                ] {
+                    for names in [[name.clone(), beside.clone()], [beside.clone(), name.clone()]] {
+                        restore_person(mut world, start)
+                        for one in names {
+                            let fx = opcode_effect(world.rules.opcode(one).get()?, 3, 1, PERMANENT_AFTER_BONUSES, 0)
+                            fx.effect.resource = resource("SPWI101")
+                            let _ = added_by(mut world, other, who, fx)
+                        }
+                        let (got, want): (Vec<str>, Vec<str>) = ([], [])
+                        for step in 0u64..3 {
+                            let head = begin_step(mut world, who, "", [0, 3], step).trim()
+                            let said = ""
+                            for i in 0u32..5 {
+                                said.push(spell_answer(
+                                    mut world, other, who, if i == 0 { 1 } else { 0 }, if i == 4 { 1 } else { 0 }, if i == 1 { 1 } else { 0 }, if i == 2 { 1 } else { 0 }, if i == 3 { "SPWI101" } else { "" },
+                                )[..1])
+                            }
+                            got.push("${names[0]} $head = ${stat_text(world, who, stat)?} $said")
+                            want.push("${names[0]} $head = 0/${0x2008u32} $answers")
+                        }
+                        assert got == want
+                    }
+                }
             }
         }
     }
@@ -545,6 +583,34 @@ test "T781 a sanctuary beside other overlays (D1064, D1169)" {
         for game in ["bg2"] {
             provide { Without(picture_files(game)?, "fistweap"), Creatures.Files, Scripts.Off, Noted } {
                 provide { TiedEffects } { sanctuary_beside(game)? }
+            }
+        }
+    }
+}
+
+/// A cure that waits works inside of a refresh, behind the effects that it ends.
+test "T781 a cure of a sanctuary inside of a refresh leaves the other overlays (D1064)" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { Without(picture_files("bg2")?, "fistweap"), Creatures.Files, Scripts.Off, Noted } {
+            provide { TiedEffects } {
+                let (world, _, other, _) = later_world()?
+                let (got, want): (Vec<str>, Vec<str>) = ([], [])
+                for second in 1i32..4 {
+                    let both = ["sanctry,spmagglo", "spentaci,spmagglo", "sanctry,spentaci,spmagglo"][second.to_u64() - 1]
+                    for names in [["Protection:School", "Overlay:Sanctuary"], ["Overlay:Sanctuary", "Protection:School"]] {
+                        let who = new_target(mut world, [])?
+                        for name in names { add_for_good(mut world, other, who, name, 0, second) }
+                        let _ = added_by(mut world, other, who, opcode_effect(world.rules.opcode("Cure:Sanctuary").get()?, 0, second.to_u32(), AFTER_DELAY, 1))
+                        for ticks in [14u32, 15, 16] {
+                            world.game.time = EFFECT_TIME + ticks
+                            world.refresh_effects(who)
+                            got.push("$second ${names[0]} $ticks = ${stat_text(world, who, gemrb.ie.IE_SANCTUARY)?}${pictures_text(mut world, who)?}")
+                            want.push("$second ${names[0]} $ticks = 0/${if ticks < 15 { 4 | second } else { 4 }}; pictures ${if ticks < 15 { both } else { "spmagglo" }}")
+                        }
+                        gone(mut world, who)
+                    }
+                }
+                assert got == want
             }
         }
     }

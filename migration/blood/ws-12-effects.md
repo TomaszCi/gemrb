@@ -196,6 +196,9 @@ From the plan of stage 3, all read and not run. Lines are those of `gemrb/plugin
 | 98 | A casting level below 0 that is multiplied by a percentage becomes very high in C++, as the arithmetic has no sign (5590, 5597) | a penalty should stay one | keep |
 | 99 | An overlay with a picture of its own shows the usual picture if it is set at once, as its effect is not in the list yet (`Actor.cpp:1289` to 1322) | from the next refresh on it would be its own | keep |
 | 100 | `DetectAlignment` reads its color in another order of bytes than the other handlers (3789) | red and blue may be swapped in one of them | keep, compare with the original game |
+| 101 | An `ApplyEffect` whose inner effect ends the outer entry, and then goes on itself, would bring the outer entry back (`basics.blood`, `end_entry(…, true)`) | no opcode up to 0xe6 does this | stages 4 to 6 look at it for their opcodes |
+| 102 | Three effects of broken files have no end, in both engines: `ApplyEffect` with a file that names itself (5378), a spell that casts itself at once on its caster (4771), and a familiar of Throne of Bhaal with an old marker and a script name that leads to its own file (5786) | the program ends | keep, a limit for the depth would be a difference |
+| 103 | A creature file with a page for innate spells, whose effect teaches one while it is loaded, loses the slot of the taught one (`CREImporter.cpp:754`, which stops a debug build) | the spell is known but not memorized for good | keep |
 
 ## A handler that gives its effect a new timing
 

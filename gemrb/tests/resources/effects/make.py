@@ -118,6 +118,38 @@ def creature(name, script="", worth=0, experience=0, points=2, weapon=None, effe
     (HERE / "spells" / name).write_bytes(data)
 
 
+def iwd2_creature(name, weapon, effects, pages, cleric):
+    """A wizard 5 in the format 2.2, with a dagger in the second set of weapons. weapon: the number in use. cleric: his levels as one. pages: number (wizard 54 to 62, innate 72) to the spells (place in the list, all, not yet cast)."""
+    data = bytearray(0x62E)
+    data[:0x33] = (HERE.parents[3] / "demo" / "override" / "rabbit.cre").read_bytes()[:0x33]
+    data[:8] = b"CRE V2.2"
+    struct.pack_into("<HH", data, 0x24, 20, 20)
+    # levels: all, cleric, wizard
+    data[0x8A], data[0x8D], data[0x95] = 5 + cleric, cleric, 5
+    struct.pack_into("<64I", data, 0xAC, *[0xFFFFFFFF] * 64)
+    data[0x266:0x26C] = bytes([10] * 6)
+    # neutral, a human, wizard, male
+    data[0x384:0x388] = bytes([128, 1, 1, 11])
+    data[0x389] = 1
+    struct.pack_into("<32s", data, 0x394, name.upper().encode())
+    for i in range(75):
+        spells = pages.get(i, [])
+        # the offsets and the counts of 63 pages of the classes, then of 9 domains, then both for innate spells, songs and shapes
+        at, count = (0x3BA + 4 * i, 0x4B6 + 4 * i) if i < 63 else (0x5B2 + 4 * (i - 63), 0x5D6 + 4 * (i - 63)) if i < 72 else (0x5FA + 8 * (i - 72), 0x5FE + 8 * (i - 72))
+        struct.pack_into("<I", data, at, len(data))
+        struct.pack_into("<I", data, count, len(spells))
+        data += b"".join(struct.pack("<4I", *spell, 0) for spell in spells) + struct.pack("<2I", *[sum(spell[1] for spell in spells)] * 2)
+    slots = [0xFFFF] * 50
+    slots[11] = 0
+    struct.pack_into("<I", data, 0x612, len(data))
+    data += struct.pack("<50HhH", *slots, weapon, 0)
+    struct.pack_into("<II", data, 0x616, len(data), 1)
+    data += struct.pack("<8sHHHHI", b"WDAGGER", 0, 0, 0, 0, 1)
+    struct.pack_into("<II", data, 0x61E, len(data), len(effects))
+    data += b"".join(effects)
+    (HERE / "spells" / name).with_suffix(".cre").write_bytes(data)
+
+
 def spells():
     """Creatures with more and less experience, the tables of the summoned monsters, two kinds of familiars with their later ones, creatures that their effects teach, and lists of spells."""
     for i, experience in enumerate((0, 10, 1000, 3000)):
@@ -138,6 +170,11 @@ def spells():
     teaching = [effect(LEARN, 4, timing=PERMANENT, resource=b"LABJURE"), effect(LEARN, 4, timing=PERMANENT, resource=b"LPLAIN"), effect(ADD_SPELL, 0, timing=PERMANENT, resource=b"LINNATE")]
     for name, weapon in (("eteach", -1), ("eteach2", 1)):
         creature(f"{name}.cre", name.upper(), weapon=weapon, effects=teaching, known=[("LCONJURE", 2, 1), ("LHIGH", 1, 1)])
+    # In IWD2 LABJURE is known already, LPLAIN comes behind LHIGH and LPRAY behind LABJURE. The third one is a cleric too, whose pages get both, and has LINNATE. 2 is the second set of weapons.
+    teaching.append(effect(LEARN, 4, timing=PERMANENT, resource=b"LPRAY"))
+    book = {54: [(0, 2, 1)], 55: [(3, 1, 1)], 56: [(2, 1, 1)]}
+    for name, weapon, innate, cleric in (("iteach", -1, {}, 0), ("iteach2", 2, {}, 0), ("iteach3", -1, {72: [(0, 1, 0)]}, 3)):
+        iwd2_creature(name, weapon, teaching, book | innate, cleric)
 
     for name, names in (("espllist", ["LABJURE", "*", "LPRAY", "NOFILE", "LABJURE"]), ("esplone", ["LINNATE"]), ("esplnone", [])):
         table(f"{name}.2da", ["SPELL"], [(i, [spell]) for i, spell in enumerate(names)], "spells")
@@ -197,6 +234,10 @@ def main():
         "ebmagic": effect(CREATE_MAGIC, 0, resource=b"WSWORD"),
     }.items():
         (HERE / "bodies" / f"{name}.eff").write_bytes(data)
+    # WBOW has no kind of ammunition and takes bolts. This one takes arrows: the word 50 of its ability.
+    bow = bytearray((HERE.parent / "world" / "wbow.itm").read_bytes())
+    struct.pack_into("<H", bow, struct.unpack_from("<I", bow, 0x64)[0] + 50, 1)
+    (HERE / "bodies" / "wbows.itm").write_bytes(bow)
     places()
     spells()
 

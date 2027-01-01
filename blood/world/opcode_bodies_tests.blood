@@ -591,6 +591,52 @@ test "T786 a prison tells once of a death (D1063)" {
     }
 }
 
+/// A member who leaves the party and loses a worn thing of the story with it is refreshed inside of the handler. What happens is the same as for one without such a thing.
+test "T803 what ends a membership works once (D1171)" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { Without(state_files("how")?, "fistweap"), Creatures.Files, Scripts.Off, Noted } {
+            provide { TiedEffects } {
+                let (world, first_member, other, _) = later_world()?
+                let home = world.game.current.get()?
+                let (got, want): (Vec<str>, Vec<str>) = ([], [])
+                for (name, kind, newcomers) in [("State:Petrification", 0u32, 0u64), ("State:Imprisonment", 0, 0), ("ReplaceCreature", 1, 1)] {
+                    let morale = ""
+                    for things in ["-", "r0:wring^100"] {
+                        let who = new_target(mut world, [], true)?
+                        wear_for_real(mut world, who, things, "-")?
+                        world.refresh_effects(who)
+                        for id in [first_member, other] {
+                            put_stats(mut world, id, [(gemrb.ie.IE_MORALE, 10)])
+                            without_triggers(mut world, id)
+                        }
+                        let count = world.area(home).get()?.actors.len()
+                        let fx = opcode_effect(world.rules.opcode(name).get()?, 0, kind, AFTER_DELAY, 1)
+                        if name == "ReplaceCreature" { fx.effect.resource = resource("RABBIT") }
+                        let _ = added_by(mut world, other, who, fx)
+                        for ticks in [14u32, 15, 16, 60] {
+                            world.game.time = EFFECT_TIME + ticks
+                            world.refresh_effects(who)
+                            let is_due = ticks > 14
+                            let deaths = [world.actor(id).get()?.core.triggers.count { one => one.id == DIED && one.parameter1 == who.id } for id in [first_member, other]]
+                            let values = "${stat_text(world, first_member, gemrb.ie.IE_MORALE)?} ${stat_text(world, other, gemrb.ie.IE_MORALE)?}"
+                            if things == "-" && ticks == 15 { morale = values.clone() }
+                            let head = "$name $things $ticks"
+                            got.push("$head = member ${bit(world.actor(who).get()?.party_slot != 0)} deaths ${deaths[0]} ${deaths[1]} morale $values new ${world.area(home).get()?.actors.len() - count}")
+                            want.push("$head = member ${bit(!is_due)} ${if is_due { "deaths 1 1 morale $morale new $newcomers" } else { "deaths 0 0 morale 10/10 10/10 new 0" }}")
+                        }
+                        // the thing has gone to the first member, which has refreshed the one who lost it
+                        assert world.carried(who, slot_at(world, "r0")?).is_none()
+                        for id in world.area(home).get()?.actors[count..].to_vec() { let _ = world.remove_actor(id) }
+                        gone(mut world, who)
+                    }
+                    assert morale != "10/10 10/10"
+                }
+                assert got == want
+            }
+        }
+    }
+}
+
 test "T786 a maze rolls the dice of its table (D1166)" {
     provide { std.sys.Host, std.Log.Null } {
         let lines = known_lines("the dice of a maze (D1166)")?
@@ -613,6 +659,19 @@ test "T786 a maze rolls the dice of its table (D1166)" {
                 }
                 // 4d4 is the same in both orders
                 assert compare_known(got, want, lines) == 13
+                // one for good has an end too, and then the target is free
+                let who = new_target(mut world, [(gemrb.ie.IE_INT, 18)])?
+                let rounds = rolled(mut world, 7748, 1, 4, signed(world.actor(who).get()?.stat(gemrb.ie.IE_LUCK)))
+                let _ = added_by(mut world, other, who, opcode_effect(maze, 0, 0, 1, 0))
+                let end = EFFECT_TIME + rounds.to_u32() * world.rules.time.round_size
+                // it works a last time in the refresh at its end
+                for (time, is_held) in [(EFFECT_TIME, true), (end - 1, true), (end, true), (end + 1, false)] {
+                    world.game.time = time
+                    world.refresh_effects(who)
+                    let actor = world.actor(who).get()?
+                    assert (actor.stat(gemrb.ie.IE_AVATARREMOVAL) != 0) == is_held
+                    if !is_held { assert actor.effects.effects.count { one => one.effect.opcode == maze && one.effect.timing != JUST_EXPIRED } == 0 }
+                }
             }
         }
     }
@@ -795,6 +854,61 @@ test "T787 a type of thing counts while one is worn (D1170)" {
                 }
                 let want = [lines[0].clone(), lines[1].clone(), lines[0].replace("never", "before")]
                 assert compare_known(got, want, lines) == 1
+            }
+        }
+    }
+}
+
+/// The type of a thing is found by an ApplyEffectItemType with ECAST, which changes the fatigue.
+priv fn finds_type(mut world: World, other: ActorId, who: ActorId, kind: u32) -> str needs { Effects, Scripts, GuiRules, Creatures, std.Log, gemrb.res.Resources } fails { NotFound } {
+    let fx = opcode_effect(world.rules.opcode("ApplyEffectItemType").get()?, 5, kind, PERMANENT_AFTER_BONUSES, 0)
+    fx.effect.resource = resource("ECAST")
+    let result = added_by(mut world, other, who, fx)
+    "$result ${stat_text(world, who, gemrb.ie.IE_FATIGUE)?}"
+}
+
+/// TypesInUse
+priv fn types_in_use(game: str) needs {
+    Notes, Effects, Scripts, GuiRules, Creatures, std.Log, gemrb.res.Resources, std.sys.Fs, std.test.Asserts
+} fails { AreaError, NotFound, std.Malformed, std.sys.IoError } {
+    let (world, _, other, _) = later_world()?
+    let v = gemrb.testkit.Vectors.new(std.u64.MAX)
+    for used in ["q0", "w0", "w0 and q0"] {
+        let is_both = used.len() > 2
+        if is_both && game != "iwd2" { continue }
+        for kind in [16u32, 15, 5, 10] {
+            let who = new_target(mut world, [])?
+            wear_for_real(mut world, who, "w0:wdagger w1:wbows q0:warrow*5", used[..2])?
+            if is_both { let _ = world.equip_item(who, slot_at(world, "q0")?) }
+            v.line("$used $kind = ${finds_type(mut world, other, who, kind)?}")
+            gone(mut world, who)
+        }
+    }
+    v.assert_equal("world.txt", "types of things in use in $game")?
+}
+
+test "T787 the types of a weapon, its bow and its ammunition" { provide { std.sys.Host, std.Log.Null } { check_opcodes("types in use", ["bg2"])? } }
+
+test "T787 the types of things in use in IWD2, where new ammunition leaves the weapon" { provide { std.sys.Host, std.Log.Null } { check_opcodes("types in use", ["iwd2"])? } }
+
+/// C++ remembers the type (D1170), so this is not compared with it.
+test "T787 ammunition of IWD2 counts until it is taken off (D1170)" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { Without(body_files("iwd2")?, "fistweap"), Creatures.Files, Scripts.Off, Noted } {
+            provide { TiedEffects } {
+                let (world, _, other, _) = later_world()?
+                let got: Vec<str> = []
+                for step in ["never", "on", "off", "gone"] {
+                    let who = new_target(mut world, [])?
+                    wear_for_real(mut world, who, "w0:wdagger w1:wbows q0:warrow*5", "w0")?
+                    let slot = slot_at(world, "q0")?
+                    if step != "never" { assert world.equip_item(who, slot) }
+                    if step == "off" { assert world.unequip_item(who, slot, false) }
+                    if step == "gone" { assert world.take_item(who, slot, 0).is_some() }
+                    got.push("$step ${finds_type(mut world, other, who, 5)?}")
+                    gone(mut world, who)
+                }
+                assert std.text.join(got, "; ") == "never applied 0/0; on not applied 1/1; off applied 0/0; gone applied 0/0"
             }
         }
     }

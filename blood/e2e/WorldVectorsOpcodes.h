@@ -2796,6 +2796,31 @@ static void AppliedOpcodes(VectorFile& file, const std::string& game)
 	}
 }
 
+// An ApplyEffectItemType with ECAST for the types of a dagger, a bow, an arrow and a ring, on somebody new each time, who has all but the ring: with the arrows or the dagger in use, and in IWD2 also with the dagger in use and new arrows put on, which does not change the weapon there.
+// The bow is WBOWS, which takes arrows. "things type = result fatigue", which the spell changes
+static void TypesInUse(VectorFile& file, const std::string& game)
+{
+	Files files = BodyFiles();
+	files["wbows.itm"] = ReadAll(RepoPath("gemrb/tests/resources/effects/bodies/wbows.itm"));
+	const OpcodePeople people = LaterWorld(game, false, files);
+	Map* map = people.who->GetCurrentArea();
+	Section s(file, "types of things in use in " + game, Section::ALL);
+	for (const std::string used : { "q0", "w0", "w0 and q0" }) {
+		const bool isBoth = used.size() > 2;
+		if (isBoth && game != "iwd2") continue;
+		for (const int type : { 16, 15, 5, 10 }) {
+			Actor* who = NewTarget(map, 1, {});
+			WearForReal(who, "w0:wdagger w1:wbows q0:warrow*5", used.substr(0, 2));
+			if (isBoth) who->inventory.EquipItem(SlotOf("q0"));
+			auto fx = OpcodeEffect(OpcodeNumber("ApplyEffectItemType"), 5, type, FX_DURATION_INSTANT_PERMANENT_AFTER_BONUSES, 0);
+			fx->Resource = ResRef("ECAST");
+			const std::string result = AddedBy(people.other, who, std::move(fx));
+			s.Line("{} {} = {} {}", used, type, result, StatOf(who, IE_FATIGUE));
+			Gone(map, who);
+		}
+	}
+}
+
 // Inputs 7726, 400 times, each with the seed 7726 + number: opcode 0..5 (0 to 2 ReplaceCreature, 3 RemoveCreature, else ForceVisible), kind of the replacement 0..3, its creature 0..3 (0 has no file, 1 PROTAGON, else RABBIT; no file in IWD2, as these files have fewer slots than it needs and C++ ends), one who has just died 0..3 (0 is), a name
 // of a dead one that counts 0..1, a corpse that stays 0..1, a member 0..3 (0 is, and not just dead), caster 0..3 (the member, an enemy, a door, nobody), the allegiance 0..1 (enemy, neutral), a name to remove 0..3 (none twice, BODYGUAR, NOBODY), a target of
 // the removal 0..1, kinds 0..2 of an invisibility in the list 0..3 (from 3 on none), the state in the base 0..1, a puppet 0..3 (0 has none, else IE_PUPPETTYPE 1 or 2), WaitingTime. The bodyguard, who is the puppet, is new in each case, has the
@@ -3482,13 +3507,15 @@ static void KnownSpellOpcodes(VectorFile& file, const std::string& game)
 }
 
 // The creatures ETEACH and ETEACH2 with effects that teach LABJURE and LPLAIN and add LINNATE, a book of their own with LCONJURE and LHIGH, and a sword in the second slot for weapons. The first one has the slot -1 in use, so that its loading takes the sword and refreshes it, the second one the sword.
+// In IWD2 ITEACH and ITEACH2, whose pages have LABJURE, LHIGH and LCONJURE, with a dagger in the second set of weapons, and ITEACH3, which has LINNATE and levels of a cleric too. Their effects teach LPRAY as well.
 // "name loaded book; list", and the same after a refresh in the area
 static void TaughtCreatures(VectorFile& file, const std::string& game)
 {
 	const OpcodePeople people = LaterWorld(game, false, SpellFiles({ "gemrb/tests/resources/state/learning" }));
 	Map* map = people.who->GetCurrentArea();
 	Section s(file, "creatures that their effects teach in " + game, Section::ALL);
-	for (const char* name : { "ETEACH", "ETEACH2" }) {
+	const std::vector<const char*> names = game == "iwd2" ? std::vector<const char*> { "ITEACH", "ITEACH2", "ITEACH3" } : std::vector<const char*> { "ETEACH", "ETEACH2" };
+	for (const char* name : names) {
 		Seed(1);
 		Actor* who = gamedata->GetCreature(ResRef(name));
 		if (!who) Fail(__LINE__);
@@ -3760,6 +3787,7 @@ static void OpcodeVectors(VectorFile& file)
 		{ "words", { "bg2", "bg2ee", "how", "iwd2" }, WordOpcodes },
 		{ "prisons", { "bg2", "iwd2" }, PrisonOpcodes },
 		{ "applied", { "bg1", "bg2", "bg2ee" }, AppliedOpcodes },
+		{ "types in use", { "bg2", "iwd2" }, TypesInUse },
 		{ "replaced", { "bg2", "iwd2" }, ReplaceOpcodes },
 	});
 	Guarded(file, "opcodes: behind a move", [&] { EffectsBehindMoves(file); });
@@ -3773,7 +3801,7 @@ static void OpcodeVectors(VectorFile& file)
 	run({
 		{ "casts", { "bg2", "bg2ee", "iwd2" }, CastOpcodes },
 		{ "known spells", { "bg2", "how", "iwd2" }, KnownSpellOpcodes },
-		{ "taught creatures", { "bg2" }, TaughtCreatures },
+		{ "taught creatures", { "bg2", "iwd2" }, TaughtCreatures },
 		{ "spell lists", { "bg2" }, SpellListOpcodes },
 		{ "monsters", { "bg2", "how" }, MonsterOpcodes },
 		{ "familiars", { "bg2", "bg2ee" }, FamiliarOpcodes },

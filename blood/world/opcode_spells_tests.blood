@@ -258,7 +258,7 @@ priv fn taught_creatures(game: str) needs {
     let (world, _, _, _) = later_world()?
     let area = world.game.current.get()?
     let v = gemrb.testkit.Vectors.new(std.u64.MAX)
-    for name in ["ETEACH", "ETEACH2"] {
+    for name in if game == "iwd2" { ["ITEACH", "ITEACH2", "ITEACH3"].to_vec() } else { ["ETEACH", "ETEACH2"].to_vec() } {
         world.rng = gemrb.rng.Rng.new(1)
         // check_opcodes ties the loader to effects that do nothing
         let made = provide { Creatures.Files } { Creatures.create(mut world, resource(name)) }
@@ -273,7 +273,7 @@ priv fn taught_creatures(game: str) needs {
     v.assert_equal("world.txt", "creatures that their effects teach in $game")?
 }
 
-test "T802 creatures that their effects teach" { provide { std.sys.Host, std.Log.Null } { check_opcodes("taught creatures", ["bg2"])? } }
+test "T802 creatures that their effects teach" { provide { std.sys.Host, std.Log.Null } { check_opcodes("taught creatures", ["bg2", "iwd2"])? } }
 
 priv fn opcode_spell_lists(game: str) needs {
     Notes, Effects, Scripts, GuiRules, Creatures, std.Log, gemrb.res.Resources, std.sys.Fs, std.test.Asserts
@@ -381,6 +381,38 @@ priv fn opcode_monsters(game: str) needs {
 }
 
 test "T797 summoned monsters" { provide { std.sys.Host, std.Log.Null } { check_opcodes("monsters", ["bg2", "how"])? } }
+
+/// The vectors of T797 undo D1010, so this follows the creature from tick to tick until it is gone.
+test "T797 a summoned creature leaves at the end of its summons (D1010)" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { Without(spell_files("bg2", "monsters")?, "fistweap"), Creatures.Files, Scripts.Off, Noted } {
+            provide { TiedEffects } {
+                let (world, member, _, _) = later_world()?
+                let index = world.find_area(world.game.current.get()?).get()?
+                // with a delay it comes after 3 seconds and stays for 3 more
+                for (timing, comes, leaves) in [(0u16, 0u32, 45u32), (3, 45, 90)] {
+                    for (name, file) in [("MonsterSummoning", "ESUMMON"), ("SummonCreature", "EMON1")] {
+                        let who = new_target(mut world, [])?
+                        let count = world.areas[index].actors.len()
+                        let fx = opcode_effect(world.rules.opcode(name).get()?, 0, 0, timing, 3)
+                        fx.effect.resource = resource(file)
+                        let _ = added_by(mut world, member, who, fx)
+                        let there: Vec<u32> = []
+                        for ticks in 0u32..120 {
+                            world.game.time = EFFECT_TIME + ticks
+                            if ticks != 0 { for id in world.areas[index].actors[count - 1..].to_vec() { world.refresh_effects(id) } }
+                            let newcomers = world.areas[index].actors[count..].to_vec()
+                            assert newcomers.len() <= 1
+                            for id in newcomers { if world.check_on_death(id) { let _ = world.remove_actor(id) } else { there.push(ticks) } }
+                        }
+                        assert there == [ticks for ticks in comes..leaves]
+                        gone(mut world, who)
+                    }
+                }
+            }
+        }
+    }
+}
 
 priv fn opcode_familiars(game: str) needs {
     Notes, Effects, Scripts, GuiRules, Creatures, std.Log, gemrb.res.Resources, std.sys.Fs, std.test.Asserts
@@ -494,6 +526,46 @@ test "T798 the game knows whose familiar it is (D1067)" {
                 world.game.familiar_owner = 2
                 world.refresh_effects(familiar)
                 assert world.game.npcs.len() == count + 1 && world.game.familiar_owner == 2
+            }
+        }
+    }
+}
+
+/// Casts a FamiliarMarker on a new creature, whose summoner is `summoner`. Returns whose familiar it is then, when it was 4 before.
+priv fn owner_of_marked(mut world: World, caster: ActorId, summoner: u32) -> u32 needs { Notes, Effects, Scripts, GuiRules, Creatures, std.Log, gemrb.res.Resources, std.test.Asserts } fails { AreaError, NotFound } {
+    let who = new_target(mut world, [])?
+    let _ = world.modify_actor(who) { mut a => a.core.last.summoner = summoner }
+    world.game.familiar_blocked = false
+    world.game.familiar_owner = 4
+    let _ = added_by(mut world, caster, who, opcode_effect(world.rules.opcode("FamiliarMarker").get()?, 0, 0, PERMANENT_AFTER_BONUSES, 0))
+    assert world.game.familiar_blocked
+    gone(mut world, who)
+    world.game.familiar_owner
+}
+
+test "T798 a familiar that a member marks is the one of this member (D1067)" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { Without(spell_files("bg2", "familiars")?, "fistweap"), Creatures.Files, Scripts.Off, Noted } {
+            provide { TiedEffects } {
+                let (world, first, _, _) = later_world()?
+                for caster in [first, member(mut world, at(700, 900))?, member(mut world, at(700, 1000))?] {
+                    assert owner_of_marked(mut world, caster, 0)? == world.actor(caster).get()?.party_slot.to_u32() - 1
+                }
+            }
+        }
+    }
+}
+
+test "T798 a stranger and a summoner who is gone do not change whose familiar it is (D1067)" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { Without(spell_files("bg2", "familiars")?, "fistweap"), Creatures.Files, Scripts.Off, Noted } {
+            provide { TiedEffects } {
+                let (world, _, enemy, _) = later_world()?
+                let summoner = member(mut world, at(700, 900))?
+                gone(mut world, summoner)
+                assert world.actor(summoner).is_none()
+                assert owner_of_marked(mut world, enemy, 0)? == 4
+                assert owner_of_marked(mut world, enemy, summoner.id)? == 4
             }
         }
     }
