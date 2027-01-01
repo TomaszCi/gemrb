@@ -233,6 +233,8 @@ Numbers in brackets are lines of `gemrb/plugins/FXOpcodes/FXOpcodes.cpp`. They w
 | 129 | A name with a space at either end never matches in Usability:ItemUsability, as the name is trimmed and the text is not (8180, `Actor.cpp:325`). Blood trims neither, so it matches | not meant, and nobody can see why a thing is refused | keep as in Blood |
 | 130 | A cast on a trigger that is refused within half a second clears its marker (6662 to 6666), so the next trigger casts again inside the same half second. Only the conditions 16 to 18 keep the marker (D1071) | the comment wants to keep two mages with fire shields from killing each other at once | keep |
 | 131 | A contingency that answers a hit is used up also if all its spells fail for their range (6683 to 6710) | the spells are lost without a cast | keep, compare with the original game |
+| 132 | An image of the kind Mislead whose source has no class script gets the name `Nonem`, as `GetScript` gives "None" for it (6858). No such script exists, so it has none (seen in the vectors) | not meant, but nobody can see it | keep |
+| 133 | The armor class of an image is 0 and its bonuses, as only the importer of creatures sets the natural one (`Actor.cpp:10707`, `CREImporter.cpp:941`; seen in the vectors). So in BG2 an image is hard to hit, and in IWD2 easy | the image should have that of its source. Mirror images and the older copies of Blood have it too | keep |
 
 ## A handler that gives its effect a new timing
 

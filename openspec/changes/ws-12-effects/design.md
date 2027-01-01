@@ -1268,16 +1268,21 @@ C++ about 200 lines and 150 of `Actor.cpp`, Blood about 380.
 - `Spellbook.restore(mut book, rules: BookRules, level: u32, kind: u32) -> u32` in `spellbook.blood` (RestoreSpellLevel, `Actor.cpp:9333`, D1088 to D1090): from this level down to 1, the first used spell of a book that counts. It gives the level of the spell, or 0.
 - `refresh_actor` (`rest.blood:456`): a short rest gives back spells of 10 levels for each hour. The `shortcut:` above it goes.
 
-**`fx/copies.blood`** (T813, T814): `project_image(mut world, fx, target) -> Result` (6836) and `puppet_marker(mut world, fx, target)` (6890). The spell of the image comes with `Effects.apply_spell`, the level drain of a simulacrum and its end with `made_effect`, and the marker with `apply_copy`.
+**`fx/copies.blood`** has all handlers of this slice. T813, T814: `project_image(mut world, fx, target) -> Result` (6836) and `puppet_marker(mut world, fx, target)` (6890). The spell of the image comes with `Effects.apply_spell`, the level drain of a simulacrum and its end with `made_effect`, and the marker with `apply_copy`.
 
-**Others**: `raise_party(mut world, fx, owner, target: Option<ActorId>)` (7877, `harm.blood`, with `raise`), `disintegrate(mut world, mut fx, target)` (6908, `harm.blood`), `swap_hit_points(u)` (8626, `harm.blood`).
-`drop_weapon(u)` (7284), `create_for_days(u)` (7149), `drain_items(u)` (6987) in `things.blood`. `drain_spells(u)` (6998), `restore_spells(u)` (7256), `spell_trap(mut world, mut fx, target)` (7231), `magical_rest(u)` (8048) in `spells.blood`.
+**Others** there: `raise_party(mut world, fx, owner)` (7877, with `raise` of `harm.blood`; it needs no target), `disintegrate(mut world, mut fx, target)` (6908), `swap_hit_points(mut world, fx, target)` (8626), and in the same form `drop_weapon` (7284), `create_for_days` (7149), `drain_items` (6987), `drain_spells` (6998) and `restore_spells` (7256). `spell_trap(mut world, mut fx, target)` (7231), `magical_rest(mut world, target)` (8048).
 
-**Defects.** D1076 (7156), D1087 (7153), D1088 (`Actor.cpp:9346`), D1089 (`Actor.cpp:9349`), D1090 (`Actor.cpp:9339`), D1094 (6840, `Actor.cpp:10760`, 2702), D1175 for DropWeapon, D1176 for MassRaiseDead without an owner.
+**Defects.** D1076 (7156), D1087 (7153), D1088 (`Actor.cpp:9346`), D1089 (`Actor.cpp:9349`), D1090 (`Actor.cpp:9339`), D1094 (6840, `Actor.cpp:10760`, 2702), D1175 for DropWeapon, D1176 for MassRaiseDead without an owner, D1178 (8632 to 8634).
 
 - D1094: in C++ each effect of the list is applied to the copy **for the first time**. So the aid of a cleric adds its hit points to a base that has them already, dice are rolled again, an effect with a delay counts it again from a number that is already a time of the game, and an effect for the whole party reaches the party a second time. A ProjectImage that waited is in the list and makes a copy of the copy, without end. Blood gives the copy the entries as they are, without those that have ended, and refreshes it.
   The vectors compare copies with effects that do nothing else the first time.
-- D1076: the end of the thing is the hour in which the effect ends, plus 255, as `inventory.blood:1162` reads it. An effect without an end gives a thing without an end, which is 0.
+- In C++ the caster of the effects of an image is the image, as each one is added anew. In Blood it stays the one of the entry (a part of D1094). The test replaces it.
+- The script of a mislead image: only its name counts. The AI flag that C++ hands on has no effect, as its slot is not that of the AI script (`Scriptable.cpp:135`).
+- DrainItems does nothing with `FixedMoraleOpcode`, which both `bg2` and `bg2ee` have in `gemrb.ini`.
+- A mislead image of somebody without a class script gets the name `Nonem` (open point 132), and the armor class of an image is 0 and its bonuses (open point 133). The vectors have both.
+- D1094, worn things: in C++ their effects count twice, from the thing and from the list. So the vectors have only things without effects, and a test has a shield.
+- D1178: the hit points are compared with their sign, on both sides.
+- D1076: what the thing has in C++ is the length that is left, 0 for an effect that stays for good from exactly this tick on. The end of the thing is the hour in which the effect ends, plus 255, as `inventory.blood:1162` reads it. An effect without an end gives a thing without an end, which is 0.
 - D1087: without a member 1 a familiar gives the thing to nobody.
 - D1088 to D1090: wizard is every book that is not one of a priest. The kind 0 asks for the books of wizards (in IWD2 bard, sorcerer and wizard), 1 for those of priests (cleric, druid, paladin, ranger and the domains), and all others for wizards first, then priests, then the rest (innate spells, songs, shapes). Within one kind the level counts before the book: first the level, then the books in this order.
 - The short rest asks for the levels 1 to 15, one after the other. Each time it takes the lowest level that has a used spell, and takes this level off what is left. It stops when nothing is left. As in C++, the last spell may have a higher level than what is left.
@@ -1296,14 +1301,16 @@ Implementation: the same lines; `death.blood` 200 to 285 and 403 to 436; `stats.
 
 | Section | Seed | Inputs and what a line has | Scenario |
 |---|---|---|---|
-| `projected images in {bg2,bg2ee,how}` | 7821 | the kinds 0 to 3 with spells of these names, a member and an enemy, with things, a book and effects that only change a stat, an end or none: the copy with stats, things, book, list, script and name; two refreshes of the master, then the death of the image or of the master, and an interrupted cast | T813, T814 |
-| `lost and made things in {bg2,bg2ee}` | 7822 | DropWeapon with a name, the kinds 0 to 2, a worn thing without effects, a cursed one; DrainItems with and without weapons, in ToB; what lies on the ground, charges | T815 |
-| `raising, swapping and disintegrating in {bg2,iwd2}` | 7823 | a party of 1 to 4 in two areas, living and dead, caster a person; hit points from 1 on and the second parameter 0 and 1; Disintegrate with IDS that fit and not, protected from it, 3 refreshes | T816 |
+| `projected images in {bg2,bg2ee}` | 7821 | the kinds 0 to 3 with spells of these names, a member and an enemy, with things without effects, a book and effects that only change a stat, an end or none: the copy with stats, things, book, list, script and name; two refreshes of the master, then the death of the image or of the master, and an interrupted cast | T813, T814 |
+| `lost and made things in {bg2,bg2ee}` | 7822 | DropWeapon with a name, the kinds 0 to 2, a worn thing without effects, a cursed one; things for days; DrainItems with and without weapons, without `FixedMoraleOpcode`; what lies on the ground, charges | T815 |
+| `raising, swapping and disintegrating in {bg2,bg2ee}` | 7823 | a party of 1 to 4 in two areas, living and dead, caster a person or a door; hit points from 1 on and the second parameter 0 and 1 (SwapHP is only in `bg2ee`); Disintegrate with IDS that fit and not, protected from it, 3 refreshes | T816 |
 | `spells used up and given back in {bg2,how}` | 7824 | DrainSpells 0 to 5 of both books; RestoreSpells of the kinds 0 and 1 with a used spell of the given level; a spell trap of 0 to 3 that has taken a spell of the same level, the dead; MagicalRest with fatigue, its icon and things to charge | T817 |
 | known: `a thing that lasts for days (D1076)` | none | 1 to 100 hours from the hours 0, 100 and 5000, and for good: whether it is there after each of some hours | T815 |
 | known: `spells given back below the level and of all books (D1088, D1089)` | none | used spells of the levels 1 to 4 in both books, RestoreSpells of each kind with the levels 1 to 5, a rest of 1, 2 and 7 hours | T817 |
 | known: `books of wizards and priests in IWD2 (D1090)` | none | one used spell in each book, the kinds 0, 1 and 2 | T817 |
 | known: `the effects of an image (D1094)` | none | an aid, an effect with a delay of 10 seconds and one for the whole party: stats and times of the copy, and the party | T813 |
+| known: `a weapon that falls after a delay (D1175)` | none | DropWeapon of the kinds 0 and 1 with a delay, somebody with four weapons: what lies on the ground | T815 |
+| known: `a swap of hit points below 0 (D1178)` | none | the hit points -5, 0 and 5 on both sides | T816 |
 
 An image that copies itself, D1087 and the missing owner end C++: `BLOOD_ONLY`, in T813, T815 and T816.
 

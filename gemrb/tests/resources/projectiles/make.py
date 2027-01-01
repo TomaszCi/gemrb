@@ -155,6 +155,10 @@ def casting():
     # for the range of an answer to a hit
     spell("cnear", 9031, [(1, 4, BOLT, help_)], reach=5)
     spell("ctouch", 9032, [(1, 4, BOLT, help_)], reach=0)
+    # what an image casts on itself: resistances, whose second parameter 1 sets the number, so that it counts once
+    spell("mislead", 9033, [(1, 4, BOLT, [gift(27, 1, 11, 1)])])
+    spell("projimg", 9034, [(1, 4, BOLT, [gift(28, 2, 12, 1, duration=3)])])
+    spell("simulacr", 9035, [(1, 4, BOLT, [gift(27, 2, 13, 1), gift(28, 1, 14, 1)])])
     # for the dead: the projectile does not follow its target
     spell("cdead", 9018, [(1, 4, BOLT, help_)], target=3)
     for i, name in enumerate(["hlight", "hgreat", "hall", "hrest", "hself"]):
