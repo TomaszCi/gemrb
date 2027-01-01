@@ -236,6 +236,8 @@ Numbers in brackets are lines of `gemrb/plugins/FXOpcodes/FXOpcodes.cpp`. They w
 | 132 | An image of the kind Mislead whose source has no class script gets the name `Nonem`, as `GetScript` gives "None" for it (6858). No such script exists, so it has none (seen in the vectors) | not meant, but nobody can see it | keep |
 | 133 | The armor class of an image is 0 and its bonuses, as only the importer of creatures sets the natural one (`Actor.cpp:10707`, `CREImporter.cpp:941`; seen in the vectors). So in BG2 an image is hard to hit, and in IWD2 easy | the image should have that of its source. Mirror images and the older copies of Blood have it too | keep |
 | 134 | SlowPoison also slows a wound of IWD2 (8361, `IWDOpcodes.cpp:2383`) | the decision of the user (D1086) spoke of poison, and it is used for wounds in the same sense: one point every n seconds gets 8 times as many seconds, and its end stays. The kinds 0 and 1 stay as in C++ | keep |
+| 135 | StaticCharge uses up a charge also if no enemy is near or there is no area (8489 to 8503). The last one then waits once more with 0 charges and ends without a strike. Its delay is ten times a number in 16 bits, so it wraps from 6554 on (8486) | the text says that the charge dissipates, and no file has such a delay | keep |
+| 136 | RemoveEffectsByResource adds its second parameter to a byte (8208, `EffectQueue.cpp:1476`), so 244 to 255 mean a real timing and not one of the three kinds | no file of a game has such a number | keep |
 
 ## A handler that gives its effect a new timing
 

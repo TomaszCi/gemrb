@@ -91,25 +91,61 @@ fn apply_file_effect(
 }
 
 /// fx_apply_effect_curse: the effect of a file works in the place of this one, if the target fits.
-fn curse(mut _world: gemrb.world.World, mut _fx: gemrb.world.LiveEffect, _target: gemrb.world.ActorId) -> Result needs {
+fn curse(mut world: gemrb.world.World, mut fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId) -> Result needs {
     std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.Scripts, gemrb.world.GuiRules, gemrb.world.Creatures
 } {
-    // shortcut: a stub that changes nothing, slice 4 of stage 4 of WS-12 writes it
-    .NotApplied
+    if !world.matches_ids(target, fx.effect.parameter2, fx.effect.parameter1) { return .NotApplied }
+    let .Some(inner) = world.effect_from_file(fx.effect.resource, gemrb.world.signed_of(fx.effect.power), fx.effect.position) else { return .NotApplied }
+    inner.random_value = fx.random_value
+    inner.caster = fx.caster
+    inner.effect.target = gemrb.world.PRESET_TARGET
+    inner.effect.timing = fx.effect.timing
+    inner.effect.duration = fx.effect.duration
+    // the inner effect can refresh the target (D1175)
+    hold_entry(mut world, target, mut fx)
+    apply_effect(mut world, mut inner, .Some(.Actor(target)), .Some(target), fx.effect.first_apply != 0, false)
 }
 
 /// fx_apply_effect_repeat: applies the effect of a file again and again.
-fn repeat(mut _world: gemrb.world.World, mut _fx: gemrb.world.LiveEffect, _target: gemrb.world.ActorId) -> Result needs {
+fn repeat(mut world: gemrb.world.World, mut fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId) -> Result needs {
     std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.Scripts, gemrb.world.GuiRules, gemrb.world.Creatures
 } {
-    // shortcut: a stub that changes nothing, slice 4 of stage 4 of WS-12 writes it
-    .NotApplied
+    let .Some(actor) = world.actor(target) else { return .NotApplied }
+    // one that ends earlier goes on alone
+    if world.rules.opcode("ApplyEffectRepeat") is .Some(opcode) && actor.effects.find_opcode(opcode) is .Some(i) {
+        if actor.effects.effects[i].effect.duration < fx.effect.duration { return .NotApplied }
+    }
+    let .Some(inner) = world.effect_from_file(fx.effect.resource, gemrb.world.signed_of(fx.effect.power), fx.effect.position) else { return .NotApplied }
+    let amount = fx.effect.parameter1
+    // how often, and every how many seconds
+    let (times, seconds) = match fx.effect.parameter2 {
+        0 | 1 => (1u32, 1u32),
+        2 => (amount, 1u32),
+        3 => (1u32, amount),
+        4 => (fx.effect.parameter3, amount),
+        _ => (0u32, 0u32),
+    }
+    if seconds != 0 && world.game.time % ticks_between(world, fx, target, seconds) == 0 {
+        // the inner effect can refresh the target (D1175)
+        hold_entry(mut world, target, mut fx)
+        let caster = caster_ref(world, fx)
+        for _ in 0..times { let _ = apply_queue(mut world, gemrb.world.EffectList { effects: [inner.clone()] }, target, caster, NOWHERE) }
+    }
+    show_own_icon(mut world, target, fx)
+    .Applied
 }
 
 /// fx_add_effects_list: casts a spell on a target that fits, or at the place of the effect.
-fn apply_list(mut _world: gemrb.world.World, _fx: gemrb.world.LiveEffect, _owner: Option<gemrb.world.ScriptableRef>, _target: gemrb.world.ActorId) -> Result needs {
+fn apply_list(mut world: gemrb.world.World, fx: gemrb.world.LiveEffect, owner: Option<gemrb.world.ScriptableRef>, target: gemrb.world.ActorId) -> Result needs {
     std.Log, gemrb.res.Resources, gemrb.world.Effects
 } {
-    // shortcut: a stub that changes nothing, slice 4 of stage 4 of WS-12 writes it
+    if !is_targeted(mut world, owner, target, fx.effect.parameter1, fx.effect.parameter2, fx) { return .NotApplied }
+    // the spell can refresh the target (D1175)
+    end_entry(mut world, target, fx)
+    let (name, level) = (fx.effect.resource, gemrb.world.signed_of(fx.effect.power))
+    if fx.effect.target != TARGET_SELF { gemrb.world.Effects.apply_spell(mut world, name, target, owner, level) } else if owner is .Some(who) && world.area_of(target) is .Some(area) {
+        // without an area there is no place (D1176)
+        gemrb.world.Effects.apply_spell_at(mut world, name, area, fx.effect.position, who, level)
+    }
     .NotApplied
 }
