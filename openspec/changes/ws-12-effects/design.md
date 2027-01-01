@@ -854,10 +854,11 @@ C++ about 600 lines, Blood about 400.
 **Defects.** D1047 (3968), D1048 (6293), D1049 (5041, 5809, 5817, 5826, 5840, 5863, 5872, 5943, 5956, 6412, 6426, `EffectQueue.h:93`), D1051 (3795), D1057 (3922 to 3980), D1064 (5008, 5114), D1164 (`Actor.cpp:1504`, stat 203).
 
 - D1047: the kind 12 protects from weapons with all flags of the first parameter, the kind 13 from those that have none of them (mask = the flags, value = 0). The comment above calls both "arbitrary checks", and all other pairs of this table are "with" and "without".
-- D1057: the opcode starts again in each refresh, as it has the flag `EFFECT_REINIT_ON_LOAD` (662, `EffectQueue.cpp:436` to 439), and the first one writes -1 over the parameter that the kinds 12 and 13 read. The handler translates only while the parameters 3 and 4 are both 0.
+- D1057: the opcode starts again in each refresh, as it has the flag `EFFECT_REINIT_ON_LOAD` (662, `EffectQueue.cpp:436` to 439), and the first one writes -1 over the parameter that the kinds 12 and 13 read. The handler translates only while the parameters 3 and 4 are both 0 and, for the kinds 12 and 13, the first parameter is not -1 yet: with the flags 0 the first application leaves 3 and 4 at 0 (found by the tests of slice 2).
 - D1048: in the enhanced editions, with a second parameter, the dice are rolled in the first application, before the test for 0, so that a spell with dice and no fixed number works too. The second parameter stays, and `first_apply` decides.
 - D1049: also the bit of the minor globe, which took away the levels of Protection:SpellLevel (3578).
-- D1064: sanctuary puts its bits beside those that other effects have set (`SetOverlay` uses the same stat), and the cure takes only the bit `OV_SANCTUARY`, as `CureSanctuary` does (`Actor.cpp:10994`).
+- D1064: sanctuary puts its bits beside those that other effects have set (`SetOverlay` uses the same stat), and the cure takes the bits of the sanctuary effects that are in the list, as the second parameter chooses other bits than `OV_SANCTUARY`. The bits of other effects stay.
+- D1168, D1169 (found by the tests of slice 2): the picture of an overlay goes by the number of the overlay and not only by its name (`overlays.blood`), and the cure of a sanctuary uses the reaction.
 - D1164: no check reads the lost bits (`check_type` looks for the effects themselves), so nobody notices it in a game. But the lines of C++ have 255 in this stat where Blood has the real bits, so the test needs the number.
 
 **`.BitOr` in `stat_changes.blood:112`** stays as it is in C++, as the committed lines of `changes of stats in` use it. No handler of Blood calls it.

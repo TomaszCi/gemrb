@@ -41,7 +41,7 @@ Stages 1 to 3 are split. The planner of each later stage adds its slices to `des
 - [x] 2.2.14 What the second review of stage 2 left: the section "Left from the second review of stage 2" in `migration/blood/ws-12-effects.md`. It goes with slice 1 of stage 3
 - [x] 2.3.1 Stage 3, slice 1 numbers, vectors and tests: first T799 (task 2.2.14), then `WaitingTime`, `LaterWorld` and `stay_in_list`, and T775 to T779 with D1045, D1050, D1055, D1056, D1066 and D1163. The layer `Casting` and the icons of `Enchanted` go
 - [x] 2.3.2 Stage 3, slice 1 numbers, implementation: more of `fx/{stats,states,cures}.blood`, and turning off an icon
-- [ ] 2.3.3 Stage 3, slice 2 protections, vectors and tests: T780 to T783 with D1047 to D1049, D1051, D1057, D1064 and D1164
+- [x] 2.3.3 Stage 3, slice 2 protections, vectors and tests: T780 to T783 with D1047 to D1049, D1051, D1057, D1064 and D1164
 - [ ] 2.3.4 Stage 3, slice 2 protections, implementation: `fx/protections.blood` and `fx/looks.blood`
 - [ ] 2.3.5 Stage 3, slice 3 bodies, vectors and tests: T784 to T788 with D1052, D1054, D1058 to D1063, D1068, D1162 and D1166. Each handler that refreshes its own target has a case that waits in the list. Also the comment in `WorldVectorsOpcodes.h` on AvatarRemovalModifier
 - [ ] 2.3.6 Stage 3, slice 3 bodies, implementation: `fx/{bodies,things,basics}.blood`, the cache of a polymorph, and the trigger of a death out of `death.blood`

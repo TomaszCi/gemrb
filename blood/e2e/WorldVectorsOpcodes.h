@@ -1811,10 +1811,14 @@ static void ManySummons(VectorFile& file, const std::string& game)
 
 // ---- stage 3, slice 1: numbers (T775 to T779) ----
 
-// OpcodeWorld with the StateFiles, where only what belongs to stages 4 and 5 stays in the list and does nothing itself
-static OpcodePeople LaterWorld(const std::string& game)
+// OpcodeWorld with the StateFiles, where only what belongs to stages 4 and 5 stays in the list and does nothing itself. With the pictures of the overlays if "hasPictures".
+static OpcodePeople LaterWorld(const std::string& game, bool hasPictures = false)
 {
-	const OpcodePeople people = OpcodeWorld(game, StateFiles(game));
+	Files files = StateFiles(game);
+	if (hasPictures) {
+		for (const auto& path : FilesIn("gemrb/tests/resources/projectiles/overlays", ".bam")) files[path.substr(path.rfind('/') + 1)] = ReadAll(RepoPath(path));
+	}
+	const OpcodePeople people = OpcodeWorld(game, files);
 	StayInList(eyeOpcodes);
 	StayInList({ "AvatarRemovalModifier", "Cure:CasterHold", "Icon:Remove", "DeathWard", "Bane" });
 	return people;
@@ -2059,15 +2063,16 @@ static void RateOpcodes(VectorFile& file, const std::string& game)
 	}
 }
 
-// Without the number to hit, which has a section of its own (D1056)
-static std::string WithoutHit(std::string text)
+// Without "what" and the word that it begins
+static std::string WithoutWord(std::string text, const std::string& what)
 {
-	for (const std::string what : { " 7=", " hit " }) {
-		const size_t at = text.find(what);
-		if (at != std::string::npos) text.erase(at, text.find(' ', at + what.size()) - at);
-	}
+	const size_t at = text.find(what);
+	if (at != std::string::npos) text.erase(at, text.find(' ', at + what.size()) - at);
 	return text;
 }
+
+// Without the number to hit, which has a section of its own (D1056)
+static std::string WithoutHit(const std::string& text) { return WithoutWord(WithoutWord(text, " 7="), " hit "); }
 
 // Inputs 7706, seed 7706, 300 times: most hit points 1..60 (and as many hit points), six skills 120..200, dead 0..7 (0 is), whether there is a cure behind it 0..3 (0 is) and a second drain 0..1 (only from 30 hit points on, as he must not die of it), then twice levels -2..5 and WaitingTime, never for good (D1055).
 // Both together are at most 5 levels. The lines of LaterSteps without the number to hit, and with three results.
@@ -2108,6 +2113,332 @@ static void DrainOpcodes(VectorFile& file, const std::string& game)
 		}
 		if (isCured) results += "," + AddedBy(people.other, who, OpcodeEffect(OpcodeNumber("Cure:LevelDrain"), 0, 0, FX_DURATION_DELAY_LIMITED, 1));
 		StepsAt(s, n, results, who, laterTicks, [&] { return WithoutHit(OpcodeFacts(before)) + StateMore(who); });
+	}
+}
+
+// ---- stage 3, slice 2: protections (T780 to T783) ----
+
+// Ten bounces, and from 10 on eight protections
+static const std::vector<const char*> guardOpcodes {
+	"Bounce:Projectile", "Bounce:Opcode", "Bounce:SpellLevel", "Bounce:SpellLevelDec", "Bounce:School", "Bounce:SecondaryType", "Bounce:SchoolDec", "Bounce:SecondaryTypeDec", "Bounce:Spell", "Bounce:SpellDec",
+	"Protection:SpellLevelDec", "Protection:School", "Protection:SecondaryType", "Protection:SchoolDec", "Protection:SecondaryTypeDec", "Protection:Spell", "Protection:Spell2", "Protection:SpellDec",
+};
+
+static bool CountsInStat(const std::string& name) { return name.compare(0, 11, "Protection:") == 0 && name.compare(name.size() - 3, 3, "Dec") == 0; }
+
+// What becomes of a spell of "caster" with one effect. It is named like its first effect, or D971 is seen.
+static std::string SpellAnswer(const Actor* caster, Actor* who, int projectile, int power, int school, int type, const std::string& source)
+{
+	auto fx = OpcodeEffect(MARK, 0, 0, FX_DURATION_INSTANT_PERMANENT_AFTER_BONUSES, 0);
+	fx->CasterID = caster->GetGlobalID();
+	fx->Projectile = projectile;
+	fx->Power = power;
+	fx->PrimaryType = school;
+	fx->SecondaryType = type;
+	fx->Resistance = FX_CAN_DISPEL;
+	fx->SourceRef = fx->Resource = ResRef(source);
+	EffectQueue queue;
+	queue.AddEffect(std::move(fx));
+	const int answer = queue.CheckImmunity(who);
+	return answer == 0 ? "resisted" : answer == 1 ? "hit" : "bounced";
+}
+
+// Inputs 7711, seed 7711, 500 times: row of guardOpcodes ("-" for one that the game does not have), first parameter -1..3, second one 0..2, resource 0..2 (0 its source SPWI101, 1 SPWI102, 2 none), a bounce of projectiles in the base 0..3 (0 has it),
+// WaitingTime, a second one in the list 0..3 (0 has it): its row 10..17 (two bounces are D1049) and its numbers as those of the first one. Each line has a spell of the enemy before the facts: projectile, level, school, type 0..2 and source 0..1 (SPWI101,
+// SPWI102). "number added result answer OpcodeFacts", then "number ticks answer OpcodeFacts" with laterTicks. Without the stat 203 if one of them is a protection that counts (D1164).
+static void GuardOpcodes(VectorFile& file, const std::string& game)
+{
+	const OpcodePeople people = LaterWorld(game);
+	Actor* who = people.who;
+	const SavedPerson start(who);
+	const std::vector<const char*> names { "SPWI101", "SPWI102", "" };
+	Section s(file, "opcodes that bounce and protect in " + game);
+	Seed(7711);
+	Inputs in { 7711 };
+	for (int n = 0; n < 500; ++n) {
+		start.Restore();
+		Prepared(who);
+		const int which = in.pick(0, 17);
+		const int first = in.pick(-1, 3);
+		const int second = in.pick(0, 2);
+		const int resource = in.pick(0, 2);
+		const bool hasBounce = in.pick(0, 3) == 0;
+		const WaitingTime time(in);
+		const bool hasOther = in.pick(0, 3) == 0;
+		const int other = in.pick(10, 17);
+		const int otherFirst = in.pick(-1, 3);
+		const int otherSecond = in.pick(0, 2);
+		const int otherResource = in.pick(0, 2);
+		if (hasBounce) Put(who, { { IE_BOUNCE, BNC_PROJECTILE } });
+		Events();
+		const SavedPerson before(who);
+		const auto made = [&](int row, int parameter1, int parameter2, int name, int timing, ieDword duration) {
+			auto fx = OpcodeEffect(OpcodeNumber(guardOpcodes[row]), parameter1, parameter2, timing, duration);
+			fx->SourceRef = ResRef("SPWI101");
+			fx->Resource = ResRef(names[name]);
+			return fx;
+		};
+		if (hasOther && OpcodeNumber(guardOpcodes[other]) >= 0) who->fxqueue.AddEffect(made(other, otherFirst, otherSecond, otherResource, FX_DURATION_INSTANT_PERMANENT_AFTER_BONUSES, 0));
+		const std::string result = OpcodeNumber(guardOpcodes[which]) < 0 ? "-" : AddedBy(people.other, who, made(which, first, second, resource, time.timing, time.duration));
+		const bool hides = CountsInStat(guardOpcodes[which]) || (hasOther && CountsInStat(guardOpcodes[other]));
+		StepsAt(s, n, result, who, laterTicks, [&] {
+			const int projectile = in.pick(0, 2);
+			const int power = in.pick(0, 2);
+			const int school = in.pick(0, 2);
+			const int type = in.pick(0, 2);
+			const int source = in.pick(0, 1);
+			const std::string answer = SpellAnswer(people.other, who, projectile, power, school, type, names[source]);
+			const std::string facts = OpcodeFacts(before);
+			return answer + " " + (hides ? WithoutWord(facts, " 203=") : facts);
+		});
+	}
+}
+
+// Enchantment and flags
+static const std::vector<std::pair<int, ieDword>> guardedWeapons {
+	{ 0, 0 }, { 1, 0 }, { 1, IE_INV_ITEM_MAGICAL }, { 2, IE_INV_ITEM_MAGICAL }, { 3, IE_INV_ITEM_MAGICAL | IE_INV_ITEM_SILVER }, { 0, IE_INV_ITEM_SILVER }, { 0, IE_INV_ITEM_TWOHANDED }, { 4, IE_INV_ITEM_MAGICAL | IE_INV_ITEM_TWOHANDED },
+	{ 0, IE_INV_ITEM_CURSED }, { 1, IE_INV_ITEM_MAGICAL | IE_INV_ITEM_CURSED }, { 0, IE_INV_ITEM_COLDIRON }, { 5, IE_INV_ITEM_MAGICAL | IE_INV_ITEM_SILVER | IE_INV_ITEM_TWOHANDED | IE_INV_ITEM_CURSED | IE_INV_ITEM_COLDIRON },
+};
+
+// A digit for each of guardedWeapons: 1 if he is protected from it
+static std::string ProtectedFrom(const Actor* who)
+{
+	std::string text;
+	const int opcode = OpcodeNumber("Protection:Weapons");
+	for (const auto& weapon : guardedWeapons) text += (who->fxqueue.*Get(ImmuneToWeapon()))(opcode, weapon.first, weapon.second) ? '1' : '0';
+	return text;
+}
+
+// Inputs 7712, seed 7712, 200 times: kind 0..12 (12 is 14, as 12 and 13 are D1047), level 0..4, WaitingTime with 0 and 1 instead of 3 and 4 (D1009). "number added result OpcodeFacts weapons", then "number ticks OpcodeFacts weapons" after 0, 3 and 61 ticks
+static void WeaponOpcodes(VectorFile& file, const std::string& game)
+{
+	const OpcodePeople people = LaterWorld(game);
+	Actor* who = people.who;
+	const SavedPerson start(who);
+	Section s(file, "protection from weapons in " + game);
+	Seed(7712);
+	Inputs in { 7712 };
+	for (int n = 0; n < 200; ++n) {
+		start.Restore();
+		Prepared(who);
+		const int kind = in.pick(0, 12);
+		const int level = in.pick(0, 4);
+		WaitingTime time(in);
+		if (time.timing == FX_DURATION_DELAY_LIMITED) time.timing = FX_DURATION_INSTANT_LIMITED;
+		if (time.timing == FX_DURATION_DELAY_PERMANENT) time.timing = FX_DURATION_INSTANT_PERMANENT;
+		Events();
+		const SavedPerson before(who);
+		const std::string result = AddedOrNone(people.other, who, OpcodeNumber("Protection:Weapons"), level, kind == 12 ? 14 : kind, time);
+		StepsAt(s, n, result, who, { 0, 3, 61 }, [&] { return OpcodeFacts(before) + " " + ProtectedFrom(who); });
+	}
+}
+
+// The names of the pictures on somebody, sorted. One that plays its end does not count and goes, or D989 is seen.
+static std::string PicturesMore(Actor* who)
+{
+	std::vector<std::string> names;
+	for (auto iter = who->vfxQueue.begin(); iter != who->vfxQueue.end();) {
+		if ((*iter)->Phase != P_RELEASE) {
+			names.push_back(Lower(Text((*iter)->ResName)));
+			++iter;
+			continue;
+		}
+		for (auto entry = who->vfxDict.begin(); entry != who->vfxDict.end(); ++entry) {
+			if (entry->second != iter->get()) continue;
+			who->vfxDict.erase(entry);
+			break;
+		}
+		iter = who->vfxQueue.erase(iter);
+	}
+	std::sort(names.begin(), names.end());
+	return "; pictures " + (names.empty() ? "-" : Listed(names, ","));
+}
+
+// ColorMore, and the palette of the body if it is held
+static std::string HeldMore(const Actor* who)
+{
+	const CharAnimations* figure = who->GetAnims();
+	return ColorMore(who) + (figure && figure->lockPalette ? fmt::format(" {:016x}", PaletteHash(figure->PartPalettes[PaletteType::MAIN])) : "");
+}
+
+// Inputs 7713, 300 times, each with the seed 7713 + number: opcode 0..6 of "names" (6 the cure of the sanctuary), second parameter 0..3 (1 if there are a sanctuary and an entanglement, which can share a picture), dead 0..5 (0 is), what he is 0..9 (0 and 1
+// with the spell state 29 or 55, which a refresh takes away), a member 0..1, WaitingTime, a second opcode 0..1 (1 has it) 0..6 with the same second parameter, WaitingTime. Nothing else has an overlay beside a sanctuary (D1064).
+// The lines of StepsAt with laterTicks: OpcodeFacts, StateMore, HeldMore and PicturesMore.
+static void OverlayOpcodes(VectorFile& file, const std::string& game)
+{
+	const OpcodePeople people = LaterWorld(game, true);
+	Map* map = people.who->GetCurrentArea();
+	const std::vector<const char*> names { "Overlay:Sanctuary", "Overlay:Entangle", "Overlay:MinorGlobe", "Overlay:ShieldGlobe", "Overlay:Web", "Overlay:Grease", "Cure:Sanctuary" };
+	Section s(file, "opcodes of overlays in " + game);
+	Inputs in { 7713 };
+	for (int n = 0; n < 300; ++n) {
+		const int which = in.pick(0, 6);
+		int second = in.pick(0, 3);
+		const bool isDead = in.pick(0, 5) == 0;
+		const int state = in.pick(0, 9);
+		const bool joins = in.pick(0, 1) != 0;
+		const WaitingTime time(in);
+		const bool isTwice = in.pick(0, 1) != 0;
+		const int other = in.pick(0, 6);
+		const WaitingTime otherTime(in);
+		if (isTwice && which + other == 1) second = 1;
+		Actor* who = NewTarget(map, 7713 + n, { { IE_STATE_ID, isDead ? STATE_DEAD : 0 } }, joins);
+		who->RefreshEffects();
+		if (state < 2) who->SetSpellState(state ? SS_AEGIS : SS_FREEACTION);
+		Events();
+		Seed(7713 + n);
+		const SavedPerson before(who);
+		std::string results = AddedOrNone(people.other, who, OpcodeNumber(names[which]), 0, second, time);
+		if (isTwice) results += "," + AddedOrNone(people.other, who, OpcodeNumber(names[other]), 0, second, otherTime);
+		StepsAt(s, n, results, who, laterTicks, [&] { return OpcodeFacts(before) + StateMore(who) + HeldMore(who) + PicturesMore(who); });
+		Gone(map, who);
+	}
+}
+
+// Inputs 7714, 400 times, each with the seed 7714 + number: a MirrorImage or a stone skin 0..1, a mage 0..1 of the level 0..30, second parameter 0..1, skins 0..5, dead 0..5 (0 is), a sound of its own 0..1 (1 is OWNSOUND), WaitingTime, another one 0..3
+// (0 the same opcode, 1 eight or fewer images in the list for the first opcode), images 0..8, its second parameter 0..1, WaitingTime. Behind each line a hit 0..2 (0 is) takes 1..3 of all images or skins.
+// The lines of StepsAt with laterTicks: OpcodeFacts, StateMore and HeldMore.
+static void ImageOpcodes(VectorFile& file, const std::string& game)
+{
+	const OpcodePeople people = LaterWorld(game);
+	Map* map = people.who->GetCurrentArea();
+	const int modifier = OpcodeNumber("MirrorImageModifier");
+	Section s(file, "opcodes of images and skins in " + game);
+	Inputs in { 7714 };
+	for (int n = 0; n < 400; ++n) {
+		const bool isSkin = in.pick(0, 1) != 0;
+		const bool isMage = in.pick(0, 1) != 0;
+		const int level = in.pick(0, 30);
+		const int kind = in.pick(0, 1);
+		const int skins = in.pick(0, 5);
+		const bool isDead = in.pick(0, 5) == 0;
+		const bool hasSound = in.pick(0, 1) != 0;
+		const WaitingTime time(in);
+		const int another = in.pick(0, 3);
+		const int images = in.pick(0, 8);
+		const int otherKind = in.pick(0, 1);
+		const WaitingTime otherTime(in);
+		Actor* who = NewTarget(map, 7714 + n, { { IE_CLASS, isMage ? 1 : 2 }, { IE_LEVEL, level }, { IE_STATE_ID, isDead ? STATE_DEAD : 0 } }, true);
+		who->RefreshEffects();
+		Events();
+		Seed(7714 + n);
+		const SavedPerson before(who);
+		const int opcode = OpcodeNumber(isSkin ? "StoneSkinModifier" : "MirrorImage");
+		const int counter = isSkin ? opcode : modifier;
+		const auto added = [&](int parameter2, const WaitingTime& when) -> std::string {
+			if (opcode < 0) return "-";
+			auto fx = OpcodeEffect(opcode, isSkin ? skins : 0, parameter2, when.timing, when.duration);
+			if (hasSound) fx->Resource = ResRef("OWNSOUND");
+			return AddedBy(people.other, who, std::move(fx));
+		};
+		if (another == 1 && !isSkin) InList(who, modifier, images, otherKind);
+		std::string results = added(kind, time);
+		if (another == 0) results += "," + added(otherKind, otherTime);
+		StepsAt(s, n, results, who, laterTicks, [&] {
+			const std::string facts = OpcodeFacts(before) + StateMore(who) + HeldMore(who);
+			const bool isHit = in.pick(0, 2) == 0;
+			const int taken = in.pick(1, 3);
+			EffectRef ref { isSkin ? "StoneSkinModifier" : "MirrorImageModifier", -1 };
+			if (isHit && counter >= 0) who->fxqueue.DecreaseParam1OfEffect(ref, taken);
+			return facts;
+		});
+		Gone(map, who);
+	}
+}
+
+// Inputs 7715, seed 7715, 300 times: opcode 0..3 of "names", level 0..9, school or type 0..2, WaitingTime, 0..8 marks, each with a source 0..2 (SPWI101 to SPWI103), school 0..2, type 0..2, level 0..9 and timing 0..2 (1, 2, 9). The dispelling one has the source
+// SPWI110 and the school and type 9, as C++ also finds one that is over. The lines of StepsAt with laterTicks: OpcodeFacts.
+static void SchoolOpcodes(VectorFile& file, const std::string& game)
+{
+	const OpcodePeople people = LaterWorld(game);
+	core->GetDictionary().Set("EnableRollFeedback", 1);
+	Actor* who = people.who;
+	const SavedPerson start(who);
+	const std::vector<const char*> names { "DispelSchool", "DispelSecondaryType", "DispelSchoolOne", "DispelSecondaryTypeOne" };
+	const std::vector<const char*> sources { "SPWI101", "SPWI102", "SPWI103" };
+	Section s(file, "opcodes that dispel a school in " + game);
+	Seed(7715);
+	Inputs in { 7715 };
+	for (int n = 0; n < 300; ++n) {
+		start.Restore();
+		Prepared(who);
+		const int which = in.pick(0, 3);
+		const int level = in.pick(0, 9);
+		const int kind = in.pick(0, 2);
+		const WaitingTime time(in);
+		const int marks = in.pick(0, 8);
+		Events();
+		const SavedPerson before(who);
+		for (int i = 0; i < marks; ++i) {
+			const int source = in.pick(0, 2);
+			const int school = in.pick(0, 2);
+			const int type = in.pick(0, 2);
+			const int power = in.pick(0, 9);
+			const int timing = in.pick(0, 2);
+			auto mark = OpcodeEffect(MARK, i, 0, std::vector<int> { FX_DURATION_INSTANT_PERMANENT, FX_DURATION_INSTANT_WHILE_EQUIPPED, FX_DURATION_INSTANT_PERMANENT_AFTER_BONUSES }[timing], 0);
+			mark->SourceRef = ResRef(sources[source]);
+			mark->PrimaryType = school;
+			mark->SecondaryType = type;
+			mark->Power = power;
+			who->fxqueue.AddEffect(std::move(mark));
+		}
+		std::string result = "-";
+		if (OpcodeNumber(names[which]) >= 0) {
+			auto fx = OpcodeEffect(OpcodeNumber(names[which]), level, kind, time.timing, time.duration);
+			fx->SourceRef = ResRef("SPWI110");
+			fx->PrimaryType = fx->SecondaryType = 9;
+			result = AddedBy(people.other, who, std::move(fx));
+		}
+		StepsAt(s, n, result, who, laterTicks, [&] { return OpcodeFacts(before); });
+	}
+}
+
+// Inputs 7716, seed 7716, 400 times: opcode 0..9 (0 to 3 DetectAlignment, 4 and 5 Reveal:Magic, 6 Reveal:Area, 7 Dither, 8 Reveal:Creatures, 9 VisualAnimationEffect, "-" for one that the game does not have), kind 0..5, alignment 0..9 of "alignments", first
+// parameter 0..2 (0, 0x336699ff, 0xff; for the area 0..1), a mark 0..2 (0 none, 1 one that can be dispelled, 2 one that cannot), speed 0..1 (1 is 20), whether the map is known 0..1, whether there is a target 0..3 (only for the area, 0 is without),
+// WaitingTime. The lines of StepsAt with laterTicks: OpcodeFacts, ColorMore and the hash of the known map.
+static void RevealOpcodes(VectorFile& file, const std::string& game)
+{
+	const OpcodePeople people = LaterWorld(game);
+	Actor* who = people.who;
+	Map* map = who->GetCurrentArea();
+	const SavedPerson start(who);
+	const std::vector<const char*> names { "DetectAlignment", "DetectAlignment", "DetectAlignment", "DetectAlignment", "Reveal:Magic", "Reveal:Magic", "Reveal:Area", "Dither", "Reveal:Creatures", "VisualAnimationEffect" };
+	const std::vector<int> alignments { 0, 0x11, 0x12, 0x13, 0x21, 0x22, 0x23, 0x31, 0x32, 0x33 };
+	const std::vector<ieDword> colors { 0, 0x336699ff, 0xff };
+	Section s(file, "opcodes that reveal in " + game);
+	Seed(7716);
+	Inputs in { 7716 };
+	for (int n = 0; n < 400; ++n) {
+		start.Restore();
+		Prepared(who);
+		const int which = in.pick(0, 9);
+		const int kind = in.pick(0, 5);
+		const int alignment = in.pick(0, 9);
+		const int color = in.pick(0, 2);
+		const int mark = in.pick(0, 2);
+		const bool hasSpeed = in.pick(0, 1) != 0;
+		const bool isKnown = in.pick(0, 1) != 0;
+		const bool hasTarget = in.pick(0, 3) != 0 || which != 6;
+		const WaitingTime time(in);
+		const bool isMagic = which == 4 || which == 5;
+		Put(who, { { IE_ALIGNMENT, alignments[alignment] } });
+		map->FillExplored(isKnown);
+		Events();
+		const SavedPerson before(who);
+		if (mark) {
+			auto fx = OpcodeEffect(MARK, 0, 0, FX_DURATION_INSTANT_PERMANENT_AFTER_BONUSES, 0);
+			fx->Resistance = mark == 1 ? FX_CAN_DISPEL : FX_NO_RESIST_NO_DISPEL;
+			who->fxqueue.AddEffect(std::move(fx));
+		}
+		std::string result = "-";
+		const int opcode = OpcodeNumber(names[which]);
+		if (opcode >= 0) {
+			auto fx = OpcodeEffect(opcode, which == 6 ? color % 2 : colors[color], isMagic ? (hasSpeed ? 20 << 16 : 0) : kind, time.timing, time.duration);
+			EffectQueue queue;
+			queue.SetOwner(people.other);
+			result = ResultName(queue.AddEffect(std::move(fx), people.other, hasTarget ? who : nullptr, who->Pos));
+		}
+		StepsAt(s, n, result, who, laterTicks, [&] { return OpcodeFacts(before) + ColorMore(who) + fmt::format(" map {:016x}", BitsHash(map->ExploredBitmap)); });
 	}
 }
 
@@ -2163,6 +2494,14 @@ static void OpcodeVectors(VectorFile& file)
 		{ "buttons", { "bg2", "iwd2" }, ButtonOpcodes },
 		{ "rates", { "bg1", "bg2", "bg2ee", "iwd2" }, RateOpcodes },
 		{ "level drain", { "bg2", "how", "iwd2" }, DrainOpcodes },
+	});
+	run({
+		{ "guards", { "bg2", "iwd2" }, GuardOpcodes },
+		{ "weapons", { "bg2" }, WeaponOpcodes },
+		{ "overlays", { "bg2", "bg2ee", "how", "iwd2" }, OverlayOpcodes },
+		{ "images", { "bg2", "how", "pst" }, ImageOpcodes },
+		{ "schools", { "bg2", "iwd2" }, SchoolOpcodes },
+		{ "reveals", { "bg2", "pst" }, RevealOpcodes },
 	});
 }
 
@@ -2813,6 +3152,165 @@ static void KnownOpcodes(VectorFile& file)
 				s.Line("{} {} = {} {}", amount, step, StatOf(who, IE_MOVEMENTRATE), IconsOf(who->PCStats->States));
 			}
 			Events();
+		}
+	});
+	// Effects with the parameters 3 and 1 and the resource SPWI101, one after the other: "case step = stat of the bounces, of the minor globe, answers" when they are added and in refreshes after 0 and 3 ticks. The answers (bounced, hit, resisted) are those to
+	// five spells, each with only one of: the projectile 1, the school 1, the type 1, the name SPWI101 and the level 1. The level 1 is not the 3 of the protection.
+	const std::string bounces = "bounces beside each other (D1049)";
+	Guarded(file, "opcodes: " + bounces, [&] {
+		const OpcodePeople people = LaterWorld("bg2");
+		Actor* who = people.who;
+		const SavedPerson start(who);
+		const std::vector<std::vector<const char*>> cases {
+			{ "Bounce:Projectile", "Bounce:School" }, { "Bounce:School", "Bounce:Projectile" }, { "Bounce:Spell", "Bounce:SecondaryType", "Bounce:SpellLevelDec" },
+			{ "Protection:SpellLevel", "Overlay:MinorGlobe" }, { "Overlay:MinorGlobe", "Protection:SpellLevel" },
+		};
+		Section s(file, bounces, Section::ALL);
+		for (size_t n = 0; n < cases.size(); ++n) {
+			start.Restore();
+			const auto line = [&](const std::string& step) {
+				std::string answers;
+				for (int i = 0; i < 5; ++i) answers += SpellAnswer(people.other, who, i == 0, i == 4, i == 1, i == 2, i == 3 ? "SPWI101" : "").substr(0, 1);
+				s.Line("{} {} = {} {} {}", n, step, StatOf(who, IE_BOUNCE), StatOf(who, IE_MINORGLOBE), answers);
+			};
+			for (const char* name : cases[n]) {
+				auto fx = OpcodeEffect(OpcodeNumber(name), 3, 1, FX_DURATION_INSTANT_PERMANENT_AFTER_BONUSES, 0);
+				fx->Resource = ResRef("SPWI101");
+				AddedBy(people.other, who, std::move(fx));
+			}
+			line("added");
+			for (const int ticks : { 0, 3 }) {
+				core->GetGame()->GameTime = EFFECT_TIME + ticks;
+				who->RefreshEffects();
+				line(std::to_string(ticks));
+			}
+			Events();
+		}
+	});
+	// "kind flags step = ProtectedFrom" with four sets of flags, when it is added and in refreshes after 0, 3 and 7 ticks
+	const std::string weapons = "protection from weapons with chosen flags (D1047, D1057)";
+	Guarded(file, "opcodes: " + weapons, [&] {
+		const OpcodePeople people = LaterWorld("bg2");
+		Actor* who = people.who;
+		const SavedPerson start(who);
+		Section s(file, weapons, Section::ALL);
+		for (const int kind : { 12, 13 }) {
+			for (const ieDword flags : { IE_INV_ITEM_MAGICAL, IE_INV_ITEM_SILVER, IE_INV_ITEM_MAGICAL | IE_INV_ITEM_SILVER, IE_INV_ITEM_TWOHANDED }) {
+				start.Restore();
+				AddedBy(people.other, who, OpcodeEffect(OpcodeNumber("Protection:Weapons"), flags, kind, FX_DURATION_INSTANT_PERMANENT_AFTER_BONUSES, 0));
+				s.Line("{} {} added = {}", kind, flags, ProtectedFrom(who));
+				for (const int ticks : { 0, 3, 7 }) {
+					core->GetGame()->GameTime = EFFECT_TIME + ticks;
+					who->RefreshEffects();
+					s.Line("{} {} {} = {}", kind, flags, ticks, ProtectedFrom(who));
+				}
+				Events();
+			}
+		}
+	});
+	// Each protection that counts, alone (0) and behind Protection:School (1): "name beside step = the stat" when it is added and in a refresh
+	const std::string counting = "a counting protection in the stat (D1164)";
+	Guarded(file, "opcodes: " + counting, [&] {
+		const OpcodePeople people = LaterWorld("bg2");
+		Actor* who = people.who;
+		const SavedPerson start(who);
+		Section s(file, counting, Section::ALL);
+		for (const char* name : { "Protection:SpellLevelDec", "Protection:SchoolDec", "Protection:SecondaryTypeDec", "Protection:SpellDec" }) {
+			if (OpcodeNumber(name) < 0) continue;
+			for (int beside = 0; beside < 2; ++beside) {
+				start.Restore();
+				if (beside) AddedBy(people.other, who, OpcodeEffect(OpcodeNumber("Protection:School"), 0, 1, FX_DURATION_INSTANT_PERMANENT_AFTER_BONUSES, 0));
+				auto fx = OpcodeEffect(OpcodeNumber(name), 3, 1, FX_DURATION_INSTANT_PERMANENT_AFTER_BONUSES, 0);
+				fx->Resource = ResRef("SPWI101");
+				AddedBy(people.other, who, std::move(fx));
+				for (int step = 0; step < 2; ++step) {
+					if (step) who->RefreshEffects();
+					s.Line("{} {} {} = {}", name, beside, step, StatOf(who, IE_IMMUNITY));
+				}
+				Events();
+			}
+		}
+	});
+	// A sanctuary with the second parameter 1 to 3 behind (0) or before (1) a Protection:School, whose overlay is the spell trap, then the cure: "second order step = the stat PicturesMore" when they are added, in refreshes after 0 and 3 ticks, when it is cured and in
+	// refreshes after 7 and 8 ticks
+	const std::string beside = "a sanctuary beside other overlays (D1064, D1169)";
+	Guarded(file, "opcodes: " + beside, [&] {
+		const OpcodePeople people = LaterWorld("bg2", true);
+		Map* map = people.who->GetCurrentArea();
+		Section s(file, beside, Section::ALL);
+		for (int second = 1; second < 4; ++second) {
+			for (int order = 0; order < 2; ++order) {
+				Actor* who = NewTarget(map, 7718, {});
+				who->RefreshEffects();
+				Events();
+				const auto add = [&](const char* name) { AddedBy(people.other, who, OpcodeEffect(OpcodeNumber(name), 0, second, FX_DURATION_INSTANT_PERMANENT_AFTER_BONUSES, 0)); };
+				const auto line = [&](const std::string& step) { s.Line("{} {} {} = {}{}", second, order, step, StatOf(who, IE_SANCTUARY), PicturesMore(who)); };
+				const auto refresh = [&](int ticks) {
+					core->GetGame()->GameTime = EFFECT_TIME + ticks;
+					who->RefreshEffects();
+					line(std::to_string(ticks));
+				};
+				add(order ? "Overlay:Sanctuary" : "Protection:School");
+				add(order ? "Protection:School" : "Overlay:Sanctuary");
+				line("added");
+				refresh(0);
+				refresh(3);
+				add("Cure:Sanctuary");
+				line("cured");
+				refresh(7);
+				refresh(8);
+				Gone(map, who);
+			}
+		}
+	});
+	// Dice 1d4, 1d6, 2d4 and 3d6 with 0 to 3 more skins, each with the seed 7717 + number: "dice sides more step draws number = skins, sound" when it is added and in refreshes after 0, 3, 7 and 60 ticks
+	const std::string skins = "the dice of a stone skin in BG2 EE (D1048)";
+	Guarded(file, "opcodes: " + skins, [&] {
+		const OpcodePeople people = LaterWorld("bg2ee");
+		Actor* who = people.who;
+		const SavedPerson start(who);
+		Section s(file, skins, Section::ALL);
+		int n = 0;
+		for (const auto& dice : std::vector<std::pair<int, int>> { { 1, 4 }, { 1, 6 }, { 2, 4 }, { 3, 6 } }) {
+			for (int more = 0; more < 4; ++more) {
+				start.Restore();
+				Events();
+				Seed(7717 + n++);
+				const auto line = [&](const std::string& step) {
+					const int draws = Draws();
+					s.Line("{} {} {} {} draws {} = {}{}", dice.first, dice.second, more, step, draws, StatOf(who, IE_STONESKINS), Events());
+				};
+				auto fx = OpcodeEffect(OpcodeNumber("StoneSkinModifier"), more, 1, FX_DURATION_INSTANT_PERMANENT_AFTER_BONUSES, 0);
+				fx->DiceThrown = dice.first;
+				fx->DiceSides = dice.second;
+				AddedBy(people.other, who, std::move(fx));
+				line("added");
+				for (const int ticks : { 0, 3, 7, 60 }) {
+					core->GetGame()->GameTime = EFFECT_TIME + ticks;
+					who->RefreshEffects();
+					line(std::to_string(ticks));
+				}
+			}
+		}
+	});
+	// Each overlay with the second parameter 1 and the picture OWNEE, which begins after a second and lasts for one: "name step PicturesMore" in refreshes after 0, 15, 29, 30 and 45 ticks
+	const std::string own = "the picture of an overlay in BG2 EE stays (D1168)";
+	Guarded(file, "opcodes: " + own, [&] {
+		const OpcodePeople people = LaterWorld("bg2ee", true);
+		Map* map = people.who->GetCurrentArea();
+		Section s(file, own, Section::ALL);
+		for (const char* name : { "Overlay:Sanctuary", "Overlay:Entangle", "Overlay:MinorGlobe", "Overlay:ShieldGlobe", "Overlay:Web", "Overlay:Grease" }) {
+			Actor* who = NewTarget(map, 7719, {});
+			who->RefreshEffects();
+			auto fx = OpcodeEffect(OpcodeNumber(name), 0, 1, FX_DURATION_DELAY_LIMITED, 1);
+			fx->Resource = ResRef("OWNEE");
+			AddedBy(people.other, who, std::move(fx));
+			for (const int ticks : { 0, 15, 29, 30, 45 }) {
+				core->GetGame()->GameTime = EFFECT_TIME + ticks;
+				who->RefreshEffects();
+				s.Line("{} {}{}", name, ticks, PicturesMore(who));
+			}
+			Gone(map, who);
 		}
 	});
 }
