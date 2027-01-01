@@ -11,7 +11,7 @@ Times of the stages 1 to 4: in `log.md`.
 
 ## Numbers
 
-- Next free: R359, T827, D1181, and 139 for an unsure result. Search before use.
+- Next free: R359, T827, D1181, and 144 for an unsure result. Search before use.
 - D1095 to D1102 are read and not run. The planner confirms each one. D1103 to D1114 are free for this stage.
 
 ## How an opcode is added
@@ -19,7 +19,7 @@ Times of the stages 1 to 4: in `log.md`.
 - `design.md`, "Data model": the shape of a handler and the rules for nested calls. Examples: `blood/fx/stats.blood` for a handler that changes a stat, `blood/fx/states.blood` for a
   state, `blood/fx/harm.blood` for one that hurts, `blood/fx/spells.blood` for one that casts, `blood/fx/contingencies.blood` for one that casts and stays.
 - Helpers in `blood/fx/stats.blood`: `change`, `set_to` and `by_timing` for stats, and `keep` to write the effect back before a nested call.
-- **A handler whose work can refresh its own target** calls `end_entry` first if it ends, or `hold_entry` and later `put_back` if it stays. The entry then has the mark `is_working`, and the
+- **A handler whose work can refresh its own target** calls `end_entry` first if it ends, or `hold_entry` if it stays (the queue writes it back). The entry then has the mark `is_working`, and the
   nested refresh passes it over. So what ends the entry meanwhile wins. The table "The handlers that refresh" in `design.md`, "Stage 4", is the model: make one for stage 5 while planning.
 - What stands behind such an entry in the list works twice in that refresh, as in C++ (open point 137).
 - Permanent effects that change the base again in each refresh are D1029 and here D1101.
@@ -51,5 +51,5 @@ Times of the stages 1 to 4: in `log.md`.
 ## For the user
 
 - Level drain makes hitting harder in all games (D1056). It is built that way. The user can still change this.
-- The open points 104 to 138 are kept as in C++, see `migration/blood/ws-12-effects.md`.
+- The open points 104 to 143 are kept, see `migration/blood/ws-12-effects.md`.
 - Stage 7 needs the files of BG1 and BG2 in the folder that the tests with the tag `game` use. It is absent in this container.

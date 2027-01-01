@@ -562,7 +562,7 @@ The opcodes from 0xe7 on SHALL change stats, states and the use of things as in 
 - **GIVEN** each opcode that changes a stat, sets a stat or names a song or a spell for a backstab, and critical hits for a kind of weapon
 - **WHEN** a Blood test applies them with each kind of change, with and without a delay, and refreshes the target
 - **THEN** the stats, the song, the list and the results are those of C++
-- **AND** a bonus for a kind of weapon stays while another one is in use, adds nothing then, and works again when its weapon is back (D1180)
+- **AND** a bonus for a kind of weapon stays while another one is in use, adds nothing then, and works again from the next refresh on when its weapon is back (D1180)
 
 #### Scenario: T806 Concealment, a bonus to hit and a dodge
 - **GIVEN** concealments of 0 to 100 percent on both sides of a blow, a bonus to hit that lasts for good, and dodges with their special bits
@@ -617,7 +617,7 @@ Images SHALL follow their master, and things, hit points and used spells SHALL c
 - **GIVEN** a caster with things, a book and effects, and each kind of image
 - **WHEN** a Blood test makes the image
 - **THEN** its stats, things, book, script, spell and end are those of C++
-- **AND** its effects are those of the caster with the same numbers and times, they do not reach the party, and an image with a delay is made once, also if another one waits (D1094)
+- **AND** its effects are those of the caster with the same numbers and times, they do not reach the party, and an image with a delay is made once, also if another one waits or if it comes from an inner effect, and a repetition makes one each time (D1094)
 
 #### Scenario: T814 Images and their masters
 - **GIVEN** a master with an image of each kind

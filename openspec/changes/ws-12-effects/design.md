@@ -95,7 +95,7 @@ Each stage starts after the one before it is ticked in `tasks.md`.
 - **Fills in:** the rest of the above, removing map notes, a copy of an actor with all that he has, puppets, and a mark for an effect whose handler goes on after a nested call (`is_working`). The five slices, the vectors, what each handler does after a nested call and what waited for this stage are in the section "Stage 4" at the end of this file. 0xe8 (6457 to 6713) with 0xea and 0x100 to 0x102 is a slice of its own.
 - **From WS-11:** `death.blood:240` with ProjectImage (6836), `stats.blood:407` with PuppetMarker (6890), and the short rest (`rest.blood:455`).
 - **Defects:** D1070 to D1094 and D1172 to D1180. D1070 to D1090 were confirmed by reading the lines, and none was dropped. D1077 is corrected in both places. The table is in `proposal.md`.
-- **Open points:** 104 to 138 in `migration/blood/ws-12-effects.md`. 101 is settled in slice 2. Level drain (D1056), slow poison (D1086) and the order of a short rest were decided by the user.
+- **Open points:** 104 to 143 in `migration/blood/ws-12-effects.md`. 101 is settled in slice 2. Level drain (D1056), slow poison (D1086) and the order of a short rest were decided by the user.
 
 ### Stage 5
 
@@ -1167,7 +1167,7 @@ With code of their own:
 - `explore(u)` (7348), `disable_summons(u)` (7403), `chaos_shield(u)` (7827: the amount, one of two icons, the overlay of a bounce).
 - `force_surge(u)` (7596) is `change(…, 1, parameter2, false)`. The value is always 1 and the kind is the second parameter, see open point 107.
 - `scripting_state(u)` (7612): the numbers 0 to 99. C++ allows 100, which is the stat 256 and changes nothing. `change_stat` refuses it too.
-- `critical_bonus(u)` (7849, D1176): `World.is_about_weapon` of `attack.blood:222`, which loses its `priv`, with the weapon in use. The weapon counts only if the effect asks for it: the kind 1, a type of thing, or `is_variable` 1 to 3. While the weapon does not fit, the effect stays in the list and adds nothing (D1180). That is so for a weapon without a file too: it does not fit. A plain bonus works without any file, as T784 needs.
+- `critical_bonus(u)` (7849, D1176): `World.is_about_weapon` of `attack.blood:222`, which loses its `priv`, with the weapon in use. The weapon counts only if the effect asks for it: the kind 1, a type of thing, or `is_variable` 1 to 3. While the weapon does not fit, the effect stays in the list and adds nothing (D1180). The stat follows the weapon only in a refresh (open point 139). That is so for a weapon without a file too: it does not fit. A plain bonus works without any file, as T784 needs.
 - `concealment(u)` (8078, D1077) and `uncanny_dodge(u)` (8098, D1079, D1080), see below.
 - `set_stat(mut world, mut fx, target)` (8137): the kind of the change is the high word. 387 to 399 become DamageBonusModifier2 with the second parameter of the table `4, 2, 9, 3, 1, 8, 6, 5, 10, 7, 11, 12, 13`, 400 is the encumbrance, and all others from 256 on end.
 - `save_bonus(u)` (8271): the five of `SAVING_THROWS`, each with `change`.
@@ -1274,7 +1274,7 @@ C++ about 200 lines and 150 of `Actor.cpp`, Blood about 380.
 
 **Defects.** D1076 (7156), D1087 (7153), D1088 (`Actor.cpp:9346`), D1089 (`Actor.cpp:9349`), D1090 (`Actor.cpp:9339`), D1094 (6840, `Actor.cpp:10760`, 2702), D1175 for DropWeapon, D1176 for MassRaiseDead without an owner, D1178 (8632 to 8634).
 
-- D1094: in C++ each effect of the list is applied to the copy **for the first time**. So the aid of a cleric adds its hit points to a base that has them already, dice are rolled again, an effect with a delay counts it again from a number that is already a time of the game, and an effect for the whole party reaches the party a second time. A ProjectImage that waited is in the list and makes a copy of the copy, without end. Blood gives the copy the entries as they are, without those that have ended and without all of ProjectImage, and refreshes it. Another ProjectImage that still waits would make one more image from each copy.
+- D1094: in C++ each effect of the list is applied to the copy **for the first time**. So the aid of a cleric adds its hit points to a base that has them already, dice are rolled again, an effect with a delay counts it again from a number that is already a time of the game, and an effect for the whole party reaches the party a second time. A ProjectImage that waited is in the list and makes a copy of the copy, without end. Blood gives the copy the entries as they are, without those that have ended, without all of ProjectImage and without one that is working (the image can come from the inner effect of an ApplyEffect, a curse or a repetition), and refreshes it. Another ProjectImage that still waits would make one more image from each copy.
   The vectors compare copies with effects that do nothing else the first time.
 - In C++ the caster of the effects of an image is the image, as each one is added anew. In Blood it stays the one of the entry (a part of D1094). The test replaces it.
 - The script of a mislead image: only its name counts. The AI flag that C++ hands on has no effect, as its slot is not that of the AI script (`Scriptable.cpp:135`).
