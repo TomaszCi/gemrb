@@ -281,6 +281,41 @@ static void OpcodeSteps(Section& s, int n, const std::string& results, const Sav
 	}
 }
 
+// As OpcodeTime, for the sections of stage 3: timing 0..7 of 0, 1, 2, 9, 3, 4 (both with a delay), 7 (a time) and 10 (ticks), length 1..6 (seconds for 0, 3 and 4, ticks for 10 and from now for 7, else 0).
+// With 3, 4 and 7 the handler works for the first time inside of a refresh.
+struct WaitingTime {
+	int timing;
+	ieDword duration;
+
+	explicit WaitingTime(Inputs& in)
+	{
+		timing = std::vector<int> { FX_DURATION_INSTANT_LIMITED, FX_DURATION_INSTANT_PERMANENT, FX_DURATION_INSTANT_WHILE_EQUIPPED, FX_DURATION_INSTANT_PERMANENT_AFTER_BONUSES, FX_DURATION_DELAY_LIMITED, FX_DURATION_DELAY_PERMANENT,
+					    FX_DURATION_AFTER_EXPIRES, FX_DURATION_INSTANT_LIMITED_TICKS }[in.pick(0, 7)];
+		const int length = in.pick(1, 6);
+		const bool hasLength = timing == FX_DURATION_INSTANT_LIMITED || timing == FX_DURATION_DELAY_LIMITED || timing == FX_DURATION_DELAY_PERMANENT || timing == FX_DURATION_INSTANT_LIMITED_TICKS;
+		duration = timing == FX_DURATION_AFTER_EXPIRES ? EFFECT_TIME + length : hasLength ? length : 0;
+	}
+	// For what has a defect when it lasts for good: 9 instead of 1, and 3 instead of 4
+	void Ends()
+	{
+		if (timing == FX_DURATION_INSTANT_PERMANENT) timing = FX_DURATION_INSTANT_PERMANENT_AFTER_BONUSES;
+		if (timing == FX_DURATION_DELAY_PERMANENT) timing = FX_DURATION_DELAY_LIMITED;
+	}
+};
+
+static const std::vector<int> laterTicks { 0, 3, 7, 60, 61, 120 };
+
+// The lines of OpcodeSteps for refreshes so many ticks later, each with "facts"
+static void StepsAt(Section& s, int n, const std::string& results, Actor* who, const std::vector<int>& ticks, const std::function<std::string()>& facts)
+{
+	s.Line("{} added {} {}", n, results, facts());
+	for (const int after : ticks) {
+		core->GetGame()->GameTime = EFFECT_TIME + after;
+		who->RefreshEffects();
+		s.Line("{} {} {}", n, after, facts());
+	}
+}
+
 // The highest kind, the amounts and the highest base stat, 0 for one that stays as it is
 struct NumberOpcode {
 	const char* name;
@@ -535,16 +570,21 @@ static void StayInList(const std::vector<const char*>& names)
 	}
 }
 
-// OpcodeWorld where the opcodes that these handlers only add or take away do nothing themselves and stay in the list: their handlers belong to later slices and stages. With files that the repository does not have for the games, as
-// C++ ends without them: the actions of a panic (tests/resources/state/orders), and for BG2 EE the numbers of the classes (tests/resources/effects/ee).
-static OpcodePeople StateWorld(const std::string& game)
+// What the repository does not have for the games, as C++ ends without them: the actions of a panic (tests/resources/state/orders), and for BG2 EE the numbers of the classes (tests/resources/effects/ee)
+static Files StateFiles(const std::string& game)
 {
 	Files files;
 	const std::string folder = game == "bg2ee" ? "gemrb/tests/resources/effects/ee" : "gemrb/tests/resources/state/orders";
 	for (const char* end : { ".ids", ".2da" }) {
 		for (const auto& path : FilesIn(folder, end)) files[path.substr(path.rfind('/') + 1)] = ReadAll(RepoPath(path));
 	}
-	const OpcodePeople people = OpcodeWorld(game, files);
+	return files;
+}
+
+// OpcodeWorld with the StateFiles, where the opcodes that these handlers only add or take away do nothing themselves and stay in the list: their handlers belong to later slices and stages
+static OpcodePeople StateWorld(const std::string& game)
+{
+	const OpcodePeople people = OpcodeWorld(game, StateFiles(game));
 	StayInList({ "Icon:Display", "AnimationStateChange", "State:HoldNoIcon" });
 	StayInList(eyeOpcodes);
 	return people;
@@ -1769,6 +1809,308 @@ static void ManySummons(VectorFile& file, const std::string& game)
 	}
 }
 
+// ---- stage 3, slice 1: numbers (T775 to T779) ----
+
+// OpcodeWorld with the StateFiles, where only what belongs to stages 4 and 5 stays in the list and does nothing itself
+static OpcodePeople LaterWorld(const std::string& game)
+{
+	const OpcodePeople people = OpcodeWorld(game, StateFiles(game));
+	StayInList(eyeOpcodes);
+	StayInList({ "AvatarRemovalModifier", "Cure:CasterHold", "Icon:Remove", "DeathWard", "Bane" });
+	return people;
+}
+
+// With laterTicks. An opcode of -1 is one that the game does not have.
+static void LaterSteps(Section& s, int n, const std::string& results, const SavedPerson& before)
+{
+	StepsAt(s, n, results, before.who, laterTicks, [&] { return OpcodeFacts(before) + StateMore(before.who); });
+}
+
+static std::string AddedOrNone(Scriptable* owner, Actor* who, int opcode, ieDword first, ieDword second, const WaitingTime& time)
+{
+	return opcode < 0 ? "-" : AddedBy(owner, who, OpcodeEffect(opcode, first, second, time.timing, time.duration));
+}
+
+static const std::vector<std::pair<const char*, int>> moreNumberOpcodes = {
+	{ "MissileHitModifier", IE_MISSILEHITBONUS }, { "CastingSpeedModifier", IE_MENTALSPEED }, { "AttackSpeedModifier", IE_PHYSICALSPEED }, { "MinimumHPModifier", IE_MINHITPOINTS }, { "DontJumpModifier", IE_DONOTJUMP },
+	{ "AuraCleansingModifier", IE_AURACLEANSING }, { "InvisibleDetection", IE_SEEINVISIBLE }, { "IgnoreDialogPause", IE_IGNOREDIALOGPAUSE }, { "MagicResistanceModifier", IE_RESISTMAGIC },
+	{ "PoisonResistanceModifier", IE_RESISTPOISON }, { "CastingLevelModifier", IE_CASTINGLEVELBONUSMAGE },
+};
+
+// Inputs 7701, seed 7701, 400 times: row of moreNumberOpcodes, kind 0..5 (0..2 for the casting level), amount -30..130, base stat 0..60 (the casting level has both), is_variable 0..2, whether he is a monk of the level 5 in
+// IWD2 0..1, whether there is a resource 0..1, WaitingTime, then 0..2 more effects of the opcode in the list, both with an amount of -5..5 and the kind 0. A casting level is never multiplied with or from a number below 0.
+// The lines of LaterSteps.
+static void MoreNumberOpcodes(VectorFile& file, const std::string& game)
+{
+	const OpcodePeople people = LaterWorld(game);
+	Actor* who = people.who;
+	const SavedPerson start(who);
+	Section s(file, "more opcodes of numbers in " + game);
+	Seed(7701);
+	Inputs in { 7701 };
+	for (int n = 0; n < 400; ++n) {
+		start.Restore();
+		Prepared(who);
+		const auto& row = moreNumberOpcodes[in.pick(0, int(moreNumberOpcodes.size()) - 1)];
+		const bool isLevel = row.second == IE_CASTINGLEVELBONUSMAGE;
+		const int kind = in.pick(0, isLevel ? 2 : 5);
+		int amount = in.pick(-30, 130);
+		const int base = in.pick(0, 60);
+		const int variable = in.pick(0, 2);
+		const bool isMonk = in.pick(0, 1) != 0;
+		const bool hasResource = in.pick(0, 1) != 0;
+		const WaitingTime time(in);
+		const int others = in.pick(0, 2);
+		const int amounts[] = { in.pick(-5, 5), in.pick(-5, 5) };
+		const int opcode = OpcodeNumber(row.first);
+		if (opcode < 0) continue;
+		Put(who, { { row.second, base } });
+		if (isLevel) Put(who, { { IE_CASTINGLEVELBONUSCLERIC, base } });
+		if (isMonk && game == "iwd2") Put(who, { { IE_LEVELMONK, 5 } });
+		if (isLevel && hasResource) amount = std::abs(amount);
+		Events();
+		const SavedPerson before(who);
+		for (int i = 0; i < others; ++i) InList(who, opcode, isLevel ? std::abs(amounts[i]) : amounts[i], 0);
+		auto fx = OpcodeEffect(opcode, amount, kind, time.timing, time.duration);
+		fx->IsVariable = ieWord(variable);
+		if (hasResource) fx->Resource = ResRef("SPWI101");
+		LaterSteps(s, n, AddedBy(people.other, who, std::move(fx)), before);
+	}
+}
+
+// Inputs 7702, seed 7702, 400 times: opcode 0..6 of "names" ("-" for one that the game does not have), whether there is a Bane in the list 0..3 (0 has it), then twice: whether it is there (the second one 0..1), amount 1..4, second parameter 0..3 (0 is 0, which
+// rolls the hit points of the aid, else 1..8) and WaitingTime. An aid and a bless never last for good (D1055). The lines of LaterSteps with two results.
+static void BlessingOpcodes(VectorFile& file, const std::string& game)
+{
+	const OpcodePeople people = LaterWorld(game);
+	Actor* who = people.who;
+	const SavedPerson start(who);
+	const std::vector<const char*> names { "AidNonCumulative", "BlessNonCumulative", "ChantNonCumulative", "ChantBadNonCumulative", "HolyNonCumulative", "LuckNonCumulative", "LuckCumulative" };
+	const int bane = OpcodeNumber("Bane");
+	Section s(file, "opcodes of blessings in " + game);
+	Seed(7702);
+	Inputs in { 7702 };
+	for (int n = 0; n < 400; ++n) {
+		start.Restore();
+		Prepared(who);
+		const int which = in.pick(0, 6);
+		const bool hasBane = in.pick(0, 3) == 0;
+		const bool isTwice = in.pick(0, 1) != 0;
+		const int opcode = OpcodeNumber(names[which]);
+		Events();
+		const SavedPerson before(who);
+		if (hasBane && bane >= 0) InList(who, bane, 1, 0);
+		std::string results;
+		for (int i = 0; i < 2; ++i) {
+			const int amount = in.pick(1, 4);
+			const bool isRolled = in.pick(0, 3) == 0;
+			const int points = in.pick(1, 8);
+			WaitingTime time(in);
+			if (which < 2) time.Ends();
+			if (i && !isTwice) continue;
+			results += (i ? "," : "") + AddedOrNone(people.other, who, opcode, amount, isRolled ? 0 : points, time);
+		}
+		LaterSteps(s, n, results, before);
+	}
+}
+
+static const std::vector<int> drainedSkills { IE_STEALTH, IE_TRAPS, IE_PICKPOCKET, IE_HIDEINSHADOWS, IE_DETECTILLUSIONS, IE_SETTRAPS };
+
+// Inputs 7703, seed 7703, 400 times: opcode 0..14 of "names" ("-" for one that the game does not have; from 10 on the cures), its first parameter 0..3 and its second one 0..9 (0..2 for the pause), what he is 0..9 (0 dead, 1 in a cutscene during all
+// of it, 2 to 4 with the spell state 34, 29 or 55, which a refresh takes away), WaitingTime, 0..1 (1 panics in the base, for a cure), then three effects of "effects" 0..7 (only for a cure), all with the first parameter 1. He is also drunk then. All skills that a level drain takes from are 200 (D1066). A confusion never
+// lasts for good (D1045). The lines of LaterSteps.
+static void HoldOpcodes(VectorFile& file, const std::string& game)
+{
+	const OpcodePeople people = LaterWorld(game);
+	Actor* who = people.who;
+	Put(who, { { IE_GENERAL, 1 } });
+	for (const int skill : drainedSkills) Put(who, { { skill, 200 } });
+	const SavedPerson start(who);
+	const std::vector<const char*> names {
+		"State:Hold", "State:Hold", "State:Hold2", "State:Hold3", "State:HoldNoIcon", "State:HoldNoIcon", "State:HoldNoIcon2", "State:HoldNoIcon3", "State:Confused", "PauseTarget",
+		"Cure:Hold", "Cure:Panic", "Cure:Intoxication", "FreeAction", "Cure:LevelDrain",
+	};
+	const std::vector<std::pair<const char*, int>> effects {
+		{ "State:Hold", 4 }, { "State:Hold2", 4 }, { "State:HoldNoIcon", 4 }, { "State:Panic", 0 }, { "IntoxicationModifier", 0 }, { "MovementRateModifier2", 0 }, { "Icon:Display", int(PI::HELD) }, { "LevelDrainModifier", 0 },
+	};
+	Section s(file, "opcodes that hold in " + game);
+	Seed(7703);
+	Inputs in { 7703 };
+	for (int n = 0; n < 400; ++n) {
+		start.Restore();
+		Prepared(who);
+		const int which = in.pick(0, 14);
+		const int first = in.pick(0, 3);
+		const int table = in.pick(0, 9);
+		const int modifier = in.pick(0, 2);
+		const int state = in.pick(0, 9);
+		WaitingTime time(in);
+		const bool isAfraid = in.pick(0, 1) != 0;
+		const int had[] = { in.pick(0, 7), in.pick(0, 7), in.pick(0, 7) };
+		const bool isCure = which > 9;
+		if (which == 8) time.Ends();
+		if (state == 0) Put(who, { { IE_STATE_ID, STATE_DEAD } });
+		if (state > 1 && state < 5) who->SetSpellState(std::vector<int> { SS_BLOODRAGE, SS_FREEACTION, SS_AEGIS }[state - 2]);
+		if (isCure) Put(who, { { IE_INTOXICATION, 30 } });
+		if (isCure && isAfraid && state) Put(who, { { IE_STATE_ID, STATE_PANIC } });
+		Events();
+		const SavedPerson before(who);
+		for (const int one : had) {
+			const int opcode = OpcodeNumber(effects[one].first);
+			if (isCure && opcode >= 0) InList(who, opcode, 1, effects[one].second);
+		}
+		if (state == 1) core->GetGameControl()->SetScreenFlags(ScreenFlags::Cutscene, BitOp::OR);
+		LaterSteps(s, n, AddedOrNone(people.other, who, OpcodeNumber(names[which]), first, which == 9 ? modifier : table, time), before);
+		core->GetGameControl()->SetScreenFlags(ScreenFlags::Cutscene, BitOp::NAND);
+	}
+}
+
+// Inputs 7704, seed 7704, 400 times: opcode 0..7 (0 and 1 DisableButton, 2 and 3 DisableCasting, 4 and 5 Icon:Display, 6 Icon:Disable, 7 AnimationStateChange), button 0..15, kind of the casting -1..6 (2 and 3 are 1 and 4 in IWD2, D1050), icon 0..4 of
+// 3, 13, 17, 57 and 59, stance 0..20, whether the target is the neutral one 0..3 (0 is), whether he knows a spell of mages (in IWD2: is one of the level 3) 0..1, whether he is dead 0..3 (0 is), WaitingTime, another effect 0..4 (for an icon: 1 Icon:Disable with
+// the same number in front, 2 the same behind, 3 with the next icon; for a button or the casting: 1 the same opcode with the button or the kind 1), the protection from the text 14782 in the list 0..2 (0 has it, not in IWD2). The lines of LaterSteps.
+static void ButtonOpcodes(VectorFile& file, const std::string& game)
+{
+	const OpcodePeople people = LaterWorld(game);
+	const SavedPerson member(people.who);
+	const SavedPerson stranger(people.neutral);
+	const std::vector<int> icons { 3, 13, 17, 57, 59 };
+	const bool third = game == "iwd2";
+	Section s(file, "opcodes of buttons and icons in " + game);
+	Seed(7704);
+	Inputs in { 7704 };
+	for (int n = 0; n < 400; ++n) {
+		const int which = in.pick(0, 7);
+		const int button = in.pick(0, 15);
+		int kind = in.pick(-1, 6);
+		const int place = in.pick(0, 4);
+		const int stance = in.pick(0, 20);
+		const SavedPerson& start = in.pick(0, 3) ? member : stranger;
+		Actor* who = start.who;
+		const bool isMage = in.pick(0, 1) != 0;
+		const bool isDead = in.pick(0, 3) == 0;
+		const WaitingTime time(in);
+		const int another = in.pick(0, 4);
+		const bool isProtected = in.pick(0, 2) == 0;
+		if (third && kind == 2) kind = 1;
+		if (third && kind == 3) kind = 4;
+		start.Restore();
+		Prepared(who);
+		if (third) {
+			Put(who, { { IE_LEVELMAGE, isMage ? 3 : 0 } });
+		} else {
+			auto& spells = who->spellbook.GetSpellMemorization(IE_SPELL_TYPE_WIZARD, 0)->knownSpells;
+			spells.clear();
+			if (isMage) {
+				auto known = MakeHolder<CREKnownSpell>();
+				known->SpellResRef = ResRef("SPWI101");
+				spells.push_back(std::move(known));
+			}
+		}
+		if (isDead) Put(who, { { IE_STATE_ID, STATE_DEAD } });
+		Events();
+		const SavedPerson before(who);
+		const int disable = OpcodeNumber("Icon:Disable");
+		const int silence = OpcodeNumber("Protection:String");
+		const bool isIcon = which == 4 || which == 5;
+		const int opcode = OpcodeNumber(which < 2 ? "DisableButton" : which < 4 ? "DisableCasting" : isIcon ? "Icon:Display" : which == 6 ? "Icon:Disable" : "AnimationStateChange");
+		if (isProtected && silence >= 0) InList(who, silence, 14782, 0);
+		if (isIcon && another == 1) InList(who, disable, 0, icons[place]);
+		if (isIcon && another == 3) InList(who, disable, 0, icons[(place + 1) % 5]);
+		if (which == 6) InList(who, OpcodeNumber("Icon:Display"), 0, icons[(place + another) % 5]);
+		if (which < 4 && another == 1) InList(who, opcode, 0, 1);
+		const std::string result = AddedOrNone(people.other, who, opcode, 0, which < 2 ? button : which < 4 ? kind : which == 7 ? stance : icons[place], time);
+		if (isIcon && another == 2) InList(who, disable, 0, icons[place]);
+		LaterSteps(s, n, result, before);
+	}
+}
+
+// Inputs 7705, seed 7705, 400 times: what he is 0..9 (0 and 1 with the spell state 29 or 55, which a refresh takes away, 2 in a cutscene during all of it), whether there is a second effect 0..1, then twice: opcode 0..3 (MovementRateModifier and those with 2
+// to 4 behind the name, "-" for one that the game does not have), kind 0..5, amount 0..30 (ten times as much for the kinds 2 and 5, which are percentages, the second one only in BG2 EE) and WaitingTime. The movement is 9. The lines of LaterSteps with two results.
+static void RateOpcodes(VectorFile& file, const std::string& game)
+{
+	const OpcodePeople people = LaterWorld(game);
+	Actor* who = people.who;
+	Put(who, { { IE_MOVEMENTRATE, 9 } });
+	const SavedPerson start(who);
+	const std::vector<const char*> names { "MovementRateModifier", "MovementRateModifier2", "MovementRateModifier3", "MovementRateModifier4" };
+	Section s(file, "opcodes of speed in " + game);
+	Seed(7705);
+	Inputs in { 7705 };
+	for (int n = 0; n < 400; ++n) {
+		start.Restore();
+		Prepared(who);
+		const int state = in.pick(0, 9);
+		const bool isTwice = in.pick(0, 1) != 0;
+		if (state < 2) who->SetSpellState(state ? SS_AEGIS : SS_FREEACTION);
+		if (state == 2) core->GetGameControl()->SetScreenFlags(ScreenFlags::Cutscene, BitOp::OR);
+		Events();
+		const SavedPerson before(who);
+		std::string results;
+		for (int i = 0; i < 2; ++i) {
+			const int which = in.pick(0, 3);
+			const int kind = in.pick(0, 5);
+			const int amount = in.pick(0, 30);
+			const WaitingTime time(in);
+			if (i && !isTwice) continue;
+			results += (i ? "," : "") + AddedOrNone(people.other, who, OpcodeNumber(names[which]), kind == 2 || kind == 5 ? 10 * amount : amount, kind, time);
+		}
+		LaterSteps(s, n, results, before);
+		core->GetGameControl()->SetScreenFlags(ScreenFlags::Cutscene, BitOp::NAND);
+	}
+}
+
+// Without the number to hit, which has a section of its own (D1056)
+static std::string WithoutHit(std::string text)
+{
+	for (const std::string what : { " 7=", " hit " }) {
+		const size_t at = text.find(what);
+		if (at != std::string::npos) text.erase(at, text.find(' ', at + what.size()) - at);
+	}
+	return text;
+}
+
+// Inputs 7706, seed 7706, 300 times: most hit points 1..60 (and as many hit points), six skills 120..200, dead 0..7 (0 is), whether there is a cure behind it 0..3 (0 is) and a second drain 0..1 (only from 30 hit points on, as he must not die of it), then twice levels -2..5 and WaitingTime, never for good (D1055).
+// Both together are at most 5 levels. The lines of LaterSteps without the number to hit, and with three results.
+static void DrainOpcodes(VectorFile& file, const std::string& game)
+{
+	const OpcodePeople people = LaterWorld(game);
+	Actor* who = people.who;
+	// a constitution without a bonus, so that the hit points that are there are always enough
+	Put(who, { { IE_LORE, 20 }, { IE_CON, 11 } });
+	who->RefreshEffects();
+	const SavedPerson start(who);
+	const int opcode = OpcodeNumber("LevelDrainModifier");
+	if (opcode < 0) Fail(__LINE__);
+	Section s(file, "level drain in " + game);
+	Seed(7706);
+	Inputs in { 7706 };
+	for (int n = 0; n < 300; ++n) {
+		start.Restore();
+		Prepared(who);
+		const int most = in.pick(1, 60);
+		for (const int skill : drainedSkills) Put(who, { { skill, in.pick(120, 200) } });
+		const bool isDead = in.pick(0, 7) == 0;
+		const bool isCured = in.pick(0, 3) == 0;
+		const bool isTwice = in.pick(0, 1) != 0 && most > 29;
+		Put(who, { { IE_HITPOINTS, most }, { IE_MAXHITPOINTS, most } });
+		if (isDead) Put(who, { { IE_STATE_ID, STATE_DEAD } });
+		Events();
+		const SavedPerson before(who);
+		std::string results;
+		int left = 5;
+		for (int i = 0; i < 2; ++i) {
+			const int levels = std::min(in.pick(-2, 5), left);
+			WaitingTime time(in);
+			time.Ends();
+			if (i && !isTwice) continue;
+			left -= std::max(levels, 0);
+			results += (i ? "," : "") + AddedOrNone(people.other, who, opcode, levels, 0, time);
+		}
+		if (isCured) results += "," + AddedBy(people.other, who, OpcodeEffect(OpcodeNumber("Cure:LevelDrain"), 0, 0, FX_DURATION_DELAY_LIMITED, 1));
+		StepsAt(s, n, results, who, laterTicks, [&] { return WithoutHit(OpcodeFacts(before)) + StateMore(who); });
+	}
+}
+
 static void OpcodeVectors(VectorFile& file)
 {
 	for (const char* game : { "bg2", "iwd2" }) Guarded(file, fmt::format("opcodes: delayed stuns in {}", game), [&] { DelayedStuns(file, game); });
@@ -1813,6 +2155,14 @@ static void OpcodeVectors(VectorFile& file)
 		{ "summons", { "bg2", "how" }, SummonOpcodes },
 		{ "own icons", { "bg2" }, OwnIcons },
 		{ "many summons", { "bg2" }, ManySummons },
+	});
+	run({
+		{ "more numbers", { "bg2", "bg2ee", "iwd2" }, MoreNumberOpcodes },
+		{ "blessings", { "bg2", "how", "iwd2", "pst" }, BlessingOpcodes },
+		{ "holds", { "bg2", "how", "iwd2" }, HoldOpcodes },
+		{ "buttons", { "bg2", "iwd2" }, ButtonOpcodes },
+		{ "rates", { "bg1", "bg2", "bg2ee", "iwd2" }, RateOpcodes },
+		{ "level drain", { "bg2", "how", "iwd2" }, DrainOpcodes },
 	});
 }
 
@@ -2327,6 +2677,142 @@ static void KnownOpcodes(VectorFile& file)
 				s.Line("{} {} = {} {}", isWorn ? "worn" : "magic", ticks, Listed(swords), who->inventory.GetEquipped());
 			}
 			Gone(map, who);
+		}
+	});
+	// Somebody with the skills 200. A confusion, an aid of 2 with 5 hit points, a bless of 2 and a drain of 2 levels, with the timings 1 and 4 (after a second): "name timing step OpcodeFacts StateMore" when it is added, in refreshes after 0, 15, 16 and 30 ticks, and in
+	// one behind the end of the effects with this opcode ("end")
+	const std::string lasting = "a confusion, an aid, a bless and a level drain for good (D1045, D1055)";
+	Guarded(file, "opcodes: " + lasting, [&] {
+		const OpcodePeople people = LaterWorld("bg2");
+		Actor* who = people.who;
+		for (const int skill : drainedSkills) Put(who, { { skill, 200 } });
+		const SavedPerson start(who);
+		const std::vector<std::tuple<const char*, int, int>> cases { { "State:Confused", 0, 0 }, { "AidNonCumulative", 2, 5 }, { "BlessNonCumulative", 2, 0 }, { "LevelDrainModifier", 2, 0 } };
+		Section s(file, lasting, Section::ALL);
+		Seed(7707);
+		for (const auto& one : cases) {
+			for (const int timing : { FX_DURATION_INSTANT_PERMANENT, FX_DURATION_DELAY_PERMANENT }) {
+				start.Restore();
+				Prepared(who);
+				Events();
+				const int opcode = OpcodeNumber(std::get<0>(one));
+				AddedBy(people.other, who, OpcodeEffect(opcode, std::get<1>(one), std::get<2>(one), timing, timing == FX_DURATION_DELAY_PERMANENT ? 1 : 0));
+				const auto line = [&](const std::string& step) { s.Line("{} {} {} {}{}", opcode, timing, step, OpcodeFacts(start), StateMore(who)); };
+				line("added");
+				for (const int ticks : { 0, 15, 16, 30 }) {
+					core->GetGame()->GameTime = EFFECT_TIME + ticks;
+					who->RefreshEffects();
+					line(fmt::format("{}", ticks));
+				}
+				EffectRef ref { std::get<0>(one), -1 };
+				who->fxqueue.RemoveAllEffects(ref);
+				who->RefreshEffects();
+				line("end");
+			}
+		}
+	});
+	// The kinds 2 (mages) and 3 (clerics) on somebody with 3 levels of a mage, a cleric and a fighter: "kind level stat = value" and events
+	const std::string casting = "disabled casting of mages and clerics in IWD2 (D1050)";
+	Guarded(file, "opcodes: " + casting, [&] {
+		const OpcodePeople people = LaterWorld("iwd2");
+		Actor* who = people.who;
+		const SavedPerson start(who);
+		Section s(file, casting, Section::ALL);
+		for (const int kind : { 2, 3 }) {
+			for (const int level : { IE_LEVELMAGE, IE_LEVELCLERIC, IE_LEVELFIGHTER }) {
+				start.Restore();
+				Put(who, { { level, 3 } });
+				Events();
+				AddedBy(people.other, who, OpcodeEffect(OpcodeNumber("DisableCasting"), 0, kind, FX_DURATION_INSTANT_PERMANENT_AFTER_BONUSES, 0));
+				s.Line("{} {} = {}{}", kind, level, StatOf(who, IE_CASTING), Events());
+			}
+		}
+	});
+	// 1 to 5 levels: "levels step = number to hit, its parts" when the drain is added and in a refresh
+	for (const char* game : { "bg2", "iwd2" }) {
+		const std::string hitting = fmt::format("hitting after a level drain in {} (D1056)", game);
+		Guarded(file, "opcodes: " + hitting, [&] {
+			const OpcodePeople people = LaterWorld(game);
+			Actor* who = people.who;
+			for (const int skill : drainedSkills) Put(who, { { skill, 200 } });
+			const SavedPerson start(who);
+			Section s(file, hitting, Section::ALL);
+			for (int levels = 1; levels < 6; ++levels) {
+				start.Restore();
+				for (int step = 0; step < 2; ++step) {
+					if (step) who->RefreshEffects(); else AddedBy(people.other, who, OpcodeEffect(OpcodeNumber("LevelDrainModifier"), levels, 0, FX_DURATION_INSTANT_PERMANENT_AFTER_BONUSES, 0));
+					s.Line("{} {} = {} {}", levels, step, StatOf(who, IE_TOHIT), Listed(HitParts(who->ToHit)));
+				}
+				Events();
+			}
+		});
+	}
+	// 1 to 3 levels with all six skills at 0, 10 and 50: "levels skill step = the skills" when the drain is added and in a refresh. Then with the most hit points 0 and 1 and the hit points 1: "levels most step = most hit points, hit points"
+	const std::string skills = "skills below 0 after a level drain (D1066)";
+	Guarded(file, "opcodes: " + skills, [&] {
+		const OpcodePeople people = LaterWorld("bg2");
+		Actor* who = people.who;
+		Put(who, { { IE_CON, 11 } });
+		who->RefreshEffects();
+		const SavedPerson start(who);
+		Section s(file, skills, Section::ALL);
+		const auto drain = [&](int levels) { AddedBy(people.other, who, OpcodeEffect(OpcodeNumber("LevelDrainModifier"), levels, 0, FX_DURATION_INSTANT_PERMANENT_AFTER_BONUSES, 0)); };
+		for (int levels = 1; levels < 4; ++levels) {
+			for (const int value : { 0, 10, 50 }) {
+				start.Restore();
+				for (const int skill : drainedSkills) Put(who, { { skill, value } });
+				for (int step = 0; step < 2; ++step) {
+					if (step) who->RefreshEffects(); else drain(levels);
+					std::string text;
+					for (const int skill : drainedSkills) text += " " + StatOf(who, skill);
+					s.Line("{} {} {} ={}", levels, value, step, text);
+				}
+				Events();
+			}
+			for (const int most : { 0, 1 }) {
+				start.Restore();
+				for (const int skill : drainedSkills) Put(who, { { skill, 200 } });
+				Put(who, { { IE_HITPOINTS, 1 }, { IE_MAXHITPOINTS, most } });
+				for (int step = 0; step < 2; ++step) {
+					if (step) who->RefreshEffects(); else drain(levels);
+					s.Line("{} most {} {} = {} {}", levels, most, step, StatOf(who, IE_MAXHITPOINTS), StatOf(who, IE_HITPOINTS));
+				}
+				Events();
+			}
+		}
+	});
+	// "button = the stat" when it is added and in a refresh. From 32 on C++ shifts by more than the number has bits.
+	const std::string buttons = "a button from 16 on (D1163)";
+	Guarded(file, "opcodes: " + buttons, [&] {
+		const OpcodePeople people = LaterWorld("bg2");
+		Actor* who = people.who;
+		const SavedPerson start(who);
+		Section s(file, buttons, Section::ALL);
+		for (int button = 16; button < 32; ++button) {
+			start.Restore();
+			AddedBy(people.other, who, OpcodeEffect(OpcodeNumber("DisableButton"), 0, button, FX_DURATION_INSTANT_PERMANENT_AFTER_BONUSES, 0));
+			const std::string added = StatOf(who, IE_DISABLEDBUTTON);
+			who->RefreshEffects();
+			s.Line("{} = {} {}", button, added, StatOf(who, IE_DISABLEDBUTTON));
+			Events();
+		}
+	});
+	// Movement 9 with 5, 9, 10 and 20 less: "amount = the stat, icons" when it is added and in a refresh
+	const std::string rates = "a movement below 0 (D1167)";
+	Guarded(file, "opcodes: " + rates, [&] {
+		const OpcodePeople people = LaterWorld("bg2");
+		Actor* who = people.who;
+		Put(who, { { IE_MOVEMENTRATE, 9 } });
+		const SavedPerson start(who);
+		Section s(file, rates, Section::ALL);
+		for (const int amount : { -5, -9, -10, -20 }) {
+			start.Restore();
+			AddedBy(people.other, who, OpcodeEffect(OpcodeNumber("MovementRateModifier"), amount, 0, FX_DURATION_INSTANT_PERMANENT_AFTER_BONUSES, 0));
+			for (int step = 0; step < 2; ++step) {
+				if (step) who->RefreshEffects();
+				s.Line("{} {} = {} {}", amount, step, StatOf(who, IE_MOVEMENTRATE), IconsOf(who->PCStats->States));
+			}
+			Events();
 		}
 	});
 }

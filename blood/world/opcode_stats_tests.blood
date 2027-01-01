@@ -144,6 +144,34 @@ priv fn opcode_world() -> (World, ActorId, ActorId, ActorId) needs { Notes, Crea
     (world, who, other, neutral)
 }
 
+/// StayInList: the opcodes with these names, if the game has them, do nothing and stay in the list. Who looks for their effects by name still finds them.
+priv fn stay_in_list(mut world: World, names: [str]) {
+    for name in names { if world.rules.opcode(name) is .Some(number) { world.rules.effects[number.to_u64()].opcode = .EnchantmentBonus } }
+}
+
+/// StateWorld, with the files of `state_files`.
+priv fn state_world() -> (World, ActorId, ActorId, ActorId) needs { Notes, Creatures, GuiRules, Effects, std.Log, gemrb.res.Resources, std.test.Asserts } fails { AreaError, NotFound } {
+    let (world, who, other, neutral) = opcode_world()?
+    stay_in_list(mut world, ["Icon:Display", "AnimationStateChange", "State:HoldNoIcon"])
+    stay_in_list(mut world, EYE_OPCODES)
+    (world, who, other, neutral)
+}
+
+/// HarmWorld, with the files of `state_files`.
+priv fn harm_world() -> (World, ActorId, ActorId, ActorId) needs { Notes, Creatures, GuiRules, Effects, std.Log, gemrb.res.Resources, std.test.Asserts } fails { AreaError, NotFound } {
+    let (world, who, other, neutral) = state_world()?
+    stay_in_list(mut world, ["Cure:Hold", "Cure:CasterHold", "Icon:Remove", "DeathWard"])
+    (world, who, other, neutral)
+}
+
+/// LaterWorld, with the files of `state_files`: only what belongs to stages 4 and 5 stays in the list and does nothing itself.
+priv fn later_world() -> (World, ActorId, ActorId, ActorId) needs { Notes, Creatures, GuiRules, Effects, std.Log, gemrb.res.Resources, std.test.Asserts } fails { AreaError, NotFound } {
+    let (world, who, other, neutral) = opcode_world()?
+    stay_in_list(mut world, EYE_OPCODES)
+    stay_in_list(mut world, ["AvatarRemovalModifier", "Cure:CasterHold", "Icon:Remove", "DeathWard", "Bane"])
+    (world, who, other, neutral)
+}
+
 /// OpcodeEffect
 priv fn opcode_effect(opcode: u32, parameter1: u32, parameter2: u32, timing: u16, duration: u32) -> LiveEffect {
     let fx = queue_effect(opcode, timing, duration, parameter1)
@@ -330,6 +358,16 @@ priv fn picked_time(mut inputs: gemrb.testkit.Inputs) -> (u16, u32) {
     (timing, if timing == 7 { EFFECT_TIME + length } else if timing == 0 || timing == AFTER_DELAY { length } else { 0 })
 }
 
+/// WaitingTime: the timing and the duration. With 3, 4 and 7 the handler works for the first time inside of a refresh.
+priv fn waiting_time(mut inputs: gemrb.testkit.Inputs) -> (u16, u32) {
+    let timing = [0u16, 1, 2, 9, 3, AFTER_DELAY, 7, 10][inputs.pick(0, 7).to_u64()]
+    let length = inputs.pick(1, 6).to_u32()
+    (timing, if timing == 7 { EFFECT_TIME + length } else if timing == 1 || timing == 2 || timing == 9 { 0 } else { length })
+}
+
+/// WaitingTime.Ends, for what has a defect when it lasts for good: 9 instead of 1, and 3 instead of 4.
+priv fn ending(timing: u16) -> u16 { if timing == 1 { PERMANENT_AFTER_BONUSES } else if timing == AFTER_DELAY { 3 } else { timing } }
+
 /// InList
 priv fn in_list(mut world: World, id: ActorId, opcode: u32, amount: i32, parameter2: u32 = 0, first_apply: u32 = 0, is_variable: u16 = 0) {
     let fx = opcode_effect(opcode, to_bits(amount), parameter2, PERMANENT_AFTER_BONUSES, 0)
@@ -364,6 +402,35 @@ priv fn opcode_steps(
         v.line("$n $ticks ${opcode_facts(mut world, before, mut rng)?}${more_facts(world, before.id, more)?}")
         if cleans { Effects.clean_up(mut world, before.id) }
     }
+}
+
+/// laterTicks
+const LATER_TICKS: [u32; 6] = [0, 3, 7, 60, 61, 120]
+
+/// StepsAt: the lines of `opcode_steps` for refreshes so many ticks later. `more`: what comes behind each line, as in `more_facts`. Without the number to hit if it `hides_hit` (WithoutHit).
+priv fn steps_at(
+    mut world: World, mut v: gemrb.testkit.Vectors, n: u64, results: str, before: SavedPerson, mut rng: gemrb.rng.Rng, ticks: [u32], more: str, hides_hit: bool = false,
+) needs {
+    Notes, Effects, GuiRules, std.Log, gemrb.res.Resources, std.test.Asserts
+} fails { NotFound } {
+    for step in 0..ticks.len() + 1 {
+        if step != 0 {
+            world.game.time = EFFECT_TIME + ticks[step - 1]
+            world.refresh_effects(before.id)
+        }
+        let facts = opcode_facts(mut world, before, mut rng)?
+        if hides_hit { facts = without_word(without_word(facts, " 7="), " hit ") }
+        v.line("$n ${if step == 0 { "added $results" } else { "${ticks[step - 1]}" }} $facts${more_facts(world, before.id, more)?}")
+    }
+}
+
+/// Without `start` and the word behind it.
+priv fn without_word(text: str, start: str) -> str {
+    let parts = text.split(start)
+    if parts.len() < 2 { return text.clone() }
+    let rest = std.text.join(parts[1..].to_vec(), start)
+    let words = rest.split(" ")
+    "${parts[0]}${if words.len() > 1 { " " } else { "" }}${std.text.join(words[1..].to_vec(), " ")}"
 }
 
 /// StateMore for "state", OrdersMore for "orders", nothing for "", the others as in `facts_of_things` and `harm_facts`.
@@ -418,6 +485,12 @@ priv fn check_opcodes(kind: str, games: [str]) needs { std.Log, std.sys.Fs, std.
                     "slots" => opcode_slots(game)?,
                     "things" => opcode_things(game)?,
                     "summons" => opcode_summons(game)?,
+                    "more numbers" => more_opcode_numbers(game)?,
+                    "blessings" => opcode_blessings(game)?,
+                    "holds" => opcode_holds(game)?,
+                    "buttons" => opcode_buttons(game)?,
+                    "rates" => opcode_rates(game)?,
+                    "level drain" => opcode_drains(game)?,
                     _ => opcode_lists(game)?,
                 }
             }

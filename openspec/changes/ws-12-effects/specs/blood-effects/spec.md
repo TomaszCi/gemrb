@@ -513,7 +513,7 @@ What the reviews of earlier stages left without a test SHALL have one.
 #### Scenario: T799 What the second review of stage 2 left
 - **GIVEN** two waiting effects that do not stack and refresh their target, a worn thing with a delayed end, a shield beside a delayed weapon for two hands, and two equal poisons and diseases
 - **WHEN** a Blood test refreshes the actor until all have worked
-- **THEN** only one of the two effects works
+- **THEN** each of the two effects works once, one after the other
 - **AND** one thing goes, and the number of attacks is that of the weapon in use (D1161)
 - **AND** the shield refuses the weapon, and nothing is left of the effect
 - **AND** of two equal poisons or diseases the last one works (D1025, D1026)

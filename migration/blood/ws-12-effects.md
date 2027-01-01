@@ -193,6 +193,7 @@ From the plan of stage 3, all read and not run. Lines are those of `gemrb/plugin
 | 95 | The protection from a spell stops the rest of its own spell only if its source is the protected one (5896 to 5959) | the order of the effects in a file then matters | keep |
 | 96 | Which of the two rolls of `RandomTeleport` comes first is open in C++ (6337) | another compiler can swap them. Blood takes the order of the run | keep |
 | 97 | Base morale of the neighbours of somebody who is imprisoned falls or rises as if he had died (6050, `Actor.cpp:5566`) | he is not dead. D1063 only stops the repetition | keep |
+| 98 | A casting level below 0 that is multiplied by a percentage becomes very high in C++, as the arithmetic has no sign (5590, 5597) | a penalty should stay one | keep |
 
 ## A handler that gives its effect a new timing
 
