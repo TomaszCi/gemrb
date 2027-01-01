@@ -76,8 +76,12 @@ Stage 1, found by reading all of `Effect.*`, `EffectQueue.*`, `EffectMgr.h` and 
 | D1155 | the bonus to the most hit points also works on somebody with hit points below 0, as the test compares without a sign (1655) | it does nothing for him, as with 0 | read |
 | D1156 | thawing somebody with hit points below 0 leaves them below 0, as the test compares without a sign (1518) | he gets 1, as with 0 | yes |
 | D1157 | an effect that turns undead with a level of its own, but without an owner, ends the program (3689) | it does nothing, as without a level | read. It ends C++ |
+| D1158 | a dispelling with a delay that takes a magic weapon works twice, as taking the weapon refreshes the target while the effect is still live in the list (2645 to 2683, `Inventory.cpp:352`) | once | read |
+| D1159 | the color of a weapon's glow is packed in another order than the handler reads, so blue is lost and red shows as green (`Item.cpp:238`, 1329) | the color of the palette | read |
+| D1160 | a delayed Item:CreateMagic of a weapon with equipping effects puts the weapon on again and again, until the stack is full (3713 to 3738, `Inventory.cpp:1360`) | once | read. It ends C++ |
+| D1161 | a delayed Item:Remove of a worn thing with equipping effects, which is also the end of each magic weapon for a time, takes further things of the same name (3743, `Inventory.cpp:344` to 352) | one thing | read |
 
-Those of stage 2 were confirmed by reading only. Lines without a file are those of `FXOpcodes.cpp`. The test coder writes "yes" when a run has shown them.
+Lines without a file are those of `FXOpcodes.cpp`. The test coder writes "yes" when a run has shown them.
 
 Reserved for the later stages. They come from the surveys and were only read. The planner of the stage confirms each one, its test coder shows it in a run, and one that proves wrong is dropped with a line here.
 Numbers without a description are free.
@@ -85,14 +89,14 @@ Numbers without a description are free.
 | Stage | Numbers | Used so far | Where they are described |
 |---|---|---|---|
 | 1 | D1004 to D1019 | to D1019 | above |
-| 2 | D1020 to D1044, D1153 to D1157 | all | above |
+| 2 | D1020 to D1044, D1153 to D1161 | all | above |
 | 3 | D1045 to D1069 | to D1056 | `design.md`, "Stage 3" |
 | 4 | D1070 to D1094 | to D1090 | `design.md`, "Stage 4" |
 | 5 | D1095 to D1114 | to D1102 | `design.md`, "Stage 5" |
 | 6 | D1115 to D1134 | to D1123 | `design.md`, "Stage 6" |
 | 7 | D1135 to D1144 | none | |
 | 1, more | D1145 to D1152 | all | above |
-| free for any stage | from D1158 | none | |
+| free for any stage | from D1162 | none | |
 
 ## Out of scope
 
@@ -124,7 +128,7 @@ The user switched to the mode `auto` on 2026-12-31: there is no stop after the p
 - **Unsure results of the queue**, decided by the user on 2026-12-31, with the numbers of `migration/blood/ws-12-effects.md`: 8, 13 and 17 are corrected in Blood (D1145 to D1147, tests T745 to T747, together with slice 3).
   7 stays as in C++: antimagic also skips immunity, magic resistance and saving throws. 14 stays too: a dispel rolls for each effect. 5 stays as well: any value in `IsVariable` adds the caster level to the dice, also for damage.
 - **Findings of the review, round 1:** the table at the end of `.e2e-first/ws-12-effects/review-stage1-1.md` says what happens with each one.
-- **Numbers of stage 2:** requirements R339 to R345, scenarios T748 to T774, differences D1020 to D1044 and D1153, open points 30 to 51. D1036 to D1044 and D1153 are new, found while planning. None of D1020 to D1035 was dropped.
+- **Numbers of stage 2:** requirements R339 to R345, scenarios T748 to T774, differences D1020 to D1044 and D1153 to D1161, open points 30 to 72. D1036 to D1044 and D1153 were found while planning, and D1154 to D1161 later in the stage. None of D1020 to D1035 was dropped.
 - **Slices of stage 2:** stats, states, harm, things. The first is the largest in C++, but half of its handlers are one call of one function.
 - **A new timing from a handler** (T748): the queue marks an entry that it ended itself for its time, and only such an entry takes a live timing back. Whatever else ends an entry during the handler wins. In C++ the last one who writes wins, but no handler of this stage has both.
 - **Lasting states** (D1029, D1035, D1037, D1038): a state with numbers or icons next to its bit stays in the list and changes only the modified stats, whatever its timing. The alternative, to write everything into the base once, could not be cured.
@@ -135,6 +139,8 @@ The user switched to the mode `auto` on 2026-12-31: there is no stop after the p
 - **Slice 1 is done in two parts:** first the new timing with the stun (T748, T749), test first, then the rest. All later slices use the same line form and the same queue.
 - **A percentage without an end** (D1020) has a part of 0 for each second, and not the whole damage at once.
 - **The vectors of the opcodes** have a header of their own, `WorldVectorsOpcodes.h`, and one line form that prints every stat that changed.
+- **A permanent slowness on somebody with haste** (review 1, finding 6) ends the haste and then slows him until it is cured. In C++ it only ends the haste, as it lasts one refresh (D1035), but a slowness for a time does both there too.
+- **Effects that refresh their own target** (D1158, D1160, D1161): the handler ends its entry in the list before it takes or puts a thing, as D1150 does. C++ runs the same entry again, for which no file can have been made.
 - **Joining the party during a loop** (finding 1) comes in slice 2, with the cure of a petrified member in IWD2. The place after a teleport (28, `u11`) stays with stage 3.
 
 ## Open points for the user

@@ -660,8 +660,8 @@ C++ about 690 lines, Blood about 600.
 
 **`fx/summons.blood`** (T771): `summon_creature` (2876), `unsummon` (2900).
 
-**Rule 2.** `create_magic_item` fills the parameters 3 and 4, calls `put_back`, changes the slot (a refresh each time), and `becomes` writes the opcode and the timing after that: safe, as the entry is still in the list with its number and nobody else has ended it. If a nested refresh ended it, it stays ended.
-`remove_curse` takes and puts things, and ends another opcode: it reads the name before. `experience`, `gold` and `reputation` react last. `animation_id` with the kinds 1 and 2 also ends itself, and gives `NotApplied`. `summon_creature` makes the effect that ends the creature before the creature. `unsummon` destroys its own target: `apply_all` finds no actor or one that is leaving, and stops.
+**Rule 2.** `create_magic_item` fills the parameters 3 and 4, ends its entry in the list with `keep` before it changes the slot (a refresh each time, which would run a live entry again: D1160), and takes its own timing back before `becomes` writes the opcode and the timing. `remove_item` (D1161) and `dispel` (D1158) end their entry in the same way before they take a thing.
+`remove_curse` takes and puts things, and ends another opcode: it reads the name before. `experience`, `gold` and `reputation` react last. `animation_id` with the kinds 1 and 2 also ends itself, and gives `NotApplied`. `summon_creature` makes the effect that ends the creature before the creature. `unsummon` destroys its own target: the effects behind it in the list still work in this refresh, as in C++.
 
 **Defects.** D1030 (2042), D1032 (2303 to 2316), D1033 (2769 to 2773), D1041 (2620), D1043 (3666), D1044 (3312).
 

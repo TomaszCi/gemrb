@@ -158,7 +158,9 @@ From the plan of stage 2, all read and not run. Lines are those of `gemrb/plugin
 | 67 | Gold by a percentage is counted in 32 bits and wraps with much gold (3622; read) | 43 million gold with 100 per cent are needed | keep |
 | 68 | `SummonCreature` takes the experience (`IE_XP`) of a creature from the level and not its value (`Interface.cpp:1836`, with a FIXME there; read) | creatures of a file mostly have no experience, so only one comes | look again in stage 3, whose opcodes give a level |
 | 69 | A magic weapon for two hands beside a shield destroys what was in the magic slot, although the spell fails (3721 to 3729; read) | the spell should change nothing | keep |
-| 70 | A delayed `Item:Remove` of a worn thing may take a second one, as taking it off refreshes and runs the effect again (3747; read) | the same pattern as D1158 | see review round 1 |
+| 70 | In PST a charm or a blur of a spell that has a delay ends the other effects of its own cast when it starts (1269 to 1276, 2816 to 2823; read) | D1034 ends the older ones only when the effect starts, and with a delay those of its own cast are older | keep, until a file has such a spell |
+| 71 | In the refresh in which an older charm ends, it still works beside the newest one (1167; read) | only the newest one should work | keep, it lasts one refresh |
+| 72 | The rolled length of a blindness is only written as its duration, so it does not count with the timings 1, 4 and 9, and with 7 it ends after one refresh (3068 to 3086; read) | `stun` sets the timing too (2389) | keep |
 
 ## A handler that gives its effect a new timing
 
