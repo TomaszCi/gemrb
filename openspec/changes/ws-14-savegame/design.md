@@ -95,11 +95,11 @@ C++ unpacks the SAV into the cache folder, leaves the areas in the SAV of the lo
 |---|---|
 | D62 | name and dialog of a door of IWD2: 8 bytes too late |
 | D63 | the unknown bytes of a store |
-| D64 | the saving throw for half, the levels and the variable flag of an effect |
+| D64 | the saving throw for half and the levels of an effect, and the variable flag of one of version 1 |
 | D65 | the trigger value of a region |
 | D66 | the unknown numbers in the spell lists of IWD2 |
 | D68 | the first frame of an animation is 0 |
-| D70 | the place of the creature inside of a CHR of PST and IWD2 |
+| D70 | the place of the creature inside of a CHR: PST gives 0x68 for 0x6c, and IWD2 writes 8 zeros more in front of it than its place says |
 | D71 | a tile has 108 bytes instead of 104, so all offsets behind it move |
 | D72 | sound, place and dialog of a region of IWD and IWD2 |
 | D73 | the capacity of a store of PST |
@@ -183,7 +183,7 @@ C++: about 4.0k lines, of which the layout is done since WS-06. Blood: about 175
 - **Slice 2 is the riskiest.** Loading an area changes many values. Each value that is changed and written needs its way back, and only the vectors show them all. The test coder runs the five areas first and lists what differs, before the code.
 - **Dropping areas changes existing tests**, as `update_game` now takes areas away. Any test that ticks with two areas and nobody in the second one changes its result. See "Older tests that change" in slice 4.
 - **A creature of IWD2** has other rules in nearly each part (spells, equipped weapon, scripts, feats).
-- **Open point 8:** Blood copies a defect there that makes a file unreadable, as the user wants no correction of written bytes without a decision. `Creature.uncounted` is the only code for it, so it can go in one step.
+- **Open point 9:** the exported characters of BG1 and PST with a local variable are as in C++, and nobody can read them, not even Blood.
 - The bytes of `PST` and `IWD` are compared with what C++ writes, and not with what the original engines write.
 - Blood 0.0.23 refuses a view that is kept over a call of a service. Each collector copies what it needs (`let .Some(actor) = ... ; let base = actor.base.clone()`) and then calls.
 
@@ -228,8 +228,8 @@ pub fn World.save_actor(mut world: World, id: ActorId) -> Option<gemrb.formats.C
 pub fn World.save_character(mut world: World, id: ActorId, encoding: str) -> Option<gemrb.formats.Character>
     needs { std.Log, gemrb.res.Resources, gemrb.strings.Iconv } fails { gemrb.strings.EncodingError }
 
-/// PutEffectV2: an effect as it is in a file.
-fn file_effect(one: LiveEffect) -> gemrb.formats.Effect
+/// PutEffects and PutEffectV2: an effect as it is in a file, in the version that all effects of the creature have.
+fn file_effect(one: LiveEffect, version: gemrb.formats.EffectVersion) -> gemrb.formats.Effect
 
 /// The things of a creature with their places in the file, which the column SAVEORDER of slottype.2da gives.
 priv fn World.file_items(mut world: World, actor: ActorId) -> (Vec<gemrb.formats.CarriedItem>, Vec<u16>) needs { std.Log, gemrb.res.Resources }
@@ -251,15 +251,20 @@ What the collector turns back or has to know, each with its line in `CREImporter
 - Spells of IWD2 (2586 to 2625): for each known spell its row in the list, how often it is memorized and how often it is ready. Of the two numbers behind them a domain has 0 and 0, and only sorcerers, bards and shapes have a second one, at most as high as the first.
 - Things (1941 to 2010): the slots by SAVEORDER, the bit for magic things of IWD (`MAGICBIT`), and two masks: `UNDROPPABLE - 1` for BG and PST, `ACQUIRED - 1` for IWD and IWD2. "Cespenar" gets the second one. Open point 6, port as it is.
 - The equipped weapon of IWD2 is doubled for 1 to 3 (1966). The loader halves it.
-- Effects: `EffectList.saved`, then `file_effect`. The save type with SF_IGNORE_DIFFICULTY or SF_LIMIT_EFFECT_STACKING loses the second and gets the first. IWD2 writes the signature `EFF V2.0` in front of each effect, all others 8 zeros.
-- Variables are effects with the opcode 187 at the end (2542). If there is one, the effects are of version 2, also in BG1 and PST. A variable whose effect with the same value still waits in the list is not written again (2544 to 2563).
-- **Open point 8, as in C++** (1919 to 1932, 2722): the number of entries is that of the saved effects plus the variables minus all waiting effects with the opcode 187, and not below the saved effects. So it can be smaller than what is written. A new field `Creature.uncounted: u32 = 0` of `gemrb.formats` holds the difference. The writer takes it from the number, and whoever puts the creature into an area or a game takes `uncounted * 264` from its size, as `GetStoredFileSize` does. Reading never sets it.
+- Effects: `EffectList.saved`, then `file_effect`. In version 2 the save type with SF_IGNORE_DIFFICULTY or SF_LIMIT_EFFECT_STACKING loses the second and gets the first, `first_apply` is 0, and an effect with the mark of a variable or the opcode 187 has its name in upper case and no resources. In version 1 (BG1 and PST without variables) the save type is written as it is in the live effect, and the resource always. The upper half of the timing is 0 in both (open point 12). IWD2 writes the signature `EFF V2.0` in front of each effect, all others 8 zeros.
+- Variables are effects with the opcode 187 at the end (2542). They have 8 zeros in front also in IWD2: the field `Creature.variables` of `gemrb.formats` says how many of the last effects they are. If there is one, or any effect with the opcode 187, the effects are of version 2, also in BG1 and PST. `write_creature` takes the version of the effects of BG1 from the version of the creature, so such a creature is given as `.Bg2`. A variable whose effect with the same value still waits in the list is not written again (2544 to 2563).
+- **D1203:** the number of entries is that of the entries. C++ takes all waiting effects with the opcode 187 from the number of variables (1919 to 1932, 2722) and writes both.
+- **Open point 9, as in C++** (508 to 537): a CHR of BG1 or PST with a local variable has its effects in version 1, the variable behind them in version 2, the flag 0 for the version, and in the header the size that it would have with 264 bytes for each effect. `write_creature` needs the version of each effect for it, and `Character` a field for what the size is too large by. An effect with the opcode 187 without a variable makes the size too large in the same way. That was only read.
 - Scripts, dialog `NONE` for V1_0 without one, `ignoredFields` from `SavedFields`.
+- Recovery of morale in IWD2: the low byte of the stat, divided by 60 (2226, open point 10).
+- Names of a CHR: `VarName.from_field` after `encode`. `VarName.new` and `from_bytes` take the spaces out. The folder of the sounds is in lower case.
+- SPECIFICS and AREA of IWD2 are "None" without a script, and the other five are empty.
+- Nothing tells the game `how` from `iwd` in `Rules` but a feature that only one of them has, as SELECTIVE_MAGIC_RES.
 - Morale recovery and colors of `fill_stats` have their way back: compare it line by line with 2012 to 2431.
 
-Steps: add the collector with the plain header of BG first, then PST, IWD, IWD2. `write_creature` changes only for `uncounted`.
+Steps: add the collector with the plain header of BG first, then PST, IWD, IWD2. `write_creature` changes only for `variables` and open point 9.
 
-**Defects:** none to fix. Open points 2, 6 and 8.
+**Defects:** D1203. Open points 2, 6 and 9 to 12 stay as in C++.
 
 **Files for the coders**
 
@@ -271,8 +276,10 @@ Steps: add the collector with the plain header of BG first, then PST, IWD, IWD2.
 | Section | Seed | Inputs, and what a line has | Scenario |
 |---|---|---|---|
 | `saved creatures of <game>` | 8701 to 8705 | the creatures of the fixtures, loaded and saved at once | T840 |
-| `saved creatures that changed in <game>` | 8706 to 8710 | `CreatureOf` with stats, things in each kind of slot, spells, one effect of each timing, one local variable | T841, T842 |
-| `exported characters of <game>` | 8711 | each CHR with other buttons. `WriteChrHeader` with `chr` | T843 |
+| `saved creatures that changed in <game>` | 8706 to 8710 | the creature of the fixture with other stats and things in each slot, and bare ones with books, one effect of each timing, one local variable, other attacks, and members. The comments of `WorldVectorsSaves.h` have the order of the inputs | T841, T842 |
+| `books of a saved creature in how` | 8708 | slots without the bonus by wisdom | T841 |
+| `a variable beside an effect that stores another one in <game> (D1203)`, in `known_differences_world.txt` | none | what C++ counts and writes | T841 |
+| `exported characters of <game>` | 8711 | each CHR with other buttons, and a line for it with a local variable (open point 9) | T843 |
 
 #### Slice 2: areas
 
@@ -297,7 +304,7 @@ Lines of `AREImporter.cpp`:
 
 - Before all: empty piles go (`Map::ConsolidateContainers`, here `clean_piles`).
 - Header (1792 to 1875): the time of the last save is the time of the game. Reverb 255 is 0. The script is slot 7 of the area.
-- Actors (2199 to 2272): those that `MustSave` lets through (`Map.cpp:178`). `*` and the script name in upper case for creatures of V1_1, flags 0, home as destination, the scripts of the area only for creatures of IWD2, SPECIFICS for all. The creature is inside of the file, by `save_actor`. Its size is the one without `uncounted` (open point 8).
+- Actors (2199 to 2272): those that `MustSave` lets through (`Map.cpp:178`). `*` and the script name in upper case for creatures of V1_1, flags 0, home as destination, the scripts of the area only for creatures of IWD2, SPECIFICS for all. The creature is inside of the file, by `save_actor`.
 - Doors (1876 to 1966), vertices (1984 to 2025), regions (2102 to 2157): a region without an outline gives its one corner.
 - Things in containers (2026 to 2051): names in upper case, the bit for magic things as in slice 1.
 - Spawns (2158): open point 1. Ambients (2331): intervals in seconds. Those with IE_AMBI_NOSAVE are left out.

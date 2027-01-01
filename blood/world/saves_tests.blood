@@ -1,0 +1,540 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+/// What a saved game has, against the files that C++ saved (gemrb/tests/resources/world/saved). The comments of blood/e2e/WorldVectorsSaves.h tell what is
+/// in them, and in which order the values are drawn.
+namespace gemrb.world
+
+const FILE_GAMES: [str; 5] = ["bg1", "bg2", "iwd", "iwd2", "pst"]
+const SAVED: str = "gemrb/tests/resources/world/saved"
+
+/// "Variable:StoreLocalVariable", whose number a local variable has in each game
+const STORES_VARIABLE: u32 = 187
+
+const IWD2_CHARACTER_HEADER: u64 = 0x21c
+
+/// What goes into a file, for `as_cpp`.
+enum SavedFile { Creature(gemrb.formats.Creature), Character(gemrb.formats.Character) }
+
+/// The bytes of a file with the known differences of C++ (D62 to D73 in blood/AGENTS.md) put in, and nothing else.
+fn as_cpp(file: SavedFile) -> Vec<u8> {
+    match file {
+        .Creature(creature) => gemrb.formats.write_creature(creature_as_cpp(creature)),
+        .Character(character) => {
+            let sheet = character.clone()
+            sheet.creature = creature_as_cpp(character.creature)
+            let bytes = gemrb.formats.write_character(sheet)
+            // D70: in C++ the creature is behind the place that the header gives, by 4 bytes in PST and by 8 zeros more in IWD2
+            match sheet.creature.version {
+                .Pst => {
+                    bytes[0x28] = 0x68
+                    bytes
+                }
+                .Iwd2 => {
+                    let longer = bytes[..IWD2_CHARACTER_HEADER].to_vec()
+                    longer.append_move(Vec.filled(8, 0u8))
+                    longer.append_move(bytes[IWD2_CHARACTER_HEADER..].to_vec())
+                    longer
+                }
+                _ => bytes,
+            }
+        }
+    }
+}
+
+fn creature_as_cpp(creature: gemrb.formats.Creature) -> gemrb.formats.Creature {
+    let changed = creature.clone()
+    for effect in mut changed.effects { effect_as_cpp(mut effect) }
+    changed
+}
+
+/// D64: C++ does not write the saving throw for half the damage and the levels, and in the short effects of BG1 and PST not the mark of a variable either.
+fn effect_as_cpp(mut effect: gemrb.formats.Effect) {
+    effect.save_for_half = 0
+    effect.min_level = 0
+    effect.max_level = 0
+    if effect.version == .V1 { effect.is_variable = 0 }
+}
+
+/// Both lengths and the first byte that differs, with those around it.
+fn assert_same_file(title: str, got: [u8], wanted: [u8]) needs { std.test.Asserts } {
+    if got == wanted { return }
+    let at: u64 = 0
+    while at < got.len() && at < wanted.len() && got[at] == wanted[at] { at += 1 }
+    let first = if at > 8 { at - 8 } else { 0u64 }
+    std.test.fail_msg("$title: ${got.len()} bytes, C++ has ${wanted.len()}. They differ first at ${at}. From ${first} on:\n got ${bytes_between(got, first, at + 16)}\n C++ ${bytes_between(wanted, first, at + 16)}")
+}
+
+priv fn bytes_between(bytes: [u8], first: u64, end: u64) -> str { std.text.to_hex(bytes[std.num.min(first, bytes.len())..std.num.min(end, bytes.len())].to_vec()) }
+
+/// The line that the vectors have for a file: its name, size and hash.
+fn saved_line(name: str, bytes: [u8]) -> str { "$name ${bytes.len()} ${gemrb.testkit.hex64(gemrb.testkit.hash_bytes(bytes))}" }
+
+/// Compares a file with that of C++, and adds its line to those that the test compares with the section.
+fn check_saved(mut lines: Vec<str>, folder: str, name: str, bytes: [u8]) needs { std.sys.Fs, std.test.Asserts } fails { std.sys.IoError } {
+    assert_same_file("$folder/$name", bytes, std.sys.Fs.read("$SAVED/$folder/$name")?)
+    lines.push(saved_line(name, bytes))
+}
+
+// creatures
+
+priv fn saved_creature(mut world: World, id: ActorId) -> Vec<u8> needs { std.Log, gemrb.res.Resources } fails { NotFound } { as_cpp(.Creature(world.save_actor(id).get()?)) }
+
+priv fn read_back(mut world: World, bytes: [u8]) -> ActorId needs { std.Log, gemrb.res.Resources, Effects, GuiRules } fails { gemrb.formats.BadFormat } {
+    world.load_actor(gemrb.formats.read_creature(gemrb.streams.Reader.new(bytes.to_vec()))?)
+}
+
+test "T840 creatures of all games, loaded and saved at once" {
+    provide { std.sys.Host, std.Log.Null } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        for i in 0..FILE_GAMES.len() {
+            let game = FILE_GAMES[i]
+            provide { gemrb.res.Live(equipment_files(game, t.path())?), Creatures.Files, Noted } {
+                let world = vector_world(8701 + i)?
+                let lines: Vec<str> = []
+                for kind in ["cre", "chr"] {
+                    let reader = gemrb.streams.Reader.new(format_file(kind, game)?)
+                    let id = if kind == "cre" { world.load_actor(gemrb.formats.read_creature(reader)?) } else { world.load_character(gemrb.formats.read_character(reader)?) }
+                    check_saved(mut lines, "creatures_$game", "$kind.cre", saved_creature(mut world, id)?)?
+                }
+                assert_lines(lines, "saved creatures of $game", [])?
+            }
+        }
+    }
+}
+
+priv fn any_number(mut inputs: gemrb.testkit.Inputs) -> u32 {
+    let high = inputs.pick(0, 0xffff).to_u32()
+    high << 16 | inputs.pick(0, 0xffff).to_u32()
+}
+
+priv fn any_word(mut inputs: gemrb.testkit.Inputs) -> u16 { inputs.pick(0, 0xffff).to_u16() }
+
+priv fn any_item(mut inputs: gemrb.testkit.Inputs) -> gemrb.formats.CarriedItem {
+    let name = resource("W${inputs.pick(0, 999)}")
+    let expired = any_word(mut inputs)
+    let usages: Vec<u16> = [any_word(mut inputs), any_word(mut inputs), any_word(mut inputs)]
+    gemrb.formats.CarriedItem { name, expired, usages, flags: any_number(mut inputs) }
+}
+
+/// Bare
+priv fn bare_creature(mut world: World, game: str) -> ActorId needs { std.sys.Fs, std.Log, gemrb.res.Resources, Effects, GuiRules } fails { gemrb.formats.BadFormat, std.sys.IoError } {
+    let id = read_back(mut world, format_file("cre", game)?)?
+    let _ = world.modify_actor(id) { mut a =>
+        a.core.scripts = [resource(""); 8]
+        a.core.dialog = resource("")
+        a.inventory.slots = Vec.filled(a.inventory.slots.len(), .None)
+        for levels in mut a.spellbook.books { levels = [] }
+        a.effects = EffectList {}
+    }
+    id
+}
+
+/// FillBooks
+priv fn fill_books(mut inputs: gemrb.testkit.Inputs, mut actor: Actor, iwd2: bool, count: u64) {
+    let books: Vec<Vec<SpellLevel>> = []
+    for kind in 0..count {
+        let has_levels = !iwd2 || kind < INNATE_BOOK
+        let levels = if !has_levels { 1i32 } else if iwd2 { inputs.pick(7, 9) } else { inputs.pick(0, 3) }
+        let letters = if !iwd2 { "SPEL" } else { match kind { INNATE_BOOK => "INNA", SONG_BOOK => "SONG", SHAPE_BOOK => "SHAP", _ => "SPLL" } }
+        let book: Vec<SpellLevel> = []
+        for level in 0..levels.to_u64() {
+            let slots = inputs.pick(0, 4).to_u16()
+            let slots_with_bonus = inputs.pick(0, 4).to_u16()
+            let made = SpellLevel { page: gemrb.formats.SpellPage { level: level.to_u16(), kind: kind.to_u16(), slots, slots_with_bonus } }
+            for _ in 0..inputs.pick(0, 3) {
+                made.known.push(gemrb.formats.KnownSpell { name: resource("${letters}0${inputs.pick(0, 6)}"), level: level.to_u16(), kind: kind.to_u16() })
+            }
+            for _ in 0..inputs.pick(0, 3) {
+                let name = resource("${letters}0${inputs.pick(0, 6)}")
+                made.page.spells.push(gemrb.formats.MemorizedSpell { name, flags: inputs.pick(0, 1).to_u32() })
+            }
+            book.push(made)
+        }
+        books.push(book)
+    }
+    actor.spellbook.books = books
+}
+
+priv fn no_levels(mut actor: Actor) { for stat in LEVEL_STATS { set_both(mut actor, stat, 0) } }
+
+/// Priest
+priv fn bare_priest(mut inputs: gemrb.testkit.Inputs, mut world: World, game: str) -> ActorId needs { std.sys.Fs, std.Log, gemrb.res.Resources, Effects, GuiRules } fails {
+    gemrb.formats.BadFormat, std.sys.IoError
+} {
+    let id = bare_creature(mut world, game)?
+    let count = world.rules.books().count
+    let _ = world.modify_actor(id) { mut a =>
+        no_levels(mut a)
+        for (stat, value) in [(gemrb.ie.IE_CLASS, 3u32), (gemrb.ie.IE_LEVEL, 5), (gemrb.ie.IE_LEVELCLERIC, if game == "iwd2" { 5 } else { 0 }), (gemrb.ie.IE_WIS, 18)] { set_both(mut a, stat, value) }
+        a.base[gemrb.ie.IE_WIS.to_u64()] = 10
+        fill_books(mut inputs, mut a, game == "iwd2", count)
+    }
+    id
+}
+
+/// AnyEffect
+priv fn any_effect(mut inputs: gemrb.testkit.Inputs, timing: u16) -> LiveEffect {
+    let e = gemrb.formats.Effect { timing, opcode: inputs.pick(1, 180).to_u32() }
+    let n: Vec<u32> = []
+    for _ in 0..23 { n.push(any_number(mut inputs)) }
+    e.target = n[0]
+    e.power = n[1]
+    e.parameter1 = n[2]
+    e.parameter2 = n[3]
+    e.resistance = n[4]
+    e.duration = n[5]
+    e.dice_thrown = n[6]
+    e.dice_sides = n[7]
+    e.save_bonus = n[8]
+    e.primary_type = n[9]
+    e.unknown = n[10]
+    e.min_level = n[11]
+    e.max_level = n[12]
+    e.parameter3 = n[13]
+    e.parameter4 = n[14]
+    e.parameter5 = n[15]
+    e.parameter6 = n[16]
+    e.source_type = n[17]
+    e.source_flags = n[18]
+    e.projectile = n[19]
+    e.caster_level = n[20]
+    e.first_apply = n[21]
+    e.secondary_type = n[22]
+    e.timing_high = any_word(mut inputs)
+    e.probability_max = any_word(mut inputs)
+    e.probability_min = any_word(mut inputs)
+    e.save_for_half = any_word(mut inputs)
+    // SF_IGNORE_DIFFICULTY and SF_LIMIT_EFFECT_STACKING
+    let bits = inputs.pick(0, 3)
+    e.save_type = (any_number(mut inputs) & ~0x2800000) | (if bits & 1 != 0 { 0x2000000u32 } else { 0 }) | (if bits & 2 != 0 { 0x800000u32 } else { 0 })
+    e.slot = inputs.pick(-1, 50)
+    let (x, y) = (inputs.pick(-1, 5000), inputs.pick(-1, 5000))
+    e.source = at(x, y)
+    let (to_x, to_y) = (inputs.pick(-1, 5000), inputs.pick(-1, 5000))
+    e.position = at(to_x, to_y)
+    e.source_name = resource("From${inputs.pick(0, 999)}")
+    e.is_variable = inputs.pick(0, 1).to_u16()
+    let name = "Res${inputs.pick(0, 999)}"
+    e.resource = resource(name)
+    if e.is_variable != 0 {
+        // the names are one text there
+        e.variable = variable(name)
+        return LiveEffect { effect: e }
+    }
+    e.resource2 = resource("Two${inputs.pick(0, 999)}")
+    e.resource3 = resource("Three${inputs.pick(0, 999)}")
+    LiveEffect { effect: e }
+}
+
+/// Waiting: an effect that has not stored its variable yet
+priv fn waiting_effect(name: str, value: u32, timing: u16) -> LiveEffect {
+    LiveEffect { effect: gemrb.formats.Effect { opcode: STORES_VARIABLE, timing, parameter1: value, variable: variable(name) } }
+}
+
+/// EffectsCounted: the version of the effects and their number, as the header has them
+priv fn effects_counted(bytes: [u8], version: gemrb.formats.CreatureVersion) -> str {
+    "version ${bytes[0x33]} count ${word_at(bytes, effects_header(version) - 12)}"
+}
+
+priv fn effects_header(version: gemrb.formats.CreatureVersion) -> u64 { match version { .Pst => 0x378, .Iwd => 0x33c, .Iwd2 => 0x62e, _ => 0x2d4 } }
+
+/// What WaitingLine saves: a bare creature with the effect, and with the local variable Mine = 5 if it `has` one.
+priv fn waiting_bytes(mut world: World, game: str, has: bool, effect: LiveEffect) -> Vec<u8> needs { std.sys.Fs, std.Log, gemrb.res.Resources, Effects, GuiRules } fails {
+    gemrb.formats.BadFormat, std.sys.IoError, NotFound
+} {
+    let id = bare_creature(mut world, game)?
+    let _ = world.modify_actor(id) { mut a =>
+        a.effects.add(effect.clone())
+        if has { a.core.locals.insert(variable("Mine"), 5) }
+    }
+    saved_creature(mut world, id)?
+}
+
+priv fn waiting_line(title: str, bytes: Vec<u8>, stored: u64) -> str fails { gemrb.formats.BadFormat } {
+    let version = gemrb.formats.read_creature(gemrb.streams.Reader.new(bytes.clone()))?.version
+    saved_line("$title ${effects_counted(bytes, version)} stored $stored", bytes)
+}
+
+const PRIEST_TABLE: str = "0\n 1 2 3 4 5 6 7 8 9\n18 3 2 1 0 0 0 0 0 0\n"
+
+/// Changed creatures of a game, in the order of ChangedCreatures: first those of T841, with their lines, and then those of T842.
+priv fn check_changed(game: str, seed: u64) needs { std.sys.Fs, std.sys.Env, std.Log, std.test.Asserts } fails {
+    std.sys.IoError, std.Malformed, NotFound, AreaError, gemrb.formats.BadFormat
+} {
+    let t = std.r#test.TempDir.with_prefix("gemrb")?
+    defer std.r#test.TempDir.close_quiet(move t)
+    write_table(t.path(), "wspatck", STAR_TABLE)?
+    write_table(t.path(), "mxsplwis", PRIEST_TABLE)?
+    provide { gemrb.res.Live(equipment_files(game, t.path())?), Creatures.Files, Noted } {
+        let world = vector_world(seed)?
+        let inputs = gemrb.testkit.Inputs.new(seed)
+        let lines: Vec<str> = []
+        let folder = "changed_$game"
+        changed_lines(mut world, mut inputs, mut lines, game, folder)?
+        bonus_lines(mut world, mut lines, game, folder)?
+        assert_lines(lines, "saved creatures that changed in $game", [])?
+    }
+}
+
+priv fn changed_lines(mut world: World, mut inputs: gemrb.testkit.Inputs, mut lines: Vec<str>, game: str, folder: str) needs {
+    std.sys.Fs, std.Log, gemrb.res.Resources, Effects, GuiRules, std.test.Asserts
+} fails { std.sys.IoError, NotFound, gemrb.formats.BadFormat } {
+    let changed = read_back(mut world, format_file("cre", game)?)?
+    let fist = world.rules.first_slot(FIST_SLOT).to_u64()
+    let _ = world.modify_actor(changed) { mut a =>
+        a.armor_class.natural = inputs.pick(-0x8000, 0x7fff)
+        a.to_hit.base = inputs.pick(-128, 127)
+        for i in 0..a.base.len() {
+            a.base[i] = any_number(mut inputs)
+            a.modified[i] = inputs.pick(0, 1).to_u32()
+        }
+        let class = gemrb.ie.IE_CLASS.to_u64()
+        a.base[class] = (a.base[class] & 0x7fffff00) | 200
+        let first = true
+        for i in 0..a.inventory.slots.len() {
+            if i == fist { continue }
+            a.inventory.slots[i] = .None
+            if inputs.pick(0, 3) == 0 { continue }
+            let item = any_item(mut inputs)
+            if first { item.flags = 0xffffffff }
+            first = false
+            a.inventory.slots[i] = .Some(InventoryItem { item })
+        }
+        a.inventory.equipped = 2
+        a.inventory.equipped_header = 1
+    }
+    check_saved(mut lines, folder, "changed.cre", saved_creature(mut world, changed)?)?
+
+    // open point 6: only for this name the flags from "undroppable" on stay
+    let named = bare_creature(mut world, game)?
+    let item = any_item(mut inputs)
+    item.flags = 0xffffffff
+    let _ = world.modify_actor(named) { mut a =>
+        a.long_name = "Cespenar"
+        a.short_name = "Cespenar"
+        let last = a.inventory.slots.len() - 1
+        a.inventory.slots[last] = .Some(InventoryItem { item: item.clone() })
+        a.inventory.equipped = -21
+        a.inventory.equipped_header = 0
+    }
+    check_saved(mut lines, folder, "cespenar.cre", saved_creature(mut world, named)?)?
+
+    let bare = bare_creature(mut world, game)?
+    check_saved(mut lines, folder, "bare.cre", saved_creature(mut world, bare)?)?
+
+    let priest = bare_priest(mut inputs, mut world, game)?
+    check_saved(mut lines, folder, "books.cre", saved_creature(mut world, priest)?)?
+    for class in [2u32, 11] {
+        put_stats(mut world, priest, [(gemrb.ie.IE_CLASS, class)])
+        lines.push(saved_line("books class $class", saved_creature(mut world, priest)?))
+    }
+
+    let affected = bare_creature(mut world, game)?
+    let now = world.game.time
+    let ends = now + 1
+    for timing in [0u16, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 0x1000, 10] {
+        let one = any_effect(mut inputs, timing)
+        if timing == 10 {
+            one.effect.duration = ends
+            ends = now + 2
+        }
+        let _ = world.modify_actor(affected) { mut a => a.effects.add(one.clone()) }
+    }
+    check_saved(mut lines, folder, "effects.cre", saved_creature(mut world, affected)?)?
+
+    let remembers = bare_creature(mut world, game)?
+    let one = any_effect(mut inputs, 1)
+    let _ = world.modify_actor(remembers) { mut a =>
+        a.effects.add(one.clone())
+        a.core.locals.insert(variable("Mine"), 5)
+    }
+    check_saved(mut lines, folder, "variable.cre", saved_creature(mut world, remembers)?)?
+
+    // one that waits with the same value stands for the variable
+    let picture = waiting_effect("PICT", 0, 1)
+    picture.effect.resource = resource("PICT")
+    for (title, has, effect) in [("the same variable", true, waiting_effect("mine", 5, 2)), ("no variable", false, waiting_effect("OTHER", 7, 2)), ("a resource", false, picture)] {
+        let bytes = waiting_bytes(mut world, game, has, effect)?
+        lines.push(waiting_line(title, bytes, bytes.len())?)
+    }
+
+    let fast = bare_creature(mut world, game)?
+    for attacks in [0u32, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 255] {
+        let _ = world.modify_actor(fast) { mut a => a.base[gemrb.ie.IE_NUMBEROFATTACKS.to_u64()] = attacks }
+        lines.push("attacks $attacks ${saved_creature(mut world, fast)?[if game == "iwd2" { 0x51u64 } else { 0x53 }]}")
+    }
+}
+
+/// Person
+priv fn make_fighter(mut world: World, id: ActorId, class: u32, level: u32, constitution: u32, points: u32) {
+    let iwd2 = world.rules.has(gemrb.ie.GFFlags.RULES_3ED)
+    let _ = world.modify_actor(id) { mut a =>
+        no_levels(mut a)
+        for (stat, value) in [
+            (gemrb.ie.IE_CLASS, class), (gemrb.ie.IE_KIT, if iwd2 { 0 } else { 0x4000 }), (gemrb.ie.IE_LEVEL, level), (gemrb.ie.IE_CON, constitution), (gemrb.ie.IE_HITPOINTS, points),
+            (gemrb.ie.IE_MAXHITPOINTS, 60), (gemrb.ie.IE_SPECIFIC, 0), (gemrb.ie.IE_STATE_ID, 0),
+        ] { set_both(mut a, stat, value) }
+        if iwd2 { set_both(mut a, gemrb.ie.IE_CLASSLEVELSUM, level) }
+    }
+}
+
+priv fn points_in(bytes: [u8]) -> u32 { bytes[0x24].to_u32() | (bytes[0x25].to_u32() << 8) }
+
+priv fn points_and_attacks(world: World, id: ActorId) -> str fails { NotFound } {
+    let base = world.actor(id).get()?.base
+    "${signed(base[gemrb.ie.IE_HITPOINTS.to_u64()])} ${signed(base[gemrb.ie.IE_NUMBEROFATTACKS.to_u64()])}"
+}
+
+/// T842
+priv fn bonus_lines(mut world: World, mut lines: Vec<str>, game: str, folder: str) needs {
+    std.sys.Fs, std.Log, gemrb.res.Resources, Creatures, Effects, GuiRules, std.test.Asserts
+} fails { std.sys.IoError, NotFound, gemrb.formats.BadFormat } {
+    // open point 2
+    let weak = bare_creature(mut world, game)?
+    make_fighter(mut world, weak, 1, 5, 3, 0)
+    let text = "malus"
+    for _ in 0..3 {
+        let bytes = saved_creature(mut world, weak)?
+        weak = read_back(mut world, bytes)?
+        text.push(" ${points_in(bytes)} ${signed(world.actor(weak).get()?.base[gemrb.ie.IE_HITPOINTS.to_u64()])}")
+    }
+    lines.push(text)
+
+    let dead = bare_creature(mut world, game)?
+    make_fighter(mut world, dead, 2, 7, 18, 40)
+    let alive = points_in(saved_creature(mut world, dead)?)
+    let _ = world.modify_actor(dead) { mut a => a.base[gemrb.ie.IE_STATE_ID.to_u64()] = gemrb.ie.STATE_DEAD }
+    lines.push("dead $alive ${points_in(saved_creature(mut world, dead)?)}")
+
+    let area = world.game.current.get()?
+    let id = add_member(mut world, area, at(600, 900))?
+    make_fighter(mut world, id, 2, 7, 18, 40)
+    put_stats(mut world, id, [(90, 2), (96, 2)])
+    wear_and_hold(mut world, id, "w0:wsword s0:wdagger", "w0")?
+    world.refresh_effects(id)
+    let first = saved_creature(mut world, id)?
+    lines.push("member ${points_and_attacks(world, id)?}")
+    check_saved(mut lines, folder, "member.cre", first)?
+    let again = read_back(mut world, first)?
+    let _ = world.modify_actor(again) { mut a => a.core.scripts = [resource(""); 8] }
+    lines.push("loaded ${points_and_attacks(world, again)?}")
+    world.enter_area(again, area)
+    world.set_position(again, at(640, 900), false)
+    let _ = world.join_party(again, JP_JOIN)
+    world.refresh_effects(again)
+    let second = saved_creature(mut world, again)?
+    lines.push(saved_line("member again ${points_and_attacks(world, again)?}", second))
+    // what he has by his constitution and his weapons is in neither file
+    let attacks: u64 = if game == "iwd2" { 0x51 } else { 0x53 }
+    assert points_in(second) == points_in(first) && second[attacks] == first[attacks]
+}
+
+test "T841 and T842 a creature of BG1 that has changed" { provide { std.sys.Host, std.Log.Null } { check_changed("bg1", 8706)? } }
+
+test "T841 and T842 a creature of BG2 that has changed" { provide { std.sys.Host, std.Log.Null } { check_changed("bg2", 8707)? } }
+
+test "T841 and T842 a creature of IWD that has changed" { provide { std.sys.Host, std.Log.Null } { check_changed("iwd", 8708)? } }
+
+test "T841 and T842 a creature of IWD2 that has changed" { provide { std.sys.Host, std.Log.Null } { check_changed("iwd2", 8709)? } }
+
+test "T841 and T842 a creature of PST that has changed" { provide { std.sys.Host, std.Log.Null } { check_changed("pst", 8710)? } }
+
+test "T841 books in HoW have no slots for the wisdom" {
+    provide { std.sys.Host, std.Log.Null } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        write_table(t.path(), "mxsplwis", PRIEST_TABLE)?
+        provide { gemrb.res.Live(equipment_files("how", t.path())?), Creatures.Files, Noted } {
+            let world = vector_world(8708)?
+            let inputs = gemrb.testkit.Inputs.new(8708)
+            let id = bare_priest(mut inputs, mut world, "iwd")?
+            assert_lines([saved_line("books", saved_creature(mut world, id)?)], "books of a saved creature in how", [])?
+        }
+    }
+}
+
+/// C++ takes the effects that wait to store a variable from the number of variables, although it writes both (CREImporter.cpp:1919). With its number in the header the file is the same.
+test "T841 a variable beside an effect that stores another one (D1203)" {
+    provide { std.sys.Host, std.Log.Null } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        for game in FILE_GAMES {
+            provide { gemrb.res.Live(equipment_files(game, t.path())?), Creatures.Files, Noted } {
+                let world = vector_world(8706)?
+                let lines: Vec<str> = []
+                for (title, effect) in [("another variable", waiting_effect("OTHER", 7, 2)), ("another value", waiting_effect("MINE", 6, 2))] {
+                    let bytes = waiting_bytes(mut world, game, true, effect)?
+                    let creature = gemrb.formats.read_creature(gemrb.streams.Reader.new(bytes.clone()))?
+                    // in PST the opcode 187 is another one (PlayBAM1), and ends with the thing that is worn
+                    let wanted: Vec<(gemrb.strings.VarName, u32)> = if game == "pst" { [(variable("MINE"), 5u32)] } else { [(effect.effect.variable, effect.effect.parameter1), (variable("MINE"), 5)] }
+                    assert [(e.variable, e.parameter1) for e in creature.effects] == wanted
+
+                    let count_at = effects_header(creature.version) - 12
+                    let count = word_at(bytes, count_at)
+                    assert count.to_u64() == wanted.len()
+                    bytes[count_at] = (count - 1).to_u8()
+                    // no effects have no place
+                    if count == 1 { for i in 1u64..5 { bytes[count_at - i] = 0 } }
+                    if title == "another variable" { assert_same_file("$game/waiting.cre", bytes, std.sys.Fs.read("$SAVED/changed_$game/waiting.cre")?) }
+                    lines.push(saved_line("$title ${effects_counted(bytes, creature.version)} stored ${bytes.len() - 264}", bytes))
+                    if title == "another variable" { lines.push(saved_line("waiting.cre", bytes)) }
+                }
+                assert lines == gemrb.testkit.section_lines("known_differences_world.txt", "a variable beside an effect that stores another one in $game (D1203)")?
+            }
+        }
+    }
+}
+
+// characters
+
+test "T843 exported characters of all games" {
+    provide { std.sys.Host, std.Log.Null, gemrb.strings.Iconv } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        for game in FILE_GAMES {
+            provide { gemrb.res.Live(equipment_files(game, t.path())?), Creatures.Files, Noted } {
+                let world = vector_world(8711)?
+                let inputs = gemrb.testkit.Inputs.new(8711)
+                let lines: Vec<str> = ["encoding ISO-8859-1"]
+                let id = world.load_character(gemrb.formats.read_character(gemrb.streams.Reader.new(format_file("chr", game)?))?)
+                let _ = world.modify_actor(id) { mut a =>
+                    a.modify_personal() { mut p =>
+                        p.quick.weapons = [any_word(mut inputs) for _ in 0u64..8]
+                        p.quick.weapon_abilities = [any_word(mut inputs) for _ in 0u64..8]
+                        p.quick.spells = []
+                        p.quick.spell_kinds = []
+                        for _ in 0u64..9 {
+                            p.quick.spells.push(resource("Spwi${inputs.pick(0, 999)}"))
+                            let kind = inputs.pick(0, 2)
+                            p.quick.spell_kinds.push(if kind == 0 { inputs.pick(0, 10).to_u8() } else if kind == 1 { QUICK_INNATE } else { QUICK_SONG })
+                        }
+                        p.quick.items = [any_word(mut inputs) for _ in 0u64..5]
+                        p.quick.item_abilities = [any_word(mut inputs) for _ in 0u64..5]
+                        for i in 3u64..12 { p.buttons[i] = inputs.pick(0, 255).to_u8() }
+                        p.sound_folder = "Female_Fighter"
+                        p.sound_set = resource("FIGHTER")
+                        for i in 0u64..16 { p.extra_settings[i] = inputs.pick(0, 5).to_u32() }
+                    }
+                    a.long_name = "Zoë with a name that is too long for the file"
+                    a.short_name = a.long_name.clone()
+                }
+                let folder = "characters_$game"
+                check_saved(mut lines, folder, "exported.chr", as_cpp(.Character(world.save_character(id, "ISO-8859-1")?.get()?)))?
+                // open point 9: in BG1 and PST this file cannot be read
+                let _ = world.modify_actor(id) { mut a => a.core.locals.insert(variable("Mine"), 5) }
+                let bytes = as_cpp(.Character(world.save_character(id, "ISO-8859-1")?.get()?))
+                let start: u64 = match game { "iwd2" => IWD2_CHARACTER_HEADER + 8, "pst" => 0x6c, _ => 0x64 }
+                let version = world.actor(id).get()?.version
+                let counted = effects_counted(bytes[start..], version)
+                lines.push(saved_line("with a variable $counted header ${word_at(bytes, 0x28)} ${word_at(bytes, 0x2c)} size", bytes))
+                assert_lines(lines, "exported characters of $game", [])?
+                // somebody without personal stats is no character
+                let _ = world.modify_actor(id) { mut a => a.personal = .None }
+                assert world.save_character(id, "ISO-8859-1")?.is_none()
+            }
+        }
+    }
+}

@@ -17,8 +17,8 @@ The formats of saved games can be read and written since WS-06, and the world li
 ## Known differences from C++
 
 The C++ engine keeps these defects. Blood has the correct result. Each number gets its row in `blood/AGENTS.md` together with its section or test, not before (T625 refuses a row without one).
-None of them changes the bytes that are written for the same state of the game. What would is an open point in `migration/blood/ws-14-savegame.md`.
-**All of them were only read.** No run has shown one yet. "Run" says whether C++ can show its result: the test coder runs it before believing the row.
+Only D1203 changes the bytes that are written for the same state of the game, by a decision of the user. What else would is an open point in `migration/blood/ws-14-savegame.md`.
+**All but D1203 were only read.** No run has shown them yet. "Run" says whether C++ can show its result: the test coder runs it before believing the row.
 
 Stage 1:
 
@@ -30,6 +30,7 @@ Stage 1:
 | D1193 | a saved game that cannot be read ends the program, after parts of the running game have gone (`Interface.cpp:2527` to 2641) | everything is read and checked first. On a failure the running game goes on | it ends C++ |
 | D1194 | a member whose creature cannot be read is a null pointer that joins the party (`GAMImporter.cpp`, GetActor) | he is left out, with a line in the log | it ends C++ |
 | D1195 | the areas that were not visited since loading are read from the folder of the loaded game while it is played. If the player deletes or replaces that game, or a copy fails, they are lost (`SaveGameAREExtractor.cpp`) | the members are in memory from loading on | no, files of a user |
+| D1203 | a creature with a local variable beside an effect with the opcode 187 that waits and stores another one: fewer effects are counted than written (`CREImporter.cpp:1919` to 1932, 2560, 2722) | the right number | yes, seen in slice 1 |
 
 Stage 2, to be confirmed by its planner:
 
@@ -64,5 +65,5 @@ Mode auto, so the recommended option was taken each time.
 | How the coders of stage 1 compare bytes | hashes; the files | the files that C++ wrote, committed. A failing test can then name the field. They are small, as they come from the demo and the fixtures |
 | D60 to D73 | leave out the fields; give Blood's value the defect before comparing | the second. So all other bytes of the same record are compared |
 | Encoding of names | the world keeps the raw bytes; loading and saving a game need `Iconv` | the second. Neither runs in the tick. An area has no such names except the notes of PST, which keep their raw bytes |
-| Variables beside unprocessed effects, open point 8 | the wrong count of C++; the right count | the count of C++. The prompt of the user says that a correction which changes the written bytes is not made but listed. The same for the number of places in open point 5 |
+| Variables beside unprocessed effects, open point 8 | the wrong count of C++; the right count | the right count, decided by the user on 2027-01-01 (D1203), as nobody can read what C++ writes. All other open points stay as in C++: the prompt of the user says that a correction which changes the written bytes is not made but listed. So does the number of places in open point 5 |
 | D1190 and D1191 | port as they are, as they change when things happen; correct them | correct them. They change the course of the game, as other corrected defects do, and not how a state is written |

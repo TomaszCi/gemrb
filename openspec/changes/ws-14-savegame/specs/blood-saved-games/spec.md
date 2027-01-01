@@ -13,12 +13,12 @@
 - **WHEN** a Blood test saves them
 - **THEN** the bytes are those of C++
 - **AND** only the effects that last are saved, with the bits of the saving throw as the file has them
-- **AND** a variable beside an effect that stores another one and has not run yet is counted as C++ counts it (open point 8)
+- **AND** a variable beside an effect that stores another one and has not run yet is counted, and the creature can be read back with both (D1203)
 
 #### Scenario: T842 What the game adds is taken away
 - **GIVEN** members with a bonus to hit points by constitution, two weapons and stars in a style
 - **WHEN** a Blood test saves, loads and saves them again
-- **THEN** the hit points and attacks in the file are those without the bonus, and both files are equal
+- **THEN** the hit points and attacks in both files are those without the bonus, and the bytes are those of C++
 
 #### Scenario: T843 Exported characters
 - **GIVEN** the exported characters of the five games, with changed buttons for weapons, things, spells and songs

@@ -6396,6 +6396,7 @@ static void KnownStageEleven(VectorFile& file)
 #include "WorldVectorsTick.h"
 #include "WorldVectorsEffects.h"
 #include "WorldVectorsOpcodes.h"
+#include "WorldVectorsSaves.h"
 
 static void WorldVectors()
 {
@@ -6518,6 +6519,7 @@ static void WorldVectors()
 		ProjectileVectors(file);
 		TickVectors(file);
 		EffectVectors(file);
+		SavedVectors(file);
 		Joined(file);
 	}
 	{
@@ -6542,6 +6544,7 @@ static void WorldVectors()
 		KnownProjectiles(file);
 		KnownTicks(file);
 		KnownEffects(file);
+		KnownSaves(file);
 		Joined(file);
 	}
 	StageFiveVectors();
