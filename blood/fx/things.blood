@@ -59,8 +59,7 @@ fn create_magic_item(mut world: gemrb.world.World, mut fx: gemrb.world.LiveEffec
     // the weapon refreshes the target (D1160). `becomes` needs the timing that the effect has here.
     end_entry(mut world, target, fx, true)
     let slot = world.rules.first_slot(gemrb.world.MAGIC_SLOT).to_u64()
-    let charges = [gemrb.world.signed_of(fx.effect.parameter1), gemrb.world.signed_of(fx.effect.parameter3), gemrb.world.signed_of(fx.effect.parameter4)]
-    world.create_item_in(target, fx.effect.resource, slot, charges)
+    world.create_item_in(target, fx.effect.resource, slot, charges_of(fx))
     // any second parameter allows one for two hands beside a shield
     if fx.effect.parameter2 == 0 && needs_free_hand(world, target, slot) {
         let _ = world.take_item(target, slot, 0)
@@ -101,13 +100,72 @@ fn remove_item(mut world: gemrb.world.World, fx: gemrb.world.LiveEffect, target:
 }
 
 /// fx_equip_item
-fn equip(mut _world: gemrb.world.World, _fx: gemrb.world.LiveEffect, _target: gemrb.world.ActorId) -> Result { .Applied }
+fn equip(mut world: gemrb.world.World, fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId) -> Result needs {
+    std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.GuiRules
+} {
+    // what is put on refreshes the target (D1058)
+    end_entry(mut world, target, fx)
+    let slot = fx.effect.parameter2
+    let effects = world.rules.slot_effects(slot.to_u64())
+    let _ = if effects == 0 || effects == gemrb.world.MELEE_SLOT {
+        // here it is a number with a sign, in 16 bits
+        let low = (slot & 0xffff).to_i32()
+        let number = (if low > 0x7fff { low - 0x10000 } else { low }).to_i16()
+        world.set_equipped(target, number, (fx.effect.parameter1 & 0xffff).to_u16())
+    } else { world.equip_item(target, slot.to_u64()) }
+    world.check_quick_slots(target)
+    .NotApplied
+}
 
-/// fx_create_inventory_item: becomes the opcode Item:RemoveInventory if its time ends.
-fn create_in_backpack(mut _world: gemrb.world.World, mut _fx: gemrb.world.LiveEffect, _target: gemrb.world.ActorId) -> Result { .Applied }
+/// The three charges that an effect gives to a new thing.
+priv fn charges_of(fx: gemrb.world.LiveEffect) -> [i32; 3] {
+    [gemrb.world.signed_of(fx.effect.parameter1), gemrb.world.signed_of(fx.effect.parameter3), gemrb.world.signed_of(fx.effect.parameter4)]
+}
 
-/// fx_remove_inventory_item
-fn remove_from_inventory(mut _world: gemrb.world.World, _fx: gemrb.world.LiveEffect, _target: gemrb.world.ActorId) -> Result { .Applied }
+/// fx_create_inventory_item: one of up to three things. Becomes the opcode Item:RemoveInventory if its time ends.
+fn create_in_backpack(mut world: gemrb.world.World, mut fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId) -> Result needs {
+    std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.GuiRules
+} {
+    // only the names that are there count, as without a name everything would go at the end (D1052)
+    let names = [name for name in [fx.effect.resource, fx.effect.resource2, fx.effect.resource3] if !name.is_empty()]
+    let choice = world.draw(0, std.num.max(names.len(), 1).to_i32() - 1)
+    let .Some(name) = names.get_cloned(choice.to_u64()) else { return .NotApplied }
+    // nobody gets the thing of a familiar without a first member (D1068)
+    let is_familiar = number_of(world, target, gemrb.ie.IE_EA, true) == gemrb.ie.EA_FAMILIAR
+    let receiver = if is_familiar { world.member_in_slot(1) } else { Option.Some(target) }
+    if receiver is .Some(who) && world.new_item(name, charges_of(fx)) is .Some(item) {
+        match move world.add_item(who, item, .Backpack) {
+            .Added => {}
+            .Partial(rest) | .Refused(rest) => {
+                // the ground is that of the area on the screen, as in C++
+                let .Some(actor) = world.actor(who) else { return .NotApplied }
+                let at = actor.core.position
+                if world.game.current is .Some(area) { world.drop_item(area, at, rest) }
+            }
+        }
+    }
+    let result = becomes(world, mut fx, "Item:RemoveInventory")
+    if result == .Applied { fx.effect.resource = name }
+    result
+}
 
-/// fx_create_item_in_slot: becomes the opcode Item:Remove if its time ends.
-fn create_in_slot(mut _world: gemrb.world.World, mut _fx: gemrb.world.LiveEffect, _target: gemrb.world.ActorId) -> Result { .Applied }
+/// fx_remove_inventory_item: with a second parameter only the things that have all flags of the first one.
+fn remove_from_inventory(mut world: gemrb.world.World, fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId) -> Result needs {
+    std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.GuiRules
+} {
+    // the end of a worn thing refreshes the target (D1059)
+    end_entry(mut world, target, fx)
+    let _ = world.destroy_items(target, fx.effect.resource, if fx.effect.parameter2 != 0 { fx.effect.parameter1 } else { 0 }, 0)
+    .NotApplied
+}
+
+/// fx_create_item_in_slot: the second parameter is a row of slottype.2da. Becomes the opcode Item:Remove if its time ends.
+fn create_in_slot(mut world: gemrb.world.World, mut fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId) -> Result needs {
+    std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.GuiRules
+} {
+    // an empty name takes what is there, which can refresh the target
+    end_entry(mut world, target, fx, true)
+    let slot = if world.rules.slots.get_view(fx.effect.parameter2.to_u64()) is .Some(rule) { rule.slot.to_u64() } else { 0u64 }
+    world.create_item_in(target, fx.effect.resource, slot, charges_of(fx))
+    becomes(world, mut fx, "Item:Remove")
+}
