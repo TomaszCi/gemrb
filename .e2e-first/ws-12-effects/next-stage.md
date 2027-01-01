@@ -1,20 +1,30 @@
-# What stage 5 of WS-12 needs
+# What the stages after stage 4 of WS-12 need
 
-How a stage runs is in [migration/blood/stage.md](../../migration/blood/stage.md). Stage 5 is all of `gemrb/plugins/IWDOpcodes/IWDOpcodes.cpp` (3,372 lines). Its C++ lines, files and defects
-are in `openspec/changes/ws-12-effects/design.md`, "Stage 5", and its slices are not planned yet. It is ported without game data.
+How a stage runs is in [migration/blood/stage.md](../../migration/blood/stage.md). Stage 4 is on the branch `TomaszCi/ws-12-stg-4`. The next stage starts from `origin/blood-migration` after the user has merged it.
 
-Stage 4 is on the branch `TomaszCi/ws-12-stg-4`. Stage 5 starts from `origin/blood-migration` after the user has merged it.
+**Stage 7 comes next**, since the plan of 2027-01-01 (`migration/blood/03-phases.md` on `blood-migration`). Stage 5 (`IWDOpcodes.cpp`) waits for phase 3 and stage 6 (`PSTOpcodes.cpp`) for phase 4.
+From now on nothing is ported that only the enhanced editions reach, and new vectors use the original games only. Stage 4 was planned before this rule and has some of it.
 
-**The upgrade of Blood to 0.0.30** (`openspec/changes/blood-0-0-30`) comes after WS-12, decided by the user on 2027-01-01. The stages 5 to 7 run with 0.0.23.
+**The upgrade of Blood to 0.0.30** (`openspec/changes/blood-0-0-30`) comes after stage 7. All of WS-12 up to there runs with 0.0.23.
 
 Times of the stages 1 to 4: in `log.md`.
+
+## Stage 7: ticks with effects, and the files of BG1 and BG2
+
+- What and how: `openspec/changes/ws-12-effects/design.md`, "Stage 7". Tests, and only what they show gets corrected. Its slices are not planned yet.
+- It needs the files of BG1 and BG2 in the container. Without them the tests with the tag `game` skip themselves, and the stage is not done.
+- First the list of the known differences that the ticks reach. Stage 4 adds D1070 to D1094 and D1172 to D1180 to it.
+- These files can settle what stage 4 could not:
+  - open point 142: do the four `action.ids` have `StartCutScene`?
+  - open point 143 and finding 1 of review 2: does a file have an `ApplyEffect`, a curse or a repetition with `ProjectImage` inside?
+- Task 2.4.16 (open points 139 to 143, and a test for `k03` and `k04`) can go with it.
 
 ## Numbers
 
 - Next free: R359, T827, D1181, and 144 for an unsure result. Search before use.
-- D1095 to D1102 are read and not run. The planner confirms each one. D1103 to D1114 are free for this stage.
+- D1095 to D1102 are for stage 5, read and not run. Its planner confirms each one. D1103 to D1114 are free for it, and D1135 to D1144 for stage 7.
 
-## How an opcode is added
+## How an opcode is added (stages 5 and 6)
 
 - `design.md`, "Data model": the shape of a handler and the rules for nested calls. Examples: `blood/fx/stats.blood` for a handler that changes a stat, `blood/fx/states.blood` for a
   state, `blood/fx/harm.blood` for one that hurts, `blood/fx/spells.blood` for one that casts, `blood/fx/contingencies.blood` for one that casts and stays.
