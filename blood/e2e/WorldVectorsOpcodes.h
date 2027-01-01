@@ -1298,6 +1298,430 @@ static void TurnOpcodes(VectorFile& file, const std::string& game)
 	}
 }
 
+// ---- slice 4: things (T766 to T771) ----
+
+// "; changes" of the colors of the figure that are not as at its begin: "all" or the place, then "kind,speed,phase,color" and "locked". "held" if the palette is locked
+static std::string ColorMore(const Actor* who)
+{
+	const CharAnimations* figure = who->GetAnims();
+	if (!figure) return "; no figure";
+	std::string text;
+	const auto add = [&](const std::string& place, const RGBModifier& change) {
+		if (change.type == RGBModifier::NONE) return;
+		text += fmt::format(" {}:{},{},{},{:08x}{}", place, int(change.type), change.speed, change.phase, change.rgb.Packed(), change.locked ? ",locked" : "");
+	};
+	add("all", figure->GlobalColorMod);
+	int part = 0;
+	for (const RGBModifier& change : figure->ColorMods) add(std::to_string(part++), change);
+	return "; changes" + (text.empty() ? " -" : text) + (figure->lockPalette ? " held" : "");
+}
+
+// Inputs 7631, 300 times, each with the seed 7631 + number: state 0..7 (0 petrified, 1 frozen, which lock the palette), then twice an effect: opcode 0..5 of "names", color of the row 0..70 for the first one, else 0..0xffffff, place 0..9 (0 is 0xff, 1 is 0xf0,
+// else the drawn one of 0..0x38), whether it has a speed 0..3 (0 has none) of 1..255, its thing 0..2 (none, in the first weapon slot, in the other hand), OpcodeTime. Refreshed once before the case. The lines of OpcodeSteps with two results and ColorMore.
+static void ColorOpcodes(VectorFile& file, const std::string& game)
+{
+	const OpcodePeople people = HarmWorld(game);
+	Map* map = people.who->GetCurrentArea();
+	const std::vector<const char*> names { "Color:SetPalette", "Color:SetRGB", "Color:PulseRGB", "Color:BriefRGB", "Color:DarkenRGB", "Color:GlowRGB" };
+	Section s(file, "opcodes of colors in " + game);
+	Inputs in { 7631 };
+	for (int n = 0; n < 300; ++n) {
+		const int state = in.pick(0, 7);
+		Actor* who = NewTarget(map, 7631 + n, { { IE_STATE_ID, state == 0 ? STATE_PETRIFIED : state == 1 ? STATE_FROZEN : 0 } });
+		who->RefreshEffects();
+		Events();
+		Seed(7631 + n);
+		const SavedPerson before(who);
+		std::string results;
+		for (int i = 0; i < 2; ++i) {
+			const int which = in.pick(0, int(names.size()) - 1);
+			const int row = in.pick(0, 70);
+			const int color = in.pick(0, 0xffffff);
+			const int kind = in.pick(0, 9);
+			const int drawn = in.pick(0, 0x38);
+			const bool hasSpeed = in.pick(0, 3);
+			const int speed = in.pick(1, 255);
+			const int thing = in.pick(0, 2);
+			const OpcodeTime time(in);
+			const int place = kind == 0 ? 0xff : kind == 1 ? 0xf0 : drawn;
+			auto fx = OpcodeEffect(OpcodeNumber(names[which]), which ? color : row, ieDword((hasSpeed ? speed : 0) << 16 | place), time.timing, time.duration);
+			fx->InventorySlot = thing == 0 ? 0 : thing == 1 ? Inventory::GetWeaponSlot() : who->inventory.GetShieldSlot();
+			results += (i ? "," : "") + AddedBy(people.other, who, std::move(fx));
+		}
+		OpcodeSteps(s, n, results, before, ColorMore);
+		Gone(map, who);
+	}
+}
+
+// Inputs 7632, 60 times, each with the seed 7632 + number: Color:SetRGBGlobal or Color:PulseRGBGlobal 0..1, color 0..0xffffff, place 0..0x38, speed 0..255, a Color:BriefRGB before it 0..2 (0 has it) with the speed 0..255, OpcodeTime. Lines as for the colors.
+static void GlobalColorOpcodes(VectorFile& file, const std::string& game)
+{
+	const OpcodePeople people = HarmWorld(game);
+	Map* map = people.who->GetCurrentArea();
+	Section s(file, "opcodes of colors for all in " + game);
+	Inputs in { 7632 };
+	for (int n = 0; n < 60; ++n) {
+		const char* name = in.pick(0, 1) ? "Color:PulseRGBGlobal" : "Color:SetRGBGlobal";
+		const int color = in.pick(0, 0xffffff);
+		const int place = in.pick(0, 0x38);
+		const int speed = in.pick(0, 255);
+		const bool isBrief = in.pick(0, 2) == 0;
+		const int flash = in.pick(0, 255);
+		const OpcodeTime time(in);
+		Actor* who = NewTarget(map, 7632 + n, {});
+		const SavedPerson before(who);
+		std::string results;
+		if (isBrief) results = AddedBy(people.other, who, OpcodeEffect(OpcodeNumber("Color:BriefRGB"), 0x112233, flash << 16, FX_DURATION_INSTANT_PERMANENT, 0)) + ",";
+		results += AddedBy(people.other, who, OpcodeEffect(OpcodeNumber(name), color, speed << 16 | place, time.timing, time.duration));
+		OpcodeSteps(s, n, results, before, ColorMore);
+		Gone(map, who);
+	}
+}
+
+// "; names number text / number text portraits small large scripts figure files", then the sparks of the first area
+static std::string LooksMore(const Actor* who)
+{
+	const CharAnimations* figure = who->GetAnims();
+	return fmt::format("; names {} {} / {} {} portraits {} {} scripts {} figure {} {}", int32_t(who->LongStrRef), Shown(who->GetLongName()), int32_t(who->ShortStrRef), Shown(who->GetShortName()), Text(who->SmallPortrait),
+			   Text(who->LargePortrait), ScriptsOf(who), figure ? Text(figure->ResRefBase) : "-", SparksText(core->GetGame()->GetCurrentArea()));
+}
+
+// Inputs 7641, 400 times, each with the seed 7641 + number: opcode 0..9 of "names", then what each needs: kinds 0..3, 0..2, 0..2, 0..7, 0..3, 0..1, 0..1, 0..3, 0..7 and 0..4, a small number 0..90, one of 1..6, an animation 0..3 of "figures" (the last one is 0),
+// an alignment 0..12 (0 is none, else one with a part for law, as others show D1041), the own transparency 0..255 and alignment 0..12, a member 0..1, whether the sparkles have no area 0..3 (0 has none, and is no member), a name 0..2 of "resources" (the first one is empty),
+// a source 0..2 (0 is SPIN101), OpcodeTime, and a second effect of the same kind 0..2 (0 has it). The alignment, portrait or script of the kinds comes in the parameter that the opcode reads. The lines of OpcodeSteps with LooksMore.
+static void LookOpcodes(VectorFile& file, const std::string& game)
+{
+	const OpcodePeople people = HarmWorld(game);
+	Map* map = people.who->GetCurrentArea();
+	// happiness goes by it (D923)
+	core->GetGame()->Reputation = 100;
+	const std::vector<const char*> names { "TransparencyModifier", "AnimationIDModifier", "SexModifier", "AIIdentifierModifier", "Alignment:Invert", "Alignment:Change", "ChangeName", "PortraitChange", "SetAIScript", "Sparkle" };
+	const std::array<int, 10> kinds { 3, 2, 2, 7, 3, 1, 1, 3, 7, 4 };
+	const std::vector<int> figures = game == "pst" ? std::vector<int> { 0x6032, 0x6047, 0xe001, 0 } : std::vector<int> { 0x6100, 0x6110, 0x7f00, 0 };
+	const std::array<int, 13> alignments { 0, 0x11, 0x12, 0x13, 0x21, 0x22, 0x23, 0x31, 0x32, 0x33, 0x11, 0x33, 0x22 };
+	Section s(file, "opcodes of looks in " + game);
+	Inputs in { 7641 };
+	for (int n = 0; n < 400; ++n) {
+		const int which = in.pick(0, int(names.size()) - 1);
+		const int kind = in.pick(0, kinds[which]);
+		const int small = in.pick(0, 90);
+		const int identity = in.pick(1, 6);
+		const int figure = figures[in.pick(0, 3)];
+		const int alignment = alignments[in.pick(0, 12)];
+		const int transparency = in.pick(0, 255);
+		const int own = alignments[in.pick(0, 12)];
+		const bool joins = in.pick(0, 1);
+		const bool isAway = in.pick(0, 3) == 0 && which == 9;
+		const char* resource = std::vector<const char*> { "", "ABCDEFGH", "SHORT" }[in.pick(0, 2)];
+		const bool isLitany = in.pick(0, 2) == 0;
+		const OpcodeTime time(in);
+		const bool isTwice = in.pick(0, 2) == 0;
+		Actor* who = NewTarget(map, 7641 + n, { { IE_TRANSLUCENT, transparency }, { IE_ALIGNMENT, own }, { IE_RACE, 1 }, { IE_SEX, 1 }, { IE_REPUTATION, 100 }, { IE_ANIMATION_ID, figures[0] } }, joins && !isAway);
+		who->SetAnimationID(figures[0]);
+		Events();
+		Seed(7641 + n);
+		if (isAway) map->RemoveActor(who);
+		const SavedPerson before(who);
+		std::string results;
+		for (int i = 0; i < 1 + int(isTwice); ++i) {
+			const int numbers[] = { small, figure, identity, which == 3 && kind == 6 ? alignment : identity, 0, 0, 1000 + small, 0, 0, small % 13 };
+			auto fx = OpcodeEffect(OpcodeNumber(names[which]), numbers[which], which == 5 ? alignment : kind, time.timing, time.duration);
+			fx->Resource = ResRef(resource);
+			fx->SourceRef = ResRef(isLitany ? "SPIN101" : "SPWI101");
+			results += (i ? "," : "") + AddedBy(people.other, who, std::move(fx));
+		}
+		OpcodeSteps(s, n, results, before, LooksMore);
+		auto& sparks = map->*Get(SparksOf());
+		for (Particles* one : sparks) delete one;
+		sparks.clear();
+		if (isAway) Events(); else Gone(map, who);
+	}
+}
+
+// "; gold, reputation of the party and of its first member"
+static std::string RichesMore(const Actor*)
+{
+	const Game* party = core->GetGame();
+	return fmt::format("; gold {} reputation {} {}", party->PartyGold, party->Reputation, StatOf(party->GetPC(0, false), IE_REPUTATION));
+}
+
+// Inputs 7651, 400 times, each with the seed 7651 + number: opcode 0..2 of "names", kind 0..5, a member 0..1, experience 500..2000, gold of the party 0..1000, of the target 100..1000 and reputation 1..20 (times 10) of all, a change of -500..500 of the experience,
+// -1500..1500 of the gold and -20..20 of the reputation, a new value 0..1500 (0..200 for the reputation, 0..25 with its kind 4), 0..200 percent, 1..5 for the kinds from 3 on that count with a stat, OpcodeTime. No number for a value or a percentage is below 0,
+// and the kind 3 of the reputation takes no more than there is (D1043). The lines of OpcodeSteps with RichesMore.
+static void RichesOpcodes(VectorFile& file, const std::string& game)
+{
+	const OpcodePeople people = HarmWorld(game);
+	Map* map = people.who->GetCurrentArea();
+	Game* party = core->GetGame();
+	const std::vector<const char*> names { "ExperienceModifier", "GoldModifier", "ReputationModifier" };
+	Section s(file, "opcodes of riches in " + game);
+	Inputs in { 7651 };
+	for (int n = 0; n < 400; ++n) {
+		const int which = in.pick(0, 2);
+		const int kind = in.pick(0, 5);
+		const bool joins = in.pick(0, 1);
+		const int experience = in.pick(500, 2000);
+		const int gold = in.pick(0, 1000);
+		const int own = in.pick(100, 1000);
+		const int reputation = in.pick(1, 20);
+		const int changes[] = { in.pick(-500, 500), in.pick(-1500, 1500), in.pick(-20, 20) };
+		const int value = in.pick(0, 1500);
+		const int percentage = in.pick(0, 200);
+		const int factor = in.pick(1, 5);
+		const OpcodeTime time(in);
+		int amount = kind == 0 ? changes[which] : kind == 1 ? value : kind == 2 ? percentage : factor;
+		if (which == 1 && joins && kind > 2) amount = changes[1];
+		if (which == 2 && kind == 1) amount = value % 201;
+		if (which == 2 && kind == 3) amount = std::max(changes[2], -reputation);
+		if (which == 2 && kind == 4) amount = value % 26;
+		if (which == 2 && kind == 5) amount = percentage;
+		party->PartyGold = gold;
+		party->Reputation = reputation * 10;
+		Put(people.who, { { IE_REPUTATION, reputation * 10 } });
+		Actor* who = NewTarget(map, 7651 + n, { { IE_XP, experience }, { IE_GOLD, own }, { IE_REPUTATION, reputation * 10 } }, joins);
+		// joining gives his gold to the party
+		party->PartyGold = gold;
+		const SavedPerson before(who);
+		OpcodeSteps(s, n, AddedBy(people.other, who, OpcodeEffect(OpcodeNumber(names[which]), amount, kind, time.timing, time.duration)), before, RichesMore);
+		Gone(map, who);
+	}
+}
+
+// The first nine levels of the books of priests and wizards: "slots/with the bonus:memorized spells"
+static std::string SlotsMore(const Actor* who)
+{
+	const auto& books = who->spellbook.*Get(PagesOf());
+	std::string text = ";";
+	for (size_t kind = 0; kind < 2; ++kind) {
+		if (kind) text += " |";
+		for (size_t level = 0; level < 9; ++level) text += fmt::format(" {}/{}:{}", books[kind][level]->SlotCount, books[kind][level]->SlotCountWithBonus, books[kind][level]->memorizedSpells.size());
+	}
+	return text;
+}
+
+static const std::vector<const char*> slotOpcodes { "PriestSpellSlotsModifier", "WizardSpellSlotsModifier" };
+
+// The first nine levels of both books with these slots and as many spells
+static void GiveSlots(Actor* who, const std::array<int, 9>& slots)
+{
+	for (int kind = 0; kind < 2; ++kind) {
+		for (int level = 0; level < 9; ++level) {
+			CRESpellMemorization* page = who->spellbook.GetSpellMemorization(kind, level);
+			page->knownSpells.clear();
+			page->memorizedSpells.clear();
+			page->SlotCount = page->SlotCountWithBonus = ieWord(slots[level]);
+			for (int i = 0; i < slots[level]; ++i) {
+				auto spell = MakeHolder<CREMemorizedSpell>();
+				spell->SpellResRef = ResRef("SPWI101");
+				spell->Flags = 1;
+				page->memorizedSpells.push_back(std::move(spell));
+			}
+		}
+	}
+}
+
+// Inputs 7661, 300 times, each with the seed 7661 + number: slots 0..3 for each of the nine levels, then 1..3 effects, each with opcode 0..1 of slotOpcodes, whether it doubles up to a level 0..3 (0 does: the level 0..9), amount -2..3, mask 1..0x1ff,
+// OpcodeTime. A second parameter of 0x200 is not here (D1032, D1033). The lines of OpcodeSteps with SlotsMore.
+static void SlotOpcodes(VectorFile& file, const std::string& game)
+{
+	const OpcodePeople people = HarmWorld(game);
+	Map* map = people.who->GetCurrentArea();
+	Section s(file, "opcodes of spell slots in " + game);
+	Inputs in { 7661 };
+	for (int n = 0; n < 300; ++n) {
+		std::array<int, 9> slots {};
+		for (int& one : slots) one = in.pick(0, 3);
+		Actor* who = NewTarget(map, 7661 + n, {});
+		GiveSlots(who, slots);
+		const SavedPerson before(who);
+		std::string results;
+		for (int count = in.pick(1, 3), i = 0; i < count; ++i) {
+			const int which = in.pick(0, 1);
+			const bool isUpTo = in.pick(0, 3) == 0;
+			const int level = in.pick(0, 9);
+			const int amount = in.pick(-2, 3);
+			const int mask = in.pick(1, 0x1ff);
+			const OpcodeTime time(in);
+			results += (i ? "," : "") + AddedBy(people.other, who, OpcodeEffect(OpcodeNumber(slotOpcodes[which]), isUpTo ? level : amount, isUpTo ? 0 : mask, time.timing, time.duration));
+		}
+		OpcodeSteps(s, n, results, before, SlotsMore);
+		Gone(map, who);
+	}
+}
+
+static std::string ThingsMore(const Actor* who) { return fmt::format("; {} {}", InventoryLine(who->inventory), QuickLine(who)); }
+
+// Something in each slot that is still empty: of the backpack, or with an effect while something is in it
+static void FillSlots(Actor* who, bool isBackpack)
+{
+	Inventory& inventory = who->inventory;
+	for (int slot = 0; slot < inventory.GetSlotCount(); ++slot) {
+		const int effect = core->QuerySlotEffects(slot);
+		const bool isWeapon = effect == SLOT_EFFECT_MELEE || effect == SLOT_EFFECT_MAGIC;
+		const bool isWanted = isBackpack ? slot >= Inventory::GetInventorySlot() && core->QuerySlotType(slot) & SLOT_INVENTORY : effect != SLOT_EFFECT_NONE;
+		if (isWanted && inventory.IsSlotEmpty(slot)) inventory.SetSlotItemRes(ResRef(isWeapon ? "WDAGGER" : "WQUEST"), slot, 1);
+	}
+}
+
+// Inputs 7671, 400 times, each with the seed 7671 + number: opcode 0..2 of "names", a member 0..1, things and what is in use 0..5 of the opcode ("made", "removed" and "cursed", where the flag 1000 is the curse and 8 keeps a thing in its slot), a name 0..5 for each of the
+// first two (one without a file, which a member does not get, as it would end the program when he leaves the party, and none), charges 0..3, then 0..2 for each of the other two kinds, the bit that forces a weapon for two hands 0..1, the number of the sound 0..3 with the resource 0..1 (none or WSOUND), twice the same effect 0..2 (0 has it, but not a curse with a name, which also never waits),
+// a full backpack 0..2 (0 is), the name of a cursed thing 0..3 of "WRING", "WSWORD", "WARMOR" and none, for which each slot with an effect has something, as C++ ends without it (D1030), the second parameter 1 of PST for a curse 0..4 (0 has it), OpcodeTime,
+// which is one of 0 (1..4 seconds), 1 and 9 for a weapon that is made. Behind a curse the list has an ApplyEffectCurse, where the game has one. The lines of OpcodeSteps with ThingsMore, then with a full backpack "number pile" with what lies at his place.
+static void ThingOpcodes(VectorFile& file, const std::string& game)
+{
+	const OpcodePeople people = HarmWorld(game);
+	StayInList({ "ApplyEffectCurse" });
+	Map* map = people.who->GetCurrentArea();
+	using Gear = std::pair<const char*, const char*>;
+	const std::vector<Gear> made { { "-", "-" }, { "s0:wshield", "-" }, { "w0:wdagger s0:wshield", "w0" }, { "w0:wdagger s0:wdagger", "w0" }, { "w0:wtwohan", "w0" }, { "m0:wdagger", "m0" } };
+	const std::vector<Gear> removed { { "w0:wsword b0:wsword", "w0" }, { "m0:wsword", "m0" }, { "b0:warrow*5 b1:warrow*1", "-" }, { "i0:wpotion*2 b0:wdagger", "-" }, { "w0:wdagger w1:wsword", "w1" }, { "r0:wring s0:wshield", "-" } };
+	const std::vector<Gear> cursed { { "w0:wsword^1000 s0:wshield^1000 b0:wdagger^1000", "w0" }, { "r0:wring^1000 h:whelm a:warmor^1000", "-" }, { "m0:wsword^1000", "m0" }, { "r0:wring^1008 a:warmor^1000", "-" }, { "w0:wdagger w1:wsword^1000", "w1" }, { "r0:wring", "-" } };
+	const std::vector<const char*> names { "Item:CreateMagic", "Item:Remove", "RemoveCurse" };
+	const std::vector<const char*> makes { "WSWORD", "WTWOHAN", "WTWOHAN", "WDAGGER", "NOFILE", "" };
+	const std::vector<const char*> removes { "WSWORD", "WARROW", "WPOTION", "WRING", "NOFILE", "" };
+	const std::vector<const char*> frees { "WRING", "WSWORD", "WARMOR", "" };
+	Section s(file, "opcodes of things in " + game);
+	Inputs in { 7671 };
+	for (int n = 0; n < 400; ++n) {
+		const int which = in.pick(0, 2);
+		const bool joins = in.pick(0, 1);
+		const int worn = in.pick(0, 5);
+		int name = in.pick(0, 5);
+		const int charges[] = { in.pick(0, 3), in.pick(0, 2), in.pick(0, 2) };
+		const int isForced = in.pick(0, 1);
+		const int sound = in.pick(0, 3);
+		const bool hasSound = in.pick(0, 1);
+		bool isTwice = in.pick(0, 2) == 0;
+		const bool isFull = in.pick(0, 2) == 0 && which == 2;
+		const int freed = in.pick(0, 3);
+		const bool isJumble = in.pick(0, 4) == 0;
+		if (which == 2 && *frees[freed]) isTwice = false;
+		if (which == 0 && joins) name = std::min(name, 3);
+		OpcodeTime time(in);
+		const int seconds = in.pick(1, 4);
+		if (which == 0) {
+			time.timing = std::vector<int> { FX_DURATION_INSTANT_LIMITED, FX_DURATION_INSTANT_PERMANENT, FX_DURATION_INSTANT_PERMANENT_AFTER_BONUSES }[seconds % 3];
+			time.duration = time.timing == FX_DURATION_INSTANT_LIMITED ? seconds : 0;
+		}
+		// From the list it would run again while it takes the thing off, and meet the empty slot (D1030)
+		if (which == 2 && *frees[freed] && (time.timing == FX_DURATION_DELAY_PERMANENT || time.timing == FX_DURATION_AFTER_EXPIRES)) {
+			time.timing = FX_DURATION_INSTANT_PERMANENT;
+			time.duration = 0;
+		}
+		const Gear& gear = (which == 0 ? made : which == 1 ? removed : cursed)[worn];
+		Actor* who = NewTarget(map, 7671 + n, {}, joins);
+		WearAndHold(who, gear.first, gear.second);
+		if (which == 2 && *frees[freed]) FillSlots(who, false);
+		if (isFull) FillSlots(who, true);
+		who->RefreshEffects();
+		Events();
+		Seed(7671 + n);
+		const SavedPerson before(who);
+		if (which == 2 && OpcodeNumber("ApplyEffectCurse") >= 0) InList(who, OpcodeNumber("ApplyEffectCurse"), 0, 0);
+		std::string results;
+		for (int i = 0; i < 1 + int(isTwice); ++i) {
+			auto fx = OpcodeEffect(OpcodeNumber(names[which]), which == 0 ? charges[0] : which == 1 ? sound : 0, which == 0 ? isForced : which == 2 ? int(isJumble) : 0, time.timing, time.duration);
+			fx->Resource = ResRef(which == 0 ? makes[name] : which == 1 ? removes[name] : frees[freed]);
+			if (which == 0) {
+				fx->Parameter3 = charges[1];
+				fx->Parameter4 = charges[2];
+			}
+			if (hasSound) fx->Resource2 = ResRef("WSOUND");
+			results += (i ? "," : "") + AddedBy(people.other, who, std::move(fx));
+		}
+		OpcodeSteps(s, n, results, before, ThingsMore);
+		if (isFull) s.Line("{} pile {}", n, Pile(map, who->Pos));
+		Gone(map, who);
+	}
+}
+
+// Those behind the first "from" actors of the area: "id name place allegiance sex experience value of the kill, summoner list", and "leaves" for one that goes
+static std::string NewcomersText(Map* map, size_t from)
+{
+	const auto actors = map->GetAllActors();
+	std::string text;
+	for (size_t i = from; i < actors.size(); ++i) {
+		const Actor* one = actors[i];
+		text += fmt::format("; {} {} {} allegiance {} sex {} worth {} summoner {} {}{}", Id(one), Text(one->GetScriptName()), Str(one->Pos), StatOf(one, IE_EA), StatOf(one, IE_SEX), StatOf(one, IE_XPVALUE), IdOrNumber(one->objects.LastSummoner),
+				    OpcodeEffects(one->fxqueue), one->GetInternalFlag() & IF_CLEANUP ? " leaves" : "");
+	}
+	return text.empty() ? "; nobody" : text;
+}
+
+static std::string LeavingMore(const Actor* who)
+{
+	return fmt::format("; {}{}", CellsText(core->GetGame()->GetCurrentArea()), who->GetInternalFlag() & IF_CLEANUP ? " leaves" : "");
+}
+
+// Inputs 7681, 160 times, each with the seed 7681 + number: a vanishing 0..3 (0 is), kind 0..7, summoner 0..3 (a member, an enemy, a door, nobody), the target an enemy 0..1, a creature 0..5 (0 has no file, 1 and 2 PROTAGON, else RABBIT), summoned friends of the
+// party who are there 0..2 (6, more than each limit, 4 or none), an animation 0..3 of "pictures" (none, two that are there, and one without a file), another one for the end 0..1, timing 0..2 (0 with 1..4 seconds, 1, 9), a member 0..1 and one without an area 0..2
+// (0 is, and is no member) for the vanishing.
+// Summoning: "number added result OpcodeFacts; triggers of the summoner", the newcomers and the animations of the area, then for 3 refreshes of the newcomers at once, one tick before the end and at the end "number ticks newcomers; animations", events.
+// Vanishing: the lines of OpcodeSteps with the animations of the area, until he leaves.
+// AvatarRemovalModifier, which hides a creature while its animation plays, stays in the list and does nothing, as its handler belongs to stage 3.
+static void SummonOpcodes(VectorFile& file, const std::string& game)
+{
+	const OpcodePeople people = OpcodeWorld(game, CombatFiles("-", "projectiles"));
+	StayInList({ "AvatarRemovalModifier" });
+	Map* map = people.who->GetCurrentArea();
+	Scriptable* const summoners[] = { people.who, people.other, map->TMap->GetDoor(size_t(0)), nullptr };
+	const std::vector<const char*> pictures { "", "SPFIREPI", "SPCOMEX1", "NOFILE" };
+	std::vector<Actor*> friends;
+	for (int i = 0; i < 6; ++i) friends.push_back(AddCreature(map, "rabbit", Point(500, 800 + 20 * i)));
+	Events();
+	Section s(file, "opcodes of summons in " + game);
+	Inputs in { 7681 };
+	for (int n = 0; n < 160; ++n) {
+		const bool isLeaving = in.pick(0, 3) == 0;
+		const int kind = in.pick(0, 7);
+		Scriptable* summoner = summoners[in.pick(0, 3)];
+		const bool isEnemy = in.pick(0, 1);
+		const int creature = in.pick(0, 5);
+		const int others = std::vector<int> { 6, 4, 0 }[in.pick(0, 2)];
+		const char* picture = pictures[in.pick(0, 3)];
+		const bool hasEnd = in.pick(0, 1);
+		const int timing = std::vector<int> { FX_DURATION_INSTANT_LIMITED, FX_DURATION_INSTANT_PERMANENT, FX_DURATION_INSTANT_PERMANENT_AFTER_BONUSES }[in.pick(0, 2)];
+		const int seconds = in.pick(1, 4);
+		const bool joins = in.pick(0, 1);
+		const bool isAway = in.pick(0, 2) == 0;
+		for (int i = 0; i < 6; ++i) Put(friends[i], { { IE_EA, EA_CONTROLLED }, { IE_SEX, i < others ? SEX_SUMMON : SEX_MALE } });
+		Actor* who = NewTarget(map, 7681 + n, { { IE_EA, isEnemy ? EA_ENEMY : EA_PC } }, isLeaving && joins && !isAway);
+		const SavedPerson before(who);
+		auto fx = OpcodeEffect(OpcodeNumber(isLeaving ? "UnsummonCreature" : "SummonCreature"), 0, kind, timing, timing == FX_DURATION_INSTANT_LIMITED ? seconds : 0);
+		if (isLeaving) {
+			fx->Resource = ResRef(picture);
+			if (isAway) map->RemoveActor(who);
+			const std::string result = AddedBy(summoner, who, std::move(fx));
+			s.Line("{} added {} {}{}", n, result, OpcodeFacts(before), LeavingMore(who));
+			for (const int ticks : { 0, 7, 60, 61 }) {
+				if (who->GetInternalFlag() & IF_CLEANUP) break;
+				core->GetGame()->GameTime = EFFECT_TIME + ticks;
+				who->RefreshEffects();
+				s.Line("{} {} {}{}", n, ticks, OpcodeFacts(before), LeavingMore(who));
+			}
+			if (isAway) Events();
+		} else {
+			if (summoner) (summoner->*Get(TriggersOf())).clear();
+			fx->Resource = ResRef(creature == 0 ? "NOFILE" : creature < 3 ? "PROTAGON" : "RABBIT");
+			fx->Resource2 = ResRef(picture);
+			if (hasEnd) fx->Resource3 = ResRef("SPBOOM");
+			const size_t count = map->GetAllActors().size();
+			const std::string result = AddedBy(summoner, who, std::move(fx));
+			s.Line("{} added {} {}; triggers {}{}; {}", n, result, OpcodeFacts(before), summoner ? Triggers(summoner) : "-", NewcomersText(map, count), CellsText(map));
+			for (const int ticks : { 0, 15 * seconds - 1, 15 * seconds }) {
+				core->GetGame()->GameTime = EFFECT_TIME + ticks;
+				const auto actors = map->GetAllActors();
+				for (size_t i = count; i < actors.size(); ++i) actors[i]->RefreshEffects();
+				const std::string events = Events();
+				s.Line("{} {}{}; {}{}", n, ticks, NewcomersText(map, count), CellsText(map), events);
+			}
+			while (map->GetAllActors().size() > count) map->RemoveActor(map->GetAllActors().back());
+		}
+		(map->*Get(CellsOf())).clear();
+		if (!isLeaving || !isAway) Gone(map, who);
+	}
+}
+
 static void OpcodeVectors(VectorFile& file)
 {
 	for (const char* game : { "bg2", "iwd2" }) Guarded(file, fmt::format("opcodes: delayed stuns in {}", game), [&] { DelayedStuns(file, game); });
@@ -1331,6 +1755,15 @@ static void OpcodeVectors(VectorFile& file)
 		{ "regeneration", { "bg2", "iwd2" }, RegenerationOpcodes },
 		{ "dispel", { "bg2", "bg2ee" }, DispelOpcodes },
 		{ "turning", { "bg2", "how" }, TurnOpcodes },
+	});
+	run({
+		{ "colors", { "bg2" }, ColorOpcodes },
+		{ "colors for all", { "pst" }, GlobalColorOpcodes },
+		{ "looks", { "bg2", "pst" }, LookOpcodes },
+		{ "riches", { "bg1", "bg2", "bg2ee" }, RichesOpcodes },
+		{ "slots", { "bg2", "how", "iwd2" }, SlotOpcodes },
+		{ "things", { "bg2", "how" }, ThingOpcodes },
+		{ "summons", { "bg2", "how" }, SummonOpcodes },
 	});
 }
 
@@ -1734,6 +2167,38 @@ static void KnownOpcodes(VectorFile& file)
 			const std::string result = AddedBy(people.other, who, OpcodeEffect(OpcodeNumber("Cure:Defrost"), 0, 0, FX_DURATION_INSTANT_PERMANENT, 0));
 			s.Line("{} {} = {} {}", points, result, StatOf(who, IE_HITPOINTS), StatOf(who, IE_STATE_ID));
 			Gone(map, who);
+		}
+	});
+	// The kind 3 with -1 to -25 at a reputation of 10 to 200 of the party: "reputation amount = reputation" after it
+	const std::string reputations = "more reputation lost than there is (D1043)";
+	Guarded(file, "opcodes: " + reputations, [&] {
+		const OpcodePeople people = HarmWorld("bg2ee");
+		Section s(file, reputations, Section::ALL);
+		for (int reputation = 10; reputation <= 200; reputation += 10) {
+			for (int amount = -25; amount < 0; ++amount) {
+				core->GetGame()->Reputation = reputation;
+				Put(people.who, { { IE_REPUTATION, reputation } });
+				AddedBy(people.other, people.who, OpcodeEffect(OpcodeNumber("ReputationModifier"), amount, 3, FX_DURATION_INSTANT_PERMANENT, 0));
+				s.Line("{} {} = {}", reputation, amount, core->GetGame()->Reputation);
+				Events();
+			}
+		}
+	});
+	// The second parameter 0x200 with the levels 0 to 10 (for priests from 1 on, as 0 asks for a level far outside of the book, which is not defined) and slots of 9 to 1 in the levels 1 to 9: "opcode level = SlotsMore, slots with the bonus in the tenth level", which has 2
+	const std::string slots = "doubled slots of one level (D1032, D1033)";
+	Guarded(file, "opcodes: " + slots, [&] {
+		const OpcodePeople people = HarmWorld("how");
+		Map* map = people.who->GetCurrentArea();
+		Section s(file, slots, Section::ALL);
+		for (int which = 0; which < 2; ++which) {
+			for (int level = which ? 0 : 1; level <= 10; ++level) {
+				Actor* who = NewTarget(map, 7662, {});
+				GiveSlots(who, { 9, 8, 7, 6, 5, 4, 3, 2, 1 });
+				for (int kind = 0; kind < 2; ++kind) who->spellbook.SetMemorizableSpellsCount(2, kind, 9, false);
+				AddedBy(people.other, who, OpcodeEffect(OpcodeNumber(slotOpcodes[which]), level, 0x200, FX_DURATION_INSTANT_PERMANENT_AFTER_BONUSES, 0));
+				s.Line("{} {} ={}, {} {}", which, level, SlotsMore(who), who->spellbook.GetMemorizableSpellsCount(0, 9, true), who->spellbook.GetMemorizableSpellsCount(1, 9, true));
+				Gone(map, who);
+			}
 		}
 	});
 }

@@ -56,10 +56,10 @@ Stage 1, found by reading all of `Effect.*`, `EffectQueue.*`, `EffectMgr.h` and 
 | D1027 | the penalties of a disease to the armor class and to hit are lost in the same refresh, as the sums are written over (3213, 3214) | they are part of the sums | yes |
 | D1028 | the icon of a disease and of regeneration, and the state "diseased", show only in the ticks that do something (3151 to 3259, 3491 to 3535) | they show in each refresh in which the effect works | yes for the icons, the state read |
 | D1029 | permanent effects that stay in the list change the base again in each refresh: the bonus of exceptional strength (3470), the saving throws of an improved invisibility (1773 to 1779), blindness (3097 to 3101), and the constitution of an envenomed blade (2003) | the strength bonus changes the base once and is done. The other three change the modified stats, so that a cure takes them away | yes for the strength bonus and the envenomed blade, the others read |
-| D1030 | removing the curse of a named thing uses a null pointer for an empty slot (2042) | empty slots are passed over | read. It ends C++ |
+| D1030 | removing the curse of a named thing uses a null pointer for an empty slot (2042) | empty slots are passed over | yes. It ends C++ |
 | D1031 | a percentage of a base below 0 gives about 42949672 for the chance to hit, as D926 (2570) | the percentage has a sign | yes |
-| D1032 | bonus slots of a wizard with 0x200 double one level and then also add to the tenth level (2303 to 2316) | they double this level and nothing else | read |
-| D1033 | the same of a priest adds its own number of the level instead of doubling, and the number 0 changes a level far outside (2769 to 2773) | as D1032 | read |
+| D1032 | bonus slots of a wizard with 0x200 double one level and then also add to the tenth level (2303 to 2316) | they double this level and nothing else | yes |
+| D1033 | the same of a priest adds its own number of the level instead of doubling, and the number 0 changes a level far outside (2769 to 2773) | as D1032 | yes, without the 0 |
 | D1034 | in PST the charm of a mage and the blur take away all other effects of their spell in each refresh (1269 to 1276, 2816 to 2823). Of the blur only if there is another one | only when they start | yes for the charm, the blur read |
 | D1035 | a permanent slow lasts one refresh (2247 to 2271) | it stays until it is cured | read |
 | D1036 | in the refresh in which an older charm ends, a newer one does not work, as one count has the ended ones and the other not (1167) | it works. Only live charms count | read |
@@ -69,7 +69,7 @@ Stage 1, found by reading all of `Effect.*`, `EffectQueue.*`, `EffectMgr.h` and 
 | D1040 | after a sleep in PST the sleeper stands up 15 times too early, as seconds are counted as ticks. After a sleep without an end the time wraps (2219 to 2221) | he stands up when the sleep ends, and not after one without an end | read |
 | D1041 | turning around an alignment without its part for law reads outside of a table (2620) | such an alignment does not change | undefined |
 | D1042 | a protection from a spell level below 0 shifts by a negative number (3576) | it does nothing | undefined |
-| D1043 | a loss of more reputation than there is gives the highest reputation in the enhanced editions, as D923 (3666) | the lowest one | read |
+| D1043 | a loss of more reputation than there is gives the highest reputation in the enhanced editions, as D923 (3666) | the lowest one | yes |
 | D1044 | a script for a slot of 8 or more ends the program (3312, `Scriptable.cpp:122`) | nothing changes | it ends C++ |
 | D1153 | raising somebody by an effect without a caster and without an owner uses a null pointer (944 to 948) | he is raised where he is | it ends C++ |
 | D1154 | in PST a permanent charm from a spell takes back its own spell, which applies the same effect again, without end (1269 to 1276, `EffectQueue.cpp:1424` to 1473) | a permanent one does not take its spell back | read. It ends C++ |

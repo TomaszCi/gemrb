@@ -646,14 +646,15 @@ C++ about 690 lines, Blood about 600.
 
 - `World.hand_colors(world, fx, target) -> u32` (HackColorEffects, `EffectQueue.cpp:2176`): the second parameter for a thing in the other hand. It is written into the effect.
 - `World.set_script` is there from slice 2, and gets its opcode here.
-- `Spellbook.add_slots` is there. `Spellbook.take_bonus` loses its `shortcut:` (`spellbook.blood:569`): the slots of a level are counted again without the effects that end, by one function `bonus_slots(rules, effects: [Effect], kind, level, slots) -> u16`, which `fx/things.blood` uses too, so the order of doubling and adding is written once.
-- `World.create_item_in(mut world, id, name, slot: u64, charges: [i32; 3]) -> bool` (SetSlotItemRes, `Inventory.cpp:1657`: an empty name empties the slot, an unknown one leaves it).
+- `Spellbook.add_slots` is there. `Spellbook.take_bonus` loses its `shortcut:` (`spellbook.blood:569`): from the last effect back to the first one that ends all are undone, and then those that stay are applied again. What an effect does to a level is in one function `slots_change(e: Effect, level) -> Option<i32>` (0 doubles), which `fx/things.blood` uses too. Without a later effect that stays this is the rule of D907. A count from the slots alone is not enough, as slots can have a bonus that no effect of the list gave.
+- `World.set_position` gets a last parameter `circle: bool = false`, which hands the size of the circle to `Terrain.adjust_position`: SummonCreature places with it (`Interface.cpp:1801`), and draws other random numbers without it.
+- `World.create_item_in(mut world, id, name, slot: u64, charges: [i32; 3]) -> bool` (SetSlotItemRes, `Inventory.cpp:1657`: an empty name empties the slot, and a thing without a file comes into it).
 - `World.summon(mut world, name, animation, owner: Option<ScriptableRef>, target: Option<ActorId>, at, side: i32, level: i32, end: Option<LiveEffect>, marks: bool = true) -> Option<ActorId> needs {files}, Effects, GuiRules, Creatures` (SummonCreature, `Interface.cpp:1704` to 1843), in a new file `summons.blood`. The limit is `Tables.summoning_limit`, the count `World.count_summons`. Its other callers are in stages 3 and 5.
 
 **`fx/looks.blood`** (T766 to T768)
 
-- `gradient` (1295), `tint(…, kind, speed)` for the six opcodes with a color (1304 to 1341, 2491 to 2522), of which only ColorBriefRGB does not stay. This is the glow of a weapon: `items.blood:408` builds the effect, and a worn weapon now glows.
-- `transparency` (2837), `sparkle` (2274), `animation_id` (2525), `sex` (2947), `ids` (2970), `invert_alignment` (2606, D1041), `change_alignment` (2637), `name` (3586), `portrait` (3649: 2 - kind), `script` (3306, with "spin101" of PST), `experience` (3594), `gold` (3603), `reputation` (3657, D1043).
+- `gradient` (1295), `tint(mut world, mut fx, target, kind, pulses)` for a color at one place (1304, 1324, 2503, 2513), `tint_all(mut world, fx, target, pulses)` for the two opcodes of PST (1314, 1335), and `flash` for ColorBriefRGB (2491), the only one that does not stay. This is the glow of a weapon: `items.blood:408` builds the effect, and a worn weapon now glows.
+- `transparency` (2837), `sparkle` (2274), `animation_id` (2525), `sex` (2947), `ids` (2970), `invert_alignment` (2606, D1041), `change_alignment` (2637), `name` (3586), `portrait` (3649: 2 - kind), `script(mut world, mut fx, target)` (3306, writes "spin101" of PST into the effect), `experience` (3594), `gold` (3603), `reputation` (3657, D1043).
 
 **`fx/things.blood`** (T769, T770): `bonus_slots(…, kind)` for both books (2291, 2755, D1032, D1033), `remove_curse` (2029, D1030), `create_magic_item` (3713) with `becomes(mut fx, name) -> Result` (MaybeTransformTo, 3700), `remove_item` (3743).
 
@@ -672,20 +673,21 @@ Implementation: the same C++ lines; `spellbook.blood` 176 to 203 and 520 to 589;
 **Older tests that change.**
 
 - `item_spells_tests.blood:17` (`Equipping`) goes. Its tests and `spawns_tests.blood:827` tie `TiedEffects`: the priest and wizard slots are of this slice, SpellDurationModifier of slice 1. CastingLevelModifier and CastingSpeedModifier (5562 to 5600) are of stage 3, so a small layer `Casting` with only these two stays until then, and says so.
-- `spellbook_tests.blood`, `bonus slots that end`: the lines where a later effect of another thing stays. The committed lines are those of C++, which counts the half too, so the test undoes them if the count anew differs.
+- `spellbook_tests.blood`, `bonus slots that end`: the lines where a later effect of another thing stays. The trial of the test coder changed no line, so nothing is undone. T769 has the case of two things.
 - `stats_tests.blood:885` (`Womanly`) goes: the test gives the actor the effect SexModifier and ties `TiedEffects`.
 
 **Vectors.**
 
 | Section | Seed | Inputs and what a line has | Scenario |
 |---|---|---|---|
-| `opcodes of colors in bg2` | 7631 | the eight opcodes, places 0 to 0x34 and 0xff, speeds, a thing in each hand and none, worn weapons that glow: colors of the stats, changes of the parts, the second parameter | T766 |
+| `opcodes of colors in bg2` | 7631 | the six opcodes of BG2, places 0 to 0x38, 0xf0 and 0xff, speeds, a thing in each hand and none, two effects, petrified and frozen ones: colors of the stats, changes of the parts, the second parameter. The glow of a worn weapon is a test without vectors, as no item file for these rules has a color | T766 |
+| `opcodes of colors for all in pst` | 7632 | the two opcodes that only PST has, with a flash before them | T766 |
 | `opcodes of looks in {bg2,pst}` | 7641 | transparency with the kinds 0 to 3, permanent and not, 5 refreshes; animation ids with the kinds 0 to 2 and 0 as a number; sex 0 to 2 and twice; IDS 0 to 7; alignments with law bits and none at all; names, portraits 0 to 2, scripts 0 to 7; sparkles with their kinds, with and without an area | T767 |
 | `opcodes of riches in {bg1,bg2,bg2ee}` | 7651 | experience, gold and reputation with the kinds 0 to 5, for a member and a stranger, gold 0 to 1000 and more taken than there is | T768 |
 | `opcodes of spell slots in {bg2,how,iwd2}` | 7661 | both books, levels 1 to 9, masks, amounts -2 to 3, doubling up to a level, up to three effects | T769 |
 | `opcodes of things in {bg2,how}` | 7671 | magic weapons for one and two hands with a shield and without, with the bit that forces them, unknown and empty names, charges, the timings 0, 1 and 9; removing with stacks, twice and what is not there, the three sounds; curses in worn and carried slots, with a full backpack and by name with all slots full | T770 |
-| `opcodes of summons in {bg2,iwd2}` | 7681 | the kinds 0 to 7, summoner a member, an enemy, a door, nobody, the limit reached, with and without an animation, an end or none; the vanishing of a stranger, a member, and one without an area | T771 |
-| known: `doubled slots of one level (D1032, D1033)` | 7662 | 0x200 with the levels 0 to 10 for both books | T769 |
+| `opcodes of summons in {bg2,how}` | 7681 | the kinds 0 to 7, summoner a member, an enemy, a door, nobody, the limit reached, with and without an animation, an end or none; the vanishing of a stranger, a member, and one without an area | T771 |
+| known: `doubled slots of one level (D1032, D1033)` | 7662 | 0x200 with the levels 0 to 10 for the wizard and 1 to 10 for the priest, whose 0 is undefined in C++ | T769 |
 | known: `more reputation lost than there is (D1043)` | 7652 | the kinds 3 with -1 to -25 at 10 to 200 | T768 |
 
 D1030, D1041 and D1044 end C++ or read outside of a table: `BLOOD_ONLY`, in T770 and T767.

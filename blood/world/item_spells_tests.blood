@@ -12,47 +12,29 @@ const DURATION_BONUS: str = "SpellDurationModifier"
 /// wisdomTable of WorldVectorsBooks.h: one more slot in the first level for 13 and 18.
 const WISDOM_TABLE: str = "0\n 1 2 3 4 5 6 7 8 9\n10 0 0 0 0 0 0 0 0 0\n13 1 0 0 0 0 0 0 0 0\n18 1 0 0 0 0 0 0 0 0\n"
 
-/// Stands for the effects of WS-12 above another layer: what is worn is in the list of effects, and ends by `World.remove_equipping_effects`.
-/// The opcodes are only those of the tests here, read from FXOpcodes.cpp.
-layer Equipping: Effects needs { Effects, std.Log, gemrb.res.Resources } {
+/// The two opcodes of stage 3 that change the casts of who wears something (FXOpcodes.cpp:5562 to 5600, read), above another layer. It goes when they have their handlers.
+layer Casting: Effects needs { Effects, std.Log, gemrb.res.Resources } {
     fn apply_all(mut world: World, actor: ActorId) {
         Effects.apply_all(mut world, actor)
-        let rules = world.rules.books()
-        let (priest, wizard) = (world.rules.opcode(PRIEST_BONUS), world.rules.opcode(WIZARD_BONUS))
-        let (level, speed, duration) = (world.rules.opcode(LEVEL_BONUS), world.rules.opcode(SPEED_BONUS), world.rules.opcode(DURATION_BONUS))
+        let (level, speed) = (world.rules.opcode(LEVEL_BONUS), world.rules.opcode(SPEED_BONUS))
         let _ = world.modify_actor(actor) { mut a =>
             let worn = [e.effect.clone() for e in a.effects.effects if is_live(e.effect)]
             for e in worn {
-                let opcode = Option.Some(e.opcode)
-                if opcode == priest || opcode == wizard {
-                    // a mask of levels
-                    for i in 0u32..9 { if (e.parameter2 >> i) & 1 != 0 { a.spellbook.add_slots(rules, if opcode == priest { 0 } else { 1 }, i.to_u64(), signed(e.parameter1)) } }
-                } else if opcode == level {
+                if level == .Some(e.opcode) {
                     a.modified[(if e.parameter2 == 0 { gemrb.ie.IE_CASTINGLEVELBONUSMAGE } else { gemrb.ie.IE_CASTINGLEVELBONUSCLERIC }).to_u64()] = e.parameter1
-                } else if opcode == speed && e.parameter2 == 0 {
-                    a.add_to_stat(gemrb.ie.IE_MENTALSPEED, signed(e.parameter1))
-                } else if opcode == duration && e.parameter2 < 2 {
-                    a.modified[(if e.parameter2 == 0 { gemrb.ie.IE_SPELLDURATIONMODMAGE } else { gemrb.ie.IE_SPELLDURATIONMODPRIEST }).to_u64()] = e.parameter1
-                }
+                } else if speed == .Some(e.opcode) && e.parameter2 == 0 { a.add_to_stat(gemrb.ie.IE_MENTALSPEED, signed(e.parameter1)) }
             }
         }
     }
-    fn apply(mut world: World, effects: EffectList, target: ActorId, caster: Option<ScriptableRef>, at: gemrb.geom.Point) {
-        Effects.apply(mut world, effects, target, caster, at)
-        // those of an item on the wearer come this way
-        let _ = world.modify_actor(target) { mut a => for e in effects.effects { if is_equipped(e.effect) { a.effects.add(e.clone()) } } }
-    }
+    fn apply(mut world: World, effects: EffectList, target: ActorId, caster: Option<ScriptableRef>, at: gemrb.geom.Point) { Effects.apply(mut world, effects, target, caster, at) }
     fn clean_up(mut world: World, actor: ActorId) { Effects.clean_up(mut world, actor) }
     fn apply_spell(mut world: World, spell: gemrb.strings.ResRef, target: ActorId, caster: Option<ScriptableRef>, level: i32) { Effects.apply_spell(mut world, spell, target, caster, level) }
     fn apply_spell_at(mut world: World, spell: gemrb.strings.ResRef, area: AreaId, at: gemrb.geom.Point, caster: ScriptableRef, level: i32) {
         Effects.apply_spell_at(mut world, spell, area, at, caster, level)
     }
     fn undo_spell(mut world: World, spell: gemrb.strings.ResRef, target: ActorId) { Effects.undo_spell(mut world, spell, target) }
-    fn add_equipping(mut world: World, effects: EffectList, target: ActorId) {
-        let _ = world.modify_actor(target) { mut a => for e in effects.effects { a.effects.add(e.clone()) } }
-    }
-    /// The slot -1 stands for all items, as in the calls of C++.
-    fn remove_equipping(mut world: World, target: ActorId, slot: i32) -> bool { world.remove_equipping_effects(target, if slot == -1 { .None } else { .Some(slot) }) }
+    fn add_equipping(mut world: World, effects: EffectList, target: ActorId) { Effects.add_equipping(mut world, effects, target) }
+    fn remove_equipping(mut world: World, target: ActorId, slot: i32) -> bool { Effects.remove_equipping(mut world, target, slot) }
 }
 
 /// An effect of a worn item in its file. Those on the wearer (1) and those on a target (2) take different ways.
@@ -160,45 +142,47 @@ test "T671 taking off an item takes the spells of its slots" {
         // all ways of stage 9 by which something that is worn goes
         for way in ["take", "drop", "drop all", "destroy", "expire", "break", "unusable"] {
             with_items { files =>
-                provide { std.Log.Null, gemrb.res.Live(files), Creatures.Files, Noted, Equipping } {
-                    let world = vector_world(1)?
-                    let id = caster(mut world)?
-                    let (ring, helmet, pack) = (slot_at(world, "r0")?, slot_at(world, "h")?, slot_at(world, "b0")?)
-                    put_on_slot(mut world, id, "WMORE", ring)?
-                    put_on_slot(mut world, id, "WHELM", helmet)?
-                    put_on_slot(mut world, id, "WMORE", pack)?
-                    assert_casts(world, id, "1/3: 1/1: 1/3: 1/1:", "worn")?
-                    fill_slots(mut world, id)
-                    world.choose_spells(id, [resource("SPWI102")], resource(""), 0)
-                    assert_casts(world, id, FULL, "filled")?
+                provide { std.Log.Null, gemrb.res.Live(files), Scripts.Off, Creatures.Files, Noted } {
+                    provide { TiedEffects } {
+                        let world = vector_world(1)?
+                        let id = caster(mut world)?
+                        let (ring, helmet, pack) = (slot_at(world, "r0")?, slot_at(world, "h")?, slot_at(world, "b0")?)
+                        put_on_slot(mut world, id, "WMORE", ring)?
+                        put_on_slot(mut world, id, "WHELM", helmet)?
+                        put_on_slot(mut world, id, "WMORE", pack)?
+                        assert_casts(world, id, "1/3: 1/1: 1/3: 1/1:", "worn")?
+                        fill_slots(mut world, id)
+                        world.choose_spells(id, [resource("SPWI102")], resource(""), 0)
+                        assert_casts(world, id, FULL, "filled")?
 
-                    // what is in the backpack or in another slot has no part in it
-                    assert world.take_item(id, pack, 0).is_some() && world.take_item(id, helmet, 0).is_some()
-                    assert_casts(world, id, FULL, "another slot")?
-                    assert world.actor(id).get()?.spellbook.chosen.len() == 1
+                        // what is in the backpack or in another slot has no part in it
+                        assert world.take_item(id, pack, 0).is_some() && world.take_item(id, helmet, 0).is_some()
+                        assert_casts(world, id, FULL, "another slot")?
+                        assert world.actor(id).get()?.spellbook.chosen.len() == 1
 
-                    let at = world.actor(id).get()?.core.position
-                    match way {
-                        "take" => assert world.take_item(id, ring, 0).is_some(),
-                        "drop" => assert world.drop_slot(id, .Some(ring), 0, at),
-                        "drop all" => assert world.drop_items(id, resource(""), 0, at),
-                        "destroy" => assert world.destroy_items(id, resource("WMORE"), 0, 0) == 1,
-                        "expire" => {
-                            change_item(mut world, id, ring) { mut item => item.item.expired = 256 }
-                            world.check_expiry(id, 1)
-                        }
-                        "break" => world.break_item(id, ring),
-                        _ => {
-                            let use_opcode = world.rules.opcode("Usability:ItemUsability").get()?
-                            let _ = world.modify_actor(id) { mut a =>
-                                a.effects.add(LiveEffect { effect: gemrb.formats.Effect { opcode: use_opcode, source_name: resource("WMORE"), parameter3: 1, timing: 1 } })
+                        let at = world.actor(id).get()?.core.position
+                        match way {
+                            "take" => assert world.take_item(id, ring, 0).is_some(),
+                            "drop" => assert world.drop_slot(id, .Some(ring), 0, at),
+                            "drop all" => assert world.drop_items(id, resource(""), 0, at),
+                            "destroy" => assert world.destroy_items(id, resource("WMORE"), 0, 0) == 1,
+                            "expire" => {
+                                change_item(mut world, id, ring) { mut item => item.item.expired = 256 }
+                                world.check_expiry(id, 1)
                             }
-                            world.enforce_usability(id)
+                            "break" => world.break_item(id, ring),
+                            _ => {
+                                let use_opcode = world.rules.opcode("Usability:ItemUsability").get()?
+                                let _ = world.modify_actor(id) { mut a =>
+                                    a.effects.add(LiveEffect { effect: gemrb.formats.Effect { opcode: use_opcode, source_name: resource("WMORE"), parameter3: 1, timing: 1 } })
+                                }
+                                world.enforce_usability(id)
+                            }
                         }
+                        assert world.carried(id, ring).is_none()
+                        assert_casts(world, id, "1/1:101 1/1:201 1/1:101 1/1:201", way)?
+                        assert world.actor(id).get()?.spellbook.chosen.is_empty()
                     }
-                    assert world.carried(id, ring).is_none()
-                    assert_casts(world, id, "1/1:101 1/1:201 1/1:101 1/1:201", way)?
-                    assert world.actor(id).get()?.spellbook.chosen.is_empty()
                 }
             }?
         }
@@ -210,24 +194,26 @@ test "T671 bonus slots of worn items" {
     provide { std.sys.Host } {
         let lines: Vec<str> = []
         with_items { files =>
-            provide { std.Log.Null, gemrb.res.Live(files), Creatures.Files, Noted, Equipping } {
-                let world = vector_world(1)?
-                world.texts = .Some(numbered_texts())
-                let (ring, helmet) = (slot_at(world, "r")?, slot_at(world, "h")?)
-                for (kind, class, priest_level, wisdom) in [("member", 2u32, 0u32, 10u32), ("sorcerer", 2, 0, 10), ("cleric", 3, 5, 18)] {
-                    let id = caster(mut world, if kind == "sorcerer" { 3 } else { 0 })?
-                    put_stats(mut world, id, [(gemrb.ie.IE_CLASS, class), (gemrb.ie.IE_LEVEL, 5), (gemrb.ie.IE_LEVELCLERIC, priest_level), (gemrb.ie.IE_WIS, wisdom)])
-                    lines.push("$kind before = ${book_of(world, id)?}")
-                    wear(mut world, id, "r:wmore h:whelm")?
-                    assert world.equip_item(id, ring) && world.equip_item(id, helmet)
-                    lines.push("$kind worn = ${book_of(world, id)?}")
-                    if kind == "sorcerer" { let _ = change(mut world, id) { mut b => { b.recharge_all(); "" } } } else { fill_slots(mut world, id) }
-                    world.choose_spells(id, [resource("SPWI102")], resource(""), 0)
-                    lines.push("$kind filled = ${book_of(world, id)?}")
-                    for (slot, name) in [(helmet, "helmet"), (ring, "ring")] {
-                        let _ = world.take_item(id, slot, 0)
-                        lines.push("$kind without the $name = ${book_of(world, id)?}")
-                        lines.push("$kind list without the $name = ${list_text(world.spell_list(id, 0))}")
+            provide { std.Log.Null, gemrb.res.Live(files), Scripts.Off, Creatures.Files, Noted } {
+                provide { TiedEffects } {
+                    let world = vector_world(1)?
+                    world.texts = .Some(numbered_texts())
+                    let (ring, helmet) = (slot_at(world, "r")?, slot_at(world, "h")?)
+                    for (kind, class, priest_level, wisdom) in [("member", 2u32, 0u32, 10u32), ("sorcerer", 2, 0, 10), ("cleric", 3, 5, 18)] {
+                        let id = caster(mut world, if kind == "sorcerer" { 3 } else { 0 })?
+                        put_stats(mut world, id, [(gemrb.ie.IE_CLASS, class), (gemrb.ie.IE_LEVEL, 5), (gemrb.ie.IE_LEVELCLERIC, priest_level), (gemrb.ie.IE_WIS, wisdom)])
+                        lines.push("$kind before = ${book_of(world, id)?}")
+                        wear(mut world, id, "r:wmore h:whelm")?
+                        assert world.equip_item(id, ring) && world.equip_item(id, helmet)
+                        lines.push("$kind worn = ${book_of(world, id)?}")
+                        if kind == "sorcerer" { let _ = change(mut world, id) { mut b => { b.recharge_all(); "" } } } else { fill_slots(mut world, id) }
+                        world.choose_spells(id, [resource("SPWI102")], resource(""), 0)
+                        lines.push("$kind filled = ${book_of(world, id)?}")
+                        for (slot, name) in [(helmet, "helmet"), (ring, "ring")] {
+                            let _ = world.take_item(id, slot, 0)
+                            lines.push("$kind without the $name = ${book_of(world, id)?}")
+                            lines.push("$kind list without the $name = ${list_text(world.spell_list(id, 0))}")
+                        }
                     }
                 }
             }
@@ -283,18 +269,20 @@ test "T671 books of creatures with items" {
 test "T671 each item takes back its own slots" {
     provide { std.sys.Host } {
         with_items { files =>
-            provide { std.Log.Null, gemrb.res.Live(files), Creatures.Files, Noted, Equipping } {
-                let world = vector_world(1)?
-                let id = caster(mut world)?
-                wear(mut world, id, "r:wmore h:wless")?
-                let (ring, helmet) = (slot_at(world, "r")?, slot_at(world, "h")?)
-                assert world.equip_item(id, ring) && world.equip_item(id, helmet)
-                assert_casts(world, id, "1/4: 1/1: 1/4: 1/1:", "both")?
-                fill_slots(mut world, id)
-                let _ = world.take_item(id, ring, 0)
-                assert_casts(world, id, "1/2:101,103 1/1:201 1/2:101,102 1/1:201", "without the ring")?
-                let _ = world.take_item(id, helmet, 0)
-                assert_casts(world, id, "1/1:101 1/1:201 1/1:101 1/1:201", "without both")?
+            provide { std.Log.Null, gemrb.res.Live(files), Scripts.Off, Creatures.Files, Noted } {
+                provide { TiedEffects } {
+                    let world = vector_world(1)?
+                    let id = caster(mut world)?
+                    wear(mut world, id, "r:wmore h:wless")?
+                    let (ring, helmet) = (slot_at(world, "r")?, slot_at(world, "h")?)
+                    assert world.equip_item(id, ring) && world.equip_item(id, helmet)
+                    assert_casts(world, id, "1/4: 1/1: 1/4: 1/1:", "both")?
+                    fill_slots(mut world, id)
+                    let _ = world.take_item(id, ring, 0)
+                    assert_casts(world, id, "1/2:101,103 1/1:201 1/2:101,102 1/1:201", "without the ring")?
+                    let _ = world.take_item(id, helmet, 0)
+                    assert_casts(world, id, "1/1:101 1/1:201 1/1:101 1/1:201", "without both")?
+                }
             }
         }?
     }
@@ -304,22 +292,24 @@ test "T671 each item takes back its own slots" {
 test "T671 weapons with bonus slots" {
     provide { std.sys.Host } {
         with_items { files =>
-            provide { std.Log.Null, gemrb.res.Live(files), Creatures.Files, Noted, Equipping } {
-                let world = vector_world(1)?
-                for (things, giving, other) in [("w0:wmorew w1:wdagger", "w0", "w1"), ("w0:warcher w1:wdagger q0:warrow", "q0", "w1"), ("w0:wmorew", "w0", "-")] {
-                    let id = caster(mut world)?
-                    wear_and_hold(mut world, id, things, other)?
-                    assert_casts(world, id, "1/1: 1/1: 1/1: 1/1:", "$things, held $other")?
-                    let (gives, plain) = (number_at_place(world, giving)?, number_at_place(world, other)?)
-                    assert world.set_equipped(id, gives, 0)
-                    assert_casts(world, id, "1/3: 1/1: 1/3: 1/1:", "$things, held $giving")?
-                    fill_slots(mut world, id)
-                    // the same again gives nothing more, but its spells go while it is off
-                    assert world.set_equipped(id, gives, 0)
-                    assert_casts(world, id, "1/3:101 1/1:201 1/3:101 1/1:201", "$things, held $giving again")?
-                    fill_slots(mut world, id)
-                    assert world.set_equipped(id, plain, 0)
-                    assert_casts(world, id, "1/1:101 1/1:201 1/1:101 1/1:201", "$things, back to $other")?
+            provide { std.Log.Null, gemrb.res.Live(files), Scripts.Off, Creatures.Files, Noted } {
+                provide { TiedEffects } {
+                    let world = vector_world(1)?
+                    for (things, giving, other) in [("w0:wmorew w1:wdagger", "w0", "w1"), ("w0:warcher w1:wdagger q0:warrow", "q0", "w1"), ("w0:wmorew", "w0", "-")] {
+                        let id = caster(mut world)?
+                        wear_and_hold(mut world, id, things, other)?
+                        assert_casts(world, id, "1/1: 1/1: 1/1: 1/1:", "$things, held $other")?
+                        let (gives, plain) = (number_at_place(world, giving)?, number_at_place(world, other)?)
+                        assert world.set_equipped(id, gives, 0)
+                        assert_casts(world, id, "1/3: 1/1: 1/3: 1/1:", "$things, held $giving")?
+                        fill_slots(mut world, id)
+                        // the same again gives nothing more, but its spells go while it is off
+                        assert world.set_equipped(id, gives, 0)
+                        assert_casts(world, id, "1/3:101 1/1:201 1/3:101 1/1:201", "$things, held $giving again")?
+                        fill_slots(mut world, id)
+                        assert world.set_equipped(id, plain, 0)
+                        assert_casts(world, id, "1/1:101 1/1:201 1/1:101 1/1:201", "$things, back to $other")?
+                    }
                 }
             }
         }?
@@ -330,31 +320,33 @@ test "T671 weapons with bonus slots" {
 test "T671 items and spells after one rest" {
     provide { std.sys.Host } {
         with_items { files =>
-            provide { std.Log.Null, gemrb.res.Live(files), Scripts.Off, Creatures.Files, Noted, Equipping } {
-                for (sorcerer, ends, rested) in [
-                    (3i32, true, "1/1:101,103 1/1:201 1/1:101,102 1/1:201"), (3, false, "1/3:101,101,101,103,103,103 1/1:201 1/3:101,101,101,102,102,102 1/1:201"),
-                    (0, true, "1/1:101 1/1:201 1/1:101 1/1:201"), (0, false, "1/3:101,103,101 1/1:201 1/3:101,102,101 1/1:201"),
-                ] {
-                    let world = vector_world(1)?
-                    let id = caster(mut world, sorcerer)?
-                    wear(mut world, id, "r:wmore b0:wcharge")?
-                    let (ring, wand) = (slot_at(world, "r")?, slot_at(world, "b0")?)
-                    assert world.equip_item(id, ring)
-                    fill_slots(mut world, id)
-                    let _ = world.modify_actor(id) { mut a => for kind in 0u64..2 { for spell in mut a.spellbook.books[kind][0].page.spells { spell.flags = 0 } } }
-                    set_charges(mut world, id, wand, [7, 0, 0])
-                    let hour = world.game_hour()
-                    if ends { change_item(mut world, id, ring) { mut item => item.item.expired = (hour + 3).to_u16() } }
+            provide { std.Log.Null, gemrb.res.Live(files), Scripts.Off, Creatures.Files, Noted } {
+                provide { TiedEffects } {
+                    for (sorcerer, ends, rested) in [
+                        (3i32, true, "1/1:101,103 1/1:201 1/1:101,102 1/1:201"), (3, false, "1/3:101,101,101,103,103,103 1/1:201 1/3:101,101,101,102,102,102 1/1:201"),
+                        (0, true, "1/1:101 1/1:201 1/1:101 1/1:201"), (0, false, "1/3:101,103,101 1/1:201 1/3:101,102,101 1/1:201"),
+                    ] {
+                        let world = vector_world(1)?
+                        let id = caster(mut world, sorcerer)?
+                        wear(mut world, id, "r:wmore b0:wcharge")?
+                        let (ring, wand) = (slot_at(world, "r")?, slot_at(world, "b0")?)
+                        assert world.equip_item(id, ring)
+                        fill_slots(mut world, id)
+                        let _ = world.modify_actor(id) { mut a => for kind in 0u64..2 { for spell in mut a.spellbook.books[kind][0].page.spells { spell.flags = 0 } } }
+                        set_charges(mut world, id, wand, [7, 0, 0])
+                        let hour = world.game_hour()
+                        if ends { change_item(mut world, id, ring) { mut item => item.item.expired = (hour + 3).to_u16() } }
 
-                    // a part of a rest fills only the item
-                    world.refresh_actor(id, 1)
-                    assert world.carried(id, wand).get()?.item.usages[0] == 17
-                    assert_casts(world, id, "1/3:101-,103-,101- 1/1:201 1/3:101-,102-,101- 1/1:201", "after an hour")?
+                        // a part of a rest fills only the item
+                        world.refresh_actor(id, 1)
+                        assert world.carried(id, wand).get()?.item.usages[0] == 17
+                        assert_casts(world, id, "1/3:101-,103-,101- 1/1:201 1/3:101-,102-,101- 1/1:201", "after an hour")?
 
-                    let _ = world.rest_party(0, .None, 1)
-                    assert world.carried(id, wand).get()?.item.usages[0] == 50
-                    assert world.carried(id, ring).is_none() == ends
-                    assert_casts(world, id, rested, "sorcerer $sorcerer, ends $ends")?
+                        let _ = world.rest_party(0, .None, 1)
+                        assert world.carried(id, wand).get()?.item.usages[0] == 50
+                        assert world.carried(id, ring).is_none() == ends
+                        assert_casts(world, id, rested, "sorcerer $sorcerer, ends $ends")?
+                    }
                 }
             }
         }?
@@ -364,22 +356,24 @@ test "T671 items and spells after one rest" {
 test "T672 casts of who wears something" {
     provide { std.sys.Host } {
         with_items { files =>
-            provide { std.Log.Null, gemrb.res.Live(files), Creatures.Files, Noted, Equipping } {
-                let world = vector_world(1)?
-                let id = caster(mut world)?
-                put_stats(mut world, id, [(gemrb.ie.IE_CLASS, 1), (gemrb.ie.IE_LEVEL, 5), (gemrb.ie.IE_LEVELMAGE, 5)])
-                wear(mut world, id, "r:wcaster h:wlimit")?
-                let (ring, helmet) = (slot_at(world, "r")?, slot_at(world, "h")?)
-                let own = casting_text(mut world, id)?
-                assert own == "level 5 ticks 45 durations 60"
-                assert world.equip_item(id, ring)
-                assert casting_text(mut world, id)? == "level 9 ticks 54 durations 150"
-                assert world.equip_item(id, helmet)
-                assert casting_text(mut world, id)? == "level 9 ticks 9 durations 150"
-                let _ = world.take_item(id, ring, 0)
-                assert casting_text(mut world, id)? == "level 5 ticks 9 durations 60"
-                let _ = world.take_item(id, helmet, 0)
-                assert casting_text(mut world, id)? == own
+            provide { std.Log.Null, gemrb.res.Live(files), Scripts.Off, Creatures.Files, Noted } {
+                provide { TiedEffects, Casting } {
+                    let world = vector_world(1)?
+                    let id = caster(mut world)?
+                    put_stats(mut world, id, [(gemrb.ie.IE_CLASS, 1), (gemrb.ie.IE_LEVEL, 5), (gemrb.ie.IE_LEVELMAGE, 5)])
+                    wear(mut world, id, "r:wcaster h:wlimit")?
+                    let (ring, helmet) = (slot_at(world, "r")?, slot_at(world, "h")?)
+                    let own = casting_text(mut world, id)?
+                    assert own == "level 5 ticks 45 durations 60"
+                    assert world.equip_item(id, ring)
+                    assert casting_text(mut world, id)? == "level 9 ticks 54 durations 150"
+                    assert world.equip_item(id, helmet)
+                    assert casting_text(mut world, id)? == "level 9 ticks 9 durations 150"
+                    let _ = world.take_item(id, ring, 0)
+                    assert casting_text(mut world, id)? == "level 5 ticks 9 durations 60"
+                    let _ = world.take_item(id, helmet, 0)
+                    assert casting_text(mut world, id)? == own
+                }
             }
         }?
     }
@@ -398,18 +392,20 @@ priv fn casting_text(mut world: World, id: ActorId) -> str needs { std.Log, gemr
 test "T671 a creature of a file with a ring for spells" {
     provide { std.sys.Host } {
         with_items { files =>
-            provide { std.Log.Null, gemrb.res.Live(files), Creatures.Files, Noted, Equipping } {
-                let world = vector_world(1)?
-                let data = creature_wearing(world, "bg2", "r:wmore", 0, 0)?
-                data.class = 3
-                data.wisdom = 18
-                let id = world.load_actor(data)
-                let loaded = book_of(world, id)?
-                assert loaded.starts_with("0.0:3/4:")
-                world.enter_area(id, world.game.current.get()?)
-                assert book_of(world, id)? == loaded.replace("0.0:3/4:", "0.0:3/6:")
-                let _ = world.take_item(id, slot_at(world, "r")?, 0)
-                assert book_of(world, id)? == loaded
+            provide { std.Log.Null, gemrb.res.Live(files), Scripts.Off, Creatures.Files, Noted } {
+                provide { TiedEffects } {
+                    let world = vector_world(1)?
+                    let data = creature_wearing(world, "bg2", "r:wmore", 0, 0)?
+                    data.class = 3
+                    data.wisdom = 18
+                    let id = world.load_actor(data)
+                    let loaded = book_of(world, id)?
+                    assert loaded.starts_with("0.0:3/4:")
+                    world.enter_area(id, world.game.current.get()?)
+                    assert book_of(world, id)? == loaded.replace("0.0:3/4:", "0.0:3/6:")
+                    let _ = world.take_item(id, slot_at(world, "r")?, 0)
+                    assert book_of(world, id)? == loaded
+                }
             }
         }?
     }
@@ -419,20 +415,22 @@ test "T671 a creature of a file with a ring for spells" {
 test "T671 a copy of who wears bonus slots" {
     provide { std.sys.Host } {
         with_items { files =>
-            provide { std.Log.Null, gemrb.res.Live(files), Creatures.Files, Noted, Equipping } {
-                let world = vector_world(1)?
-                let (from, to) = (caster(mut world)?, caster(mut world)?)
-                wear(mut world, from, "r:wmore")?
-                let ring = slot_at(world, "r")?
-                assert world.equip_item(from, ring)
-                fill_slots(mut world, from)
-                world.copy_inventory(from, to)
-                world.copy_spellbook(from, to)
-                world.refresh_effects(to)
-                assert_casts(world, to, FULL, "the copy")?
-                let _ = world.take_item(to, ring, 0)
-                assert_casts(world, to, "1/1:101 1/1:201 1/1:101 1/1:201", "the copy without the ring")?
-                assert_casts(world, from, FULL, "the first one")?
+            provide { std.Log.Null, gemrb.res.Live(files), Scripts.Off, Creatures.Files, Noted } {
+                provide { TiedEffects } {
+                    let world = vector_world(1)?
+                    let (from, to) = (caster(mut world)?, caster(mut world)?)
+                    wear(mut world, from, "r:wmore")?
+                    let ring = slot_at(world, "r")?
+                    assert world.equip_item(from, ring)
+                    fill_slots(mut world, from)
+                    world.copy_inventory(from, to)
+                    world.copy_spellbook(from, to)
+                    world.refresh_effects(to)
+                    assert_casts(world, to, FULL, "the copy")?
+                    let _ = world.take_item(to, ring, 0)
+                    assert_casts(world, to, "1/1:101 1/1:201 1/1:101 1/1:201", "the copy without the ring")?
+                    assert_casts(world, from, FULL, "the first one")?
+                }
             }
         }?
     }
