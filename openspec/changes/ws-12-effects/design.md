@@ -95,7 +95,7 @@ Each stage starts after the one before it is ticked in `tasks.md`.
 - **Fills in:** the rest of the above, removing map notes, a copy of an actor with all that he has, puppets, and a mark for an effect whose handler goes on after a nested call (`is_working`). The five slices, the vectors, what each handler does after a nested call and what waited for this stage are in the section "Stage 4" at the end of this file. 0xe8 (6457 to 6713) with 0xea and 0x100 to 0x102 is a slice of its own.
 - **From WS-11:** `death.blood:240` with ProjectImage (6836), `stats.blood:407` with PuppetMarker (6890), and the short rest (`rest.blood:455`).
 - **Defects:** D1070 to D1094 and D1172 to D1180. D1070 to D1090 were confirmed by reading the lines, and none was dropped. D1077 is corrected in both places. The table is in `proposal.md`.
-- **Open points:** 104 to 125 in `migration/blood/ws-12-effects.md`. 101 is settled in slice 2. Level drain (D1056), slow poison (D1086) and the order of a short rest were decided by the user.
+- **Open points:** 104 to 138 in `migration/blood/ws-12-effects.md`. 101 is settled in slice 2. Level drain (D1056), slow poison (D1086) and the order of a short rest were decided by the user.
 
 ### Stage 5
 

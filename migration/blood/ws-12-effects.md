@@ -63,7 +63,7 @@ grow until WS-11 is merged, and gives each item a requirement or a reason why it
   with their master (`world/stats.blood`), permanent changes of a modal spell (`world/modal.blood`), and the
   effect of the glow of a weapon.
 - Two defects of the opcodes for bonus slots (`fx_bonus_wizard_spells`, `fx_bonus_priest_spells`) and
-  `RestoreSpells` (`FXOpcodes.cpp:7259`, see [WS-11](ws-11-world.md#open-points)) are described in [design.md](../../openspec/changes/archive/2026-12-31-ws-11-world/design.md). They
+  `RestoreSpells` (`FXOpcodes.cpp:7259`, D1088 to D1090) are described in [design.md](../../openspec/changes/archive/2026-12-31-ws-11-world/design.md). They
   are fixed and noted, not copied (see [Known differences](02-test-parity.md#known-differences)).
 - `SrcMgr.*` (lists of strings in `.src` files, 112 lines) had no owner. Its first user is an opcode
   (`FXOpcodes.cpp:4530`), so it is ported here, next to the tables of `gemrb.formats`. WS-13 uses it for two
@@ -284,7 +284,7 @@ All are gaps in tests, and by reading the code is right. Details are in `.e2e-fi
 
 | Finding | What to do | When |
 |---|---|---|
-| 3 (`f13`) | In BG2 somebody puts on arrows and then a dagger: the type of the arrows does not count (D1170). Their mark stays, and only the question for IWD2 keeps them out | stage 4, slice 1 |
-| 4 (`f14`) | FamiliarMarker with a caster in the party and another member as the summoner: the caster is the owner (D1067) | stage 4, slice 1 |
-| 5 (`f15`) | Bounce:SpellDec and Protection:SpellDec that reach 0: their end with the sound, and the spell that gives the protection from itself | stage 4, slice 1 |
-| 6 (`f06`) | A dimension door for somebody without an area does not change their place (D1068) | stage 4, slice 1 |
+| 3 (`f13`) | In BG2 somebody puts on arrows and then a dagger: the type of the arrows does not count (D1170). Their mark stays, and only the question for IWD2 keeps them out | done in stage 4, slice 1 |
+| 4 (`f14`) | FamiliarMarker with a caster in the party and another member as the summoner: the caster is the owner (D1067) | done in stage 4, slice 1 |
+| 5 (`f15`) | Bounce:SpellDec and Protection:SpellDec that reach 0: their end with the sound, and the spell that gives the protection from itself | done in stage 4, slice 1 |
+| 6 (`f06`) | A dimension door for somebody without an area does not change their place (D1068) | done in stage 4, slice 1 |
