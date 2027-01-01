@@ -161,6 +161,7 @@ From the plan of stage 2, all read and not run. Lines are those of `gemrb/plugin
 | 70 | In PST a charm or a blur of a spell that has a delay ends the other effects of its own cast when it starts (1269 to 1276, 2816 to 2823; read) | D1034 ends the older ones only when the effect starts, and with a delay those of its own cast are older | keep, until a file has such a spell |
 | 71 | In the refresh in which an older charm ends, it still works beside the newest one (1167; read) | only the newest one should work | keep, it lasts one refresh |
 | 72 | The rolled length of a blindness is only written as its duration, so it does not count with the timings 1, 4 and 9, and with 7 it ends after one refresh (3068 to 3086; read) | `stun` sets the timing too (2389) | keep |
+| 73 | If the refresh of a new magic weapon ends the effect that made it, the effect still becomes an `Item:Remove`, as its entry has ended before (D1160). In C++ it would stay ended (3713 to 3738; read) | otherwise the weapon would stay for good | keep |
 
 ## A handler that gives its effect a new timing
 
