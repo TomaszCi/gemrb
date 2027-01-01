@@ -81,7 +81,7 @@ Stage 1, found by reading all of `Effect.*`, `EffectQueue.*`, `EffectMgr.h` and 
 | D1160 | a delayed Item:CreateMagic of a weapon with equipping effects puts the weapon on again and again, until the stack is full (3713 to 3738, `Inventory.cpp:1360`) | once | read. It ends C++ |
 | D1161 | a delayed Item:Remove of a worn thing with equipping effects or of the weapon in use, which is also the end of each magic weapon for a time, takes further things of the same name (3743, `Inventory.cpp:344` to 352) | one thing | yes |
 | D1045 | a permanent confusion lasts one refresh, as the test asks for a timing that the queue has changed before (4196) | it stays until it is cured, as D1035 | yes |
-| D1046 | the glow of a cast writes the picture of the hit into the shared table, so later glows of this number are wrong (4565 to 4568) | only this one effect has the other picture | read |
+| D1046 | the glow of a cast writes the picture of the hit into the shared table, so later glows of this number are wrong (4565 to 4568) | only this one effect has the other picture | yes |
 | D1047 | the protection from weapons of the kind 13, without the chosen flags, never looks at the flags, as its mask is 0 (3968 to 3974) | the kind 12 protects from weapons with all of these flags, the kind 13 from those with none of them | yes |
 | D1048 | a stone skin with dice in the enhanced editions rolls its skins in each refresh from its last result, and the test for 0 comes before the roll (6278 to 6296) | one roll, before the test | yes |
 | D1049 | a bit that is set with `STAT_BIT_OR_PCF` starts from the base, so each bounce and the minor globe delete the bits of the ones before (5041, 5809 to 6426, `EffectQueue.h:93`) | the bits add up | yes |
@@ -100,11 +100,11 @@ Stage 1, found by reading all of `Effect.*`, `EffectQueue.*`, `EffectMgr.h` and 
 | D1062 | the same of ApplyEffect, if its inner effect refreshes the target (5378 to 5457) | once | read |
 | D1063 | an imprisonment tells of a death in each refresh, and each time the morale of the neighbours changes (6050) | only when it starts | yes |
 | D1064 | a sanctuary writes over the overlays of other effects, as they share the stat, and its cure takes them all away (5008, 5114) | it sets and takes only its own | yes |
-| D1065 | whoever finds an illusion asks for the levels 0 to 8 one after the other, so the text of the school comes up to nine times, and effects of the power 9 stay (4910 to 4914, `EffectQueue.cpp:1658`) | one question for all levels | read |
+| D1065 | whoever finds an illusion asks for the levels 0 to 8 one after the other, so the text of the school comes up to nine times, and effects of the power 9 stay (4910 to 4914, `EffectQueue.cpp:1658`) | one question for all levels | yes |
 | D1066 | a level drain lowers skills below 0, where a test without a sign takes them for very high ones, and with no hit points left its limit wraps (6214 to 6217, 6232 to 6235) | a skill falls to 0 at most, as the comment says | yes |
 | D1067 | the owner of a familiar is never noted, as its marker is cast by the familiar itself (5795 to 5798) | its summoner | read |
 | D1068 | a missing owner, area, target or first member ends the program (4002 to 4005, 4036, 4047, 4064, 4750, 4773 to 4779, 4807, 5641 to 5650, 6031, 6044) | nothing happens | read |
-| D1069 | an unknown kind of a dimension door moves the target to 0.0 (4031 to 4056) | nobody moves | read |
+| D1069 | an unknown kind of a dimension door moves the target to the free place nearest to the corner of the area (4029 to 4056) | nobody moves | yes |
 | D1162 | a PowerWordStun that looks at the stat 1 or 2 hands this number on as the kind of the stun, which then rolls its own end (6022) | the rolled end counts, as for the sleep | yes |
 | D1163 | a button from 16 on turns off all buttons, as the stat is cut to 65535, and from 32 on the shift is undefined (4683, 4685) | such a button does nothing | yes |
 | D1164 | the stat of the immunities is cut to 255, so a protection that counts sets all plain bits and loses its own (5853, 5932, 6355, 6398, `Actor.cpp:1504`) | no limit. The protections themselves work in both, as the queue looks for the effects | yes |

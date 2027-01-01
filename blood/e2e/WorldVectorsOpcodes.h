@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-// The vectors for the handlers of the opcodes up to 0x70 (T748 to T774). WorldVectors.h includes this file behind WorldVectorsEffects.h.
+// The vectors for the handlers of the opcodes up to 0x70 (T748 to T793, T801). WorldVectors.h includes this file behind WorldVectorsEffects.h.
 //
 // The common form of a line is what OpcodeFacts writes: "draws number", the list of effects (OpcodeEffects), what is not as before the case (Changed), events.
 // Changed on one person: "stat=base/modified" for each stat of which one of the two differs, then only if they differ
@@ -2867,6 +2867,464 @@ static void ReplaceOpcodes(VectorFile& file, const std::string& game)
 	}
 }
 
+// ---- stage 3, slice 4: places (T789 to T793, T801) ----
+
+// The files of gemrb/tests/resources/effects/places, and the pictures of its tables
+static Files PlaceFiles()
+{
+	Files files;
+	const std::string pictures = "gemrb/tests/resources/projectiles/pictures";
+	const std::string places = "gemrb/tests/resources/effects/places";
+	for (const auto& folder : { pictures, places }) {
+		for (const char* end : { ".bam", ".vvc", ".bmp", ".2da", ".src", ".spl" }) {
+			for (const auto& path : FilesIn(folder, end)) files[path.substr(path.rfind('/') + 1)] = ReadAll(RepoPath(path));
+		}
+	}
+	return files;
+}
+
+// LaterWorld with the PlaceFiles. The engine reads the pictures of the glows with the first spell that it loads, and the demo may have filled them.
+static OpcodePeople PlaceWorld(const std::string& game)
+{
+	const OpcodePeople people = LaterWorld(game, false, PlaceFiles());
+	gamedata->castingGlows.clear();
+	gamedata->castingHits.clear();
+	gamedata->castingSounds.clear();
+	gamedata->spellHits.clear();
+	if (!gamedata->GetSpell(ResRef("EMOVE")) || gamedata->castingGlows.size() != 20) Fail(__LINE__);
+	Events();
+	return people;
+}
+
+static void SavePlace(Actor* who, const Point& place, int face)
+{
+	Put(who, { { IE_SAVEDXPOS, place.x }, { IE_SAVEDYPOS, place.y }, { IE_SAVEDFACE, face } });
+}
+
+// The effects of emove.spl (MARK 1 for the caster, a DimensionDoor to the saved place for the caster, MARK 2 for the caster, the same door for the target, MARK 3, a VisualSpellHit and MARK 4 for the caster), made by hand, and MARK 9 for the
+// target with the place 650,950 of its own.
+static EffectQueue MovingEffects(Scriptable* caster)
+{
+	EffectQueue queue;
+	const auto add = [&](int opcode, ieDword first, ieDword second, int target) {
+		auto fx = OpcodeEffect(opcode, first, second, FX_DURATION_INSTANT_PERMANENT, 0);
+		fx->Target = target;
+		if (first == 9) fx->Pos = Point(650, 950);
+		queue.AddEffect(std::move(fx));
+	};
+	const int door = OpcodeNumber("DimensionDoor");
+	add(MARK, 1, 0, FX_TARGET_SELF);
+	add(door, 0, 2, FX_TARGET_SELF);
+	add(MARK, 2, 0, FX_TARGET_SELF);
+	add(door, 0, 2, FX_TARGET_PRESET);
+	add(MARK, 3, 0, FX_TARGET_PRESET);
+	add(OpcodeNumber("VisualSpellHit"), 0, 2, FX_TARGET_PRESET);
+	add(MARK, 4, 0, FX_TARGET_SELF);
+	add(MARK, 9, 0, FX_TARGET_PRESET);
+	queue.SetOwner(caster);
+	return queue;
+}
+
+// The MovingEffects, by each way that gives effects a place. The target is at 700,900 and has saved 760,1000, the caster is at 640,900 and has saved 520,820, or he is the target (1). The seed of each is 1. The ways:
+//   cast: the effects of emoveown.spl itself, when it is cast; apply: ApplySpell with emove.spl; hits: a projectile of emove.spl, 60 ticks later; range: AffectAllInRange with one foot around the target; worn: AddEffects, on himself only;
+//   list: ApplyEffectQueue without a place; place: the same with the place 500,800
+// "way self = place and direction of the target, of the caster; list of the target; of the caster; cells of the area"
+static void EffectsBehindMoves(VectorFile& file)
+{
+	const OpcodePeople people = PlaceWorld("bg2");
+	Map* map = people.who->GetCurrentArea();
+	Section s(file, "an effect behind one that moves its target", Section::ALL);
+	for (const std::string way : { "cast", "apply", "hits", "range", "worn", "list", "place" }) {
+		for (const bool isSelf : { false, true }) {
+			if (way == "worn" && !isSelf) continue;
+			Actor* who = NewTarget(map, 1, {});
+			SavePlace(who, Point(760, 1000), 4);
+			Emptied(people.other);
+			people.other->SetPosition(Point(640, 900), false);
+			people.other->SetOrientation(S, false);
+			SavePlace(people.other, Point(520, 820), 9);
+			Actor* caster = isSelf ? who : people.other;
+			EffectQueue queue = MovingEffects(caster);
+			if (way == "cast") {
+				caster->SetSpellResRef(ResRef("EMOVEOWN"));
+				caster->CastSpell(who, false, true, true, 5);
+			} else if (way == "apply") {
+				core->ApplySpell(ResRef("EMOVE"), who, caster, 5);
+			} else if (way == "hits") {
+				caster->DirectlyCastSpell(who, ResRef("EMOVE"), 5, true, false);
+				for (int i = 0; i < 60; ++i) FlightTick(map);
+				if (!(map->*Get(ProjectilesOf())).empty()) Fail(__LINE__);
+			} else if (way == "range") {
+				const Point place = who->Pos;
+				queue.AffectAllInRange(map, place, 0, 0, 1, nullptr);
+			} else if (way == "worn") {
+				who->AddEffects(std::move(queue));
+			} else if (way == "list") {
+				core->ApplyEffectQueue(&queue, who, caster);
+			} else {
+				core->ApplyEffectQueue(&queue, who, caster, Point(500, 800));
+			}
+			s.Line("{} {} = {} {}, {} {}; {}; {}; {}", way, int(isSelf), Str(who->Pos), int(who->GetOrientation()), Str(caster->Pos), int(caster->GetOrientation()), OpcodeEffects(who->fxqueue),
+			       isSelf ? "-" : OpcodeEffects(caster->fxqueue), CellsText(map));
+			(map->*Get(CellsOf())).clear();
+			Gone(map, who);
+		}
+	}
+}
+
+// The timings 3 and 4 as 0 and 1, for an opcode that starts again in each refresh (D1009). The timing 7 still waits.
+static WaitingTime StartedOnce(WaitingTime time)
+{
+	if (time.timing == FX_DURATION_DELAY_LIMITED) time.timing = FX_DURATION_INSTANT_LIMITED;
+	if (time.timing == FX_DURATION_DELAY_PERMANENT) time.timing = FX_DURATION_INSTANT_PERMANENT;
+	return time;
+}
+
+// Inputs 7731, 300 times, each with the seed 7731 + number: a RandomTeleport 0..2 (0 is), else a DimensionDoor of the kind 0..3, owner 0..3 (0 and 1 an enemy, 2 a door of the area, 3 the target itself), distance 1..200, where to 0..3 (0 anywhere, 1 to where
+// the enemy is, 2 the place of the target, which it gets by itself, 3 close to the enemy), x 20..1200 and y 20..900, saved place x 20..1200 and y 20..900 with the direction -1..20, what forbids jumping 0..3, both for the target and the enemy,
+// WaitingTime. The lines of StepsAt with laterTicks: OpcodeFacts; place, direction, stance and movement of the target and the enemy; the hash of the search map.
+static void MoveOpcodes(VectorFile& file, const std::string& game)
+{
+	const OpcodePeople people = LaterWorld(game);
+	Map* map = people.who->GetCurrentArea();
+	Section s(file, "opcodes that move in " + game);
+	Inputs in { 7731 };
+	for (int n = 0; n < 300; ++n) {
+		const bool isRandom = in.pick(0, 2) == 0;
+		const int kind = in.pick(0, 3);
+		const int by = in.pick(0, 3);
+		const int distance = in.pick(1, 200);
+		const int where = in.pick(0, 3);
+		const int x = in.pick(20, 1200);
+		const int y = in.pick(20, 900);
+		const int savedX = in.pick(20, 1200);
+		const int savedY = in.pick(20, 900);
+		const int face = in.pick(-1, 20);
+		const int stays = in.pick(0, 3);
+		const int otherStays = in.pick(0, 3);
+		const WaitingTime time(in);
+		Put(people.other, { { IE_DONOTJUMP, otherStays } });
+		people.other->SetPosition(Point(640, 900), false);
+		people.other->SetOrientation(S, false);
+		Actor* who = NewTarget(map, 7731 + n, { { IE_DONOTJUMP, stays } });
+		SavePlace(who, Point(savedX, savedY), face);
+		const SavedPerson before(who);
+		Scriptable* owner = by < 2 ? static_cast<Scriptable*>(people.other) : by == 2 ? static_cast<Scriptable*>(map->TMap->GetDoor(size_t(0))) : who;
+		auto fx = OpcodeEffect(OpcodeNumber(isRandom ? "RandomTeleport" : "DimensionDoor"), isRandom ? distance : 0, isRandom ? 0 : kind, time.timing, time.duration);
+		if (where != 2) fx->Pos = where == 0 ? Point(x, y) : where == 1 ? Point(640, 900) : Point(650, 905);
+		StepsAt(s, n, AddedBy(owner, who, std::move(fx)), who, laterTicks, [&] { return fmt::format("{}; {}; {}; {:016x}", OpcodeFacts(before), Where(who), Where(people.other), PropertyHash(map, TileProps::Property::SEARCH_MAP)); });
+		Gone(map, who);
+	}
+}
+
+// Inputs 7732, 300 times, each with the seed 7732 + number: who it is 0..3 (0 a member, 1 somebody of the store of the game, else a stranger), selected 0..1, to ar0110 instead of ar0100 0..2 (0 is not), a place 0..3 (0 none, which is where he is, 1 0,0, else
+// 560..760,860..960), the source of the effect 520,880 or that of the caster 0..1, direction -1..15, WaitingTime that is StartedOnce, before which of the refreshes the game goes to ar0110 0..6 (6 never) and before which one it comes back 0..6.
+// The lines of StepsAt with laterTicks: OpcodeFacts and StateMore; the area where he is, the one that he belongs to, his place in the store and in the party, whether he stays with the game, whether the picture follows, where he is, and the hashes of both
+// search maps.
+static void AreaOpcodes(VectorFile& file, const std::string& game)
+{
+	const OpcodePeople people = LaterWorld(game);
+	Map* map = people.who->GetCurrentArea();
+	Map* other = DemoArea("ar0110");
+	DemoArea();
+	Game* const play = core->GetGame();
+	const ResRef here = play->CurrentArea;
+	Section s(file, "moves to another area in " + game);
+	Inputs in { 7732 };
+	for (int n = 0; n < 300; ++n) {
+		const int role = in.pick(0, 3);
+		const bool isSelected = in.pick(0, 1) != 0;
+		const bool goes = in.pick(0, 2) != 0;
+		const int where = in.pick(0, 3);
+		const int x = in.pick(560, 760);
+		const int y = in.pick(860, 960);
+		const bool hasSource = in.pick(0, 1) != 0;
+		const int face = in.pick(-1, 15);
+		const WaitingTime time = StartedOnce(WaitingTime(in));
+		const size_t leaves = in.pick(0, 6);
+		const size_t returns = in.pick(0, 6);
+		Actor* who = NewTarget(map, 7732 + n, {}, role == 0);
+		if (role == 1) play->AddNPC(who);
+		play->SelectActor(who, isSelected, SELECT_QUIET);
+		core->GetGameControl()->SetScreenFlags(ScreenFlags::CenterOnActor, BitOp::NAND);
+		Events();
+		const SavedPerson before(who);
+		const auto facts = [&] {
+			const Map* area = who->GetCurrentArea();
+			return fmt::format("{}{}; in {} of {} store {} party {} stays {} follows {} at {}; {:016x} {:016x}", OpcodeFacts(before), StateMore(who), area ? Text(area->GetScriptRef()) : "-", Text(who->AreaName), play->InStore(who), int(who->InParty),
+					   int((who->GetInternalFlag() & IF_FROMGAME) != 0), int(core->GetGameControl()->GetScreenFlags().Test(ScreenFlags::CenterOnActor)), Where(who), PropertyHash(map, TileProps::Property::SEARCH_MAP),
+					   PropertyHash(other, TileProps::Property::SEARCH_MAP));
+		};
+		auto fx = OpcodeEffect(OpcodeNumber("MoveToArea"), 0, face, time.timing, time.duration);
+		fx->Resource = ResRef(goes ? "AR0110" : "AR0100");
+		if (where) fx->Pos = where == 1 ? Point() : Point(x, y);
+		if (hasSource) fx->Source = Point(520, 880);
+		const std::string result = AddedBy(people.other, who, std::move(fx));
+		s.Line("{} added {} {}", n, result, facts());
+		for (size_t step = 0; step < laterTicks.size(); ++step) {
+			if (step == leaves) play->CurrentArea = ResRef("AR0110");
+			if (step == returns) play->CurrentArea = here;
+			play->GameTime = EFFECT_TIME + laterTicks[step];
+			who->RefreshEffects();
+			s.Line("{} {} {}", n, laterTicks[step], facts());
+		}
+		play->CurrentArea = here;
+		if (who->InParty) play->LeaveParty(who, false);
+		if (play->InStore(who) >= 0) play->DelNPC(play->InStore(who));
+		if (who->GetCurrentArea()) who->GetCurrentArea()->RemoveActor(who);
+		Events();
+	}
+}
+
+// A door as those of Doors, 60 pixels wide if it is open and 60 pixels high if it is closed
+static Door* PlacedDoor(Map* map, const char* name, int x)
+{
+	const auto door = map->TMap->AddDoor(ResRef(name), ieVariable(name), 0, 0, {}, DoorTrigger(Box(x, 900, 60, 20), {}, Box(x, 900, 20, 60), {}));
+	door->SetMap(map);
+	door->toOpen[0] = Point(x - 30, 910);
+	door->toOpen[1] = Point(x + 90, 910);
+	door->OpenSound = ResRef("OPEN");
+	door->CloseSound = ResRef("CLOSE");
+	door->LockSound = ResRef("LOCK");
+	door->UnLockSound = ResRef("UNLOCK");
+	door->Ticks = 1;
+	door->UpdateDoor();
+	return door.get();
+}
+
+// A door at 760,900 and one at 400,900, a chest at 700,840 and one at 850,910, which is a place of the first door too, a trap at 630,930 and one at 400,600. All belong to the area.
+// Inputs 7733, 300 times, each with the seed 7733 + number: an Unlock 0..2 (0 is), else a FindTraps of the kind 0..4, where the Unlock works 0..3 (before the first door, behind it, the first chest, nowhere), a target for it 0..3 (0 has none), skill to find traps
+// 0..200 (Search 0..40 in IWD2) and illusions 0..200, sight 0..4 (2, 6, else 14 feet), intelligence 3..18, WaitingTime. Each door: flags 0..15 (1 locked, 2 secret, 4 found, 8 a trap that can be found), lock 0..2 (0, 99, 100), difficulty to find it
+// 0..120, SetTrap. Each chest: locked 0..1, lock 0..2, SetTrap. Each trap: flags 0..3 (1 can be found, 2 off), SetTrap. Then two neighbours at 740,930 and 660,870 (not for an Unlock): allegiance 0..2 (ally, neutral,
+// enemy), an illusion 0..4 (0 is), dead 0..5 (0 is), luck -3..3, and two effects each: none, a MARK or an invisibility 0..2, power 0..8, school 0..1 (1 is 5, that of illusions). No text of a roll is shown, so D1065 is not seen.
+// The lines of StepsAt with laterTicks: OpcodeFacts; for each door flags, trap found and triggers, for each chest and trap the same; for each neighbour whether he leaves, his list, state and triggers. What has triggers loses them behind each line.
+static void LockOpcodes(VectorFile& file, const std::string& game)
+{
+	const OpcodePeople people = LaterWorld(game);
+	Map* map = people.who->GetCurrentArea();
+	const std::vector<Door*> doors { PlacedDoor(map, "NEAR", 760), PlacedDoor(map, "FAR", 400) };
+	std::vector<Container*> chests;
+	for (const Point& place : { Point(700, 840), Point(850, 910) }) {
+		chests.push_back(map->AddContainer("chest", 2, Box(place.x - 20, place.y - 20, 40, 40)));
+		chests.back()->SetPos(place);
+	}
+	std::vector<InfoPoint*> traps;
+	for (const Point& place : { Point(630, 930), Point(400, 600) }) {
+		const auto trap = map->TMap->AddInfoPoint(ieVariable("trap"), ST_PROXIMITY, Box(place.x - 20, place.y - 20, 40, 40));
+		trap->SetMap(map);
+		trap->SetPos(place);
+		traps.push_back(trap.get());
+	}
+	const int locks[] = { 0, 99, 100 };
+	const int sides[] = { EA_CONTROLLED, EA_NEUTRAL, EA_ENEMY };
+	const Point spots[] = { doors[0]->toOpen[0], doors[0]->toOpen[1], chests[0]->Pos, Point(900, 1000) };
+	Events();
+	Section s(file, "locks and traps by effects in " + game);
+	Inputs in { 7733 };
+	for (int n = 0; n < 300; ++n) {
+		const bool isLock = in.pick(0, 2) == 0;
+		const int kind = in.pick(0, 4);
+		const int spot = in.pick(0, 3);
+		const bool hasTarget = in.pick(0, 3) != 0 || !isLock;
+		const int skill = in.pick(0, 200);
+		const int illusions = in.pick(0, 200);
+		const int sight = in.pick(0, 4);
+		const int intelligence = in.pick(3, 18);
+		const WaitingTime time(in);
+		for (Door* door : doors) {
+			const int flags = in.pick(0, 15);
+			door->Flags = (flags & 1 ? DOOR_LOCKED : 0) | (flags & 2 ? DOOR_SECRET : 0) | (flags & 4 ? DOOR_FOUND : 0) | (flags & 8 ? DOOR_DETECTABLE : 0);
+			door->LockDifficulty = locks[in.pick(0, 2)];
+			door->DiscoveryDiff = in.pick(0, 120);
+			SetTrap(in, door);
+			door->ClearTriggers();
+		}
+		for (Container* chest : chests) {
+			chest->Flags = in.pick(0, 1) ? CONT_LOCKED : 0;
+			chest->LockDifficulty = locks[in.pick(0, 2)];
+			SetTrap(in, chest);
+			chest->ClearTriggers();
+		}
+		for (InfoPoint* trap : traps) {
+			const int flags = in.pick(0, 3);
+			trap->Flags = (flags & 1 ? TRAP_DETECTABLE : 0) | (flags & 2 ? TRAP_DEACTIVATED : 0);
+			SetTrap(in, trap);
+			trap->ClearTriggers();
+		}
+		std::vector<Actor*> neighbours;
+		for (const Point& place : { Point(740, 930), Point(660, 870) }) {
+			const int side = in.pick(0, 2);
+			const bool isIllusion = in.pick(0, 4) == 0;
+			const bool isDead = in.pick(0, 5) == 0;
+			const int luck = in.pick(-3, 3);
+			std::vector<std::array<int, 3>> effects;
+			for (int i = 0; i < 2; ++i) {
+				const int effect = in.pick(0, 2);
+				const int power = in.pick(0, 8);
+				effects.push_back({ effect, power, in.pick(0, 1) * 5 });
+			}
+			if (isLock) continue;
+			Actor* one = AddCreature(map, "protagon", place);
+			Put(one, { { IE_EA, sides[side] }, { IE_SEX, isIllusion ? SEX_ILLUSION : SEX_MALE }, { IE_STATE_ID, isDead ? STATE_DEAD : 0 }, { IE_LUCK, luck } });
+			for (const auto& effect : effects) {
+				if (!effect[0]) continue;
+				auto fx = OpcodeEffect(effect[0] == 1 ? int(MARK) : OpcodeNumber("State:Invisible"), 0, 0, FX_DURATION_INSTANT_PERMANENT_AFTER_BONUSES, 0);
+				fx->Power = effect[1];
+				fx->PrimaryType = effect[2];
+				one->fxqueue.AddEffect(std::move(fx));
+			}
+			one->RefreshEffects();
+			(one->*Get(TriggersOf())).clear();
+			neighbours.push_back(one);
+		}
+		Actor* who = NewTarget(map, 7733 + n, { { IE_TRAPS, skill }, { IE_DETECTILLUSIONS, illusions }, { IE_VISUALRANGE, sight == 0 ? 2 : sight == 1 ? 6 : 14 }, { IE_INT, intelligence } }, true);
+		if (game == "iwd2") Put(who, { { IE_SEARCH, skill / 5 } });
+		const SavedPerson before(who);
+		auto fx = OpcodeEffect(OpcodeNumber(isLock ? "Unlock" : "FindTraps"), 0, isLock ? 0 : kind, time.timing, time.duration);
+		if (isLock) fx->Pos = spots[spot];
+		EffectQueue queue;
+		queue.SetOwner(who);
+		const std::string result = ResultName(queue.AddEffect(std::move(fx), who, hasTarget ? who : nullptr, who->Pos));
+		StepsAt(s, n, result, who, laterTicks, [&] {
+			std::string text = OpcodeFacts(before) + ";";
+			for (Door* door : doors) {
+				text += fmt::format(" {:x} {} {}", door->Flags, door->TrapDetected, Triggers(door));
+				door->ClearTriggers();
+			}
+			for (Container* chest : chests) {
+				text += fmt::format(" {:x} {} {}", chest->Flags, chest->TrapDetected, Triggers(chest));
+				chest->ClearTriggers();
+			}
+			for (InfoPoint* trap : traps) {
+				text += fmt::format(" {:x} {} {}", trap->Flags, trap->TrapDetected, Triggers(trap));
+				trap->ClearTriggers();
+			}
+			for (Actor* one : neighbours) {
+				text += fmt::format("; {} {} {} {}", int((one->GetInternalFlag() & IF_CLEANUP) != 0), OpcodeEffects(one->fxqueue), StatOf(one, IE_STATE_ID), Triggers(one));
+				(one->*Get(TriggersOf())).clear();
+			}
+			return text;
+		});
+		if (who->InParty) core->GetGame()->LeaveParty(who, false); // else the first member gets his fists in HOW
+		Gone(map, who);
+		for (Actor* one : neighbours) Gone(map, one);
+	}
+}
+
+// The pictures on somebody in their order, each with its place and offset, and whether its effect holds it
+static std::string ShownOn(const Actor* who)
+{
+	std::vector<std::string> parts;
+	for (const auto& cell : who->vfxQueue) parts.push_back(fmt::format("{} at {} {},{}{}", CellText(*cell), Str(cell->Pos), cell->XOffset, cell->YOffset, cell->effect_owned ? cell->active ? " held" : " left" : ""));
+	return Listed(parts, ", ");
+}
+
+// Inputs 7734, 400 times, each with the seed 7734 + number: opcode 0..4 of "names", first parameter 0..1, second parameter 0..40 for a glow, 0..60 for a spell hit, 0..3 for a visual effect and 0..18 for a damage picture (from 19 on D1165), resource 0..7 of
+// "pictures" (for a visual effect; for the others NOSOUND and the sound of the end of a glow 0..1), dead 0..5 (0 is), a member 0..1, direction 0..15, animation of a dragon 0..3 (0 has it), a place 0..1 (1 is 560,940), the source 0..2 (0 is 0,0, 1
+// 520,880, else the caster), what protects him 0..5 (0 from this picture, 1 from the text 14782), WaitingTime, and a second effect with the same opcode and values 0..2 (0 is), its place 0..1, its first and second parameter, WaitingTime. Those of a visual effect are StartedOnce.
+// A fourth parameter is not drawn (D1046). The lines of StepsAt with laterTicks: OpcodeFacts; ShownOn; the cells of the area; its sparks.
+static void PictureOpcodes(VectorFile& file, const std::string& game)
+{
+	const OpcodePeople people = PlaceWorld(game);
+	Map* map = people.who->GetCurrentArea();
+	const std::vector<const char*> names { "CastingGlow", "CastingGlow2", "VisualSpellHit", "PlayVisualEffect", "DamageAnimation" };
+	const std::vector<const char*> pictures { "LOOP", "ONCE", "AGAIN", "LONG", "PHASES", "EF03TPR3", "SPCONFUS", "NOFILE" };
+	const int kinds[] = { 40, 40, 60, 3, 18 };
+	Section s(file, "opcodes of pictures in " + game);
+	Inputs in { 7734 };
+	for (int n = 0; n < 400; ++n) {
+		const int which = in.pick(0, 4);
+		const int first = in.pick(0, 1);
+		const int second = in.pick(0, kinds[which]);
+		const char* picture = pictures[in.pick(0, 7)];
+		const bool hasSound = in.pick(0, 1) != 0;
+		const bool isDead = in.pick(0, 5) == 0;
+		const bool joins = in.pick(0, 1) != 0;
+		const int face = in.pick(0, 15);
+		const bool isDragon = in.pick(0, 3) == 0;
+		const int place = in.pick(0, 1);
+		const int source = in.pick(0, 2);
+		const int guard = in.pick(0, 5);
+		const WaitingTime time(in);
+		const bool isTwice = in.pick(0, 2) == 0;
+		const int otherPlace = in.pick(0, 1);
+		const int otherFirst = in.pick(0, 1);
+		const int otherSecond = in.pick(0, kinds[which]);
+		const WaitingTime otherTime(in);
+		Actor* who = NewTarget(map, 7734 + n, { { IE_STATE_ID, isDead ? STATE_DEAD : 0 } }, joins);
+		who->SetOrientation(ClampToOrientation(face), false);
+		const auto protect = [&](const char* name, ieDword number, const char* resource) {
+			if (OpcodeNumber(name) < 0) return;
+			auto fx = OpcodeEffect(OpcodeNumber(name), number, 0, FX_DURATION_INSTANT_PERMANENT_AFTER_BONUSES, 0);
+			fx->Resource = ResRef(resource);
+			who->fxqueue.AddEffect(std::move(fx));
+		};
+		if (guard == 0) protect("Protection:Animation", 0, picture);
+		if (guard == 1) protect("Protection:String", 14782, "");
+		if (isDragon) who->Modified[IE_ANIMATION_ID] = 0x1201;
+		const SavedPerson before(who);
+		const auto added = [&](int parameter1, int parameter2, int at, const WaitingTime& drawn) -> std::string {
+			const WaitingTime when = which == 3 ? StartedOnce(drawn) : drawn;
+			if (OpcodeNumber(names[which]) < 0) return "-";
+			auto fx = OpcodeEffect(OpcodeNumber(names[which]), parameter1, parameter2, when.timing, when.duration);
+			if (which == 3) fx->Resource = ResRef(picture); else if (hasSound) fx->Resource = ResRef("ENDSOUND");
+			if (at) fx->Pos = Point(560, 940);
+			if (source < 2) fx->Source = source ? Point(520, 880) : Point();
+			return AddedBy(people.other, who, std::move(fx));
+		};
+		std::string results = added(first, second, place, time);
+		if (isTwice) results += "," + added(otherFirst, otherSecond, otherPlace, otherTime);
+		StepsAt(s, n, results, who, laterTicks, [&] { return fmt::format("{}; {}; {}; {}", OpcodeFacts(before), ShownOn(who), CellsText(map), SparksText(map)); });
+		(map->*Get(CellsOf())).clear();
+		(map->*Get(SparksOf())).clear();
+		Gone(map, who);
+	}
+}
+
+// The text over the head, "-" without one
+static std::string HeadText(const Actor* who)
+{
+	const auto& messages = who->overHead.*Get(MessagesOf());
+	return messages.empty() || messages[0].text.empty() ? "-" : Utf8(messages[0].text);
+}
+
+// Inputs 7735, 400 times, each with the seed 7735 + number: opcode 0..4 (PlaySound, PlayMovie, else DisplayString), resource 0..5 of "names" (a list of each kind, an empty one, one that is missing, a star and none, which is MOVIE for a film), text 0..2 (14001, 14782, none),
+// second parameter 0..2, is_variable 0..1, a target 0..3 (0 has none, not for a text), dead 0..5 (0 is), a member 0..1, a protection from a text 0..3 (0 from this text, 1 from it with the second parameter 1, 2 from the first one of the list ETABLE),
+// WaitingTime. The lines of StepsAt with laterTicks: OpcodeFacts, the text over the head and the color of the circle under the mouse.
+static void SoundOpcodes(VectorFile& file, const std::string& game)
+{
+	const OpcodePeople people = PlaceWorld(game);
+	Map* map = people.who->GetCurrentArea();
+	const std::vector<const char*> names { "ETABLE", "ESRC", "ENOTEXT", "NOFILE", "*", "" };
+	StayInList({ "Protection:String" }); // its handler comes later
+	const ieDword texts[] = { 14001, 14782, ieDword(ieStrRef::INVALID) };
+	Section s(file, "opcodes of sounds and texts in " + game);
+	Inputs in { 7735 };
+	for (int n = 0; n < 400; ++n) {
+		const int which = in.pick(0, 4);
+		const char* name = names[in.pick(0, 5)];
+		const ieDword text = texts[in.pick(0, 2)];
+		const int second = in.pick(0, 2);
+		const int isVariable = in.pick(0, 1);
+		const bool hasTarget = in.pick(0, 3) != 0 || which > 1;
+		const bool isDead = in.pick(0, 5) == 0;
+		const bool joins = in.pick(0, 1) != 0;
+		const int guard = in.pick(0, 3);
+		const WaitingTime time(in);
+		Actor* who = NewTarget(map, 7735 + n, { { IE_STATE_ID, isDead ? STATE_DEAD : 0 } }, joins);
+		if (guard < 3 && OpcodeNumber("Protection:String") >= 0) InList(who, OpcodeNumber("Protection:String"), guard == 2 ? 14011 : text, guard == 1);
+		const SavedPerson before(who);
+		auto fx = OpcodeEffect(OpcodeNumber(which == 0 ? "PlaySound" : which == 1 ? "PlayMovie" : "DisplayString"), text, second, time.timing, time.duration);
+		fx->Resource = ResRef(which == 1 && !*name ? "MOVIE" : name);
+		fx->IsVariable = isVariable;
+		EffectQueue queue;
+		queue.SetOwner(people.other);
+		const std::string result = ResultName(queue.AddEffect(std::move(fx), people.other, hasTarget ? who : nullptr, who->Pos));
+		StepsAt(s, n, result, who, laterTicks, [&] { return fmt::format("{}; head {} {:x}", OpcodeFacts(before), HeadText(who), uint32_t(who->overColor.r) << 24 | who->overColor.g << 16 | who->overColor.b << 8 | who->overColor.a); });
+		Gone(map, who);
+	}
+}
+
 static void OpcodeVectors(VectorFile& file)
 {
 	for (const char* game : { "bg2", "iwd2" }) Guarded(file, fmt::format("opcodes: delayed stuns in {}", game), [&] { DelayedStuns(file, game); });
@@ -2935,6 +3393,14 @@ static void OpcodeVectors(VectorFile& file)
 		{ "prisons", { "bg2", "iwd2" }, PrisonOpcodes },
 		{ "applied", { "bg1", "bg2", "bg2ee" }, AppliedOpcodes },
 		{ "replaced", { "bg2", "iwd2" }, ReplaceOpcodes },
+	});
+	Guarded(file, "opcodes: behind a move", [&] { EffectsBehindMoves(file); });
+	run({
+		{ "moves", { "bg2", "iwd2" }, MoveOpcodes },
+		{ "areas", { "bg2" }, AreaOpcodes },
+		{ "locks", { "bg2", "iwd2" }, LockOpcodes },
+		{ "pictures", { "bg2", "how", "pst" }, PictureOpcodes },
+		{ "sounds", { "bg2", "pst" }, SoundOpcodes },
 	});
 }
 
@@ -3914,6 +4380,56 @@ static void KnownOpcodes(VectorFile& file)
 			fx->Resource = ResRef("ECAST");
 			const std::string result = AddedBy(people.other, who, std::move(fx));
 			s.Line("{} = {} {}", step == 0 ? "never" : step == 1 ? "now" : "before", result, StatOf(who, IE_FATIGUE));
+			Gone(map, who);
+		}
+	});
+	// A CastingGlow with the number 0 for good, then two with the fourth parameter (SpellCastEffect, which asks for the picture of the hit), then the first again: "step = pictures on him"
+	const std::string glow = "a glow with the picture of the hit (D1046)";
+	Guarded(file, "opcodes: " + glow, [&] {
+		const OpcodePeople people = PlaceWorld("bg2");
+		Map* map = people.who->GetCurrentArea();
+		Section s(file, glow, Section::ALL);
+		for (const int hit : { 0, 1, 1, 0 }) {
+			Actor* who = NewTarget(map, 1, {});
+			auto fx = OpcodeEffect(OpcodeNumber("CastingGlow"), 0, 0, FX_DURATION_INSTANT_PERMANENT, 0);
+			fx->Parameter4 = hit;
+			AddedBy(people.other, who, std::move(fx));
+			s.Line("{} = {}", hit ? "hit" : "glow", ShownOn(who));
+			Gone(map, who);
+		}
+	});
+	// An enemy at 740,930 with three MARKs of the school 5 and the powers 0, 5 and 9, which a FindTraps of the kind 1 and the skill 200 finds, with the texts of rolls, seed 7736: "draws number = list" and events
+	const std::string found = "illusions that are found (D1065)";
+	Guarded(file, "opcodes: " + found, [&] {
+		const OpcodePeople people = LaterWorld("bg2");
+		Map* map = people.who->GetCurrentArea();
+		Section s(file, found, Section::ALL);
+		Actor* one = AddCreature(map, "protagon", Point(740, 930));
+		Put(one, { { IE_EA, EA_ENEMY } });
+		for (const int power : { 0, 5, 9 }) {
+			auto fx = OpcodeEffect(MARK, power, 0, FX_DURATION_INSTANT_PERMANENT_AFTER_BONUSES, 0);
+			fx->Power = power;
+			fx->PrimaryType = 5;
+			one->fxqueue.AddEffect(std::move(fx));
+		}
+		Actor* who = NewTarget(map, 7736, { { IE_DETECTILLUSIONS, 200 }, { IE_VISUALRANGE, 14 } }, true);
+		core->GetDictionary().Set("EnableRollFeedback", 1);
+		AddedBy(people.other, who, OpcodeEffect(OpcodeNumber("FindTraps"), 0, 1, FX_DURATION_INSTANT_PERMANENT, 0));
+		const int draws = Draws();
+		s.Line("draws {} = {}{}", draws, OpcodeEffects(one->fxqueue), Events());
+	});
+	// A DimensionDoor of the kind 4 and 5 to 760,1000 on somebody at 700,900: "kind = place"
+	const std::string kinds = "an unknown kind of a dimension door (D1069)";
+	Guarded(file, "opcodes: " + kinds, [&] {
+		const OpcodePeople people = LaterWorld("bg2");
+		Map* map = people.who->GetCurrentArea();
+		Section s(file, kinds, Section::ALL);
+		for (const int kind : { 4, 5 }) {
+			Actor* who = NewTarget(map, 1, {});
+			auto fx = OpcodeEffect(OpcodeNumber("DimensionDoor"), 0, kind, FX_DURATION_INSTANT_PERMANENT, 0);
+			fx->Pos = Point(760, 1000);
+			AddedBy(people.other, who, std::move(fx));
+			s.Line("{} = {}", kind, Str(who->Pos));
 			Gone(map, who);
 		}
 	});

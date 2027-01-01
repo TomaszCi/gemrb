@@ -528,8 +528,9 @@ An effect SHALL find the world as the effects before it have left it.
 
 #### Scenario: T801 The place of a target that was moved
 - **GIVEN** a spell that moves its target and then shows a picture at its place
-- **WHEN** a Blood test applies it in each of the three ways that effects are applied
-- **THEN** the picture is at the new place, as in C++
+- **WHEN** a Blood test applies it in each way that effects are applied
+- **THEN** the picture is at the new place for an effect on all in range, of a worn thing and of a list without a place
+- **AND** it is at the old place for a spell that is applied, a projectile that hits and a list with a place, as in C++
 - **AND** an effect with a place of its own keeps it
 
 #### Scenario: T802 A creature whose effects teach it a spell

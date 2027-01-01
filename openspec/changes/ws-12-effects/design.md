@@ -947,7 +947,10 @@ D1054 reads outside of a table. D1058, D1061 and D1062 have no end in C++, and D
 C++ about 500 lines, Blood about 480. First the place of the target after a move (T801).
 
 **`fx/queue.blood`, the place of the target** (unsure 28, finding 8, `u11`). C++ gives each effect of a block the place where its target is **now**, as the place is a reference to that of the actor (`EffectQueue.cpp:657`, `Scriptable.cpp:1398`). Stage 2 has seen it in a run. Blood takes the place once.
-Decision: as in C++. `add_all` looks at the start whether `at` is the place of its target. If it is, each effect gets the place that the target has then. Otherwise `at` stays fixed. The callers do not change, and they cannot pass "nowhere" instead, as an effect for the caster himself (`TARGET_SELF`) also gets the place of the target. Unsure 28 ends with it.
+Decision: as in C++, which the run of slice 4 has shown to differ by the way:
+- It follows the target where C++ hands over the position of the actor itself: `AffectAllInRange` (`EffectQueue.cpp:2331`), the effects of worn things (`Actor.cpp:2708`), and by reading also the effects at the start of a cast (`Scriptable.cpp:1398`, 1400) and line projectiles (`Projectile.cpp:1093`). `ApplyEffectQueue` without a place has none to keep, so each effect gets the place of that moment.
+- It stays at the old place where C++ has a copy: `ApplySpell` and all of `ApplyEffectQueue` with a place (`Interface.cpp:3714`), which includes the effects of a spell for its own caster (`Spell.cpp:286`), and the hit of a projectile (`Projectile.cpp:485`).
+So the caller of `add_all` says whether the place follows, as comparing places cannot tell these apart. The launch place of a projectile is read after the projectile is made, as its effects for the caster can move him (`CreateProjectile`). Unsure 28 ends with it.
 
 **`fx/movement.blood`** (T789 to T791)
 
@@ -966,7 +969,7 @@ Decision: as in C++. `add_all` looks at the start whether `at` is the place of i
 
 - D1046: the glow uses the picture of the hit for this one effect, and the table stays.
 - D1065: C++ asks for the levels 0 to 8 one after the other and does not pass over what has ended already, so the text of the school comes up to nine times, and effects of the power 9 stay, although the comment says "all". Blood asks once with the level 9, and each effect has one text.
-- D1069: an unknown kind moves the target to the corner 0.0 of the area. Nobody moves.
+- D1069: an unknown kind moves the target to the free place nearest to the corner of the area. Nobody moves.
 
 **Files for the coders.** Test: 4025 to 4084, 4519 to 4647, 4833 to 4941, 4989 to 4993, 5239 to 5248, 5305 to 5321, 5499 to 5541, 6126 to 6205, 6328 to 6343; `GSUtils.cpp` 1401 to 1438; `Actor.cpp` 2432 to 2500 and 5166 to 5184; `EffectQueue.cpp` 650 to 690; `SrcMgr.cpp`; the comments above `glows of casts`, `traps of areas in`, `exploring` and `characters that come back to an area`.
 Implementation: the same lines of `FXOpcodes.cpp`; `movement.blood` 290 to 360; `party.blood` 265 to 330 and 585 to 612; `lock.blood` 195 to 222; `door.blood` 137 and 226; `container.blood` 47; `area_queries.blood` 166, 282, 306 and 331; `attack.blood` 105 to 135; `scripted_animation.blood` 137 and 450 to 540; `actor_drawing.blood` 94; `overhead.blood` 40 to 75; `damage.blood` 555 to 600; `speech.blood` 365 to 385; `spells.blood` 165 to 185 and 485 to 520.

@@ -3,9 +3,10 @@
 #
 # SPDX-License-Identifier: GPL-2.0-or-later
 
-"""Writes the files next to this script: spells, items and effects for BG2, with few opcodes, and the effects in bodies.
+"""Writes the files next to this script: spells, items and effects for BG2, with few opcodes, and the files in bodies and places.
 
 blood/e2e/WorldVectorsEffects.h and blood/world/effect_services_tests.blood use them. Those in bodies are for ApplyEffect, in blood/e2e/WorldVectorsOpcodes.h and blood/world/opcode_bodies_tests.blood.
+Those in places are for the opcodes of movement, pictures and texts, in the same header and blood/world/opcode_places_tests.blood.
 """
 
 import struct
@@ -13,7 +14,7 @@ from pathlib import Path
 
 HERE = Path(__file__).parent
 
-CHARISMA, CONSTITUTION, FATIGUE, MARK = 6, 10, 93, 100
+CHARISMA, CONSTITUTION, FATIGUE, MARK, DIMENSION_DOOR, SPELL_HIT = 6, 10, 93, 100, 124, 141
 DAMAGE, STRENGTH, CREATE_MAGIC, REVEAL_AREA, CREATE_INVENTORY, AID = 12, 44, 111, 117, 122, 129
 # kinds of targets
 SELF, PRESET, PARTY = 1, 2, 3
@@ -54,6 +55,41 @@ def item(name, model, effects):
     head = bytearray((HERE.parent / "world" / model).read_bytes()[:0x72])
     struct.pack_into("<IHIHH", head, 0x64, len(head), 0, len(head), 0, len(effects))
     (HERE / name).write_bytes(bytes(head) + b"".join(effects))
+
+
+def table(name, columns, rows):
+    lines = [f"{row} {' '.join(str(value) for value in values)}" for row, values in rows]
+    (HERE / "places" / name).write_text("\n".join(["2DA V1.0", "*", " " + " ".join(columns), *lines]) + "\n")
+
+
+def places():
+    """Tables with the pictures of ../projectiles/pictures, lists of texts, and a spell that moves its target to the saved place, as its ability (emove) and as its own effects (emoveown)."""
+    moves = [
+        effect(MARK, 1, SELF, PERMANENT), effect(DIMENSION_DOOR, 0, SELF, PERMANENT, kind=2), effect(MARK, 2, SELF, PERMANENT), effect(DIMENSION_DOOR, 0, timing=PERMANENT, kind=2),
+        effect(MARK, 3, timing=PERMANENT), effect(SPELL_HIT, 0, timing=PERMANENT, kind=2), effect(MARK, 4, SELF, PERMANENT),
+    ]
+    spell("places/emove.spl", [(1, 0, moves)])
+    spell("places/emoveown.spl", [(1, 0, [])], moves)
+
+    # a name that is missing, a star, two animations of their own (VVC) and five files with pictures only
+    names = ["LOOP", "*", "ONCE", "LONG", "PHASES", "NOFILE", "AGAIN", "EF03TPR3"]
+    table("shtable.2da", ["RESREF"], [(i, [names[i % 8]] if i not in (32, 33, 34) else []) for i in range(40)])
+    table("cgtable.2da", ["RESREF", "SOUND", "EFFECT"], [(f"ROW{i}", [names[i % 8], i % 5, names[(i + 3) % 8]]) for i in range(20)])
+    kinds = ["CRIT", "SMALL", "MEDIUM", "LARGE"] + [f"{kind}{size}" for kind in ("FIRE", "SPARK", "ICE", "ACID", "DIS") for size in "SML"]
+    table("damage.2da", ["MAIN", "SPARKS", "GRADIENT", "BLEND"], [(kind, [names[i % 8], names[(i * 3 + 2) % 8], (47, -1, 19)[i % 3], i % 2]) for i, kind in enumerate(kinds)])
+
+    table("etable.2da", ["STRREF"], [(i, [14011 + i]) for i in range(4)])
+    for name, texts in (("esrc", [14021, 14022, 14023]), ("enotext", [])):
+        (HERE / "places" / f"{name}.src").write_bytes(struct.pack("<I", len(texts)) + b"".join(struct.pack("<II", text, 1) for text in texts))
+
+    # the palettes of two pictures as spell hits: 256 colors and one pixel
+    for name, step in (("loop1", 3), ("phases3", 5)):
+        colors = b"".join(bytes([i * step & 255, 255 - i, i, 0]) for i in range(256))
+        (HERE / "places" / f"{name}.bmp").write_bytes(
+            struct.pack("<2sIIIIiiHHIIiiII", b"BM", 54 + 1024 + 4, 0, 54 + 1024, 40, 1, 1, 1, 8, 0, 4, 0, 0, 256, 0) + colors + bytes(4)
+        )
+    # the name that the protection from a text looks for
+    (HERE / "places" / "spconfus.bam").write_bytes((HERE.parent / "projectiles" / "pictures" / "loop.bam").read_bytes())
 
 
 def main():
@@ -110,6 +146,7 @@ def main():
         "ebmagic": effect(CREATE_MAGIC, 0, resource=b"WSWORD"),
     }.items():
         (HERE / "bodies" / f"{name}.eff").write_bytes(data)
+    places()
 
 
 if __name__ == "__main__":
