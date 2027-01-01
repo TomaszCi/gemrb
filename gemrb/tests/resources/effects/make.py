@@ -8,6 +8,7 @@
 blood/e2e/WorldVectorsEffects.h and blood/world/effect_services_tests.blood use them. Those in bodies are for ApplyEffect, in blood/e2e/WorldVectorsOpcodes.h and blood/world/opcode_bodies_tests.blood.
 Those in places are for the opcodes of movement, pictures and texts, in the same header and blood/world/opcode_places_tests.blood.
 Those in spells are for the opcodes of spells, summoned monsters and familiars, in the same header and blood/world/opcode_spells_tests.blood.
+Those in lists are for static charges, lists, wishes and tables of monsters, in the same header and blood/world/opcode_effects_tests.blood.
 """
 
 import struct
@@ -180,6 +181,21 @@ def spells():
         table(f"{name}.2da", ["SPELL"], [(i, [spell]) for i, spell in enumerate(names)], "spells")
 
 
+def lists():
+    """Spells that a mark tells apart, by the level and for the caster, the one of a static charge, tables of wishes and the table of the tables of monsters."""
+    for i in (1, 2, 3):
+        spell(f"lists/emark{i}.spl", [(1, 0, [effect(MARK, i), effect(MARK, 100 + i, SELF)]), (9, 0, [effect(MARK, 10 + i)])])
+    # the enhanced editions put a B behind the first seven letters of the source
+    shock = [(1, 0, [effect(DAMAGE, 1, kind=4 << 16, levels=(4, 1), timing=PERMANENT)]), (5, 0, [effect(DAMAGE, 20, kind=4 << 16, levels=(4, 2), timing=PERMANENT)])]
+    spell("lists/estaticb.spl", shock)
+
+    # the lowest and the highest wisdom. Everybody gets a wish of the first two
+    wishes = [("EMARK1", 3, 8), ("EMARK2", 9, 14), ("EMARK3", 12, 16)]
+    for name, rows in (("ewishall", [(spell_name, 0, 25) for spell_name, _, _ in wishes]), ("ewishany", [("EMARK1", 0, 25)]), ("ewish1", wishes[1:2]), ("ewish3", wishes), ("ewishno", []), ("ewishec", [("ECAST", 0, 25)])):
+        table(f"{name}.2da", ["RESREF", "MIN", "MAX"], list(enumerate(rows)), "lists")
+    table("smtables.2da", ["TABLE"], [(i, [name]) for i, name in enumerate(("ESUMMON", "MONSUM03", "NOFILE", "ANISUM01"))], "lists")
+
+
 def main():
     # by level: others only, both with a chance and a saving throw, and the party
     spell("emix.spl", [
@@ -240,6 +256,7 @@ def main():
     (HERE / "bodies" / "wbows.itm").write_bytes(bow)
     places()
     spells()
+    lists()
 
 
 if __name__ == "__main__":

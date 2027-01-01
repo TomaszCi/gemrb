@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-// The vectors for the handlers of the opcodes (T748 to T798, T801, T802, T805 to T809, T811, T813 to T817). WorldVectors.h includes this file behind WorldVectorsEffects.h.
+// The vectors for the handlers of the opcodes (T748 to T798, T801, T802, T805 to T809, T811, T813 to T822). WorldVectors.h includes this file behind WorldVectorsEffects.h.
 //
 // The common form of a line is what OpcodeFacts writes: "draws number", the list of effects (OpcodeEffects), what is not as before the case (Changed), events.
 // Changed on one person: "stat=base/modified" for each stat of which one of the two differs, then only if they differ
@@ -15,6 +15,8 @@
 
 #ifndef WORLD_VECTORS_OPCODES_H
 #define WORLD_VECTORS_OPCODES_H
+
+#include "opcode_params.h"
 
 static std::vector<int> ArmorParts(const ArmorClass& armor)
 {
@@ -4023,10 +4025,18 @@ static std::string ConcealedBlows(Actor* who, Actor* target)
 
 // ---- stage 4, slice 2: contingencies (T809 to T812) ----
 
-// The world of CastOpcodes, without its things
-static OpcodePeople ContingencyWorld(const std::string& game)
+// Spells, wishes and the table of the tables of monsters
+static const std::string listFiles = "gemrb/tests/resources/effects/lists";
+
+// The world of CastOpcodes, without its things, and with the files of "more"
+static OpcodePeople ContingencyWorld(const std::string& game, const std::vector<std::string>& more = {})
 {
-	const OpcodePeople people = LastWorld(game, SpellFiles({ "gemrb/tests/resources/projectiles/casting", "gemrb/tests/resources/projectiles" }));
+	std::vector<std::string> folders { "gemrb/tests/resources/projectiles/casting", "gemrb/tests/resources/projectiles" };
+	folders.insert(folders.end(), more.begin(), more.end());
+	Files files = SpellFiles(folders);
+	// a thing, whose name Protection:Spell3 tells
+	if (!more.empty()) files.emplace("uwand.itm", ReadAll(RepoPath("gemrb/tests/resources/projectiles/casting/uwand.itm")));
+	const OpcodePeople people = LastWorld(game, files);
 	for (Actor* one : { people.who, people.other, people.neutral }) {
 		Emptied(one);
 		// the creature has none in IWD2
@@ -4635,6 +4645,279 @@ static void SpellsGivenBack(VectorFile& file, const std::string& game)
 	}
 }
 
+// ---- stage 4, slice 4: effects (T818 to T822) ----
+
+// Inputs 7831, 400 times, each with the seed 7831 + number: opcode 0..6 of "names" (Cure:Confusion or RemoveEffectsByResource for one that the game does not have, by its evenness), six effects in the list, each with the kind 0..8 of "listed", the first parameter 0..1, the resource 0..2 and the source 0..2 of "files", and the
+// timing 0..4 (0 and 1 are 9, 2 while worn, 3 an end after 50 ticks, 4 a delay of 3 seconds, whose cast has just come), then the first parameter of the opcode -1..1, its second one 0..5 (the icon or the button, for RemoveEffectsByResource the kind, for Cure:Confusion whether icons stay, for RemoveEffect the opcode of
+// "listed" or its own), its resource 0..2, confused in the base 0..1, a wait 0..20, a member 0..1, WaitingTime. The source of the opcode is SPWI101, so the one that ends the effects of a source ends itself too.
+// The lines of StepsAt with laterTicks: OpcodeFacts and the wait.
+static void EndingOpcodes(VectorFile& file, const std::string& game)
+{
+	const OpcodePeople people = LastWorld(game);
+	Map* map = people.who->GetCurrentArea();
+	const std::vector<const char*> names { "Icon:Remove", "Cure:Confusion", "RemoveImmunity", "RenableButton", "RemoveEffectsByResource", "RemoveEffect", "Cure:CasterHold" };
+	const std::vector<std::pair<const char*, int>> listed {
+		{ "Icon:Display", int(PI::CONFUSED) }, { "Icon:Display", int(PI::RIGID) }, { "Icon:Display", 5 }, { "State:Confused", 0 }, { "PauseTarget", 0 }, { "DisableButton", 2 }, { "DisableButton", 5 }, { "Protection:Spell", 0 }, { "AcidResistanceModifier", 0 },
+	};
+	const std::vector<const char*> files { "", "SPWI101", "SPWI102" };
+	const int numbers[] = { int(PI::CONFUSED), int(PI::RIGID), 5, 2, 0, 1 };
+	Section s(file, "opcodes that end effects in " + game);
+	Inputs in { 7831 };
+	for (int n = 0; n < 400; ++n) {
+		int which = in.pick(0, 6);
+		struct Entry {
+			int kind, first, resource, source, timing;
+		};
+		std::vector<Entry> entries;
+		for (int i = 0; i < 6; ++i) {
+			Entry one;
+			one.kind = in.pick(0, 8);
+			one.first = in.pick(0, 1);
+			one.resource = in.pick(0, 2);
+			one.source = in.pick(0, 2);
+			one.timing = in.pick(0, 4);
+			entries.push_back(one);
+		}
+		const int first = in.pick(-1, 1);
+		const int second = in.pick(0, 5);
+		const int resource = in.pick(0, 2);
+		const bool isConfused = in.pick(0, 1) != 0;
+		const int wait = in.pick(0, 20);
+		const bool joins = in.pick(0, 1) != 0;
+		const WaitingTime time(in);
+		if (OpcodeNumber(names[which]) < 0) which = which % 2 ? 1 : 4;
+		const int opcode = OpcodeNumber(names[which]);
+		Actor* who = NewTarget(map, 7831 + n, { { IE_STATE_ID, isConfused ? STATE_CONFUSED : 0 } }, joins);
+		const SavedPerson before(who);
+		for (const Entry& one : entries) {
+			const int timing = std::vector<int> { FX_DURATION_INSTANT_PERMANENT_AFTER_BONUSES, FX_DURATION_INSTANT_PERMANENT_AFTER_BONUSES, FX_DURATION_INSTANT_WHILE_EQUIPPED, FX_DURATION_ABSOLUTE, FX_DURATION_DELAY_LIMITED }[one.timing];
+			auto fx = OpcodeEffect(OpcodeNumber(listed[one.kind].first), one.first, listed[one.kind].second, timing, one.timing == 3 ? EFFECT_TIME + 50 : one.timing == 4 ? 3 : 0);
+			fx->Resource = ResRef(files[one.resource]);
+			fx->SourceRef = ResRef(files[one.source]);
+			if (one.timing == 4) AddedBy(people.other, who, std::move(fx));
+			else
+				who->fxqueue.AddEffect(std::move(fx));
+		}
+		who->SetWait(wait);
+		Events();
+		const int another = second < 5 ? OpcodeNumber(listed[second + 3].first) : opcode;
+		auto fx = OpcodeEffect(opcode, first, which == 5 ? another : which == 4 ? second % 4 : which == 1 ? second % 2 : numbers[second], time.timing, time.duration);
+		fx->Resource = ResRef(files[resource]);
+		fx->SourceRef = ResRef("SPWI101");
+		const std::string result = AddedBy(people.other, who, std::move(fx));
+		StepsAt(s, n, result, who, laterTicks, [&] { return fmt::format("{}; wait {}", OpcodeFacts(before), who->GetWait()); });
+		Gone(map, who);
+	}
+}
+
+// Inputs 7832, 160 times, each with the seed 7832 + number: a curse 0..2 (0 is), file 0..3 of "effects" (the last one is missing), for a curse a table of IDS 0..2 (general, race, class), whether it fits 0..3 (0 does not, 1 fits, else any) and WaitingTime (for EBAID 9 instead of 1 and 3 instead of 4, D1055). For a repetition the kind 0..5,
+// its first parameter 0..4, its third and fourth one 0..3, an icon 0..2 (0 has 20) and the timing 0..3 (0 and 1 are 0, 2 is 9, 3 a delay) with 1..60 seconds, 1..6 for a delay. Another repetition with EBDAM each second 0..3 (1 in front, 2 behind) for 1..60 seconds, 0..3 (0 haste, 1 slowness in the list), caster 0..2 (the member, an enemy, nobody),
+// the ticks of a step 0..5 (1, 7, 15, 30, 45, 90). 900 of 1000 hit points.
+// "number added results OpcodeFacts", then "number time ..." for 40 refreshes at multiples of the step, with a clean up behind each.
+static void RepeatingOpcodes(VectorFile& file, const std::string& game)
+{
+	const OpcodePeople people = LastWorld(game, BodyFiles());
+	Map* map = people.who->GetCurrentArea();
+	Scriptable* const casters[] = { people.who, people.other, nullptr };
+	const std::vector<const char*> effects { "EBSTR", "EBAID", "EBDAM", "NOFILE" };
+	Section s(file, "effects that repeat and curse in " + game);
+	Inputs in { 7832 };
+	for (int n = 0; n < 160; ++n) {
+		const bool isCurse = in.pick(0, 2) == 0;
+		const int effect = in.pick(0, 3);
+		const int table = in.pick(3, 5);
+		const int fits = in.pick(0, 3);
+		WaitingTime time(in);
+		if (effect == 1) time.Ends();
+		const int kind = in.pick(0, 5);
+		const int first = in.pick(0, 4);
+		const int third = in.pick(0, 3);
+		const int frequency = in.pick(0, 3);
+		const int icon = in.pick(0, 2) ? 0 : 20;
+		const int lasting = in.pick(0, 3);
+		const int seconds = in.pick(1, 60);
+		const int another = in.pick(0, 3);
+		const int otherSeconds = in.pick(1, 60);
+		const int speed = in.pick(0, 3);
+		Scriptable* caster = casters[in.pick(0, 2)];
+		const int step = std::vector<int> { 1, 7, 15, 30, 45, 90 }[in.pick(0, 5)];
+		if (!isCurse) {
+			time.timing = lasting < 2 ? FX_DURATION_INSTANT_LIMITED : lasting == 2 ? FX_DURATION_INSTANT_PERMANENT_AFTER_BONUSES : FX_DURATION_DELAY_LIMITED;
+			time.duration = lasting < 2 ? seconds : lasting == 2 ? 0 : 1 + seconds % 6;
+		}
+		Actor* who = NewTarget(map, 7832 + n, { { IE_MAXHITPOINTS, 1000 }, { IE_HITPOINTS, 900 }, { IE_GENERAL, 1 }, { IE_RACE, 1 }, { IE_LEVEL, 2 }, { IE_EA, EA_ENEMY } });
+		const SavedPerson before(who);
+		if (speed < 2) InList(who, OpcodeNumber(speed ? "State:Slowed" : "State:Hasted"), 0, 0);
+		const auto addOther = [&] {
+			auto other = OpcodeEffect(OpcodeNumber("ApplyEffectRepeat"), 0, 0, FX_DURATION_INSTANT_LIMITED, otherSeconds);
+			other->Resource = ResRef("EBDAM");
+			return AddedBy(caster, who, std::move(other));
+		};
+		auto fx = isCurse ? OpcodeEffect(OpcodeNumber("ApplyEffectCurse"), fits == 0 ? 99 : fits == 1 ? (table == 5 ? 2 : 1) : 0, table, time.timing, time.duration)
+				  : OpcodeEffect(OpcodeNumber("ApplyEffectRepeat"), first, kind, time.timing, time.duration);
+		fx->Resource = ResRef(effects[effect]);
+		fx->Power = 2;
+		if (!isCurse) {
+			fx->Parameter3 = third;
+			fx->Parameter4 = frequency;
+			fx->IsVariable = icon;
+		}
+		std::string results;
+		if (another == 1) results = addOther() + ",";
+		results += AddedBy(caster, who, std::move(fx));
+		if (another == 2) results += "," + addOther();
+		s.Line("{} added {} {}", n, results, OpcodeFacts(before));
+		for (int k = 1; k < 41; ++k) {
+			const int now = (EFFECT_TIME / step + k) * step;
+			core->GetGame()->GameTime = now;
+			who->RefreshEffects();
+			s.Line("{} {} {}", n, now, OpcodeFacts(before));
+			who->fxqueue.Cleanup();
+		}
+		Gone(map, who);
+	}
+}
+
+// Inputs 7833, 300 times, each with the seed 7833 + number: charges 0..3, level 0..10, delay 0..2 (0, 1 and 3 times 10 ticks, where 0 is the default one), spell 0..3 of "spells" (none, two that are there, one without a file), source 0..2 of "sources", power 0..12, 1..3 dice with 1..6 sides, the target is a friend, an enemy or neutral 0..2, its state
+// 0..9 (0 dead, 1 petrified, 2 frozen), who is near 1..7 (a bit each for the member, the enemy and the neutral one, as C++ reads beside the list without anybody, D1084), the target without an area 0..9 (0 is), owner 0..3 (the enemy, himself, a door, the member), WaitingTime. All have 900 of 1000 hit points. The saving throw is 0 (D1092).
+// The lines of StepsAt with "ticks": OpcodeFacts, and for the member, the enemy and the neutral one "; hit points, IE_EXTSTATE_ID, list". That bit goes after each line.
+static void StaticCharges(VectorFile& file, const std::string& game)
+{
+	const OpcodePeople people = ContingencyWorld(game, { listFiles });
+	Map* map = people.who->GetCurrentArea();
+	Scriptable* door = map->TMap->GetDoor(size_t(0));
+	const std::vector<int> ticks { 0, 7, 10, 20, 30, 60, 61, 90, 900, 901, 1800, 2700, 2701 };
+	const std::vector<const char*> spells { "", "EMARK1", "SPWI301", "NOFILE" };
+	const std::vector<const char*> sources { "ESTATIC", "ESTATICX", "SPWI302" };
+	const std::vector<std::pair<Actor*, Point>> spots { { people.who, Point(600, 900) }, { people.other, Point(640, 900) }, { people.neutral, Point(600, 940) } };
+	Section s(file, "static charges in " + game);
+	Inputs in { 7833 };
+	for (int n = 0; n < 300; ++n) {
+		const int charges = in.pick(0, 3);
+		const int level = in.pick(0, 10);
+		const int delay = std::vector<int> { 0, 1, 3 }[in.pick(0, 2)];
+		const char* spell = spells[in.pick(0, 3)];
+		const char* source = sources[in.pick(0, 2)];
+		const int power = in.pick(0, 12);
+		const int thrown = in.pick(1, 3);
+		const int sides = in.pick(1, 6);
+		const int side = std::vector<int> { EA_PC, EA_ENEMY, EA_NEUTRAL }[in.pick(0, 2)];
+		const int state = in.pick(0, 9);
+		const int near = in.pick(1, 7);
+		const bool isAway = in.pick(0, 9) == 0;
+		const int by = in.pick(0, 3);
+		const WaitingTime time(in);
+		BeforeCast(people, people.other, false);
+		for (size_t i = 0; i < spots.size(); ++i) {
+			Actor* one = spots[i].first;
+			one->SetPosition(near & (1 << i) ? spots[i].second : Point(100, 200), false);
+			Put(one, { { IE_MAXHITPOINTS, 1000 }, { IE_HITPOINTS, 900 }, { IE_EXTSTATE_ID, 0 } });
+		}
+		Actor* who = NewTarget(map, 7833 + n, { { IE_MAXHITPOINTS, 1000 }, { IE_HITPOINTS, 900 }, { IE_VISUALRANGE, 30 }, { IE_EA, side }, { IE_STATE_ID, state == 0 ? STATE_DEAD : state == 1 ? STATE_PETRIFIED : state == 2 ? STATE_FROZEN : 0 } });
+		if (isAway) map->RemoveActor(who);
+		const SavedPerson before(who);
+		auto fx = OpcodeEffect(OpcodeNumber("StaticCharge"), charges, level, time.timing, time.duration);
+		fx->IsVariable = delay;
+		fx->Resource = ResRef(spell);
+		fx->SourceRef = ResRef(source);
+		fx->Power = power;
+		fx->DiceThrown = thrown;
+		fx->DiceSides = sides;
+		const std::string result = AddedBy(std::vector<Scriptable*> { people.other, who, door, people.who }[by], who, std::move(fx));
+		StepsAt(s, n, result, who, ticks, [&] {
+			std::string text = OpcodeFacts(before);
+			for (const auto& spot : spots) {
+				Actor* one = spot.first;
+				text += fmt::format("; {} {} {}", StatOf(one, IE_HITPOINTS), StatOf(one, IE_EXTSTATE_ID), OpcodeEffects(one->fxqueue));
+				Put(one, { { IE_EXTSTATE_ID, 0 } });
+			}
+			return text;
+		});
+		if (isAway) Events();
+		else
+			Gone(map, who);
+	}
+}
+
+// Inputs 7834, 400 times, each with the seed 7834 + number: opcode 0..3 of "names" (the first one for one that the game does not have), owner 0..3 (the enemy, himself, a door, the member), IDS 0..6 of "kinds" with the value 0..4, the target is undead 0..1, a list or a protection names 0..4 of "spells" and comes from 0..4 of them, the list goes to the owner and so to a place
+// 0..1 (not for a door), power 0..12, table of wishes 0..4 of "wishes" (the first one stands for WISHCODE, and of each table all rows fit, D1081), its stat 0..1 (wisdom, intelligence), for the monsters a table 0..2 of "tables" or none 0..1, its number 0..5, their level 0..3 of "levels", a target 0..3 (0 has none), nobody as the owner 0..3 (0 is),
+// the place 0..1, WaitingTime.
+// The lines of StepsAt with laterTicks: OpcodeFacts, "; hit points, list" of the enemy and of the member, the name in the token RESOURCE, the projectiles, which go after each line, the newcomers and the animations of the area. The owner of a list is refreshed too, and so are the newcomers.
+static void LastLists(VectorFile& file, const std::string& game)
+{
+	const OpcodePeople people = ContingencyWorld(game, { listFiles });
+	launchesAtPoint = true;
+	Map* map = people.who->GetCurrentArea();
+	Scriptable* door = map->TMap->GetDoor(size_t(0));
+	const std::vector<const char*> names { "ApplyEffectsList", "Protection:Spell3", "GenerateWish", "IWDEEMonsterSummoning" };
+	const int kinds[] = { 0, 1, 2, 5, 6, 43, 44 };
+	const std::vector<const char*> spells { "SPWI301", "EMARK1", "UWAND", "SPWI301X", "NOFILE" };
+	const std::vector<const char*> wishes { "", "EWISHALL", "EWISHALL", "EWISHANY", "NOFILE" };
+	const std::vector<const char*> tables { "ESUMMON", "MONSUM03", "NOFILE" };
+	const int levels[] = { 0, 10, 500, 3000 };
+	Section s(file, "lists, wishes and summons of the last opcodes in " + game);
+	Inputs in { 7834 };
+	for (int n = 0; n < 400; ++n) {
+		int which = in.pick(0, 3);
+		const int by = in.pick(0, 3);
+		const int kind = kinds[in.pick(0, 6)];
+		const int value = in.pick(0, 4);
+		const bool isUndead = in.pick(0, 1) != 0;
+		const char* spell = spells[in.pick(0, 4)];
+		const char* source = spells[in.pick(0, 4)];
+		const bool isHome = in.pick(0, 1) != 0;
+		const int power = in.pick(0, 12);
+		const char* wish = wishes[in.pick(0, 4)];
+		const int stat = in.pick(0, 1) ? IE_INT : 0;
+		const char* table = tables[in.pick(0, 2)];
+		const bool hasTable = in.pick(0, 1) != 0;
+		const int number = in.pick(0, 5);
+		const int level = levels[in.pick(0, 3)];
+		const bool hasTarget = in.pick(0, 3) != 0;
+		const bool hasOwner = in.pick(0, 3) != 0;
+		const Point place = in.pick(0, 1) ? Point(650, 950) : Point(500, 800);
+		const WaitingTime time(in);
+		if (OpcodeNumber(names[which]) < 0) which = 0;
+		BeforeCast(people, people.other, false);
+		Actor* who = NewTarget(map, 7834 + n, { { IE_GENERAL, isUndead ? 4 : 1 }, { IE_WIS, 10 }, { IE_INT, 12 } });
+		Scriptable* owner = which == 3 && !hasOwner ? nullptr : std::vector<Scriptable*> { people.other, who, door, people.who }[by];
+		(door->*Get(TriggersOf())).clear();
+		const SavedPerson before(who);
+		auto fx = OpcodeEffect(OpcodeNumber(names[which]), which < 2 ? value : which == 3 ? level : 0, which < 2 ? kind : which == 2 ? stat : number, time.timing, time.duration);
+		fx->Power = power;
+		if (which < 2) fx->Resource = ResRef(spell);
+		if (which == 1) fx->SourceRef = ResRef(source);
+		if (which == 2) fx->Resource = ResRef(wish);
+		if (which == 3 && hasTable) fx->Resource = ResRef(table);
+		const bool isPlace = which == 0 && isHome && by != 2;
+		if (isPlace) fx->Target = FX_TARGET_SELF;
+		auto& tokens = core->GetTokenDictionary();
+		tokens["RESOURCE"] = u"-";
+		const size_t count = map->GetAllActors().size();
+		EffectQueue queue;
+		queue.SetOwner(owner);
+		const std::string result = ResultName(queue.AddEffect(std::move(fx), owner, which == 3 && !hasTarget ? nullptr : who, place));
+		const auto facts = [&] {
+			const std::string text = fmt::format("{}; {} {}; {} {}; {}{}{}; {}", OpcodeFacts(before), StatOf(people.other, IE_HITPOINTS), OpcodeEffects(people.other->fxqueue), StatOf(people.who, IE_HITPOINTS), OpcodeEffects(people.who->fxqueue),
+							     Utf8(tokens["RESOURCE"]), FlyingText(map), NewcomersText(map, count), CellsText(map));
+			(map->*Get(ProjectilesOf())).clear();
+			return text;
+		};
+		s.Line("{} added {} {}", n, result, facts());
+		for (const int ticks : laterTicks) {
+			core->GetGame()->GameTime = EFFECT_TIME + ticks;
+			const auto actors = map->GetAllActors();
+			who->RefreshEffects();
+			if (isPlace && owner != who) static_cast<Actor*>(owner)->RefreshEffects();
+			for (size_t i = count; i < actors.size(); ++i) actors[i]->RefreshEffects();
+			s.Line("{} {} {}", n, ticks, facts());
+		}
+		while (map->GetAllActors().size() > count) map->RemoveActor(map->GetAllActors().back());
+		(map->*Get(CellsOf())).clear();
+		Gone(map, who);
+	}
+}
+
 static void OpcodeVectors(VectorFile& file)
 {
 	for (const char* game : { "bg2", "iwd2" }) Guarded(file, fmt::format("opcodes: delayed stuns in {}", game), [&] { DelayedStuns(file, game); });
@@ -4737,6 +5020,12 @@ static void OpcodeVectors(VectorFile& file)
 		{ "lost things", { "bg2", "bg2ee" }, LostThings },
 		{ "raised and swapped", { "bg2", "bg2ee" }, RaisedAndSwapped },
 		{ "spells given back", { "bg2", "how" }, SpellsGivenBack },
+	});
+	run({
+		{ "ending effects", { "bg2", "bg2ee", "how" }, EndingOpcodes },
+		{ "repeats and curses", { "bg2", "bg2ee" }, RepeatingOpcodes },
+		{ "static charges", { "how", "iwd2", "bg2ee" }, StaticCharges },
+		{ "last lists", { "bg2", "bg2ee", "iwd2" }, LastLists },
 	});
 }
 
@@ -6162,6 +6451,99 @@ static void KnownOpcodes(VectorFile& file)
 				AddedBy(people.other, who, OpcodeEffect(OpcodeNumber("SwapHP"), 0, 0, FX_DURATION_INSTANT_PERMANENT, 0));
 				s.Line("{} {} = {} {}", his, points, StatOf(people.other, IE_HITPOINTS), StatOf(who, IE_HITPOINTS));
 				Gone(map, who);
+			}
+		}
+	});
+	// A poison of each kind 1 to 5 with the amount 1, 2 and 5 and the frequency 0 and 2 for 120 seconds, slowed 0 to 2 times as soon as it is there. In BG2 EE the amount of the kind 4 is the third parameter, and the first one is 9 there. "kind amount frequency times = parameters 1 to 4, end; damage", which is that of 200 rounds in steps of a second,
+	// where he gets his 500 hit points back after each step. In IWD2 a wound of the kinds 0 to 2 with the amounts 0, 1 and 5, whose handler does not run, so without the damage
+	for (const std::string game : { "how", "bg2ee", "iwd2" }) {
+		const std::string slowed = "slow poison in " + game + " (D1086)";
+		Guarded(file, "opcodes: " + slowed, [&] {
+			const OpcodePeople people = LastWorld(game);
+			Map* map = people.who->GetCurrentArea();
+			Section s(file, slowed, Section::ALL);
+			const bool isWound = game == "iwd2";
+			const int opcode = OpcodeNumber(isWound ? "BleedingWounds" : "State:Poisoned");
+			const ieDword end = EFFECT_TIME + 120 * core->Time.defaultTicksPerSec;
+			for (const int kind : isWound ? std::vector<int> { 0, 1, 2 } : std::vector<int> { RPD_PERCENT, RPD_POINTS, RPD_SECONDS, RPD_ROUNDS, RPD_TURNS }) {
+				for (const int amount : isWound ? std::vector<int> { 0, 1, 5 } : std::vector<int> { 1, 2, 5 }) {
+					for (const int frequency : isWound ? std::vector<int> { 0 } : std::vector<int> { 0, 2 }) {
+						for (int times = 0; times < 3; ++times) {
+							Actor* who = NewTarget(map, 1, { { IE_MAXHITPOINTS, 500 }, { IE_HITPOINTS, 500 } });
+							const bool isThird = game == "bg2ee" && kind == RPD_ROUNDS;
+							auto fx = OpcodeEffect(opcode, isThird ? 9 : amount, kind, FX_DURATION_ABSOLUTE, end);
+							if (isThird) fx->Parameter3 = amount;
+							fx->Parameter4 = frequency;
+							if (isWound) who->fxqueue.AddEffect(std::move(fx));
+							else
+								AddedBy(people.who, who, std::move(fx));
+							for (int i = 0; i < times; ++i) AddedBy(people.other, who, OpcodeEffect(OpcodeNumber("SlowPoison"), 0, isWound, FX_DURATION_INSTANT_PERMANENT, 0));
+							auto iter = who->fxqueue.GetFirstEffect();
+							const Effect* one = who->fxqueue.GetNextEffect(iter);
+							const std::string entry = fmt::format("{} {} {} {} {}", one->Parameter1, one->Parameter2, one->Parameter3, one->Parameter4, one->Duration);
+							int damage = 0;
+							for (int k = 1; !isWound && k <= 1200; ++k) {
+								core->GetGame()->GameTime = (EFFECT_TIME / 15 + k) * 15;
+								who->RefreshEffects();
+								who->fxqueue.Cleanup();
+								damage += 500 - int(who->BaseStats[IE_HITPOINTS]);
+								Put(who, { { IE_HITPOINTS, 500 } });
+							}
+							s.Line("{} {} {} {} = {}{}", kind, amount, frequency, times, entry, isWound ? "" : fmt::format("; {}", damage));
+							Gone(map, who);
+						}
+					}
+				}
+			}
+		});
+	}
+	// Tables of one and of three rows, and the wisdom 3 to 18, each with the seeds 7835 to 7838: "table wisdom seed = draws; list", which has the mark of the spell
+	const std::string wishes = "the row of a wish (D1081)";
+	Guarded(file, "opcodes: " + wishes, [&] {
+		const OpcodePeople people = ContingencyWorld("bg2", { listFiles });
+		Map* map = people.who->GetCurrentArea();
+		Section s(file, wishes, Section::ALL);
+		for (const char* table : { "EWISH1", "EWISH3" }) {
+			for (int wisdom = 3; wisdom < 19; ++wisdom) {
+				for (int seed = 7835; seed < 7839; ++seed) {
+					Actor* who = NewTarget(map, seed, { { IE_WIS, wisdom } });
+					auto fx = OpcodeEffect(OpcodeNumber("GenerateWish"), 0, 0, FX_DURATION_INSTANT_PERMANENT, 0);
+					fx->Resource = ResRef(table);
+					AddedBy(people.other, who, std::move(fx));
+					const int draws = Draws();
+					s.Line("{} {} {} = {}; {}", table, wisdom, seed, draws, OpcodeEffects(who->fxqueue));
+					Gone(map, who);
+				}
+			}
+		}
+	});
+	// A static charge of 2d6 with the saving throws 0, 1, 4 and the bits for no images and for no difficulty, in the list of a friend and of an enemy, whose only neighbour is his enemy with 900 hit points and 0 or 2 images, with the seeds 7836 to 7841: "bits side images seed = draws; hit points and images of the neighbour", events
+	const std::string charged = "the saving throw of a static charge (D1092)";
+	Guarded(file, "opcodes: " + charged, [&] {
+		const OpcodePeople people = ContingencyWorld("how", { listFiles });
+		Map* map = people.who->GetCurrentArea();
+		people.neutral->SetPosition(Point(100, 200), false);
+		Section s(file, charged, Section::ALL);
+		for (const ieDword bits : { ieDword(0), ieDword(1), ieDword(4), ieDword(SF_BYPASS_MIRROR_IMAGE), ieDword(SF_IGNORE_DIFFICULTY) }) {
+			for (const int side : { EA_PC, EA_ENEMY }) {
+				Actor* victim = side == EA_PC ? people.other : people.who;
+				people.who->SetPosition(side == EA_PC ? Point(100, 200) : Point(600, 900), false);
+				people.other->SetPosition(side == EA_PC ? Point(640, 900) : Point(100, 200), false);
+				for (const int images : { 0, 2 }) {
+					for (int seed = 7836; seed < 7842; ++seed) {
+						Actor* who = NewTarget(map, seed, { { IE_EA, side }, { IE_VISUALRANGE, 30 } });
+						Put(victim, { { IE_MAXHITPOINTS, 1000 }, { IE_HITPOINTS, 900 }, { IE_MIRRORIMAGES, images } });
+						auto fx = OpcodeEffect(OpcodeNumber("StaticCharge"), 2, 0, FX_DURATION_INSTANT_PERMANENT_AFTER_BONUSES, 0);
+						fx->DiceThrown = 2;
+						fx->DiceSides = 6;
+						fx->SavingThrowType = bits;
+						who->fxqueue.AddEffect(std::move(fx));
+						who->RefreshEffects();
+						const int draws = Draws();
+						s.Line("{:x} {} {} {} = {}; {} {}{}", bits, side, images, seed, draws, StatOf(victim, IE_HITPOINTS), StatOf(victim, IE_MIRRORIMAGES), Events());
+						Gone(map, who);
+					}
+				}
 			}
 		}
 	});

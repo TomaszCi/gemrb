@@ -1318,7 +1318,7 @@ An image that copies itself, D1087 and the missing owner end C++: `BLOOD_ONLY`, 
 
 C++ about 420 lines, Blood about 380.
 
-**`fx/cures.blood`** (T818): `end_icon(u)` (6960) and RemoveImmunity (7332), RenableButton (7587), RemoveEffectsByResource (8206) are one call of a function of `EffectList` each. `cure_confusion(u)` (6969), `release_caster(u)` (7393: ends the hold and the wait), `remove_effect(u)` (8547: by resource, by the first parameter only for 0x151 and not -1, or all).
+**`fx/cures.blood`** (T818): `end_icon(mut world, fx, target)` (6960) and `end_spell_immunity` (RemoveImmunity, 7332), `enable_button` (RenableButton, 7587), `end_source` (RemoveEffectsByResource, 8206) are one call of a function of `EffectList` each. `cure_confusion(mut world, fx, target)` (6969), `release_caster(mut world, target)` (7393: ends the hold and the wait), `remove_effect(mut world, fx, target)` (8547: by resource, or only for 0x151 and not -1 those whose second parameter is the first one of this effect, or all).
 
 **`fx/basics.blood`** (T819, T822)
 
@@ -1326,9 +1326,9 @@ C++ about 420 lines, Blood about 380.
 - `repeat(mut world, mut fx, target)` (7421): only the first one in the list, see open point 105. The kinds 0 to 4 with `adjusted_time`. `apply_queue` for each time, with a new copy.
 - `apply_list(mut world, fx, owner, target)` (8282): first `is_targeted`. With the target "self" at the place, in the area of the target.
 
-**`fx/harm.blood`** (T820, T821): `slow_poison(u)` (8355, D1086), `static_charge(mut world, mut fx, owner, target)` (8467).
+**`fx/harm.blood`** (T820, T821): `slow_poison(mut world, fx, target)` (8355, D1086), `static_charge(mut world, mut fx, owner, target)` (8467).
 
-**`fx/spells.blood`** (T822): `wish(mut world, fx, owner, target)` (7975). **`fx/protections.blood`**: `protects_from_spell3(mut world, mut fx, owner, target)` (8225: `is_targeted`, then the opcode becomes `Protection:Spell2`, and its own spell gives a text and `Aborted`). **`fx/summons.blood`**: `summon_table(u, owner)` (8440).
+**`fx/spells.blood`** (T822): `wish(mut world, mut fx, owner, target)` (7975). It writes the wisdom for the stat 0, and `wishcode` for no name, into the effect, where the vectors show the stat in an effect that has waited. **`fx/protections.blood`**: `protects_from_spell3(mut world, mut fx, owner, target)` (8225: `is_targeted`, then the opcode becomes `Protection:Spell2`, and its own spell gives a text and `Aborted`). **`fx/summons.blood`**: `summon_table(mut world, fx, owner, target: Option<ActorId>)` (8440: it also works for nobody, at the place of the effect).
 
 **`gemrb.world`**: `World.random_enemy_seen(mut world, id) -> Option<ActorId>` in `modal.blood` (`Map.cpp:3471`, D1084).
 
@@ -1337,9 +1337,10 @@ C++ about 420 lines, Blood about 380.
 - D1086, decided by the user: poison gets weaker and does not get longer. The changes, with the numbers of `RPD_*`:
   "each second" (2) and "one point every n rounds" (3) multiply the parameter 4, the frequency, by 8, where 0 counts as 1. So it hurts 8 times less often with the same amount, and its end stays. "Each round" (4) becomes "each turn" (5) as in C++. In the enhanced editions the amount of 4 is in the parameter 3, which goes into the parameter 1, where 5 reads it.
   "Each turn" and a percentage stay as they are (open point 122). C++ makes 3 stronger: one point every n rounds becomes n points each round.
+  A wound (`BleedingWounds`, only in IWD2) never reads the parameter 4 (`IWDOpcodes.cpp:2383`). Its kind 2, one point every n seconds, has the seconds in the parameter 1, which is multiplied by 8. The kinds 0 and 1 stay, as in C++ (open point 134).
 - D1081: from a random row down, and after the first one on from the last, each row once. If none fits, nothing is cast. C++ casts the row at which it stops, without a test. With one row C++ asks for the row -1.
 - D1084: without a neighbour there is nobody. The draw stays one for the whole list, also if it meets a friend (open point 114).
-- D1092: the saving throw goes into the field for it, `save_type` of the `Blow`, and not into the critical bonus. So the saving throw works, and no blow is critical.
+- D1092: the kind of the saving throw goes into `save_flags` of the `Blow`, and not into the critical bonus. C++ sets this bonus to 0 outside of PST (`Actor.cpp:4337`), so there the value is only lost, and no blow is critical. There is no new roll: only the bits 0x1000000 (past mirror images) and 0x2000000 (without the difficulty) change something.
 - D1083: without `smtables` and without a name nothing comes.
 
 **Files for the coders.** Test: 6960 to 6985, 7332 to 7336, 7393 to 7400, 7413 to 7472, 7587 to 7593, 7625 to 7654, 7975 to 8008, 8206 to 8210, 8225 to 8296, 8355 to 8396, 8440 to 8525, 8547 to 8557; `Map.cpp` 3465 to 3500; `opcode_params.h` 14 to 27; `EffectQueue.cpp` 1230 to 1300 (`CheckIWDTargeting`); `opcode_harm_tests.blood` 245 to 320; `opcode_bodies_tests.blood` 700 to 800; `opcode_spells_tests.blood` 325 to 385.
@@ -1355,11 +1356,13 @@ Implementation: the same lines; `fx/basics.blood`; `fx/cures.blood`, its first 6
 | `effects that repeat and curse in {bg2,bg2ee}` | 7832 | files with a change of a stat, a state and damage, IDS that fit and not, the kinds 0 to 5 with the parameters 1, 3 and 4, a second one that ends earlier or later, hasted and slow, 40 refreshes at ticks of each kind | T819 |
 | `static charges in {how,iwd2,bg2ee}` | 7833 | charges 0 to 3, the delay of the file and the default one, a spell or none, one enemy as the only neighbour or nobody of the same side, the target dead, frozen or neutral; without a saving throw (D1092): list, texts, damage | T821 |
 | `lists, wishes and summons of the last opcodes in {bg2,bg2ee,iwd2}` | 7834 | ApplyEffectsList for a target and for a place with IDS; Protection:Spell3 with a name that is the source or not, of a spell, a thing and one letter shorter; a wish whose table fits in each row; monsters with a table and by number | T822 |
-| known: `slow poison (D1086)` | none | the kinds 1 to 5 with the amounts 1 to 5, in BG2 and BG2 EE, once and twice, and a wound: damage in 200 rounds, and the end | T820 |
+| known: `slow poison in {how,bg2ee,iwd2} (D1086)` | none | the kinds 1 to 5 with the amounts 1, 2 and 5 and two frequencies, not slowed, once and twice: the parameters, the end, and the damage in 200 rounds; in IWD2 a wound of the kinds 0 to 2. BG2 has no SlowPoison | T820 |
 | known: `the row of a wish (D1081)` | 7835 | tables of one and three rows of which one, two or none fits, wisdom 3 to 18: spell and draws | T822 |
-| known: `the saving throw of a static charge (D1092)` | 7836 | the kinds of saving throw 0, 1 and 4: damage and texts | T821 |
+| known: `the saving throw of a static charge (D1092)` | 7836 | the kinds of saving throw 0, 1 and 4 and the two bits, with and without mirror images, a friend and an enemy with a charge: draws, damage and texts | T821 |
 
-D1083, D1084 and D1175 end C++ or never come back: `BLOOD_ONLY`, in T819, T821 and T822.
+D1083, D1084, D1175 and D1176 end C++ or never come back: Blood only, in T819, T821 and T822.
+
+BG2 has no SlowPoison, StaticCharge, RemoveEffect, Protection:Spell3 and IWDEEMonsterSummoning; in the sections for BG2 another opcode takes their turn. The files are in `gemrb/tests/resources/effects/lists`: `EMARK1` to `EMARK3`, `ESTATICB`, the tables of wishes `EWISH*` and `smtables`. T822 also has the wish and the list for D1175.
 
 #### Slice 5: area
 

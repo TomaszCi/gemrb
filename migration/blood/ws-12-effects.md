@@ -235,6 +235,7 @@ Numbers in brackets are lines of `gemrb/plugins/FXOpcodes/FXOpcodes.cpp`. They w
 | 131 | A contingency that answers a hit is used up also if all its spells fail for their range (6683 to 6710) | the spells are lost without a cast | keep, compare with the original game |
 | 132 | An image of the kind Mislead whose source has no class script gets the name `Nonem`, as `GetScript` gives "None" for it (6858). No such script exists, so it has none (seen in the vectors) | not meant, but nobody can see it | keep |
 | 133 | The armor class of an image is 0 and its bonuses, as only the importer of creatures sets the natural one (`Actor.cpp:10707`, `CREImporter.cpp:941`; seen in the vectors). So in BG2 an image is hard to hit, and in IWD2 easy | the image should have that of its source. Mirror images and the older copies of Blood have it too | keep |
+| 134 | SlowPoison also slows a wound of IWD2 (8361, `IWDOpcodes.cpp:2383`) | the decision of the user (D1086) spoke of poison, and it is used for wounds in the same sense: one point every n seconds gets 8 times as many seconds, and its end stays. The kinds 0 and 1 stay as in C++ | keep |
 
 ## A handler that gives its effect a new timing
 

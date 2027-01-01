@@ -667,7 +667,7 @@ Effects SHALL find, end and change other effects as in C++, and an effect that a
 - **GIVEN** a charge with and without a spell, with a neighbour and without
 - **WHEN** a Blood test lets it strike until it is used up
 - **THEN** the times, texts and damage are those of C++
-- **AND** nobody in the area ends nothing (D1084), a saving throw counts (D1092), and a victim that strikes back does not start the charge again (D1175)
+- **AND** nobody in the area ends nothing (D1084), the flags of its saving throw reach the blow (D1092), and a victim that strikes back does not start the charge again (D1175)
 
 #### Scenario: T822 Spells and creatures from lists
 - **GIVEN** lists of effects, wishes, a protection from a spell with its text, and tables of monsters

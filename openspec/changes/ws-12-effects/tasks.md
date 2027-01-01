@@ -61,7 +61,7 @@ Stages 1 to 4 are split. The planner of each later stage adds its slices to `des
 - [x] 2.4.4 Stage 4, slice 2 contingencies, implementation: `is_working` and `hold_entry`, `fx/contingencies.blood`, who is nearest. At the end `blood check`, then `blood lint`
 - [x] 2.4.5 Stage 4, slice 3 copies, vectors and tests: T813 to T817 with D1076, D1087 to D1090, D1094, D1175 and D1176, and the line of the short rest in `item_spells_tests.blood`
 - [x] 2.4.6 Stage 4, slice 3 copies, implementation: `fx/copies.blood`, `copy_actor` and puppets in `gemrb.world`, spells given back, the short rest. Three `shortcut:` go. At the end `blood check`, then `blood lint`
-- [ ] 2.4.7 Stage 4, slice 4 effects, vectors and tests: T818 to T822 with D1081, D1083, D1084, D1086, D1092, D1175 and D1176. `stay_in_list` for ApplyEffectCurse in the old test of things
+- [x] 2.4.7 Stage 4, slice 4 effects, vectors and tests: T818 to T822 with D1081, D1083, D1084, D1086, D1092, D1175 and D1176. `stay_in_list` for ApplyEffectCurse in the old test of things
 - [ ] 2.4.8 Stage 4, slice 4 effects, implementation: more of `fx/{basics,cures,harm,protections,spells,summons}.blood`, and a random enemy in sight. At the end `blood check`, then `blood lint`
 - [ ] 2.4.9 Stage 4, slice 5 area, vectors and tests: T823 to T826 with D1070, D1073 to D1075, D1085, D1091, D1175 and D1176
 - [ ] 2.4.10 Stage 4, slice 5 area, implementation: `fx/{area,movement,pictures}.blood`, notes and tracks in `gemrb.world`. At the end `blood check`, then `blood lint`
