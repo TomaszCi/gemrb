@@ -1,6 +1,7 @@
 # Phases and estimates
 
-The user set these priorities on 2027-01-01. The order is fixed. A phase is reached when its exit
+The user set these priorities on 2027-01-01, and on the same day put BGEE and BG2EE at the very end. The order is fixed.
+BG1 and BG2 in the phases 1 and 2 are the original games, not the enhanced editions. A phase is reached when its exit
 check passes and the user says so.
 
 | Phase | Goal | Work | Exit check |
@@ -9,22 +10,24 @@ check passes and the user says so.
 | 2 | migrate the UI: the GUI scripts of demo, BG1 and BG2 are Blood code | WS-15b: shared scripts, demo, bg1, bg2 | the recorded sessions of phase 1 give the same `GemRB.*` calls with the Blood scripts. The three games start without CPython. The user plays BG1 and BG2 by hand with the list of the gate |
 | 3 | IWD and HoW | WS-12 stage 5, 15a and 15b for `iwd` | the tests with the tag `game` pass on the files of the game. A recorded session runs with the unchanged Python scripts, then gives the same calls with the Blood scripts. The user plays the list of the gate by hand |
 | 4 | PST | WS-12 stage 6, 15a and 15b for `pst` | the same as 3 |
-| 5 | IWD2 | 15a and 15b for `iwd2`, then `gemrb.python` is deleted | the same as 3, and no package of the workspace binds CPython |
+| 5 | IWD2 | 15a and 15b for `iwd2` | the same as 3 |
+| 6 | BGEE and BG2EE | tests and fixes on their files, then `gemrb.python` is deleted | the same as 3 with the scripts of `bg2`, which these games use, as far as the C++ engine gets: see [The enhanced editions](#the-enhanced-editions). No package of the workspace binds CPython |
 
-After phase 5: [WS-17](ws-17-platforms-release.md).
+After phase 6: [WS-17](ws-17-platforms-release.md).
 
 ## Decisions and proposals
 
 - **"Migrate UI" is WS-15b**, the port of the GUI scripts to Blood (decided by the user on 2027-01-01). A move
-  to Blood's native `ui` package is no part of the five phases or of their estimates. SDL2 stays the host. Whether `ui`
+  to Blood's native `ui` package is no part of the six phases or of their estimates. SDL2 stays the host. Whether `ui`
   replaces it is decided by further tests, see [01-strategy.md](01-strategy.md#deviation-sdl2-instead-of-ui).
 - **The gate before 15b stays.** It is the exit of phase 1, and the user decides it. Each later game has the same gate
   in small before its own scripts are ported.
 - **Each game runs with Python first, then its scripts are ported.** The oracle of 15b is the sequence of calls that the
   Python scripts make on the Blood engine, so this costs no extra work. Consequence: CPython and `gemrb.python` stay in
-  the workspace until the end of phase 5. A game that has switched does not start them.
-- **The C++ tree stays until WS-17.** It is the oracle of the opcodes and scripts of phases 3 to 5.
-- **Proposal, not asked by the user:** WS-17 comes after phase 5. Its Linux package can move to the end of phase 2 if
+  the workspace until the end of phase 6: BGEE and BG2EE have no scripts of their own, but the parts for them in the scripts of
+  `bg2` and in the shared ones need the run with Python as their oracle. A game that has switched does not start them.
+- **The C++ tree stays until WS-17.** It is the oracle of the opcodes and scripts of phases 3 to 6.
+- **Proposal, not asked by the user:** WS-17 comes after phase 6, as a consequence of the new last phase. Its Linux package can move to the end of phase 2 if
   a release of the BG games is wanted. The removal of C++ cannot move.
 - **Proposal:** the upgrade to Blood 0.0.30 and question B of `ui-evaluation` run after stage 7 of WS-12 and before
   WS-13. The user decided "after WS-12" when WS-12 still had stages 5 and 6 in it, and WS-10 needs the answer.
@@ -43,9 +46,28 @@ Checked against the code on 2027-01-01.
 | Actions and triggers (WS-13) | 515 actions and 378 triggers in shared files, with the games mixed line by line. Which game uses which is in the `action.ids` and `trigger.ids` of the game archives, not in the repository | all in phase 1. The planner may move functions that no IDS file of demo, BG1 and BG2 names into a last stage for phase 3, if that is a stage or more |
 | WS-10, WS-14, WS-16 | shared code. The parts for one game are single lines behind a feature flag | all in phase 1 |
 | formats, world, rules of the third edition | done in WS-06 and WS-11 for all games | stay done |
+| the enhanced editions | see below | nothing that is planned leaves the phases 1 to 5 |
 
-What phase 1 ports for IWD, PST and IWD2 keeps the state "ported, not verified with game data" until the phase of
+What phase 1 ports for IWD, PST, IWD2 and the enhanced editions keeps the state "ported, not verified with game data" until the phase of
 that game.
+
+## The enhanced editions
+
+Checked against the code on 2027-01-01. The port cannot do more than its oracle, so the exit of phase 6 is: BGEE and
+BG2EE do on the Blood engine what they do on the C++ engine, and what C++ lacks is listed as a known gap.
+
+| Part | In C++ | For the port |
+|---|---|---|
+| GUI scripts | no folder of their own: `bgee` and `bg2ee` use `GUIScripts/bg2` (`GUIScript.cpp:13250`), with about 30 branches (`GameCheck.IsBGEE`, `IsBG2EE`) in shared and `bg2` scripts. No `GemRB` function is theirs alone | ported in phase 2 with their files, verified in phase 6 |
+| Windows | `guiid.chu` and `guils.chu` come from `unhardcoded/bgee` and `bg2ee`. The `.menu` and Lua UI of these games is not read | a known gap, it stays |
+| Formats | PVRZ, BAM V2, MOS V2, TIS with PVRZ pages, texts in UTF-8 (`Interface.cpp:1623`) | PVRZ, BAM V2 and MOS V2 are done in WS-05 (`blood/image`). The rest is verified in phase 6 |
+| Opcodes | 353 names in `effects.ids`, all in `FXOpcodes.cpp`. 30 are not in `bg2`, 18 of them in no original game: 5 have a handler (8399 to 8686), 10 only keep the effect (`fx_generic_effect`), 3 are not written (`fx_crash`) | in stage 4 of WS-12, which is running. Its scope stays. The 13 without a handler are a known gap |
+| Rules | the flag `HasEEEffects`, in 14 C++ files | ported with each file, already used in `blood/fx` and `blood/world` |
+| Actions and triggers | in the shared files. Which ones only these games use is in their archives | as for WS-13 above: the last stage may wait for phase 6 |
+| Movies | WBM through libVLC (`VLCPlayer`) | left out by WS-08, and a non-goal. Movies are skipped |
+
+No document in the repository says how far these games can be played with the C++ engine. The first run in phase 6 shows
+it, on both engines.
 
 ## What the user has to supply
 
@@ -59,6 +81,7 @@ None of this time is in the estimates below.
 | the game files of IWD and HoW | start of phase 3 | 2027-01-21 |
 | the game files of PST | start of phase 4 | 2027-01-24 |
 | the game files of IWD2 | start of phase 5 | 2027-01-28 |
+| the game files of BGEE and BG2EE | start of phase 6 | 2027-01-31 |
 | play each of these games by hand | end of its phase | |
 
 Without the files of a game its phase is not reached. The work can still be done from the C++ code, and the game keeps
@@ -118,14 +141,15 @@ Days from 2027-01-01.
 | 3 | stage 5 (0.5), scripts 2.5k (0.3), 1 function, first run on the files of IWD | 3 | 2027-01-24 | 9 | 2027-03-02 |
 | 4 | stage 6 (0.3), scripts 5.5k (0.6), 14 functions, maze and bestiary. PST differs most | 4 | 2027-01-28 | 12 | 2027-03-14 |
 | 5 | scripts 6.4k (0.7), 9 functions, first run of the third edition rules on game files | 3 | 2027-01-31 | 10 | 2027-03-24 |
-| WS-17 | Linux package, tools, removal of C++ and of the Python scripts | 2 | 2027-02-02 | 6 | 2027-03-30 |
+| 6 | no port: first run of two games on their files, on both engines. A guess, as for phase 3 | 3 | 2027-02-03 | 10 | 2027-04-03 |
+| WS-17 | Linux package, tools, removal of C++ and of the Python scripts | 2 | 2027-02-05 | 6 | 2027-04-09 |
 
 Not in the numbers: the waits of [What the user has to supply](#what-the-user-has-to-supply), the one
 [sync with upstream](01-strategy.md#upstream) after the gate of 15a, and any test of `ui` as the host.
 
 ### What drives the spread
 
-- Faults that only a real game shows. Phases 1 and 3 to 5 each have a first run on the files of a game, and no such run
+- Faults that only a real game shows. Phases 1 and 3 to 6 each have a first run on the files of a game, and no such run
   has happened yet.
 - Stops of the agents at night: a quota limit, or a command that waits for the user.
 - The number of defects of C++ in a stage. WS-12 has found more than 100 so far, and each one needs a test.

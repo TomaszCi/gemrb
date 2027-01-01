@@ -2,9 +2,9 @@
 
 **Depends on:** all · **Unblocks:** release
 
-It comes after [phase 5](03-phases.md). This place is a proposal: the user's list of phases does not name this
+It comes after [phase 6](03-phases.md), since BGEE and BG2EE became the last phase. This place is a proposal: the user's list of phases does not name this
 workstream. The Linux package can move to the end of phase 2. The removal of C++ cannot, as the C++ engine is the
-oracle for the opcodes and scripts of the phases 3 to 5.
+oracle for the opcodes and scripts of the phases 3 to 6.
 
 ## Scope
 

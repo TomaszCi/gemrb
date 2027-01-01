@@ -10,7 +10,8 @@ The user decided on 2026-12-29 to do this in two parts:
 
 Since 2027-01-01 both parts follow the [phases](03-phases.md): 15a and the gate for demo, BG1 and BG2 are phase 1, and
 15b for the shared scripts and these three games is phase 2. This is "migrate the UI" in the user's list. Then `iwd`
-(phase 3), `pst` (phase 4) and `iwd2` (phase 5) each run with Python first and are ported after it.
+(phase 3), `pst` (phase 4) and `iwd2` (phase 5) each run with Python first and are ported after it. BGEE and BG2EE have no
+scripts of their own: they use those of `bg2`, and are checked in phase 6. BG1 and BG2 in this file are the original games.
 
 This way the engine is proved with scripts that are known to work, and a fault is either in the engine or
 in the port of a script, never in both at once.
@@ -159,7 +160,9 @@ machine, so the user supplies them by the start of the phase, or "runs" cannot b
 3. Per game: bg1 → bg2. This ends phase 2.
 4. iwd (phase 3) → pst (phase 4) → iwd2 (phase 5), each after it ran with Python. Shared scripts that only these games
    use are ported with the first game that needs them.
-5. When the last game has switched, at the end of phase 5: delete `gemrb.python` and its CPython dependency. WS-17 deletes
+5. BGEE and BG2EE (phase 6): nothing new to port. Each runs with the Python scripts of `bg2`, then with the Blood ones, and the
+   branches for these games are corrected.
+6. At the end of phase 6: delete `gemrb.python` and its CPython dependency. WS-17 deletes
    `gemrb/GUIScripts` with the C++ tree, which needs it until then.
 
 After step 1, each area and each game can go to a different person.
@@ -171,4 +174,4 @@ After step 1, each area and each game can go to a different person.
   and 15a adds these calls. So neither waits for the other.
 - The gate ends 15a for demo, BG1 and BG2, which is phase 1.
 - 15b for these games follows the gate. Then 15a and 15b run once more for each of iwd, pst and iwd2.
-- WS-17 follows the last game.
+- BGEE and BG2EE follow with the scripts of `bg2`. WS-17 follows them.
