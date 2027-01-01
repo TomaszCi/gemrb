@@ -1,6 +1,11 @@
 # WS-13 GameScript and dialogs
 
-**Depends on:** WS-11, WS-12 · **Unblocks:** 15, 16
+**Depends on:** WS-11, WS-12 (stages 1 to 4 and 7) · **Unblocks:** 15, 16
+
+It is [phase 1](03-phases.md#what-moved-out-of-phase-1) as a whole: the actions and triggers of all games are mixed in the same
+files. The planner reads `action.ids` and `trigger.ids` of demo, BG1 and BG2. Functions that none of them names may form a last
+stage that waits for phase 3, if that is a stage or more. What is ported for IWD, PST and IWD2 is not verified with game data.
+What only the enhanced editions reach is [not ported](03-phases.md#the-enhanced-editions-are-not-ported).
 
 ## Scope
 

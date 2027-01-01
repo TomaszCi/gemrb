@@ -107,6 +107,9 @@ user decided on 2026-12-31 that defects are fixed only in Blood. The test undoes
 the trace, as T628 does for D910, and names its D number. A trace that runs on without this step is compared only up
 to the first such difference.
 
+Code that only the enhanced editions reach is not ported since 2027-01-01. It is no known difference and gets no D number:
+vectors and traces use the settings of the original games, see [03-phases.md](03-phases.md#the-enhanced-editions-are-not-ported).
+
 Tasks, after stage 12 of WS-11 is merged (they change files outside of this folder):
 
 1. Mark in the list which differences a game can reach
