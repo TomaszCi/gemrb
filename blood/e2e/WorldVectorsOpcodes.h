@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-// The vectors for the handlers of the opcodes (T748 to T798, T801, T802, T805 to T808). WorldVectors.h includes this file behind WorldVectorsEffects.h.
+// The vectors for the handlers of the opcodes (T748 to T798, T801, T802, T805 to T809, T811). WorldVectors.h includes this file behind WorldVectorsEffects.h.
 //
 // The common form of a line is what OpcodeFacts writes: "draws number", the list of effects (OpcodeEffects), what is not as before the case (Changed), events.
 // Changed on one person: "stat=base/modified" for each stat of which one of the two differs, then only if they differ
@@ -4021,6 +4021,288 @@ static std::string ConcealedBlows(Actor* who, Actor* target)
 	return text;
 }
 
+// ---- stage 4, slice 2: contingencies (T809 to T812) ----
+
+// The world of CastOpcodes, without its things
+static OpcodePeople ContingencyWorld(const std::string& game)
+{
+	const OpcodePeople people = LastWorld(game, SpellFiles({ "gemrb/tests/resources/projectiles/casting", "gemrb/tests/resources/projectiles" }));
+	for (Actor* one : { people.who, people.other, people.neutral }) {
+		Emptied(one);
+		// the creature has none in IWD2
+		Put(one, { { IE_VISUALRANGE, 30 } });
+	}
+	Events();
+	return people;
+}
+
+// The marker of a cast is the number of an actor: "#n" in the place of the parameter 4
+static std::string WithIds(std::string text, const std::vector<Actor*>& people)
+{
+	for (const Actor* one : people) {
+		const std::string number = fmt::format(",{},", one->GetGlobalID());
+		for (size_t at = text.find(number); at != std::string::npos; at = text.find(number)) text.replace(at, number.size(), fmt::format(",{},", Id(one)));
+	}
+	return text;
+}
+
+// Nobody has a spell, triggers or effects of the case before, and all have 40 hit points. With "runs" a cast of SPWI302 at the neutral one runs.
+static void BeforeCast(const OpcodePeople& people, Scriptable* caster, bool runs)
+{
+	for (Actor* one : { people.who, people.other, people.neutral }) {
+		Emptied(one);
+		Put(one, { { IE_HITPOINTS, 40 }, { IE_STATE_ID, 0 } });
+		(one->*Get(TriggersOf())).clear();
+	}
+	(caster->*Get(TriggersOf())).clear();
+	caster->SetSpellResRef(ResRef(runs ? "SPWI302" : ""));
+	caster->SpellHeader = runs ? 0 : -1;
+	caster->objects.LastSpellTarget = runs ? people.neutral->GetGlobalID() : 0;
+	caster->objects.LastTargetPos = runs ? people.neutral->Pos : Point(-1, -1);
+	caster->SetInternalFlag(IF_FORCEUPDATE, BitOp::NAND);
+}
+
+static ResRef StoredSpell(int number) { return ResRef(std::vector<const char*> { "", "SPWI301", "CTOUCH", "NOFILE" }[number]); }
+
+static const std::vector<unsigned short> awaitedTriggers { trigger_hitby, trigger_attackedby, trigger_tookdamage, trigger_killed };
+
+// Inputs 7811, 900 times, each with the seed 7811 + number: condition 0..17 of "conditions" (without those of D1071 and D1072), aim 0..4, three spells 0..3 of StoredSpell, CTOUCH has the range 0, a contingency 0..1, power 0..12, hit points 0..9 of "points" of 60 (at least 1 for a condition that asks for them, and 5 for one that asks for somebody near),
+// extra 0..5 of "extras", his state 0..3 (none, poisoned, stunned, both), with SS_SANCTUARY (Overlay:Sanctuary) 0..1, haste 0..4 (none, State:Hasted of the kinds 0 to 2, State:Slowed), his allegiance 0..2 (not for a member), the one who hit last 0..3 (nobody, the enemy, himself, the
+// neutral one), the neutral one stands at 0..3 of "spots", as far away as the enemy at the third one, and is dead 0..3 (0 is), owner 0..3 (the enemy, himself, a door, the member), a spell of the owner and of the target runs 0..1, 0..2 pieces of SPWI301 in his book and 0..1 of CTOUCH,
+// a member 0..1, LastTime, and before each step the ticks of the owner 0..5 of "ticks" and a new trigger 0..4 (0 and 1 that of the condition, 2 one of awaitedTriggers 0..3, else none).
+// "number step" OpcodeFacts of the target, BookOfActor, CasterMore of him, and when the effect is added also of the owner. The projectiles go after each line.
+static void ConditionOpcodes(VectorFile& file, const std::string& game)
+{
+	const OpcodePeople people = ContingencyWorld(game);
+	Map* map = people.who->GetCurrentArea();
+	const std::vector<int> conditions { COND_GOTHIT, COND_NEAR, COND_HP_HALF, COND_HP_QUART, COND_HP_LOW, COND_HELPLESS, COND_POISONED, COND_ATTACKED, COND_EVERYROUND, COND_TOOKDAMAGE, COND_KILLER, COND_TIMEOFDAY, COND_NEARX, COND_STATECHECK, COND_HP_LT, COND_HP_PERCENT_LT, COND_SPELLSTATE, 22 };
+	const std::vector<int> points { 0, 1, 5, 6, 14, 15, 29, 30, 40, 60 };
+	const ieDword round = core->Time.round_size;
+	const std::vector<ieDword> ticks { 0, 0, round, round / 2, 2 * round, 7 };
+	const Point spots[] = { Point(600, 940), Point(720, 900), Point(760, 900), Point(700, 960) };
+	Scriptable* door = map->TMap->GetDoor(size_t(0));
+	Section s(file, "casts on a condition in " + game);
+	Inputs in { 7811 };
+	for (int n = 0; n < 900; ++n) {
+		const int condition = conditions[in.pick(0, 17)];
+		const int aim = in.pick(0, 4);
+		const int spells[] = { in.pick(0, 3), in.pick(0, 3), in.pick(0, 3) };
+		const bool isOnce = in.pick(0, 1) != 0;
+		const int power = in.pick(0, 12);
+		const int drawnPoints = points[in.pick(0, 9)];
+		const int row = in.pick(0, 5);
+		const int state = in.pick(0, 3);
+		const bool isSanctuary = in.pick(0, 1) != 0;
+		const int haste = in.pick(0, 4);
+		const int side = in.pick(0, 2);
+		const int hitter = in.pick(0, 3);
+		const int spot = in.pick(0, 3);
+		const bool isDead = in.pick(0, 3) == 0;
+		const int by = in.pick(0, 3);
+		const bool runs = in.pick(0, 1) != 0;
+		const int pieces = in.pick(0, 2);
+		const int otherPieces = in.pick(0, 1);
+		const bool joins = in.pick(0, 1) != 0;
+		const WaitingTime time = LastTime(in);
+		const std::vector<int> extras = condition == COND_TIMEOFDAY ? std::vector<int> { 0, 1, 2, 3, 4, 2 } :
+			condition == COND_NEARX			    ? std::vector<int> { 0, 1, 2, 3, 5, 100 } :
+			condition == COND_STATECHECK		    ? std::vector<int> { 0, STATE_POISONED, STATE_STUNNED, STATE_POISONED | STATE_STUNNED, 1, 0xffff } :
+			condition == COND_HP_LT			    ? std::vector<int> { 0, 1, 6, 15, 30, 61 } :
+			condition == COND_HP_PERCENT_LT		    ? std::vector<int> { 0, 2, 10, 25, 50, 101 } :
+								      std::vector<int> { SS_SANCTUARY, SS_SANCTUARY, SS_SANCTUARY + 32, 0, 255, 300 };
+		// the first refresh takes one of them, and below 0 they are never low (D1174). Nobody sees the dead, who should see the others here (D1091)
+		const int hitPoints = condition == COND_NEAR || condition == COND_NEARX ? std::max(drawnPoints, 5) : condition == COND_HP_HALF || condition == COND_HP_QUART || condition == COND_HP_LOW || condition == COND_HP_LT || condition == COND_HP_PERCENT_LT ? std::max(drawnPoints, 1) : drawnPoints;
+		people.neutral->SetPosition(spots[spot], false);
+		Actor* who = NewTarget(map, 7811 + n, { { IE_HITPOINTS, hitPoints }, { IE_VISUALRANGE, 30 }, { IE_STATE_ID, (state & 1 ? STATE_POISONED : 0) | (state & 2 ? STATE_STUNNED : 0) } }, joins);
+		if (!joins) Put(who, { { IE_EA, std::vector<int> { EA_PC, EA_ENEMY, EA_NEUTRAL }[side] } });
+		Scriptable* owner = std::vector<Scriptable*> { people.other, who, door, people.who }[by];
+		BeforeCast(people, owner, runs);
+		BeforeCast(people, who, runs);
+		if (isDead) Put(people.neutral, { { IE_STATE_ID, STATE_DEAD } });
+		PutInBook(who, "SPWI301", pieces, false);
+		PutInBook(who, "CTOUCH", otherPieces, false);
+		who->objects.LastHitter = std::vector<ieDword> { 0, people.other->GetGlobalID(), who->GetGlobalID(), people.neutral->GetGlobalID() }[hitter];
+		if (isSanctuary) InList(who, OpcodeNumber("Overlay:Sanctuary"), 0, 0);
+		if (haste) InList(who, OpcodeNumber(haste == 4 ? "State:Slowed" : "State:Hasted"), 0, haste == 4 ? 0 : haste - 1);
+		Events();
+		Seed(7811 + n);
+		const SavedPerson before(who);
+		std::string result;
+		for (size_t step = 0; step <= laterTicks.size(); ++step) {
+			Scriptable* now = step ? who : owner;
+			now->Ticks = now->AdjustedTicks = ticks[in.pick(0, 5)];
+			const int kind = in.pick(0, 4);
+			const int another = in.pick(0, 3);
+			auto& triggers = who->*Get(TriggersOf());
+			if (kind < 2 && condition == COND_GOTHIT) triggers.emplace_back(trigger_hitby);
+			if (kind < 2 && condition == COND_ATTACKED) triggers.emplace_back(trigger_attackedby);
+			if (kind < 2 && condition == COND_TOOKDAMAGE) triggers.emplace_back(trigger_tookdamage);
+			if (kind < 2 && condition == COND_KILLER) triggers.emplace_back(trigger_killed);
+			if (kind == 2) triggers.emplace_back(awaitedTriggers[another]);
+			if (step) {
+				core->GetGame()->GameTime = EFFECT_TIME + laterTicks[step - 1];
+				who->RefreshEffects();
+			} else {
+				auto fx = OpcodeEffect(OpcodeNumber("CastSpellOnCondition"), aim, condition, time.timing, time.duration);
+				fx->Parameter3 = isOnce;
+				fx->Power = power;
+				fx->IsVariable = ieWord(extras[row]);
+				fx->Resource = StoredSpell(spells[0]);
+				fx->Resource2 = StoredSpell(spells[1]);
+				fx->Resource3 = StoredSpell(spells[2]);
+				result = "added " + AddedBy(owner, who, std::move(fx));
+			}
+			const std::string facts = WithIds(OpcodeFacts(before), { who, people.who, people.other, people.neutral });
+			s.Line("{} {} {}; book {}{}{}", n, step ? std::to_string(laterTicks[step - 1]) : result, facts, BookOfActor(who), CasterMore(who), step || owner == who ? "" : " by" + CasterMore(owner));
+			(map->*Get(ProjectilesOf())).clear();
+		}
+		owner->ClearActions();
+		owner->SetSpellResRef(ResRef());
+		owner->SpellHeader = -1;
+		for (Actor* one : { people.who, people.other, people.neutral }) Emptied(one);
+		Gone(map, who);
+	}
+}
+
+// A contingency of the condition 13 for each time of the day 0..4, added at the start of the hours 5, 6, 7, 20, 21 and 22 and one tick before: "hour minus extra aim = result", and the projectiles. Only on himself (aim 0) the hour counts.
+static void ConditionHours(VectorFile& file)
+{
+	const OpcodePeople people = ContingencyWorld("bg2");
+	Map* map = people.who->GetCurrentArea();
+	Section s(file, "contingencies for a time of the day in bg2");
+	for (const int hour : { 5, 6, 7, 20, 21, 22 }) {
+		for (const int minus : { 0, 1 }) {
+			for (int extra = 0; extra < 5; ++extra) {
+				for (const int aim : { 0, 2 }) {
+					Actor* who = NewTarget(map, 1, { { IE_EA, EA_PC } });
+					BeforeCast(people, people.other, false);
+					people.other->Ticks = 0;
+					core->GetGame()->GameTime = hour * core->Time.hour_size - minus;
+					auto fx = OpcodeEffect(OpcodeNumber("CastSpellOnCondition"), aim, COND_TIMEOFDAY, FX_DURATION_INSTANT_PERMANENT_AFTER_BONUSES, 0);
+					fx->Parameter3 = 1;
+					fx->IsVariable = ieWord(extra);
+					fx->Resource = ResRef("CTOUCH");
+					const std::string result = AddedBy(people.other, who, std::move(fx));
+					s.Line("{} {} {} {} = {}{}", hour, minus, extra, aim, result, FlyingText(map));
+					(map->*Get(ProjectilesOf())).clear();
+					Gone(map, who);
+				}
+			}
+		}
+	}
+}
+
+// Inputs 7812, 600 times, each with the seed 7812 + number: opcode 0..3 (CreateContingency, Sequencer:Create, Sequencer:Store, Sequencer:Activate), the first parameter 0..9 and the second one 0..3, another effect in the list 0..3 (none, one of the opcode that the two first ones look for, the
+// other one of the two, one of the opcode from another source), a cutscene 0..3 (0 is), the third parameter 0..1, three spells 0..3 of StoredSpell, 0..2 pieces of SPWI301 and 0..1 of CTOUCH in his book, stored sequencers of the target 0..2 and of the enemy 0..2 (for Sequencer:Activate, with SPWI302, CTOUCH
+// and NOFILE, and with SPWI301 alone), level of the caster 0..12, owner 0..3 (the enemy, himself, a door, the member), a member 0..1, LastTime. The source is SPWI301.
+// "number step" OpcodeFacts of the target, the window with P0, P1, the low and the high word of P2, the last spell on him, BookOfActor, CasterMore of him, then " by" CasterMore of the owner when it is added, and the list of the enemy. The projectiles go after each line.
+static void SequencerOpcodes(VectorFile& file, const std::string& game)
+{
+	const OpcodePeople people = ContingencyWorld(game);
+	Map* map = people.who->GetCurrentArea();
+	Scriptable* door = map->TMap->GetDoor(size_t(0));
+	const std::vector<const char*> names { "CreateContingency", "Sequencer:Create", "Sequencer:Store", "Sequencer:Activate" };
+	const auto source = ResRef("SPWI301");
+	Section s(file, "sequencers in " + game);
+	Inputs in { 7812 };
+	for (int n = 0; n < 600; ++n) {
+		const int which = in.pick(0, 3);
+		const int first = in.pick(0, 9);
+		const int second = in.pick(0, 3);
+		const int another = in.pick(0, 3);
+		const bool isCutscene = in.pick(0, 3) == 0;
+		const int third = in.pick(0, 1);
+		const int spells[] = { in.pick(0, 3), in.pick(0, 3), in.pick(0, 3) };
+		const int pieces = in.pick(0, 2);
+		const int otherPieces = in.pick(0, 1);
+		const int stored[] = { in.pick(0, 2), in.pick(0, 2) };
+		const int level = in.pick(0, 12);
+		const int by = in.pick(0, 3);
+		const bool joins = in.pick(0, 1) != 0;
+		const WaitingTime time = LastTime(in);
+		Actor* who = NewTarget(map, 7812 + n, {}, joins);
+		Scriptable* owner = std::vector<Scriptable*> { people.other, who, door, people.who }[by];
+		BeforeCast(people, owner, false);
+		BeforeCast(people, who, false);
+		PutInBook(who, "SPWI301", pieces, false);
+		PutInBook(who, "CTOUCH", otherPieces, false);
+		if (which < 2 && another) {
+			const bool isStore = (which == 1) != (another == 2);
+			auto fx = OpcodeEffect(OpcodeNumber(isStore ? "Sequencer:Store" : "CastSpellOnCondition"), 0, 0, FX_DURATION_INSTANT_PERMANENT_AFTER_BONUSES, 0);
+			fx->SourceRef = another == 3 ? ResRef("SPWI302") : source;
+			who->fxqueue.AddEffect(std::move(fx));
+		}
+		if (which == 3) {
+			for (const int one : { 0, 1 }) {
+				for (int i = 0; i < stored[one]; ++i) {
+					auto fx = OpcodeEffect(OpcodeNumber("Sequencer:Store"), 0, 0, FX_DURATION_INSTANT_PERMANENT_AFTER_BONUSES, 0);
+					fx->Resource = ResRef(i ? "SPWI301" : "SPWI302");
+					if (!i) {
+						fx->Resource2 = ResRef("CTOUCH");
+						fx->Resource3 = ResRef("NOFILE");
+					}
+					(one ? people.other : who)->fxqueue.AddEffect(std::move(fx));
+				}
+			}
+		}
+		if (isCutscene) core->GetGameControl()->SetScreenFlags(ScreenFlags::Cutscene, BitOp::OR);
+		Events();
+		Seed(7812 + n);
+		const SavedPerson before(who);
+		std::string result;
+		for (size_t step = 0; step <= laterTicks.size(); ++step) {
+			if (step) {
+				core->GetGame()->GameTime = EFFECT_TIME + laterTicks[step - 1];
+				who->RefreshEffects();
+			} else {
+				auto fx = OpcodeEffect(OpcodeNumber(names[which]), first, second, time.timing, time.duration);
+				fx->Parameter3 = third;
+				fx->CasterLevel = level;
+				fx->SourceRef = source;
+				if (which == 2) {
+					fx->Resource = StoredSpell(spells[0]);
+					fx->Resource2 = StoredSpell(spells[1]);
+					fx->Resource3 = StoredSpell(spells[2]);
+				}
+				result = "added " + AddedBy(owner, who, std::move(fx));
+			}
+			std::string window = "-";
+			int& flags = core->*Get(EventFlags());
+			if (flags & EF_SEQUENCER) {
+				flags &= ~EF_SEQUENCER;
+				const auto& vars = core->GetDictionary();
+				const ieDword last = vars.Get("P2", 0);
+				window = fmt::format("{},{},{},{}", vars.Get("P0", 0), vars.Get("P1", 0), last & 0xffff, last >> 16);
+			}
+			s.Line("{} {} {}; window {} spell {} book {}{}{}; {}", n, step ? std::to_string(laterTicks[step - 1]) : result, OpcodeFacts(before), window, int32_t(who->objects.LastSpellOnMe), BookOfActor(who), CasterMore(who),
+			       step || owner == who ? "" : " by" + CasterMore(owner), OpcodeEffects(people.other->fxqueue));
+			(map->*Get(ProjectilesOf())).clear();
+		}
+		core->GetGameControl()->SetScreenFlags(ScreenFlags::Cutscene, BitOp::NAND);
+		owner->ClearActions();
+		for (Actor* one : { people.who, people.other, people.neutral }) Emptied(one);
+		Gone(map, who);
+	}
+}
+
+// A CastSpellOnCondition for good by an enemy, whose time is that of a round
+static std::unique_ptr<Effect> OnCondition(int condition, int aim, const char* spell, int extra = 0)
+{
+	auto fx = OpcodeEffect(OpcodeNumber("CastSpellOnCondition"), aim, condition, FX_DURATION_INSTANT_PERMANENT_AFTER_BONUSES, 0);
+	fx->IsVariable = ieWord(extra);
+	fx->Resource = ResRef(spell);
+	return fx;
+}
+
+// How many projectiles there are, which go
+static size_t Flying(Map* map)
+{
+	auto& all = map->*Get(ProjectilesOf());
+	const size_t count = all.size();
+	all.clear();
+	return count;
+}
+
 static void OpcodeVectors(VectorFile& file)
 {
 	for (const char* game : { "bg2", "iwd2" }) Guarded(file, fmt::format("opcodes: delayed stuns in {}", game), [&] { DelayedStuns(file, game); });
@@ -4115,6 +4397,9 @@ static void OpcodeVectors(VectorFile& file)
 		{ "critical hits", { "bg2" }, CriticalOpcodes },
 		{ "usability", { "bg2", "bg2ee" }, UsabilityOpcodes },
 	});
+	run({ { "conditions", { "bg2", "bg2ee", "iwd2" }, ConditionOpcodes } });
+	Guarded(file, "opcodes: hours of a contingency", [&] { ConditionHours(file); });
+	run({ { "sequencers", { "bg2", "bg2ee" }, SequencerOpcodes } });
 }
 
 // ---- T625 ----
@@ -5283,6 +5568,115 @@ static void KnownOpcodes(VectorFile& file)
 				line(side.first);
 			}
 			Gone(map, who);
+		}
+	});
+	// A contingency of the conditions 1, 8, 9 and 14 (4 feet) for somebody of the party with the aims 0 and 2, an enemy at 3, 6, 20 and 26 feet and a friend at 2 feet or not, where he and the enemy have the sight 30, he has 2, or the enemy has 2: "condition aim enemy friend sight enemy's = casts"
+	const std::string nearby = "a contingency for the distance of an enemy (D1072, D1091)";
+	Guarded(file, "opcodes: " + nearby, [&] {
+		const OpcodePeople people = ContingencyWorld("bg2");
+		Map* map = people.who->GetCurrentArea();
+		Section s(file, nearby, Section::ALL);
+		people.neutral->SetPosition(Point(600, 1000), false);
+		for (const int condition : { COND_NEAR, COND_NEAR4, COND_NEAR10, COND_NEARX }) {
+			for (const int aim : { 0, 2 }) {
+				for (const int feet : { 3, 6, 20, 26 }) {
+					for (const int friends : { 0, 1 }) {
+						for (const auto& sights : std::vector<std::pair<int, int>> { { 30, 30 }, { 2, 30 }, { 30, 2 } }) {
+							const int sight = sights.first;
+							const int hisSight = sights.second;
+							Actor* who = NewTarget(map, 1, { { IE_EA, EA_PC }, { IE_VISUALRANGE, sight } });
+							BeforeCast(people, people.other, false);
+							Put(people.other, { { IE_VISUALRANGE, hisSight } });
+							Put(people.neutral, { { IE_STATE_ID, STATE_DEAD } });
+							if (!friends) Put(people.who, { { IE_STATE_ID, STATE_DEAD } });
+							// the circle of the one who is measured does not count
+							people.other->SetPosition(Point(700 - 16 * feet, 900), false);
+							people.who->SetPosition(Point(700, 900 + 26), false);
+							people.other->Ticks = 0;
+							AddedBy(people.other, who, OnCondition(condition, aim, "SPWI301", 4));
+							s.Line("{} {} {} {} {} {} = {}", condition, aim, feet, friends, sight, hisSight, Flying(map));
+							Gone(map, who);
+						}
+					}
+				}
+			}
+		}
+	});
+	// CastSpellOnCondition with the conditions 16 to 18 on himself, without the trigger and with it: "condition has step = casts; parameters 4 and 5" when it is added, in two refreshes in the same tick, 6 and 7 ticks later, and 20 ticks later without a new trigger. All others have a new one.
+	const std::string dying = "contingencies for a death and for a turning (D1071)";
+	Guarded(file, "opcodes: " + dying, [&] {
+		const OpcodePeople people = ContingencyWorld("bg2");
+		Map* map = people.who->GetCurrentArea();
+		Section s(file, dying, Section::ALL);
+		for (const int condition : { COND_DIED_ME, COND_DIED_ANY, COND_TURNEDBY }) {
+			for (const bool has : { false, true }) {
+				Actor* who = NewTarget(map, 1, {});
+				BeforeCast(people, people.other, false);
+				BeforeCast(people, who, false);
+				const auto line = [&](const std::string& step) {
+					auto iter = who->fxqueue.GetFirstEffect();
+					const Effect* fx = who->fxqueue.GetNextEffect(iter);
+					s.Line("{} {} {} = {}; {} {}", condition, int(has), step, Flying(map), fx ? IdOrNumber(fx->Parameter4) : "-", fx ? std::to_string(fx->Parameter5) : "-");
+				};
+				const auto happens = [&] {
+					if (has) (who->*Get(TriggersOf())).emplace_back(condition == COND_DIED_ME ? trigger_die : condition == COND_DIED_ANY ? trigger_died : trigger_turnedby, people.other->GetGlobalID());
+				};
+				happens();
+				AddedBy(people.other, who, OnCondition(condition, 0, "SPWI301"));
+				line("added");
+				int step = 0;
+				for (const int ticks : { 0, 0, 6, 7, 20 }) {
+					core->GetGame()->GameTime = EFFECT_TIME + ticks;
+					if (++step < 5) happens();
+					who->RefreshEffects();
+					line(std::to_string(ticks));
+				}
+				Gone(map, who);
+			}
+		}
+	});
+	// The conditions 2, 3, 4, 19 (3 hit points) and 20 (10 percent) with -5, 0 and 5 of 60 hit points: "condition points = casts"
+	const std::string low = "a contingency below 0 hit points (D1174)";
+	Guarded(file, "opcodes: " + low, [&] {
+		const OpcodePeople people = ContingencyWorld("bg2");
+		Map* map = people.who->GetCurrentArea();
+		Section s(file, low, Section::ALL);
+		for (const int condition : { COND_HP_HALF, COND_HP_QUART, COND_HP_LOW, COND_HP_LT, COND_HP_PERCENT_LT }) {
+			for (const int points : { -5, 0, 5 }) {
+				Actor* who = NewTarget(map, 1, { { IE_HITPOINTS, points } });
+				BeforeCast(people, people.other, false);
+				people.other->Ticks = 0;
+				AddedBy(people.other, who, OnCondition(condition, 0, "SPWI301", condition == COND_HP_LT ? 3 : 10));
+				s.Line("{} {} = {}", condition, points, Flying(map));
+				Gone(map, who);
+			}
+		}
+	});
+	// CNEAR and SPWI302 with a range of 5 and 30 feet, for somebody with the sight 14 or 40, hit by somebody at 4, 10, 20 and 60 feet: "spell sight feet = casts", events
+	const std::string range = "the range of an answer to a hit (D1173)";
+	Guarded(file, "opcodes: " + range, [&] {
+		const OpcodePeople people = ContingencyWorld("bg2");
+		Map* map = people.who->GetCurrentArea();
+		Section s(file, range, Section::ALL);
+		for (const char* spell : { "CNEAR", "SPWI302" }) {
+			for (const int sight : { 14, 40 }) {
+				for (const int feet : { 4, 10, 20, 60 }) {
+					Actor* who = NewTarget(map, 1, { { IE_VISUALRANGE, sight } });
+					BeforeCast(people, people.other, false);
+					BeforeCast(people, who, false);
+					people.other->SetPosition(Point(700 + 16 * feet, 900), false);
+					who->objects.LastHitter = people.other->GetGlobalID();
+					(who->*Get(TriggersOf())).emplace_back(trigger_hitby);
+					InList(who, OpcodeNumber("CastSpellOnCondition"), 1, COND_GOTHIT);
+					auto iter = who->fxqueue.GetFirstEffect();
+					who->fxqueue.GetNextEffect(iter)->Resource = ResRef(spell);
+					Events();
+					who->RefreshEffects();
+					const size_t casts = Flying(map);
+					s.Line("{} {} {} = {}{}", spell, sight, feet, casts, Events());
+					Gone(map, who);
+				}
+			}
 		}
 	});
 }

@@ -1,0 +1,622 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace gemrb.world
+
+// Casts that wait for a condition, sequencers, and effects that go on after a nested call, with the inputs and lines of stage 4, slice 2 in blood/e2e/WorldVectorsOpcodes.h.
+// The common line form is in opcode_stats_tests.blood.
+
+/// Of C++ only read: RemoveAllEffects ends the outer effect through its reference, and nothing brings it back (FXOpcodes.cpp:5439 to 5458, EffectQueue.cpp:1254 to 1290).
+/// No file is needed for an inner effect that ends all of the opcode of the outer one and lasts itself: a haste ends each State:Slowed, and here that number is an ApplyEffect.
+test "T812 an inner effect that ends the outer one" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { Without(body_files("bg2")?, "fistweap"), Creatures.Files, Scripts.Off, Noted } {
+            provide { TiedEffects } {
+                let (world, _, _, _) = last_world()?
+                let outer = world.rules.opcode("State:Slowed").get()?
+                world.rules.effects[outer.to_u64()].opcode = .ApplyEffect
+                // EBSTR
+                world.rules.effects[world.rules.opcode("StrengthModifier").get()?.to_u64()].opcode = .StateHasted
+                for (timing, duration) in [(PERMANENT_AFTER_BONUSES, 0u32), (UNTIL_TIME, EFFECT_TIME + 1000)] {
+                    let who = new_target(mut world, [])?
+                    // another one behind it ends too, before its turn
+                    for _ in 0..2 {
+                        let fx = opcode_effect(outer, 0, 0, timing, duration)
+                        fx.effect.resource = resource("EBSTR")
+                        fx.effect.parameter3 = 1
+                        let _ = world.modify_actor(who) { mut a => a.effects.add(fx.clone()) }
+                    }
+                    world.refresh_effects(who)
+                    let a = world.actor(who).get()?
+                    assert a.stat(gemrb.ie.IE_STATE_ID) & gemrb.ie.STATE_HASTED != 0
+                    if a.effects.find_opcode(outer).is_some() { std.test.fail_msg("timing $timing: ${opcode_effects(a.effects)}") }
+                    world.refresh_effects(who)
+                    assert world.actor(who).get()?.stat(gemrb.ie.IE_STATE_ID) & gemrb.ie.STATE_HASTED == 0
+                    gone(mut world, who)
+                }
+            }
+        }
+    }
+}
+
+/// D1062 has no end in C++ (FXOpcodes.cpp:5378 to 5457, read and not run).
+test "T812 an inner effect that refreshes the target works once in each refresh (D1062)" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { Without(body_files("bg2")?, "fistweap"), Creatures.Files, Scripts.Off, Noted } {
+            provide { TiedEffects } {
+                let (world, _, _, _) = last_world()?
+                let apply = world.rules.opcode("ApplyEffect").get()?
+                let who = new_target(mut world, [])?
+                wear_and_hold(mut world, who, "-", "-")?
+                world.control.options.insert(EQUIPS.clone(), 0)
+                let fx = opcode_effect(apply, 0, 0, UNTIL_TIME, EFFECT_TIME + 1000)
+                fx.effect.resource = resource("EBMAGIC")
+                fx.effect.parameter3 = 1
+                let _ = world.modify_actor(who) { mut a => a.effects.add(fx.clone()) }
+                for round in 1i32..=3 {
+                    world.game.time = EFFECT_TIME + to_bits(round)
+                    world.refresh_effects(who)
+                    let equips = world.control.options.get_cloned(EQUIPS) ?? -1
+                    let list = world.actor(who).get()?.effects
+                    let is_there = list.find_opcode(apply).is_some()
+                    if equips != round || !is_there { std.test.fail_msg("refresh $round: put on $equips times, ${opcode_effects(list)}") }
+                    for one in list.effects { assert !one.is_working && !one.is_over }
+                }
+            }
+        }
+    }
+}
+
+test "T812 an effect that joins a list does not work yet" {
+    let list = EffectList {}
+    list.add(LiveEffect { is_working: true })
+    list.add_first(LiveEffect { is_working: true })
+    for one in list.effects { assert !one.is_working }
+}
+
+/// ContingencyWorld
+priv fn contingency_world() -> (World, ActorId, ActorId, ActorId) needs { Notes, Creatures, GuiRules, Effects, std.Log, gemrb.res.Resources, std.test.Asserts } fails { AreaError, NotFound } {
+    let (world, member, enemy, neutral) = last_world()?
+    world.control.options.insert("Bored Timeout", 0)
+    // whoever dies gets both, and neither stays in the list.
+    // shortcut: they do nothing at all here, until slice 4 of stage 4 of WS-12 writes their handlers
+    for name in ["Cure:CasterHold", "Icon:Remove"] { if world.rules.opcode(name) is .Some(number) { world.rules.effects[number.to_u64()].opcode = .Dither } }
+    emptied(mut world, [member, enemy, neutral])
+    // the creature has none in IWD2
+    for id in [member, enemy, neutral] { put_stats(mut world, id, [(gemrb.ie.IE_VISUALRANGE, 30)]) }
+    let _ = fight_events_text(mut world)
+    (world, member, enemy, neutral)
+}
+
+/// WithIds: the marker of a cast is the number of an actor, which shows as "#n".
+priv fn with_ids(text: str, people: [ActorId]) -> str {
+    let now = text.clone()
+    for one in people { now = now.replace(",${one.id},", ",${id_text(one.id)},") }
+    now
+}
+
+/// BeforeCast: nobody has a spell, triggers or effects of the case before, and all have 40 hit points. If it `runs`, he casts SPWI302 at the last of the people.
+priv fn before_cast(mut world: World, people: [ActorId], caster: ScriptableRef, runs: bool) fails { NotFound } {
+    emptied(mut world, people)
+    for id in people {
+        put_stats(mut world, id, [(gemrb.ie.IE_HITPOINTS, 40), (gemrb.ie.IE_STATE_ID, 0)])
+        without_triggers(mut world, id)
+    }
+    let goal = world.actor(people[people.len() - 1]).get()?.core
+    let (id, place) = (goal.id, goal.position)
+    let _ = world.modify_core(caster) { mut c =>
+        c.triggers = []
+        c.spell.name = resource(if runs { "SPWI302" } else { "" })
+        c.spell.header = if runs { 0 } else { -1 }
+        c.last.spell_target = if runs { id } else { 0 }
+        c.last.target_position = if runs { place } else { at(-1, -1) }
+        c.flags &= ~IF_FORCEUPDATE
+    }
+}
+
+/// StoredSpell
+const STORED_SPELLS: [str; 4] = ["", "SPWI301", "CTOUCH", "NOFILE"]
+
+/// awaitedTriggers
+const AWAITED_TRIGGERS: [u16; 4] = [HIT_BY, ATTACKED, TOOK_DAMAGE, KILLED]
+
+/// conditions of ConditionOpcodes, by the numbers of COND_*: without those for a death, a turning (D1071) and a distance of 4 and 10 feet (D1072). 22 is none.
+const CONDITIONS: [u32; 18] = [0, 1, 2, 3, 4, 5, 6, 7, 10, 11, 12, 13, 14, 15, 19, 20, 21, 22]
+
+/// extras of ConditionOpcodes
+priv fn extras_of(condition: u32) -> [u32; 6] {
+    match condition {
+        13 => [0, 1, 2, 3, 4, 2],
+        14 => [0, 1, 2, 3, 5, 100],
+        15 => [0, gemrb.ie.STATE_POISONED, gemrb.ie.STATE_STUNNED, gemrb.ie.STATE_POISONED | gemrb.ie.STATE_STUNNED, 1, 0xffff],
+        19 => [0, 1, 6, 15, 30, 61],
+        20 => [0, 2, 10, 25, 50, 101],
+        _ => [gemrb.ie.SS_SANCTUARY, gemrb.ie.SS_SANCTUARY, gemrb.ie.SS_SANCTUARY + 32, 0, 255, 300],
+    }
+}
+
+priv fn opcode_conditions(game: str) needs {
+    Notes, Effects, Scripts, GuiRules, Creatures, std.Log, gemrb.res.Resources, std.sys.Fs, std.test.Asserts
+} fails { AreaError, NotFound, std.Malformed, std.sys.IoError } {
+    let (world, member, enemy, neutral) = contingency_world()?
+    let people = [member, enemy, neutral]
+    let opcode = world.rules.opcode("CastSpellOnCondition").get()?
+    let round = world.rules.time.round_size
+    let ticks = [0u32, 0, round, round / 2, 2 * round, 7]
+    let points = [0u32, 1, 5, 6, 14, 15, 29, 30, 40, 60]
+    let spots = [at(600, 940), at(720, 900), at(760, 900), at(700, 960)]
+    let v = gemrb.testkit.Vectors.new()
+    let inputs = gemrb.testkit.Inputs.new(7811)
+    for n in 0u64..900 {
+        let condition = CONDITIONS[inputs.pick(0, 17).to_u64()]
+        let aim = inputs.pick(0, 4).to_u32()
+        let spells: Vec<u64> = []
+        for _ in 0..3 { spells.push(inputs.pick(0, 3).to_u64()) }
+        let is_once = inputs.pick(0, 1).to_u32()
+        let power = inputs.pick(0, 12).to_u32()
+        let drawn = points[inputs.pick(0, 9).to_u64()]
+        let row = inputs.pick(0, 5).to_u64()
+        let state = inputs.pick(0, 3)
+        let has_sanctuary = inputs.pick(0, 1) != 0
+        let haste = inputs.pick(0, 4)
+        let side = inputs.pick(0, 2).to_u64()
+        let hitter = inputs.pick(0, 3).to_u64()
+        let spot = inputs.pick(0, 3).to_u64()
+        let is_dead = inputs.pick(0, 3) == 0
+        let by = inputs.pick(0, 3).to_u64()
+        let runs = inputs.pick(0, 1) != 0
+        let pieces = inputs.pick(0, 2)
+        let other_pieces = inputs.pick(0, 1)
+        let joins = inputs.pick(0, 1) != 0
+        let (timing, duration) = last_time(mut inputs)
+        // below 0 they are never low in C++ (D1174), and there the dead find nobody near (D1091)
+        let hit_points = if condition == 1 || condition == 14 { std.num.max(drawn, 5) } else if [2u32, 3, 4, 19, 20].any({ one => one == condition }) { std.num.max(drawn, 1) } else { drawn }
+        world.set_position(neutral, spots[spot], false)
+        let states = (if state & 1 != 0 { gemrb.ie.STATE_POISONED } else { 0 }) | (if state & 2 != 0 { gemrb.ie.STATE_STUNNED } else { 0 })
+        let who = new_target(mut world, [(gemrb.ie.IE_HITPOINTS, hit_points), (gemrb.ie.IE_VISUALRANGE, 30), (gemrb.ie.IE_STATE_ID, states)], joins)?
+        if !joins { put_stats(mut world, who, [(gemrb.ie.IE_EA, [gemrb.ie.EA_PC, gemrb.ie.EA_ENEMY, gemrb.ie.EA_NEUTRAL][side])]) }
+        let owner = [ScriptableRef.Actor(enemy), .Actor(who), first_door(world), .Actor(member)][by]
+        before_cast(mut world, people, owner, runs)?
+        before_cast(mut world, people, .Actor(who), runs)?
+        if is_dead { put_stats(mut world, neutral, [(gemrb.ie.IE_STATE_ID, gemrb.ie.STATE_DEAD)]) }
+        learn_for_vectors(mut world, who, resource("SPWI301"), pieces)?
+        learn_for_vectors(mut world, who, resource("CTOUCH"), other_pieces)?
+        let _ = world.modify_actor(who) { mut a => a.core.last.hitter = [0u32, enemy.id, who.id, neutral.id][hitter] }
+        if has_sanctuary { in_list(mut world, who, world.rules.opcode("Overlay:Sanctuary").get()?, 0) }
+        if haste != 0 { in_list(mut world, who, world.rules.opcode(if haste == 4 { "State:Slowed" } else { "State:Hasted" }).get()?, 0, if haste == 4 { 0 } else { haste.to_u32() - 1 }) }
+        let _ = fight_events_text(mut world)
+        world.rng = gemrb.rng.Rng.new(7811 + n)
+        let rng = world.rng.clone()
+        let before = saved_person(world, who)?
+        let result = ""
+        for step in 0..LATER_TICKS.len() + 1 {
+            let now = ticks[inputs.pick(0, 5).to_u64()]
+            let kind = inputs.pick(0, 4)
+            let another = inputs.pick(0, 3).to_u64()
+            let _ = world.modify_core(if step == 0 { owner } else { .Actor(who) }) { mut c =>
+                c.ticks = now
+                c.adjusted_ticks = now
+            }
+            let own: Option<u16> = match condition { 0 => .Some(HIT_BY), 7 => .Some(ATTACKED), 11 => .Some(TOOK_DAMAGE), 12 => .Some(KILLED), _ => .None }
+            let _ = world.modify_actor(who) { mut a =>
+                if kind < 2 && own is .Some(id) { a.core.triggers.push(TriggerEntry { id }) }
+                if kind == 2 { a.core.triggers.push(TriggerEntry { id: AWAITED_TRIGGERS[another] }) }
+            }
+            if step == 0 {
+                let fx = opcode_effect(opcode, aim, condition, timing, duration)
+                fx.effect.parameter3 = is_once
+                fx.effect.power = power
+                fx.effect.is_variable = extras_of(condition)[row].to_u16()
+                fx.effect.resource = resource(STORED_SPELLS[spells[0]])
+                fx.effect.resource2 = resource(STORED_SPELLS[spells[1]])
+                fx.effect.resource3 = resource(STORED_SPELLS[spells[2]])
+                result = added_from(mut world, .Some(owner), who, fx)
+            }
+            let head = begin_step(mut world, who, result, LATER_TICKS, step)
+            let facts = with_ids(opcode_facts(mut world, before, mut rng)?, [who, member, enemy, neutral])
+            let by_whom = if step != 0 || owner == .Actor(who) { "" } else { " by${caster_facts(world, owner)?}" }
+            v.line("$n $head $facts; book ${book_of_actor(world, who)?}${caster_facts(world, .Actor(who))?}$by_whom")
+            world.areas[0].projectiles = []
+        }
+        world.clear_actions(owner)
+        let _ = world.modify_core(owner) { mut c =>
+            c.spell.name = resource("")
+            c.spell.header = -1
+        }
+        emptied(mut world, people)
+        gone(mut world, who)
+    }
+    v.assert_equal("world.txt", "casts on a condition in $game")?
+}
+
+test "T809 casts on a condition" { provide { std.sys.Host, std.Log.Null } { check_opcodes("conditions", ["bg2", "bg2ee", "iwd2"])? } }
+
+priv fn contingency_hours(game: str) needs {
+    Notes, Effects, Scripts, GuiRules, Creatures, std.Log, gemrb.res.Resources, std.sys.Fs, std.test.Asserts
+} fails { AreaError, NotFound, std.Malformed, std.sys.IoError } {
+    let (world, member, enemy, neutral) = contingency_world()?
+    let v = gemrb.testkit.Vectors.new()
+    for hour in [5u32, 6, 7, 20, 21, 22] {
+        for minus in [0u32, 1] {
+            for extra in 0u16..5 {
+                for aim in [0u32, 2] {
+                    let who = new_target(mut world, [(gemrb.ie.IE_EA, gemrb.ie.EA_PC)])?
+                    world.rng = gemrb.rng.Rng.new(1)
+                    before_cast(mut world, [member, enemy, neutral], .Actor(enemy), false)?
+                    let _ = world.modify_actor(enemy) { mut a => a.core.ticks = 0 }
+                    world.game.time = hour * world.rules.time.hour_size - minus
+                    let fx = on_condition(world, 13, aim, "CTOUCH", extra)?
+                    fx.effect.parameter3 = 1
+                    let result = added_by(mut world, enemy, who, fx)
+                    v.line("$hour $minus $extra $aim = $result${flying_text(world.areas[0])}")
+                    world.areas[0].projectiles = []
+                    gone(mut world, who)
+                }
+            }
+        }
+    }
+    v.assert_equal("world.txt", "contingencies for a time of the day in $game")?
+}
+
+test "T809 contingencies for a time of the day" { provide { std.sys.Host, std.Log.Null } { check_opcodes("hours", ["bg2"])? } }
+
+// ---- the known differences ----
+
+/// OnCondition
+priv fn on_condition(world: World, condition: u32, aim: u32, spell: str, extra: u16 = 0) -> LiveEffect fails { NotFound } {
+    let fx = opcode_effect(world.rules.opcode("CastSpellOnCondition").get()?, aim, condition, PERMANENT_AFTER_BONUSES, 0)
+    fx.effect.is_variable = extra
+    fx.effect.resource = resource(spell)
+    fx
+}
+
+/// Flying: how many projectiles there are, which go.
+priv fn flying(mut world: World) -> u64 {
+    let count = world.areas[0].projectiles.len()
+    world.areas[0].projectiles = []
+    count
+}
+
+/// The limit of one of the distances is 4 feet, and of the condition 9 it is 10.
+priv fn near_contingencies(game: str) needs {
+    Notes, Effects, Scripts, GuiRules, Creatures, std.Log, gemrb.res.Resources, std.sys.Fs, std.test.Asserts
+} fails { AreaError, NotFound, std.Malformed, std.sys.IoError } {
+    let lines = known_lines("a contingency for the distance of an enemy (D1072, D1091)")?
+    let (world, member, enemy, neutral) = contingency_world()?
+    world.set_position(neutral, at(600, 1000), false)
+    let (got, want): (Vec<str>, Vec<str>) = ([], [])
+    for condition in [1u32, 8, 9, 14] {
+        for aim in [0u32, 2] {
+            for feet in [3i32, 6, 20, 26] {
+                for friends in [0i32, 1] {
+                    for (sight, his_sight) in [(30u32, 30u32), (2, 30), (30, 2)] {
+                        let who = new_target(mut world, [(gemrb.ie.IE_EA, gemrb.ie.EA_PC), (gemrb.ie.IE_VISUALRANGE, sight)])?
+                        before_cast(mut world, [member, enemy, neutral], .Actor(enemy), false)?
+                        put_stats(mut world, enemy, [(gemrb.ie.IE_VISUALRANGE, his_sight)])
+                        put_stats(mut world, neutral, [(gemrb.ie.IE_STATE_ID, gemrb.ie.STATE_DEAD)])
+                        if friends == 0 { put_stats(mut world, member, [(gemrb.ie.IE_STATE_ID, gemrb.ie.STATE_DEAD)]) }
+                        world.set_position(enemy, at(700 - 16 * feet, 900), false)
+                        world.set_position(member, at(700, 926), false)
+                        let _ = world.modify_actor(enemy) { mut a => a.core.ticks = 0 }
+                        let _ = added_by(mut world, enemy, who, on_condition(world, condition, aim, "SPWI301", 4)?)
+                        let head = "$condition $aim $feet $friends $sight $his_sight ="
+                        got.push("$head ${flying(mut world)}")
+                        let sees_enemy = sight == 30
+                        // further away than the sight of 2 feet
+                        let sees_friend = friends == 1 && sight == 30
+                        // C++ has the distance of the enemy itself with the aim 2, where the enemy sees him
+                        let is_near = feet <= 6 || (condition == 9 && lines.any({ line => line == "9 2 $feet 0 30 30 = 1" }))
+                        let holds = if condition == 1 { sees_enemy } else { sees_friend || (sees_enemy && is_near) }
+                        want.push("$head ${bit_text(holds)}")
+                        gone(mut world, who)
+                    }
+                }
+            }
+        }
+    }
+    assert compare_known(got, want, lines) == 93
+}
+
+test "T809 a contingency for the distance of an enemy (D1072, D1091)" { provide { std.sys.Host, std.Log.Null } { check_opcodes("near contingencies", ["bg2"])? } }
+
+/// What C++ finds with Died([ANYONE]), which has no mark for what a refresh has seen.
+priv layer Deaths: Scripts {
+    fn run(mut _world: World, _who: ScriptableRef, _slot: u64, continuing: bool) -> ScriptResult { if continuing { .Continues } else { .Unmatched } }
+    fn execute(mut world: World, who: ScriptableRef, _action: Action) { world.release_action(who) }
+    fn compile(_text: str) -> Option<Action> { .None }
+    fn check(mut world: World, who: ScriptableRef, trigger: Trigger) -> bool { trigger.id & 0x3fff == DIED && world.matching_trigger(who, DIED).is_some() }
+}
+
+priv fn dying_contingencies(game: str) needs {
+    Notes, Effects, Scripts, GuiRules, Creatures, std.Log, gemrb.res.Resources, std.sys.Fs, std.test.Asserts
+} fails { AreaError, NotFound, std.Malformed, std.sys.IoError } {
+    let lines = known_lines("contingencies for a death and for a turning (D1071)")?
+    let (world, member, enemy, neutral) = contingency_world()?
+    let (got, want): (Vec<str>, Vec<str>) = ([], [])
+    for (condition, trigger) in [(16u32, DIES), (17, DIED), (18, TURNED)] {
+        for has in [false, true] {
+            let who = new_target(mut world, [])?
+            before_cast(mut world, [member, enemy, neutral], .Actor(enemy), false)?
+            before_cast(mut world, [member, enemy, neutral], .Actor(who), false)?
+            for step in 0u64..6 {
+                let name = ["added", "0", "0", "6", "7", "20"][step]
+                // none is new at the end
+                if has && step < 5 { let _ = world.modify_actor(who) { mut a => a.core.triggers.push(TriggerEntry { id: trigger, parameter1: enemy.id }) } }
+                if step == 0 { let _ = added_by(mut world, enemy, who, on_condition(world, condition, 0, "SPWI301")?) } else {
+                    world.game.time = EFFECT_TIME + to_bits(number_of(name))
+                    world.refresh_effects(who)
+                }
+                let casts = flying(mut world)
+                let fx = world.actor(who).get()?.effects.effects.get(0)?.effect
+                let head = "$condition ${bit_text(has)} $name ="
+                got.push("$head $casts; ${id_or_number(fx.parameter4)} ${fx.parameter5}")
+                // at once, then not for half a second, which is 7 ticks. At the end only the one without a mark is still there, and then half a second is over again.
+                let casts_now = step == 0 || step == 4 || (step == 5 && condition == 17)
+                let last = if step < 4 { EFFECT_TIME } else if step == 5 && condition == 17 { EFFECT_TIME + 20 } else { EFFECT_TIME + 7 }
+                want.push(if has { "$head ${bit_text(casts_now)}; ${id_text(who.id)} $last" } else { "$head 0; 0 0" })
+            }
+            gone(mut world, who)
+        }
+    }
+    assert compare_known(got, want, lines) == 18
+}
+
+test "T809 contingencies for a death and for a turning (D1071)" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { Without(spell_files("bg2", "casts")?, "fistweap"), Creatures.Files, Deaths, Noted } {
+            provide { TiedEffects } { dying_contingencies("bg2")? }
+        }
+    }
+}
+
+priv fn low_contingencies(game: str) needs {
+    Notes, Effects, Scripts, GuiRules, Creatures, std.Log, gemrb.res.Resources, std.sys.Fs, std.test.Asserts
+} fails { AreaError, NotFound, std.Malformed, std.sys.IoError } {
+    let lines = known_lines("a contingency below 0 hit points (D1174)")?
+    let (world, member, enemy, neutral) = contingency_world()?
+    let (got, want): (Vec<str>, Vec<str>) = ([], [])
+    for condition in [2u32, 3, 4, 19, 20] {
+        for points in [-5i32, 0, 5] {
+            let who = new_target(mut world, [(gemrb.ie.IE_HITPOINTS, to_bits(points))])?
+            before_cast(mut world, [member, enemy, neutral], .Actor(enemy), false)?
+            let _ = world.modify_actor(enemy) { mut a => a.core.ticks = 0 }
+            let _ = added_by(mut world, enemy, who, on_condition(world, condition, 0, "SPWI301", if condition == 19 { 3 } else { 10 })?)
+            got.push("$condition $points = ${flying(mut world)}")
+            // 5 are less than half, a quarter and a tenth of 60, but not less than 3
+            want.push("$condition $points = ${bit_text(condition != 19 || points < 3)}")
+            gone(mut world, who)
+        }
+    }
+    assert compare_known(got, want, lines) == 5
+}
+
+test "T809 a contingency below 0 hit points (D1174)" { provide { std.sys.Host, std.Log.Null } { check_opcodes("low contingencies", ["bg2"])? } }
+
+priv fn answers_in_range(game: str) needs {
+    Notes, Effects, Scripts, GuiRules, Creatures, std.Log, gemrb.res.Resources, std.sys.Fs, std.test.Asserts
+} fails { AreaError, NotFound, std.Malformed, std.sys.IoError } {
+    let lines = known_lines("the range of an answer to a hit (D1173)")?
+    let (world, member, enemy, neutral) = contingency_world()?
+    let (got, want): (Vec<str>, Vec<str>) = ([], [])
+    for spell in ["CNEAR", "SPWI302"] {
+        for sight in [14u32, 40] {
+            for feet in [4i32, 10, 20, 60] {
+                let who = new_target(mut world, [(gemrb.ie.IE_VISUALRANGE, sight)])?
+                before_cast(mut world, [member, enemy, neutral], .Actor(enemy), false)?
+                before_cast(mut world, [member, enemy, neutral], .Actor(who), false)?
+                world.set_position(enemy, at(700 + 16 * feet, 900), false)
+                let fx = on_condition(world, 0, 1, spell)?
+                let _ = world.modify_actor(who) { mut a =>
+                    a.core.last.hitter = enemy.id
+                    a.core.triggers.push(TriggerEntry { id: HIT_BY })
+                    a.effects.add(fx.clone())
+                }
+                let _ = fight_events_text(mut world)
+                world.refresh_effects(who)
+                let casts = flying(mut world)
+                let head = "$spell $sight $feet ="
+                got.push("$head $casts${fight_events_text(mut world)}")
+                // without their circles the two are about 12 feet nearer. A spell that is too far away tells it.
+                let reaches = feet <= 10 || (feet == 20 && spell == "SPWI302")
+                let name = "[color=5593ACFF]$$1 - [/color][p][color=FF0000FF]$$H${gemrb.ie.HCStrings.ContingencyFail}[/color][/p]"
+                want.push(if reaches { lines.get(want.len())?.clone() } else { "$head 0 | markup $name" })
+                gone(mut world, who)
+            }
+        }
+    }
+    assert compare_known(got, want, lines) == 6
+}
+
+test "T809 the range of an answer to a hit (D1173)" { provide { std.sys.Host, std.Log.Null } { check_opcodes("answers in range", ["bg2"])? } }
+
+// ---- sequencers ----
+
+/// The window of a sequencer, as its event or as P0, P1 and the two halves of P2 in C++. It goes out of the events.
+priv fn sequencer_window(mut world: World) -> str {
+    let text = "-"
+    let rest: Vec<WorldEvent> = []
+    for event in world.take_events() {
+        if event is .Window(.Sequencer(asked)) { text = "${asked.member},${asked.level},${asked.count},${if asked.is_sequencer { 2u32 } else { 0 }}" } else { rest.push(event.clone()) }
+    }
+    for event in move rest { world.report(event) }
+    text
+}
+
+priv fn opcode_sequencers(game: str) needs {
+    Notes, Effects, Scripts, GuiRules, Creatures, std.Log, gemrb.res.Resources, std.sys.Fs, std.test.Asserts
+} fails { AreaError, NotFound, std.Malformed, std.sys.IoError } {
+    let (world, member, enemy, neutral) = contingency_world()?
+    let people = [member, enemy, neutral]
+    let store = world.rules.opcode("Sequencer:Store").get()?
+    let v = gemrb.testkit.Vectors.new()
+    let inputs = gemrb.testkit.Inputs.new(7812)
+    for n in 0u64..600 {
+        let which = inputs.pick(0, 3).to_u64()
+        let first = inputs.pick(0, 9).to_u32()
+        let second = inputs.pick(0, 3).to_u32()
+        let another = inputs.pick(0, 3)
+        let is_cutscene = inputs.pick(0, 3) == 0
+        let third = inputs.pick(0, 1).to_u32()
+        let spells: Vec<u64> = []
+        for _ in 0..3 { spells.push(inputs.pick(0, 3).to_u64()) }
+        let pieces = inputs.pick(0, 2)
+        let other_pieces = inputs.pick(0, 1)
+        let own_count = inputs.pick(0, 2).to_u64()
+        let his_count = inputs.pick(0, 2).to_u64()
+        let level = inputs.pick(0, 12).to_u32()
+        let by = inputs.pick(0, 3).to_u64()
+        let joins = inputs.pick(0, 1) != 0
+        let (timing, duration) = last_time(mut inputs)
+        let who = new_target(mut world, [], joins)?
+        let owner = [ScriptableRef.Actor(enemy), .Actor(who), first_door(world), .Actor(member)][by]
+        before_cast(mut world, people, owner, false)?
+        before_cast(mut world, people, .Actor(who), false)?
+        learn_for_vectors(mut world, who, resource("SPWI301"), pieces)?
+        learn_for_vectors(mut world, who, resource("CTOUCH"), other_pieces)?
+        if which < 2 && another != 0 {
+            let is_store = (which == 1) != (another == 2)
+            let older = opcode_effect(if is_store { store } else { world.rules.opcode("CastSpellOnCondition").get()? }, 0, 0, PERMANENT_AFTER_BONUSES, 0)
+            older.effect.source_name = resource(if another == 3 { "SPWI302" } else { "SPWI301" })
+            let _ = world.modify_actor(who) { mut a => a.effects.add(older.clone()) }
+        }
+        if which == 3 {
+            for (id, count) in [(who, own_count), (enemy, his_count)] {
+                for i in 0..count { let _ = world.modify_actor(id) { mut a => a.effects.add(stored_sequencer(store, if i == 0 { ["SPWI302", "CTOUCH", "NOFILE"] } else { ["SPWI301", "", ""] })) } }
+            }
+        }
+        if is_cutscene { world.control.screen_flags |= SCREEN_CUTSCENE }
+        let _ = fight_events_text(mut world)
+        world.rng = gemrb.rng.Rng.new(7812 + n)
+        let rng = world.rng.clone()
+        let before = saved_person(world, who)?
+        let fx = opcode_effect(world.rules.opcode(["CreateContingency", "Sequencer:Create", "Sequencer:Store", "Sequencer:Activate"][which]).get()?, first, second, timing, duration)
+        fx.effect.parameter3 = third
+        fx.effect.caster_level = level
+        fx.effect.source_name = resource("SPWI301")
+        if which == 2 {
+            fx.effect.resource = resource(STORED_SPELLS[spells[0]])
+            fx.effect.resource2 = resource(STORED_SPELLS[spells[1]])
+            fx.effect.resource3 = resource(STORED_SPELLS[spells[2]])
+        }
+        let result = added_from(mut world, .Some(owner), who, fx)
+        for step in 0..LATER_TICKS.len() + 1 {
+            let head = begin_step(mut world, who, result, LATER_TICKS, step)
+            let window = sequencer_window(mut world)
+            let facts = opcode_facts(mut world, before, mut rng)?
+            let by_whom = if step != 0 || owner == .Actor(who) { "" } else { " by${caster_facts(world, owner)?}" }
+            let more = "window $window spell ${signed(world.actor(who).get()?.core.last.spell_on_me)} book ${book_of_actor(world, who)?}${caster_facts(world, .Actor(who))?}$by_whom"
+            v.line("$n $head $facts; $more; ${opcode_effects(world.actor(enemy).get()?.effects)}")
+            world.areas[0].projectiles = []
+        }
+        world.control.screen_flags &= ~SCREEN_CUTSCENE
+        world.clear_actions(owner)
+        emptied(mut world, people)
+        gone(mut world, who)
+    }
+    v.assert_equal("world.txt", "sequencers in $game")?
+}
+
+test "T811 opcodes of sequencers" { provide { std.sys.Host, std.Log.Null } { check_opcodes("sequencers", ["bg2", "bg2ee"])? } }
+
+priv fn stored_sequencer(store: u32, spells: [str]) -> LiveEffect {
+    let fx = opcode_effect(store, 0, 0, PERMANENT_AFTER_BONUSES, 0)
+    fx.effect.resource = resource(spells[0])
+    fx.effect.resource2 = resource(spells[1])
+    fx.effect.resource3 = resource(spells[2])
+    fx
+}
+
+// ---- what never ends, or ends C++ ----
+
+/// Has no end in C++: the spell refreshes its caster, where the same effect casts it again, as its marker comes after the cast (FXOpcodes.cpp:6698 to 6710, read and not run).
+test "T810 a cast on a condition that refreshes its caster (D1093)" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { Without(body_files("bg2")?, "fistweap"), Creatures.Files, Scripts.Off, Noted } {
+            provide { TiedEffects } {
+                let (world, _, _, _) = last_world()?
+                // a contingency, and an answer to a hit that stays. ECAST comes twice, with an effect for its caster that refreshes him first.
+                for is_once in [true, false] {
+                    for condition in [0u32, 10] {
+                        let who = new_target(mut world, [])?
+                        without_triggers(mut world, who)
+                        let fx = on_condition(world, condition, 0, "ECAST")?
+                        fx.effect.resource2 = resource("ECAST")
+                        fx.effect.parameter3 = if is_once { 1 } else { 0 }
+                        // a round begins
+                        let _ = world.modify_actor(who) { mut a =>
+                            a.core.ticks = 0
+                            a.effects.add(fx.clone())
+                            if condition == 0 { a.core.triggers.push(TriggerEntry { id: HIT_BY }) }
+                        }
+                        world.control.options.insert(REFRESHES.clone(), 4)
+                        world.refresh_effects(who)
+                        world.control.options.insert(REFRESHES.clone(), 0)
+                        let casts = casts_on(world, who)?
+                        let list = world.actor(who).get()?.effects
+                        let stays = list.find_opcode(fx.effect.opcode).is_some()
+                        if casts != 2 || stays == is_once { std.test.fail_msg("once $is_once, condition $condition: $casts casts instead of 2, ${opcode_effects(list)}") }
+                        for one in list.effects { assert !one.is_working }
+                        gone(mut world, who)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// In C++ the stored sequencer ends only after its casts, so it starts again inside of them (FXOpcodes.cpp:7213 to 7228, read and not run).
+test "T811 a sequencer whose spell refreshes its caster (D1172)" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { Without(body_files("bg2")?, "fistweap"), Creatures.Files, Scripts.Off, Noted } {
+            provide { TiedEffects } {
+                let (world, _, _, _) = last_world()?
+                let store = world.rules.opcode("Sequencer:Store").get()?
+                let activate = world.rules.opcode("Sequencer:Activate").get()?
+                let who = new_target(mut world, [])?
+                without_triggers(mut world, who)
+                let _ = world.modify_actor(who) { mut a =>
+                    a.effects.add(stored_sequencer(store, ["ECAST", "ECAST", ""]))
+                    a.effects.add(stored_sequencer(store, ["ECAST", "", ""]))
+                    a.effects.add(opcode_effect(activate, 0, 0, PERMANENT_AFTER_BONUSES, 0))
+                    // his own spell, which C++ forgets (open point 117)
+                    a.core.spell.name = resource("SPWI302")
+                }
+                world.control.options.insert(REFRESHES.clone(), 4)
+                world.refresh_effects(who)
+                world.control.options.insert(REFRESHES.clone(), 0)
+                let a = world.actor(who).get()?
+                let stored = [one.id for one in a.effects.effects if matches(one.effect, store)].len()
+                let (casts, spell) = (casts_on(world, who)?, res_text(a.core.spell.name))
+                let is_over = a.effects.find_opcode(activate).is_none()
+                if casts != 2 || stored != 1 || !is_over || spell != "SPWI302" { std.test.fail_msg("$casts casts instead of 2, $stored stored ones left instead of 1, over $is_over, his spell $spell") }
+            }
+        }
+    }
+}
+
+/// C++ uses the null pointer of the owner (FXOpcodes.cpp:6511, 6648 and 6677, read and not run).
+test "T809 a cast on a condition without an owner (D1176)" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { Without(body_files("bg2")?, "fistweap"), Creatures.Files, Scripts.Off, Noted } {
+            provide { TiedEffects } {
+                let (world, _, other, _) = last_world()?
+                let who = new_target(mut world, [])?
+                for (condition, aim) in [(10u32, 0u32), (0, 0), (0, 1)] {
+                    without_triggers(mut world, who)
+                    let _ = world.modify_actor(who) { mut a =>
+                        a.core.last.hitter = other.id
+                        a.core.triggers.push(TriggerEntry { id: HIT_BY })
+                    }
+                    let fx = on_condition(world, condition, aim, "ECAST")?
+                    fx.effect.parameter3 = 1
+                    let result = added_from(mut world, .None, who, fx)
+                    // what comes before the owner still works
+                    assert icons_text(saved_person(world, who)?.icons) == "${gemrb.ie.PI.CONTINGENCY}"
+                    if result != "applied" || casts_on(world, who)? + casts_on(world, other)? != 0 || !world.areas[0].projectiles.is_empty() { std.test.fail_msg("condition $condition, aim $aim: $result") }
+                    emptied(mut world, [who])
+                }
+            }
+        }
+    }
+}
