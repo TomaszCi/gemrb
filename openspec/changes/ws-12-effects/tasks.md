@@ -64,7 +64,7 @@ Stages 1 to 4 are split. The planner of each later stage adds its slices to `des
 - [x] 2.4.7 Stage 4, slice 4 effects, vectors and tests: T818 to T822 with D1081, D1083, D1084, D1086, D1092, D1175 and D1176. `stay_in_list` for ApplyEffectCurse in the old test of things
 - [x] 2.4.8 Stage 4, slice 4 effects, implementation: more of `fx/{basics,cures,harm,protections,spells,summons}.blood`, and a random enemy in sight. At the end `blood check`, then `blood lint`
 - [x] 2.4.9 Stage 4, slice 5 area, vectors and tests: T823 to T826 with D1070, D1073 to D1075, D1085, D1091, D1175, D1176 and D1179
-- [ ] 2.4.10 Stage 4, slice 5 area, implementation: `fx/{area,movement,pictures}.blood`, notes and tracks in `gemrb.world`. At the end `blood check`, then `blood lint`
+- [x] 2.4.10 Stage 4, slice 5 area, implementation: `fx/{area,movement,pictures}.blood`, notes and tracks in `gemrb.world`. At the end `blood check`, then `blood lint`
 - [ ] 2.4.11 Stage 4 documents: `blood/AGENTS.md`, the results of runs in `proposal.md`, `migration/blood/ws-12-effects.md`, and the short rest out of the open points of `migration/blood/ws-11-world.md`
 - [ ] 2.4.12 Stage 4 review, round 1, with wrong versions for each handler with a defect in the table "The handlers that refresh" of `design.md`, "Stage 4"
 - [ ] 2.4.13 Stage 4 review, round 2: the corrections of round 1, with at most 15 wrong versions

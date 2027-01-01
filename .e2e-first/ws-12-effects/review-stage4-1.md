@@ -130,3 +130,7 @@ Rules without a version:
 | 3 | corrected: the image does not get entries of ProjectImage. A second entry that waits goes into T813 |
 | 4 | corrected in the sense of the user's decision, weaker for all poison: every kind whose handler reads the fourth parameter as its frequency gets slower in the same way. Open point 122 names exactly those that are left |
 | 5, 6, 7 | tests |
+
+The 32 wrong versions ran on bc0c4f711 in four parts: all 32 caught, none survived.
+
+Added by the orchestrator: the coder of slice 5 found that a projectile whose own effect removes its number while it explodes is not ended, as `update_in_list` (`world/projectile.blood:197`) writes the old state back. C++ ends it. It is a mistake of the port and no defect of C++, and is corrected with this round.

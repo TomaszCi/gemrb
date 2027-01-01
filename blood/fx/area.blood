@@ -5,74 +5,281 @@
 /// The opcodes that change an area, its map and its projectiles, and the state of the game.
 namespace gemrb.fx
 
+/// KIT_BASECLASS: no kit.
+const NO_KIT: u32 = 0x4000
+
+/// The traps of high levels never fail.
+const SURE_TRAPS: str = "spcl9"
+
+/// Verbal::TrapSet
+const TRAP_SET_SOUND: u64 = 72
+
+/// Failures below this roll of 1d100 hit the thief.
+const BACKFIRE_CHANCE: i32 = 25
+
+// bits of fx_farsee
+const UNEXPLORED_TOO: u32 = 1
+const HAS_RANGE: u32 = 2
+const WITHOUT_MAP: u32 = 4
+const BY_SIGHT: u32 = 8
+
+// kinds of fx_remove_projectile
+const USUAL_LIST: u32 = 0
+const OWN_LIST: u32 = 1
+const ONE_PROJECTILE: u32 = 2
+
+/// WB_TYPEMASK
+const WEATHER_KINDS: u32 = 3
+
+/// The kind of fx_screenshake with a number for each direction.
+const SHAKE_BY_HALVES: u32 = 2
+
+// kinds of fx_cutscene2. All others save the places for the planes.
+const SAVE_PLACES: u32 = 1
+const SAVE_NOTHING: u32 = 2
+
+/// The variable of a global change without a name, for the Icewind Dales.
+const NAMELESS: str = "RETURN_TO_LONELYWOOD"
+
+// kinds of fx_floattext. All others show the text of the first parameter.
+const AT_TIMES: u32 = 1
+const FROM_LIST: u32 = 2
+const VERBAL: u32 = 3
+
+/// The area of the target, or without one that of the owner.
+priv fn area_here(world: gemrb.world.World, owner: Option<gemrb.world.ScriptableRef>, target: Option<gemrb.world.ActorId>) -> Option<gemrb.world.AreaId> {
+    let who: gemrb.world.ScriptableRef = if target is .Some(id) { .Actor(id) } else if owner is .Some(other) { other } else { return .None }
+    if world.core(who) is .Some(core) { core.area } else { .None }
+}
+
+/// GetListFrom2DA. Empty without the table.
+priv fn numbers_of(mut world: gemrb.world.World, name: gemrb.strings.ResRef) -> Vec<u32> needs { std.Log, gemrb.res.Resources } {
+    if name.is_empty() { return [] }
+    let .Some(table) = world.tables.load(gemrb.world.name_of(name)) else { return [] }
+    [table.uint(row, 0) for row in 0..table.row_count()]
+}
+
+/// GetTrapLimit
+priv fn trap_limit(mut world: gemrb.world.World, owner: gemrb.world.ScriptableRef) -> i32 needs { std.Log, gemrb.res.Resources } {
+    let row: Option<str> = .None
+    if owner is .Actor(id) && world.actor(id) is .Some(thief) {
+        let kit = thief.stat(gemrb.ie.IE_KIT)
+        row = .Some(if kit == NO_KIT { world.class_name(world.active_class(thief)) } else { world.kit_name(kit) })
+    }
+    world.tables.trap_limit(row)
+}
+
 /// fx_set_trap: a trap of a thief, if there are not too many, no enemy is near and the roll is good. The spell of a failure has an F behind seven letters.
-fn set_trap(mut _world: gemrb.world.World, _fx: gemrb.world.LiveEffect, _owner: Option<gemrb.world.ScriptableRef>, _target: gemrb.world.ActorId) -> Result needs { std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.GuiRules } {
-    // shortcut: a stub that changes nothing, slice 5 of stage 4 of WS-12 writes it
+fn set_trap(mut world: gemrb.world.World, fx: gemrb.world.LiveEffect, owner: Option<gemrb.world.ScriptableRef>, target: gemrb.world.ActorId) -> Result needs {
+    std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.GuiRules
+} {
+    let .Some(area) = world.area_of(target) else { return .NotApplied }
+    let .Some(who) = owner else { return .NotApplied }
+    if world.traps_of(area, true).len().to_i32() + 1 > trap_limit(mut world, who) {
+        world.tell_with_name(target, .Constant(gemrb.ie.HCStrings.NoMoreTraps))
+        return .NotApplied
+    }
+    // both have to see each other (D1091)
+    if world.nearest_enemy_of(target, true, true).is_some() {
+        world.tell_with_name(target, .Constant(gemrb.ie.HCStrings.MayNotSetTrap))
+        return .NotApplied
+    }
+
+    let name = fx.effect.resource
+    let (skill, roll, level): (u32, u32, u32) = (0, 0, 0)
+    if who is .Actor(id) && world.actor(id) is .Some(thief) {
+        skill = thief.stat(gemrb.ie.IE_SETTRAPS)
+        level = world.class_level(thief, gemrb.world.IS_THIEF)
+        if level == 0 { level = world.xp_level(thief, false) }
+        roll = std.num.clamp(world.lucky_roll(target, 1, 100, 0, gemrb.world.LR_NEGATIVE), 1, 100).to_u32()
+        if std.text.ascii_lower_str(gemrb.world.name_of(name)).starts_with(SURE_TRAPS) { roll = 0 }
+    }
+
+    // what the spell does can refresh the target (D1175)
+    end_entry(mut world, target, fx)
+    if roll > skill {
+        world.tell_with_name(target, .Constant(gemrb.ie.HCStrings.SnareFailed))
+        if world.lucky_roll(target, 1, 100) < BACKFIRE_CHANCE {
+            let bytes = name.to_bytes()
+            let failure = bytes[..std.num.min(bytes.len(), 7)].to_vec()
+            failure.push('F')
+            gemrb.world.Effects.apply_spell(mut world, gemrb.strings.ResRef.from_bytes(failure), target, owner, gemrb.world.signed_of(fx.effect.power))
+        }
+        return .NotApplied
+    }
+    world.tell_with_name(target, .Constant(gemrb.ie.HCStrings.SnareSucceed))
+    let _ = world.speak(target, TRAP_SET_SOUND, 1)
+    // the owner goes on with the spell that he was casting
+    let .Some(core) = world.core(who) else { return .NotApplied }
+    let before = core.spell.name
+    world.cast_directly_at(who, fx.effect.position, name, gemrb.world.signed_of(level), true, false)
+    let _ = world.modify_core(who) { mut c => c.spell.name = before }
     .NotApplied
 }
 
 /// fx_set_map_note. Without an owner and a target nothing happens (D1176).
-fn add_note(mut _world: gemrb.world.World, _fx: gemrb.world.LiveEffect, _owner: Option<gemrb.world.ScriptableRef>, _target: Option<gemrb.world.ActorId>) -> Result {
-    // shortcut: a stub that changes nothing, slice 5 of stage 4 of WS-12 writes it
+fn add_note(mut world: gemrb.world.World, fx: gemrb.world.LiveEffect, owner: Option<gemrb.world.ScriptableRef>, target: Option<gemrb.world.ActorId>) -> Result {
+    if owner.is_none() && target.is_none() { return .NotApplied }
+    let .Some(area) = area_here(world, owner, target) else { return .Applied }
+    let .Some(i) = world.find_area(area) else { return .Applied }
+    let color = std.num.min((fx.effect.parameter2 & 0xffff).to_u16(), gemrb.world.MAX_NOTE_COLOR)
+    world.areas[i].add_note(gemrb.formats.AreaNote { position: fx.effect.position, text: fx.effect.parameter1, color })
     .NotApplied
 }
 
 /// fx_remove_map_note
-fn remove_note(mut _world: gemrb.world.World, _fx: gemrb.world.LiveEffect, _owner: Option<gemrb.world.ScriptableRef>, _target: Option<gemrb.world.ActorId>) -> Result {
-    // shortcut: a stub that changes nothing, slice 5 of stage 4 of WS-12 writes it
+fn remove_note(mut world: gemrb.world.World, fx: gemrb.world.LiveEffect, owner: Option<gemrb.world.ScriptableRef>, target: Option<gemrb.world.ActorId>) -> Result {
+    if owner.is_none() && target.is_none() { return .NotApplied }
+    let .Some(area) = area_here(world, owner, target) else { return .Applied }
+    let .Some(i) = world.find_area(area) else { return .Applied }
+    world.areas[i].remove_note(fx.effect.position)
     .NotApplied
 }
 
 /// fx_farsee: a member of the party chooses a place on the world map, or a part of the area is explored.
-fn farsee(mut _world: gemrb.world.World, mut _fx: gemrb.world.LiveEffect, _target: gemrb.world.ActorId) -> Result {
-    // shortcut: a stub that changes nothing, slice 5 of stage 4 of WS-12 writes it
+fn farsee(mut world: gemrb.world.World, mut fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId) -> Result {
+    let .Some(actor) = world.actor(target) else { return .Applied }
+    let .Some(home) = actor.core.area else { return .Applied }
+    if fx.effect.parameter2 & HAS_RANGE == 0 {
+        fx.effect.parameter1 = world.visual_range(.Actor(target))
+        fx.effect.parameter2 |= HAS_RANGE
+    }
+    let bits = fx.effect.parameter2
+    if actor.party_slot != 0 && bits & WITHOUT_MAP == 0 {
+        world.report(.Window(.MapChoice))
+        return .NotApplied
+    }
+    let place = fx.effect.position
+    if bits & UNEXPLORED_TOO == 0 {
+        let .Some(area) = world.area(home) else { return .NotApplied }
+        if !area.is_explored(place) { return .NotApplied }
+    }
+    let _ = world.explore(home, place.to_tile(), gemrb.world.signed_of(fx.effect.parameter1), bits & BY_SIGHT != 0)
     .NotApplied
 }
 
 /// fx_reveal_tracks. After a success the effect stays, and the target tracks.
-fn tracks(mut _world: gemrb.world.World, mut _fx: gemrb.world.LiveEffect, _target: gemrb.world.ActorId) -> Result {
-    // shortcut: a stub that changes nothing, slice 5 of stage 4 of WS-12 writes it
-    .NotApplied
+fn tracks(mut world: gemrb.world.World, mut fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId) -> Result {
+    if world.area_of(target).is_none() { return .Applied }
+    if fx.effect.parameter2 == 0 {
+        fx.effect.parameter2 = 1
+        if world.tell_tracks(target) { return .NotApplied }
+    }
+    // in the Icewind Dales it is only the text about the area
+    if world.rules.has(gemrb.ie.GFFlags.IWD2_SCRIPTNAME) { return .NotApplied }
+    world.control.tracker = .Some((target, fx.effect.parameter1))
+    .Applied
 }
 
 /// fx_remove_projectile: all projectiles of a list, a table or a number that reach the place (D1070), and the effects of the target that came with them.
-fn remove_projectiles(mut _world: gemrb.world.World, _fx: gemrb.world.LiveEffect, _owner: Option<gemrb.world.ScriptableRef>, _target: Option<gemrb.world.ActorId>) -> Result needs { std.Log, gemrb.res.Resources } {
-    // shortcut: a stub that changes nothing, slice 5 of stage 4 of WS-12 writes it
+fn remove_projectiles(mut world: gemrb.world.World, fx: gemrb.world.LiveEffect, owner: Option<gemrb.world.ScriptableRef>, target: Option<gemrb.world.ActorId>) -> Result needs {
+    std.Log, gemrb.res.Resources
+} {
+    let .Some(area) = area_here(world, owner, target) else { return .NotApplied }
+    let numbers: Vec<u32> = match fx.effect.parameter2 {
+        // the Enhanced Editions name another list here too
+        USUAL_LIST => numbers_of(mut world, if fx.effect.resource.is_empty() { gemrb.strings.ResRef.new("clearair") } else { fx.effect.resource })
+        OWN_LIST => numbers_of(mut world, fx.effect.resource)
+        ONE_PROJECTILE => [fx.effect.parameter1]
+        _ => return .NotApplied
+    }
+    for number in numbers {
+        world.end_projectiles(area, number, fx.effect.position)
+        if target is .Some(id) { let _ = world.modify_actor(id) { mut a => a.effects.remove_projectile(number) } }
+    }
     .NotApplied
 }
 
-/// fx_timestop
-fn time_stop(mut _world: gemrb.world.World, _fx: gemrb.world.LiveEffect, _target: gemrb.world.ActorId) -> Result {
-    // shortcut: a stub that changes nothing, slice 5 of stage 4 of WS-12 writes it
+/// fx_timestop: for half of the duration.
+fn time_stop(mut world: gemrb.world.World, fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId) -> Result {
+    let now = world.game.time
+    world.stop_time(.Some(target), (fx.effect.duration.wrapping_sub(now) / 2).wrapping_add(now))
     .NotApplied
 }
 
 /// fx_change_weather
-fn weather(mut _world: gemrb.world.World, _fx: gemrb.world.LiveEffect) -> Result {
-    // shortcut: a stub that changes nothing, slice 5 of stage 4 of WS-12 writes it
+fn weather(mut world: gemrb.world.World, fx: gemrb.world.LiveEffect) -> Result {
+    world.start_weather(false, (fx.effect.parameter1 & WEATHER_KINDS).to_u16())
     .NotApplied
 }
 
 /// fx_screenshake. Without an end it lasts a round (D1075).
-fn shake(mut _world: gemrb.world.World, _fx: gemrb.world.LiveEffect) -> Result {
-    // shortcut: a stub that changes nothing, slice 5 of stage 4 of WS-12 writes it
+fn shake(mut world: gemrb.world.World, fx: gemrb.world.LiveEffect) -> Result {
+    let ticks = match fx.effect.timing {
+        1 | 2 | 8 | 9 => world.rules.time.round_size
+        _ => fx.effect.duration.wrapping_sub(world.game.time)
+    }
+    let strength = fx.effect.parameter1
+    // kind 1 shakes against the other direction, but the signs do not count
+    let by = if fx.effect.parameter2 == SHAKE_BY_HALVES {
+        gemrb.geom.Point.new((strength & 0xffff).to_i32(), (strength >> 16).to_i32())
+    } else { gemrb.geom.Point.new(gemrb.world.signed_of(strength), gemrb.world.signed_of(strength)) }
+    world.shake_screen(by, gemrb.world.signed_of(ticks))
     .NotApplied
 }
 
 /// fx_cutscene2: saves the places of the party and starts a cutscene.
-fn start_cutscene(mut _world: gemrb.world.World, _fx: gemrb.world.LiveEffect) -> Result {
-    // shortcut: a stub that changes nothing, slice 5 of stage 4 of WS-12 writes it
+fn start_cutscene(mut world: gemrb.world.World, fx: gemrb.world.LiveEffect) -> Result needs { gemrb.world.Scripts } {
+    if world.is_in_cutscene() { return .NotApplied }
+    if fx.effect.parameter1 != SAVE_NOTHING {
+        let places: Vec<gemrb.formats.SavedPlace> = []
+        for id in world.game.party {
+            if world.actor(id) is .Some(actor) { places.push(gemrb.formats.SavedPlace { area: actor.motion.area_name, position: actor.core.position }) }
+        }
+        if fx.effect.parameter1 == SAVE_PLACES { world.game.places = places } else { world.game.plane_places = places }
+    }
+    world.control.screen_flags |= gemrb.world.SCREEN_CUTSCENE
+    let name = if fx.effect.parameter2 != 0 { gemrb.world.name_of(fx.effect.resource) } else { "cut250a" }
+    if world.named_action("startcutscene") is .Some(action) { world.add_action(.Game, gemrb.world.Action { text0: name, ..action }) }
     .NotApplied
 }
 
 /// fx_modify_global_variable, or for a target fx_modify_local_variable. The name is whole (D1073, D1074).
-fn change_variable(mut _world: gemrb.world.World, mut _fx: gemrb.world.LiveEffect, _target: Option<gemrb.world.ActorId>) -> Result {
-    // shortcut: a stub that changes nothing, slice 5 of stage 4 of WS-12 writes it
+fn change_variable(mut world: gemrb.world.World, mut fx: gemrb.world.LiveEffect, target: Option<gemrb.world.ActorId>) -> Result {
+    if fx.effect.is_variable == 0 {
+        let bytes = fx.effect.resource.to_bytes()
+        // in C++ a name ends where its first part is empty
+        if !bytes.is_empty() { for part in [fx.effect.resource2, fx.effect.resource3] { bytes.append_copy(part.to_bytes()) } }
+        fx.effect.variable = gemrb.strings.VarName.from_field(bytes)
+        fx.effect.is_variable = 1
+    }
+    if target.is_none() && fx.effect.variable.is_empty() { fx.effect.variable = gemrb.strings.VarName.new(NAMELESS) }
+    let (name, amount, adds) = (fx.effect.variable, fx.effect.parameter1, fx.effect.parameter2 != 0)
+    let scope: gemrb.world.ScriptableRef = if target is .Some(id) { .Actor(id) } else { .Game }
+    let _ = world.modify_core(scope) { mut c =>
+        let old = if adds { c.locals.get_cloned(name) ?? 0 } else { 0 }
+        c.locals.insert(name, old.wrapping_add(amount))
+    }
     .NotApplied
 }
 
 /// fx_floattext
-fn float_text(mut _world: gemrb.world.World, mut _fx: gemrb.world.LiveEffect, _target: gemrb.world.ActorId) -> Result needs { std.Log, gemrb.res.Resources } {
-    // shortcut: a stub that changes nothing, slice 5 of stage 4 of WS-12 writes it
-    .NotApplied
+fn float_text(mut world: gemrb.world.World, mut fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId) -> Result needs { std.Log, gemrb.res.Resources } {
+    let kind = fx.effect.parameter2
+    if kind == VERBAL {
+        world.say_over_head(target, fx.effect.parameter1.to_u64())
+        return .NotApplied
+    }
+    if kind != AT_TIMES && kind != FROM_LIST {
+        world.show_over_head(target, fx.effect.parameter1)
+        return .NotApplied
+    }
+    let speaks = number_of(world, target, gemrb.ie.IE_EXTSTATE_ID, false) & gemrb.ie.EXTSTATE_FLOATTEXTS != 0
+    if kind == AT_TIMES {
+        // only the first of these effects works in a refresh
+        if speaks { return .Applied }
+        let _ = world.modify_actor(target) { mut a => a.modified[gemrb.ie.IE_EXTSTATE_ID.to_u64()] |= gemrb.ie.EXTSTATE_FLOATTEXTS }
+        speaks = true
+        if fx.effect.resource.is_empty() { fx.effect.resource = gemrb.strings.ResRef.new("CYNICISM") }
+        if fx.effect.parameter1 != 0 {
+            fx.effect.parameter1 -= 1
+            return .Applied
+        }
+        fx.effect.parameter1 = gemrb.world.to_bits(world.roll(1, 500) + 500)
+    }
+    if speaks {
+        let lines = numbers_of(mut world, fx.effect.resource)
+        if !lines.is_empty() { world.show_over_head(target, lines[world.rng.between_u64(0, lines.len() - 1) ?? 0]) }
+    }
+    .Applied
 }

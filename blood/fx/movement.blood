@@ -25,6 +25,28 @@ const MOST_ILLUSION_RANGE: u32 = 15
 /// Locks from this difficulty on stay closed.
 const LOCKED_FOR_GOOD: u32 = 100
 
+// kinds of fx_wing_buffet. All others push away from the source.
+const PUSH_TOWARDS: u32 = 4
+const PUSH_FIXED: u32 = 5
+const PUSH_FORWARD: u32 = 6
+const PUSH_BACKWARD: u32 = 7
+
+/// The way of a push for each direction from S on, in sixteenths across and twelfths down.
+const PUSHES: [(i32, i32); 16] = [
+    (0, 12), (-4, 9), (-8, 6), (-12, 3), (-16, 0), (-12, -3), (-8, -6), (-4, -9), (0, -12), (4, -9), (8, -6), (12, -3), (16, 0), (12, 3), (8, 6), (4, 9),
+]
+
+/// Nobody with a larger circle is pushed.
+const LARGEST_PUSHED: u8 = 5
+
+/// AV_BUFFET_IMMUNITY, of `Avatar.flags`.
+const BUFFET_IMMUNITY: u32 = 0x1000
+
+/// In pixels: nobody jumps to an enemy who is as near as this.
+const NEAR_ENOUGH: u32 = 20
+
+const JUMP_FLASH_SPEED: i32 = 0x50
+
 /// fx_dimension_door. Nobody moves without an area or an owner who is a person (D1068), nor for another kind (D1069).
 fn dimension_door(mut world: gemrb.world.World, fx: gemrb.world.LiveEffect, owner: Option<gemrb.world.ScriptableRef>, target: gemrb.world.ActorId) -> Result {
     let .Some(actor) = world.actor(target) else { return .NotApplied }
@@ -160,13 +182,73 @@ fn find_traps(mut world: gemrb.world.World, fx: gemrb.world.LiveEffect, target: 
 }
 
 /// fx_wing_buffet: pushes somebody who is not too large, in each refresh by the time since the last one.
-fn wing_buffet(mut _world: gemrb.world.World, mut _fx: gemrb.world.LiveEffect, _target: gemrb.world.ActorId) -> Result needs { std.Log, gemrb.res.Resources } {
-    // shortcut: a stub that changes nothing, slice 5 of stage 4 of WS-12 writes it
+@overflow(wrap)
+fn wing_buffet(mut world: gemrb.world.World, mut fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId) -> Result {
+    let .Some(actor) = world.actor(target) else { return .NotApplied }
+    if actor.drawing.animation is .Some(animation) {
+        if animation.avatar.circle_size > LARGEST_PUSHED || animation.avatar.flags & BUFFET_IMMUNITY != 0 { return .NotApplied }
+    }
+    if actor.core.area.is_none() { return .Applied }
+    let now = world.game.time
+    if fx.effect.first_apply != 0 {
+        fx.effect.parameter4 = now
+        return .Applied
+    }
+    let ticks = gemrb.world.signed_of(now - fx.effect.parameter4)
+    if ticks == 0 { return .Applied }
+
+    let (place, own) = (actor.core.position, actor.motion.orientation)
+    let way = match fx.effect.parameter2 {
+        PUSH_TOWARDS => gemrb.geom.Orientation.facing(place, fx.effect.source)
+        PUSH_FIXED => gemrb.geom.Orientation.from_index((fx.effect.parameter3 & 15).to_i32())
+        PUSH_FORWARD => own
+        PUSH_BACKWARD => own.reflected()
+        _ => gemrb.geom.Orientation.facing(fx.effect.source, place)
+    }
+    let (x, y) = PUSHES[way.index().to_u64()]
+    let strength = gemrb.world.signed_of(fx.effect.parameter1)
+    let to = gemrb.geom.Point.new(place.x + x * strength * ticks / 16, place.y + y * strength * ticks / 12)
+    // too little, which adds up until the next time
+    if to == place { return .Applied }
+    world.set_position(target, to)
+    fx.effect.parameter4 = now
+    .Applied
+}
+
+/// fx_teleport_to_target: to one of the living enemies whom the target sees. Without one nothing happens (D1179).
+fn jump_to_enemy(mut world: gemrb.world.World, _fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId) -> Result {
+    let .Some(area) = world.area_of(target) else { return .NotApplied }
+    if has_state(world, target, gemrb.ie.STATE_DEAD) { return .NotApplied }
+    let .Some(actor) = world.actor(target) else { return .NotApplied }
+    let place = actor.core.position
+    let enemies: Vec<(u32, gemrb.world.ActorId)> = []
+    for id in world.actors_who(area, { one => one.stat(gemrb.ie.IE_EA) == gemrb.ie.EA_ENEMY }) {
+        if id == target || !world.can_see_actor(.Actor(target), id, gemrb.world.GA_NO_DEAD | gemrb.world.GA_NO_HIDDEN) { continue }
+        let .Some(other) = world.actor(id) else { continue }
+        if is_protected_from(world, other, actor) { continue }
+        enemies.push((gemrb.geom.squared_distance(place, other.core.position), id))
+    }
+    if enemies.is_empty() { return .NotApplied }
+    // the nearest one first, and of two at the same distance the last one of the area
+    enemies.reverse()
+    enemies.sort_by { a, b => a.0.cmp(b.0) }
+    let (_, victim) = enemies[(world.roll(1, enemies.len().to_i32()) - 1).to_u64()]
+    let .Some(goal) = world.actor(victim) else { return .NotApplied }
+    let .Some(jumper) = world.actor(target) else { return .NotApplied }
+    if goal.personal_distance(jumper) <= NEAR_ENOUGH { return .NotApplied }
+    let to = goal.core.position
+    world.set_position(target, to)
+    change_color(mut world, target, EVERYWHERE, .Add, JUMP_FLASH_SPEED, 0xffffff00, 0)
     .NotApplied
 }
 
-/// fx_teleport_to_target: to one of the living enemies of the area. Without one nothing happens (D1179).
-fn jump_to_enemy(mut _world: gemrb.world.World, _fx: gemrb.world.LiveEffect, _target: gemrb.world.ActorId) -> Result {
-    // shortcut: a stub that changes nothing, slice 5 of stage 4 of WS-12 writes it
-    .NotApplied
+/// Protection:Creature hides somebody from those with a value of the kind that it names.
+priv fn is_protected_from(world: gemrb.world.World, actor: gemrb.world.Actor, seeing: gemrb.world.Actor) -> bool {
+    let .Some(opcode) = world.rules.opcode("Protection:Creature") else { return false }
+    for i in 0..IDENTITY.len() {
+        let value = if IDENTITY[i] == gemrb.ie.IE_CLASS { world.active_class(seeing) } else { seeing.stat(IDENTITY[i]) }
+        let kind = i.to_u32() + 2
+        if actor.effects.effects.any({ one => gemrb.world.matches(one.effect, opcode) && one.effect.parameter1 == value && one.effect.parameter2 == kind }) { return true }
+    }
+    false
 }
