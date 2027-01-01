@@ -216,6 +216,15 @@ fn World.show_stand_in(mut world: World, p: Projectile) {
     world.areas[index].projectiles[place] = p.stand_in()
 }
 
+/// Takes over the end that an effect has given to the stand-in (`end_projectiles`), before another one takes its place.
+fn World.take_end(world: World, mut p: Projectile) {
+    let .Some(area) = p.area else { return }
+    let .Some((index, place)) = world.projectile_place(area, p.number) else { return }
+    if world.areas[index].projectiles[place].state != .Expired { return }
+    p.effects = EffectList {}
+    p.state = .Expired
+}
+
 /// Projectile::Update, for one that is not in the list.
 fn World.update_projectile(mut world: World, mut p: Projectile, now: u64) needs { std.Log, gemrb.res.Resources, Effects } {
     if p.state == .Expired { return }
@@ -619,7 +628,7 @@ priv fn World.next_travel_state(mut world: World, mut p: Projectile) -> Projecti
     if p.data.area.is_some() { return world.end_travel(mut p) }
 
     if p.state == .Travelling {
-        if flags & PEF_DEFSPELL != 0 { world.apply_default(p) }
+        if flags & PEF_DEFSPELL != 0 { world.apply_default(mut p) }
         if !p.data.arrival_sound.is_empty() { world.stop_missile(mut p) }
         world.payload(mut p)
         return .Hit
@@ -720,11 +729,12 @@ priv fn World.update_sound(mut world: World, mut p: Projectile) {
 // the hit
 
 /// ApplyDefault: the spell with the name of the projectile, on its caster.
-fn World.apply_default(mut world: World, p: Projectile) needs { Effects } {
+fn World.apply_default(mut world: World, mut p: Projectile) needs { Effects } {
     let .Some(area) = p.area else { return }
     let .Some(caster) = world.actor_in(area, p.caster) else { return }
     world.show_stand_in(p)
     Effects.apply_spell(mut world, p.name, caster, .Some(.Actor(caster)), p.level)
+    world.take_end(mut p)
 }
 
 /// Payload: what happens to the target. The effects are used up.
@@ -757,9 +767,12 @@ priv fn World.payload(mut world: World, mut p: Projectile) needs { std.Log, gemr
         }
         return
     }
-    if !success.is_empty() { Effects.apply_spell(mut world, success, target, .Some(owner), p.level) }
+    if !success.is_empty() {
+        Effects.apply_spell(mut world, success, target, .Some(owner), p.level)
+        world.take_end(mut p)
+    }
     if p.data.ext_flags & PEF_RGB != 0 { world.flash(p, target) }
-    if effects.effects.is_empty() { return }
+    if effects.effects.is_empty() || p.state == .Expired { return }
     // ProcessEffects: those that are not for the target of the spell go first
     let others = EffectList { effects: [one.clone() for one in effects.effects if !one.is_for_target()] }
     if !others.effects.is_empty() { world.apply_list(others, target, owner) }
@@ -860,6 +873,8 @@ fn World.hit_line(mut world: World, mut p: Projectile, first: u64, last: u64) ne
             // the place follows the target
             Effects.apply(mut world, p.effects, target, owner, NOWHERE)
             p.line_targets.insert(target.id, time)
+            world.take_end(mut p)
+            if p.effects.effects.is_empty() { return }
         }
         begin = end + 1
     }
