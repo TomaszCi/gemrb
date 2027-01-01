@@ -134,3 +134,121 @@ Rules without a version:
 The 32 wrong versions ran on bc0c4f711 in four parts: all 32 caught, none survived.
 
 Added by the orchestrator: the coder of slice 5 found that a projectile whose own effect removes its number while it explodes is not ended, as `update_in_list` (`world/projectile.blood:197`) writes the old state back. C++ ends it. It is a mistake of the port and no defect of C++, and is corrected with this round.
+
+# Part B, slice 5 (area)
+
+State: the diff `c3e9c5473..e263763bf` is read against `FXOpcodes.cpp`, `Map.cpp`, `Projectile.cpp`, `GSUtils.cpp`, `Matching.cpp` and `Targets.cpp`. Everything comes from reading. Nothing was built, and no test and no wrong version was run.
+Paths as in part A. The names `h01` to `h08` are the wrong versions in `mutants-stage4-1b.txt`.
+
+No finding is high or medium, seven are low.
+
+## Findings of part B
+
+### 8. `impl` and `test`, low: FloatText of the kind 3 sounds or shows its line in another way than C++
+
+`world/speech.blood:134` to 150, `say_over_head`, against `GSUtils.cpp:436` to 540. It is used only if there is no text, or the creature is exportable. Three cases:
+
+- An enemy without a sound set, whose animation has a sound for this number: C++ uses the channel `Monster`. Blood uses `DIALOG`, as `voice_channel` knows only members and others. `play_voice` has the rule for enemies, this function does not.
+- A member without a sound set: C++ plays with the voice of the party, without a place. Blood always gives `.SpatialVoice` and a place. C++ does this also for others during a cutscene or a dialog.
+- An exportable member with the sound set `main`, no sound folder, a text, and a number that is not in `MAIN_FILES`: C++ has an empty sound and shows the text over the head. Blood calls `play_voice`, which writes it with `show_line` into the window of messages.
+
+The vectors of T826 give `protagon` two texts and one without, and never set the exportable flag or a sound set, so they see none of it.
+Smallest correction: in `say_over_head` the channel and the preset as in `play_voice`, and for an empty `voice_name` without a folder `show_over_head`.
+
+### 9. `spec`, `impl` and `test`, low: a short name gets the next resource behind it (D1073)
+
+- `area.blood:242`, `change_variable`, and `design.md`, "Slice 5": "the three resources one after the other, each without its zeros".
+- C++ moves the second resource to the byte 8 and the third to the byte 16 (`FX:7309`, 7948). So a part with fewer than 8 letters ends the name, as the zero stays. Apart from the cut after 9 bytes the name of C++ is right.
+- Case: `Resource` is `EVAR`, `Resource2` is `JUNK`. C++ sets `EVAR`. Blood sets `EVARJUNK`, so a script that asks for `EVAR` finds nothing. The same with 8 letters, an empty second and a filled third resource: C++ means the 8 letters, Blood adds the third.
+- Here Blood is wrong where C++ is right. It needs an effect file with something in a field that it does not use, so it is rare.
+- Smallest correction: stop behind the first part that has fewer than 8 letters. The comment in line 241 then holds for each part. T826 has only full parts before the last one, so one case more.
+
+### 10. `test`, low: nothing tests whom a jump sees
+
+- `movement.blood:226` and 228, `jump_to_enemy`. Compared with `DoObjectChecks` (`Matching.cpp:96`) the code is right: invisibility, range, line of sight and Protection:Creature with the kinds 2 to 8.
+- No input of `opcodes that push and jump` and of the test for D1179 makes an enemy invisible, changes a visual range or gives somebody Protection:Creature.
+- Case: without the whole line 228, or with the two persons exchanged (`h08`), each of the vectors stays the same. In the game the jump would go to an enemy who is protected.
+- Two enemies at the same distance are only ever at the same spot, so `reverse()` in line 233 has no test either.
+- Smallest correction: one Blood test with an invisible enemy, one with a protected one and one out of sight, each alone, and two at the same distance on both sides.
+
+### 11. `spec`, low: who tracks once tracks for good, and nothing says so
+
+- `SetTracker` (`GameControl.cpp:94`) has one caller, and only the drawing takes the tracker back, when he is not in the area any more (572). The end of the effect does not. Blood does the same: `control.tracker` is set in `area.blood:170` and nothing ever clears it.
+- Case: Reveal:Tracks for 5 seconds. The marks of all creatures in reach stay after the 5 seconds, until the tracker leaves the area.
+- This is state that is left behind, which the plan looks for, but it is neither a D row nor an open point (104 to 136).
+- Smallest correction: an open point for the user. The port stays.
+
+### 12. `spec`, low: the rows of D1176 and D1091 say more than the code does
+
+- D1176 in `blood/AGENTS.md:791`: notes, projectiles and animations "without an owner or an area" use a null pointer. Without an area C++ uses none: it asks for it (`FX:7132`, 7143, 7479, 8580). A note then stays in the list and waits, in Blood too (`area.blood:123`, 133), and does not "end" as the row says.
+- The first three need a missing owner **and** a missing target. Only AlterAnimation needs the owner alone.
+- The line 8594 is the projectile of AlterAnimation. The null pointer is in 8579. The number is wrong in `AGENTS.md`, `proposal.md:147` and the comment in `opcode_area_tests.blood:426`.
+- D1091 in `AGENTS.md`: "the sight of the origin counts". For a trap both must see each other, as `spec.md` and `design.md` say.
+
+### 13. `spec`, low: one row of "What waited for stage 4" is not done
+
+- `design.md:1434`: slices 1 and 3 correct the comments `WorldVectorsOpcodes.h:1701` and 2827. They are now in 1703 and 2829, and `git log -L` shows no change since stage 3. They still say that the handler "belongs to stage 4" and "(CheckPuppet, stage 4)".
+- Smallest correction: correct the two comments. No vector changes.
+
+### 14. `test`, low: no trap comes from a spell
+
+- All tests of T823 give the effect to the queue by hand (`added_from`, `added_by`). `make.py` has no spell with `SetTrap`.
+- In the game it is an effect of a spell of the thief: a projectile brings it, and the place comes from there. This is the caller that the game uses, and no test goes through it.
+- From reading, the way is right: `apply_effect` fills a missing place with that of the target, and a trap that is launched during a step comes into the list beside its stand-in.
+- Smallest correction: one Blood test that casts a spell with SetTrap and another effect behind it, and finds one trap at the thief, the other effect, and the name of the spell.
+
+## The projectile that removes its own number (known, for its correction)
+
+Three things that the correction has to keep:
+
+- To look at the state of the stand-in after the step is not enough. `show_stand_in` (`projectile.blood:213`) puts a new one there before each further target (`explosion.blood:202`), for a fragment (300) and before a spell or a payload (726, 750). So a mark from the first target is gone at the second one.
+- C++ empties the effects at once, so the targets that come after it in the same explosion get none. Blood gives them those of `p`, which is not in the list.
+- C++ does not always end it. `GetNextExplosionState` reads the state after `SecondaryTarget` (`Projectile.cpp:1781`), plays the sound of the area and not the first picture, and after the last explosion it still gives `BURNING_DOWN` (1802). With explosions left it is `EXPIRED`.
+
+`end_projectiles` itself is safe for whoever walks the list: it only marks, and `update_projectiles` takes them out. Children are in no list in both engines.
+
+## What was compared and is right
+
+| What | Verdict |
+|---|---|
+| SetTrap | `end_entry` comes after the numbers and before both casts, so D1175 holds after a delay too. An effect that is in no list has no number, and nothing happens to it. The draws are those of C++, also for SPCL9 |
+| SetTrap with 0 | a door as the owner has the limit 6, and sets the trap with skill 0 and roll 0. A limit of 0 refuses each trap. Both as in C++ |
+| D1070, D1074, D1075, D1085, D1179 | right, and no other place in the C++ code has the same mistake. D1075 covers 1, 2, 8 and 9, which are all timings without an end that reach the handler |
+| D1073 | right for full parts, see finding 9. `FXOpcodes.cpp:5549` reads the whole name already |
+| D1176 | right in the code, see finding 12 for the text |
+| RemoveProjectile, hits, animations | as in C++, also the list of the kind 1 and the range of the enhanced editions |
+| `restart_animation` | the same order as C++: the projectile first, then the sequence, the frame 0 and the parts with their draws |
+| WingBuffet, time stop, weather, notes, Farsee, cutscene | as in C++. The script of the cutscene waits as an action, as planned |
+| `not_ported` | its 138 names were compared with the tables of C++: none is in `FXOpcodes.cpp`, and all are in `IWDOpcodes.cpp` or `PSTOpcodes.cpp` |
+| `shortcut:` | none for stage 4 is left. The one at `not_ported` names stage 6 |
+| "What waited for stage 4" and `next-stage.md` | done, but for finding 13 and what task 2.4.11 (documents) still has to do |
+
+## Unsure, not followed to the end
+
+- A cutscene in a game whose `action.ids` has no `StartCutScene`: the mode begins, and no script is there to end it. C++ runs the script without the name. Whether such a game exists was not looked up.
+- A blind thief sets a trap in front of an enemy who sees him, by D1091. It follows from the decision, but may surprise.
+
+## Wrong versions of part B
+
+`mutants-stage4-1b.txt` has 8 versions. `problems()` of `blood/e2e/mutants.py` has no complaint, so each old text occurs exactly once. They were not run and not compiled. `h08` will probably survive (finding 10).
+
+Rules without a version:
+
+- D1073, D1074, D1176 and D1179
+- the spell of a failed trap, its chance of 25, the name with seven letters and an F, SPCL9 and the level of the thief
+- notes that cannot be changed, the bits of Farsee, tracks in IWD2, and who tracks
+- the lists and kinds of RemoveProjectile, the effects of the target that go with it, and the reach of a projectile in each state
+- the number of a hit, the range and the kinds of change of AlterAnimation
+- the kinds, the size and the remainder of WingBuffet, and the order, the 20 pixels and the color of a jump
+- time stop, weather, the halves of a shaking, the saved places of a cutscene, and the kinds of a float text
+
+## Decisions of the orchestrator on part B
+
+| Finding | Decision |
+|---|---|
+| 8 | corrected: channel and preset as in `play_voice`, and the text over the head if the sound set has no file |
+| 9 | corrected: a name ends behind the first part with fewer than 8 letters. D1073 stays for the cut after 9 bytes |
+| 10, 14 | tests |
+| 11 | an open point, as in C++ |
+| 12, 13 | the texts and the two comments are corrected |
+| the projectile that removes its own number | corrected with the three points of the reviewer, test first |
