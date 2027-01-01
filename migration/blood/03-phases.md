@@ -142,6 +142,23 @@ From `git log --all --date=iso` and `.e2e-first/*/log.md`. History starts on 202
 | WS-15a for demo, BG1, BG2 | 14.6k | 5 | 5 | 15 | 1.7 days by lines, factor 3 and 9 |
 | **Sum** | | | **15** | **39** | |
 
+#### Milestones inside phase 1
+
+What the user can try before the phase ends. The split of the 5 (15) days of WS-15a over its
+[steps](ws-15-gui-scripts.md#steps) is a guess: 0.5 (1.5) for the oracle, 1.5 (4.5) for demo, 2 (6) for bg1, 1 (3) for
+bg2 and the gate.
+
+| Milestone | What the user can try | Work that ends it | Likely | Pessimistic |
+|---|---|---|---|---|
+| demo area in a window | walk and click in the area of the demo. No windows of the scripts | WS-16 | day 9.5, 2027-01-10 | day 23.5, 2027-01-24 |
+| demo playable | start window, new game, inventory, map, save and load | WS-15a step 3 | day 11.5, 2027-01-12 | day 29.5, 2027-01-30 |
+| BG1 playable | the list of the gate by hand, in BG1 | WS-15a step 4, `bg1` | day 13.5, 2027-01-14 | day 35.5, 2027-02-05 |
+| BG2 and the gate | the same in BG2. Phase 1 is reached | WS-15a step 4, `bg2`, and the gate | day 15, 2027-01-16 | day 39, 2027-02-09 |
+
+About 5 of the 15 likely days are margin: the factors make 3 days of the 1.3 that WS-16 has by lines, and 5 of the 1.7
+of WS-15a. The end of WS-16 is the first point that shows whether the margin is needed, so the estimate is made again
+there.
+
 ### All phases
 
 Days from 2027-01-01.
@@ -171,6 +188,6 @@ Not in the numbers: the waits of [What the user has to supply](#what-the-user-ha
 
 - At the end of each phase.
 - After the first stage of WS-13: it shows whether the pace of the opcodes holds for scripts.
-- After the first stage of WS-16 and the start window of `demo` in WS-15a: they give the first measured pace for work
-  against a game.
+- After the first stage of WS-16, at the end of WS-16, and after the start window of `demo` in WS-15a: they give the
+  first measured pace for work against a game, and show how much of the margin of phase 1 is needed.
 - After the first game of 15b (`demo`): it gives the pace for the port of Python.
