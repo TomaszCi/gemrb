@@ -113,7 +113,7 @@ Stage 1, found by reading all of `Effect.*`, `EffectQueue.*`, `EffectMgr.h` and 
 | D1167 | a movement that falls below 0 shows the icon of haste, as the comparison has no sign (4115, 4123) | no icon | yes |
 | D1168 | in the enhanced editions an overlay with a picture of its own stays on the person after its effect has ended, as the name of this picture is asked of the effect, which is already over (`Actor.cpp:1289` to 1322, 9300) | the picture goes | yes |
 | D1169 | a cure of a sanctuary that works at once takes its bit without the reaction, so the next refresh sees no change and the picture stays for good (5114, `Actor.cpp:2871`) | the picture goes with the cure, as in `CureSanctuary` (`Actor.cpp:10997`) | yes |
-| D1170 | a type of thing that was worn once counts as worn for good, as its bit is never cleared (`Inventory.cpp:184`, 251). ApplyEffectItemType asks for it | it counts while a thing of this type is in use | yes |
+| D1170 | a type of thing that was worn once counts as worn for good, as its bit is never cleared (`Inventory.cpp:184`, 251). ApplyEffectItemType asks for it | it counts while a thing of this type is in use. Ammunition of IWD2 counts until it is taken off, as its mark stays | yes |
 | D1171 | a member who leaves the party by a petrification or a replacement after a delay, and loses a worn critical thing with it, is refreshed inside of the handler, and the effect works a second time (4341, 4984, `Game.cpp:382`) | once | yes |
 
 Lines without a file are those of `FXOpcodes.cpp`. The test coder writes "yes" when a run has shown them.

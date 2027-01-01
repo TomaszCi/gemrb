@@ -49,8 +49,8 @@ Stages 1 to 3 are split. The planner of each later stage adds its slices to `des
 - [x] 2.3.8 Stage 3, slice 4 places, implementation: the place of the target in `queue.blood`, `fx/{movement,pictures}.blood`, lists from 2DA files
 - [x] 2.3.9 Stage 3, slice 5 spells, vectors and tests: first T800 for D989, D991 and D994, then T794 to T798 and T802 with D1061, D1067 and D1068, and the undo of D1152 (the last finding of 2.1.14)
 - [x] 2.3.10 Stage 3, slice 5 spells, implementation: `fx/{spells,familiars,summons}.blood`, and the spells that an effect teaches in `actor_loader.blood`
-- [ ] 2.3.11 Stage 3 documents: `blood/AGENTS.md`, `migration/blood/ws-12-effects.md` with what stages 1 and 2 left, and row 28 there
-- [ ] 2.3.12 Stage 3 review, round 1, with wrong versions for each handler in the table "The handlers that refresh" of `design.md`
+- [x] 2.3.11 Stage 3 documents: `blood/AGENTS.md`, `migration/blood/ws-12-effects.md` with what stages 1 and 2 left, and row 28 there
+- [x] 2.3.12 Stage 3 review, round 1, with wrong versions for each handler in the table "The handlers that refresh" of `design.md`
 - [ ] 2.3.13 Stage 3 review, round 2: the corrections of round 1, with at most 15 wrong versions
 - [ ] 2.3.14 Stage 3 gate: `vectors_e2e.py`, then `blood/check.sh full`
 - [ ] 2.3.15 Stage 3 commit, with `next-stage.md` for stage 4
