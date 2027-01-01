@@ -1722,6 +1722,53 @@ static void SummonOpcodes(VectorFile& file, const std::string& game)
 	}
 }
 
+// Poison with the numbers 1, 127, 128, 200, 255 and 300 for an icon of its own, on the member: "number = icons" when it is added. A disease and a regeneration use the same function, but show it only when they do something (D1028)
+static void OwnIcons(VectorFile& file, const std::string& game)
+{
+	const OpcodePeople people = HarmWorld(game);
+	Actor* who = people.who;
+	const SavedPerson start(who);
+	Section s(file, "icons of a poison above 127 in " + game, Section::ALL);
+	for (const int icon : { 1, 127, 128, 200, 255, 300 }) {
+		start.Restore();
+		auto fx = OpcodeEffect(OpcodeNumber("State:Poisoned"), 1, 2, FX_DURATION_INSTANT_PERMANENT_AFTER_BONUSES, 0);
+		fx->IsVariable = ieWord(icon);
+		AddedBy(people.other, who, std::move(fx));
+		s.Line("{} = {}", icon, IconsOf(who->PCStats->States));
+		Events();
+	}
+}
+
+// SummonCreature itself, as spells and scripts call it: sides 0..5, summoner 0..2 (the member, the enemy, nobody), target 0..2 (somebody neutral, the enemy, nobody), levels 0, 25 and 1000 in turn, and in every other case the creatures do not count as summoned
+// ones. They are rabbits with an experience of 10 that are worth 50. "side summoner target level marks; triggers of the summoner", the newcomers.
+static void ManySummons(VectorFile& file, const std::string& game)
+{
+	std::string rabbit = ReadAll(RepoPath("demo/override/rabbit.cre"));
+	rabbit[0x14] = 50;
+	rabbit[0x18] = 10;
+	const OpcodePeople people = OpcodeWorld(game, { { "zzmany.cre", rabbit } });
+	Map* map = people.who->GetCurrentArea();
+	Actor* const summoners[] = { people.who, people.other, nullptr };
+	Actor* const targets[] = { people.neutral, people.other, nullptr };
+	Section s(file, "several creatures from one summons in " + game);
+	int n = 0;
+	for (int side = 0; side < 6; ++side) {
+		for (int by = 0; by < 3; ++by) {
+			for (int at = 0; at < 3; ++at, ++n) {
+				const int level = std::vector<int> { 0, 25, 1000 }[(side + by + at) % 3];
+				const bool marks = n % 2 == 0;
+				Actor* summoner = summoners[by];
+				if (summoner) (summoner->*Get(TriggersOf())).clear();
+				const size_t count = map->GetAllActors().size();
+				core->SummonCreature(ResRef("ZZMANY"), ResRef(), summoner, targets[at], Point(700, 900), side, level, nullptr, marks);
+				s.Line("{} {} {} {} {}; triggers {}{}", side, by, at, level, int(marks), summoner ? Triggers(summoner) : "-", NewcomersText(map, count));
+				while (map->GetAllActors().size() > count) map->RemoveActor(map->GetAllActors().back());
+				Events();
+			}
+		}
+	}
+}
+
 static void OpcodeVectors(VectorFile& file)
 {
 	for (const char* game : { "bg2", "iwd2" }) Guarded(file, fmt::format("opcodes: delayed stuns in {}", game), [&] { DelayedStuns(file, game); });
@@ -1764,6 +1811,8 @@ static void OpcodeVectors(VectorFile& file)
 		{ "slots", { "bg2", "how", "iwd2" }, SlotOpcodes },
 		{ "things", { "bg2", "how" }, ThingOpcodes },
 		{ "summons", { "bg2", "how" }, SummonOpcodes },
+		{ "own icons", { "bg2" }, OwnIcons },
+		{ "many summons", { "bg2" }, ManySummons },
 	});
 }
 
@@ -1970,7 +2019,7 @@ static void KnownOpcodes(VectorFile& file)
 	});
 	// Seed 7522. Invisibility with the kinds 0 and 1, blindness, haste and slowness with the timings 9 and 1: "opcode kind timing step result OpcodeFacts" when it is added, in four refreshes, when its cure is added
 	// (Cure:Invisible, Cure:Blind, slowness for haste and haste for slowness, these two with the timing 9), and in the refresh after it
-	for (const char* game : { "bg2", "bg2ee" }) {
+	for (const char* game : { "bg2", "bg2ee", "iwd2", "pst" }) {
 		const std::string lasting = fmt::format("states that last for good in {} (D1029, D1035, D1037, D1038)", game);
 		Guarded(file, "opcodes: " + lasting, [&] {
 			const OpcodePeople people = StateWorld(game);
@@ -2199,6 +2248,85 @@ static void KnownOpcodes(VectorFile& file)
 				s.Line("{} {} ={}, {} {}", which, level, SlotsMore(who), who->spellbook.GetMemorizableSpellsCount(0, 9, true), who->spellbook.GetMemorizableSpellsCount(1, 9, true));
 				Gone(map, who);
 			}
+		}
+	});
+	// Seed 7613, 40 times: a dispelling of the level 10 that begins after a second, with a magic weapon in use and four marks of the same level: "number draws number = marks that are left" when the second is over
+	const std::string twice = "a dispelling with a delay that takes a magic weapon (D1158)";
+	Guarded(file, "opcodes: " + twice, [&] {
+		const OpcodePeople people = HarmWorld("bg2");
+		Actor* who = people.who;
+		const SavedPerson start(who);
+		Section s(file, twice, Section::ALL);
+		Seed(7613);
+		for (int n = 0; n < 40; ++n) {
+			start.Restore();
+			WearAndHold(who, "m0:wsword", "m0");
+			for (int i = 0; i < 4; ++i) {
+				auto mark = OpcodeEffect(MARK, i, 0, FX_DURATION_INSTANT_PERMANENT_AFTER_BONUSES, 0);
+				mark->CasterLevel = 10;
+				mark->Resistance = FX_CAN_DISPEL;
+				who->fxqueue.AddEffect(std::move(mark));
+			}
+			auto fx = OpcodeEffect(OpcodeNumber("DispelEffects"), 0, 3 << 16 | 1, FX_DURATION_DELAY_PERMANENT, 1);
+			fx->CasterLevel = 10;
+			AddedBy(people.other, who, std::move(fx));
+			Draws();
+			core->GetGame()->GameTime = EFFECT_TIME + core->Time.defaultTicksPerSec;
+			who->RefreshEffects();
+			const int draws = Draws();
+			std::vector<int> left;
+			const EffectQueue& queue = who->fxqueue;
+			auto iter = queue.GetFirstEffect();
+			while (const Effect* one = queue.GetNextEffect(iter)) {
+				if (one->Opcode == MARK && one->TimingMode != FX_DURATION_JUST_EXPIRED) left.push_back(int(one->Parameter1));
+			}
+			s.Line("{} draws {} = {}", n, draws, Listed(left));
+			Events();
+		}
+	});
+	// The glow of a weapon with the colors 0, 5, 31 and 78 of the palette of PST on somebody new: "color ColorMore" in a refresh. The palette has a name of its own, as StartEngine puts another one in the place of MPALETTE, which has only 12 colors in a row
+	const std::string glows = "the glow of a weapon (D1159)";
+	Guarded(file, "opcodes: " + glows, [&] {
+		std::string settings = ReadAll(RepoPath("gemrb/unhardcoded/bg2/gemrb.ini"));
+		const std::string line = "Palette32 = MPALETTE";
+		const size_t place = settings.find(line);
+		if (place == std::string::npos) Fail(__LINE__);
+		settings.replace(place, line.size(), "Palette32 = GLOWPAL");
+		Map* map = OpcodeWorld("bg2", { { "gemrb.ini", settings }, { "glowpal.bmp", ReadAll(RepoPath("gemrb/unhardcoded/pst/MPALETTE.bmp")) } }).who->GetCurrentArea();
+		const Item* sword = gamedata->GetItem(ResRef("WSWORD"));
+		if (!sword) Fail(__LINE__);
+		Section s(file, glows, Section::ALL);
+		for (const int color : { 0, 5, 31, 78 }) {
+			Actor* who = NewTarget(map, 7691, {});
+			who->fxqueue.AddEffect(sword->BuildGlowEffect(color));
+			who->RefreshEffects();
+			s.Line("{}{}", color, ColorMore(who));
+			Gone(map, who);
+		}
+	});
+	// Two swords of one name, one of them in the backpack. The other one is in use and removed after a second ("worn"), or it is a magic one for a second ("magic"): "case ticks = slots with a sword, slot in use" in refreshes after 0, 14, 15 and 16 ticks
+	const std::string removal = "a removal that takes more than one thing (D1161)";
+	Guarded(file, "opcodes: " + removal, [&] {
+		const OpcodePeople people = HarmWorld("bg2");
+		Map* map = people.who->GetCurrentArea();
+		Section s(file, removal, Section::ALL);
+		for (const bool isWorn : { true, false }) {
+			Actor* who = NewTarget(map, 7692, {});
+			WearAndHold(who, isWorn ? "w0:wsword b0:wsword" : "b0:wsword", isWorn ? "w0" : "-");
+			auto fx = OpcodeEffect(OpcodeNumber(isWorn ? "Item:Remove" : "Item:CreateMagic"), 0, 0, isWorn ? FX_DURATION_DELAY_PERMANENT : FX_DURATION_INSTANT_LIMITED, 1);
+			fx->Resource = ResRef("WSWORD");
+			AddedBy(people.other, who, std::move(fx));
+			for (const int ticks : { 0, 14, 15, 16 }) {
+				core->GetGame()->GameTime = EFFECT_TIME + ticks;
+				who->RefreshEffects();
+				std::vector<int> swords;
+				for (int i = 0; i < who->inventory.GetSlotCount(); ++i) {
+					const CREItem* item = who->inventory.GetSlotItem(i);
+					if (item && item->ItemResRef == "WSWORD") swords.push_back(i);
+				}
+				s.Line("{} {} = {} {}", isWorn ? "worn" : "magic", ticks, Listed(swords), who->inventory.GetEquipped());
+			}
+			Gone(map, who);
 		}
 	});
 }

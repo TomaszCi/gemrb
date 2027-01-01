@@ -402,7 +402,45 @@ priv fn opcode_regeneration(game: str) needs {
     v.assert_equal("world.txt", "opcodes of regeneration in $game")?
 }
 
+/// An icon is a byte with a sign in C++, so 300 is 44 and 255 is none.
+test "T762 the icons of a poison above 127" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { Without(state_files("bg2")?, "fistweap"), Creatures.Files, Scripts.Off, Noted } {
+            provide { TiedEffects } {
+                let (world, who, other, _) = opcode_world()?
+                let start = saved_person(world, who)?
+                let got: Vec<str> = []
+                for icon in [1u16, 127, 128, 200, 255, 300] {
+                    restore_person(mut world, start)
+                    let fx = opcode_effect(world.rules.opcode("State:Poisoned").get()?, 1, 2, PERMANENT_AFTER_BONUSES, 0)
+                    fx.effect.is_variable = icon
+                    let _ = added_by(mut world, other, who, fx)
+                    got.push("$icon = ${icons_text(saved_person(world, who)?.icons)}")
+                    let _ = fight_events_text(mut world)
+                }
+                assert got == gemrb.testkit.section_lines("world.txt", "icons of a poison above 127 in bg2")?
+            }
+        }
+    }
+}
+
 test "T764 regeneration" { provide { std.sys.Host, std.Log.Null } { check_opcodes("regeneration", ["bg2", "iwd2"])? } }
+
+/// What C++ leaves of the effects where the end of the weapon refreshes him, so that the dispelling works twice (D1158).
+priv fn dispelled_twice(start: EffectList, now: EffectList, level: u32, mut rng: gemrb.rng.Rng) -> EffectList {
+    let list = now.clone()
+    for pass in 0..2 {
+        for i in 0..start.effects.len() {
+            let one = start.effects[i].effect
+            if one.resistance & CAN_DISPEL == 0 { continue }
+            if pass == 0 { list.effects[i].effect.timing = one.timing }
+            let roll = rng.between(1, 100) ?? 0
+            let lead = level.to_i64() - one.caster_level.to_i64()
+            if roll == 100 || (roll != 1 && roll < 50 + (if lead > 0 { 5 } else { 10 }) * lead) { list.effects[i].effect.timing = JUST_EXPIRED }
+        }
+    }
+    list
+}
 
 priv fn opcode_dispels(game: str) needs {
     Notes, Effects, Scripts, GuiRules, Creatures, std.Log, gemrb.res.Resources, std.sys.Fs, std.test.Asserts
@@ -444,10 +482,17 @@ priv fn opcode_dispels(game: str) needs {
                 ""
             }
             // the weapon that goes draws before the effects do
-            if had_weapon && world.carried(who, place).is_none() { let _ = old.next() }
-            if rolls is .Some(of) && draws(mut old.clone(), world.rng) != 0 {
-                let like_cpp = dispelled_by_cpp(list, world.actor(who).get()?.effects, std.u32.MAX, of, old.clone())
-                put_queue(mut world, who, like_cpp)
+            let is_taken = had_weapon && world.carried(who, place).is_none()
+            if is_taken { let _ = old.next() }
+            let rolled = draws(mut old.clone(), world.rng)
+            if rolls is .Some(of) && rolled != 0 {
+                let now = world.actor(who).get()?.effects.clone()
+                if is_taken && timing == AFTER_DELAY && step != "added" {
+                    let count = [one.id for one in list.effects if one.effect.resistance & CAN_DISPEL != 0].len()
+                    if rolled != count { std.test.fail_msg("case $n: $rolled rolls for $count effects") }
+                    put_queue(mut world, who, dispelled_twice(list, now, of, mut old))
+                    world.rng = old
+                } else { put_queue(mut world, who, dispelled_by_cpp(list, now, std.u32.MAX, of, old)) }
             }
             v.line("$n $step$result ${opcode_facts(mut world, before, mut rng)?}${harm_facts(world, who, "magic")?}")
         }
@@ -535,6 +580,28 @@ test "T765 turning undead without an owner does nothing (D1157)" {
     }
 }
 
+/// As below. The refresh finds the effect as it is after this damage: nothing is left of 0 percent, and the mold has no die any more. Before it, both would hurt again.
+test "T762 T763 what starts with a delay and kills hurts only once" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { Without(state_files("bg2")?, "fistweap"), Creatures.Files, Scripts.Off, Noted } {
+            provide { TiedEffects } {
+                let (world, _, other, _) = opcode_world()?
+                // 1 percent of 60 is 0, and the kind 12 is a mold touch
+                for (name, kind) in [("State:Poisoned", 1u32), ("State:Diseased", 12)] {
+                    let who = new_target(mut world, [(gemrb.ie.IE_HITPOINTS, 1)])?
+                    let _ = added_by(mut world, other, who, opcode_effect(world.rules.opcode(name).get()?, 1, kind, 3, 3))
+                    world.control.options.insert(REFRESHES.clone(), 1)
+                    world.game.time = EFFECT_TIME + 50
+                    world.refresh_effects(who)
+                    assert world.control.options.get_cloned(REFRESHES) == .Some(0)
+                    let hits = [one.id for one in world.actor(who).get()?.core.triggers if one.id == TOOK_DAMAGE].len()
+                    if hits != 1 { std.test.fail_msg("$name: $hits times") }
+                }
+            }
+        }
+    }
+}
+
 /// The damage kills, and the first effect of the death refreshes the target while the handler still works. A second split would take a percentage of the percentage.
 test "T762 T763 a percentage that starts with a delay is split once" {
     provide { std.sys.Host, std.Log.Null } {
@@ -560,22 +627,26 @@ test "T762 T763 a percentage that starts with a delay is split once" {
     }
 }
 
-/// The weapon refreshes the target while the effect works for the first time.
+/// The weapon refreshes the target while the effect works for the first time, and so does the one that it takes the place of. Of two equal ones the first is the best.
 test "T755 a berserk that starts with a delay takes a weapon only once" {
     provide { std.sys.Host, std.Log.Null } {
         provide { Without(state_files("bg2")?, "fistweap"), Creatures.Files, Scripts.Off, Noted } {
             provide { TiedEffects } {
                 let (world, who, other, _) = opcode_world()?
-                wear(mut world, who, "w0:wsword")?
-                world.control.options.insert(EQUIPS.clone(), 0)
-                let _ = added_by(mut world, other, who, opcode_effect(world.rules.opcode("State:Berserk").get()?, 0, 0, 7, EFFECT_TIME + 10))
-                for (ticks, want) in [(0u32, 0i32), (9, 0), (10, 1), (11, 1), (12, 1)] {
-                    world.game.time = EFFECT_TIME + ticks
-                    world.refresh_effects(who)
-                    let equips = world.control.options.get_cloned(EQUIPS) ?? -1
-                    if equips != want { std.test.fail_msg("$ticks: $equips instead of $want") }
+                let start = saved_person(world, who)?
+                for (things, used, timing, duration, due) in [("w0:wsword", "-", 7u16, EFFECT_TIME + 10, 10u32), ("w0:wsword w1:wsword", "w1", AFTER_DELAY, 1, 15)] {
+                    restore_person(mut world, start)
+                    wear_and_hold(mut world, who, things, used)?
+                    world.control.options.insert(EQUIPS.clone(), 0)
+                    let _ = added_by(mut world, other, who, opcode_effect(world.rules.opcode("State:Berserk").get()?, 0, 0, timing, duration))
+                    for (ticks, want) in [(0u32, 0i32), (due - 1, 0), (due, 1), (due + 1, 1), (due + 2, 1)] {
+                        world.game.time = EFFECT_TIME + ticks
+                        world.refresh_effects(who)
+                        let equips = world.control.options.get_cloned(EQUIPS) ?? -1
+                        if equips != want { std.test.fail_msg("$things, $ticks: $equips instead of $want") }
+                    }
+                    assert world.actor(who).get()?.inventory.equipped == 0
                 }
-                assert world.actor(who).get()?.inventory.equipped != NO_EQUIPPED
             }
         }
     }
@@ -787,6 +858,49 @@ test "T759 somebody frozen with hit points below 0 has 1 when he thaws (D1156)" 
                 }
                 let want = [line.replace("= -5/-5", "= 1/1") for line in lines]
                 assert compare_known(got, want, lines) == 1
+            }
+        }
+    }
+}
+
+test "T765 a dispelling with a delay that takes a magic weapon works once (D1158)" {
+    provide { std.sys.Host, std.Log.Null } {
+        let lines = gemrb.testkit.section_lines("known_differences_world.txt", "a dispelling with a delay that takes a magic weapon (D1158)")?
+        provide { Without(state_files("bg2")?, "fistweap"), Creatures.Files, Scripts.Off, Noted } {
+            provide { TiedEffects } {
+                let (world, who, other, _) = opcode_world()?
+                let start = saved_person(world, who)?
+                world.rng = gemrb.rng.Rng.new(7613)
+                let got: Vec<str> = []
+                let want: Vec<str> = []
+                for n in 0..40 {
+                    restore_person(mut world, start)
+                    wear_and_hold(mut world, who, "m0:wsword", "m0")?
+                    for i in 0u32..4 {
+                        let mark = opcode_effect(MARK, i, 0, PERMANENT_AFTER_BONUSES, 0)
+                        mark.effect.caster_level = 10
+                        mark.effect.resistance = CAN_DISPEL
+                        let _ = world.modify_actor(who) { mut a => a.effects.add(mark.clone()) }
+                    }
+                    let fx = opcode_effect(world.rules.opcode("DispelEffects").get()?, 0, 3 << 16 | 1, AFTER_DELAY, 1)
+                    fx.effect.caster_level = 10
+                    let _ = added_by(mut world, other, who, fx)
+                    let (rng, dice) = (world.rng.clone(), world.rng.clone())
+                    world.game.time = EFFECT_TIME + TICKS_PER_SECOND
+                    world.refresh_effects(who)
+                    let left = ["${one.effect.parameter1}" for one in world.actor(who).get()?.effects.effects if one.effect.opcode == MARK && one.effect.timing != JUST_EXPIRED]
+                    got.push("$n draws ${draws(mut rng, world.rng)} = ${list_or_dash(left, ",")}")
+                    // one for the weapon, and one for each mark
+                    let _ = dice.next()
+                    let rolls = [dice.between(1, 100) ?? 0 for _ in 0..4]
+                    let stays = ["$i" for i in 0u64..4 if rolls[i] == 1 || (rolls[i] > 50 && rolls[i] != 100)]
+                    want.push("$n draws 5 = ${list_or_dash(stays, ",")}")
+                    // the next case begins with the random numbers that C++ has there
+                    for _ in 0..4 { let _ = dice.next() }
+                    world.rng = dice
+                    let _ = fight_events_text(mut world)
+                }
+                assert compare_known(got, want, lines) == 40
             }
         }
     }

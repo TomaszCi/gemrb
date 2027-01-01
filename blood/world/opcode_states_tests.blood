@@ -458,10 +458,15 @@ test "T756 a charm behind one that ends works at once (D1036)" {
     }
 }
 
+/// Name, kind and cure of the states that last for good
+const LASTING_STATES: [(str, u32, str); 5] = [
+    ("State:Invisible", 0, "Cure:Invisible"), ("State:Invisible", 1, "Cure:Invisible"), ("State:Blind", 0, "Cure:Blind"), ("State:Hasted", 0, "State:Slowed"), ("State:Slowed", 0, "State:Hasted"),
+]
+
 /// The C++ lines of the timing 9 are those that the timing 1 has to have.
 test "T755 T757 states that last for good (D1029, D1035, D1037, D1038)" {
     provide { std.sys.Host, std.Log.Null } {
-        for game in ["bg2", "bg2ee"] {
+        for game in ["bg2", "bg2ee", "iwd2", "pst"] {
             let lines = gemrb.testkit.section_lines("known_differences_world.txt", "states that last for good in $game (D1029, D1035, D1037, D1038)")?
             provide { gemrb.res.Live(state_files(game)?), Creatures.Files, Scripts.Off, Noted } {
                 provide { TiedEffects } {
@@ -472,10 +477,7 @@ test "T755 T757 states that last for good (D1029, D1035, D1037, D1038)" {
                     let rng = world.rng.clone()
                     let got: Vec<str> = []
                     let want: Vec<str> = []
-                    for (name, kind, cure) in [
-                        ("State:Invisible", 0u32, "Cure:Invisible"), ("State:Invisible", 1, "Cure:Invisible"), ("State:Blind", 0, "Cure:Blind"), ("State:Hasted", 0, "State:Slowed"),
-                        ("State:Slowed", 0, "State:Hasted"),
-                    ] {
+                    for (name, kind, cure) in LASTING_STATES {
                         let opcode = world.rules.opcode(name).get()?
                         for timing in [PERMANENT_AFTER_BONUSES, 1u16] {
                             restore_person(mut world, start)
@@ -500,6 +502,82 @@ test "T755 T757 states that last for good (D1029, D1035, D1037, D1038)" {
                     let differ = compare_known(got, want, lines)
                     if differ < 15 { std.test.fail_msg("only $differ lines differ from C++") }
                 }
+            }
+        }
+    }
+}
+
+test "T755 T757 states that last for good after a delay (D1029, D1035, D1037, D1038)" {
+    provide { std.sys.Host, std.Log.Null } {
+        for game in ["bg2", "bg2ee", "iwd2", "pst"] {
+            provide { gemrb.res.Live(state_files(game)?), Creatures.Files, Scripts.Off, Noted } {
+                provide { TiedEffects } {
+                    let (world, who, other, _) = opcode_world()?
+                    put_stats(mut world, who, SPEEDS)
+                    let start = saved_person(world, who)?
+                    for (name, kind, cure) in LASTING_STATES {
+                        let all: Vec<str> = []
+                        for timing in [1u16, AFTER_DELAY] {
+                            restore_person(mut world, start)
+                            let _ = added_by(mut world, other, who, opcode_effect(world.rules.opcode(name).get()?, 0, kind, timing, 1))
+                            if timing == AFTER_DELAY { assert changed_person(world, start)? == " =" }
+                            // the delay is over, and what comes behind this refresh is as without one. In it an improved invisibility brings the usual one, which counts too
+                            world.game.time = EFFECT_TIME + TICKS_PER_SECOND
+                            world.refresh_effects(who)
+                            assert changed_person(world, start)? != " ="
+                            let steps: Vec<str> = []
+                            for step in 0..6 {
+                                if step == 4 { let _ = added_by(mut world, other, who, opcode_effect(world.rules.opcode(cure).get()?, 0, 0, PERMANENT_AFTER_BONUSES, 0)) } else { world.refresh_effects(who) }
+                                // how far somebody invisible has faded counts the refreshes
+                                let words = changed_person(world, start)?.split(" ").filter { word => !word.starts_with("${gemrb.ie.IE_TRANSLUCENT}=") }
+                                steps.push("$step${std.text.join(words, " ")}")
+                            }
+                            assert steps[3][1..] == steps[0][1..]
+                            all.push(std.text.join(steps, "\n"))
+                            let _ = fight_events_text(mut world)
+                        }
+                        if all[1] != all[0] { std.test.fail_msg("$name $kind in $game with a delay\n${all[1]}\nand without\n${all[0]}") }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// In C++ it only ends the haste, as it lasts one refresh (D1035). Here it is as on somebody without a haste.
+test "T757 a slowness for good on somebody with haste slows him until it is cured (D1035)" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { gemrb.res.Live(game_files("bg2")?), Creatures.Files, Scripts.Off, Noted } {
+            provide { TiedEffects } {
+                let (world, who, other, _) = opcode_world()?
+                put_stats(mut world, who, SPEEDS)
+                let start = saved_person(world, who)?
+                let (haste, slowness) = (world.rules.opcode("State:Hasted").get()?, world.rules.opcode("State:Slowed").get()?)
+                let all: Vec<str> = []
+                for has_haste in [false, true] {
+                    restore_person(mut world, start)
+                    if has_haste {
+                        in_list(mut world, who, haste, 0)
+                        world.refresh_effects(who)
+                        assert world.actor(who).get()?.stat(gemrb.ie.IE_STATE_ID) == gemrb.ie.STATE_HASTED
+                    }
+                    let _ = added_by(mut world, other, who, opcode_effect(slowness, 0, 0, 1, 0))
+                    let steps: Vec<str> = []
+                    for step in 0..6 {
+                        if step == 4 { let _ = added_by(mut world, other, who, opcode_effect(haste, 0, 0, PERMANENT_AFTER_BONUSES, 0)) } else { world.refresh_effects(who) }
+                        let a = world.actor(who).get()?
+                        if step < 4 {
+                            // half as fast, and half as many attacks
+                            assert a.stat(gemrb.ie.IE_STATE_ID) == gemrb.ie.STATE_SLOWED && a.stat(gemrb.ie.IE_MOVEMENTRATE) == 4 && a.stat(gemrb.ie.IE_NUMBEROFATTACKS) == 1
+                            assert a.base[gemrb.ie.IE_STATE_ID.to_u64()] == 0
+                        }
+                        let live = ["${one.effect.opcode}" for one in a.effects.effects if one.effect.timing != JUST_EXPIRED]
+                        steps.push("$step${changed_person(world, start)?} ${list_or_dash(live)}")
+                    }
+                    all.push(std.text.join(steps, "\n"))
+                    let _ = fight_events_text(mut world)
+                }
+                if all[1] != all[0] { std.test.fail_msg("with haste\n${all[1]}\nand without\n${all[0]}") }
             }
         }
     }

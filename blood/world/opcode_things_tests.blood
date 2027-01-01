@@ -142,15 +142,44 @@ test "T766 a worn weapon with a glow makes its wearer glow" {
                 wear(mut world, who, "w0:wglow w1:wdagger")?
                 assert facts_of_things(world, who, "colors")? == "; changes -"
                 assert world.set_equipped(who, number_at_place(world, "w0")?, 0)
-                // the place 0 pulses with the speed 0x80. The row 5 has 9b9d93: Item.cpp:238 packs it as RGB, and FXOpcodes.cpp:1329 reads the other order of the files
+                // the place 0 pulses with the speed 0x80 in the color 9b9d93 of the row 5 (D1159)
                 let change = first_change(world, who)?
                 assert change.kind == .Add && change.speed == 0x80
-                assert color_text(change.color) == "9d9b0093"
+                assert color_text(change.color) == "9b9d9300"
                 world.refresh_effects(who)
                 assert first_change(world, who)?.kind == .Add
                 assert world.set_equipped(who, number_at_place(world, "w1")?, 0)
                 world.refresh_effects(who)
                 assert world.actor(who).get()?.effects.effects.all({ one => one.effect.timing == JUST_EXPIRED })
+            }
+        }
+    }
+}
+
+test "T766 the glow of a weapon has the color of the palette (D1159)" {
+    provide { std.sys.Host, std.Log.Null } {
+        let lines = gemrb.testkit.section_lines("known_differences_world.txt", "the glow of a weapon (D1159)")?
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        std.sys.Fs.write("${t.path()}/mpalette.bmp", std.sys.Fs.read("gemrb/unhardcoded/pst/MPALETTE.bmp")?)?
+        provide { gemrb.res.Live(game_files("bg2", t.path())?), Creatures.Files, Scripts.Off, Noted } {
+            provide { TiedEffects } {
+                let (world, _, _, _) = opcode_world()?
+                let got: Vec<str> = []
+                let want: Vec<str> = []
+                // the colors of the picture, and what C++ makes of them: the red as green, the green as red and no blue
+                for (row, color, wrong) in [(0u32, "18141500", "14180015"), (5, "9b9d9300", "9d9b0093"), (31, "4f979d00", "974f009d"), (78, "0000ff00", "000000ff")] {
+                    let who = new_target(mut world, [])?
+                    let glow = world.glow_effect(row).get()?
+                    let _ = world.modify_actor(who) { mut a => a.effects.add(glow.clone()) }
+                    world.refresh_effects(who)
+                    got.push("$row${facts_of_things(world, who, "colors")?}")
+                    let line = lines[want.len()]
+                    assert line.contains(wrong)
+                    want.push(line.replace(wrong, color))
+                    gone(mut world, who)
+                }
+                assert compare_known(got, want, lines) == 4
             }
         }
     }
@@ -473,6 +502,13 @@ const CURSED_GEAR: [(str, str); 6] = [
     ("r0:wring^1008 a:warmor^1000", "-"), ("w0:wdagger w1:wsword^1000", "w1"), ("r0:wring", "-"),
 ]
 
+/// How many things have gone since `before`, and how many of them refreshed their wearer: the weapon in use, and what had effects on him.
+priv fn things_gone(world: World, before: Actor, now: Actor) -> (u64, u64) {
+    let gone = [i for i in 0..before.inventory.slots.len() if before.inventory.slots[i].is_some() && now.inventory.slots[i].is_none()]
+    let used = before.inventory.equipped
+    (gone.len(), gone.filter({ i => world.rules.number_of(i) == used || before.effects.effects.any { one => one.effect.timing == WHILE_EQUIPPED && one.effect.slot == i.to_i32() } }).len())
+}
+
 priv fn opcode_things(game: str) needs {
     Notes, Effects, Scripts, GuiRules, Creatures, std.Log, gemrb.res.Resources, std.sys.Fs, std.test.Asserts
 } fails { AreaError, NotFound, std.Malformed, std.sys.IoError } {
@@ -518,6 +554,7 @@ priv fn opcode_things(game: str) needs {
         let before = saved_person(world, who)?
         if which == 2 && world.rules.opcode("ApplyEffectCurse") is .Some(curse) { in_list(mut world, who, curse, 0) }
         let results: Vec<str> = []
+        let removal = LiveEffect {}
         for _ in 0..(if is_twice { 2u32 } else { 1 }) {
             let opcode = world.rules.opcode(["Item:CreateMagic", "Item:Remove", "RemoveCurse"][which]).get()?
             let jumble: u32 = if is_jumble { 1 } else { 0 }
@@ -531,8 +568,34 @@ priv fn opcode_things(game: str) needs {
             }
             if has_sound { fx.effect.resource2 = resource("WSOUND") }
             results.push(added_by(mut world, other, who, fx))
+            removal = fx
         }
-        opcode_steps(mut world, mut v, n, std.text.join(results, ","), before, mut rng, "things")?
+        // the removals that are live in the list while they work, also those behind a weapon for a time
+        if (which == 1 && timing == AFTER_DELAY) || (which == 0 && timing == 0) {
+            removal.effect.opcode = world.rules.opcode("Item:Remove").get()?
+            removal.effect.timing = 1
+            v.line("$n added ${std.text.join(results, ",")} ${opcode_facts(mut world, before, mut rng)?}${facts_of_things(world, who, "things")?}")
+            for ticks in [0u32, 7, 60, 61] {
+                let old = world.actor(who).get()?.to_owned()
+                world.game.time = EFFECT_TIME + ticks
+                world.refresh_effects(who)
+                let now = world.actor(who).get()?
+                let (gone_now, worn) = things_gone(world, old, now)
+                if gone_now > results.len() { std.test.fail_msg("case $n: ${results.len()} effects took $gone_now things") }
+                // there the attacks are still those with a weapon in each hand, as the last one goes inside of the refresh that counts them
+                let has_both = which == 0 && worn != 0 && world.carried(who, slot_at(world, "s0")?) is .Some(entry) && entry.item.name == removal.effect.resource
+                // in C++ the same effect takes one more behind each thing that refreshes its wearer (D1161)
+                while worn != 0 {
+                    let last = world.actor(who).get()?.to_owned()
+                    let _ = added_by(mut world, other, who, removal.clone())
+                    let after = world.actor(who).get()?
+                    let (_, more) = things_gone(world, last, after)
+                    worn = worn - 1 + more
+                }
+                if has_both { put_stats(mut world, who, [(gemrb.ie.IE_NUMBEROFATTACKS, old.base[gemrb.ie.IE_NUMBEROFATTACKS.to_u64()])]) }
+                v.line("$n $ticks ${opcode_facts(mut world, before, mut rng)?}${facts_of_things(world, who, "things")?}")
+            }
+        } else { opcode_steps(mut world, mut v, n, std.text.join(results, ","), before, mut rng, "things")? }
         if is_full {
             let place = world.actor(who).get()?.core.position
             v.line("$n pile ${pile_text(mut world, place)?}")
@@ -552,15 +615,91 @@ test "T770 the curse of a named thing goes also with empty slots (D1030)" {
         provide { Without(state_files("bg2")?, "fistweap"), Creatures.Files, Scripts.Off, Noted } {
             provide { TiedEffects } {
                 let (world, _, other, _) = opcode_world()?
-                let who = new_target(mut world, [])?
-                wear_and_hold(mut world, who, "r0:wring^1000 a:warmor^1000", "-")?
-                let fx = opcode_effect(world.rules.opcode("RemoveCurse").get()?, 0, 0, 1, 0)
-                fx.effect.resource = resource("WRING")
-                assert added_by(mut world, other, who, fx) == "not applied"
-                // the ring is in the backpack, and the other cursed thing stays where it is
-                assert world.carried(who, slot_at(world, "r0")?).is_none()
-                assert res_text(world.carried(who, slot_at(world, "b0")?).get()?.item.name) == "wring"
-                assert res_text(world.carried(who, slot_at(world, "a")?).get()?.item.name) == "warmor"
+                for timing in [1u16, AFTER_DELAY] {
+                    let who = new_target(mut world, [])?
+                    wear_and_hold(mut world, who, "r0:wring^1000 a:warmor^1000", "-")?
+                    let fx = opcode_effect(world.rules.opcode("RemoveCurse").get()?, 0, 0, timing, 1)
+                    fx.effect.resource = resource("WRING")
+                    assert added_by(mut world, other, who, fx) == "not applied"
+                    if timing == AFTER_DELAY {
+                        assert world.carried(who, slot_at(world, "r0")?).is_some()
+                        world.game.time = EFFECT_TIME + TICKS_PER_SECOND
+                        world.refresh_effects(who)
+                    }
+                    // the ring is in the backpack, and the other cursed thing stays where it is
+                    assert world.carried(who, slot_at(world, "r0")?).is_none()
+                    assert res_text(world.carried(who, slot_at(world, "b0")?).get()?.item.name) == "wring"
+                    assert res_text(world.carried(who, slot_at(world, "a")?).get()?.item.name) == "warmor"
+                }
+            }
+        }
+    }
+}
+
+/// In C++ the weapon refreshes its wearer, where the same effect makes it again, until the stack is full (FXOpcodes.cpp:3713 to 3738, Inventory.cpp:1360 and Actor.cpp:2717, read and not run).
+test "T770 a magic weapon with a delay is made once (D1160)" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { Without(state_files("bg2")?, "fistweap"), Creatures.Files, Scripts.Off, Noted } {
+            provide { TiedEffects } {
+                let (world, _, other, _) = opcode_world()?
+                let (creation, removal) = (world.rules.opcode("Item:CreateMagic").get()?, world.rules.opcode("Item:Remove").get()?)
+                // for good, and for a second behind the delay of a second
+                for timing in [AFTER_DELAY, 3u16] {
+                    let who = new_target(mut world, [])?
+                    wear_and_hold(mut world, who, "-", "-")?
+                    world.control.options.insert(EQUIPS.clone(), 0)
+                    let fx = opcode_effect(creation, 0, 0, timing, 1)
+                    fx.effect.resource = resource("WSWORD")
+                    let _ = added_by(mut world, other, who, fx)
+                    for (ticks, has_sword) in [(14u32, false), (15, true), (16, true), (29, true), (30, timing == AFTER_DELAY), (31, timing == AFTER_DELAY)] {
+                        world.game.time = EFFECT_TIME + ticks
+                        world.refresh_effects(who)
+                        let a = world.actor(who).get()?
+                        let swords = [i for i in 0..a.inventory.slots.len() if world.carried(who, i) is .Some(entry) && entry.item.name == resource("WSWORD")]
+                        let want: Vec<u64> = if has_sword { [slot_at(world, "m0")?] } else { [] }
+                        let live = [one.effect.opcode for one in a.effects.effects if one.effect.timing != JUST_EXPIRED && one.effect.timing != WHILE_EQUIPPED]
+                        // what takes the weapon away waits only if it has an end
+                        let waiting: Vec<u32> = if ticks < 15 { [creation] } else if timing == 3 && has_sword { [removal] } else { [] }
+                        if swords != want || live != waiting { std.test.fail_msg("timing $timing, $ticks: ${swords.len()} swords, ${opcode_effects(a.effects)}") }
+                        if has_sword {
+                            assert world.control.options.get_cloned(EQUIPS) == .Some(1)
+                            assert a.inventory.equipped == number_at_place(world, "m0")?
+                        }
+                    }
+                    gone(mut world, who)
+                }
+            }
+        }
+    }
+}
+
+test "T770 a removal with a delay takes one thing (D1161)" {
+    provide { std.sys.Host, std.Log.Null } {
+        let lines = gemrb.testkit.section_lines("known_differences_world.txt", "a removal that takes more than one thing (D1161)")?
+        provide { Without(state_files("bg2")?, "fistweap"), Creatures.Files, Scripts.Off, Noted } {
+            provide { TiedEffects } {
+                let (world, _, other, _) = opcode_world()?
+                let backpack = slot_at(world, "b0")?
+                let got: Vec<str> = []
+                let want: Vec<str> = []
+                for (name, opcode, things, used, timing) in [("worn", "Item:Remove", "w0:wsword b0:wsword", "w0", AFTER_DELAY), ("magic", "Item:CreateMagic", "b0:wsword", "-", 0u16)] {
+                    let who = new_target(mut world, [])?
+                    wear_and_hold(mut world, who, things, used)?
+                    let fx = opcode_effect(world.rules.opcode(opcode).get()?, 0, 0, timing, 1)
+                    fx.effect.resource = resource("WSWORD")
+                    let _ = added_by(mut world, other, who, fx)
+                    for ticks in [0u32, 14, 15, 16] {
+                        world.game.time = EFFECT_TIME + ticks
+                        world.refresh_effects(who)
+                        let inventory = world.actor(who).get()?.inventory
+                        let swords = ["$i" for i in 0..inventory.slots.len() if world.carried(who, i) is .Some(entry) && entry.item.name == resource("WSWORD")]
+                        got.push("$name $ticks = ${list_or_dash(swords, ",")} ${inventory.equipped}")
+                        // the one in the backpack stays
+                        want.push(if ticks < 15 { lines[want.len()].clone() } else { "$name $ticks = $backpack $NO_EQUIPPED" })
+                    }
+                    gone(mut world, who)
+                }
+                assert compare_known(got, want, lines) == 4
             }
         }
     }
@@ -649,3 +788,65 @@ priv fn opcode_summons(game: str) needs {
 }
 
 test "T771 summoned creatures" { provide { std.sys.Host, std.Log.Null } { check_opcodes("summons", ["bg2", "how"])? } }
+
+/// ManySummons. The limit of 5 holds for the member, and the enemy, who is not in the party, gets as many as come.
+test "T771 several creatures from one summons" {
+    provide { std.sys.Host, std.Log.Null } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let rabbit = std.sys.Fs.read("demo/override/rabbit.cre")?
+        // what it is worth, and its experience
+        patch(mut rabbit, [(0x14, 50, 4), (0x18, 10, 4)])
+        std.sys.Fs.write("${t.path()}/zzmany.cre", rabbit)?
+        provide { gemrb.res.Live(game_files("bg2", t.path())?), Creatures.Files, Scripts.Off, Noted } {
+            provide { TiedEffects } {
+                let (world, member, enemy, neutral) = opcode_world()?
+                let home = world.game.current.get()?
+                let count = world.area(home).get()?.actors.len()
+                let v = gemrb.testkit.Vectors.new()
+                let n: u64 = 0
+                for side in 0i32..6 {
+                    for by in 0u64..3 {
+                        for on in 0u64..3 {
+                            let level = [0i32, 25, 1000][(side.to_u64() + by + on) % 3]
+                            let marks = n % 2 == 0
+                            n += 1
+                            let summoner = [Option<ScriptableRef>.Some(.Actor(member)), .Some(.Actor(enemy)), .None][by]
+                            let target = [Option<ActorId>.Some(neutral), .Some(enemy), .None][on]
+                            if summoner is .Some(one) { let _ = world.modify_core(one) { mut core => core.triggers = [] } }
+                            let last = world.summon(resource("ZZMANY"), resource(""), summoner, target, at(700, 900), side, level, .None, marks)
+                            let triggers = if summoner is .Some(one) { triggers_text(world, one) } else { "-" }
+                            v.line("$side $by $on $level ${if marks { "1" } else { "0" }}; triggers $triggers${newcomers_text(world, count)?}")
+                            let all = world.area(home).get()?.actors.clone()
+                            assert last == .Some(all[all.len() - 1])
+                            for id in all[count..].to_vec() { let _ = world.remove_actor(id) }
+                            let _ = fight_events_text(mut world)
+                        }
+                    }
+                }
+                v.assert_equal("world.txt", "several creatures from one summons in bg2")?
+            }
+        }
+    }
+}
+
+/// ApplyAllEffects goes on with the rest of the list, as he leaves the area only later (FXOpcodes.cpp:2914 to 2916 and EffectQueue.cpp:436, read and not run).
+test "T771 an effect behind a vanishing with a delay still works" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { Without(state_files("bg2")?, "fistweap"), Creatures.Files, Scripts.Off, Noted } {
+            provide { TiedEffects } {
+                let (world, _, other, _) = opcode_world()?
+                let who = new_target(mut world, [])?
+                for (opcode, amount) in [(world.rules.opcode("UnsummonCreature").get()?, 0u32), (FATIGUE, 3)] {
+                    let _ = added_by(mut world, other, who, opcode_effect(opcode, amount, 0, AFTER_DELAY, 1))
+                }
+                for (ticks, tired, leaves) in [(14u32, "0/0", ""), (15, "3/3", " leaves")] {
+                    world.game.time = EFFECT_TIME + ticks
+                    world.refresh_effects(who)
+                    let a = world.actor(who).get()?
+                    assert stat_text(world, who, gemrb.ie.IE_FATIGUE)? == tired && leaving_text(a) == leaves
+                }
+            }
+        }
+    }
+}

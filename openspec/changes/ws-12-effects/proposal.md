@@ -50,36 +50,36 @@ Stage 1, found by reading all of `Effect.*`, `EffectQueue.*`, `EffectMgr.h` and 
 | D1021 | the limit of 18 for the spell strength of Heart of Winter never works, and neither does the exceptional strength, as the kind is overwritten before both tests (2346 to 2371) | both work. The die is rolled once, and a strength that is above 18 already is not lowered | yes |
 | D1022 | in the third edition bonuses of different size for one ability add up, as only effects with the same number are counted, and one that was set aside does not come back when the better one ends (895 to 932) | only the highest bonus and the lowest malus count, in each refresh anew. Permanent ones are not touched | yes |
 | D1023 | the dispel of a magic weapon has its two levels swapped, so a stronger dispeller has less chance (2661) | the level of the dispeller counts for him | yes |
-| D1024 | the die for the length of a blindness in the enhanced editions is 65536 times too large, as its high word is not shifted, and it is rolled in each refresh (3083 to 3086) | the sides are the high word, rolled once | read |
+| D1024 | the die for the length of a blindness in the enhanced editions is 65536 times too large, as its high word is not shifted, and it is rolled in each refresh (3083 to 3086) | the sides are the high word, rolled once | yes |
 | D1025 | of two equal diseases neither works (3157) | the last one works | yes |
 | D1026 | with an ended or another poison in the list, two equal ones can both work or both rest, as one number counts effects of the same size and the other one all of them (1936) | the last one works | yes |
 | D1027 | the penalties of a disease to the armor class and to hit are lost in the same refresh, as the sums are written over (3213, 3214) | they are part of the sums | yes |
 | D1028 | the icon of a disease and of regeneration, and the state "diseased", show only in the ticks that do something (3151 to 3259, 3491 to 3535) | they show in each refresh in which the effect works | yes for the icons, the state read |
-| D1029 | permanent effects that stay in the list change the base again in each refresh: the bonus of exceptional strength (3470), the saving throws of an improved invisibility (1773 to 1779), blindness (3097 to 3101), and the constitution of an envenomed blade (2003) | the strength bonus changes the base once and is done. The other three change the modified stats, so that a cure takes them away | yes for the strength bonus and the envenomed blade, the others read |
+| D1029 | permanent effects that stay in the list change the base again in each refresh: the bonus of exceptional strength (3470), the saving throws of an improved invisibility (1773 to 1779), blindness (3097 to 3101), and the constitution of an envenomed blade (2003) | the strength bonus changes the base once and is done. The other three change the modified stats, so that a cure takes them away | yes |
 | D1030 | removing the curse of a named thing uses a null pointer for an empty slot (2042) | empty slots are passed over | yes. It ends C++ |
 | D1031 | a percentage of a base below 0 gives about 42949672 for the chance to hit, as D926 (2570) | the percentage has a sign | yes |
 | D1032 | bonus slots of a wizard with 0x200 double one level and then also add to the tenth level (2303 to 2316) | they double this level and nothing else | yes |
 | D1033 | the same of a priest adds its own number of the level instead of doubling, and the number 0 changes a level far outside (2769 to 2773) | as D1032 | yes, without the 0 |
-| D1034 | in PST the charm of a mage and the blur take away all other effects of their spell in each refresh (1269 to 1276, 2816 to 2823). Of the blur only if there is another one | only when they start | yes for the charm, the blur read |
-| D1035 | a permanent slow lasts one refresh (2247 to 2271) | it stays until it is cured | read |
-| D1036 | in the refresh in which an older charm ends, a newer one does not work, as one count has the ended ones and the other not (1167) | it works. Only live charms count | read |
-| D1037 | a permanent invisibility puts its bonus of 4 to hit into the base, where it stays after the end of the invisibility (1745) | the bonus is there as long as the invisibility | read |
-| D1038 | of a permanent haste only the bit stays after one refresh: speed, kind and icon are gone (1548 to 1589) | it stays until it is cured, as D1035 | read |
+| D1034 | in PST the charm of a mage and the blur take away all other effects of their spell in each refresh (1269 to 1276, 2816 to 2823). Of the blur only if there is another one | only when they start | yes |
+| D1035 | a permanent slow lasts one refresh (2247 to 2271) | it stays until it is cured | yes |
+| D1036 | in the refresh in which an older charm ends, a newer one does not work, as one count has the ended ones and the other not (1167) | it works. Only live charms count | yes |
+| D1037 | a permanent invisibility puts its bonus of 4 to hit into the base, where it stays after the end of the invisibility (1745) | the bonus is there as long as the invisibility | yes |
+| D1038 | of a permanent haste only the bit stays after one refresh: speed, kind and icon are gone (1548 to 1589) | it stays until it is cured, as D1035 | yes |
 | D1039 | whether a weapon for two hands forbids a bonus is asked of the first weapon slot and not of the weapon in use (989 to 994) | the weapon in use | yes |
-| D1040 | after a sleep in PST the sleeper stands up 15 times too early, as seconds are counted as ticks. After a sleep without an end the time wraps (2219 to 2221) | he stands up when the sleep ends, and not after one without an end | read |
+| D1040 | after a sleep in PST the sleeper stands up 15 times too early, as seconds are counted as ticks. After a sleep without an end the time wraps (2219 to 2221) | he stands up when the sleep ends, and not after one without an end | yes |
 | D1041 | turning around an alignment without its part for law reads outside of a table (2620) | such an alignment does not change | undefined |
 | D1042 | a protection from a spell level below 0 shifts by a negative number (3576) | it does nothing | undefined |
 | D1043 | a loss of more reputation than there is gives the highest reputation in the enhanced editions, as D923 (3666) | the lowest one | yes |
 | D1044 | a script for a slot of 8 or more ends the program (3312, `Scriptable.cpp:122`) | nothing changes | it ends C++ |
 | D1153 | raising somebody by an effect without a caster and without an owner uses a null pointer (944 to 948) | he is raised where he is | it ends C++ |
 | D1154 | in PST a permanent charm from a spell takes back its own spell, which applies the same effect again, without end (1269 to 1276, `EffectQueue.cpp:1424` to 1473) | a permanent one does not take its spell back | read. It ends C++ |
-| D1155 | the bonus to the most hit points also works on somebody with hit points below 0, as the test compares without a sign (1655) | it does nothing for him, as with 0 | read |
+| D1155 | the bonus to the most hit points also works on somebody with hit points below 0, as the test compares without a sign (1655) | it does nothing for him, as with 0 | yes |
 | D1156 | thawing somebody with hit points below 0 leaves them below 0, as the test compares without a sign (1518) | he gets 1, as with 0 | yes |
 | D1157 | an effect that turns undead with a level of its own, but without an owner, ends the program (3689) | it does nothing, as without a level | read. It ends C++ |
-| D1158 | a dispelling with a delay that takes a magic weapon works twice, as taking the weapon refreshes the target while the effect is still live in the list (2645 to 2683, `Inventory.cpp:352`) | once | read |
-| D1159 | the color of a weapon's glow is packed in another order than the handler reads, so blue is lost and red shows as green (`Item.cpp:238`, 1329) | the color of the palette | read |
+| D1158 | a dispelling with a delay that takes a magic weapon works twice, as taking the weapon refreshes the target while the effect is still live in the list (2645 to 2683, `Inventory.cpp:352`) | once | yes |
+| D1159 | the color of a weapon's glow is packed in another order than the handler reads, so blue is lost and red shows as green (`Item.cpp:238`, 1329) | the color of the palette | yes |
 | D1160 | a delayed Item:CreateMagic of a weapon with equipping effects puts the weapon on again and again, until the stack is full (3713 to 3738, `Inventory.cpp:1360`) | once | read. It ends C++ |
-| D1161 | a delayed Item:Remove of a worn thing with equipping effects, which is also the end of each magic weapon for a time, takes further things of the same name (3743, `Inventory.cpp:344` to 352) | one thing | read |
+| D1161 | a delayed Item:Remove of a worn thing with equipping effects or of the weapon in use, which is also the end of each magic weapon for a time, takes further things of the same name (3743, `Inventory.cpp:344` to 352) | one thing | yes |
 
 Lines without a file are those of `FXOpcodes.cpp`. The test coder writes "yes" when a run has shown them.
 
