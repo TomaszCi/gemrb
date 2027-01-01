@@ -91,36 +91,11 @@ Each stage starts after the one before it is ticked in `tasks.md`.
 
 ### Stage 4
 
-- **C++:** FX:6448 to 8686. 0xe8 (6457 to 6713) with 0xea and 0x100 to 0x102 is a slice of its own.
-- **Fills in:** `apply_spell_at` gets its caller for traps, with `traps_of` and `Tables.trap_limit` (`GetTrapLimit`, FX:7081, 7487). New: `GetNearestOf`, `GetNearestEnemyOf`, `GetRandomEnemySeen`, removing map notes, the tracking text, `RestoreSpellLevel`.
-- **From WS-11:** `death.blood:238` with ProjectImage (6836) and `stats.blood:350` with PuppetMarker (6890, `Actor.cpp:2638`, 2769).
-- **Defects:** P1 to P18 of `survey-fx-2.md`, "Plain", which has the reasons:
-
-  | Id | FX | Defect, and what is right |
-  |---|---|---|
-  | D1070 | 7486 | removing projectiles looks only at the first one of the area |
-  | D1071 | 6662 | the conditions 16 to 18 of a contingency never hold |
-  | D1072 | 6573, 6578 | "enemy within 4 or 10" measures to the target of the spell and not to the enemy |
-  | D1073 | 7320, 7954 | names of variables are cut after 9 bytes |
-  | D1074 | 7317 | the variable of IWD is `RETURN_TO` instead of `RETURN_TO_LONELYWOOD` |
-  | D1075 | 7365 | a permanent screen shake compares a timing with a result, so nothing shakes. One round |
-  | D1076 | 7156 | the end of a thing that lasts for days is in ticks, cut to 16 bits. It is an hour |
-  | D1077 | 8081, `Actor.cpp:7540` | concealment is masked with `0x64`, so 20 gives 4. The percentage itself, 0 to 100. Also in `attack.blood:326`. The committed lines have 36, which both rules leave as it is |
-  | D1078 | 7583 | a permanent bonus to hit (0x116) is gone after one refresh |
-  | D1079 | 8103 | uncanny dodge loses its special bits, as they are not shifted back |
-  | D1080 | 8102 | uncanny dodge stays after its end, as it reads the values of the last refresh |
-  | D1081 | 7994 | the search for a wish does not test the last row it takes, and can ask for row -1 |
-  | D1082 | 8197 | the marker of a thing that may be used is never taken back |
-  | D1083 | 8445 | without `smtables.2da` a null pointer is used |
-  | D1084 | `Map.cpp:3480` | a random enemy in an empty area is read outside of a list |
-  | D1085 | `Map.cpp:3398` | in the second edition more skill makes tracking worse |
-  | D1086 | 8385 | slow poison makes poison stronger. It shall do less damage in the same time (decided by the user) |
-  | D1087 | 7153 | 0xff on a familiar without a member in slot 1 uses a null pointer |
-  | D1088 | `Actor.cpp:9346` | giving back spells of all books finds none, as the mask leaves all books out. The mask is 0 |
-  | D1089 | `Actor.cpp:9349` | giving back spells asks for the highest level each time. It goes down |
-  | D1090 | `Actor.cpp:9339` | in IWD2 the masks for wizard and priest mean bard and cleric. No game of ours reaches it |
-
-- **Open points:** U1 to U18 of `survey-fx-2.md`. A short rest (`rest.blood`, `refresh_actor`) uses the same function: the lowest level first, wizard before priest (decided by the user).
+- **C++:** FX:6448 to 8686, and the functions of the core that these opcodes call: `GetNearestEnemyOf`, `GetNearestOf` (`GSUtils.cpp:1950`, 1994), `GetRandomEnemySeen`, `DisplayTrackString` (`Map.cpp:3471`, 3385), `RestoreSpellLevel`, `CopySelf`, `CheckPuppet` (`Actor.cpp:9333`, 10707, 2638).
+- **Fills in:** the rest of the above, removing map notes, a copy of an actor with all that he has, puppets, and a mark for an effect whose handler goes on after a nested call (`is_working`). The five slices, the vectors, what each handler does after a nested call and what waited for this stage are in the section "Stage 4" at the end of this file. 0xe8 (6457 to 6713) with 0xea and 0x100 to 0x102 is a slice of its own.
+- **From WS-11:** `death.blood:240` with ProjectImage (6836), `stats.blood:407` with PuppetMarker (6890), and the short rest (`rest.blood:455`).
+- **Defects:** D1070 to D1094 and D1172 to D1176. D1070 to D1090 were confirmed by reading the lines, and none was dropped. D1077 is corrected in both places. The table is in `proposal.md`.
+- **Open points:** 104 to 125 in `migration/blood/ws-12-effects.md`. 101 is settled in slice 2. Level drain (D1056), slow poison (D1086) and the order of a short rest were decided by the user.
 
 ### Stage 5
 
@@ -1070,3 +1045,380 @@ All rows with "3" in "What waits for WS-12", all of `next-stage.md`, the tasks 2
 | `dispatch.blood:198`, `shortcut:` | | stage 6, with the last handler |
 | ticks with real effects, the files of BG1 and BG2 | | stage 7 |
 | a bonus with a delay counts twice for one refresh (D1022), an effect that waits counts as the best one | | known and low, nobody |
+
+### Stage 4
+
+Five slices, in this order: **numbers** (stats, states, concealment, things that may be used), **contingencies** (casts that wait for a condition, sequencers), **copies** (images, puppets, life, things, spells given back), **effects** (effects that end, change or cast others), **area** (traps, notes, tracks, projectiles, moves, variables).
+Five and not four, as the contingencies are a slice of their own and the other 49 handlers without them would give slices of more than 20 with code of their own.
+Abbreviations as in the stages 2 and 3: `{files}` is `std.Log, gemrb.res.Resources`, a number without a file is a line of `FXOpcodes.cpp`, `u` is `mut world, fx, target`. All signatures here have `gemrb.world` in front of the types of the world.
+The signatures were not compiled. The test coder of a slice writes them as stubs first and writes here what changes. The stage stays on Blood 0.0.23.
+
+| Slice | Handlers | With code of their own | C++ lines | Blood, about | Files in `blood/fx` |
+|---|---|---|---|---|---|
+| 1 numbers | 54 | 21, one of them a single line | 690 | 430 | `stats.blood`, `states.blood`, `protections.blood` |
+| 2 contingencies | 5 | 5 | 360, and 100 of `GSUtils.cpp` | 330 | `contingencies.blood` (new), `basics.blood` |
+| 3 copies | 12 | 12 | 200, and 150 of `Actor.cpp` | 380 | `copies.blood` (new), `things.blood`, `harm.blood`, `spells.blood` |
+| 4 effects | 15 | 11 | 420 | 380 | `basics.blood`, `cures.blood`, `harm.blood`, `protections.blood`, `spells.blood`, `summons.blood` |
+| 5 area | 17 | 17 | 570, and 60 of `Map.cpp` | 480 | `area.blood` (new), `movement.blood`, `pictures.blood` |
+
+**Where stage 4 ends**
+
+| To | Through | What crosses |
+|---|---|---|
+| stage 5 | `dispatch` | `not_ported` keeps only the names of the Icewind Dales and of PST |
+| stage 5 | the seven eyes | SevenEyes (8528) is of this stage, but what the single eyes do is in `IWDOpcodes.cpp`. The stand-ins for the eyes, `DeathWard` and `Bane` stay |
+| stage 5 | `BleedingWounds` | SlowPoison (8355) also slows wounds. It changes their effects in the list, and the handler that reads them comes in stage 5 |
+| WS-13 | `World.named_action` | CutScene2 (7776) adds the action StartCutScene to the game, as Spell:Cast adds ForceSpellRES. C++ runs the script at once. `COND_DIED_ANY` asks `Scripts.check` |
+| WS-15 | events | CreateContingency, Sequencer:Create and Farsee ask for a window. The circles around tracked creatures are drawn by the GUI, so the world only keeps who tracks and how far |
+
+**The stand-ins.** The committed sections keep theirs. Later handlers must not change what these sections compare, so Blood uses `stay_in_list` in the same places:
+
+- `state_world`, `harm_world` and `later_world` in `opcode_stats_tests.blood` have `AvatarRemovalModifier`, `Cure:CasterHold` and `Icon:Remove` already.
+- `opcode_things_tests.blood:555` (`ApplyEffectCurse`, slice 4) and the kind of the summoned creatures in the same file (`AvatarRemovalModifier`, slice 1) get a call of `stay_in_list`. They work today only because nothing is ported.
+- `opcode_bodies_tests.blood:921` (`PuppetMarker`) and `opcode_places_tests.blood:483` (`Protection:String`) have their call and stay.
+- New sections use `LastWorld(game)`: `LaterWorld`, but with stand-ins only for what stage 5 has: the eyes, `DeathWard` and `Bane`. In Blood `last_world`.
+
+**The vectors of this stage.** More sections at the end of `OpcodeVectors` and of `KnownOpcodes` in `blood/e2e/WorldVectorsOpcodes.h`, with the line form of stage 2 and `WaitingTime` of stage 3. The seeds are 7801 to 7846.
+Rules as before: an input that reaches a D number is not drawn and has a section `known: ...`, and what ends C++ goes to `BLOOD_ONLY` in `vector_sections_tests.blood`. Where the table says "each with a delay", half of the cases have the timing 3, 4 or 7.
+
+Existing sections cover these services, so no new section repeats them: `casting in`, `casts in special places in`, `glows of casts`, `traps of areas in`, `exploring`, `carrying ...`, `summoned creatures ...`, `opcodes of summons in`, `several creatures from one summons`, `learned spells in`, `opcodes that cast in`, `opcodes of overlays in`, `opcodes that hold in`.
+
+#### Work after a nested call, and open point 101
+
+`end_entry(…, true)` ends the entry and lets the queue take a live timing back. So nobody can see that something else has ended the effect meanwhile. ApplyEffect with an inner RemoveEffect of its own opcode is such a case: in C++ the outer effect ends, in Blood it comes back.
+
+Done in slice 2, before the first handler that needs it:
+
+- `LiveEffect` gets `is_working: bool = false`: its handler works now, and a nested refresh passes it over.
+- `hold_entry(mut world, target, mut fx)` in `fx/stats.blood` sets the mark and calls `keep`. The entry **stays live**, so RemoveEffect, a dispel, a cure and `find_opcode` see it as C++ does. `put_back` already keeps an entry ended that something else has ended.
+- `apply_all` passes over an entry with the mark. `apply_effect` takes the mark off after the handler, beside `is_over`, and the caller writes that back. `add` and `add_first` take it off too, as they do with `is_over`.
+- A handler that only gives its effect a new time (StaticCharge) needs no mark: it writes the new time with `keep` and then casts.
+
+`apply_file_effect` changes from `end_entry(…, true)` to `hold_entry`. Item:CreateInSlot and Item:CreateMagic keep `end_entry(…, true)`, as open point 73 describes them.
+So the rule has three cases. **`end_entry`** for a handler that is done after its work, **`hold_entry`** for one that stays in the list, **`end_entry(…, true)`** only for one that becomes another effect.
+
+#### The handlers that refresh, or use their effect after a nested call
+
+An entry that waited in the list is live while its handler works. An entry that stays in the list works in each refresh. Each row comes from reading the C++ and the Blood functions that the port calls.
+
+| Handler | What refreshes or is nested | What it does first | Defect |
+|---|---|---|---|
+| CastSpellOnCondition (0xe8) | `cast_directly` applies the effects of the spell for the caster, and a spell at oneself reaches the target. It is **always** in the list, so it casts again in each nested refresh | a contingency: takes names and level, then `end_entry`. Any other: `hold_entry`, and the marker in the parameters 4 and 5 is written before the cast | D1093, endless |
+| Sequencer:Activate | the same, four times, on the owner too | ends the stored sequencer and its own entry, then casts from a copy of the names | D1172, endless |
+| Sequencer:Store, CreateContingency, Sequencer:Create | nothing. Using up a spell refreshes nobody | nothing | |
+| ApplyEffect (stage 3) | its inner handler | `hold_entry` in the place of `end_entry(…, true)` | open point 101 |
+| ApplyEffectCurse | the handler of its inner effect, which has the number 0. It stays in the list with the result of the inner one | `hold_entry` | D1175 |
+| ApplyEffectRepeat | adds its inner effect to the target, one or many times. It stays in the list | `hold_entry` | D1175 |
+| StaticCharge | `Effects.apply_spell` on the victim, or `World.damage`. A spell that is thrown back comes to the one who cast it, who mostly is the target | writes the new time, the timing 4 and one charge less with `keep`. The time is ahead, so a nested refresh passes it over | D1175 |
+| GenerateWish, ApplyEffectsList | `Effects.apply_spell` on the target | `end_entry` | D1175 |
+| SetTrap | after a failure `apply_spell` on the target, after a success `cast_directly_at`, which applies the effects for the caster | `end_entry`, after the numbers were read | D1175 |
+| DropWeapon | `drop_slot` and `drop_items` call `clear_slot`, which refreshes for a worn thing with effects. Two weapons would fall | `end_entry` | D1175 |
+| Item:CreateDays | nothing, as the thing goes into the backpack | nothing | |
+| DrainItems | nothing: it only changes charges | nothing | |
+| ProjectImage | copies the list of its target, in which its own entry is. The copy refreshes, and in C++ makes a copy of itself | `end_entry`, before the list is copied. Only live and waiting effects go to the copy | D1094, endless |
+| PuppetMarker | destroys its own target if the master is gone. `destroy_actor` only marks him | nothing | |
+| the master of a puppet (`refresh_effects`) | destroys the puppet, and refreshes nobody | nothing | |
+| Disintegrate | nothing, but it becomes another opcode with the timing 1. The death comes in the next refresh, as with KillCreatureType | nothing: an entry that is over takes it through `is_over` | |
+| MassRaiseDead | `move_between_areas` and `resurrect` of each member, also of the target. Moving refreshes only somebody who was in no area, and a second raising finds nobody dead | nothing | harmless |
+| SwapHP | `change_base` of the hit points reacts, and `die` ends effects. It refreshes nobody (followed through the cures, `set_modal` and the reward) | reads both numbers before the first change | |
+| MagicalRest | `refresh_actor` changes two base stats, whose reactions refresh nobody. Charged things do not refresh | nothing. It removes effects after the rest | |
+| RestoreSpells, Spelltrap | nothing: the book changes, no stat does | Spelltrap writes the parameter 3 as 0 before it gives back | |
+| UncannyDodge, SetConcealment, all plain stats | nothing: no reaction of `World.react` refreshes, but for the spells of a kit after a change of level | nothing | |
+| Stat:SetStat | `adjust_stat` of **any** stat. A level applies the spells of a kit, and one of them can refresh. In this refresh the stat is set already, so nothing reacts again | nothing. `hold_entry` would be wrong here: the nested refresh starts from the base, and needs this change too | harmless |
+| NPCBump, VisualRange and others with `in_list` | `adjust_stat`, and no reaction for these stats | nothing | |
+| SevenEyes | `change_base_bits` of the extended state, and `teach_spell`, which gives no experience with this flag | nothing | |
+| OffscreenAI | wakes the target and refreshes nobody | nothing | |
+| RemoveEffect, RemoveEffectsByResource, Icon:Remove, the cures | end **entries in the list**, also their own one (RemoveEffect of 0x151). Nothing is nested | nothing: `put_back` keeps what has ended | |
+| SlowPoison | writes into other entries of the list | nothing, as it is never one of them | |
+| IWDEEMonsterSummoning | `World.summon` refreshes the new creature and not the target | makes the end of the creature before it, as the other summons do | |
+| TeleportToTarget, WingBuffet | `set_position` refreshes nobody | nothing | |
+| RemoveProjectile | ends projectiles and entries of the target | nothing | |
+| IWDVisualSpellHit, AlterAnimation | a projectile without effects | nothing | |
+| CutScene2 | an action that waits | nothing | |
+| all others of slice 5 | nothing of the target | nothing | |
+
+In Blood only these refresh: putting on and taking off things (`inventory.blood:547`, 554), leaving the party (`party.blood:377`), coming into an area from nowhere (`area_loader.blood:162`), new creatures (`summons.blood:63`, `spawns.blood:184`, `fx/familiars.blood:53`) and the tick (`timer.blood:53`). So a spell refreshes its target only through an effect that does one of these, such as Item:Equip.
+`hold_entry` is only for a handler whose own work is the nested call. One that changes a stat itself must work in the nested refresh too.
+The review makes a wrong version for each row with a defect.
+
+#### Slice 1: numbers
+
+C++ about 690 lines, Blood about 430. **The first step of its test coder is T804, the four tests of task 2.3.16**, before anything else. They need no new C++ and no code:
+
+- `f13` (D1170): in BG2 somebody puts on arrows and then a dagger. An ApplyEffectItemType for the type of arrows does nothing. In `opcode_bodies_tests.blood`, beside line 834.
+- `f14` (D1067): a FamiliarMarker whose caster is a member and whose summoner is another member. The caster is the owner. In `opcode_spells_tests.blood`, beside line 546.
+- `f15`: Bounce:SpellDec and Protection:SpellDec that reach 0 end with their sound, and the spell that gives such a protection from itself stops there. In `opcode_protections_tests.blood`, beside line 511.
+- `f06` (D1068): a dimension door for somebody without an area does not change their place. In `opcode_places_tests.blood`, beside line 552.
+
+Each of them has to fail on its wrong version in `mutants-stage3-2.txt`.
+
+**`fx/stats.blood`** (T805 to T807). 33 handlers are one arm in `dispatch`:
+
+- `in_list(u, stat)`: DamageLuck (7042), VisualRange (7263), HideInShadows (7556), DetectIllusions (7564), SetTraps (7572), ToHitBonus (7579, D1078), WildSurge (7604), MeleeHit (7657), MeleeDamage (7665), MissileDamage (7673), FistHit (7689), FistDamage (7697), NPCBump (7841), OffhandHit (7891), RightHit (7900), Protection:Tracking (7936), TurnLevel (8216).
+- `sets(u, stat)`, the second parameter into the stat: CheckForBerserk (7011), BerserkStage1 (7018), DisableOverlay (7720), ExistanceDelay (7750), DisableChunk (7759), Protection:Turn (7768), CanUseAnyItem (7860), AlwaysBackstab (7870), TimelessState (7966), AvatarRemoval (8040). NoCircle (7681) sets 1, and Title (7706) the first parameter into one of two stats.
+- `NotApplied`: fx_crash with its four names (7249), and Unknown (8676), which writes an error into the log. The resource of ChangeBackstab (8614) goes into `backstab_spell`. Protection:String (7341) writes 0 over its second parameter, so it takes `mut fx`.
+
+With code of their own:
+
+- `proficiency(u)` (6716): only if the stat is lower. From 256 on `NotApplied`.
+- `berserk_second(u)` (7025): the stat and the state.
+- `bard_song(u)` (7051): ends the songs with other numbers, then sets `bard_song`. The number of different songs in the book is the limit, and it counts only in IWD2, see open point 104.
+- `backstab(mut world, mut fx, target)` (7271): the timing 1 becomes 9 before the change.
+- `explore(u)` (7348), `disable_summons(u)` (7403), `chaos_shield(u)` (7827: the amount, one of two icons, the overlay of a bounce).
+- `force_surge(u)` (7596) is `change(…, 1, parameter2, false)`. The value is always 1 and the kind is the second parameter, see open point 107.
+- `scripting_state(u)` (7612): the numbers 0 to 99. C++ allows 100, which is the stat 256 and changes nothing. `change_stat` refuses it too.
+- `critical_bonus(u)` (7849, D1176): `World.is_about_weapon` of `attack.blood:222`, which loses its `priv`, with the weapon in use. Without a file of the weapon the effect ends.
+- `concealment(u)` (8078, D1077) and `uncanny_dodge(u)` (8098, D1079, D1080), see below.
+- `set_stat(mut world, mut fx, target)` (8137): the kind of the change is the high word. 387 to 399 become DamageBonusModifier2 with the second parameter of the table `4, 2, 9, 3, 1, 8, 6, 5, 10, 7, 11, 12, 13`, 400 is the encumbrance, and all others from 256 on end.
+- `save_bonus(u)` (8271): the five of `SAVING_THROWS`, each with `change`.
+
+**`fx/states.blood`**: `set_any_state(u)` (8333: a spell state in IWD2 or with `is_variable`, else a bit of the extended state for 0 to 10. The number 64 sets the luck of the damage to 255, see open point 124). `golem_skin(u)` (8022): as `stone_skin` with another stat, without images. `modal_check(u)` (8652). `seven_eyes(u)` (8528). `offscreen(u)` (7742).
+
+**`fx/protections.blood`**: `no_backstab(u)` (7729: stat, bit and spell state). `usability(mut world, mut fx, target)` (8168, D1082). The names of the kinds 10 and 11 are compared as in C++: the kind 10 the long name with the text, the kind 11 the resource with the script name.
+
+**`gemrb.world`**: `attack.blood:352` reads the concealment without the mask (D1077).
+
+**Defects.** D1077 (8081, `Actor.cpp:7540`), D1078 (7583), D1079 (8103), D1080 (8102), D1082 (8197), D1176 for the weapon (7852).
+
+- D1077: the amount is held between 0 and 100. The low byte of the stat is the concealment of the target, and what is above it is the malus of the attacker. The low byte never gets more than 100, as two effects would carry into the malus. `attack.blood:352` is `(stat >> 8) + (stat & 0xff)`. The committed fights have 36 (`& 0x64` leaves it at 36) and 0x3200, so they stay.
+  The blindness of IWD2 (`states.blood:376`) adds 50 to the malus and stays as it is.
+- D1078: the handler gives `Applied`, as the nine bonuses around it do. The flag `SPECIAL_UNDO` of the opcode stays, as `undo_spell` reads it.
+- D1079, D1080: the handler reads the value of **this** refresh and not of the one before. Up to 0xff the amount takes the place of the low byte and the two bits stay. Above, the bits are added. 0 clears both. Below 0 nothing changes but a line in the log.
+- D1082: the marker is written in each application, as 1 or as 0.
+
+**Files for the coders.** Test: 6716 to 6727, 7011 to 7066, 7249 to 7282, 7341 to 7356, 7403 to 7412, 7556 to 7585, 7596 to 7623, 7657 to 7774, 7827 to 7873, 7891 to 7906, 7936 to 7942, 7966 to 7972, 8022 to 8046, 8073 to 8202, 8216 to 8220, 8271 to 8280, 8333 to 8353, 8528 to 8541, 8614 to 8618, 8652 to 8682; `Actor.cpp` 3406 to 3460, 7347 to 7361 and 7530 to 7560; `WorldVectorsOpcodes.h` 560 to 600 and 1700 to 1830; `opcode_stats_tests.blood` 1 to 445; `opcode_numbers_tests.blood` 1 to 70.
+Implementation: the same lines of `FXOpcodes.cpp`; `fx/stats.blood` 40 to 135 and 430 to 460; `fx/states.blood` 360 to 390; `fx/protections.blood`, `stone_skin` only; `attack.blood` 195 to 260 and 335 to 372; `items.blood` 440 to 470; `stat_changes.blood` 85 to 130.
+
+**Older tests that change.** `opcode_things_tests.blood`, the summons: `stay_in_list` for `AvatarRemovalModifier`. `equipment_tests.blood:1557` puts the marker of an item by hand and stays, as it refreshes nobody. Tests that tie `TiedEffects` and use one of these names by chance are shown by the run, and are reported and not changed.
+
+**Vectors.**
+
+| Section | Seed | Inputs and what a line has | Scenario |
+|---|---|---|---|
+| `last opcodes of numbers in {bg2,bg2ee,how,iwd2}` | 7801 | the 33 plain ones without ToHitBonus, and proficiency, berserk, backstab, explore, summons, chaos shield, surge, scripting states 0 to 101, saves; kinds 0 to 5, amounts -30 to 130; each with a delay | T805 |
+| `opcodes of skins, states and eyes in {bg2,how,iwd2}` | 7802 | stone skin of a golem 0 to 3 with its sound, on the living and the dead; State:Set 0 to 12 and 64 with `is_variable` 0 and 1; the modal check with each state; the eyes 0 to 6, twice, with and without a spell | T807 |
+| `stats set by their number in {bg2,bg2ee}` | 7803 | the numbers 0 to 401 with the kinds 0 to 5: stats, the opcode that the effect has afterwards | T807 |
+| `songs in {bg2,iwd2}` | 7804 | up to three songs with the numbers 0 to 3, a book of songs or none: the song, the list | T805 |
+| `critical hits by weapon in bg2` | 7805 | the kinds 0 and 1, types of things, `is_variable` 0 to 3, a weapon for each hand | T805 |
+| `things that may be used in {bg2,iwd2}` | 7806 | the kinds 2 to 11, the powers 0 to 2, a member who can be exported, names that fit or not; whether the thing may be used | T808 |
+| known: `concealment of 0 to 100 in percent (D1077)` | none | the amounts 0, 20, 36, 50 and 100 in both halves, two effects, and then 20 blows | T806 |
+| known: `a bonus to hit for good (D1078)` | none | the timings 0, 1 and 9, 4 refreshes | T806 |
+| known: `bits and end of an uncanny dodge (D1079, D1080)` | none | 0x100 and then 5, 0x200 that ends, 0 behind both, 4 refreshes | T806 |
+| known: `somebody who fits no longer may use a thing (D1082)` | none | the allegiance changes between two refreshes | T808 |
+
+#### Slice 2: contingencies
+
+C++ about 360 lines and 100 of `GSUtils.cpp`, Blood about 330. First `is_working` and `hold_entry` with T812 (open point 101), test first, then the handlers.
+
+**`gemrb.world`**
+
+- `World.nearest_of(world, id, sees: bool) -> Option<ActorId>` and `World.nearest_enemy_of(world, id, sees: bool, is_seen: bool) -> Option<ActorId>` in `modal.blood`, beside `can_see_actor` (GetNearestOf, GetNearestEnemyOf, `GSUtils.cpp:1994`, 1950, D1091). C++ walks from the last actor to the first and sorts by distance, and of two at the same distance the first one that was added counts: the test decides this with two actors at the same distance.
+  Somebody neutral has no enemies. `can_see_actor` asks for `GA_NO_DEAD` only. It gets the flags as a parameter, as these two also leave out who is not there at this hour (`GA_NO_UNSCHEDULED`).
+- `WorldWindow` in `events.blood` gets `Sequencer(SequencerWindow)` with `member`, `level`, `count` and `is_sequencer`: P0, P1 and P2 of C++, whose high word 2 tells the sequencer from the contingency.
+
+**`fx/contingencies.blood`** (T809 to T811)
+
+- `cast_on_condition(mut world, mut fx, owner: Option<ScriptableRef>, target) -> Result needs {files}, Effects, GuiRules, Scripts` (6457). Its order is that of C++: using up the spells in the first application, the icon, no area, whom the spell is for, the condition, the limits, the cast.
+- `aim_of(world, fx, owner, target) -> Option<ActorId>` (6513 to 6535): 0 the target, 1 who hit last and is not the owner, 2 the nearest enemy, all others the nearest one.
+- `is_met(mut world, fx, target, aim) -> bool` (6545 to 6646) and `waits_for_round(kind: u32) -> bool`. A trigger is found with `matching_trigger` and the mark `PROCESSED_EFFECTS`.
+- `stored_spells(fx) -> Vec<ResRef>`: the resources that are not empty. C++ has four. Blood has three, as no file, save or window fills the fourth (open point 20).
+- `use_up_stored(mut world, fx, target)` for 6481 and 7167: `Spellbook.cast` for each name that has a file.
+- `offer_sequencer(mut world, fx, target, is_sequencer: bool)` for CreateContingency (6731) and Sequencer:Create (7185): a second one from the same source is refused with a text, and only a member gets the window. In a cutscene only the contingency does nothing.
+- `store_sequencer` (7162), `activate_sequencer(mut world, fx, owner, target)` (7206).
+
+**Defects.** D1071 (6662), D1072 (6573, 6578), D1091 (`GSUtils.cpp:1973`, 2009), D1093 (6698 to 6705), D1172 (7222 to 7228), D1173 (6686 to 6693), D1174 (6547 to 6555, 6627, 6631).
+
+- D1071: the conditions 16 to 18 (somebody dies, the target dies, is turned) keep what they have found. The limit of half a second then counts for all conditions of this kind. Died has no mark for what a refresh has seen, so without the limit it would cast in each refresh until the trigger is cleared. A refusal takes the marker away in C++. For these three conditions it stays, or every second refresh would cast.
+- D1072: the distance is measured to the nearest one. The kind "extra" (14) does this already.
+- D1091: "the origin sees" asks whether the origin sees the other one. So somebody who is blind or has a short sight does not find an enemy only because the enemy sees him.
+- D1093: a contingency ends before it casts. Any other effect writes the one whom it aims at and the time into the parameters 4 and 5, holds its entry and then casts. In C++ the marker comes after the cast.
+- D1173: `GetSpellDistance` with a place gives pixels, and `WithinPersonalRange` takes feet and multiplies again. Blood asks `is_within_range` with the feet of `casting_distance`. So a fire shield no longer answers an archer at the other end of the screen, which the comment "fire shields also have a range check" asks for. A spell with the range 0 still fails.
+- D1174: the hit points have a sign. Somebody with less than 0 hit points has less than half.
+- D1172: the names and the level are read, then the stored sequencer and the own entry end, then the spells are cast. Afterwards the owner goes on with the spell that he was casting (unlike C++, open point 117).
+
+**Files for the coders.** Test: 6457 to 6713, 6731 to 6754, 7162 to 7228, 5378 to 5457; `GSUtils.cpp` 563 to 620 and 1938 to 2034, 2036 to 2070; `Core.cpp` 175 to 217; `ie_types`/`opcode_params.h` for `COND_*`; `WorldVectorsOpcodes.h` 3380 to 3465 (`opcodes that cast`); `opcode_spells_tests.blood` 1 to 200; `opcode_bodies_tests.blood` 700 to 835.
+Implementation: the same lines; `fx/queue.blood` 115 to 210; `fx/basics.blood` 40 to 110; `fx/spells.blood` 20 to 90; `effects.blood` 25 to 95; `casting.blood` 495 to 550; `modal.blood` 300 to 345; `combat.blood` 120 to 130; `scripting.blood` 385 to 405; `spells.blood` 372 to 388; `spellbook.blood` 250 to 275.
+
+**Older tests that change.** None by their lines. T787 with the inner magic weapon (D1062) has to stay green with `hold_entry`.
+
+**Vectors.**
+
+| Section | Seed | Inputs and what a line has | Scenario |
+|---|---|---|---|
+| `casts on a condition in {bg2,bg2ee,iwd2}` | 7811 | the conditions 0 to 22 without 8, 9 and 16 to 18, the aims 0 to 3, one to three spells with a file and without, a contingency or not, hit points from 0 on, triggers that a refresh has seen and new ones, the owner the target, a door; hasted and slow, 6 refreshes at ticks where a round begins and others: casts, icons, book, parameters 4 and 5. Enemies see the target and he sees them (D1091). The distance is small or the spell has the range 0 (D1173) | T809 |
+| `sequencers in {bg2,iwd2}` | 7812 | the window for a member and a stranger, twice from the same source, in a cutscene; storing one to three spells that the book has or not; activating with one, two and no stored ones, owner a person or a door, on himself and another: casts, list, book, events | T811 |
+| known: `a contingency for the distance of an enemy (D1072, D1091)` | none | enemies at 3, 6 and 20 feet and a friend nearer, the sight of the target 14 and 2 | T809 |
+| known: `contingencies for a death and for a turning (D1071)` | none | the conditions 16 to 18 with and without their trigger, twice in one tick | T809 |
+| known: `a contingency below 0 hit points (D1174)` | none | the hit points -5, 0 and 5 with the five conditions | T809 |
+| known: `the range of an answer to a hit (D1173)` | none | a spell of 5 and of 30 feet, a hitter at 4, 20 and 60 feet | T809 |
+
+D1093 and D1172 are endless in C++: `BLOOD_ONLY`, in T810 and T811. The spell for both is one with an effect on the caster that refreshes him, such as Item:Equip. T812 has no vectors: its case works in C++, and the test names the lines.
+
+#### Slice 3: copies
+
+C++ about 200 lines and 150 of `Actor.cpp`, Blood about 380.
+
+**`gemrb.world`**
+
+- `World.copy_actor(mut world, id, is_mislead: bool = true, has_effects: bool = false) -> ActorId` (CopySelf, `Actor.cpp:10707`). Without `is_mislead` it copies things, the personal data of a member and the book, with `copy_inventory` and `copy_spellbook`. With `has_effects` the copy gets the list as it is, and is refreshed (D1094). Both `shortcut:` lines at `death.blood:240` go. The caller in `death.blood:213` stays as it is.
+- `World.check_puppet(mut world, id, previous: [u32])` in `stats.blood`, called in `refresh_effects` right after `Effects.apply_all` (CheckPuppet, `Actor.cpp:2638`, 2769). The `shortcut:` at `stats.blood:407` goes. The kind 1 makes the master invisible, the kind 2 holds him with an icon, or destroys the image if his casting was interrupted. The stats of the master come from the marker of the puppet, so they count one refresh later, as in C++.
+- `Spellbook.restore(mut book, rules: BookRules, level: u32, kind: u32) -> u32` in `spellbook.blood` (RestoreSpellLevel, `Actor.cpp:9333`, D1088 to D1090): from this level down to 1, the first used spell of a book that counts. It gives the level of the spell, or 0.
+- `refresh_actor` (`rest.blood:456`): a short rest gives back spells of 10 levels for each hour. The `shortcut:` above it goes.
+
+**`fx/copies.blood`** (T813, T814): `project_image(mut world, fx, target) -> Result` (6836) and `puppet_marker(mut world, fx, target)` (6890). The spell of the image comes with `Effects.apply_spell`, the level drain of a simulacrum and its end with `made_effect`, and the marker with `apply_copy`.
+
+**Others**: `raise_party(mut world, fx, owner, target: Option<ActorId>)` (7877, `harm.blood`, with `raise`), `disintegrate(mut world, mut fx, target)` (6908, `harm.blood`), `swap_hit_points(u)` (8626, `harm.blood`).
+`drop_weapon(u)` (7284), `create_for_days(u)` (7149), `drain_items(u)` (6987) in `things.blood`. `drain_spells(u)` (6998), `restore_spells(u)` (7256), `spell_trap(mut world, mut fx, target)` (7231), `magical_rest(u)` (8048) in `spells.blood`.
+
+**Defects.** D1076 (7156), D1087 (7153), D1088 (`Actor.cpp:9346`), D1089 (`Actor.cpp:9349`), D1090 (`Actor.cpp:9339`), D1094 (6840, `Actor.cpp:10760`, 2702), D1175 for DropWeapon, D1176 for MassRaiseDead without an owner.
+
+- D1094: in C++ each effect of the list is applied to the copy **for the first time**. So the aid of a cleric adds its hit points to a base that has them already, dice are rolled again, an effect with a delay counts it again from a number that is already a time of the game, and an effect for the whole party reaches the party a second time. A ProjectImage that waited is in the list and makes a copy of the copy, without end. Blood gives the copy the entries as they are, without those that have ended, and refreshes it.
+  The vectors compare copies with effects that do nothing else the first time.
+- D1076: the end of the thing is the hour in which the effect ends, plus 255, as `inventory.blood:1162` reads it. An effect without an end gives a thing without an end, which is 0.
+- D1087: without a member 1 a familiar gives the thing to nobody.
+- D1088 to D1090: wizard is every book that is not one of a priest. The kind 0 asks for the books of wizards (in IWD2 bard, sorcerer and wizard), 1 for those of priests (cleric, druid, paladin, ranger and the domains), and all others for wizards first, then priests, then the rest (innate spells, songs, shapes). Within one kind the level counts before the book: first the level, then the books in this order.
+- The short rest asks for the levels 1 to 15, one after the other. Each time it takes the lowest level that has a used spell, and takes this level off what is left. It stops when nothing is left. As in C++, the last spell may have a higher level than what is left.
+
+**Files for the coders.** Test: 940 to 957, 6836 to 6926, 6987 to 7008, 7149 to 7158, 7231 to 7260, 7284 to 7302, 7877 to 7888, 8048 to 8057, 8626 to 8640; `Actor.cpp` 2638 to 2680, 2700 to 2720, 2766 to 2772, 9333 to 9392, 10707 to 10763; `Spellbook.cpp` 814 to 836 and 872 to 905; `EffectQueue.cpp` 390 to 405 and 860 to 880; `Inventory.cpp` 728 to 765; `spellbook_tests.blood` 400 to 425; `death_tests.blood` 60 to 110; `item_spells_tests.blood` 285 to 335.
+Implementation: the same lines; `death.blood` 200 to 285 and 403 to 436; `stats.blood` 405 to 440; `rest.blood` 453 to 480; `spellbook.blood` 110 to 160, 250 to 300 and 455 to 475; `inventory.blood` 985 to 1035, 1150 to 1215 and 1340 to 1385; `fx/harm.blood` 150 to 200; `fx/things.blood`, its first 60 lines; `effects.blood` 110 to 145; `fx/fx.blood` 84 to 132.
+
+**Older tests that change.**
+
+- `item_spells_tests.blood:316` to 318 expects no spell after an hour. After the change the sorcerer and the others have spells back. The line after it, the full rest, stays. The test coder writes the new expected line by the rule above.
+- `rest_tests.blood:594` (`interrupted rests`) has members without spells and stays. `equipment_tests.blood:873` shows only charges and stays.
+- `death_tests.blood:84` calls `copy_actor` with one argument and stays.
+- T788 puts the PuppetMarker into the list by hand with its stand-in and stays.
+
+**Vectors.**
+
+| Section | Seed | Inputs and what a line has | Scenario |
+|---|---|---|---|
+| `projected images in {bg2,bg2ee,how}` | 7821 | the kinds 0 to 3 with spells of these names, a member and an enemy, with things, a book and effects that only change a stat, an end or none: the copy with stats, things, book, list, script and name; two refreshes of the master, then the death of the image or of the master, and an interrupted cast | T813, T814 |
+| `lost and made things in {bg2,bg2ee}` | 7822 | DropWeapon with a name, the kinds 0 to 2, a worn thing without effects, a cursed one; DrainItems with and without weapons, in ToB; what lies on the ground, charges | T815 |
+| `raising, swapping and disintegrating in {bg2,iwd2}` | 7823 | a party of 1 to 4 in two areas, living and dead, caster a person; hit points from 1 on and the second parameter 0 and 1; Disintegrate with IDS that fit and not, protected from it, 3 refreshes | T816 |
+| `spells used up and given back in {bg2,how}` | 7824 | DrainSpells 0 to 5 of both books; RestoreSpells of the kinds 0 and 1 with a used spell of the given level; a spell trap of 0 to 3 that has taken a spell of the same level, the dead; MagicalRest with fatigue, its icon and things to charge | T817 |
+| known: `a thing that lasts for days (D1076)` | none | 1 to 100 hours from the hours 0, 100 and 5000, and for good: whether it is there after each of some hours | T815 |
+| known: `spells given back below the level and of all books (D1088, D1089)` | none | used spells of the levels 1 to 4 in both books, RestoreSpells of each kind with the levels 1 to 5, a rest of 1, 2 and 7 hours | T817 |
+| known: `books of wizards and priests in IWD2 (D1090)` | none | one used spell in each book, the kinds 0, 1 and 2 | T817 |
+| known: `the effects of an image (D1094)` | none | an aid, an effect with a delay of 10 seconds and one for the whole party: stats and times of the copy, and the party | T813 |
+
+An image that copies itself, D1087 and the missing owner end C++: `BLOOD_ONLY`, in T813, T815 and T816.
+
+#### Slice 4: effects
+
+C++ about 420 lines, Blood about 380.
+
+**`fx/cures.blood`** (T818): `end_icon(u)` (6960) and RemoveImmunity (7332), RenableButton (7587), RemoveEffectsByResource (8206) are one call of a function of `EffectList` each. `cure_confusion(u)` (6969), `release_caster(u)` (7393: ends the hold and the wait), `remove_effect(u)` (8547: by resource, by the first parameter only for 0x151 and not -1, or all).
+
+**`fx/basics.blood`** (T819, T822)
+
+- `curse(mut world, mut fx, target)` (7627): `effect_from_file`, the time, the roll and the caster of the outer effect, `hold_entry`, then `apply_effect(…, first)`. Its result is that of the inner effect.
+- `repeat(mut world, mut fx, target)` (7421): only the first one in the list, see open point 105. The kinds 0 to 4 with `adjusted_time`. `apply_queue` for each time, with a new copy.
+- `apply_list(mut world, fx, owner, target)` (8282): first `is_targeted`. With the target "self" at the place, in the area of the target.
+
+**`fx/harm.blood`** (T820, T821): `slow_poison(u)` (8355, D1086), `static_charge(mut world, mut fx, owner, target)` (8467).
+
+**`fx/spells.blood`** (T822): `wish(mut world, fx, owner, target)` (7975). **`fx/protections.blood`**: `protects_from_spell3(mut world, mut fx, owner, target)` (8225: `is_targeted`, then the opcode becomes `Protection:Spell2`, and its own spell gives a text and `Aborted`). **`fx/summons.blood`**: `summon_table(u, owner)` (8440).
+
+**`gemrb.world`**: `World.random_enemy_seen(mut world, id) -> Option<ActorId>` in `modal.blood` (`Map.cpp:3471`, D1084).
+
+**Defects.** D1081 (7994 to 8005), D1083 (8445), D1084 (`Map.cpp:3480`), D1086 (8385), D1092 (8521), D1175, D1176 for a wish without rows and a list for a place without an area.
+
+- D1086, decided by the user: poison gets weaker and does not get longer. The changes, with the numbers of `RPD_*`:
+  "each second" (2) and "one point every n rounds" (3) multiply the parameter 4, the frequency, by 8, where 0 counts as 1. So it hurts 8 times less often with the same amount, and its end stays. "Each round" (4) becomes "each turn" (5) as in C++. In the enhanced editions the amount of 4 is in the parameter 3, which goes into the parameter 1, where 5 reads it.
+  "Each turn" and a percentage stay as they are (open point 122). C++ makes 3 stronger: one point every n rounds becomes n points each round.
+- D1081: from a random row down, and after the first one on from the last, each row once. If none fits, nothing is cast. C++ casts the row at which it stops, without a test. With one row C++ asks for the row -1.
+- D1084: without a neighbour there is nobody. The draw stays one for the whole list, also if it meets a friend (open point 114).
+- D1092: the saving throw goes into the field for it, `save_type` of the `Blow`, and not into the critical bonus. So the saving throw works, and no blow is critical.
+- D1083: without `smtables` and without a name nothing comes.
+
+**Files for the coders.** Test: 6960 to 6985, 7332 to 7336, 7393 to 7400, 7413 to 7472, 7587 to 7593, 7625 to 7654, 7975 to 8008, 8206 to 8210, 8225 to 8296, 8355 to 8396, 8440 to 8525, 8547 to 8557; `Map.cpp` 3465 to 3500; `opcode_params.h` 14 to 27; `EffectQueue.cpp` 1230 to 1300 (`CheckIWDTargeting`); `opcode_harm_tests.blood` 245 to 320; `opcode_bodies_tests.blood` 700 to 800; `opcode_spells_tests.blood` 325 to 385.
+Implementation: the same lines; `fx/basics.blood`; `fx/cures.blood`, its first 60 lines; `fx/harm.blood` 190 to 290; `fx/protections.blood`, `protects_from_spell2` only; `fx/targets.blood` 36 to 60; `fx/summons.blood` 45 to 75; `effects.blood` 380 to 435; `modal.blood` 100 to 112; `damage.blood` 20 to 60.
+
+**Older tests that change.** `opcode_things_tests.blood:555`: `stay_in_list` for `ApplyEffectCurse`. `opcode_harm_tests.blood` has its stand-ins. `fights_tests.blood:172` names two cures that a death causes. It records them and stays.
+
+**Vectors.**
+
+| Section | Seed | Inputs and what a line has | Scenario |
+|---|---|---|---|
+| `opcodes that end effects in {bg2,bg2ee,how}` | 7831 | the seven cures and removals on somebody with six effects that fit by opcode, parameter, resource, source and timing or not, also an effect that ends its own kind: list, state, icons, wait | T818 |
+| `effects that repeat and curse in {bg2,bg2ee}` | 7832 | files with a change of a stat, a state and damage, IDS that fit and not, the kinds 0 to 5 with the parameters 1, 3 and 4, a second one that ends earlier or later, hasted and slow, 40 refreshes at ticks of each kind | T819 |
+| `static charges in {how,iwd2,bg2ee}` | 7833 | charges 0 to 3, the delay of the file and the default one, a spell or none, one enemy as the only neighbour or nobody of the same side, the target dead, frozen or neutral; without a saving throw (D1092): list, texts, damage | T821 |
+| `lists, wishes and summons of the last opcodes in {bg2,bg2ee,iwd2}` | 7834 | ApplyEffectsList for a target and for a place with IDS; Protection:Spell3 with a name that is the source or not, of a spell, a thing and one letter shorter; a wish whose table fits in each row; monsters with a table and by number | T822 |
+| known: `slow poison (D1086)` | none | the kinds 1 to 5 with the amounts 1 to 5, in BG2 and BG2 EE, once and twice, and a wound: damage in 200 rounds, and the end | T820 |
+| known: `the row of a wish (D1081)` | 7835 | tables of one and three rows of which one, two or none fits, wisdom 3 to 18: spell and draws | T822 |
+| known: `the saving throw of a static charge (D1092)` | 7836 | the kinds of saving throw 0, 1 and 4: damage and texts | T821 |
+
+D1083, D1084 and D1175 end C++ or never come back: `BLOOD_ONLY`, in T819, T821 and T822.
+
+#### Slice 5: area
+
+C++ about 570 lines and 60 of `Map.cpp`, Blood about 480.
+
+**`fx/area.blood`** (T823, T824, T826)
+
+- `set_trap(mut world, fx, owner, target)` (7070): the limit with `traps_of(area, true)` and `Tables.trap_limit`, the enemies with `nearest_enemy_of` of slice 2 (both see), the roll, then the cast. The row of the limit is the name of the kit, or of the class for the kit 0x4000. Both functions are in `levels.blood:411` and 414.
+- `add_note` and `remove_note(mut world, fx, owner, target: Option<ActorId>)` (7127, 7138). New: `Area.remove_note(mut area, at)`, the first half of `Area.add_note`.
+- `farsee(mut world, mut fx, target)` (6928): the window event `.MapChoice` for a member, or `World.explore`.
+- `tracks(mut world, mut fx, target)` (7909, D1085). New: `World.tell_tracks(mut world, id) -> bool` (`Map.cpp:3385`), and `tracker: Option<(ActorId, u32)>` in `world.control`, for the GUI.
+- `remove_projectiles(mut world, fx, owner, target: Option<ActorId>)` (7475, D1070): each one in the area with this number and within its radius expires, and the effects of the target with this number end.
+- `alter_animations(mut world, fx, owner)` (8577), in `pictures.blood` with `visual_spell_hit(mut world, fx, owner, target)` (8298).
+- `time_stop(u)` (6448), `weather(mut world, fx)` (8066), `shake(mut world, fx)` (7360, D1075), `start_cutscene(mut world, fx)` (7776).
+- `change_variable(mut world, fx, target: Option<ActorId>)` for the global (7304) and the local one (7944, D1073, D1074). The name is `variable`, or else the three resources one after the other, each without its zeros.
+- `float_text(mut world, mut fx, target)` (8399), with `set_head_text`.
+
+**`fx/movement.blood`** (T825): `wing_buffet(mut world, mut fx, target)` (6757), `jump_to_enemy(u)` (7528). The list of the enemies there is `actors_who` with exactly `EA_ENEMY`, see open point 110.
+
+**Defects.** D1070 (7486), D1073 (7320, 7954), D1074 (7317), D1075 (7365), D1085 (`Map.cpp:3398`), D1091 for the trap, D1175 for the trap, D1176 (7127 to 7145, 7475, 8577 without an owner).
+
+- D1085: in the second edition the tracker finds something if 1d100 plus the difficulty of the area is **not more** than the skill.
+- D1075: an effect without an end shakes for one round.
+- D1073: a name has up to 32 letters and is not cut after the ninth. The name `RETURN_TO_LONELYWOOD` is for an empty resource (D1074).
+
+**Files for the coders.** Test: 6448 to 6454, 6757 to 6833, 6928 to 6958, 7070 to 7146, 7304 to 7330, 7360 to 7391, 7475 to 7553, 7776 to 7824, 7909 to 7933, 7944 to 7963, 8066 to 8071, 8298 to 8331, 8399 to 8437, 8577 to 8611; `Map.cpp` 868 to 884, 2755 to 2774 and 3385 to 3415; `GameData.cpp` 512 to 531; `Orientation.h` 95 to 112; `WorldVectorsOpcodes.h` from `LaterWorld with the PlaceFiles` (2911) 120 lines; `opcode_places_tests.blood` 60 to 230.
+Implementation: the same lines; `fx/movement.blood`, its first 80 lines; `fx/pictures.blood`, `spell_hit` only; `area_queries.blood` 475 to 485; `area_loader.blood` 420 to 436; `explosion.blood` 48 to 60; `fog.blood` 45 to 100; `rest.blood` 182 to 232; `timer.blood` 129 to 142; `overhead.blood` 50 to 75; `modal.blood` 376 to 400; `effects.blood` 426 to 433; `events.blood` 90 to 105; `levels.blood`, `kit_name` and `class_name` only.
+
+**Older tests that change.** None are known. `traps of areas in` stays: it compares the projectiles and not the opcode.
+
+**Vectors.**
+
+| Section | Seed | Inputs and what a line has | Scenario |
+|---|---|---|---|
+| `opcodes that set traps in {bg2,bg2ee}` | 7841 | skills 0 to 120, a limit by kit and by class, 0 to 7 traps there, an enemy who sees and is seen or none, a name with SPCL9, owner a person or a door: texts, cast, draws | T823 |
+| `opcodes of the map in {bg2,iwd2}` | 7842 | notes at 2 places, twice, one that cannot be changed; Farsee with its bits, member or not, explored places or not; tracks in IWD2 with the difficulties 0 to 100: notes, explored bits, events, texts | T823 |
+| `opcodes of the area in {bg2,how,bg2ee}` | 7843 | RemoveProjectile with its kinds and one projectile; spell hits with and without a target and a place; animations by 7 and 8 letters, all kinds of change, with a range in the enhanced editions: projectiles, animations, list | T824 |
+| `opcodes that push and jump in {bg2,how}` | 7844 | WingBuffet with the kinds 2 to 7, strengths -10 to 30, sizes of the circle, 6 refreshes; TeleportToTarget with 0 to 3 enemies near and far, dead ones: place, color, draws | T825 |
+| `opcodes of the game in {bg2,how}` | 7845 | time stop of 1 to 20 seconds; weather 0 to 3; shaking with the kinds 0 to 3 and an end; the locations of a cutscene with the kinds 0 to 2; variables with names of up to 8 letters, set and added; float texts of each kind, 6 refreshes | T826 |
+| known: `two projectiles in the air (D1070)` | none | two of the same number, and one of another before them | T824 |
+| known: `long names of variables (D1073, D1074)` | none | names of 9, 16 and 24 letters and none, set and added | T826 |
+| known: `a shaking without an end (D1075)` | none | the timings 1 and 9 | T826 |
+| known: `tracks in the second edition (D1085)` | 7846 | skills 0 to 100 against the difficulties 0 to 100, 200 times | T823 |
+
+The missing owner (D1176) and the trap that works again (D1175) are `BLOOD_ONLY`, in T823 and T824.
+
+#### What waited for stage 4
+
+All rows with "4" in "What waits for WS-12", all of `next-stage.md`, task 2.3.16, and what `git grep` finds in `blood/`, the change and `migration/blood` for "stage 4" and `shortcut:`.
+
+| What | Done in | Or why not, and who |
+|---|---|---|
+| the four tests of task 2.3.16 (`f13`, `f14`, `f15`, `f06`) | slice 1, first (T804) | |
+| concealment as a percentage, in the opcode and in `attack.blood:352` (D1077) | slice 1 (T806) | |
+| `AvatarRemovalModifier` (8040) | slice 1 (T805), with `stay_in_list` in the old test of the summons | |
+| `ApplyEffect` whose inner effect ends the outer one (open point 101) | slice 2 (T812) | |
+| ProjectImage, `death.blood:240`, `shortcut:` | slice 3 (T813) | |
+| PuppetMarker, `stats.blood:407`, `shortcut:` | slice 3 (T814) | |
+| the stand-in `PuppetMarker` in the test of ForceVisible (`opcode_bodies_tests.blood:921`, 948) | | it stays: the lines of this section have the stand-in of C++. T814 uses the real marker |
+| RestoreSpells, and the short rest (`rest.blood:455`, `ws-11-world.md`, "Open points") | slice 3 (T817) | the documents task takes the open point out of `ws-11-world.md` |
+| DropWeapon, as D1158 and D1160 | slice 3 (T815) | |
+| the sex of a puppet and its master (`casting.blood`, GetCGGender) | slice 3: the image in T813 casts once with a glow | |
+| slow poison (D1086) | slice 4 (T820) | |
+| the limit of traps (7081), `GetTrapLimit`, the caller of traps for `apply_spell_at` | slice 5 (T823) | the trap is cast with `cast_directly_at`. `apply_spell_at` gets its caller through ApplyEffectsList in slice 4. The line 7487 that `next-stage.md` names is RemoveProjectile and asks for no limit |
+| the stand-ins `ApplyEffectCurse`, `Cure:CasterHold`, `Icon:Remove` | slice 4: real in new sections | the old sections keep theirs |
+| the comments `WorldVectorsOpcodes.h:1701` and 2827 | slice 1 and slice 3 correct them (comments only) | |
+| the stand-ins for the eyes, `DeathWard`, `Bane` | | stage 5 |
+| `combat_tests.blood:113` | | stage 5: only spells of the Icewind Dales give a bonus of the shield |
+| `dispatch.blood:304`, `shortcut:` | slices 1 to 5 take their names out of the arm | stage 6, with the last handler |
+| DisplayEyesOverlay, MakeUnselectable, Spell:ApplySpellOnMove | slice 1: `NotApplied`, as in C++ | C++ has no code for them |
+| ticks with real effects, the files of BG1 and BG2 | | stage 7 |
+| the upgrade of Blood to 0.0.30 | | after WS-12, decided by the user |

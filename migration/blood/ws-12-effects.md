@@ -195,9 +195,38 @@ From the plan of stage 3, all read and not run. Lines are those of `gemrb/plugin
 | 98 | A casting level below 0 that is multiplied by a percentage becomes very high in C++, as the arithmetic has no sign (5590, 5597) | a penalty should stay one | keep |
 | 99 | An overlay with a picture of its own shows the usual picture if it is set at once, as its effect is not in the list yet (`Actor.cpp:1289` to 1322) | from the next refresh on it would be its own | keep |
 | 100 | `DetectAlignment` reads its color in another order of bytes than the other handlers (3789) | red and blue may be swapped in one of them | keep, compare with the original game |
-| 101 | An `ApplyEffect` whose inner effect ends the outer entry, and then goes on itself, would bring the outer entry back (`basics.blood`, `end_entry(…, true)`) | no opcode up to 0xe6 does this | stages 4 to 6 look at it for their opcodes |
+| 101 | An `ApplyEffect` whose inner effect ends the outer entry, and then goes on itself, would bring the outer entry back (`basics.blood`, `end_entry(…, true)`) | no opcode up to 0xe6 does this | settled: such an entry stays live with a mark, and a nested refresh passes it over, so what ends it wins as in C++ (stage 4, slice 2, T812) |
 | 102 | Three effects of broken files have no end, in both engines: `ApplyEffect` with a file that names itself (5378), a spell that casts itself at once on its caster (4771), and a familiar of Throne of Bhaal with an old marker and a script name that leads to its own file (5786) | the program ends | keep, a limit for the depth would be a difference |
 | 103 | A creature file with a page for innate spells, whose effect teaches one while it is loaded, loses the slot of the taught one (`CREImporter.cpp:754`, which stops a debug build) | the spell is known but not memorized for good | keep |
+
+### Unsure results of the opcodes from 0xe7 on
+
+Numbers in brackets are lines of `gemrb/plugins/FXOpcodes/FXOpcodes.cpp`. They were only read. Blood does what C++ does until the user decides otherwise.
+
+| No. | What C++ and Blood do | Why it is unsure | Recommended |
+|---|---|---|---|
+| 104 | Outside of IWD2 the count of the songs looks for a book that does not exist, so old songs stay in the list (7055) | the comment says that they are removed. The last one wins, so only the list grows | keep |
+| 105 | A repeating effect ends if any other one in the list ends earlier, also one with another file (7426) | the comment says "a similar one". Two different ones cannot run together | keep |
+| 106 | A contingency for a trigger waits half a second between two casts at the same target (6666) | the comment says half a round | keep |
+| 107 | ForceSurge sets the value 1 and takes its second parameter as the kind of the change (7599) | the two look swapped, but the kinds 0 and 1 both give 1 | keep |
+| 108 | The inner effect of a curse gets the roll of the outer one (7644) | the comment says "a new chance to roll percents" | keep |
+| 109 | The weather 3 has the bits of rain and snow, so it snows (8070) | the comment calls it fog | keep |
+| 110 | TeleportToTarget jumps to somebody whose allegiance is exactly that of an enemy (7538) | an enemy with this effect jumps to its own side | keep |
+| 111 | AlterAnimation of the enhanced editions without a range changes nothing (8589) | 0 could mean no limit | keep |
+| 112 | The delay of a static charge is 10 ticks for each unit in `IsVariable`, in 16 bits (8486) | the unit is not explained, and from 6554 on it wraps | keep |
+| 113 | Without a victim a static charge tells that it dissipates, but it stays and loses one charge (8501) | the text says that it is over | keep |
+| 114 | A static charge draws one neighbour and then asks whether it is an enemy, so among friends it mostly strikes nobody (`Map.cpp:3480`) | "random enemy seen" sounds like a draw among enemies | keep |
+| 115 | The bit of an eye goes into the base and stays when the effect ends without being used (8533) | the opcodes of the Icewind Dales do the same (`IWDOpcodes.cpp:1253`) | keep, look at it again in stage 5 |
+| 116 | SlowPoison also changes poison that has ended or still waits (8361) | with D1086 only the frequency changes, so nothing wraps any more | keep |
+| 117 | Sequencer:Activate takes the first stored sequencer, whichever was meant, and in C++ the owner forgets the spell that he was casting (7213 to 7224) | a second sequencer waits for the next time. 6704 and 7122 give the name of the spell back, so Blood does it here too, with D1172 | keep |
+| 118 | MassRaiseDead also moves living members from other areas to its place (7885, 951) | raising could leave the living where they are | keep |
+| 119 | A time stop without an end has a duration below the time of the game, which wraps, so it lasts very long (6451) | no file is known that does it | keep |
+| 120 | A contingency casts with the power of its effect as the level, and a sequencer with the level of the caster (6698, 7220) | the power is the level of the spell, so a fire shield of a high mage casts like a low one. Another call that stands there as a comment does the same | keep, compare with the original game |
+| 121 | FloatText of the kind 2 never speaks alone, as it needs the bit that one of the kind 1 sets (8420) | the kind 2 could be meant to speak by itself | keep |
+| 122 | SlowPoison leaves a percentage and a poison per turn as they are (8368) | the decision of the user says "weaker" for all poison | keep |
+| 123 | AlterAnimation always adds a projectile, also for the number 0 (8594) | the comment calls it optional | keep |
+| 124 | State:Set with the number 64 sets the luck of the damage to 255 in all games, also where this number is no state (8347) | the number is that of a state of IWD2 | keep |
+| 125 | Giving back spells for a spell trap gives back one spell, of at most the level that it has taken (7235) | the comment says "recall spells" | keep |
 
 ## A handler that gives its effect a new timing
 

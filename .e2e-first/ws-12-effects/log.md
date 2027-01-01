@@ -132,3 +132,9 @@ From 03:08 to 12:06 UTC, 8 h 58 min. Stage 2 took 6 h 53 min and stage 1 6 h 8 m
 
 Wrong versions: 40 in round 1, 32 caught at once and 6 more after the corrections. 15 in round 2, 11 caught. The oracle took 10 min alone and 12 in the gate.
 What cost time: `blood lint` runs only in the gate, so a warning of slice 2 was found at the end. It takes seconds, so run it with `blood check` at the end of each slice.
+
+## Stage 4
+
+2027-01-01 12:28 UTC stage 4: branch TomaszCi/ws-12-stg-4 from origin/blood-migration (f6bd37c0f), mode auto, Blood 0.0.23. The C++ build and the oracle on the untouched state run in the background, and the planner starts beside them
+2027-01-01 12:48 UTC stage 4: the C++ build is done and vectors_e2e.py passes on the untouched state, 6 of 6 in 625 s. The planner is still at work
+2027-01-01 12:53 UTC stage 4: the plan is written in 20 min (5 slices, R353 to R358, T804 to T826, D1091 to D1094 and D1172 to D1176, open points 104 to 125), checked by the orchestrator against C++ for D1071, D1072, D1077, D1086, D1091, D1093, D1094 and D1172 to D1174, approved by mode auto. Vectors and tests of slice 1 start
