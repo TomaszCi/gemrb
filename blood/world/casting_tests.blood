@@ -79,7 +79,13 @@ priv fn cast_state_text(world: World, fight: Fight, who: ScriptableRef) -> str f
         let first = personal.favourite_spells[0]
         text.push(" favourite ${res_text(first.name)}*${first.count}")
     }
-    for pro in world.areas[0].projectiles {
+    "$text${flying_text(world.areas[0])}"
+}
+
+/// FlyingText
+priv fn flying_text(area: Area) -> str {
+    let text = ""
+    for pro in area.projectiles {
         text.push("; ${pro.kind} from ${point_text(pro.position)} to ${point_text(pro.destination)} speed ${pro.data.speed} level ${pro.level}")
         for one in pro.effects.effects {
             let e = one.effect
@@ -827,6 +833,137 @@ test "T625 a wild mage has one level for each cast (D994)" {
                 }
             }
             assert most > 1
+        }
+    }
+}
+
+/// The files of the casts with the rolls of `wild_world`, and spells of wizards that heal on a rest.
+priv fn wild_files(folder: str) -> gemrb.res.Manager needs { std.Log, std.sys.Fs } fails { std.sys.IoError } {
+    for entry in std.sys.Fs.list("gemrb/tests/resources/projectiles/casting")? {
+        let bytes = std.sys.Fs.read("gemrb/tests/resources/projectiles/casting/${entry.name}")?
+        // the kind of the spell
+        if entry.name == "hlight.spl" || entry.name == "hall.spl" { bytes[0x1c] = 1 }
+        std.sys.Fs.write("$folder/${entry.name}", bytes)?
+    }
+    std.sys.Fs.write("$folder/lvlmodwm.2da", table_bytes("0\n 1 2 3\n1 -2 0 3\n2 -2 0 3\n3 -2 0 3\n4 -2 0 3\n5 -2 0 3\n"))?
+    // the first row names no spell, so the cast is over
+    std.sys.Fs.write("$folder/wildmag.2da", table_bytes("*\n SPELL STRREF COMMENT\n1 NOFILE 5001 *\n"))?
+    game_files("bg2", folder, "gemrb/tests/resources/projectiles")?
+}
+
+/// The next question for the level rolls again.
+priv fn assert_rolls_again(mut world: World, id: ActorId, what: str) needs { std.Log, gemrb.res.Resources, std.test.Asserts } {
+    let before = world.rng.clone()
+    let _ = world.caster_level(id, WIZARD)
+    if draws(mut before, world.rng) != 1 { std.test.fail_msg("$what: the roll is still there") }
+}
+
+/// Casts that do not come to their end. C++ keeps the roll for the next one.
+test "T800 a cast that is cut off leaves no roll (D994)" {
+    provide { std.sys.Host, std.Log.Null } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        provide { gemrb.res.Live(wild_files(t.path())?), Creatures.Files, Noted } {
+            for seed in 1u64..=6 {
+                // the actions are cleared in the middle
+                let (world, _, id, other) = wild_world(seed)?
+                let _ = world.modify_core(.Actor(id)) { mut c =>
+                    c.spell.name = resource("SPWI301")
+                    c.current.action = .Some(Action { id: 113 })
+                }
+                assert world.cast_spell(.Actor(id), .Actor(other), false, false, true).is_some()
+                assert world.actor(id).get()?.wild_roll().is_some()
+                world.clear_actions(.Actor(id))
+                assert_rolls_again(mut world, id, "cleared")
+
+                // a surge ends it, and has asked for the level
+                let (surging, _, mage, target) = wild_world(seed)?
+                let next = surging.rng.clone()
+                let roll = next.between(1, 100) ?? 0
+                let _ = surging.modify_actor(mage) { mut a =>
+                    a.core.spell.name = resource("SPWI301")
+                    a.modified[gemrb.ie.IE_FORCESURGE.to_u64()] = 7
+                    a.modified[gemrb.ie.IE_SURGEMOD.to_u64()] = to_bits((1 - roll).to_i32())
+                }
+                let before = surging.rng.clone()
+                assert surging.cast_spell(.Actor(mage), .Actor(target), false, false, true).is_none()
+                // the surge, and the level
+                assert draws(mut before, surging.rng) == 2
+                assert_rolls_again(mut surging, mage, "surge")
+
+                // the spell is not in the book, and the distance has asked for the level
+                let (missing, _, caster, victim) = wild_world(seed)?
+                let _ = missing.modify_core(.Actor(caster)) { mut c => c.spell.name = resource("SPWI301") }
+                let _ = missing.casting_distance(resource("SPWI301"), .Actor(caster))
+                assert missing.actor(caster).get()?.wild_roll().is_some()
+                assert missing.cast_spell(.Actor(caster), .Actor(victim), true, false, true).is_none()
+                assert_rolls_again(mut missing, caster, "not in the book")
+            }
+        }
+    }
+}
+
+/// Scriptable.cpp:1219 to 1259: an effect or a trap casts while the caster is in the middle of another spell.
+test "T800 a direct cast inside of another one has its own level (D994)" {
+    provide { std.sys.Host, std.Log.Null } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        provide { gemrb.res.Live(wild_files(t.path())?), Creatures.Files, Noted } {
+            for at_place in [false, true] {
+                let differ: u64 = 0
+                for seed in 1u64..=12 {
+                    let (world, area, id, other) = wild_world(seed)?
+                    let _ = world.modify_core(.Actor(id)) { mut c => c.spell.name = resource("SPWI301") }
+                    assert world.cast_spell(.Actor(id), .Actor(other), false, false, true).is_some()
+                    let outer = 5 + (told_levels(mut world).get_cloned(0) ?? 0)
+                    if at_place { world.cast_directly_at(.Actor(id), at(700, 950), resource("SPWI302"), 0, true, false) } else {
+                        world.cast_directly(.Actor(id), .Actor(other), resource("SPWI302"), 0, true, false)
+                    }
+                    let inner = 5 + (told_levels(mut world).get_cloned(0) ?? 0)
+                    let first = only_projectile(world, area)?
+                    world.areas[0].projectiles = []
+                    // who casts directly gives the name back
+                    let _ = world.modify_core(.Actor(id)) { mut c => c.spell.name = resource("SPWI301") }
+                    world.finish_cast(.Actor(id))
+                    let second = only_projectile(world, area)?
+                    if first.level != inner || second.level != outer { std.test.fail_msg("seed $seed: ${first.level} and ${second.level}, not $inner and $outer") }
+                    assert told_levels(mut world).is_empty() && world.actor(id).get()?.wild_roll().is_none()
+                    if inner != outer { differ += 1 }
+                }
+                assert differ > 0
+            }
+        }
+    }
+}
+
+/// Game.cpp, CastOnRest.
+test "T800 each healing spell of a rest has its own roll (D994)" {
+    provide { std.sys.Host, std.Log.Null } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        provide { gemrb.res.Live(wild_files(t.path())?), Creatures.Files, Noted } {
+            // one that heals all and one that heals one
+            for name in ["HALL", "HLIGHT"] {
+                let differ: u64 = 0
+                for seed in 1u64..=12 {
+                    let (world, _, id, _) = wild_world(seed)?
+                    learn_for_vectors(mut world, id, resource(name), 2)?
+                    world.control.options.insert(SPELLS_HEAL.clone(), 1)
+                    let _ = world.modify_actor(id) { mut a =>
+                        set_both(mut a, gemrb.ie.IE_HITPOINTS, 10)
+                        set_both(mut a, gemrb.ie.IE_MAXHITPOINTS, 17)
+                    }
+                    let _ = Notes.written()
+                    let before = world.rng.clone()
+                    let _ = world.cast_on_rest(true)
+                    assert draws(mut before, world.rng) == 2
+                    let levels = [number_at(note.1.split(" level ")[1], 10).to_i32() for note in Notes.written() if note.1.starts_with("spell $name on ")]
+                    assert levels.len() == 2 && world.actor(id).get()?.wild_roll().is_none()
+                    assert told_levels(mut world) == [level - 5 for level in levels if level != 5]
+                    if levels[0] != levels[1] { differ += 1 }
+                }
+                assert differ > 0
+            }
         }
     }
 }

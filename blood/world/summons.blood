@@ -1,0 +1,135 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+/// Creatures that magic calls.
+namespace gemrb.world
+
+// EAMods: on whose side a creature is. By the summoner for the first two, and by the target for the next two.
+const SIDE_OF_SUMMONER: i32 = 0
+const AGAINST_SUMMONER: i32 = 1
+const SIDE_ENEMY: i32 = 2
+const SIDE_ALLY: i32 = 3
+const SIDE_NEUTRAL: i32 = 4
+/// The creature keeps the allegiance of its file.
+const OWN_SIDE: i32 = 5
+
+const MOST_SUMMONED: u32 = 10
+
+/// trigger_summoned
+const SUMMONED: u16 = 0x97
+
+/// Interface::SummonCreature: calls creatures until their experience is more than `level`, and gives the last one. `side` is one of the EAMods. `end` makes
+/// the creature vanish. Without `marks` they do not count as summoned ones, and there is no limit.
+fn World.summon(
+    mut world: World, name: gemrb.strings.ResRef, animation: gemrb.strings.ResRef, owner: Option<ScriptableRef>, target: Option<ActorId>, at: gemrb.geom.Point, side: i32,
+    level: i32, end: Option<LiveEffect>, marks: bool = true,
+) -> Option<ActorId> needs { std.Log, gemrb.res.Resources, Effects, GuiRules, Creatures } {
+    let home = world.game.current
+    if target is .Some(id) { home = world.area_of(id) } else if owner is .Some(who) { home = if world.core(who) is .Some(core) { core.area } else { Option.None } }
+    let .Some(area) = home else { return .None }
+    let summoner: Option<ActorId> = if owner is .Some(.Actor(id)) { .Some(id) } else { .None }
+    let last: Option<ActorId> = .None
+    let left = level
+    for _ in 0..MOST_SUMMONED {
+        let .Some(id) = Creatures.create(mut world, name) else { return .None }
+        // a member or an enemy can only have so many of his own side, and all others any number
+        let flags = GA_NO_DEAD | GA_NO_ALLY | GA_NO_ENEMY
+        let in_party = false
+        if summoner is .Some(by) {
+            let _ = world.modify_actor(id) { mut a => a.core.last.summoner = by.id }
+            if world.actor(by) is .Some(actor) {
+                let allegiance = actor.stat(gemrb.ie.IE_EA)
+                if allegiance <= gemrb.ie.EA_GOODCUTOFF { flags &= ~GA_NO_ALLY } else if allegiance >= gemrb.ie.EA_EVILCUTOFF { flags &= ~GA_NO_ENEMY }
+                in_party = actor.party_slot != 0
+            }
+        }
+        if marks {
+            let sex = world.base_of(id, gemrb.ie.IE_SEX)
+            if sex < gemrb.ie.SEX_EXTRA && sex != gemrb.ie.SEX_ILLUSION { let _ = world.change_base(id, gemrb.ie.IE_SEX, gemrb.ie.SEX_SUMMON) }
+            let now = if world.actor(id) is .Some(actor) { actor.stat(gemrb.ie.IE_SEX) } else { return last }
+            let limit = world.tables.summoning_limit(now)
+            if limit != 0 && in_party && world.count_summons(area, flags, now).to_i32() >= limit {
+                world.report(.Message(Message { text: .Constant(gemrb.ie.HCStrings.SummoningLimit) }))
+                let _ = world.remove_actor(id)
+                break
+            }
+        }
+        last = .Some(id)
+
+        if world.allegiance_by(side, summoner, target) is .Some(allegiance) { let _ = world.change_base(id, gemrb.ie.IE_EA, allegiance) }
+        world.enter_area(id, area)
+        world.set_position(id, at, true, gemrb.geom.Size { w: 0, h: 0 }, true)
+        world.refresh_effects(id)
+        if owner is .Some(who) { world.add_trigger(who, TriggerEntry { id: SUMMONED, parameter1: id.id }) }
+        world.show_arrival(id, area, animation)
+
+        if world.base_of(id, gemrb.ie.IE_EA) < gemrb.ie.EA_GOODCUTOFF { let _ = world.change_base(id, gemrb.ie.IE_XPVALUE, 0) }
+        if end is .Some(one) {
+            let list = EffectList { effects: [one.clone()] }
+            if owner is .Some(who) { world.apply_list(list, id, who) } else if !(world.check_immunity(list, id) is .Resisted) {
+                Effects.apply(mut world, list, id, .None, gemrb.geom.Point.new(-1, -1))
+            }
+        }
+        let experience = signed_of(world.base_of(id, gemrb.ie.IE_XP))
+        left = left.wrapping_sub(experience)
+        if left < 0 || experience == 0 { break }
+    }
+    last
+}
+
+/// GetResRefFrom2DA: the first three fields of a random row, for a creature and its pictures. They are empty without the table or the column.
+fn World.summon_row(mut world: World, name: gemrb.strings.ResRef) -> (gemrb.strings.ResRef, gemrb.strings.ResRef, gemrb.strings.ResRef) needs { std.Log, gemrb.res.Resources } {
+    let fields = [gemrb.strings.ResRef.new(""); 3]
+    let .Some(found) = world.tables.load(name_of(name)) else { return (fields[0], fields[1], fields[2]) }
+    let table = found.to_owned()
+    let row = world.draw(0, table.row_count().to_i32() - 1).to_u64()
+    for i in 0..std.num.min(table.column_count(), fields.len()) { fields[i] = gemrb.strings.ResRef.new(table.field(row, i)) }
+    (fields[0], fields[1], fields[2])
+}
+
+priv fn World.base_of(world: World, id: ActorId, stat: u32) -> u32 { if world.actor(id) is .Some(actor) { actor.base[stat.to_u64()] } else { 0 } }
+
+/// The allegiance of a creature on this side, or none if it keeps its own.
+priv fn World.allegiance_by(world: World, side: i32, summoner: Option<ActorId>, target: Option<ActorId>) -> Option<u32> {
+    let by_summoner = side == SIDE_OF_SUMMONER || side == AGAINST_SUMMONER
+    let is_enemy = true
+    if by_summoner && summoner.is_some() {
+        if summoner is .Some(by) { if world.actor(by) is .Some(actor) { is_enemy = actor.stat(gemrb.ie.IE_EA) > gemrb.ie.EA_GOODCUTOFF } }
+    } else if target is .Some(id) { is_enemy = world.base_of(id, gemrb.ie.IE_EA) > gemrb.ie.EA_GOODCUTOFF }
+    match side {
+        SIDE_OF_SUMMONER | SIDE_ALLY => .Some(if is_enemy { gemrb.ie.EA_ENEMY } else { gemrb.ie.EA_CONTROLLED }),
+        AGAINST_SUMMONER | SIDE_ENEMY => .Some(if is_enemy { gemrb.ie.EA_CONTROLLED } else { gemrb.ie.EA_ENEMY }),
+        SIDE_NEUTRAL => .Some(gemrb.ie.EA_NEUTRAL),
+        _ => .None,
+    }
+}
+
+/// CopyPolymorphStats: what somebody takes from the creature with this name, by the rows of `Rules.polymorph_stats`. None without the creature.
+fn World.polymorph_stats(mut world: World, target: ActorId, name: gemrb.strings.ResRef) -> Option<Vec<u32>> needs { Creatures } {
+    if world.actor(target) is .Some(actor) && actor.polymorph is .Some(cache) && cache.name == name { return .Some(cache.stats.clone()) }
+    let .Some(id) = Creatures.create(mut world, name) else { return .None }
+    let all: Vec<u32> = if world.actor(id) is .Some(creature) { creature.modified.clone() } else { [] }
+    let _ = world.remove_actor(id)
+    let stats = [all.get_cloned(stat.to_u64()) ?? 0 for stat in world.rules.polymorph_stats]
+    let _ = world.modify_actor(target) { mut a => a.polymorph = .Some(PolymorphCache { name, stats: stats.clone() }) }
+    // some of these bodies cannot conjure
+    world.set_stance(target, AWAKE)
+    .Some(stats)
+}
+
+/// The animation where a creature arrives. An effect hides the creature for most of its time.
+priv fn World.show_arrival(mut world: World, id: ActorId, area: AreaId, name: gemrb.strings.ResRef) needs { std.Log, gemrb.res.Resources, Effects } {
+    let made = world.load_scripted_animation(name, false)
+    let .Some(found) = move made else { return }
+    let cell = move found
+    let .Some(actor) = world.actor(id) else { return }
+    cell.set_position(actor.core.position)
+    cell.play_once()
+    let end = (cell.sequence_duration(TICKS_PER_SECOND).wrapping_mul(9) / 10).wrapping_add(world.game.time)
+    world.add_compound(area, single_compound(move cell, world.game.time))
+    let .Some(opcode) = world.rules.opcode("AvatarRemovalModifier") else { return }
+    let hides = made_effect(opcode, 0, 1, UNTIL_TIME)
+    hides.effect.duration = end
+    world.apply_list(EffectList { effects: [hides] }, id, .Actor(id))
+}

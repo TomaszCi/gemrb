@@ -1,0 +1,427 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+/// Handlers of effects that hurt, kill, heal, raise, dispel and turn.
+namespace gemrb.fx
+
+// The kinds of a poison, a disease and a regeneration (RPD_*). From 4 on they differ.
+const BY_PERCENTAGE: u32 = 1
+const BY_POINTS: u32 = 2
+const BY_SECONDS: u32 = 3
+const BY_ROUNDS: u32 = 4
+const BY_TURNS: u32 = 5
+
+// kinds of a poison
+const SNAKE_BITE: u32 = 6
+const BY_THIRD_PARAMETER: u32 = 7
+const ENVENOMED_BLADE: u32 = 8
+
+// kinds of a disease. Those from 4 to 9 weaken an ability.
+const FIRST_WEAKNESS: u32 = 4
+const SLOWNESS: u32 = 10
+const MOLD: u32 = 11
+const MOLD_TOUCH: u32 = 12
+const CONTAGION: u32 = 13
+const PESTILENCE: u32 = 14
+const DOLOROUS_DECAY: u32 = 15
+
+const WEAKENED: [u32; 6] = [gemrb.ie.IE_STR, gemrb.ie.IE_DEX, gemrb.ie.IE_CON, gemrb.ie.IE_INT, gemrb.ie.IE_WIS, gemrb.ie.IE_CHR]
+
+/// trigger_hitby
+const HIT_BY: u16 = 0x20
+
+/// DamageFlags::FistOnly
+const FIST_ONLY: u16 = 4
+
+// high bits of the second parameter of CurrentHPModifier
+const RAISES: u32 = 0x10000
+const ENDS_EFFECTS: u32 = 0x20000
+
+/// RL_DISPELLABLE
+const ONLY_DISPELLABLE: u32 = 1
+
+/// IE_INV_ITEM_NO_DISPEL
+const CANNOT_DISPEL: u32 = 0x1000000
+
+/// GetCasterObject: only creatures.
+priv fn caster_of(world: gemrb.world.World, fx: gemrb.world.LiveEffect) -> Option<gemrb.world.ActorId> { existing(world, .Some(gemrb.world.ActorId { id: fx.caster })) }
+
+priv fn caster_ref(world: gemrb.world.World, fx: gemrb.world.LiveEffect) -> Option<gemrb.world.ScriptableRef> {
+    if caster_of(world, fx) is .Some(id) { .Some(.Actor(id)) } else { .None }
+}
+
+/// HandlePercentageDamage: the whole damage of an effect that takes a percentage of the hit points, and the part for one second. None for all others, and after the first application.
+fn share_per_second(world: gemrb.world.World, fx: gemrb.world.LiveEffect, actor: gemrb.world.Actor) -> Option<(i32, i32)> {
+    if fx.effect.parameter2 != BY_PERCENTAGE || fx.effect.first_apply == 0 { return .None }
+    let whole = gemrb.world.signed_of(percent_of(actor.stat(gemrb.ie.IE_MAXHITPOINTS), fx.effect.parameter1))
+    // without an end there is no part of a second (D1020)
+    if fx.effect.timing != gemrb.world.JUST_EXPIRED && kind_of(fx.effect.timing) == .Some(.Permanent) { return .Some((whole, 0)) }
+    let seconds = fx.effect.duration.saturating_sub(world.game.time) / gemrb.world.TICKS_PER_SECOND
+    .Some((whole, whole / std.num.max(seconds, 1).to_i32()))
+}
+
+/// A later live effect in the list of the target has the same opcode, parameters and resource.
+fn is_repeated(actor: gemrb.world.Actor, fx: gemrb.world.LiveEffect) -> bool {
+    let .Some(place) = actor.effects.place_of(fx.id) else { return false }
+    for i in place + 1..actor.effects.effects.len() {
+        let e = actor.effects.effects[i].effect
+        if !gemrb.world.matches(e, fx.effect.opcode) || e.resource != fx.effect.resource { continue }
+        if e.parameter1 == fx.effect.parameter1 && e.parameter2 == fx.effect.parameter2 { return true }
+    }
+    false
+}
+
+/// The ticks between two times at which a poison, a disease or a regeneration works. The fourth parameter makes it rarer.
+priv fn ticks_between(world: gemrb.world.World, fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId, times: u32 = 1) -> u32 {
+    let .Some(actor) = world.actor(target) else { return 1 }
+    let ticks = std.num.max(fx.effect.parameter4, 1).wrapping_mul(gemrb.world.TICKS_PER_SECOND).wrapping_mul(times)
+    std.num.max(world.adjusted_time(actor, ticks), 1)
+}
+
+/// The icon that the effect asks for, if any.
+priv fn show_own_icon(mut world: gemrb.world.World, target: gemrb.world.ActorId, fx: gemrb.world.LiveEffect) {
+    let icon = (fx.effect.is_variable & 0xff).to_i32()
+    if icon != 0 { let _ = world.modify_actor(target) { mut a => a.show_icon((if icon > 127 { icon - 256 } else { icon }).to_i8()) } }
+}
+
+/// fx_damage
+fn damage(mut world: gemrb.world.World, fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId) -> Result needs {
+    std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.GuiRules
+} {
+    let caster = caster_of(world, fx)
+    let fist = world.rules.first_slot(gemrb.world.FIST_SLOT).to_u64()
+    if fx.effect.is_variable & FIST_ONLY != 0 && caster is .Some(id) && world.carried(id, fist).is_none() { return .Aborted }
+    if fx.effect.parameter3 != 0 {
+        if caster is .Some(id) { world.add_trigger(.Actor(target), gemrb.world.TriggerEntry { id: HIT_BY, parameter1: id.id }) } else {
+            gemrb.log.error("Actor", "Damage without a creature that causes it, so the target counts as the last one who hit")
+        }
+        let hitter = caster ?? target
+        let _ = world.modify_actor(target) { mut a => a.core.last.hitter = hitter.id }
+    }
+    if world.rules.has(gemrb.ie.GFFlags.RULES_3ED) && number_of(world, target, gemrb.ie.IE_MC_FLAGS, false) & gemrb.ie.MC_INVULNERABLE != 0 { return .NotApplied }
+    let _ = world.damage(target, gemrb.world.Blow {
+        amount: gemrb.world.signed_of(fx.effect.parameter1),
+        kind: fx.effect.parameter2 >> 16,
+        hitter: caster_ref(world, fx),
+        way: match fx.effect.parameter2 & 3 { 1 => .Set, 2 => .Percent, _ => .Add },
+        critical: fx.effect.is_variable.to_i32(),
+        save_flags: fx.effect.save_type,
+        flags: fx.effect.is_variable.to_u32(),
+    })
+    .NotApplied
+}
+
+/// fx_death
+fn death(mut world: gemrb.world.World, fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId) -> Result needs {
+    std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.GuiRules, gemrb.world.Creatures
+} {
+    if loses_eye(mut world, target, "EyeOfTheSpirit", gemrb.ie.EYE_SPIRIT, gemrb.ie.EXTSTATE_EYE_SPIRIT) { return .Aborted }
+    let .Some(actor) = world.actor(target) else { return .NotApplied }
+    let has_ward = if world.rules.opcode("DeathWard") is .Some(ward) { actor.effects.find_opcode(ward).is_some() } else { false }
+    if has_ward && world.rules.effect(fx.effect.opcode).opcode == .Death2 { return .NotApplied }
+    let (place, stays_whole) = (actor.core.position, actor.stat(gemrb.ie.IE_DISABLECHUNKING) != 0)
+
+    let chunks = gemrb.ie.DAMAGE_CHUNKING
+    let (kind, state, sound) = match fx.effect.parameter2 {
+        1 => (gemrb.ie.DAMAGE_FIRE, if stays_whole { 0u32 } else { gemrb.ie.STATE_FLAME }, ""),
+        2 | 4 => (gemrb.ie.DAMAGE_CRUSHING, 0u32, ""),
+        8 => (gemrb.ie.DAMAGE_CRUSHING | chunks, 0u32, "GORE"),
+        16 => (gemrb.ie.DAMAGE_CRUSHING, gemrb.ie.STATE_PETRIFIED, ""),
+        32 => (gemrb.ie.DAMAGE_COLD, gemrb.ie.STATE_FROZEN, ""),
+        64 => (gemrb.ie.DAMAGE_CRUSHING | chunks, if stays_whole { 0u32 } else { gemrb.ie.STATE_PETRIFIED }, "GORE2"),
+        128 => (gemrb.ie.DAMAGE_COLD | chunks, if stays_whole { 0u32 } else { gemrb.ie.STATE_FROZEN }, "GORE2"),
+        256 => (gemrb.ie.DAMAGE_ELECTRICITY, 0u32, ""),
+        512 => (gemrb.ie.DAMAGE_DISINTEGRATE, 0u32, ""),
+        _ => (gemrb.ie.DAMAGE_ACID, 0u32, ""),
+    }
+    if state != 0 { world.change_base_bits(target, gemrb.ie.IE_STATE_ID, state, true) }
+    if sound != "" { world.report(.Sound(gemrb.world.Sound { name: gemrb.strings.ResRef.new(sound), preset: .Spatial, channel: "HITS", place: .Some(place) })) }
+    if stays_whole { kind &= ~chunks }
+    if kind != gemrb.ie.DAMAGE_COLD { world.change_base_bits(target, gemrb.ie.IE_STATE_ID, gemrb.ie.STATE_FROZEN | gemrb.ie.STATE_PETRIFIED, false) }
+    let has_morale = if world.actor(target) is .Some(now) { world.shows_morale(now) } else { false }
+    if has_morale { set_to(mut world, target, gemrb.ie.IE_MORALE, 10, true) }
+
+    let gives_experience = !world.is_in_cutscene()
+    let killer = caster_ref(world, fx)
+    let _ = world.damage(target, gemrb.world.Blow { amount: 0, kind, hitter: killer })
+    world.die(target, killer, gives_experience)
+    world.party_ended()
+    .NotApplied
+}
+
+/// fx_kill_creature_type: becomes the opcode Death.
+fn kill_kind(mut world: gemrb.world.World, mut fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId) -> Result {
+    if !world.matches_ids(target, fx.effect.parameter2, fx.effect.parameter1) { return .NotApplied }
+    let .Some(opcode) = world.rules.opcode("Death") else { return .NotApplied }
+    fx.effect.opcode = opcode
+    fx.effect.timing = PERMANENT
+    fx.effect.parameter1 = 0
+    fx.effect.parameter2 = 4
+    .Applied
+}
+
+/// Resurrect: in the area of the caster or else of the owner. Without both he is raised where he is (D1153).
+fn raise(mut world: gemrb.world.World, owner: Option<gemrb.world.ScriptableRef>, target: gemrb.world.ActorId, fx: gemrb.world.LiveEffect) needs {
+    std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.GuiRules, gemrb.world.Creatures
+} {
+    let from = caster_ref(world, fx)
+    if from.is_none() { from = owner }
+    let area: Option<gemrb.world.AreaId> = .None
+    // World.resurrect leaves him where he is for 0,0
+    let at = gemrb.geom.Point.new(0, 0)
+    if from is .Some(who) && world.core(who) is .Some(core) {
+        area = core.area
+        at = fx.effect.position
+    }
+    let is_there = if world.actor(target) is .Some(actor) { actor.core.area == area } else { return }
+    if !is_there && area is .Some(id) && world.area(id) is .Some(map) {
+        let name = map.name
+        let face = gemrb.world.signed_of(fx.effect.parameter2)
+        let orientation: Option<gemrb.geom.Orientation> = if face == -1 { .None } else { .Some(gemrb.geom.Orientation.from_index(face)) }
+        world.move_between_areas(target, name, at, orientation) catch { gemrb.world.AreaError { file } => gemrb.log.error("Actor", "Cannot raise somebody in another area without $file") }
+    }
+    world.resurrect(target, at)
+}
+
+/// fx_cure_dead_state
+fn cure_death(mut world: gemrb.world.World, fx: gemrb.world.LiveEffect, owner: Option<gemrb.world.ScriptableRef>, target: gemrb.world.ActorId) -> Result needs {
+    std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.GuiRules, gemrb.world.Creatures
+} {
+    if has_state(world, target, gemrb.ie.STATE_DEAD) { raise(mut world, owner, target, fx) }
+    .NotApplied
+}
+
+/// GetSpecialHealAmount: the lay on hands of a paladin, the wholeness of body of a monk and the renewal of Lathander.
+priv fn special_healing(world: gemrb.world.World, fx: gemrb.world.LiveEffect, kind: u32) -> u32 {
+    let .Some(id) = caster_of(world, fx) else { return 0 }
+    let .Some(caster) = world.actor(id) else { return 0 }
+    gemrb.world.to_bits(match kind {
+        3 => caster.safe_stat(gemrb.ie.IE_LAYONHANDSAMOUNT),
+        4 => caster.safe_stat(gemrb.ie.IE_LEVELMONK) * 2,
+        5 => caster.safe_stat(gemrb.ie.IE_LEVELCLERIC) * 2,
+        _ => 0,
+    })
+}
+
+/// fx_current_hp_modifier
+fn hit_points(mut world: gemrb.world.World, fx: gemrb.world.LiveEffect, owner: Option<gemrb.world.ScriptableRef>, target: gemrb.world.ActorId) -> Result needs {
+    std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.GuiRules, gemrb.world.Creatures
+} {
+    if fx.effect.parameter2 & RAISES != 0 { raise(mut world, owner, target, fx) }
+    if fx.effect.parameter2 & ENDS_EFFECTS != 0 { let _ = world.modify_actor(target) { mut a => a.effects.remove_non_permanent() } }
+    let .Some(actor) = world.actor(target) else { return .NotApplied }
+    if actor.has_spell_state(gemrb.ie.SS_BLOODRAGE) { return .NotApplied }
+    let most = gemrb.world.to_bits(actor.safe_stat(gemrb.ie.IE_MAXHITPOINTS))
+    let kind = fx.effect.parameter2 & 0xffff
+    match kind {
+        ADD => add_to(mut world, target, gemrb.ie.IE_HITPOINTS, fx.effect.parameter1, true),
+        SET => set_to(mut world, target, gemrb.ie.IE_HITPOINTS, fx.effect.parameter1, true),
+        PERCENT => set_to(mut world, target, gemrb.ie.IE_HITPOINTS, percent_of(most, fx.effect.parameter1), true),
+        _ => add_to(mut world, target, gemrb.ie.IE_HITPOINTS, special_healing(world, fx, kind), true),
+    }
+    .NotApplied
+}
+
+/// fx_set_poisoned_state. The fifth parameter is what is left of a percentage.
+fn poison(mut world: gemrb.world.World, mut fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId) -> Result needs {
+    std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.Scripts, gemrb.world.GuiRules, gemrb.world.Creatures
+} {
+    if has_state(world, target, gemrb.ie.STATE_DEAD) { return .NotApplied }
+    if loses_eye(mut world, target, "EyeOfVenom", gemrb.ie.EYE_VENOM, gemrb.ie.EXTSTATE_EYE_VENOM) { return .Aborted }
+    let .Some(actor) = world.actor(target) else { return .NotApplied }
+    if is_repeated(actor, fx) { return .Applied }
+    let share = share_per_second(world, fx, actor)
+    set_state(mut world, target, gemrb.ie.STATE_POISONED)
+    if fx.effect.is_variable != 0 { show_own_icon(mut world, target, fx) } else { show_icon(mut world, target, gemrb.ie.PI.POISONED) }
+
+    let is_new = fx.effect.first_apply != 0
+    let (now, step) = (world.game.time, ticks_between(world, fx, target))
+    if share is .Some((whole, part)) {
+        fx.effect.parameter5 = gemrb.world.to_bits(whole)
+        fx.effect.parameter1 = if part == 0 { 1 } else { gemrb.world.to_bits(part) }
+    } else if fx.effect.parameter2 == BY_PERCENTAGE && now % step == 0 {
+        if gemrb.world.signed_of(fx.effect.parameter5) <= 0 { return .Aborted }
+        fx.effect.parameter5 = fx.effect.parameter5.wrapping_sub(fx.effect.parameter1)
+    }
+    // the damage and the constitution can refresh the target, and a percentage is split only once
+    fx.effect.first_apply = 0
+    keep(mut world, target, fx)
+
+    let (amount, third) = (fx.effect.parameter1, fx.effect.parameter3)
+    let time = world.rules.time
+    let (points, times): (u32, u64) = match fx.effect.parameter2 {
+        BY_ROUNDS => (if world.rules.has(gemrb.ie.GFFlags.HAS_EE_EFFECTS) { third } else { amount }, time.round_seconds.to_u64()),
+        BY_TURNS => (amount, time.turn_seconds.to_u64()),
+        BY_SECONDS => (1u32, amount.to_u64() * time.round_seconds.to_u64()),
+        BY_PERCENTAGE | BY_POINTS => (amount, 1u64),
+        SNAKE_BITE => {
+            set_to(mut world, target, gemrb.ie.IE_HELD, 1, false)
+            show_icon(mut world, target, gemrb.ie.PI.HELD)
+            let _ = world.modify_actor(target) { mut a => let _ = a.set_spell_state(gemrb.ie.SS_HELD) }
+            set_state(mut world, target, gemrb.ie.STATE_HELPLESS)
+            if is_new { world.tell_with_name(target, .Constant(gemrb.ie.HCStrings.StateHeld)) }
+            (0u32, 1u64)
+        }
+        BY_THIRD_PARAMETER => (amount, third.to_u64()),
+        ENVENOMED_BLADE => {
+            if world.rules.opcode("ConstitutionModifier") is .Some(opcode) {
+                let copy = gemrb.world.copy_with(fx, opcode, amount, ADD)
+                // never in the base, so that it ends with the poison (D1029)
+                if copy.effect.timing == PERMANENT {
+                    copy.effect.timing = gemrb.world.UNTIL_TIME
+                    copy.effect.duration = std.u32.MAX
+                }
+                let _ = apply_effect(mut world, mut copy, .Some(.Actor(target)), .Some(target), is_new, false)
+            }
+            (0u32, 1u64)
+        }
+        _ => (1u32, 1u64),
+    }
+    let period = times.wrapping_mul(step.to_u64())
+    if points == 0 || (period != 0 && now.to_u64() % period != 0) { return .Applied }
+    let hitter = caster_ref(world, fx)
+    let _ = world.damage(target, gemrb.world.Blow { amount: gemrb.world.signed_of(points), kind: gemrb.ie.DAMAGE_POISON, hitter })
+    .Applied
+}
+
+/// STAT_SUB
+priv fn weaken(mut world: gemrb.world.World, target: gemrb.world.ActorId, stat: u32, amount: u32) needs {
+    std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.GuiRules
+} { add_to(mut world, target, stat, 0u32.wrapping_sub(amount), false) }
+
+/// fx_set_diseased_state. The first parameter of a mold touch is the number of its dice, one less each time.
+fn disease(mut world: gemrb.world.World, mut fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId) -> Result needs {
+    std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.GuiRules
+} {
+    if has_state(world, target, gemrb.ie.STATE_DEAD | gemrb.ie.STATE_PETRIFIED | gemrb.ie.STATE_FROZEN) { return .NotApplied }
+    let .Some(actor) = world.actor(target) else { return .NotApplied }
+    if is_repeated(actor, fx) { return .Applied }
+    if share_per_second(world, fx, actor) is .Some((_, part)) { fx.effect.parameter1 = gemrb.world.to_bits(part) }
+
+    let (kind, amount, now) = (fx.effect.parameter2, fx.effect.parameter1, world.game.time)
+    let is_third = world.rules.has(gemrb.ie.GFFlags.RULES_3ED)
+    let is_free = is_third && (actor.has_spell_state(gemrb.ie.SS_FREEACTION) || actor.has_spell_state(gemrb.ie.SS_AEGIS))
+    let is_due = now % ticks_between(world, fx, target) == 0
+    if kind == CONTAGION {
+        for stat in [gemrb.ie.IE_STR, gemrb.ie.IE_DEX, gemrb.ie.IE_CHR] { weaken(mut world, target, stat, if amount == 0 { 2 } else { amount }) }
+    }
+    if (kind == CONTAGION || kind == SLOWNESS) && is_free { return .NotApplied }
+    if kind == MOLD || kind == MOLD_TOUCH {
+        let _ = world.modify_actor(target) { mut a =>
+            a.modified[gemrb.ie.IE_EXTSTATE_ID.to_u64()] |= gemrb.ie.EXTSTATE_MOLD
+            let _ = a.set_spell_state(gemrb.ie.SS_MOLDTOUCH)
+        }
+        if is_due && amount == 0 { return .NotApplied }
+    }
+    // in each refresh, not only when it does something (D1028)
+    show_own_icon(mut world, target, fx)
+    let _ = world.modify_actor(target) { mut a => let _ = a.set_spell_state(gemrb.ie.SS_DISEASED) }
+
+    let points: u32 = 0
+    let damage_kind = gemrb.ie.DAMAGE_POISON
+    match kind {
+        BY_SECONDS => if amount == 0 || now % ticks_between(world, fx, target, amount) == 0 { points = 1 }
+        BY_PERCENTAGE | BY_POINTS => if is_due { points = amount }
+        4 | 5 | 6 | 7 | 8 | 9 => weaken(mut world, target, WEAKENED[(kind - FIRST_WEAKNESS).to_u64()], amount),
+        SLOWNESS | CONTAGION => {
+            if is_third {
+                // both have sums that are written over later (D1027)
+                world.change_armor(target, -2, false)
+                world.change_to_hit(target, -2, false)
+                weaken(mut world, target, gemrb.ie.IE_DAMAGEBONUS, 2)
+                weaken(mut world, target, gemrb.ie.IE_SAVEREFLEX, 2)
+                set_to(mut world, target, gemrb.ie.IE_MOVEMENTRATE, percent_of(number_of(world, target, gemrb.ie.IE_MOVEMENTRATE, false), 50), false)
+            } else { let _ = slow(mut world, fx, target) }
+            show_icon(mut world, target, gemrb.ie.PI.SLOWED)
+        }
+        MOLD | MOLD_TOUCH => if is_due {
+            points = gemrb.world.to_bits(world.roll(gemrb.world.signed_of(amount), 6))
+            fx.effect.parameter1 = amount - 1
+            damage_kind = gemrb.ie.DAMAGE_MAGIC
+        }
+        PESTILENCE | DOLOROUS_DECAY => {}
+        _ => if is_due { points = 1 }
+    }
+    if points == 0 { return .Applied }
+    // the damage can refresh the target, and a percentage is split only once
+    fx.effect.first_apply = 0
+    keep(mut world, target, fx)
+    let hitter = caster_ref(world, fx)
+    let _ = world.damage(target, gemrb.world.Blow { amount: gemrb.world.signed_of(points), kind: damage_kind, hitter })
+    .Applied
+}
+
+/// fx_set_regenerating_state. The fifth parameter is the time of the last healing plus the pause, and the next one comes a tick later.
+fn regeneration(mut world: gemrb.world.World, mut fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId) -> Result needs {
+    std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.GuiRules
+} {
+    // in each refresh, not only when it heals (D1028)
+    show_own_icon(mut world, target, fx)
+    let .Some(actor) = world.actor(target) else { return .NotApplied }
+    let (is_new, now) = (fx.effect.first_apply != 0, world.game.time)
+    if !is_new && fx.effect.parameter5 >= now { return .Applied }
+    if share_per_second(world, fx, actor) is .Some((_, part)) { fx.effect.parameter1 = gemrb.world.to_bits(part) }
+
+    let has_just_come = actor.timers.check_hit_points == 2
+    let (kind, amount, third) = (fx.effect.parameter2, fx.effect.parameter1, std.num.max(fx.effect.parameter3, 1))
+    let time = world.rules.time
+    let (points, times) = match kind {
+        BY_TURNS => (third, amount.wrapping_mul(time.rounds_per_turn).wrapping_mul(time.round_seconds)),
+        BY_ROUNDS => if world.rules.has(gemrb.ie.GFFlags.ENHANCED_EFFECTS) { (amount, time.round_seconds) } else { (third, amount.wrapping_mul(time.round_seconds)) }
+        BY_SECONDS => (third, amount),
+        BY_PERCENTAGE | BY_POINTS => (amount, 1u32),
+        _ => (third, 1u32),
+    }
+    fx.effect.parameter5 = now.wrapping_add(times.wrapping_mul(ticks_between(world, fx, target)))
+    // nobody can cheat with the first application, and somebody who has just come may not get more than he can have
+    if is_new || has_just_come { return .Applied }
+    keep(mut world, target, fx)
+    add_to(mut world, target, gemrb.ie.IE_HITPOINTS, points, true)
+    .Applied
+}
+
+/// fx_dispel_effects. The high word of the second parameter is for a magic weapon: 1 spares it, and 2 asks for the levels.
+fn dispel(mut world: gemrb.world.World, fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId) -> Result needs {
+    std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.GuiRules
+} {
+    let kind = fx.effect.parameter2
+    let slot = world.rules.first_slot(gemrb.world.MAGIC_SLOT).to_u64()
+    let can_go = if world.carried(target, slot) is .Some(entry) { entry.item.flags & CANNOT_DISPEL == 0 } else { false }
+    if kind > 2 && can_go {
+        let level = if world.actor(target) is .Some(actor) { std.num.max(world.any_caster_level(actor), 1) } else { 1 }
+        let goes = match kind >> 16 {
+            1 => false,
+            // the level of the dispeller counts for him (D1023)
+            2 => world.dispels(gemrb.world.to_bits(level), fx.effect.caster_level),
+            _ => true,
+        }
+        if goes {
+            // once, although the end of the weapon can refresh the target (D1158)
+            end_entry(mut world, target, fx)
+            let _ = world.take_item(target, slot, 0)
+        }
+    }
+    match kind & 3 {
+        1 => world.dispel(target, fx.id, fx.effect.caster_level),
+        2 => world.dispel(target, fx.id, fx.effect.parameter1),
+        _ => world.remove_level_effects(target, std.u32.MAX, ONLY_DISPELLABLE, 0),
+    }
+    .NotApplied
+}
+
+/// fx_turn_undead
+fn turn(mut world: gemrb.world.World, fx: gemrb.world.LiveEffect, owner: Option<gemrb.world.ScriptableRef>, target: gemrb.world.ActorId) -> Result needs {
+    std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.GuiRules
+} {
+    let .Some(cleric) = owner else { return .NotApplied }
+    if cleric == .Actor(target) || number_of(world, target, gemrb.ie.IE_NOTURNABLE, false) != 0 { return .NotApplied }
+    let level = fx.effect.parameter1
+    if level == 0 {
+        let .Actor(id) = cleric else { return .NotApplied }
+        if world.actor(id).is_none() { return .NotApplied }
+        level = number_of(world, id, gemrb.ie.IE_TURNUNDEADLEVEL, false)
+    }
+    world.turn_undead(target, cleric, level)
+    .Applied
+}

@@ -1229,6 +1229,10 @@ static void SpellsOfNobody(VectorFile& file)
 	}
 }
 
+// In WorldVectorsOpcodes.h
+static void OpcodeVectors(VectorFile& file);
+static void KnownOpcodes(VectorFile& file);
+
 static void EffectVectors(VectorFile& file)
 {
 	for (const char* game : { "bg1", "bg2", "bg2ee", "bgee", "how", "iwd", "iwd2", "pst" }) {
@@ -1259,6 +1263,7 @@ static void EffectVectors(VectorFile& file)
 	Guarded(file, "effect services: files", [&] { EffectsFromFiles(file); });
 	Guarded(file, "effect services: casts", [&] { EffectsThatCast(file); });
 	Guarded(file, "effect services: nobody", [&] { SpellsOfNobody(file); });
+	OpcodeVectors(file);
 }
 
 // ---- T625 ----
@@ -1670,6 +1675,7 @@ static void KnownEffects(VectorFile& file)
 			s.Line("{} = {} {}", place, first, FatigueOf(who));
 		}
 	});
+	KnownOpcodes(file);
 }
 
 #endif

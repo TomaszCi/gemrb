@@ -1,0 +1,295 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+/// Handlers of what keeps spells and weapons away: bounces, immunities, overlays, images and skins, and what ends the effects of a school.
+namespace gemrb.fx
+
+// BNC_*, the bits of IE_BOUNCE, and IMM_*, those of IE_IMMUNITY
+const PROJECTILES: u32 = 1
+const OPCODES: u32 = 2
+const LEVELS: u32 = 4
+const SCHOOLS: u32 = 8
+const SECONDARY_TYPES: u32 = 0x10
+const SPELLS: u32 = 0x20
+const COUNTED_LEVELS: u32 = 0x400
+const COUNTED_SCHOOLS: u32 = 0x800
+const COUNTED_TYPES: u32 = 0x1000
+const COUNTED_SPELLS: u32 = 0x2000
+
+// flags of World.remove_level_effects
+const OF_SCHOOL: u32 = 2
+const OF_TYPE: u32 = 4
+const ONLY_FIRST: u32 = 8
+
+// kinds of Protection:Weapons that take their flags from the first parameter
+const ALL_FLAGS: u32 = 12
+const NO_FLAGS: u32 = 13
+
+// IE_INV_ITEM_*
+const SILVER: u32 = 0x10000
+const COLD_IRON: u32 = 0x20000
+
+/// The stone skin has another color than a petrified one.
+const SKIN_COLOR: u32 = 14
+
+const MOST_IMAGES: u32 = 8
+
+/// The sound of a protection that is used up.
+const END_SOUND: str = "EFF_E02"
+
+/// PlayRemoveEffect: the sound of the effect, or the default one, or none.
+priv fn tell_end(mut world: gemrb.world.World, fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId, default: str) {
+    let .Some(actor) = world.actor(target) else { return }
+    let name = if fx.effect.resource.is_empty() { gemrb.strings.ResRef.new(default) } else { fx.effect.resource }
+    let place = actor.core.position
+    if !name.is_empty() { world.report(.Sound(gemrb.world.Sound { name, preset: .Spatial, channel: "ACTIONS", place: .Some(place) })) }
+}
+
+/// The end of a protection that counts. Those from a school and from a type have no sound of their own.
+priv fn used_up(mut world: gemrb.world.World, fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId, bit: u32) -> Result {
+    tell_end(mut world, fx, target, if bit == COUNTED_LEVELS || bit == COUNTED_SPELLS { END_SOUND } else { "" })
+    .NotApplied
+}
+
+/// Nobody is held by a web, by grease or by plants with one of these spells of IWD2.
+priv fn moves_freely(world: gemrb.world.World, target: gemrb.world.ActorId) -> bool {
+    let .Some(actor) = world.actor(target) else { return false }
+    actor.has_spell_state(gemrb.ie.SS_FREEACTION) || actor.has_spell_state(gemrb.ie.SS_AEGIS)
+}
+
+/// fx_bounce_*: the ten of them
+fn bounces(mut world: gemrb.world.World, fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId, bit: u32, icon: Option<u8>, counts: bool) -> Result needs {
+    std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.GuiRules
+} {
+    // only the one that counts levels also ends with a death
+    if counts && (fx.effect.parameter1 == 0 || (bit == COUNTED_LEVELS && has_state(world, target, gemrb.ie.STATE_DEAD))) { return used_up(mut world, fx, target, bit) }
+    // beside those of other effects (D1049)
+    let bits = number_of(world, target, gemrb.ie.IE_BOUNCE, false) | bit
+    let _ = world.change_stat(target, gemrb.ie.IE_BOUNCE, bits, true)
+    if icon is .Some(shown) { show_icon(mut world, target, shown) }
+    .Applied
+}
+
+/// fx_protection_spelllevel_dec, fx_protection_school, fx_protection_secondary_type, fx_protection_school_dec and fx_protection_secondary_type_dec
+fn protects(
+    mut world: gemrb.world.World, fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId, bit: u32, overlay: u32, icon: Option<u8>, counts: bool,
+) -> Result needs {
+    std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.GuiRules
+} {
+    if counts && fx.effect.parameter1 == 0 { return used_up(mut world, fx, target, bit) }
+    if icon is .Some(shown) { show_icon(mut world, target, shown) }
+    world.set_overlay(target, overlay)
+    immunity(mut world, target, bit)
+}
+
+/// fx_resist_spell and fx_resist_spell_dec. The spell that gives a protection from itself stops here.
+fn protects_from_spell(mut world: gemrb.world.World, fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId, counts: bool) -> Result {
+    let bit = if counts { COUNTED_SPELLS } else { SPELLS }
+    if counts && fx.effect.parameter1 == 0 { return used_up(mut world, fx, target, bit) }
+    if fx.effect.resource == fx.effect.source_name { .Aborted } else { immunity(mut world, target, bit) }
+}
+
+/// fx_resist_spell2
+fn protects_from_spell2(
+    mut world: gemrb.world.World, fx: gemrb.world.LiveEffect, owner: Option<gemrb.world.ScriptableRef>, target: gemrb.world.ActorId,
+) -> Result needs { std.Log, gemrb.res.Resources } {
+    if !is_targeted(mut world, owner, target, fx.effect.parameter1, fx.effect.parameter2, fx) { return .NotApplied }
+    if fx.effect.resource == fx.effect.source_name { .Aborted } else { .Applied }
+}
+
+/// fx_immune_to_weapon: the kind becomes the highest enchantment (-1 is any), the flags that count and their values.
+fn weapon_immunity(mut fx: gemrb.world.LiveEffect) -> Result {
+    let (number, kind) = (fx.effect.parameter1, fx.effect.parameter2)
+    // once, as the chosen flags are gone after that. An effect whose file already fills the parameters 3 or 4 is not translated (D1057)
+    let is_done = fx.effect.parameter3 != 0 || fx.effect.parameter4 != 0 || ((kind == ALL_FLAGS || kind == NO_FLAGS) && number == std.u32.MAX)
+    if fx.effect.first_apply == 0 || is_done { return .Applied }
+    let level = match kind {
+        0 => number,
+        5 => 0u32,
+        _ => std.u32.MAX,
+    }
+    let (mask, value): (u32, u32) = match kind {
+        1 => (gemrb.world.MAGICAL, gemrb.world.MAGICAL),
+        2 => (gemrb.world.MAGICAL, 0),
+        3 | 5 => (SILVER, SILVER),
+        4 => (SILVER, 0),
+        6 => (gemrb.world.NEEDS_TWO_HANDS, gemrb.world.NEEDS_TWO_HANDS),
+        7 => (gemrb.world.NEEDS_TWO_HANDS, 0),
+        8 => (gemrb.world.CURSED, gemrb.world.CURSED),
+        9 => (gemrb.world.CURSED, 0),
+        10 => (COLD_IRON, COLD_IRON),
+        11 => (COLD_IRON, 0),
+        ALL_FLAGS => (number, number),
+        // none of them (D1047)
+        NO_FLAGS => (number, 0),
+        _ => (0, 0),
+    }
+    fx.effect.parameter1 = level
+    fx.effect.parameter3 = mask
+    fx.effect.parameter4 = value
+    .Applied
+}
+
+/// fx_set_sanctuary_state. The second parameter has the bits of its overlays, whose pictures come with the next refresh.
+fn sanctuary(mut world: gemrb.world.World, mut fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId) -> Result needs {
+    std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.GuiRules
+} {
+    let is_second = false
+    let _ = world.modify_actor(target) { mut a => is_second = a.set_spell_state(gemrb.ie.SS_SANCTUARY) }
+    if is_second { return .NotApplied }
+    if fx.effect.parameter2 == 0 { fx.effect.parameter2 = 1 }
+    // beside those of other effects (D1064)
+    let bits = number_of(world, target, gemrb.ie.IE_SANCTUARY, false) | fx.effect.parameter2
+    set_to(mut world, target, gemrb.ie.IE_SANCTUARY, bits, false)
+    if !world.rules.has(gemrb.ie.GFFlags.ENHANCED_EFFECTS) { world.color_figure(target, [gemrb.world.ICE_COLOR; 7], true) }
+    .Applied
+}
+
+/// fx_cure_sanctuary_state
+fn cure_sanctuary(mut world: gemrb.world.World, target: gemrb.world.ActorId) -> Result needs {
+    std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.GuiRules
+} {
+    let .Some(opcode) = world.rules.opcode("Overlay:Sanctuary") else { return .NotApplied }
+    let .Some(actor) = world.actor(target) else { return .NotApplied }
+    // only its own ones (D1064), also of one that ends in this refresh. One that waits has none yet.
+    let own: u32 = 0
+    for one in actor.effects.effects { if one.effect.opcode == opcode && kind_of(one.effect.timing) != .Some(.Delayed) { own |= one.effect.parameter2 } }
+    // a refresh compares the pictures at its end, and without one nobody else does (D1169)
+    let (bits, reacts) = (actor.stat(gemrb.ie.IE_SANCTUARY) & ~own, actor.previous.is_empty())
+    world.end_effects(target, "Overlay:Sanctuary")
+    let _ = world.change_stat(target, gemrb.ie.IE_SANCTUARY, bits, reacts)
+    .NotApplied
+}
+
+/// fx_set_entangle_state
+fn entangled(mut world: gemrb.world.World, mut fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId) -> Result needs {
+    std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.GuiRules
+} {
+    if moves_freely(world, target) { return .NotApplied }
+    if fx.effect.parameter2 == 0 {
+        fx.effect.parameter2 = 1
+        // the picture is that of an effect in the list with this number
+        keep(mut world, target, fx)
+    }
+    let _ = world.change_stat(target, gemrb.ie.IE_ENTANGLE, fx.effect.parameter2, true)
+    .Applied
+}
+
+/// fx_set_minorglobe_state. The other bits of the stat are the levels of Protection:SpellLevel (D1049).
+fn minor_globe(mut world: gemrb.world.World, target: gemrb.world.ActorId) -> Result needs {
+    std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.GuiRules
+} {
+    if has_state(world, target, gemrb.ie.STATE_DEAD) { return .NotApplied }
+    let bits = number_of(world, target, gemrb.ie.IE_MINORGLOBE, false) | 1
+    let _ = world.change_stat(target, gemrb.ie.IE_MINORGLOBE, bits, true)
+    .Applied
+}
+
+/// fx_set_shieldglobe_state
+fn shield_globe(mut world: gemrb.world.World, target: gemrb.world.ActorId) -> Result needs {
+    std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.GuiRules
+} {
+    if has_state(world, target, gemrb.ie.STATE_DEAD) { return .NotApplied }
+    let _ = world.change_stat(target, gemrb.ie.IE_SHIELDGLOBE, 1, true)
+    .Applied
+}
+
+/// fx_set_web_state
+fn webbed(mut world: gemrb.world.World, target: gemrb.world.ActorId) -> Result needs {
+    std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.GuiRules
+} {
+    if moves_freely(world, target) { return .NotApplied }
+    let _ = world.modify_actor(target) { mut a => let _ = a.set_spell_state(gemrb.ie.SS_WEB) }
+    let _ = world.change_stat(target, gemrb.ie.IE_WEB, 1, true)
+    set_to(mut world, target, gemrb.ie.IE_HELD, 1, false)
+    set_state(mut world, target, gemrb.ie.STATE_HELPLESS)
+    .Applied
+}
+
+/// fx_set_grease_state
+fn greased(mut world: gemrb.world.World, target: gemrb.world.ActorId) -> Result needs {
+    std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.GuiRules
+} {
+    if moves_freely(world, target) { return .NotApplied }
+    let _ = world.modify_actor(target) { mut a => let _ = a.set_spell_state(gemrb.ie.SS_GREASE) }
+    let _ = world.change_stat(target, gemrb.ie.IE_GREASE, 1, true)
+    .Applied
+}
+
+/// fx_mirror_image: becomes a MirrorImageModifier, or gives its number to the one that is there. With a second parameter it is a single reflection.
+fn mirror_image(mut world: gemrb.world.World, mut fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId) -> Result needs {
+    std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.GuiRules
+} {
+    let .Some(opcode) = world.rules.opcode("MirrorImageModifier") else { return .NotApplied }
+    let images: u32 = 1
+    if fx.effect.parameter2 == 0 {
+        let level = world.caster_level(target, gemrb.world.WIZARD_SPELL)
+        if level == 0 && world.actor(target) is .Some(actor) { level = world.any_caster_level(actor) }
+        images = std.num.min(gemrb.world.to_bits(level) / 3 + 2, MOST_IMAGES)
+    }
+    let place: Option<u64> = if world.actor(target) is .Some(actor) { actor.effects.find_opcode(opcode) } else { .None }
+    if place is .Some(i) {
+        let permanent = fx.effect.timing == PERMANENT
+        let _ = world.modify_actor(target) { mut a =>
+            a.effects.effects[i].effect.parameter1 = std.num.max(a.effects.effects[i].effect.parameter1, images)
+            if permanent { a.effects.effects[i].effect.timing = PERMANENT }
+        }
+        return .NotApplied
+    }
+    fx.effect.opcode = opcode
+    fx.effect.parameter1 = images
+    mirror_images(mut world, fx, target)
+}
+
+/// fx_mirror_image_modifier
+fn mirror_images(mut world: gemrb.world.World, fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId) -> Result needs {
+    std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.GuiRules
+} {
+    if has_state(world, target, gemrb.ie.STATE_DEAD) || fx.effect.parameter1 == 0 { return .NotApplied }
+    set_state(mut world, target, if world.rules.has(gemrb.ie.GFFlags.PST_STATE_FLAGS) { gemrb.ie.STATE_PST_MIRROR } else { gemrb.ie.STATE_MIRROR })
+    let state = if fx.effect.parameter2 != 0 { gemrb.ie.SS_REFLECTION } else { gemrb.ie.SS_MIRRORIMAGE }
+    let _ = world.modify_actor(target) { mut a => let _ = a.set_spell_state(state) }
+    set_to(mut world, target, gemrb.ie.IE_MIRRORIMAGES, fx.effect.parameter1, false)
+    .Applied
+}
+
+/// fx_stoneskin_modifier. The second parameter adds the dice in the enhanced editions, and makes it an iron skin in the other games.
+fn stone_skin(mut world: gemrb.world.World, mut fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId) -> Result needs {
+    std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.GuiRules
+} {
+    let (is_enhanced, kind) = (world.rules.has(gemrb.ie.GFFlags.HAS_EE_EFFECTS), fx.effect.parameter2)
+    // once, and before the question if any skin is left (D1048)
+    if is_enhanced && kind != 0 && fx.effect.first_apply != 0 {
+        let sum = world.roll(gemrb.world.signed_of(fx.effect.dice_thrown), gemrb.world.signed_of(fx.effect.dice_sides))
+        fx.effect.parameter1 = fx.effect.parameter1.wrapping_add(gemrb.world.to_bits(sum))
+    }
+    if fx.effect.parameter1 == 0 {
+        tell_end(mut world, fx, target, END_SOUND)
+        return .NotApplied
+    }
+    if has_state(world, target, gemrb.ie.STATE_DEAD) { return .NotApplied }
+    let is_iron = kind != 0 && !is_enhanced
+    let _ = world.modify_actor(target) { mut a =>
+        let _ = a.set_spell_state(if is_iron { gemrb.ie.SS_IRONSKIN } else { gemrb.ie.SS_STONESKIN })
+        if !is_iron { for i in 0u64..7 { a.modified[gemrb.ie.IE_COLORS.to_u64() + i] = SKIN_COLOR * 0x01010101 } }
+    }
+    if !is_iron { world.color_figure(target, [SKIN_COLOR; 7], true) }
+    set_to(mut world, target, gemrb.ie.IE_STONESKINS, fx.effect.parameter1, false)
+    show_icon(mut world, target, gemrb.ie.PI.STONESKIN)
+    .Applied
+}
+
+/// fx_dispel_school, fx_dispel_secondary_type, fx_dispel_school_one and fx_dispel_secondary_type_one. `flags`: OF_SCHOOL, OF_TYPE and ONLY_FIRST
+fn dispel_by(mut world: gemrb.world.World, fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId, flags: u32) -> Result needs { std.Log, gemrb.res.Resources } {
+    world.remove_level_effects(target, fx.effect.parameter1, flags, fx.effect.parameter2)
+    .NotApplied
+}
+
+/// fx_reveal_area. Without a target it is the current area. With a second parameter the first one can also hide it again.
+fn reveal_area(mut world: gemrb.world.World, fx: gemrb.world.LiveEffect, target: Option<gemrb.world.ActorId>) -> Result {
+    let .Some(area) = (if target is .Some(id) { world.area_of(id) } else { world.game.current }) else { return .Applied }
+    let .Some(i) = world.find_area(area) else { return .Applied }
+    world.areas[i].fill_explored(fx.effect.parameter2 == 0 || fx.effect.parameter1 != 0)
+    .NotApplied
+}

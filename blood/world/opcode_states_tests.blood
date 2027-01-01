@@ -1,0 +1,755 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace gemrb.world
+
+// The opcodes of states and their cures, with the inputs and lines of slice 2 in blood/e2e/WorldVectorsOpcodes.h. The common line form is in opcode_stats_tests.blood.
+// Icon:Display, AnimationStateChange, State:HoldNoIcon and the seven eyes do nothing there and stay in the list (`state_world`), as in C++.
+
+/// The files of StateWorld: with the actions of a panic, and for BG2 EE with the numbers of the classes, which the repository does not have for the games.
+priv fn state_files(game: str) -> gemrb.res.Manager needs { std.Log, std.sys.Fs } fails { std.sys.IoError } {
+    game_files(game, if game == "bg2ee" { "gemrb/tests/resources/effects/ee" } else { "gemrb/tests/resources/state/orders" })?
+}
+
+/// Prepared
+priv fn prepare_state(mut world: World, id: ActorId, is_selected: bool = false) needs { std.Log, gemrb.res.Resources } {
+    world.set_stance(id, AWAKE)
+    let _ = world.modify_actor(id) { mut a =>
+        a.core.spell.interrupted = false
+        a.modify_animation() { mut animation => animation.change_of_all = ColorMod { color: gemrb.image.Color { r: 0, g: 0, b: 0, a: 0 } } }
+    }
+    let _ = world.select_actor(id, is_selected, SELECT_QUIET)
+}
+
+/// stateOpcodes: name, the highest kind, the bit of the state.
+const STATE_OPCODES: [(str, i32, u32); 12] = [
+    ("State:Berserk", 3, gemrb.ie.STATE_BERSERK), ("State:Berserk", 3, gemrb.ie.STATE_BERSERK), ("State:Invisible", 3, gemrb.ie.STATE_INVISIBLE),
+    ("State:Invisible", 3, gemrb.ie.STATE_INVIS2), ("State:Silenced", 0, gemrb.ie.STATE_SILENCED), ("State:Blind", 1, gemrb.ie.STATE_BLIND), ("State:Blind", 1, gemrb.ie.STATE_BLIND),
+    ("State:Feeblemind", 0, gemrb.ie.STATE_FEEBLE), ("State:Deafness", 0, 0), ("State:Blur", 0, gemrb.ie.STATE_BLUR), ("State:Infravision", 0, gemrb.ie.STATE_INFRA),
+    ("State:Nondetection", 0, gemrb.ie.STATE_NONDET),
+]
+
+priv fn opcode_states(game: str) needs {
+    Notes, Effects, Scripts, GuiRules, Creatures, std.Log, gemrb.res.Resources, std.sys.Fs, std.test.Asserts
+} fails { AreaError, NotFound, std.Malformed, std.sys.IoError } {
+    let (world, who, other, neutral) = state_world()?
+    for id in [who, neutral] { put_stats(mut world, id, [(gemrb.ie.IE_MAXHITPOINTS, 200)]) }
+    let starts = [saved_person(world, who)?, saved_person(world, neutral)?]
+    world.rng = gemrb.rng.Rng.new(7501)
+    let rng = world.rng.clone()
+    let v = gemrb.testkit.Vectors.new()
+    let inputs = gemrb.testkit.Inputs.new(7501)
+    for n in 0..500 {
+        let (name, kinds, bit) = STATE_OPCODES[inputs.pick(0, STATE_OPCODES.len().to_i32() - 1).to_u64()]
+        let kind = inputs.pick(0, kinds).to_u32()
+        let start = starts[if inputs.pick(0, 3) != 0 { 0u64 } else { 1 }].clone()
+        let id = start.id
+        let (things, used) = [("-", "-"), ("w0:wdagger", "w0"), ("w0:wbow w1:wdagger q0:warrow", "w0")][inputs.pick(0, 2).to_u64()]
+        let state = inputs.pick(0, 5)
+        let points = [20u32, 40, 80, 120][inputs.pick(0, 3).to_u64()]
+        let (timing, duration) = picked_time(mut inputs)
+        let others = inputs.pick(0, 2).to_u64()
+        let first = inputs.pick(0, kinds).to_u32()
+        let more = [first, inputs.pick(0, kinds).to_u32()]
+        let opcode = world.rules.opcode(name).get()?
+        restore_person(mut world, start)
+        prepare_state(mut world, id)
+        wear_and_hold(mut world, id, things, used)?
+        put_stats(mut world, id, [(gemrb.ie.IE_HITPOINTS, points), (gemrb.ie.IE_STATE_ID, if state == 0 { gemrb.ie.STATE_DEAD } else if state < 3 { bit } else { 0 })])
+        if (name == "State:Invisible" || name == "State:Blind") && (timing == 1 || timing == AFTER_DELAY) { timing = PERMANENT_AFTER_BONUSES }
+        let _ = fight_events_text(mut world)
+        let before = saved_person(world, id)?
+        for i in 0..others { in_list(mut world, id, opcode, 0, more[i]) }
+        let result = added_by(mut world, other, id, opcode_effect(opcode, 0, kind, timing, duration))
+        opcode_steps(mut world, mut v, n, result, before, mut rng, "state")?
+    }
+    v.assert_equal("world.txt", "opcodes of states in $game")?
+}
+
+test "T755 states" { provide { std.sys.Host, std.Log.Null } { check_opcodes("states", ["bg2", "bg2ee", "how", "iwd2", "pst"])? } }
+
+/// eyeOpcodes
+const EYE_OPCODES: [str; 7] = ["EyeOfTheMind", "EyeOfTheSword", "EyeOfTheMage", "EyeOfVenom", "EyeOfTheSpirit", "EyeOfFortitude", "EyeOfStone"]
+
+priv fn opcode_protections(game: str) needs {
+    Notes, Effects, Scripts, GuiRules, Creatures, std.Log, gemrb.res.Resources, std.sys.Fs, std.test.Asserts
+} fails { AreaError, NotFound, std.Malformed, std.sys.IoError } {
+    let (world, who, other, _) = state_world()?
+    let start = saved_person(world, who)?
+    world.rng = gemrb.rng.Rng.new(7502)
+    let rng = world.rng.clone()
+    let v = gemrb.testkit.Vectors.new()
+    for name in [
+        "State:Berserk", "State:Charmed", "ControlCreature", "State:Hasted", "State:Invisible", "State:Panic", "State:Silenced", "State:Helpless", "State:Slowed", "State:Stun", "State:Blur",
+        "State:Blind", "State:Feeblemind", "State:Deafness",
+    ] {
+        let .Some(opcode) = world.rules.opcode(name) else { continue }
+        for protection in 0u64..14 {
+            restore_person(mut world, start)
+            prepare_state(mut world, who)
+            let _ = world.modify_actor(who) { mut a =>
+                a.spellbook.books[0][0].known = [gemrb.formats.KnownSpell { name: resource("spin${126 + eye}") } for eye in 0u32..7]
+                if protection > 2 && protection < 7 { let _ = a.set_spell_state([gemrb.ie.SS_BLOODRAGE, gemrb.ie.SS_PROTFROMEVIL, gemrb.ie.SS_FREEACTION, gemrb.ie.SS_AEGIS][protection - 3]) }
+            }
+            if protection == 1 { put_stats(mut world, who, [(gemrb.ie.IE_STATE_ID, gemrb.ie.STATE_DEAD)]) }
+            if protection == 2 { world.control.screen_flags |= SCREEN_CUTSCENE }
+            if protection > 6 { put_stats(mut world, who, [(gemrb.ie.IE_EXTSTATE_ID, gemrb.ie.EXTSTATE_EYE_MIND << (protection - 7).to_u32())]) }
+            let _ = fight_events_text(mut world)
+            let before = saved_person(world, who)?
+            if protection > 6 && world.rules.opcode(EYE_OPCODES[protection - 7]) is .Some(eyes) { for _ in 0..2 { in_list(mut world, who, eyes, 0) } }
+            let (timing, duration): (u16, u32) = if name == "State:Helpless" { (0, 10) } else { (PERMANENT_AFTER_BONUSES, 0) }
+            let result = added_by(mut world, other, who, opcode_effect(opcode, 0, 0, timing, duration))
+            world.control.screen_flags &= ~SCREEN_CUTSCENE
+            // the last digit of each name
+            let known = std.text.join([res_text(spell.name)[6..].clone() for spell in world.actor(who).get()?.spellbook.books[0][0].known], "")
+            let facts = opcode_facts(mut world, before, mut rng)?
+            v.line("$opcode $protection added $result ${if known == "" { "-" } else { known }} $facts${more_facts(world, who, "state")?}")
+        }
+    }
+    v.assert_equal("world.txt", "what keeps somebody from a state in $game")?
+}
+
+/// The eyes too, and what stops a stun.
+test "T755 what keeps somebody from a state" { provide { std.sys.Host, std.Log.Null } { check_opcodes("protections", ["bg2", "how", "iwd2"])? } }
+
+/// kindOf
+priv fn charm_kind(number: i32) -> u32 { (if number < 7 { number } else { 993 + number }).to_u32() }
+
+priv fn opcode_charms(game: str) needs {
+    Notes, Effects, Scripts, GuiRules, Creatures, std.Log, gemrb.res.Resources, std.sys.Fs, std.test.Asserts
+} fails { AreaError, NotFound, std.Malformed, std.sys.IoError } {
+    let (world, who, other, neutral) = state_world()?
+    for id in [who, neutral] { put_stats(mut world, id, [(gemrb.ie.IE_GENERAL, 1)]) }
+    let starts = [saved_person(world, who)?, saved_person(world, neutral)?]
+    let friendly = member(mut world, at(680, 900))?
+    let _ = fight_events_text(mut world)
+    let casters: [Option<ScriptableRef>; 4] = [.Some(.Actor(friendly)), .Some(.Actor(other)), .Some(first_door(world)), .None]
+    world.rng = gemrb.rng.Rng.new(7511)
+    let rng = world.rng.clone()
+    let v = gemrb.testkit.Vectors.new()
+    let inputs = gemrb.testkit.Inputs.new(7511)
+    let charm = world.rules.opcode("State:Charmed").get()?
+    for n in 0..500 {
+        let opcode = if inputs.pick(0, 1) == 0 { world.rules.opcode("ControlCreature") ?? charm } else { charm }
+        let kind = charm_kind(inputs.pick(0, 13))
+        let start = starts[if inputs.pick(0, 1) != 0 { 0u64 } else { 1 }].clone()
+        let id = start.id
+        let caster = casters[inputs.pick(0, 3).to_u64()]
+        let general = inputs.pick(0, 3)
+        let waits = inputs.pick(0, 2) == 0
+        let (timing, duration) = picked_time(mut inputs)
+        let others = inputs.pick(0, 2).to_u32()
+        restore_person(mut world, start)
+        prepare_state(mut world, id)
+        if waits { world.add_action_in_front(.Actor(id), Action { id: 63 }) }
+        let before = saved_person(world, id)?
+        if timing == AFTER_DELAY || timing == 7 { others = 0 }
+        let end = EFFECT_TIME + 15 * duration
+        let next = if end <= EFFECT_TIME + 60 { EFFECT_TIME + 61 } else { end + 1 }
+        for i in 0u32..2 {
+            let other_kind = charm_kind(inputs.pick(0, 13))
+            let is_enemy = inputs.pick(0, 1).to_u32()
+            let is_member = inputs.pick(0, 1).to_u32()
+            if i >= others { continue }
+            let fx = if timing == 0 { opcode_effect(opcode, 0, other_kind, UNTIL_TIME, next + others - 1 - i) } else { opcode_effect(opcode, 0, other_kind, PERMANENT_AFTER_BONUSES, 0) }
+            fx.effect.dice_thrown = is_enemy
+            fx.effect.dice_sides = is_member
+            let _ = world.modify_actor(id) { mut a => a.effects.add(fx.clone()) }
+        }
+        let result = added_from(mut world, caster, id, opcode_effect(opcode, if general == 1 { 1 } else if general == 2 { 2 } else { 0 }, kind, timing, duration))
+        opcode_steps(mut world, mut v, n, result, before, mut rng, "state", true)?
+    }
+    v.assert_equal("world.txt", "opcodes of charms in $game")?
+}
+
+test "T756 charms" { provide { std.sys.Host, std.Log.Null } { check_opcodes("charms", ["bg2", "iwd2"])? } }
+
+/// The movement rate, the attacks and the speeds that haste and slowness change.
+const SPEEDS: [(u32, u32); 4] = [(gemrb.ie.IE_MOVEMENTRATE, 9), (gemrb.ie.IE_NUMBEROFATTACKS, 2), (gemrb.ie.IE_PHYSICALSPEED, 3), (gemrb.ie.IE_MENTALSPEED, 3)]
+
+priv fn opcode_speeds(game: str) needs {
+    Notes, Effects, Scripts, GuiRules, Creatures, std.Log, gemrb.res.Resources, std.sys.Fs, std.test.Asserts
+} fails { AreaError, NotFound, std.Malformed, std.sys.IoError } {
+    let (world, who, other, _) = state_world()?
+    put_stats(mut world, who, SPEEDS)
+    let start = saved_person(world, who)?
+    let opcodes = [world.rules.opcode("State:Hasted").get()?, world.rules.opcode("State:Slowed").get()?]
+    let icon = world.rules.opcode("Icon:Display").get()?
+    world.rng = gemrb.rng.Rng.new(7521)
+    let rng = world.rng.clone()
+    let v = gemrb.testkit.Vectors.new()
+    let inputs = gemrb.testkit.Inputs.new(7521)
+    for n in 0..400 {
+        let which = inputs.pick(0, 1).to_u64()
+        let kind = inputs.pick(0, 3).to_u32()
+        let (timing, duration) = picked_time(mut inputs)
+        let others = inputs.pick(0, 2).to_u64()
+        let drawn = [inputs.pick(0, if i < 2 { 1 } else { 3 }).to_u32() for i in 0..4]
+        let protection = inputs.pick(0, 7)
+        let state = inputs.pick(0, 4)
+        let improved = inputs.pick(-1, 1)
+        let shown = inputs.pick(0, 2)
+        restore_person(mut world, start)
+        prepare_state(mut world, who)
+        if state < 2 {
+            put_stats(mut world, who, [
+                (gemrb.ie.IE_STATE_ID, if state == 1 { gemrb.ie.STATE_SLOWED } else { gemrb.ie.STATE_HASTED }), (gemrb.ie.IE_IMPROVEDHASTE, if state == 1 { 0 } else { to_bits(improved) }),
+            ])
+        }
+        if protection < 2 { let _ = world.modify_actor(who) { mut a => let _ = a.set_spell_state(if protection == 1 { gemrb.ie.SS_AEGIS } else { gemrb.ie.SS_FREEACTION }) } }
+        if timing == 1 || timing == AFTER_DELAY { timing = PERMANENT_AFTER_BONUSES }
+        let before = saved_person(world, who)?
+        for i in 0..others { in_list(mut world, who, opcodes[drawn[i].to_u64()], 0, drawn[2 + i]) }
+        if shown < 2 { in_list(mut world, who, icon, 0, if shown == 1 { gemrb.ie.PI.SLOWED.to_u32() } else { gemrb.ie.PI.HASTED.to_u32() }) }
+        let result = added_by(mut world, other, who, opcode_effect(opcodes[which], 0, kind, timing, duration))
+        opcode_steps(mut world, mut v, n, result, before, mut rng)?
+    }
+    v.assert_equal("world.txt", "opcodes of haste and slowness in $game")?
+}
+
+test "T757 haste and slowness" { provide { std.sys.Host, std.Log.Null } { check_opcodes("speed", ["bg2", "iwd2"])? } }
+
+priv fn opcode_sleeps(game: str) needs {
+    Notes, Effects, Scripts, GuiRules, Creatures, std.Log, gemrb.res.Resources, std.sys.Fs, std.test.Asserts
+} fails { AreaError, NotFound, std.Malformed, std.sys.IoError } {
+    let (world, who, other, neutral) = state_world()?
+    let starts = [saved_person(world, who)?, saved_person(world, neutral)?]
+    let casters: [Option<ScriptableRef>; 3] = [.Some(.Actor(other)), .Some(first_door(world)), .None]
+    world.rng = gemrb.rng.Rng.new(7531)
+    let rng = world.rng.clone()
+    let v = gemrb.testkit.Vectors.new()
+    let inputs = gemrb.testkit.Inputs.new(7531)
+    for n in 0..500 {
+        let which = inputs.pick(0, 3)
+        let race = inputs.pick(1, 4).to_u32()
+        let kind = inputs.pick(0, 1).to_u32()
+        let is_variable = inputs.pick(0, 1).to_u16()
+        let start = starts[if inputs.pick(0, 1) != 0 { 0u64 } else { 1 }].clone()
+        let id = start.id
+        let caster = casters[inputs.pick(0, 2).to_u64()]
+        let timing = [0u16, 1, 2, 9, AFTER_DELAY, 7][inputs.pick(0, 5).to_u64()]
+        let length = inputs.pick(1, 6).to_u32()
+        let has_other = inputs.pick(0, 1) != 0
+        let ticks = inputs.pick(0, 2)
+        let running = inputs.pick(0, 2)
+        let is_selected = inputs.pick(0, 1) != 0
+        let state = inputs.pick(0, 4)
+        let .Some(opcode) = world.rules.opcode(if which < 2 { "State:Panic" } else if which == 2 { "State:Helpless" } else { "State:Sleep" }) else { continue }
+        restore_person(mut world, start)
+        prepare_state(mut world, id, is_selected && id == who)
+        put_stats(mut world, id, [(gemrb.ie.IE_RACE, race)])
+        if state < 2 { put_stats(mut world, id, [(gemrb.ie.IE_STATE_ID, if state == 1 { gemrb.ie.STATE_SILENCED } else { gemrb.ie.STATE_DEAD })]) }
+        let round = world.rules.time.round_size
+        let _ = world.modify_actor(id) { mut a =>
+            a.core.ticks = 3 * round + (if ticks != 0 { 7 } else { 0 })
+            if running != 0 { a.core.current.action = .Some(Action { id: 63, int2: if running == 1 { 1 } else { 0 } }) }
+        }
+        let _ = fight_events_text(mut world)
+        let before = saved_person(world, id)?
+        if has_other { in_list(mut world, id, opcode, 0) }
+        // a sleep always ends (D1040)
+        if which > 1 { timing = 0 }
+        let duration = if timing == 7 { EFFECT_TIME + length } else if timing == 0 || timing == AFTER_DELAY { length } else { 0 }
+        let fx = opcode_effect(opcode, 0, kind, timing, duration)
+        fx.effect.is_variable = is_variable
+        let result = added_from(mut world, caster, id, fx)
+        opcode_steps(mut world, mut v, n, result, before, mut rng, "orders")?
+    }
+    v.assert_equal("world.txt", "opcodes of sleep and panic in $game")?
+}
+
+test "T758 sleep and panic" { provide { std.sys.Host, std.Log.Null } { check_opcodes("sleep", ["bg2", "how", "iwd2"])? } }
+
+/// STATE_INVISIBLE, STATE_INVIS2 and STATE_PST_INVIS
+const ALL_INVISIBLE: u32 = gemrb.ie.STATE_INVISIBLE | gemrb.ie.STATE_INVIS2 | gemrb.ie.STATE_PST_INVIS
+
+/// cureOpcodes: the cure, the opcode that sets the state ("" for one of a later slice), the bit of the base, the icon that the cure takes away (0 for none).
+const CURE_OPCODES: [(str, str, u32, u8); 14] = [
+    ("Cure:Sleep", "State:Helpless", gemrb.ie.STATE_SLEEP | gemrb.ie.STATE_HELPLESS, gemrb.ie.PI.SLEEP), ("Cure:Berserk", "State:Berserk", gemrb.ie.STATE_BERSERK, 0),
+    ("Cure:Defrost", "", gemrb.ie.STATE_FROZEN, 0), ("Cure:Defrost", "", gemrb.ie.STATE_FROZEN, 0), ("Cure:Stun", "State:Stun", gemrb.ie.STATE_STUNNED, gemrb.ie.PI.HELD),
+    ("Cure:Invisible", "State:Invisible", ALL_INVISIBLE, 0), ("Cure:Invisible", "State:Invisible", ALL_INVISIBLE, 0), ("Cure:Silence", "State:Silenced", gemrb.ie.STATE_SILENCED, 0),
+    ("Cure:Blind", "State:Blind", gemrb.ie.STATE_BLIND, 0), ("Cure:Feeblemind", "State:Feeblemind", gemrb.ie.STATE_FEEBLE, gemrb.ie.PI.FEEBLEMIND),
+    ("Cure:Infravision", "State:Infravision", gemrb.ie.STATE_INFRA, 0), ("Cure:Nondetection", "State:Nondetection", gemrb.ie.STATE_NONDET, 0), ("Cure:Deafness", "State:Deafness", 0, 0),
+    ("Cure:Petrification", "", gemrb.ie.STATE_PETRIFIED, 0),
+]
+
+priv fn opcode_cures(game: str) needs {
+    Notes, Effects, Scripts, GuiRules, Creatures, std.Log, gemrb.res.Resources, std.sys.Fs, std.test.Asserts
+} fails { AreaError, NotFound, std.Malformed, std.sys.IoError } {
+    let (world, who, other, _) = state_world()?
+    let start = saved_person(world, who)?
+    let icon = world.rules.opcode("Icon:Display").get()?
+    world.rng = gemrb.rng.Rng.new(7541)
+    let rng = world.rng.clone()
+    let v = gemrb.testkit.Vectors.new()
+    let inputs = gemrb.testkit.Inputs.new(7541)
+    let last = CURE_OPCODES.len().to_i32() - 1
+    for n in 0..500 {
+        let (name, state, bit, own_icon) = CURE_OPCODES[inputs.pick(0, last).to_u64()]
+        let has_base = inputs.pick(0, 2) != 0
+        let (timing, duration) = picked_time(mut inputs)
+        let effects = inputs.pick(0, 2)
+        let has_icon = inputs.pick(0, 1) != 0
+        let others: Vec<str> = []
+        for _ in 0..2 {
+            let one = CURE_OPCODES[inputs.pick(0, last).to_u64()].1
+            if inputs.pick(0, 2) != 0 { others.push(one) }
+        }
+        let is_hidden = inputs.pick(0, 3) == 0
+        let override = inputs.pick(0, 5)
+        let points = [0u32, 5, 40][inputs.pick(0, 2).to_u64()]
+        let opcode = world.rules.opcode(name).get()?
+        restore_person(mut world, start)
+        prepare_state(mut world, who)
+        put_stats(mut world, who, [
+            (gemrb.ie.IE_STATE_ID, (if has_base { bit } else { 0 }) | (if is_hidden { gemrb.ie.STATE_NONDET } else { 0 })), (gemrb.ie.IE_HITPOINTS, points),
+        ])
+        world.game.state_override_flag = if override == 0 { 1 } else { 0 }
+        world.game.state_override_time = if override == 1 { 1 } else { 0 }
+        let _ = fight_events_text(mut world)
+        let before = saved_person(world, who)?
+        if world.rules.opcode(state) is .Some(own) { for _ in 0..effects { in_list(mut world, who, own, 0) } }
+        if name == "Cure:Stun" && world.rules.opcode("State:HoldNoIcon") is .Some(hold) { in_list(mut world, who, hold, 0) }
+        if has_icon && own_icon != 0 { in_list(mut world, who, icon, 0, own_icon.to_u32()) }
+        in_list(mut world, who, icon, 0, gemrb.ie.PI.HASTED.to_u32())
+        for one in others { if world.rules.opcode(one) is .Some(listed) { in_list(mut world, who, listed, 0) } }
+        let result = added_by(mut world, other, who, opcode_effect(opcode, 0, 0, timing, duration))
+        opcode_steps(mut world, mut v, n, result, before, mut rng, "state")?
+    }
+    v.assert_equal("world.txt", "opcodes that cure states in $game")?
+}
+
+test "T759 cures" { provide { std.sys.Host, std.Log.Null } { check_opcodes("cures", ["bg2", "iwd2", "pst"])? } }
+
+test "T759 somebody petrified who can join" {
+    provide { std.sys.Host, std.Log.Null } {
+        let lines = gemrb.testkit.section_lines("world.txt", "somebody petrified who can join in iwd2")?
+        provide { Without(state_files("iwd2")?, "fistweap"), Creatures.Files, Scripts.Off, Noted } {
+            provide { TiedEffects } {
+                let (world, member, other, neutral) = state_world()?
+                world.rng = gemrb.rng.Rng.new(7542)
+                let rng = world.rng.clone()
+                let got: Vec<str> = []
+                for n in 0..3 {
+                    let who = if n == 0 { member } else { neutral }
+                    put_stats(mut world, who, [(gemrb.ie.IE_STATE_ID, gemrb.ie.STATE_PETRIFIED), (gemrb.ie.IE_MC_FLAGS, if n == 1 { 0 } else { gemrb.ie.MC_EXPORTABLE })])
+                    let _ = world.modify_actor(who) { mut a => a.core.scripts = [resource("OLD"); 8] }
+                    let _ = fight_events_text(mut world)
+                    let before = saved_person(world, who)?
+                    in_list(mut world, who, world.rules.opcode("Icon:Display").get()?, 0, gemrb.ie.PI.PETRIFIED.to_u32())
+                    let result = added_by(mut world, other, who, opcode_effect(world.rules.opcode("Cure:Petrification").get()?, 0, 0, 1, 0))
+                    let a = world.actor(who).get()?
+                    let scripts = std.text.join([res_text(script) for script in a.core.scripts], ",")
+                    got.push("$n $result ${a.party_slot} ${world.game.party.len()} $scripts ${opcode_facts(mut world, before, mut rng)?}")
+                    put_queue(mut world, who, EffectList {})
+                }
+                assert compare_known(got, lines, lines) == 0
+            }
+        }
+    }
+}
+
+// ---- the known differences ----
+
+/// FXOpcodes.cpp:3083 to 3086: the sides are the high word, as in the enhanced editions, and the die is rolled once.
+test "T755 the length of a blindness in BG2 EE (D1024)" {
+    provide { std.sys.Host, std.Log.Null } {
+        let lines = gemrb.testkit.section_lines("known_differences_world.txt", "the length of a blindness in BG2 EE (D1024)")?
+        provide { gemrb.res.Live(state_files("bg2ee")?), Creatures.Files, Scripts.Off, Noted } {
+            provide { TiedEffects } {
+                let (world, who, other, _) = state_world()?
+                let start = saved_person(world, who)?
+                let opcode = world.rules.opcode("State:Blind").get()?
+                world.rng = gemrb.rng.Rng.new(7503)
+                let rng = world.rng.clone()
+                let got: Vec<str> = []
+                let want: Vec<str> = []
+                for dice in 1u32..4 {
+                    for sides in [2u32, 4, 6] {
+                        restore_person(mut world, start)
+                        let shadow = world.clone()
+                        let rolled = shadow.roll(dice.to_i32(), sides.to_i32())
+                        for step in 0..4 {
+                            if step == 0 { let _ = added_by(mut world, other, who, opcode_effect(opcode, 0, sides << 16 | dice, 0, 20)) } else { world.refresh_effects(who) }
+                            let fx = world.actor(who).get()?.effects.effects[0].effect
+                            // the second parameter afterwards is not compared: how the handler remembers the roll is its own matter
+                            got.push("$dice $sides $step ${fx.duration.to_i64() - EFFECT_TIME.to_i64()} draws ${draws(mut rng, world.rng)}")
+                            want.push("$dice $sides $step ${rolled * 15} draws ${if step == 0 { dice } else { 0 }}")
+                        }
+                        let _ = fight_events_text(mut world)
+                    }
+                }
+                let theirs = [line[0..line.rfind(" ")?].clone() for line in lines]
+                assert compare_known(got, want, theirs) == 36
+            }
+        }
+    }
+}
+
+test "T755 a blur ends the other effects of its spell only when it starts (D1034)" {
+    provide { std.sys.Host, std.Log.Null } {
+        let lines = gemrb.testkit.section_lines("known_differences_world.txt", "a second blur in PST (D1034)")?
+        provide { gemrb.res.Live(state_files("pst")?), Creatures.Files, Scripts.Off, Noted } {
+            provide { TiedEffects } {
+                let (world, who, other, _) = state_world()?
+                let start = saved_person(world, who)?
+                let blur = world.rules.opcode("State:Blur").get()?
+                let got: Vec<str> = []
+                for second in ["SPWI216", "SPWI998"] {
+                    restore_person(mut world, start)
+                    for spell in ["SPWI216", second.clone()] {
+                        for opcode in [blur, MARK] {
+                            let fx = opcode_effect(opcode, 0, 0, PERMANENT_AFTER_BONUSES, 0)
+                            fx.effect.source_name = resource(spell)
+                            fx.effect.source_type = 2
+                            let _ = added_by(mut world, other, who, fx)
+                        }
+                        got.push("$second cast ${opcode_effects(world.actor(who).get()?.effects)}")
+                        for step in 0..3 {
+                            world.refresh_effects(who)
+                            got.push("$second $step ${opcode_effects(world.actor(who).get()?.effects)}")
+                        }
+                    }
+                    let _ = fight_events_text(mut world)
+                }
+                // the mark of another spell stays behind the blur that came with it
+                let want: Vec<str> = []
+                for i in 0..lines.len() { want.push(if i > 12 { lines[12].replace("SPWI998 cast", "SPWI998 ${i - 13}") } else { lines[i].clone() }) }
+                assert compare_known(got, want, lines) == 3
+            }
+        }
+    }
+}
+
+test "T756 a charm behind one that ends works at once (D1036)" {
+    provide { std.sys.Host, std.Log.Null } {
+        let lines = gemrb.testkit.section_lines("known_differences_world.txt", "a charm behind one that ends (D1036)")?
+        provide { gemrb.res.Live(game_files("bg2")?), Creatures.Files, Scripts.Off, Noted } {
+            provide { TiedEffects } {
+                let (world, who, other, _) = state_world()?
+                let start = saved_person(world, who)?
+                let opcode = world.rules.opcode("State:Charmed").get()?
+                let (friend, enemy) = ("${gemrb.ie.EA_CHARMED}", "${gemrb.ie.EA_CHARMEDPC}")
+                let got: Vec<str> = []
+                let want: Vec<str> = []
+                for name in ["ends", "waits"] {
+                    restore_person(mut world, start)
+                    let waits = name == "waits"
+                    let older = if waits { opcode_effect(opcode, 0, 1000, PERMANENT_AFTER_BONUSES, 0) } else { opcode_effect(opcode, 0, 1000, UNTIL_TIME, EFFECT_TIME + 7) }
+                    older.effect.dice_sides = 1
+                    let _ = world.modify_actor(who) { mut a => a.effects.add(older.clone()) }
+                    let _ = added_by(mut world, other, who, if waits { opcode_effect(opcode, 0, 1000, 7, EFFECT_TIME + 20) } else { opcode_effect(opcode, 0, 1000, PERMANENT_AFTER_BONUSES, 0) })
+                    for ticks in [0u32, 7, 8, 20, 21] {
+                        world.game.time = EFFECT_TIME + ticks
+                        world.refresh_effects(who)
+                        got.push("$name $ticks = ${stat_text(world, who, gemrb.ie.IE_EA)?} ${stat_text(world, who, gemrb.ie.IE_STATE_ID)?} ${opcode_effects(world.actor(who).get()?.effects)}")
+                        Effects.clean_up(mut world, who)
+                        // always charmed: by the newest one that works, which is over at 21
+                        let words = lines[want.len()].split(" ")
+                        let list = std.text.join(words[5..].to_vec(), " ")
+                        want.push("$name $ticks = 2/${if waits && ticks != 20 { friend } else { enemy }} 0/${gemrb.ie.STATE_CHARMED} $list")
+                    }
+                    let _ = fight_events_text(mut world)
+                }
+                assert compare_known(got, want, lines) == 4
+            }
+        }
+    }
+}
+
+/// Name, kind and cure of the states that last for good
+const LASTING_STATES: [(str, u32, str); 5] = [
+    ("State:Invisible", 0, "Cure:Invisible"), ("State:Invisible", 1, "Cure:Invisible"), ("State:Blind", 0, "Cure:Blind"), ("State:Hasted", 0, "State:Slowed"), ("State:Slowed", 0, "State:Hasted"),
+]
+
+/// The C++ lines of the timing 9 are those that the timing 1 has to have.
+test "T755 T757 states that last for good (D1029, D1035, D1037, D1038)" {
+    provide { std.sys.Host, std.Log.Null } {
+        for game in ["bg2", "bg2ee", "iwd2", "pst"] {
+            let lines = gemrb.testkit.section_lines("known_differences_world.txt", "states that last for good in $game (D1029, D1035, D1037, D1038)")?
+            provide { gemrb.res.Live(state_files(game)?), Creatures.Files, Scripts.Off, Noted } {
+                provide { TiedEffects } {
+                    let (world, who, other, _) = state_world()?
+                    put_stats(mut world, who, SPEEDS)
+                    let start = saved_person(world, who)?
+                    world.rng = gemrb.rng.Rng.new(7522)
+                    let rng = world.rng.clone()
+                    let got: Vec<str> = []
+                    let want: Vec<str> = []
+                    for (name, kind, cure) in LASTING_STATES {
+                        let opcode = world.rules.opcode(name).get()?
+                        for timing in [PERMANENT_AFTER_BONUSES, 1u16] {
+                            restore_person(mut world, start)
+                            for step in 0..7 {
+                                let result = "-"
+                                if step == 0 { result = added_by(mut world, other, who, opcode_effect(opcode, 0, kind, timing, 0)) } else if step == 5 {
+                                    result = added_by(mut world, other, who, opcode_effect(world.rules.opcode(cure).get()?, 0, 0, PERMANENT_AFTER_BONUSES, 0))
+                                } else { world.refresh_effects(who) }
+                                got.push("$opcode $kind $timing $step $result ${opcode_facts(mut world, start, mut rng)?}")
+                                let line = lines[want.len()].clone()
+                                if timing == 1 {
+                                    // the result is not compared, as it only says how the state stays in the list, nor the flag of a changed state, which a change of the base sets again
+                                    line = lines[want.len() - 7].replace("$opcode $kind 9 ", "$opcode $kind 1 ").replace("$opcode(0,$kind)t9", "$opcode(0,$kind)t1").replace("$opcode(0,0)t9", "$opcode(0,0)t1")
+                                    let flag = " | flags 4"
+                                    line = line.replace(" permanent draws", " applied draws").replace(flag, "")
+                                    got[got.len() - 1] = got[got.len() - 1].replace(" permanent draws", " applied draws").replace(flag, "")
+                                }
+                                want.push(line)
+                            }
+                        }
+                    }
+                    let differ = compare_known(got, want, lines)
+                    if differ < 15 { std.test.fail_msg("only $differ lines differ from C++") }
+                }
+            }
+        }
+    }
+}
+
+test "T755 T757 states that last for good after a delay (D1029, D1035, D1037, D1038)" {
+    provide { std.sys.Host, std.Log.Null } {
+        for game in ["bg2", "bg2ee", "iwd2", "pst"] {
+            provide { gemrb.res.Live(state_files(game)?), Creatures.Files, Scripts.Off, Noted } {
+                provide { TiedEffects } {
+                    let (world, who, other, _) = state_world()?
+                    put_stats(mut world, who, SPEEDS)
+                    let start = saved_person(world, who)?
+                    for (name, kind, cure) in LASTING_STATES {
+                        let all: Vec<str> = []
+                        for timing in [1u16, AFTER_DELAY] {
+                            restore_person(mut world, start)
+                            let _ = added_by(mut world, other, who, opcode_effect(world.rules.opcode(name).get()?, 0, kind, timing, 1))
+                            if timing == AFTER_DELAY { assert changed_person(world, start)? == " =" }
+                            // the delay is over, and what comes behind this refresh is as without one. In it an improved invisibility brings the usual one, which counts too
+                            world.game.time = EFFECT_TIME + TICKS_PER_SECOND
+                            world.refresh_effects(who)
+                            assert changed_person(world, start)? != " ="
+                            let steps: Vec<str> = []
+                            for step in 0..6 {
+                                if step == 4 { let _ = added_by(mut world, other, who, opcode_effect(world.rules.opcode(cure).get()?, 0, 0, PERMANENT_AFTER_BONUSES, 0)) } else { world.refresh_effects(who) }
+                                // how far somebody invisible has faded counts the refreshes
+                                let words = changed_person(world, start)?.split(" ").filter { word => !word.starts_with("${gemrb.ie.IE_TRANSLUCENT}=") }
+                                steps.push("$step${std.text.join(words, " ")}")
+                            }
+                            assert steps[3][1..] == steps[0][1..]
+                            all.push(std.text.join(steps, "\n"))
+                            let _ = fight_events_text(mut world)
+                        }
+                        if all[1] != all[0] { std.test.fail_msg("$name $kind in $game with a delay\n${all[1]}\nand without\n${all[0]}") }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// In C++ it only ends the haste, as it lasts one refresh (D1035). Here it is as on somebody without a haste.
+test "T757 a slowness for good on somebody with haste slows him until it is cured (D1035)" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { gemrb.res.Live(game_files("bg2")?), Creatures.Files, Scripts.Off, Noted } {
+            provide { TiedEffects } {
+                let (world, who, other, _) = state_world()?
+                put_stats(mut world, who, SPEEDS)
+                let start = saved_person(world, who)?
+                let (haste, slowness) = (world.rules.opcode("State:Hasted").get()?, world.rules.opcode("State:Slowed").get()?)
+                let all: Vec<str> = []
+                for has_haste in [false, true] {
+                    restore_person(mut world, start)
+                    if has_haste {
+                        in_list(mut world, who, haste, 0)
+                        world.refresh_effects(who)
+                        assert world.actor(who).get()?.stat(gemrb.ie.IE_STATE_ID) == gemrb.ie.STATE_HASTED
+                    }
+                    let _ = added_by(mut world, other, who, opcode_effect(slowness, 0, 0, 1, 0))
+                    let steps: Vec<str> = []
+                    for step in 0..6 {
+                        if step == 4 { let _ = added_by(mut world, other, who, opcode_effect(haste, 0, 0, PERMANENT_AFTER_BONUSES, 0)) } else { world.refresh_effects(who) }
+                        let a = world.actor(who).get()?
+                        if step < 4 {
+                            // half as fast, and half as many attacks
+                            assert a.stat(gemrb.ie.IE_STATE_ID) == gemrb.ie.STATE_SLOWED && a.stat(gemrb.ie.IE_MOVEMENTRATE) == 4 && a.stat(gemrb.ie.IE_NUMBEROFATTACKS) == 1
+                            assert a.base[gemrb.ie.IE_STATE_ID.to_u64()] == 0
+                        }
+                        let live = ["${one.effect.opcode}" for one in a.effects.effects if one.effect.timing != JUST_EXPIRED]
+                        steps.push("$step${changed_person(world, start)?} ${list_or_dash(live)}")
+                    }
+                    all.push(std.text.join(steps, "\n"))
+                    let _ = fight_events_text(mut world)
+                }
+                if all[1] != all[0] { std.test.fail_msg("with haste\n${all[1]}\nand without\n${all[0]}") }
+            }
+        }
+    }
+}
+
+/// FXOpcodes.cpp:1557 to 1559 and 2256, read and not run: an old file can have the bit of the other one in its base.
+test "T757 a haste or a slowness for good takes the other one out of the base (D1035, D1038)" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { gemrb.res.Live(game_files("bg2")?), Creatures.Files, Scripts.Off, Noted } {
+            provide { TiedEffects } {
+                let (world, who, other, _) = state_world()?
+                let start = saved_person(world, who)?
+                let state = gemrb.ie.IE_STATE_ID.to_u64()
+                for (name, bit, timing, want) in [
+                    ("State:Hasted", gemrb.ie.STATE_SLOWED, 1u16, 0u32), ("State:Hasted", gemrb.ie.STATE_SLOWED, PERMANENT_AFTER_BONUSES, gemrb.ie.STATE_SLOWED),
+                    ("State:Slowed", gemrb.ie.STATE_HASTED, 1, 0), ("State:Slowed", gemrb.ie.STATE_HASTED, PERMANENT_AFTER_BONUSES, 0),
+                ] {
+                    restore_person(mut world, start)
+                    put_stats(mut world, who, [(gemrb.ie.IE_STATE_ID, bit)])
+                    let _ = added_by(mut world, other, who, opcode_effect(world.rules.opcode(name).get()?, 0, 0, timing, 0))
+                    let base = world.actor(who).get()?.base[state]
+                    if base != want { std.test.fail_msg("$name with the timing $timing: base ${hex_text(base)} instead of ${hex_text(want)}") }
+                }
+            }
+        }
+    }
+}
+
+/// IE_ANI_GET_UP
+const STANDING_UP: u32 = 17
+
+/// The effects of AnimationStateChange that stand up: "timing until the end".
+priv fn standing_up(world: World, id: ActorId) -> str fails { NotFound } {
+    let opcode = world.rules.opcode("AnimationStateChange").get()?
+    let found = [fx.effect.clone() for fx in world.actor(id).get()?.effects.effects if fx.effect.opcode == opcode && fx.effect.parameter2 == STANDING_UP]
+    list_or_dash(["${e.timing} ${e.duration.to_i64() - EFFECT_TIME.to_i64()}" for e in found], ",")
+}
+
+test "T758 a sleeper stands up when his sleep ends (D1040)" {
+    provide { std.sys.Host, std.Log.Null } {
+        for game in ["bg2", "pst"] {
+            let lines = gemrb.testkit.section_lines("known_differences_world.txt", "standing up after a sleep in $game (D1040)")?
+            provide { gemrb.res.Live(state_files(game)?), Creatures.Files, Scripts.Off, Noted } {
+                provide { TiedEffects } {
+                    let (world, who, other, _) = state_world()?
+                    let start = saved_person(world, who)?
+                    let sleep = world.rules.opcode("State:Helpless").get()?
+                    let stance = world.rules.opcode("AnimationStateChange").get()?
+                    assert lines.len() == 10
+                    let differ: Vec<u64> = []
+                    // timing, duration, when he stands up
+                    let cases: [(u16, u32, Option<u32>); 5] = [(0, 6, .Some(90)), (0, 30, .Some(450)), (0, 120, .Some(1800)), (1, 0, .None), (AFTER_DELAY, 2, .None)]
+                    for i in 0u64..5 {
+                        let (timing, duration, end) = cases[i]
+                        restore_person(mut world, start)
+                        let _ = added_by(mut world, other, who, opcode_effect(sleep, 0, 0, timing, duration))
+                        for step in 0u64..2 {
+                            if step == 1 {
+                                world.game.time = EFFECT_TIME + 30
+                                world.refresh_effects(who)
+                            }
+                            let place = 2 * i + step
+                            let got = "$timing $duration ${if step == 0 { "added" } else { "30" }}: ${opcode_effects(world.actor(who).get()?.effects)}"
+                            if got != lines[place] { differ.push(place) }
+                            // still to come: the time of a delay with a length
+                            let up = standing_up(world, who)?
+                            let ok = if end is .Some(ticks) { up.ends_with(" $ticks") && !up.contains(",") } else { up == "-" }
+                            if !ok { std.test.fail_msg("$game, timing $timing, duration $duration, step $step: stands up $up\ngot $got\nC++ ${lines[place]}") }
+                            // he lies down as in C++, unless the delay is not over yet
+                            let begins = timing != AFTER_DELAY || step == 1
+                            if begins && !got.contains("$stance(0,$ASLEEP)") { std.test.fail_msg("$game, timing $timing: does not lie down: $got") }
+                        }
+                        let _ = fight_events_text(mut world)
+                    }
+                    // without a difference the lines are those of C++. In BG2 only a sleep without an end differs.
+                    if game == "bg2" { assert !differ.any({ place => place < 6 }) }
+                }
+            }
+        }
+    }
+}
+
+test "T753 the most hit points of somebody below 0 stay as they are (D1155)" {
+    provide { std.sys.Host, std.Log.Null } {
+        let lines = gemrb.testkit.section_lines("known_differences_world.txt", "the most hit points of somebody below 0 (D1155)")?
+        provide { gemrb.res.Live(game_files("bg2")?), Creatures.Files, Scripts.Off, Noted } {
+            provide { TiedEffects } {
+                let (world, _, _, _) = opcode_world()?
+                let opcode = world.rules.opcode("MaximumHPModifier").get()?
+                let got: Vec<str> = []
+                let want: Vec<str> = []
+                for points in [-5i32, 0, 5] {
+                    for kind in 0u32..6 {
+                        for timing in [PERMANENT_AFTER_BONUSES, 1u16] {
+                            let who = put_creature(mut world, world.game.current.get()?, .Protagon, at(700, 900))?
+                            put_stats(mut world, who, [(gemrb.ie.IE_HITPOINTS, to_bits(points)), (gemrb.ie.IE_MAXHITPOINTS, 60)])
+                            let result = added_from(mut world, .None, who, opcode_effect(opcode, [4u32, 70, 150][(kind % 3).to_u64()], kind, timing, 0))
+                            got.push("$points $kind $timing $result = ${stat_text(world, who, gemrb.ie.IE_HITPOINTS)?} ${stat_text(world, who, gemrb.ie.IE_MAXHITPOINTS)?}")
+                            want.push(if points < 0 { "$points $kind $timing not applied = $points/$points 60/60" } else { lines[want.len()].clone() })
+                            let _ = world.remove_actor(who)
+                            let _ = fight_events_text(mut world)
+                        }
+                    }
+                }
+                assert compare_known(got, want, lines) == 12
+            }
+        }
+    }
+}
+
+// ---- without vectors ----
+
+/// CharismaModifier with the source type of a spell. In C++ RemoveAllEffects applies the permanent effects of ECHARM again to undo them, which casts it off again, until the stack is full (FXOpcodes.cpp:1269 to 1276 and
+/// EffectQueue.cpp:1424 to 1473, read and not run).
+test "T751 a permanent charm of a spell in PST does not take its spell back (D1154)" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { gemrb.res.Live(game_files("pst", SERVICE_FILES)?), Creatures.Files, Scripts.Off, Noted } {
+            provide { TiedEffects } {
+                let (world, who, other, _) = opcode_world()?
+                for casts in 1i32..3 {
+                    Effects.apply_spell(mut world, resource("ECHARM"), who, .Some(.Actor(other)), 1)
+                    assert stat_text(world, who, gemrb.ie.IE_CHR)? == "${13 + 2 * casts}/${13 + 2 * casts}"
+                }
+            }
+        }
+    }
+}
+
+/// Neither a limit of 18 nor an exceptional strength there (FXOpcodes.cpp:2340 to 2371, read and not run).
+test "T751 the strength of a spell in IWD2 (D1021)" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { gemrb.res.Live(game_files("iwd2")?), Creatures.Files, Scripts.Off, Noted } {
+            provide { TiedEffects } {
+                let (world, who, other, _) = opcode_world()?
+                let start = saved_person(world, who)?
+                let opcode = world.rules.opcode("StrengthModifier").get()?
+                let is_above = false
+                for value in [12u32, 17, 18, 22] {
+                    for seed in 0u64..12 {
+                        restore_person(mut world, start)
+                        put_stats(mut world, who, [(gemrb.ie.IE_STR, value), (gemrb.ie.IE_STREXTRA, 0)])
+                        world.rng = gemrb.rng.Rng.new(seed)
+                        let _ = added_by(mut world, other, who, opcode_effect(opcode, 0, 3, PERMANENT_AFTER_BONUSES, 0))
+                        let a = world.actor(who).get()?
+                        let rolled = a.effects.effects[0].effect.parameter1
+                        if value < 18 && value + rolled > 18 { is_above = true }
+                        if rolled == 0 || a.stat(gemrb.ie.IE_STR) != value + rolled || a.stat(gemrb.ie.IE_STREXTRA) != 0 {
+                            std.test.fail_msg("$value and $rolled: ${a.stat(gemrb.ie.IE_STR)}/${a.stat(gemrb.ie.IE_STREXTRA)}")
+                        }
+                    }
+                }
+                assert is_above
+            }
+        }
+    }
+}
+
+/// C++ asks each one if he is a member when it is his turn (EffectQueue.cpp:558 to 636, FXOpcodes.cpp:2322 to 2337, read and not run).
+test "T774 a cure that takes strangers into the party" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { gemrb.res.Live(game_files("iwd2")?), Creatures.Files, Scripts.Off, Noted } {
+            provide { TiedEffects } {
+                let (world, who, other, neutral) = state_world()?
+                let strangers = [other, neutral, put_creature(mut world, world.game.current.get()?, .Protagon, at(560, 900))?]
+                for id in strangers { put_stats(mut world, id, [(gemrb.ie.IE_STATE_ID, gemrb.ie.STATE_PETRIFIED), (gemrb.ie.IE_MC_FLAGS, gemrb.ie.MC_EXPORTABLE)]) }
+                let fx = opcode_effect(world.rules.opcode("Cure:Petrification").get()?, 0, 0, 1, 0)
+                // all who are not in the party
+                fx.effect.target = 5
+                assert added_by(mut world, who, who, fx) == "applied"
+                assert world.game.party == [who, strangers[2], neutral, other]
+                for id in strangers { assert world.actor(id).get()?.base[gemrb.ie.IE_STATE_ID.to_u64()] == 0 }
+            }
+        }
+    }
+}

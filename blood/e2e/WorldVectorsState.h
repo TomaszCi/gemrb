@@ -238,7 +238,7 @@ static std::string ModalLine(Actor* who)
 }
 
 // The running action in brackets and those that wait: number(three numbers;place;objects)flags. An object has its fields up to the last one that is not 0, and its filters behind a "/".
-static std::string Orders(const Actor* who)
+static std::string Orders(const Scriptable* who)
 {
 	const auto numbers = [](const int* values, int count) {
 		while (count && !values[count - 1]) --count;

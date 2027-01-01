@@ -236,6 +236,63 @@ fn Actor.sum_to_hit(mut actor: Actor) {
     actor.modified[gemrb.ie.IE_TOHIT.to_u64()] = to_bits(actor.to_hit.total)
 }
 
+/// SetNatural
+pub fn Actor.set_natural_armor(mut actor: Actor, value: i32) {
+    actor.armor_class.natural = value
+    actor.base[gemrb.ie.IE_ARMORCLASS.to_u64()] = to_bits(value)
+    actor.sum_armor()
+}
+
+/// SetDeflectionBonus: in place of the one that is there.
+pub fn Actor.set_deflection(mut actor: Actor, value: i32) {
+    actor.armor_class.deflection = value
+    actor.sum_armor()
+}
+
+/// ArmorClass::HandleFxBonus. These add up in IWD2 too.
+@overflow(wrap)
+pub fn World.change_armor(mut world: World, id: ActorId, amount: i32, permanent: bool) {
+    let change = if world.rules.has(gemrb.ie.GFFlags.REVERSE_TOHIT) { -amount } else { amount }
+    let _ = world.modify_actor(id) { mut a =>
+        if permanent {
+            a.set_natural_armor(a.armor_class.natural + change)
+        } else {
+            a.armor_class.generic += change
+            a.sum_armor()
+        }
+    }
+}
+
+/// ToHitStats::SetBase
+pub fn Actor.set_base_to_hit(mut actor: Actor, value: i32) {
+    actor.to_hit.base = value
+    actor.base[gemrb.ie.IE_TOHIT.to_u64()] = to_bits(value)
+    actor.sum_to_hit()
+}
+
+/// SetFxBonus with a bonus to add. In IWD2 only the bigger one counts, and one with the other sign only if it raises the sum.
+@overflow(wrap)
+pub fn World.add_to_hit(mut world: World, id: ActorId, value: i32) {
+    let adds_up = !world.rules.has(gemrb.ie.GFFlags.RULES_3ED)
+    let _ = world.modify_actor(id) { mut a =>
+        let now = a.to_hit.effects
+        let sum = now + value
+        a.to_hit.effects = if adds_up || now == 0 { sum } else if (now < 0) != (value < 0) { std.num.max(now, sum) } else if now < 0 {
+            std.num.min(now, value)
+        } else {
+            std.num.max(now, value)
+        }
+        a.sum_to_hit()
+    }
+}
+
+/// ToHitStats::HandleFxBonus
+@overflow(wrap)
+pub fn World.change_to_hit(mut world: World, id: ActorId, amount: i32, permanent: bool) {
+    let change = if world.rules.has(gemrb.ie.GFFlags.REVERSE_TOHIT) { -amount } else { amount }
+    if permanent { let _ = world.modify_actor(id) { mut a => a.set_base_to_hit(a.to_hit.base + change) } } else { world.add_to_hit(id, change) }
+}
+
 /// AddBonusSpells
 fn World.add_bonus_spells(mut world: World, id: ActorId) needs { std.Log, gemrb.res.Resources } {
     for (book, bonuses) in world.ability_slots(id) {
@@ -487,14 +544,14 @@ priv fn Actor.hasten(mut actor: Actor) {
 }
 
 /// EnableState
-priv fn Actor.show_icon(mut actor: Actor, state: i8) {
+pub fn Actor.show_icon(mut actor: Actor, state: i8) {
     actor.modify_personal() { mut p =>
         if (p.icons.find_index { icon => icon.state == -1 || icon.state == state }) is .Some(i) { p.icons[i] = PortraitIcon { enabled: true, state } }
     }
 }
 
 /// DisableState: an effect may have shown it.
-priv fn Actor.hide_icon(mut actor: Actor, state: i8) {
+pub fn Actor.hide_icon(mut actor: Actor, state: i8) {
     actor.modify_personal() { mut p => if (p.icons.find_index { icon => icon.state == state }) is .Some(i) { p.icons[i].enabled = false } }
 }
 
@@ -571,6 +628,15 @@ priv fn World.style_attacks(mut world: World, id: ActorId) -> (i32, bool) needs 
     (world.tables.weapon_style_apr_bonus(stars, if is_full { signed_of(highest) - 1 } else { 0 }), is_full)
 }
 
+/// SetSpellState: true if it was set already, or does not exist.
+// shortcut: the 192 states that C++ has without splstate.ids, until an actor gets the length of the list in that file
+pub fn Actor.set_spell_state(mut actor: Actor, state: u32) -> bool {
+    if actor.spell_states.is_empty() { actor.spell_states = Vec.filled(6, 0) }
+    if (state / 32).to_u64() >= actor.spell_states.len() || actor.has_spell_state(state) { return true }
+    actor.spell_states[(state / 32).to_u64()] |= 1u32 << (state % 32)
+    false
+}
+
 /// HasSpellState
 pub fn Actor.has_spell_state(actor: Actor, state: u32) -> bool { (actor.spell_states.get_cloned((state / 32).to_u64()) ?? 0) & (1u32 << (state % 32)) != 0 }
 
@@ -612,7 +678,7 @@ priv fn World.recover_morale(mut world: World, id: ActorId, bonus: i32) needs { 
 }
 
 /// ShouldModifyMorale
-fn World.shows_morale(world: World, actor: Actor) -> bool {
+pub fn World.shows_morale(world: World, actor: Actor) -> bool {
     let is_ours = actor.stat(gemrb.ie.IE_EA) == gemrb.ie.EA_PC
     // PST uses it like the reputation
     if world.rules.has(gemrb.ie.GFFlags.PST_STATE_FLAGS) { return !is_ours }
@@ -683,7 +749,7 @@ priv fn World.refresh_fatigue(mut world: World, id: ActorId) needs { std.Log, ge
         let fatigue = signed_of(a.stat(gemrb.ie.IE_FATIGUE))
         if has_bonus { a.modified[gemrb.ie.IE_FATIGUE.to_u64()] = if fatigue >= bonus { to_bits(fatigue - bonus) } else { 0 } }
     }
-    let luck = world.luck_bonus(id)
+    let luck = world.stat_bonus(id, world.rules.levels.luck.clone())
     let is_tired = luck < 0
     // so that not all complain at once
     let delay: Option<u32> = if !is_tired { .Some(0) } else if is_updated { .Some(world.complaint_delay()) } else { .None }
@@ -715,10 +781,10 @@ priv fn World.complaint_delay(mut world: World) -> u32 {
     to_bits(sum.wrapping_mul(5))
 }
 
-/// ResolveStatBonus for luck.2da
-priv fn World.luck_bonus(mut world: World, id: ActorId) -> i32 needs { std.Log, gemrb.res.Resources } {
+/// ResolveStatBonus
+pub fn World.stat_bonus(mut world: World, id: ActorId, bonuses: [StatBonus]) -> i32 needs { std.Log, gemrb.res.Resources } {
     let total: i32 = 0
-    for bonus in world.rules.levels.luck.clone() {
+    for bonus in bonuses {
         let .Some(actor) = world.actor(id) else { return total }
         // C++ has 0 for a stat that does not exist
         let value = if bonus.stat.to_u64() < STATS { actor.stat(bonus.stat) } else { 0 }

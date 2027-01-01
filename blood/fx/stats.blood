@@ -1,0 +1,614 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+/// Handlers of effects that change a number.
+namespace gemrb.fx
+
+/// The second parameter of an effect on a stat: MOD_* of C++.
+const CHANGES: [gemrb.world.StatChange; 11] = [
+    gemrb.world.StatChange.Add, gemrb.world.StatChange.Set, gemrb.world.StatChange.Percent, gemrb.world.StatChange.Multiply, gemrb.world.StatChange.Divide,
+    gemrb.world.StatChange.Modulo, gemrb.world.StatChange.And, gemrb.world.StatChange.Or, gemrb.world.StatChange.BitAnd, gemrb.world.StatChange.BitOr,
+    gemrb.world.StatChange.Not,
+]
+
+// numbers of CHANGES
+const ADD: u32 = 0
+const SET: u32 = 1
+const PERCENT: u32 = 2
+
+/// The kind of a strength or a dexterity whose amount is a die of the class.
+const BY_CLASS: u32 = 3
+
+/// The columns of clssplab.2da
+const DEXTERITY_DIE: u64 = 0
+const STRENGTH_DIE: u64 = 1
+const EXCEPTIONAL_STRENGTH: u64 = 2
+
+/// The highest strength that has an exceptional one
+const EXCEPTIONAL: i32 = 18
+
+/// The kind of an armor class that is set and not added.
+const NATURAL_ARMOR: u32 = 16
+
+/// The kind of a movement in the enhanced editions that is a percentage of the value with all effects.
+const PERCENT_OF_NOW: u32 = 5
+
+const SAVING_THROWS: [u32; 5] = [gemrb.ie.IE_SAVEVSDEATH, gemrb.ie.IE_SAVEVSWANDS, gemrb.ie.IE_SAVEVSPOLY, gemrb.ie.IE_SAVEVSBREATH, gemrb.ie.IE_SAVEVSSPELL]
+
+/// The source type of an effect that comes from a spell.
+const FROM_SPELL: u32 = 2
+
+// IMM_*, the bits of IE_IMMUNITY
+const IMMUNE_TO_PROJECTILES: u32 = 1
+const IMMUNE_TO_OPCODES: u32 = 2
+const IMMUNE_TO_LEVELS: u32 = 4
+
+const HIGHEST_SPELL_LEVEL: i32 = 9
+
+/// BASE_MOD or STAT_MOD. An unknown kind of change is none.
+priv fn change(mut world: gemrb.world.World, target: gemrb.world.ActorId, stat: u32, value: u32, kind: u32, permanent: bool) needs {
+    std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.GuiRules
+} {
+    if kind.to_u64() >= CHANGES.len() { return }
+    let how = CHANGES[kind.to_u64()]
+    let _ = if permanent { world.adjust_base(target, stat, value, how) } else { world.adjust_stat(target, stat, value, how) }
+}
+
+/// The base or the value with all effects.
+fn number_of(world: gemrb.world.World, target: gemrb.world.ActorId, stat: u32, permanent: bool) -> u32 {
+    let .Some(actor) = world.actor(target) else { return 0 }
+    if permanent { actor.base[stat.to_u64()] } else { actor.stat(stat) }
+}
+
+/// BASE_SET or STAT_SET. Only the base has a reaction.
+fn set_to(mut world: gemrb.world.World, target: gemrb.world.ActorId, stat: u32, value: u32, permanent: bool) needs {
+    std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.GuiRules
+} {
+    let _ = if permanent { world.change_base(target, stat, value) } else { world.change_stat(target, stat, value, false) }
+}
+
+/// BASE_ADD or STAT_ADD
+fn add_to(mut world: gemrb.world.World, target: gemrb.world.ActorId, stat: u32, amount: u32, permanent: bool) needs {
+    std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.GuiRules
+} {
+    let now = number_of(world, target, stat, permanent)
+    set_to(mut world, target, stat, now.wrapping_add(amount), permanent)
+}
+
+/// HandleBonus: a bonus lowers the number in the games where a low one is good.
+fn add_bonus(mut world: gemrb.world.World, target: gemrb.world.ActorId, stat: u32, amount: u32, permanent: bool) needs {
+    std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.GuiRules
+} {
+    let change = if world.rules.has(gemrb.ie.GFFlags.REVERSE_TOHIT) { 0u32.wrapping_sub(amount) } else { amount }
+    add_to(mut world, target, stat, change, permanent)
+}
+
+/// Writes back what the handler has changed, before a change of a stat whose reaction can refresh the target and reach the effect again.
+fn keep(mut world: gemrb.world.World, target: gemrb.world.ActorId, fx: gemrb.world.LiveEffect) {
+    let _ = world.modify_actor(target) { mut a => a.effects.put_back(fx) }
+}
+
+/// Ends the effect in the list before its handler changes what can refresh the target, where it would work again. With `is_over` the handler can still give it a new timing.
+fn end_entry(mut world: gemrb.world.World, target: gemrb.world.ActorId, fx: gemrb.world.LiveEffect, is_over: bool = false) {
+    let ended = fx.clone()
+    ended.effect.timing = gemrb.world.JUST_EXPIRED
+    ended.is_over = is_over
+    keep(mut world, target, ended)
+}
+
+/// The dice of an effect without an amount, in its first application.
+priv fn roll_dice(mut world: gemrb.world.World, mut fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId) {
+    if fx.effect.first_apply != 1 || fx.effect.parameter1 != 0 || fx.effect.parameter2 != ADD { return }
+    let sum = world.roll(gemrb.world.signed_of(fx.effect.dice_thrown), gemrb.world.signed_of(fx.effect.dice_sides))
+    fx.effect.parameter1 = gemrb.world.to_bits(sum)
+    keep(mut world, target, fx)
+}
+
+/// The number of a class in clssplab.2da
+priv fn class_number(mut world: gemrb.world.World, target: gemrb.world.ActorId, column: u64) -> i32 needs { std.Log, gemrb.res.Resources } {
+    let class = if world.actor(target) is .Some(actor) { world.active_class(actor) } else { return 0 }
+    world.tables.spell_ability_die(class, column)
+}
+
+/// Resistances, skills and other numbers that a permanent effect changes for good.
+fn by_timing(mut world: gemrb.world.World, fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId, stat: u32) -> Result needs {
+    std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.GuiRules
+} {
+    change(mut world, target, stat, fx.effect.parameter1, fx.effect.parameter2, fx.effect.timing == PERMANENT)
+    .Permanent
+}
+
+/// Numbers whose base is not saved, so the effect always stays in the list.
+fn in_list(mut world: gemrb.world.World, fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId, stat: u32) -> Result needs {
+    std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.GuiRules
+} {
+    change(mut world, target, stat, fx.effect.parameter1, fx.effect.parameter2, false)
+    .Applied
+}
+
+/// fx_strength_bonus_modifier. A permanent one is done after it has changed the base (D1029).
+fn strength_bonus(mut world: gemrb.world.World, fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId) -> Result needs {
+    std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.GuiRules
+} {
+    let _ = by_timing(mut world, fx, target, gemrb.ie.IE_STREXTRA)
+    if fx.effect.timing == PERMANENT { .Permanent } else { .Applied }
+}
+
+/// Whether an effect on an ability adds its amount and does not stay for good.
+priv fn adds_for_a_time(world: gemrb.world.World, e: gemrb.formats.Effect) -> bool {
+    let is_roll = e.parameter2 == BY_CLASS && world.rules.effect(e.opcode).opcode == .StrengthModifier
+    e.timing != PERMANENT && (e.parameter2 == ADD || is_roll)
+}
+
+/// HandleMainStatBonus: the first parameter, or in IWD2 what the effect adds beside the others of its opcode. Only the best bonus and the worst malus count (D1022).
+@overflow(wrap)
+priv fn ability_bonus(world: gemrb.world.World, fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId) -> u32 {
+    let own = fx.effect.parameter1
+    if !world.rules.has(gemrb.ie.GFFlags.RULES_3ED) || !adds_for_a_time(world, fx.effect) { return own }
+    let .Some(actor) = world.actor(target) else { return own }
+    let value = gemrb.world.signed_of(own)
+    let (best, best_id) = (0i32, 0u32)
+    for one in actor.effects.effects {
+        let e = one.effect
+        if !gemrb.world.matches(e, fx.effect.opcode) || !adds_for_a_time(world, e) { continue }
+        // the loop over the list may not have ended it yet
+        if kind_of(e.timing) == .Some(.Limited) && e.duration <= world.game.time { continue }
+        let other = gemrb.world.signed_of(e.parameter1)
+        if (value > 0 && other > best) || (value < 0 && other < best) {
+            best = other
+            best_id = one.id
+        }
+    }
+    if best_id != 0 && best_id == fx.id { return own }
+    // one that is new or in its last refresh has only what it has above the best one
+    gemrb.world.to_bits(if value > 0 { std.num.max(value - best, 0) } else { std.num.min(value - best, 0) })
+}
+
+/// The effects on the six abilities
+fn ability(mut world: gemrb.world.World, fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId, stat: u32) -> Result needs {
+    std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.GuiRules
+} {
+    let value = ability_bonus(world, fx, target)
+    change(mut world, target, stat, value, fx.effect.parameter2, fx.effect.timing == PERMANENT)
+    .Permanent
+}
+
+/// fx_strength_modifier. The kind of a roll stays, and the fourth parameter tells that the die was rolled (D1021).
+fn strength(mut world: gemrb.world.World, mut fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId) -> Result needs {
+    std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.GuiRules
+} {
+    if fx.effect.parameter2 != BY_CLASS { return ability(mut world, fx, target, gemrb.ie.IE_STR) }
+    if fx.effect.parameter4 == 0 {
+        let die = class_number(mut world, target, STRENGTH_DIE)
+        fx.effect.parameter1 = gemrb.world.to_bits(world.roll(1, die))
+        fx.effect.parameter4 = 1
+        keep(mut world, target, fx)
+    }
+    let permanent = fx.effect.timing == PERMANENT
+    let is_third = world.rules.has(gemrb.ie.GFFlags.RULES_3ED)
+    let amount = gemrb.world.signed_of(ability_bonus(world, fx, target))
+    if world.rules.has(gemrb.ie.GFFlags.IWD_MAP_DIMENSIONS) && !is_third {
+        let old = gemrb.world.signed_of(number_of(world, target, gemrb.ie.IE_STR, permanent))
+        amount = std.num.min(amount, std.num.max(EXCEPTIONAL.saturating_sub(old), 0))
+    }
+    change(mut world, target, gemrb.ie.IE_STR, gemrb.world.to_bits(amount), ADD, permanent)
+    if is_third || gemrb.world.signed_of(number_of(world, target, gemrb.ie.IE_STR, permanent)) != EXCEPTIONAL { return .Permanent }
+    let extra = std.num.clamp(class_number(mut world, target, EXCEPTIONAL_STRENGTH), 0, 100)
+    if extra > gemrb.world.signed_of(number_of(world, target, gemrb.ie.IE_STREXTRA, permanent)) {
+        set_to(mut world, target, gemrb.ie.IE_STREXTRA, gemrb.world.to_bits(extra), permanent)
+    }
+    .Permanent
+}
+
+/// fx_dexterity_modifier
+fn dexterity(mut world: gemrb.world.World, mut fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId) -> Result needs {
+    std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.GuiRules
+} {
+    if fx.effect.parameter2 == BY_CLASS {
+        let die = class_number(mut world, target, DEXTERITY_DIE)
+        fx.effect.parameter1 = gemrb.world.to_bits(world.roll(1, die))
+        fx.effect.parameter2 = ADD
+        keep(mut world, target, fx)
+    }
+    ability(mut world, fx, target, gemrb.ie.IE_DEX)
+}
+
+/// In PST a new effect of a spell ends those of an older cast of it (D1034).
+fn end_older_cast(mut world: gemrb.world.World, mut fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId) needs { gemrb.world.Effects } {
+    let source = fx.effect.source_name
+    if fx.effect.first_apply == 0 || fx.effect.source_type != FROM_SPELL || source.is_empty() || !world.rules.has(gemrb.ie.GFFlags.PST_STATE_FLAGS) { return }
+    // without its name the effect itself stays
+    fx.effect.source_name = gemrb.strings.ResRef.new("")
+    keep(mut world, target, fx)
+    gemrb.world.Effects.undo_spell(mut world, source, target)
+    fx.effect.source_name = source
+    keep(mut world, target, fx)
+}
+
+/// fx_charisma_modifier. In PST a charm does not add up with an older one of its spell, whose effects end when it starts (D1034).
+fn charisma(mut world: gemrb.world.World, mut fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId) -> Result needs {
+    std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.GuiRules
+} {
+    // undo_spell takes permanent changes back through this handler, which would never end
+    if fx.effect.timing != PERMANENT { end_older_cast(mut world, mut fx, target) }
+    roll_dice(mut world, mut fx, target)
+    ability(mut world, fx, target, gemrb.ie.IE_CHR)
+}
+
+/// fx_ac_vs_damage_type_modifier
+fn armor_class(mut world: gemrb.world.World, fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId) -> Result needs {
+    std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.GuiRules
+} {
+    // arrows are only deflected with a free hand
+    if fx.effect.is_variable != 0 && !world.has_free_hand(target) { return .Applied }
+    let permanent = fx.effect.timing == PERMANENT
+    let (amount, kind) = (fx.effect.parameter1, fx.effect.parameter2)
+    if kind == 0 {
+        world.change_armor(target, gemrb.world.signed_of(amount), permanent)
+        return .Permanent
+    }
+    if kind == NATURAL_ARMOR {
+        let value = gemrb.world.signed_of(amount)
+        let _ = world.modify_actor(target) { mut a =>
+            if permanent {
+                if a.armor_class.natural > value { a.set_natural_armor(value) }
+            } else if a.armor_class.total > value {
+                a.set_deflection(value.wrapping_sub(a.armor_class.natural))
+            }
+        }
+        return .Inserted
+    }
+    for (bit, stat) in [(1u32, gemrb.ie.IE_ACCRUSHINGMOD), (2, gemrb.ie.IE_ACMISSILEMOD), (4, gemrb.ie.IE_ACPIERCINGMOD), (8, gemrb.ie.IE_ACSLASHINGMOD)] {
+        if kind & bit != 0 { add_bonus(mut world, target, stat, amount, permanent) }
+    }
+    .Permanent
+}
+
+/// fx_attacks_per_round_modifier. The stat counts half attacks, and the amounts 6 to 10 stand for 1/2 to 9/2.
+fn attacks(mut world: gemrb.world.World, fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId) -> Result needs {
+    std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.GuiRules
+} {
+    let amount = gemrb.world.signed_of(fx.effect.parameter1)
+    if fx.effect.parameter2 != PERCENT {
+        amount = std.num.clamp(amount, -10, 10) * 2
+        if amount > 10 { amount -= 11 } else if amount < -10 { amount += 11 }
+    }
+    change(mut world, target, gemrb.ie.IE_NUMBEROFATTACKS, gemrb.world.to_bits(amount), fx.effect.parameter2, fx.effect.timing == PERMANENT)
+    .Permanent
+}
+
+/// fx_to_hit_modifier
+@overflow(wrap)
+fn to_hit(mut world: gemrb.world.World, fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId) -> Result {
+    let .Some(actor) = world.actor(target) else { return .Permanent }
+    let (amount, base) = (gemrb.world.signed_of(fx.effect.parameter1), actor.to_hit.base)
+    let permanent = fx.effect.timing == PERMANENT
+    let value = match fx.effect.parameter2 {
+        SET => amount,
+        // it has a sign (D1031)
+        PERCENT => base * amount / 100,
+        _ => {
+            world.change_to_hit(target, amount, permanent)
+            return .Permanent
+        }
+    }
+    if permanent { let _ = world.modify_actor(target) { mut a => a.set_base_to_hit(value) } } else { world.add_to_hit(target, value - base) }
+    .Permanent
+}
+
+/// fx_damage_bonus_modifier
+fn damage_bonus(mut world: gemrb.world.World, fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId) -> Result needs {
+    std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.GuiRules
+} {
+    if world.rules.has(gemrb.ie.GFFlags.IWD2_SCRIPTNAME) { damage_bonus_by_kind(mut world, fx, target) } else { in_list(mut world, fx, target, gemrb.ie.IE_DAMAGEBONUS) }
+}
+
+/// fx_damage_bonus_modifier2. The kinds of damage from 1 on have no stat, `World.damage` looks for the effect.
+fn damage_bonus_by_kind(mut world: gemrb.world.World, fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId) -> Result needs {
+    std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.GuiRules
+} {
+    if fx.effect.parameter2 == 0 { return in_list(mut world, fx, target, gemrb.ie.IE_DAMAGEBONUS) }
+    if fx.effect.parameter2 <= 13 { .Applied } else { .NotApplied }
+}
+
+/// The effects on the five saving throws
+fn saving_throw(mut world: gemrb.world.World, fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId, stat: u32) -> Result needs {
+    std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.GuiRules
+} {
+    add_bonus(mut world, target, stat, fx.effect.parameter1, fx.effect.timing == PERMANENT)
+    .Permanent
+}
+
+/// fx_lore_modifier. The kind 2 identifies everything.
+fn lore(mut world: gemrb.world.World, fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId) -> Result needs {
+    std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.GuiRules
+} {
+    let (value, kind) = if fx.effect.parameter2 == 2 { (100u32, SET) } else { (fx.effect.parameter1, fx.effect.parameter2) }
+    change(mut world, target, gemrb.ie.IE_LORE, value, kind, fx.effect.timing == PERMANENT)
+    .Permanent
+}
+
+/// fx_luck_modifier
+fn luck(mut world: gemrb.world.World, mut fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId) -> Result needs {
+    std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.GuiRules
+} {
+    roll_dice(mut world, mut fx, target)
+    by_timing(mut world, fx, target, gemrb.ie.IE_LUCK)
+}
+
+/// fx_morale_modifier
+fn morale(mut world: gemrb.world.World, fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId) -> Result needs {
+    std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.GuiRules
+} {
+    let .Some(actor) = world.actor(target) else { return .NotApplied }
+    if actor.stat(gemrb.ie.IE_STATE_ID) & gemrb.ie.STATE_BERSERK != 0 { return .NotApplied }
+    let has_morale = world.shows_morale(actor)
+    if world.rules.has(gemrb.ie.GFFlags.FIXED_MORALE_OPCODE) {
+        let _ = world.change_base(target, gemrb.ie.IE_MORALE, 10)
+        return .NotApplied
+    }
+    if has_morale { in_list(mut world, fx, target, gemrb.ie.IE_MORALE) } else { .Applied }
+}
+
+/// fx_maximum_hp_modifier. The kinds 0 to 2 also change the hit points themselves, but only once, and 3 to 5 do not.
+fn most_hit_points(mut world: gemrb.world.World, mut fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId) -> Result needs {
+    std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.GuiRules
+} {
+    let .Some(actor) = world.actor(target) else { return .NotApplied }
+    let lost = gemrb.ie.STATE_DEAD | gemrb.ie.STATE_PETRIFIED | gemrb.ie.STATE_FROZEN | gemrb.ie.STATE_ACID | gemrb.ie.STATE_FLAME
+    let (most, now) = (gemrb.ie.IE_MAXHITPOINTS, gemrb.ie.IE_HITPOINTS)
+    if actor.stat(gemrb.ie.IE_STATE_ID) & lost != 0 || gemrb.world.signed_of(actor.base[now.to_u64()]) <= 0 { return .NotApplied }
+    let permanent = fx.effect.timing == PERMANENT
+    let (amount, kind) = (fx.effect.parameter1, fx.effect.parameter2)
+    let highest = number_of(world, target, most, permanent)
+    match kind {
+        0 | 3 => set_to(mut world, target, most, highest.wrapping_add(amount), permanent),
+        1 | 4 => set_to(mut world, target, most, amount, permanent),
+        // of the value with all effects, unlike other percentages. Only the kind 2 has a reaction.
+        2 => if permanent { let _ = world.change_base(target, most, percent_of(highest, amount)) } else { let _ = world.change_stat(target, most, percent_of(highest, amount), true) }
+        5 => set_to(mut world, target, most, percent_of(highest, amount), permanent),
+        _ => {}
+    }
+    if kind > 2 { return .Permanent }
+    // the kind 1 has no other rule for a permanent effect
+    if !permanent || kind == 1 {
+        if fx.effect.first_apply == 0 || fx.effect.is_variable & 1 != 0 { return .Permanent }
+        // before the change, as the hit points can kill
+        fx.effect.is_variable |= 1
+        keep(mut world, target, fx)
+    }
+    let .Some(after) = world.actor(target) else { return .Permanent }
+    let (base, safe) = (after.base[now.to_u64()], gemrb.world.to_bits(after.safe_stat(now)))
+    let value = if kind != 2 { base.wrapping_add(amount) } else { percent_of(if permanent { base } else { safe }, amount) }
+    let _ = world.change_base(target, now, value)
+    .Permanent
+}
+
+fn percent_of(value: u32, percentage: u32) -> u32 { value.wrapping_mul(percentage) / 100 }
+
+/// fx_miscast_magic_modifier: the kinds of magic in the order of the parameter, which also end it from 3 on, and set the failure from 6 on.
+fn spell_failure(mut world: gemrb.world.World, fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId) -> Result needs {
+    std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.GuiRules
+} {
+    let (amount, kind) = (fx.effect.parameter1, fx.effect.parameter2)
+    if kind > 8 { return .NotApplied }
+    let stat = [gemrb.ie.IE_SPELLFAILUREMAGE, gemrb.ie.IE_SPELLFAILUREPRIEST, gemrb.ie.IE_SPELLFAILUREINNATE][(kind % 3).to_u64()]
+    if kind / 3 == 1 { set_to(mut world, target, gemrb.ie.IE_DEADMAGIC, 1, false) }
+    if kind / 3 == 2 { set_to(mut world, target, stat, amount, false) } else { add_to(mut world, target, stat, amount, false) }
+    .Applied
+}
+
+/// fx_alchemy_modifier
+fn alchemy(mut world: gemrb.world.World, fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId) -> Result needs {
+    std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.GuiRules
+} {
+    match fx.effect.parameter2 {
+        0 => add_to(mut world, target, gemrb.ie.IE_ALCHEMY, fx.effect.parameter1, false),
+        1 => set_to(mut world, target, gemrb.ie.IE_ALCHEMY, fx.effect.parameter1, false),
+        2 => set_to(mut world, target, gemrb.ie.IE_ALCHEMY, 100, false),
+        _ => {}
+    }
+    .Applied
+}
+
+/// fx_spell_duration_modifier. The kind 2 is for songs, and whoever finds the length of a song looks for the effect.
+fn spell_duration(mut world: gemrb.world.World, fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId) -> Result needs {
+    std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.GuiRules
+} {
+    match fx.effect.parameter2 {
+        0 => set_to(mut world, target, gemrb.ie.IE_SPELLDURATIONMODMAGE, fx.effect.parameter1, false),
+        1 => set_to(mut world, target, gemrb.ie.IE_SPELLDURATIONMODPRIEST, fx.effect.parameter1, false),
+        2 => {}
+        _ => return .NotApplied
+    }
+    .Applied
+}
+
+/// fx_protection_from_projectile and fx_protection_opcode: the queue looks for the effect itself.
+fn immunity(mut world: gemrb.world.World, target: gemrb.world.ActorId, bits: u32) -> Result {
+    let _ = world.modify_actor(target) { mut a => a.modified[gemrb.ie.IE_IMMUNITY.to_u64()] |= bits }
+    .Applied
+}
+
+/// fx_protection_spelllevel. There is no level below 0 (D1042).
+fn level_immunity(mut world: gemrb.world.World, fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId) -> Result {
+    let level = gemrb.world.signed_of(fx.effect.parameter1)
+    if level < 0 || level > HIGHEST_SPELL_LEVEL { return .NotApplied }
+    let _ = world.modify_actor(target) { mut a => a.modified[gemrb.ie.IE_MINORGLOBE.to_u64()] |= 1u32 << level.to_u32() }
+    immunity(mut world, target, IMMUNE_TO_LEVELS)
+}
+
+/// The second parameter is the new value of the stat, in each refresh: fx_dontjump_modifier, fx_auracleansing_modifier, fx_see_invisible_modifier, fx_ignore_dialogpause_modifier
+fn sets(mut world: gemrb.world.World, fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId, stat: u32) -> Result needs {
+    std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.GuiRules
+} {
+    set_to(mut world, target, stat, fx.effect.parameter2, false)
+    .Applied
+}
+
+/// fx_magic_resistance_modifier
+fn magic_resistance(mut world: gemrb.world.World, mut fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId) -> Result needs {
+    std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.GuiRules
+} {
+    // the diamond soul of the monks in IWD2: the rate for each level
+    if fx.effect.first_apply != 0 && world.rules.has(gemrb.ie.GFFlags.RULES_3ED) && world.actor(target) is .Some(actor) {
+        let level = world.class_level(actor, gemrb.world.IS_MONK)
+        fx.effect.parameter1 = fx.effect.parameter1.wrapping_add(level.wrapping_mul(fx.effect.is_variable.to_u32()))
+    }
+    in_list(mut world, fx, target, gemrb.ie.IE_RESISTMAGIC)
+}
+
+/// fx_poison_resistance_modifier
+fn poison_resistance(mut world: gemrb.world.World, fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId) -> Result needs {
+    std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.GuiRules
+} {
+    // the enhanced editions only add
+    let kind = if world.rules.has(gemrb.ie.GFFlags.HAS_EE_EFFECTS) { ADD } else { fx.effect.parameter2 }
+    change(mut world, target, gemrb.ie.IE_RESISTPOISON, fx.effect.parameter1, kind, false)
+    .Applied
+}
+
+/// fx_castinglevel_modifier
+fn casting_level(mut world: gemrb.world.World, fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId) -> Result needs {
+    std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.GuiRules
+} {
+    let stat = match fx.effect.parameter2 {
+        0 => gemrb.ie.IE_CASTINGLEVELBONUSMAGE,
+        1 => gemrb.ie.IE_CASTINGLEVELBONUSCLERIC,
+        _ => return .NotApplied,
+    }
+    let amount = fx.effect.parameter1
+    set_to(mut world, target, stat, if fx.effect.resource.is_empty() { amount } else { percent_of(number_of(world, target, stat, false), amount) }, false)
+    .Applied
+}
+
+/// fx_movement_modifier
+fn movement_rate(mut world: gemrb.world.World, mut fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId) -> Result needs {
+    std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.GuiRules
+} {
+    let .Some(actor) = world.actor(target) else { return .NotApplied }
+    if actor.has_spell_state(gemrb.ie.SS_FREEACTION) || actor.has_spell_state(gemrb.ie.SS_AEGIS) { return .NotApplied }
+    if world.is_in_cutscene() { return .Applied }
+    let old = actor.stat(gemrb.ie.IE_MOVEMENTRATE)
+    if world.rules.has(gemrb.ie.GFFlags.BREAKABLE_WEAPONS) && fx.effect.parameter2 == SET {
+        // BG1 has speeds of its own
+        fx.effect.parameter1 = match fx.effect.parameter1 {
+            9 | 10 => 8,
+            11 | 30 => 15,
+            other => other,
+        }
+    }
+    if fx.effect.parameter2 == PERCENT_OF_NOW && world.rules.has(gemrb.ie.GFFlags.HAS_EE_EFFECTS) {
+        set_to(mut world, target, gemrb.ie.IE_MOVEMENTRATE, percent_of(old, fx.effect.parameter1), false)
+    } else {
+        change(mut world, target, gemrb.ie.IE_MOVEMENTRATE, fx.effect.parameter1, fx.effect.parameter2, false)
+    }
+    // with a sign (D1167)
+    if gemrb.world.signed_of(old) < gemrb.world.signed_of(number_of(world, target, gemrb.ie.IE_MOVEMENTRATE, false)) {
+        show_icon(mut world, target, gemrb.ie.PI.HASTED)
+    }
+    .Applied
+}
+
+/// What does not add up with another one of its kind
+@derive(Copy, Eq)
+enum Blessing { Aid, Bless, Chant, BadChant, HolyPower, Luck }
+
+/// fx_set_aid_state, fx_set_bless_state, fx_set_chant_state, fx_set_chantbad_state, fx_set_holy_state, fx_luck_non_cumulative
+fn blessing(mut world: gemrb.world.World, mut fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId, kind: Blessing) -> Result needs {
+    std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.GuiRules
+} {
+    if kind == .Aid && fx.effect.parameter2 == 0 {
+        fx.effect.parameter2 = gemrb.world.to_bits(world.roll(gemrb.world.signed_of(fx.effect.parameter1), 8))
+    }
+    let (state, spell_state) = match kind {
+        .Aid => (gemrb.ie.STATE_AID, gemrb.ie.SS_AID),
+        .Bless => (gemrb.ie.STATE_BLESS, gemrb.ie.SS_BLESS),
+        .Chant => (gemrb.ie.STATE_CHANT, gemrb.ie.SS_GOODCHANT),
+        .BadChant => (gemrb.ie.STATE_CHANTBAD, gemrb.ie.SS_BADCHANT),
+        .HolyPower => (gemrb.ie.STATE_HOLY, gemrb.ie.SS_HOLYMIGHT),
+        .Luck => (gemrb.ie.STATE_LUCK, gemrb.ie.SS_LUCK),
+    }
+    if has_state(world, target, state) { return .NotApplied }
+    let (amount, is_new) = (fx.effect.parameter1, fx.effect.first_apply != 0)
+    if kind == .Bless && is_new { world.end_effects(target, "Bane") }
+    set_state(mut world, target, state)
+    let _ = world.modify_actor(target) { mut a => let _ = a.set_spell_state(spell_state) }
+    match kind {
+        .Aid => {
+            let hit_points = fx.effect.parameter2
+            add_to(mut world, target, gemrb.ie.IE_MAXHITPOINTS, hit_points, false)
+            if is_new {
+                // the hit points have a reaction, and this effect may not ask for it again then
+                fx.effect.first_apply = 0
+                keep(mut world, target, fx)
+                add_to(mut world, target, gemrb.ie.IE_HITPOINTS, hit_points, true)
+            }
+            for stat in SAVING_THROWS { add_bonus(mut world, target, stat, amount, false) }
+        }
+        .Chant | .Luck => add_to(mut world, target, gemrb.ie.IE_LUCK, amount, false),
+        .BadChant => add_to(mut world, target, gemrb.ie.IE_LUCK, 0u32.wrapping_sub(amount), false),
+        .HolyPower => for stat in [gemrb.ie.IE_STR, gemrb.ie.IE_CON, gemrb.ie.IE_DEX] { add_to(mut world, target, stat, amount, false) }
+        .Bless => {}
+    }
+    if kind == .Aid || kind == .Bless {
+        world.change_to_hit(target, gemrb.world.signed_of(amount), false)
+        add_to(mut world, target, gemrb.ie.IE_DAMAGEBONUS, amount, false)
+    }
+    let has_morale = if world.actor(target) is .Some(actor) { world.shows_morale(actor) } else { false }
+    if kind == .Bless && has_morale { add_to(mut world, target, gemrb.ie.IE_MORALE, amount, false) }
+    let (icon, color) = match kind {
+        .Aid => (gemrb.ie.PI.AID, gemrb.image.Color { r: 50, g: 50, b: 50, a: 0 }),
+        .Bless => (gemrb.ie.PI.BLESS, gemrb.image.Color { r: 0xc0, g: 0x80, b: 0, a: 0 }),
+        .HolyPower => (gemrb.ie.PI.HOLY, gemrb.image.Color { r: 0x80, g: 0x80, b: 0x80, a: 0 }),
+        _ => return .Applied,
+    }
+    if !world.rules.has(gemrb.ie.GFFlags.ENHANCED_EFFECTS) { return .Applied }
+    let _ = world.modify_actor(target) { mut a =>
+        a.show_icon(icon.to_i8())
+        a.modify_animation() { mut animation => animation.change_color(0xff, .Add, 30, color, -1) }
+    }
+    .Applied
+}
+
+/// fx_luck_cumulative
+fn luck_cumulative(mut world: gemrb.world.World, fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId) -> Result needs {
+    std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.GuiRules
+} {
+    let _ = world.modify_actor(target) { mut a => let _ = a.set_spell_state(gemrb.ie.SS_LUCK) }
+    for stat in [gemrb.ie.IE_LUCK, gemrb.ie.IE_DAMAGELUCK] { add_to(mut world, target, stat, fx.effect.parameter1, false) }
+    .Applied
+}
+
+/// fx_leveldrain_modifier
+fn level_drain(mut world: gemrb.world.World, mut fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId) -> Result needs {
+    std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.GuiRules
+} {
+    if has_state(world, target, gemrb.ie.STATE_DEAD) { return .NotApplied }
+    let levels = gemrb.world.signed_of(fx.effect.parameter1)
+    let most = gemrb.world.signed_of(number_of(world, target, gemrb.ie.IE_MAXHITPOINTS, false))
+    // the highest hit points stay at 1 or more
+    let taken = std.num.min(levels.saturating_mul(4), std.num.max(most.saturating_sub(1), 0))
+    let less = 0u32.wrapping_sub(gemrb.world.to_bits(taken))
+    add_to(mut world, target, gemrb.ie.IE_LEVELDRAIN, fx.effect.parameter1, false)
+    add_to(mut world, target, gemrb.ie.IE_MAXHITPOINTS, less, false)
+    for stat in SAVING_THROWS { add_bonus(mut world, target, stat, 0u32.wrapping_sub(fx.effect.parameter1), false) }
+    // harder in all games (D1056)
+    world.change_to_hit(target, -(levels / 2), false)
+    for stat in [gemrb.ie.IE_STEALTH, gemrb.ie.IE_TRAPS, gemrb.ie.IE_PICKPOCKET, gemrb.ie.IE_HIDEINSHADOWS, gemrb.ie.IE_DETECTILLUSIONS, gemrb.ie.IE_SETTRAPS] {
+        // to 0 at the lowest, and one below 0 stays (D1066)
+        let now = gemrb.world.signed_of(number_of(world, target, stat, false))
+        let left = std.num.max(now.saturating_sub(levels.saturating_mul(20)), std.num.min(now, 0))
+        set_to(mut world, target, stat, gemrb.world.to_bits(left), false)
+    }
+    add_to(mut world, target, gemrb.ie.IE_LORE, 0u32.wrapping_sub(fx.effect.parameter1), false)
+    show_icon(mut world, target, gemrb.ie.PI.LEVELDRAIN)
+    if fx.effect.first_apply != 0 {
+        // the hit points have a reaction, and this effect may not ask for it again then
+        fx.effect.first_apply = 0
+        keep(mut world, target, fx)
+        add_to(mut world, target, gemrb.ie.IE_HITPOINTS, less, true)
+    }
+    .Applied
+}

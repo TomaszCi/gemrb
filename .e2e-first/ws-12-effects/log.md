@@ -42,3 +42,93 @@ From 14:01 to 20:09 UTC, 6 h 8 min. Rounded from the lines above. Some parts ran
 | gate | | | 25 |
 
 Wrong versions: 40 in 10 min, 6 again in 2 min, 15 in 5 min.
+
+## Stage 2
+
+2026-12-31 20:15 UTC stage 2: branch TomaszCi/ws-12-stg-2 from origin/blood-migration, mode auto. The C++ build runs, the planner starts beside it
+2026-12-31 20:32 UTC stage 2: C++ build done, the oracle runs on the untouched state. The plan is written (4 slices, R339 to R345, T748 to T774, D1020 to D1044 and D1153, unsure 30 to 51), checked by the orchestrator against C++, approved by mode auto
+2026-12-31 20:32 UTC stage 2: oracle passed on the untouched state. Vectors and tests of the new timing (slice 1, first part) start
+2026-12-31 20:57 UTC stage 2: vectors and tests of the new timing done in 25 min, two compilations: T748 fails as the effect stays ended (timing 11 instead of 4096), T749 and T735 fail on assertions. Unsure 52 and 53 are new. The correction starts
+2026-12-31 21:00 UTC stage 2: the new timing is corrected in 3 min: only the queue marks an effect that ended by its time, and only such a one takes a live timing back. 56 tests of the four affected files pass. The orchestrator compared it with C++. The guarded run starts in a clone, the test coder of the rest of slice 1 beside it
+2026-12-31 21:14 UTC stage 2: the guarded run of the new timing passed, pushed
+2026-12-31 21:48 UTC stage 2: vectors and tests of the rest of slice 1 done in 48 min (14 of them beside the guarded run), two compilations: 15 new tests fail on assertions, 1241 pass. D1021, D1022, D1029, D1031, D1034 and D1039 were seen in the run. The limit of D1021 does not hold in IWD2. The implementation starts
+2026-12-31 22:00 UTC stage 2: the rest of slice 1 implemented in 12 min, 1256 tests of world and fx pass without --guard. The orchestrator compared it with C++. D1154 and D1155 are new, their tests join slice 2. The guarded run starts in a clone, the test coder of slice 2 beside it
+2026-12-31 22:14 UTC stage 2: the guarded run of slice 1 passed, pushed
+2026-12-31 22:33 UTC stage 2: vectors and tests of slice 2 done in 32 min (14 of them beside the guarded run), three compilations: 15 tests fail on assertions. D1024, D1029 and D1034 to D1038, D1040 and D1155 were seen in the run. The implementation of slice 2 starts
+2026-12-31 22:44 UTC stage 2: slice 2 implemented in 11 min, 1273 tests of world and fx pass without --guard. The orchestrator compared it with C++. D1156 is new, its test joins slice 3. Unsure 57 to 60 are new. The guarded run starts in a clone, the test coder of slice 3 beside it
+2026-12-31 22:54 UTC stage 2: the user asked: when stage 2 is done, prepare the prompt for stage 3 and execute it right away. Still no merge, so stage 3 gets the branch TomaszCi/ws-12-stg-3 from TomaszCi/ws-12-stg-2 and not from origin/blood-migration
+2026-12-31 22:59 UTC stage 2: the guarded run of slice 2 passed, pushed
+2026-12-31 23:27 UTC stage 2: vectors and tests of slice 3 done in 42 min (15 of them beside the guarded run), four compilations: 14 tests fail on assertions. D1023, D1025 to D1029 and D1156 were seen in the run. The implementation of slice 3 starts
+2026-12-31 23:45 UTC stage 2: slice 3 implemented in 17 min, 1290 tests of world and fx pass without --guard. The orchestrator compared it with C++. D1157 is new, its test joins slice 4. Unsure 61 to 65 are new. The guarded run starts in a clone. Beside it the test coder of slice 4, and review round 1 reads slices 1 to 3
+2027-01-01 00:00 UTC stage 2: the guarded run of slice 3 passed, pushed. Review round 1 has read slices 1 to 3: 9 findings, 2 medium and 7 low, 28 wrong versions written, not run. Finding 1 becomes D1158 (a dispel that takes a magic weapon dispels twice), finding 6 stays (a permanent slowness ends a haste and then slows, as a limited one does in C++). The corrections wait until slice 4 is done
+2027-01-01 01:10 UTC stage 2: vectors and tests of slice 4 done in 83 min (15 of them beside the guarded run), three compilations: 21 tests fail on assertions, 13 new ones and 8 older ones that lose a stand-in layer. D1030, D1032, D1033 and D1043 were seen in the run. The color of a weapon's glow is packed in another order than its handler reads (Item.cpp:238), which becomes D1159 with the corrections of round 1. The implementation of slice 4 starts
+2027-01-01 01:24 UTC stage 2: slice 4 implemented in 16 min, 1305 tests of world and fx pass without --guard. The orchestrator compared it with C++. Unsure 66 to 70 are new. The guarded run starts in a clone, and beside it review round 1 reads slice 4
+2027-01-01 01:30 UTC stage 2: review round 1 has read slice 4: 5 findings, 2 medium and 3 low, 12 wrong versions. Findings 10 and 11 become D1160 (a delayed magic weapon never ends) and D1161 (a delayed removal takes more than one thing, open point 70). The corrections start with their tests, beside the guarded run
+2027-01-01 01:40 UTC stage 2: the guarded run of slice 4 passed (1787 tests), pushed. The vectors are compared with C++, then the 40 wrong versions of round 1 run
+2027-01-01 02:04 UTC stage 2: vectors_e2e.py passed (6 tests, 599 s). Wrong versions of round 1: 33 of 40 caught, a07, a12, a15, a24, a26, b09 and b11 survived. The reviewer expected all but b11. The test coder of the corrections gets them
+2027-01-01 02:20 UTC stage 2: the tests for the corrections of round 1 are done in 48 min (most of it waiting for the guarded run and the wrong versions), two compilations: 8 tests fail, each on its finding. C++ shows D1158, D1159 and D1161 in the run, D1160 would end it. a07, a12, a24, a26, b09 and b11 are caught now, a15 changes nothing that anybody sees. The implementation of the corrections starts
+2027-01-01 02:29 UTC stage 2: the corrections of round 1 are implemented in 9 min, 1316 tests of world and fx pass without --guard. The survivors run again, and review round 2 reads beside them. Then the gate
+2027-01-01 02:34 UTC stage 2: review round 2: 5 low findings, no high one, 15 wrong versions written. Two are texts and corrected, three are gaps in tests and go to the open points and task 2.2.14
+2027-01-01 03:02 UTC stage 2: the six survivors of round 1 are caught. The gate passed: C++ build, `blood/check.sh full` (1798 tests with --guard, 9 slow ones, the oracle, 8 of 8 C++ tests, host_e2e). The wrong versions of round 2 run
+2027-01-01 03:08 UTC stage 2: 14 of the 15 wrong versions of round 2 are caught. c08 survived (of two equal poisons or diseases the first one works and not the last, D1025 and D1026): a missing test, added to task 2.2.14. Stage 2 is done. Stage 3 starts right away on TomaszCi/ws-12-stg-3
+
+## Times of stage 2
+
+From 20:15 to 03:08 UTC. In minutes, rounded from the lines above. Some parts ran beside each other, so the parts add up to more.
+
+| Phase | Tests and vectors | Code | Guarded run |
+|---|---|---|---|
+| C++ build, oracle, plan | | 17 | |
+| slice 1, new timing | 25 | 3 | 14 |
+| slice 1 stats | 48, 14 of them beside the guarded run | 12 | 14 |
+| slice 2 states | 32, 14 beside | 11 | 15 |
+| slice 3 harm | 42, 15 beside | 17 | 15 |
+| slice 4 things | 83, 15 beside | 16 | 15 |
+| corrections of round 1 | 48, most of it waiting for the oracle and the wrong versions | 9 | in the gate |
+| gate | | | 28 |
+
+Wrong versions: 40 in 14 min, 6 again in 4 min, 15 in 5 min. The oracle took 10 min.
+
+## Stage 3
+
+2027-01-01 03:08 UTC stage 3: branch TomaszCi/ws-12-stg-3 from origin/TomaszCi/ws-12-stg-2 (ca61f250c), as nothing is merged yet, mode auto. The C++ build and the oracle are those of the gate of stage 2, which ran on the same code an hour ago, so neither runs again. The planner starts
+2027-01-01 03:29 UTC stage 3: the plan is written in 20 min (5 slices, R346 to R352, T775 to T802, D1045 to D1069 and D1162 to D1166, unsure 74 to 97), checked by the orchestrator against C++ for D1047, D1052, D1057, D1060, D1062, D1064, D1067, approved by mode auto. Vectors and tests of slice 1 start
+2027-01-01 04:32 UTC stage 3: vectors and tests of slice 1 are written in 62 min (3 builds of the generator). 15 tests fail on the stubs, 1317 pass. With a throwaway port all 1332 pass. New: D1167 (seen in the run), open point 98. The sentence of T799 was wrong, each of the two effects works once. The implementation starts
+2027-01-01 04:43 UTC stage 3: the code of slice 1 is written in 11 min, 1332 of 1332 tests of world and fx pass. Compared with C++ by the orchestrator. Lore may still fall below 0 in a level drain, as in C++: D1066 is about skills. The guarded run and the tests of slice 2 start
+2027-01-01 04:58 UTC stage 3: slice 1 is pushed (649b00b95). Guarded run in a fresh clone: 1814 of 1814, exit 0. The commit after the clone only corrects line numbers in AGENTS.md
+2027-01-01 05:15 UTC stage 3: vectors and tests of slice 2 are written in 31 min (1 build of the generator, 1 beside it). 13 tests fail on the stubs, 1332 pass, all 13 pass with a throwaway port. New: D1168 and D1169, both seen in the run, open points 99 and 100. Two sentences of the plan were wrong (D1057 with the flags 0, the bits of D1064) and are corrected. The implementation starts
+2027-01-01 05:34 UTC stage 3: the code of slice 2 is written in 19 min, 1345 of 1345 tests of world and fx pass. Compared with C++ by the orchestrator, who took out a doubled line in explosion.blood. A dead target with the dice of a stone skin uses one roll more than in C++, which follows from D1048. No effects.ids names Bounce:SpellDec and Protection:SpellDec, so these two are only compared by reading. The guarded run and the tests of slice 3 start
+2027-01-01 05:50 UTC stage 3: slice 2 is pushed (d13193b44). Guarded run in a fresh clone: passed=1827, exit 0
+2027-01-01 06:45 UTC stage 3: vectors and tests of slice 3 are written in 71 min (2 builds of the generator, 7 of a variant that prints all lines). 19 tests fail on the stubs, 1345 pass, all 19 pass with a throwaway port. New: D1170, seen in the run. Wrong in the plan and corrected: GetCreature does not refresh. The implementation starts
+2027-01-01 07:15 UTC stage 3: the code of slice 3 is written in 19 min, after an expired login had stopped the first try without any code. 1363 of 1364 tests of world and fx pass. T593 reached its limit of 30 s under load and passes alone: 20 s, as long as without this slice. Compared with C++ by the orchestrator. petrified and replace_creature also call end_entry, which the plan did not ask for. Not covered by a test: this, and ammunition beside another weapon in IWD2 (D1170). The guarded run and the tests of slice 4 start
+2027-01-01 07:39 UTC stage 3: slice 3 is pushed (96325dd18). Guarded run in a fresh clone: 1846 of 1846, exit 0
+2027-01-01 08:20 UTC stage 3: vectors and tests of slice 4 are written in 64 min of work beside the guarded run (3 builds of the generator, 4 of the variant with all lines). 12 tests fail on the stubs, 1364 pass, and all 1376 pass with a throwaway port. Wrong in the plan and corrected: the place of a moved target follows only in some ways (T801), and D1069 ends at a free place near the corner. No new difference. The test coder ran one syntax check outside of the lock. The implementation starts
+2027-01-01 08:44 UTC stage 3: the code of slice 4 is written in 24 min, 1376 of 1376 tests of world and fx pass. Compared with C++ by the orchestrator. Without a test, only by reading: the place of a moved target at the start of a cast and for line projectiles, and MoveToArea if its area does not load. A text of a SRC file with is_variable is silent until WS-16 (marked as shortcut). The guarded run and the tests of slice 5 start
+2027-01-01 09:01 UTC stage 3: slice 4 is pushed (4a71de092). Guarded run in a fresh clone: 1858 of 1858, exit 0. The reviewer of round 1 starts to read slices 1 to 4 beside the tests of slice 5
+2027-01-01 09:48 UTC stage 3: vectors and tests of slice 5 are written in 63 min beside the guarded run (2 builds of the generator). 10 tests fail on the stubs, all pass with a throwaway port. No new difference. T800 and T802 finish what the second review of stage 1 left (2.1.14). Part A of review round 1 (slices 1 to 4) is written beside it in 11 min: 1 medium and 11 low findings, 32 wrong versions. These run now, beside the implementation of slice 5
+2027-01-01 10:13 UTC stage 3: the code of slice 5 is written in 25 min, 1391 of 1391 tests of world and fx pass. Compared with C++ by the orchestrator. Wrong versions of part A (slices 1 to 4): 26 of 32 caught, d09 to d13 and d31 survived. All but d13 show a missing test, d13 changes next to nothing. The guarded run, all vectors and part B of the review start
+2027-01-01 10:40 UTC stage 3: slice 5 guarded 1873 of 1873, exit 0, pushed (625ed8b38). vectors_e2e.py on 625ed8b38: 6 of 6 in 611 s, exit 0. Review 1 part B: 0 high, 1 medium (13, the books of IWD2), 3 low. All 16 findings decided, tests of the corrections are being written
+2027-01-01 10:45 UTC stage 3: wrong versions of part B: 6 of 8 caught, e05 and e07 survived, both expected. Review 1 is complete: 0 high, 2 medium, 14 low
+2027-01-01 11:06 UTC stage 3: tests for the corrections of review 1 written in 44 min (most of it waiting for the lock): 1396 of 1400 pass, the 4 failures are the planned ones (T787 twice, T798, T802). T803 catches each of the three lost lines of D1171. The code starts
+2027-01-01 11:24 UTC stage 3: the code of the corrections is written in 17 min, 1400 of 1400 tests of world and fx pass. Compared with C++ by the orchestrator. The bonus slots of IWD2 still count once (D959), which the plan for finding 13 had forgotten and T671 caught. The gate and review round 2 start
+2027-01-01 11:35 UTC stage 3: the six survivors of round 1 are caught (e07 rewritten as e07b, as its line is gone). Review round 2: 0 high, 0 medium, 6 low. Wrong versions: 11 of 15 caught, f06, f13, f14 and f15 survived, all missing tests, task 2.3.16. The first gate stopped after 14 s: blood lint has one warning, a copy in a loop of a test of slice 2. Lint runs only in the gate. Corrected, and the gate runs again
+2027-01-01 12:06 UTC stage 3: the gate passed on ee2364217 in 35 min: blood check, lint, 1882 tests with --guard, 9 slow ones with and without it, the oracle (6 of 6), 8 of 8 C++ tests, host_e2e. The C++ engine is unchanged and no committed vector line changed. The user has asked for the merge of stage 3, which contains stage 2, into blood-migration
+
+## Times of stage 3
+
+From 03:08 to 12:06 UTC, 8 h 58 min. Stage 2 took 6 h 53 min and stage 1 6 h 8 min. In minutes, rounded from the lines above. Some parts ran beside each other, so the parts add up to more.
+
+| Phase | Tests and vectors | Code | Guarded run |
+|---|---|---|---|
+| plan | | 20 | |
+| slice 1 numbers | 62 | 11 | 15 |
+| slice 2 protections | 31 | 19 | 16 |
+| slice 3 bodies | 71 | 19 | 24 |
+| slice 4 places | 64, partly beside the guarded run | 24 | 17 |
+| slice 5 spells | 63, partly beside | 25 | 16 |
+| corrections of round 1 | 44, most of it waiting for the lock | 17 | in the gate |
+| gate | | | 35, and a first one that lint stopped |
+| sum | 335 (stage 2: 278) | 115 (68) | 88 without the gate (73) |
+
+Wrong versions: 40 in round 1, 32 caught at once and 6 more after the corrections. 15 in round 2, 11 caught. The oracle took 10 min alone and 12 in the gate.
+What cost time: `blood lint` runs only in the gate, so a warning of slice 2 was found at the end. It takes seconds, so run it with `blood check` at the end of each slice.

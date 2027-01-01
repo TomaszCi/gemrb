@@ -6395,6 +6395,7 @@ static void KnownStageEleven(VectorFile& file)
 #include "WorldVectorsProjectiles.h"
 #include "WorldVectorsTick.h"
 #include "WorldVectorsEffects.h"
+#include "WorldVectorsOpcodes.h"
 
 static void WorldVectors()
 {

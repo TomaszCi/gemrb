@@ -1,0 +1,268 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+/// Handlers of effects that give their target another body, or take it out of the party, the area or the game.
+namespace gemrb.fx
+
+/// The buttons of somebody with another body that do nothing: ACT_CAST and ACT_QSPELL1 to 3.
+const SPELL_BUTTONS: u32 = 1 << 2 | 1 << 3 | 1 << 4 | 1 << 5
+
+/// Bits of IE_CASTING: no spells of mages and clerics.
+const NO_SPELLS: u32 = 6
+
+// what a prison does to a familiar, in `is_variable`
+const FAMILIAR_LEAVES: u16 = 1
+const FAMILIAR_DIES: u16 = 2
+const FAMILIAR_STAYS: u16 = 3
+
+// how a creature goes that another one replaces
+const SILENTLY: u32 = 0
+const IN_PIECES: u32 = 1
+const AS_USUAL: u32 = 2
+
+priv fn is_creature(name: gemrb.strings.ResRef) -> bool needs { gemrb.res.Resources } {
+    gemrb.res.Resources.has(gemrb.world.name_of(name), gemrb.res.ResType.Cre.format(), false)
+}
+
+/// fx_polymorph: without a second parameter all stats of `Rules.polymorph_stats`, else only the animation.
+fn polymorph(mut world: gemrb.world.World, fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId) -> Result needs {
+    std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.GuiRules, gemrb.world.Creatures
+} {
+    let (name, opcode, kind) = (fx.effect.resource, fx.effect.opcode, fx.effect.parameter2)
+    if !is_creature(name) {
+        let _ = world.modify_actor(target) { mut a => a.effects.remove_parameter2(opcode, kind) }
+        let _ = world.take_item(target, world.rules.first_slot(gemrb.world.MAGIC_SLOT).to_u64(), 0)
+        return .NotApplied
+    }
+    if fx.effect.first_apply != 0 {
+        // only the others, as this one is in the list already after a delay (D1060)
+        let _ = world.modify_actor(target) { mut a =>
+            for one in mut a.effects.effects { if one.id != fx.id && gemrb.world.matches(one.effect, opcode) { one.effect.timing = gemrb.world.JUST_EXPIRED } }
+        }
+    }
+    let .Some(values) = world.polymorph_stats(target, name) else { return .NotApplied }
+    let stats = world.rules.polymorph_stats.clone()
+    let start: u64 = 0
+    if kind == 0 {
+        set_to(mut world, target, gemrb.ie.IE_POLYMORPHED, 1, false)
+        add_bits(mut world, target, gemrb.ie.IE_CASTING, NO_SPELLS)
+        add_bits(mut world, target, gemrb.ie.IE_DISABLEDBUTTON, SPELL_BUTTONS)
+    } else {
+        // the last row is the animation in all games (D1054)
+        start = stats.len().saturating_sub(1)
+    }
+    for i in start..stats.len() { let _ = world.change_stat(target, stats[i], values[i], true) }
+    .Applied
+}
+
+/// The stat that a word asks for, in the low half of the second parameter. One that does not exist is 0.
+priv fn word_stat(world: gemrb.world.World, fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId) -> u32 {
+    if world.actor(target) is .Some(actor) { actor.modified.get_cloned((fx.effect.parameter2 & 0xffff).to_u64()) ?? 0 } else { 0 }
+}
+
+/// A number, or another one in the place of 0.
+priv fn or_else(number: u32, other: u32) -> u32 { if number != 0 { number } else { other } }
+
+/// A word becomes the effect with this name, for so many rounds. False if the game does not have it.
+priv fn becomes_for(world: gemrb.world.World, mut fx: gemrb.world.LiveEffect, name: str, rounds: u32) -> bool {
+    let .Some(opcode) = world.rules.opcode(name) else { return false }
+    fx.effect.opcode = opcode
+    fx.effect.duration = world.game.time.saturating_add(rounds.saturating_mul(world.rules.time.round_size))
+    fx.effect.timing = gemrb.world.UNTIL_TIME
+    true
+}
+
+/// fx_power_word_kill
+fn power_word_kill(mut world: gemrb.world.World, fx: gemrb.world.LiveEffect, owner: Option<gemrb.world.ScriptableRef>, target: gemrb.world.ActorId) -> Result needs {
+    std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.GuiRules
+} {
+    if loses_eye(mut world, target, "EyeOfTheSpirit", gemrb.ie.EYE_SPIRIT, gemrb.ie.EXTSTATE_EYE_SPIRIT) { return .Aborted }
+    if word_stat(world, fx, target) < or_else(fx.effect.parameter1, 60) { world.die(target, owner) }
+    .NotApplied
+}
+
+/// fx_power_word_stun: becomes the opcode State:Stun. One to three dice for the rounds, by how much of the limit is left.
+fn power_word_stun(mut world: gemrb.world.World, mut fx: gemrb.world.LiveEffect, owner: Option<gemrb.world.ScriptableRef>, target: gemrb.world.ActorId) -> Result needs {
+    std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.GuiRules
+} {
+    let (stat, limit) = (word_stat(world, fx, target), or_else(fx.effect.parameter1, 90))
+    if stat > limit { return .NotApplied }
+    let dice = (stat.to_u64() * 3 + limit.to_u64() - 1) / limit.to_u64()
+    let rounds = world.roll(dice.to_i32(), or_else(fx.effect.parameter2 >> 16, 4).to_i32())
+    if !becomes_for(world, mut fx, "State:Stun", rounds.to_u32()) { return .NotApplied }
+    // the number of the stat is no kind of stun (D1162)
+    fx.effect.parameter2 = 0
+    stun(mut world, mut fx, owner, target)
+}
+
+/// fx_power_word_sleep: becomes the opcode State:Helpless.
+fn power_word_sleep(mut world: gemrb.world.World, mut fx: gemrb.world.LiveEffect, owner: Option<gemrb.world.ScriptableRef>, target: gemrb.world.ActorId) -> Result needs {
+    std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.Scripts, gemrb.world.GuiRules, gemrb.world.Creatures
+} {
+    if word_stat(world, fx, target) > or_else(fx.effect.parameter1, 20) { return .NotApplied }
+    if !becomes_for(world, mut fx, "State:Helpless", or_else(fx.effect.parameter2 >> 16, 5)) { return .NotApplied }
+    if !world.rules.has(gemrb.ie.GFFlags.HAS_EE_EFFECTS) { fx.effect.parameter2 = 0 }
+    sleep(mut world, fx, owner, target)
+}
+
+/// fx_set_petrified_state
+fn petrified(mut world: gemrb.world.World, fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId) -> Result needs {
+    std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.GuiRules, gemrb.world.Creatures
+} {
+    if loses_eye(mut world, target, "EyeOfStone", gemrb.ie.EYE_STONE, gemrb.ie.EXTSTATE_EYE_STONE) { return .Aborted }
+    // somebody who leaves the party can lose worn things, which refreshes him
+    end_entry(mut world, target, fx)
+    world.change_base_bits(target, gemrb.ie.IE_STATE_ID, gemrb.ie.STATE_PETRIFIED, true)
+    leave_party(mut world, target)
+    world.tell_neighbours(target)
+    // the game ends if all of the party are like this
+    let mode = world.game.protagonist
+    world.game.protagonist = .Team
+    world.party_ended()
+    world.game.protagonist = mode
+    .NotApplied
+}
+
+/// LeaveParty, if the target is a member. The things of the story stay with the others.
+priv fn leave_party(mut world: gemrb.world.World, target: gemrb.world.ActorId) -> Option<u64> needs {
+    std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.GuiRules
+} {
+    let is_member = if world.actor(target) is .Some(actor) { actor.party_slot != 0 } else { false }
+    if is_member { world.leave_party(target, true) } else { .None }
+}
+
+/// fx_imprisonment
+fn imprisoned(mut world: gemrb.world.World, mut fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId) -> Result needs {
+    std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.GuiRules
+} {
+    if number_of(world, target, gemrb.ie.IE_EA, true) == gemrb.ie.EA_FAMILIAR {
+        let kind = fx.effect.is_variable
+        if kind != FAMILIAR_DIES && kind != FAMILIAR_STAYS {
+            if kind != FAMILIAR_LEAVES {
+                world.game.familiar_blocked = false
+                world.game.familiar_owner = 0
+            }
+            // one without an area stays as it is (D1068)
+            world.move_actor(target, .None) ?? ()
+            return .NotApplied
+        }
+        if kind == FAMILIAR_DIES { world.change_base_bits(target, gemrb.ie.IE_STATE_ID, gemrb.ie.STATE_DEAD, true) }
+        let _ = world.change_base(target, gemrb.ie.IE_EA, gemrb.ie.EA_NEUTRAL)
+        let _ = world.modify_actor(target) { mut a => a.leave_game() }
+        if kind == FAMILIAR_DIES { return .NotApplied }
+    }
+    set_to(mut world, target, gemrb.ie.IE_AVATARREMOVAL, 1, false)
+    show_icon(mut world, target, gemrb.ie.PI.PRISON)
+    if fx.effect.first_apply != 0 {
+        // the others hear of it once (D1063), also if he is refreshed when he leaves the party
+        fx.effect.first_apply = 0
+        keep(mut world, target, fx)
+        world.tell_neighbours(target)
+    }
+    world.stop(.Actor(target))
+    leave_party(mut world, target)
+    .Applied
+}
+
+/// fx_freedom
+fn freed(mut world: gemrb.world.World, target: gemrb.world.ActorId) -> Result {
+    world.end_effects(target, "State:Imprisonment")
+    world.end_effects(target, "Maze")
+    .NotApplied
+}
+
+/// fx_maze: for some rounds by the intelligence, or with a second parameter until the fight is over.
+fn in_maze(mut world: gemrb.world.World, mut fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId) -> Result needs {
+    std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.GuiRules
+} {
+    let is_new = fx.effect.first_apply != 0
+    if fx.effect.parameter2 != 0 {
+        if !is_new && world.game.combat_counter == 0 { return .NotApplied }
+    } else if is_new && world.actor(target) is .Some(actor) {
+        let (dice, sides) = world.rules.maze_dice(actor.safe_stat(gemrb.ie.IE_INT))
+        let rounds = world.lucky_roll(target, dice, sides, 0, gemrb.world.LR_NEGATIVE)
+        fx.effect.duration = world.game.time.saturating_add(std.num.max(rounds, 0).to_u32().saturating_mul(world.rules.time.round_size))
+        fx.effect.timing = LIMITED
+    }
+    if world.is_in_cutscene() { return .Applied }
+    set_to(mut world, target, gemrb.ie.IE_AVATARREMOVAL, 1, false)
+    show_icon(mut world, target, gemrb.ie.PI.MAZE)
+    world.stop(.Actor(target))
+    .Applied
+}
+
+/// fx_force_visible
+fn force_visible(mut world: gemrb.world.World, target: gemrb.world.ActorId) -> Result needs {
+    std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.GuiRules
+} {
+    let bits = if world.rules.has(gemrb.ie.GFFlags.PST_STATE_FLAGS) { gemrb.ie.STATE_PST_INVIS } else { gemrb.ie.STATE_INVISIBLE }
+    world.change_base_bits(target, gemrb.ie.IE_STATE_ID, bits, false)
+    let is_iwd2 = world.rules.has(gemrb.ie.GFFlags.RULES_3ED)
+    if world.rules.opcode("State:Invisible") is .Some(opcode) {
+        let _ = world.modify_actor(target) { mut a =>
+            a.effects.remove_parameter2(opcode, 0)
+            if is_iwd2 { a.effects.remove_parameter2(opcode, 2) }
+        }
+    }
+    let .Some(actor) = world.actor(target) else { return .NotApplied }
+    if actor.safe_stat(gemrb.ie.IE_PUPPETTYPE) != 1 { return .NotApplied }
+    // an image that hides its source becomes a plain one, here and in the effect of the image
+    let image = gemrb.world.ActorId { id: gemrb.world.to_bits(actor.safe_stat(gemrb.ie.IE_PUPPETID)) }
+    let _ = world.modify_actor(target) { mut a => a.modified[gemrb.ie.IE_PUPPETTYPE.to_u64()] = 0 }
+    if world.rules.opcode("PuppetMarker") is .Some(opcode) {
+        let _ = world.modify_actor(image) { mut a => if a.effects.find_opcode(opcode) is .Some(i) { a.effects.effects[i].effect.parameter2 = 0 } }
+    }
+    .NotApplied
+}
+
+/// fx_replace_creature
+fn replace_creature(mut world: gemrb.world.World, fx: gemrb.world.LiveEffect, owner: Option<gemrb.world.ScriptableRef>, target: gemrb.world.ActorId) -> Result needs {
+    std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.GuiRules, gemrb.world.Creatures
+} {
+    if !is_creature(fx.effect.resource) { return .NotApplied }
+    // his death and leaving the party can refresh him
+    end_entry(mut world, target, fx)
+    match fx.effect.parameter2 {
+        SILENTLY => {
+            // he is dying, and nobody will count him later (CheckOnDeath)
+            let is_dying = number_of(world, target, gemrb.ie.IE_STATE_ID, true) & gemrb.ie.STATE_DEAD == 0
+            if world.actor(target) is .Some(actor) && is_dying && actor.core.flags & gemrb.world.IF_REALLYDIED != 0 && !actor.core.name.is_empty() {
+                let (name, variable) = (actor.core.name, actor.kill_var)
+                world.game.core.locals.insert(variable, 1)
+                world.count_dead(false, world.rules.death_prefix(), name, "")
+            }
+            world.destroy_actor(target)
+        }
+        IN_PIECES => {
+            let _ = world.modify_actor(target) { mut a => a.last_damage_type |= gemrb.world.signed_of(gemrb.ie.DAMAGE_CHUNKING) }
+            let _ = world.adjust_base(target, gemrb.ie.IE_HITPOINTS, gemrb.world.to_bits(-100), .Set)
+            world.die(target, owner)
+            // the body of a member would stay
+            if leave_party(mut world, target) is .Some(place) {
+                let _ = world.game.npcs.try_remove(place)
+                let _ = world.modify_actor(target) { mut a => a.leave_game() }
+            }
+            let _ = world.change_base(target, gemrb.ie.IE_MC_FLAGS, number_of(world, target, gemrb.ie.IE_MC_FLAGS, true) & ~gemrb.ie.MC_KEEP_CORPSE)
+        }
+        AS_USUAL => world.die(target, owner),
+        _ => {}
+    }
+    let _ = world.summon(fx.effect.resource, fx.effect.resource2, owner, .None, fx.effect.position, gemrb.world.OWN_SIDE, -1, .None, false)
+    .NotApplied
+}
+
+/// fx_remove_creature: the target, or with a resource the first one in the area whose script name begins with it.
+fn remove_creature(mut world: gemrb.world.World, fx: gemrb.world.LiveEffect, target: Option<gemrb.world.ActorId>) -> Result {
+    let gone = target
+    if !fx.effect.resource.is_empty() {
+        gone = .None
+        let start = gemrb.world.name_of(fx.effect.resource)
+        let home = if target is .Some(id) { world.area_of(id) } else { world.game.current }
+        if home is .Some(id) && world.area(id) is .Some(area) && start != "" {
+            gone = area.actors.find { one => if world.actor(one) is .Some(actor) { gemrb.world.has_prefix(actor.core.name.to_str() ?? "", start) } else { false } }
+        }
+    }
+    if gone is .Some(id) { world.destroy_actor(id) }
+    .NotApplied
+}

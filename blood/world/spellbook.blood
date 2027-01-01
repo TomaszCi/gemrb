@@ -185,6 +185,17 @@ pub fn Spellbook.add_slots(mut book: Spellbook, rules: BookRules, kind: u64, lev
     book.books[kind][level].page.slots_with_bonus = slots.wrapping_add(if count == 0 { slots } else { (to_bits(count) & 0xffff).to_u16() })
 }
 
+/// What an effect for bonus slots does to a level: the number that it adds, and 0 doubles the slots.
+pub fn slots_change(e: gemrb.formats.Effect, level: u64) -> Option<i32> {
+    let (is_for_level, count) = match e.parameter2 {
+        0 => (level < e.parameter1.to_u64(), 0i32),
+        // the opcode counts the level from 1 (D902) and does nothing else (D1032, D1033)
+        0x200 => (level + 1 == e.parameter1.to_u64(), 0i32),
+        _ => (is_in(e.parameter2, level), signed_of(e.parameter1)),
+    }
+    if is_for_level { .Some(count) } else { .None }
+}
+
 /// The bonus for a level. Without one for the first level there is none at all.
 priv fn bonus_at(bonuses: [i32], level: u64) -> i32 { if level >= bonuses.len() || bonuses[0] == 0 { 0 } else { bonuses[level] } }
 
@@ -535,39 +546,38 @@ pub fn World.remove_equipping_effects(mut world: World, id: ActorId, slot: Optio
     let removed = false
     let _ = world.modify_actor(id) { mut a =>
         for (kind, opcode) in opcodes {
-            let ended = [e.effect.clone() for e in a.effects.effects if is_equipped_in(e.effect, slot) && opcode == .Some(e.effect.opcode)]
+            let listed = [
+                (e.effect.clone(), is_equipped_in(e.effect, slot)) for e in a.effects.effects if opcode == .Some(e.effect.opcode) && matches(e.effect, e.effect.opcode)
+            ]
             let bonuses: Vec<i32> = []
             for (book, values) in by_ability { if book == kind.to_u64() { bonuses = values.clone() } }
-            a.spellbook.take_bonus(kind.to_u64(), ended, bonuses)
+            a.spellbook.take_bonus(kind.to_u64(), listed, bonuses)
         }
         removed = a.effects.remove_equipping(slot)
     }
     removed
 }
 
-/// RemoveBonusMemorizations for all effects that end together: undoes them from the last to the first. `by_ability` came after all effects, so it is left out
-/// of that. A level keeps as many spells as it has slots then, and never fewer than fit into its own slots (D907). In a book that chooses freely it keeps as
+/// RemoveBonusMemorizations for all effects that end together. `listed` are the effects of the book in the order of the list, and whether they end. They are
+/// undone from the last one to the first one that ends, and those that stay are applied again. `by_ability` came after all effects, so it is left out of that.
+/// A level keeps as many spells as it has slots then, and never fewer than fit into its own slots (D907). In a book that chooses freely it keeps as
 /// many copies of each spell.
-priv fn Spellbook.take_bonus(mut book: Spellbook, kind: u64, ended: [gemrb.formats.Effect], by_ability: [i32]) {
+priv fn Spellbook.take_bonus(mut book: Spellbook, kind: u64, listed: [(gemrb.formats.Effect, bool)], by_ability: [i32]) {
+    let .Some(first) = listed.find_index { one => one.1 } else { return }
     for level in 0..book.level_count(kind) {
         let (slots, with_bonus) = (book.slots(kind, level, false).to_i64(), book.slots(kind, level, true).to_i64())
         // an item takes back only what it gave
         if with_bonus <= slots { continue }
         let bonus = bonus_at(by_ability, level).to_i64()
         let left = with_bonus - bonus
-        let i = ended.len()
-        while i > 0 {
+        let i = listed.len()
+        while i > first {
             i -= 1
-            let first = ended[i].parameter1.to_u64()
-            let (is_for_level, doubles) = match ended[i].parameter2 {
-                0 => (level < first, true),
-                // the opcode counts the level from 1 (D902)
-                0x200 => (level + 1 == first, true),
-                _ => (is_in(ended[i].parameter2, level), first == 0),
-            }
-            if !is_for_level { continue }
-            // shortcut: the half is too small if a later effect of another item stays, until the slots are counted again without the effects that end
-            left = if doubles { left >> 1 } else { left - signed_of(ended[i].parameter1).to_i64() }
+            if slots_change(listed[i].0, level) is .Some(change) { left = if change == 0 { left >> 1 } else { left - change.to_i64() } }
+        }
+        for j in first..listed.len() {
+            if listed[j].1 { continue }
+            if slots_change(listed[j].0, level) is .Some(change) { left = if change == 0 { left * 2 } else { left + change.to_i64() } }
         }
         if left + bonus >= with_bonus { continue }
         let kept = std.num.max(slots, left + bonus).to_u64()

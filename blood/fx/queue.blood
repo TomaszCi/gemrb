@@ -88,8 +88,8 @@ priv fn has_to_wait(actor: gemrb.world.Actor, fx: gemrb.world.LiveEffect) -> boo
     false
 }
 
-/// The text of efftext.2da, unless the target has a protection from it (D1008).
-priv fn tell_text(mut world: gemrb.world.World, target: gemrb.world.ActorId, text: u32) {
+/// A text about the target, such as that of efftext.2da, unless the target has a protection from it (D1008).
+fn tell_text(mut world: gemrb.world.World, target: gemrb.world.ActorId, text: u32) {
     if text == gemrb.world.NO_TEXT { return }
     if world.rules.opcode("Protection:String") is .Some(opcode) && world.actor(target) is .Some(actor) {
         // not find_parameters, for which 0 is any text
@@ -146,9 +146,12 @@ pub fn apply_effect(
         if fx.effect.first_apply != 0 { tell_text(mut world, id, rules.text) }
     }
 
+    // the timing was another one at the start, so only its time can have ended it. Not before the returns above, as the mark is only for the handler.
+    fx.is_over = fx.effect.timing == gemrb.world.JUST_EXPIRED
     // a refresh inside of the handler finds the new timing. An effect that is in no list has no number, so nothing happens to it.
     if reached is .Some(id) { let _ = world.modify_actor(id) { mut a => a.effects.put_back(fx) } }
     let result = dispatch(mut world, rules.opcode, mut fx, owner, reached)
+    fx.is_over = false
     fx.effect.first_apply = 0
     match result {
         .Applied => {}
@@ -174,7 +177,7 @@ pub fn apply_all(mut world: gemrb.world.World, id: gemrb.world.ActorId) needs {
         let .Some(entry) = actor.effects.effects.get_view(next) else { return }
         let fx = entry.to_owned()
         // no first application, as the resistances and the duration are done (D1009)
-        if world.rules.effect(fx.effect.opcode).flags & REINIT != 0 { fx.effect.first_apply = 1 }
+        if world.rules.effect(fx.effect.opcode).flags & REINIT != 0 && fx.effect.timing != gemrb.world.JUST_EXPIRED { fx.effect.first_apply = 1 }
         let _ = apply_effect(mut world, mut fx, .Some(.Actor(id)), .Some(id), false)
         let _ = world.modify_actor(id) { mut a => a.effects.put_back(fx) }
         let .Some(after) = world.actor(id) else { return }
@@ -258,8 +261,9 @@ pub fn add_effect(
     for i in 0..ids.len() {
         let id = ids[ids.len() - 1 - i]
         let .Some(actor) = world.actor(id) else { continue }
-        // an earlier one can have moved him
-        let is_here = if kind == PARTY { world.game.party.contains(id) } else { actor.core.area == area }
+        // an earlier one can have moved him, or taken him into the party
+        let is_unkept = kind == ALL_BUT_PARTY || kind == OWN_SIDE || kind == OTHER_SIDE
+        let is_here = if kind == PARTY { world.game.party.contains(id) } else { actor.core.area == area && !(is_unkept && actor.is_kept()) }
         if !is_here { continue }
         let is_meant = match kind {
             ALL_BUT_SELF => own != .Some(id),
@@ -282,19 +286,22 @@ priv fn is_none_or_member(world: gemrb.world.World, id: Option<gemrb.world.Actor
     if id is .Some(one) && world.actor(one) is .Some(actor) { actor.party_slot != 0 } else { true }
 }
 
-/// AddAllEffects: the effects of one block share a random number.
+/// AddAllEffects: the effects of one block share a random number. `follows`: an effect that moves the target also moves the place of those behind it.
 pub fn add_all(
     mut world: gemrb.world.World, effects: gemrb.world.EffectList, owner: Option<gemrb.world.ScriptableRef>, target: Option<gemrb.world.ActorId>, at: gemrb.geom.Point,
+    follows: bool = false,
 ) -> Result needs {
     std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.Scripts, gemrb.world.GuiRules, gemrb.world.Creatures
 } {
     let random = world.roll(1, 100) - 1
     if target is .Some(id) { world.roll_saves(id) }
     let all = Result.NotApplied
+    let place = at
     for one in effects.effects {
+        if follows && target is .Some(id) && world.actor(id) is .Some(actor) { place = actor.core.position }
         let fx = one.clone()
         fx.random_value = gemrb.world.to_bits(random)
-        match add_effect(mut world, fx, owner, target, at) {
+        match add_effect(mut world, fx, owner, target, place) {
             .Aborted => return .NotApplied
             .NotApplied => {}
             _ => all = .Applied
@@ -321,6 +328,6 @@ pub fn affect_in_range(
         let place = actor.core.position
         if !gemrb.world.is_within_feet(place, at, gemrb.world.signed_of(range)) || !world.matches_ids(id, ids, value) { continue }
         if !map.terrain.can_see_tile(place.to_tile(), at.to_tile()) { continue }
-        let _ = add_all(mut world, effects, owner, .Some(id), place)
+        let _ = add_all(mut world, effects, owner, .Some(id), place, true)
     }
 }

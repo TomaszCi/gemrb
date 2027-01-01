@@ -2,34 +2,14 @@
 //
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-/// Handlers of effects that only change a stat, or that others ask for.
+/// Handlers of effects that others ask for, or that cast a spell.
 namespace gemrb.fx
-
-/// The second parameter of an effect on a stat: MOD_* of C++.
-const CHANGES: [gemrb.world.StatChange; 11] = [
-    gemrb.world.StatChange.Add, gemrb.world.StatChange.Set, gemrb.world.StatChange.Percent, gemrb.world.StatChange.Multiply, gemrb.world.StatChange.Divide,
-    gemrb.world.StatChange.Modulo, gemrb.world.StatChange.And, gemrb.world.StatChange.Or, gemrb.world.StatChange.BitAnd, gemrb.world.StatChange.BitOr,
-    gemrb.world.StatChange.Not,
-]
 
 /// fx_generic_effect: whoever wants to know looks for the effect in the list.
 fn generic() -> Result { .Applied }
 
-/// fx_fatigue_modifier
-fn fatigue(mut world: gemrb.world.World, mut fx: gemrb.world.LiveEffect, _owner: Option<gemrb.world.ScriptableRef>, target: gemrb.world.ActorId) -> Result needs {
-    std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.GuiRules
-} {
-    // an unknown change is none
-    if fx.effect.parameter2 >= 11 { return .Permanent }
-    let change = CHANGES[fx.effect.parameter2.to_u64()]
-    let _ = if fx.effect.timing == PERMANENT { world.adjust_base(target, gemrb.ie.IE_FATIGUE, fx.effect.parameter1, change) } else {
-        world.adjust_stat(target, gemrb.ie.IE_FATIGUE, fx.effect.parameter1, change)
-    }
-    .Permanent
-}
-
 /// fx_apply_effect_item: casts a spell on somebody who carries the thing. An effect without a name of a thing takes any.
-fn apply_effect_item(mut world: gemrb.world.World, mut fx: gemrb.world.LiveEffect, owner: Option<gemrb.world.ScriptableRef>, target: gemrb.world.ActorId) -> Result needs {
+fn apply_effect_item(mut world: gemrb.world.World, fx: gemrb.world.LiveEffect, owner: Option<gemrb.world.ScriptableRef>, target: gemrb.world.ActorId) -> Result needs {
     gemrb.world.Effects
 } {
     let .Some(actor) = world.actor(target) else { return .Applied }
@@ -37,8 +17,68 @@ fn apply_effect_item(mut world: gemrb.world.World, mut fx: gemrb.world.LiveEffec
     let has_thing = if name.is_empty() { actor.inventory.slots.any { slot => slot.is_some() } } else { actor.inventory.find_item(name).is_some() }
     if !has_thing { return .Applied }
     // the spell can refresh the target, which reaches this effect again (D1150)
-    fx.effect.timing = gemrb.world.JUST_EXPIRED
-    let _ = world.modify_actor(target) { mut a => a.effects.put_back(fx) }
+    end_entry(mut world, target, fx)
     gemrb.world.Effects.apply_spell(mut world, fx.effect.resource2, target, owner, gemrb.world.signed_of(fx.effect.parameter1))
     .NotApplied
+}
+
+/// fx_apply_effect_item_type: casts a spell on somebody who wears a thing of this type.
+fn apply_effect_item_type(mut world: gemrb.world.World, fx: gemrb.world.LiveEffect, owner: Option<gemrb.world.ScriptableRef>, target: gemrb.world.ActorId) -> Result needs {
+    gemrb.res.Resources, gemrb.world.Effects
+} {
+    if !world.uses_item_type(target, fx.effect.parameter2) { return .Applied }
+    // as above (D1061)
+    end_entry(mut world, target, fx)
+    gemrb.world.Effects.apply_spell(mut world, fx.effect.resource, target, owner, gemrb.world.signed_of(fx.effect.parameter1))
+    .NotApplied
+}
+
+/// The opcodes of the enhanced editions that go on with the numbers of their last application.
+const KEEPS_NUMBERS: [u32; 30] = [
+    3, 36, 127, 213, 323, 5, 37, 129, 218, 325, 15, 39, 135, 233, 330, 33, 44, 145, 236, 331, 34, 53, 210, 241, 335, 35, 71, 211, 246, 342,
+]
+
+/// fx_apply_effect: applies the effect of a file in the place of this one, in each refresh anew. Its chance and its resistances count only once.
+fn apply_file_effect(
+    mut world: gemrb.world.World, mut fx: gemrb.world.LiveEffect, owner: Option<gemrb.world.ScriptableRef>, target: Option<gemrb.world.ActorId>,
+) -> Result needs {
+    std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.Scripts, gemrb.world.GuiRules, gemrb.world.Creatures
+} {
+    if target is .Some(id) && !world.matches_ids(id, fx.effect.parameter2, fx.effect.parameter1) { return .NotApplied }
+    let (is_ee, is_bg2) = (world.rules.has(gemrb.ie.GFFlags.HAS_EE_EFFECTS), world.rules.has(gemrb.ie.GFFlags.FIXED_MORALE_OPCODE))
+    let bypass = if is_ee { fx.effect.parameter5 != 0 } else { !is_bg2 || fx.effect.parameter3 != 0 }
+    let .Some(inner) = world.effect_from_file(fx.effect.resource, -1, fx.effect.position) else { return .NotApplied }
+    inner.random_value = gemrb.world.to_bits(world.roll(1, 100) - 1)
+    inner.caster = fx.caster
+    inner.effect.target = gemrb.world.PRESET_TARGET
+    inner.effect.timing = fx.effect.timing
+    inner.effect.duration = fx.effect.duration
+    inner.effect.source = fx.effect.source
+    inner.effect.parameter6 = fx.effect.parameter6
+    let first = fx.effect.first_apply != 0
+    if !first && is_ee && KEEPS_NUMBERS.any({ opcode => opcode == inner.effect.opcode }) {
+        inner.effect.parameter3 = fx.effect.parameter3
+        inner.effect.parameter4 = fx.effect.parameter4
+        inner.effect.is_variable = fx.effect.is_variable
+    }
+
+    let who: Option<gemrb.world.ScriptableRef> = if target is .Some(id) { .Some(.Actor(id)) } else { owner }
+    if target is .Some(id) {
+        if first && (fx.effect.is_variable != 0 || fx.effect.timing == gemrb.world.PERMANENT_AFTER_BONUSES) {
+            // others look for the inner effect in the list
+            let _ = world.modify_actor(id) { mut a => a.effects.add(inner.clone()) }
+            return .NotApplied
+        }
+        // the inner effect can refresh the target (D1062)
+        end_entry(mut world, id, fx, true)
+    }
+    let result = apply_effect(mut world, mut inner, who, target, first, !bypass)
+
+    if !first && is_ee {
+        fx.effect.parameter3 = inner.effect.parameter3
+        fx.effect.parameter4 = inner.effect.parameter4
+        fx.effect.is_variable = inner.effect.is_variable
+    }
+    if is_ee { fx.effect.parameter5 = 1 } else if is_bg2 { fx.effect.parameter3 = 1 }
+    result
 }

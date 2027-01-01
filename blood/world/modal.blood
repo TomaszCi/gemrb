@@ -43,7 +43,7 @@ const DEVICE_ROLL: u32 = 39304
 // messages
 
 /// DisplayStringName and DisplayConstantStringName in white.
-priv fn World.tell_with_name(mut world: World, id: ActorId, move text: MessageText) {
+pub fn World.tell_with_name(mut world: World, id: ActorId, move text: MessageText) {
     world.report(.Message(Message { text, color: world.rules.colors.get("WHITE"), speaker: .Some(.Actor(id)) }))
 }
 
@@ -66,20 +66,21 @@ priv fn Rules.modal_rule(rules: Rules, state: Modal) -> ModalRule {
 }
 
 /// SetModal. With `force`, the state stays on if it is the one that the actor already has.
-// shortcut: the permanent changes of the spell with the effect stay (RemoveAllEffects), until WS-12 has effects that need it
-pub fn World.set_modal(mut world: World, id: ActorId, state: Modal, force: bool = true) {
+pub fn World.set_modal(mut world: World, id: ActorId, state: Modal, force: bool = true) needs { Effects } {
     let .Some(actor) = world.actor(id) else { return }
     let old = actor.modal
     let is_selected = actor.motion.selected == 1
     let lingers = old.kind == .BattleSong && state != .BattleSong && actor.has_feat(gemrb.ie.Feat.LingeringSong.to_u32())
     let ending: Option<u32> = if old.kind != state && state == .None { world.rules.opcode("ModalStateCheck") } else { .None }
-    let _ = world.modify_actor(id) { mut a =>
-        if old.kind != state { a.modal.first = true }
-        if ending is .Some(opcode) && a.effects.find_opcode(opcode) is .Some(i) {
-            let source = a.effects.effects[i].effect.source_name
-            a.effects.remove_source(source)
-        }
-        if lingers {
+    let check: Option<gemrb.strings.ResRef> = if ending is .Some(opcode) && actor.effects.find_opcode(opcode) is .Some(i) {
+        .Some(actor.effects.effects[i].effect.source_name)
+    } else {
+        .None
+    }
+    if old.kind != state { let _ = world.modify_actor(id) { mut a => a.modal.first = true } }
+    if check is .Some(source) { Effects.undo_spell(mut world, source, id) }
+    if lingers {
+        let _ = world.modify_actor(id) { mut a =>
             a.modal.lingering_spell = old.spell
             a.modal.lingering_rounds = 2
         }
@@ -101,11 +102,11 @@ pub fn World.set_modal_spell(mut world: World, id: ActorId, state: Modal, spell:
 }
 
 /// GetAdjustedTime: time runs faster for somebody with haste, but not with the kind that only walks faster.
-priv fn World.adjusted_time(world: World, actor: Actor, time: u32) -> u32 {
+pub fn World.adjusted_time(world: World, actor: Actor, time: u32) -> u32 {
     if world.rules.opcode("State:Hasted") is .Some(haste) {
         if actor.effects.find_parameter2(haste, 0).is_some() || actor.effects.find_parameter2(haste, 1).is_some() { return time / 2 }
     }
-    if world.rules.opcode("State:Slowed") is .Some(slowness) { if actor.effects.find_opcode(slowness).is_some() { return time * 2 } }
+    if world.rules.opcode("State:Slowed") is .Some(slowness) { if actor.effects.find_opcode(slowness).is_some() { return time.saturating_mul(2) } }
     time
 }
 
@@ -375,12 +376,24 @@ pub fn World.turn_undead(mut world: World, id: ActorId, cleric: ScriptableRef, l
 // panic and forced actions
 
 /// GenerateAction for an action with at most one number and one object, by its name in small letters. None if the game does not have it.
-priv fn World.named_action(world: World, name: str, number: i32 = 0, object: Option<ObjectSelector> = .None) -> Option<Action> {
+pub fn World.named_action(world: World, name: str, number: i32 = 0, object: Option<ObjectSelector> = .None) -> Option<Action> {
     let .Some(id) = world.rules.action_names.get_cloned(name) else {
         return .None
     }
     // the first object is for ActionOverride
     .Some(Action { id, int0: number, objects: [.None, object.clone(), .None] })
+}
+
+/// What somebody in panic does: he runs away from this enemy, or walks around without one.
+pub fn World.flight(world: World, from: Option<ActorId>) -> Option<Action> {
+    let .Some(enemy) = from else { return world.named_action("randomwalk") }
+    let who = ObjectSelector {}
+    who.fields[0] = -1
+    who.fields[1] = signed_of(enemy.id)
+    // the scripts of trolls in the Icewind Dales do not work with one that nothing interrupts
+    let name = if world.rules.has(gemrb.ie.GFFlags.IWD_MAP_DIMENSIONS) { "runawayfrom" } else { "runawayfromnointerrupt" }
+    let .Some(run) = world.named_action(name, 300, .Some(who)) else { return .None }
+    .Some(Action { point: gemrb.geom.Point.new(-1, -1), ..run })
 }
 
 /// Panic
@@ -411,15 +424,7 @@ pub fn World.panic(mut world: World, id: ActorId, attacker: Option<ScriptableRef
             let _ = world.modify_actor(id) { mut a => a.base[gemrb.ie.IE_CHECKFORBERSERK.to_u64()] = 3 }
         }
         .RunAway | .RandomWalk => {
-            if mode == .RunAway && attacker is .Some(.Actor(enemy)) {
-                let who = ObjectSelector {}
-                who.fields[0] = -1
-                who.fields[1] = signed_of(enemy.id)
-                // the scripts of trolls in the Icewind Dales do not work with one that nothing interrupts
-                let name = if world.rules.has(gemrb.ie.GFFlags.IWD_MAP_DIMENSIONS) { "runawayfrom" } else { "runawayfromnointerrupt" }
-                action = world.named_action(name, 300, .Some(who))
-                if action is .Some(run) { action = .Some(Action { point: gemrb.geom.Point.new(-1, -1), ..run.clone() }) }
-            } else { action = world.named_action("randomwalk") }
+            action = world.flight(if mode == .RunAway && attacker is .Some(.Actor(enemy)) { .Some(enemy) } else { .None })
             world.change_base_bits(id, gemrb.ie.IE_STATE_ID, gemrb.ie.STATE_PANIC, true)
         }
     }

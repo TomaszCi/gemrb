@@ -134,8 +134,7 @@ priv fn refreshed_people(game: str, seed: u64) -> gemrb.testkit.Vectors needs { 
 
 /// What C++ did while it wrote the vectors: it only wrote down the spells of class tables, but it took them back for real. That is the second
 /// part of RemoveAllEffects, which applies permanent changes backwards with 0xffffffff - parameter 1 (D1004). Only Heart of Winter has the files of
-/// these spells, POISIMM and FATIIMM, and FatigueModifier (93) is the only opcode in them that can be taken back (EFFECT_SPECIAL_UNDO).
-// WS-12 owns the opcodes, its layer replaces this one
+/// these spells, POISIMM and FATIIMM.
 priv layer Undoing: Effects needs { Effects, GuiRules, std.Log, gemrb.res.Resources } {
     fn apply_all(mut world: World, actor: ActorId) { Effects.apply_all(mut world, actor) }
     fn apply(mut world: World, effects: EffectList, target: ActorId, caster: Option<ScriptableRef>, at: gemrb.geom.Point) {
@@ -151,16 +150,9 @@ priv layer Undoing: Effects needs { Effects, GuiRules, std.Log, gemrb.res.Resour
     fn add_equipping(mut _world: World, _effects: EffectList, _target: ActorId) {}
     fn remove_equipping(mut _world: World, _target: ActorId, _slot: i32) -> bool { false }
     fn undo_spell(mut world: World, spell: gemrb.strings.ResRef, target: ActorId) {
-        let found = gemrb.res.Resources.find(name_of(spell), gemrb.res.ResType.Spl.format(), false)
-        let .Some(file) = move found else { return }
-        defer gemrb.res.Resource.close(move file)
-        let data = try { gemrb.formats.read_spell(file.reader())? } catch { gemrb.formats.BadFormat { .. } => return }
-        if data.abilities.is_empty() { return }
-        for effect in data.abilities[0].effects {
-            if effect.timing != 1 || effect.opcode != 93 { continue }
-            let kind: StatChange = match effect.parameter2 { 0 => .Add, 1 => .Set, _ => .Percent }
-            let _ = world.adjust_base(target, gemrb.ie.IE_FATIGUE, 0xFFFFFFFF - effect.parameter1, kind)
-        }
+        provide { Scripts.Off, Creatures.Off } { gemrb.fx.undo_spell(mut world, spell, target) }
+        // D1004: the effect sets the fatigue to 0, and what C++ takes back is 0xffffffff and not 0
+        if spell == resource("FATIIMM") && world.spell(spell).is_some() { let _ = world.change_base(target, gemrb.ie.IE_FATIGUE, 0xFFFFFFFF) }
     }
 }
 
@@ -723,15 +715,10 @@ test "T600 the pick pockets of a tiefling" {
     }
 }
 
-/// What effects do to an actor in each refresh: the bonus of the dexterity in the armor class, and portrait icons.
-// WS-12 owns the opcodes
-priv layer Enchanted(armor: i32, shown: Vec<i8>): Effects {
-    fn apply_all(mut world: World, actor: ActorId) {
-        let _ = world.modify_actor(actor) { mut a =>
-            a.armor_class.dexterity = armor
-            a.modify_personal() { mut p => for i in 0..shown.len() { p.icons[i] = PortraitIcon { enabled: true, state: shown[i] } } }
-        }
-    }
+/// What effects do to an actor in each refresh: the bonus of the dexterity in the armor class.
+// It stays for good, as no opcode gives this bonus.
+priv layer Enchanted(armor: i32): Effects {
+    fn apply_all(mut world: World, actor: ActorId) { let _ = world.modify_actor(actor) { mut a => a.armor_class.dexterity = armor } }
     fn apply(mut _world: World, _effects: EffectList, _target: ActorId, _caster: Option<ScriptableRef>, _at: gemrb.geom.Point) {}
     fn clean_up(mut _world: World, _actor: ActorId) {}
     fn apply_spell(mut _world: World, _spell: gemrb.strings.ResRef, _target: ActorId, _caster: Option<ScriptableRef>, _level: i32) {}
@@ -757,7 +744,7 @@ test "T600 armor bonuses of the dexterity" {
             ("iwd2", 0i32, 16u32, 3i32), ("iwd2", 0, 4, -3), ("iwd2", 2, 16, 3), ("iwd2", 4, 16, 3), ("iwd2", -2, 16, 3), ("iwd2", -5, 16, 3), ("iwd2", 3, 8, -1),
             ("iwd2", 3, 4, -3), ("iwd2", -1, 4, -3), ("iwd2", -4, 4, -3), ("iwd2", 5, 10, 0), ("bg2", 0, 17, -3), ("bg2", 2, 17, -3), ("bg2", -5, 17, -3), ("bg2", 2, 10, 0),
         ] {
-            provide { gemrb.res.Live(game_files(game)?), Creatures.Files, GuiRules.Off, Enchanted(old, []) } {
+            provide { gemrb.res.Live(game_files(game)?), Creatures.Files, GuiRules.Off, Enchanted(old) } {
                 let world = vector_world(1)?
                 let id = put_creature(mut world, world.game.current.get()?, .Protagon, at(600, 900))?
                 let _ = world.modify_actor(id) { mut a =>
@@ -880,19 +867,6 @@ test "T600 the speed by resdata.ini" {
     }
 }
 
-/// An effect that turns men into women in each refresh.
-// WS-12 owns the opcodes
-priv layer Womanly: Effects {
-    fn apply_all(mut world: World, actor: ActorId) { let _ = world.modify_actor(actor) { mut a => a.modified[gemrb.ie.IE_SEX.to_u64()] = 2 } }
-    fn apply(mut _world: World, _effects: EffectList, _target: ActorId, _caster: Option<ScriptableRef>, _at: gemrb.geom.Point) {}
-    fn clean_up(mut _world: World, _actor: ActorId) {}
-    fn apply_spell(mut _world: World, _spell: gemrb.strings.ResRef, _target: ActorId, _caster: Option<ScriptableRef>, _level: i32) {}
-    fn apply_spell_at(mut _world: World, _spell: gemrb.strings.ResRef, _area: AreaId, _at: gemrb.geom.Point, _caster: ScriptableRef, _level: i32) {}
-    fn add_equipping(mut _world: World, _effects: EffectList, _target: ActorId) {}
-    fn remove_equipping(mut _world: World, _target: ActorId, _slot: i32) -> bool { false }
-    fn undo_spell(mut _world: World, _spell: gemrb.strings.ResRef, _target: ActorId) {}
-}
-
 /// RefreshEffects (Actor.cpp:2812-2820) and UpdateAnimationID (11557-11590): the animation of a member follows the changed sex, by the tables of
 /// avprefix.2da, but not while the hero of PST is disguised.
 test "T600 the animation by the changed sex" {
@@ -902,7 +876,7 @@ test "T600 the animation by the changed sex" {
             ("bg2", 0x6100u32, true, 0u32, 0x6110u32), ("bg2", 0x6100, false, 0, 0x6100), ("bg2", 0x6100, true, 1, 0x6110),
             ("pst", 0x6032, true, 0, 0x6047), ("pst", 0x6032, false, 0, 0x6032), ("pst", 0x6032, true, 1, 0x6032),
         ] {
-            provide { gemrb.res.Live(game_files(game)?), Creatures.Files, GuiRules.Off, Womanly } {
+            provide { gemrb.res.Live(game_files(game)?), Creatures.Files, GuiRules.Off, Scripts.Off, TiedEffects } {
                 let world = vector_world(1)?
                 let area = world.game.current.get()?
                 let id = if is_member { add_member(mut world, area, at(600, 900))? } else { put_creature(mut world, area, .Protagon, at(600, 900))? }
@@ -912,6 +886,9 @@ test "T600 the animation by the changed sex" {
                         (gemrb.ie.IE_RACE, 1u32), (gemrb.ie.IE_CLASS, 2), (gemrb.ie.IE_SEX, 1), (gemrb.ie.IE_SPECIFIC, 3), (gemrb.ie.IE_ANIMATION_ID, animation),
                     ] { set_both(mut a, stat, value) }
                 }
+                // he becomes a woman in each refresh
+                let _ = world.modify_actor(id) { mut a => a.effects = EffectList {} }
+                in_list(mut world, id, world.rules.opcode("SexModifier").get()?, 2, 1)
                 world.refresh_effects(id)
                 let got = world.actor(id).get()?.base[gemrb.ie.IE_ANIMATION_ID.to_u64()]
                 if got != wanted {
@@ -1016,7 +993,7 @@ test "T600 luck by tables and by difficulty" {
 /// DisableState: the icons for a drunk and for a tired member go off, unless Icon:Display has shown that of the fatigue. Others stay.
 test "T600 icons that are switched off" {
     provide { std.sys.Host, std.Log.Null } {
-        provide { gemrb.res.Live(game_files("bg2")?), Creatures.Files, GuiRules.Off, Enchanted(0, [5, 7, 39]) } {
+        provide { gemrb.res.Live(game_files("bg2")?), Creatures.Files, Scripts.Off, Noted } { provide { TiedEffects } {
             // drink, fatigue, second parameter of the effect, and the icons, with - for those that are off
             let lines: Vec<str> = []
             for (drink, fatigue, shown, expected) in [
@@ -1026,6 +1003,8 @@ test "T600 icons that are switched off" {
                 let world = vector_world(1)?
                 let id = add_member(mut world, world.game.current.get()?, at(600, 900))?
                 world.game.time = 40001
+                // the icons before: an icon is a byte, but the search for the effect of the fatigue takes all of the parameter, so 39 + 256 shows the icon and is not found
+                for icon in [5u32, 7, 39 + 256] { give_effect(mut world, id, "Icon:Display", icon)? }
                 if shown is .Some(icon) { give_effect(mut world, id, "Icon:Display", icon)? }
                 let _ = world.modify_actor(id) { mut a =>
                     for (stat, value) in [(gemrb.ie.IE_CLASS, 2u32), (gemrb.ie.IE_INTOXICATION, drink), (gemrb.ie.IE_FATIGUE, fatigue)] { set_both(mut a, stat, value) }
@@ -1038,7 +1017,7 @@ test "T600 icons that are switched off" {
                 lines.push("$drink $fatigue ${if shown is .Some(icon) { "$icon" } else { "-1" }} = $got")
             }
             assert_lines(lines, "icons", [])?
-        }
+        } }
     }
 }
 
