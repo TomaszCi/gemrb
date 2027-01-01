@@ -5,23 +5,189 @@
 /// The opcodes that only show or play something.
 namespace gemrb.fx
 
-/// fx_casting_glow
-fn casting_glow(mut world: gemrb.world.World, fx: gemrb.world.LiveEffect, owner: Option<gemrb.world.ScriptableRef>, target: gemrb.world.ActorId) -> Result needs { std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.GuiRules, gemrb.world.Creatures } { .Applied }
+// columns of cgtable.2da
+const GLOW: u64 = 0
+const HIT_GLOW: u64 = 2
 
-/// fx_visual_spell_hit
-fn spell_hit(mut world: gemrb.world.World, fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId) -> Result needs { std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.GuiRules, gemrb.world.Creatures } { .Applied }
+// ProHeights
+const NORMAL_HEIGHT: i32 = 0x23
+const DRAGON_HEIGHT: i32 = 0x90
+
+/// The length of a glow without an end of its own.
+const GLOW_TIME: u32 = 10000
+
+/// The kind of the sparkles that stand for a glow without a picture.
+const GLOW_SPARKLES: u32 = 3
+
+/// About half of the height of somebody.
+const HIT_HEIGHT: i32 = 45
+
+/// Spell hits below this number have a palette for each four of them.
+const COLORED_HITS: u32 = 32
+
+// kinds of fx_play_visual_effect. All others play once where the target is.
+const ON_PERSON: u32 = 1
+const AT_PLACE: u32 = 2
+
+/// A protection from this text is also one from the picture of a confusion.
+const CONFUSED_TEXT: u32 = 14782
+
+/// A picture of a table, without a name for a star. None behind its last row.
+priv fn picture_of(mut world: gemrb.world.World, table: str, row: u32, column: u64) -> Option<gemrb.strings.ResRef> needs { std.Log, gemrb.res.Resources } {
+    let .Some(rows) = world.tables.load(table) else { return .None }
+    if row.to_u64() >= rows.row_count() { return .None }
+    let name = gemrb.strings.ResRef.new(rows.field(row.to_u64(), column))
+    .Some(if gemrb.world.name_of(name).starts_with("*") { gemrb.strings.ResRef.new("") } else { name })
+}
+
+/// fx_casting_glow. The picture of the hit is only for this one effect (D1046). The resource is a sound for the last tick.
+fn casting_glow(mut world: gemrb.world.World, fx: gemrb.world.LiveEffect, owner: Option<gemrb.world.ScriptableRef>, target: gemrb.world.ActorId) -> Result needs {
+    std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.Scripts, gemrb.world.GuiRules, gemrb.world.Creatures
+} {
+    let left = fx.effect.duration.wrapping_sub(world.game.time)
+    if picture_of(mut world, "cgtable", fx.effect.parameter2, if fx.effect.parameter4 != 0 { HIT_GLOW } else { GLOW }) is .Some(name) {
+        let made = world.load_scripted_animation(name, false)
+        let .Some(found) = move made else { return .NotApplied }
+        let cell = move found
+        let .Some(actor) = world.actor(target) else { return .NotApplied }
+        let offset = world.start_offset(actor)
+        cell.x_offset = cell.x_offset.wrapping_add(offset.x)
+        cell.y_offset = cell.y_offset.wrapping_add(offset.y)
+        cell.z_offset = if world.is_valid_target(target, gemrb.world.GA_BIGBAD) { DRAGON_HEIGHT } else if world.rules.has(gemrb.ie.GFFlags.PST_STATE_FLAGS) { 0 } else { NORMAL_HEIGHT }
+        cell.set_blend()
+        cell.set_default_duration(if fx.effect.duration != 0 { left } else { GLOW_TIME })
+        cell.sequence_flags |= gemrb.world.IE_VVC_STATIC
+        let _ = world.modify_actor(target) { mut a => a.add_scripted_animation(cell.clone()) }
+    } else { apply_copy(mut world, fx, "Sparkle", owner, target, fx.effect.parameter2, GLOW_SPARKLES) }
+    if left == 1 { play_at(mut world, target, fx.effect.resource) }
+    .NotApplied
+}
+
+priv fn play_at(mut world: gemrb.world.World, target: gemrb.world.ActorId, name: gemrb.strings.ResRef) {
+    let .Some(actor) = world.actor(target) else { return }
+    let place = actor.core.position
+    if !name.is_empty() { world.report(.Sound(gemrb.world.Sound { name, preset: .Spatial, channel: "HITS", place: .Some(place) })) }
+}
+
+/// fx_visual_spell_hit: with a first parameter where the target is, else at the place of the effect.
+fn spell_hit(mut world: gemrb.world.World, fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId) -> Result needs { std.Log, gemrb.res.Resources } {
+    let .Some(area) = world.area_of(target) else { return .NotApplied }
+    let number = fx.effect.parameter2
+    let .Some(name) = picture_of(mut world, "shtable", number, 0) else {
+        gemrb.log.error("FXOpcodes", "Unknown kind of a spell hit: $number")
+        return .NotApplied
+    }
+    let made = world.load_scripted_animation(name, false)
+    let .Some(found) = move made else { return .NotApplied }
+    let cell = move found
+    let .Some(actor) = world.actor(target) else { return .NotApplied }
+    cell.set_position(if fx.effect.parameter1 != 0 { actor.core.position } else { fx.effect.position })
+    cell.z_offset += HIT_HEIGHT
+    if number < COLORED_HITS && number >= 4 { cell.set_numbered_palette((number / 4).to_i32()) }
+    cell.set_blend()
+    cell.play_once()
+    world.add_compound(area, gemrb.world.single_compound(move cell, world.game.time))
+    .NotApplied
+}
 
 /// fx_play_visual_effect
-fn visual_effect(mut world: gemrb.world.World, mut fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId) -> Result needs { std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.GuiRules, gemrb.world.Creatures } { .Applied }
+fn visual_effect(mut world: gemrb.world.World, mut fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId) -> Result needs { std.Log, gemrb.res.Resources } {
+    let (name, kind) = (fx.effect.resource, fx.effect.parameter2)
+    let .Some(actor) = world.actor(target) else { return .NotApplied }
+    if has_state(world, target, gemrb.ie.STATE_DEAD) { return .NotApplied }
+    if name == gemrb.strings.ResRef.new("SPCONFUS") && world.rules.opcode("Protection:String") is .Some(opcode) {
+        if actor.effects.find_parameters(opcode, CONFUSED_TEXT, 0).is_some() { return .NotApplied }
+    }
+    // it waits for the area
+    let .Some(area) = world.area_of(target) else { return .Applied }
+    if world.rules.opcode("Protection:Animation") is .Some(opcode) && actor.effects.find_resource(opcode, name).is_some() { return .Applied }
+    if kind != 0 {
+        let is_shown = false
+        let _ = world.modify_actor(target) { mut a =>
+            for cell in mut a.drawing.scripted {
+                if cell.name != name { continue }
+                cell.active = true
+                is_shown = true
+            }
+        }
+        if is_shown { return .Applied }
+        if fx.effect.first_apply == 0 { return .NotApplied }
+    }
 
-/// fx_damage_animation
-fn damage_picture(mut world: gemrb.world.World, fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId) -> Result needs { std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.GuiRules, gemrb.world.Creatures } { .Applied }
+    let made = world.load_scripted_animation(name, false)
+    let .Some(found) = move made else { return .NotApplied }
+    let cell = move found
+    let now = world.game.time
+    if fx.effect.timing != PERMANENT {
+        cell.set_default_duration(fx.effect.duration.wrapping_sub(now))
+        // with its own rate this is the number of its pictures. The effect ends with them.
+        let frames = cell.sequence_duration(cell.frame_rate)
+        if cell.sequence_flags & gemrb.world.IE_VVC_LOOP == 0 && frames != 0 { fx.effect.duration = now.saturating_add(frames) }
+    }
+    if kind == ON_PERSON {
+        cell.set_effect_owned(true)
+        let _ = world.modify_actor(target) { mut a => a.add_scripted_animation(cell.clone()) }
+        return .Applied
+    }
+    if kind == AT_PLACE {
+        let source = fx.effect.source
+        let has_source = source != gemrb.geom.Point.new(0, 0)
+        // the projectiles of one spell show it once. One at its last picture does not count.
+        if has_source && world.time_left(area, name, source) != 0 { return .NotApplied }
+        cell.set_position(if has_source { source } else { fx.effect.position })
+    } else {
+        let .Some(now_there) = world.actor(target) else { return .NotApplied }
+        cell.set_position(now_there.core.position.add(gemrb.geom.Point.new(cell.x_offset, cell.y_offset)))
+    }
+    cell.play_once()
+    world.add_compound(area, gemrb.world.single_compound(move cell, now))
+    .NotApplied
+}
+
+/// fx_damage_animation: with a first parameter only the sparks. An unknown picture shows nothing (D1165).
+fn damage_picture(mut world: gemrb.world.World, fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId) -> Result needs { std.Log, gemrb.res.Resources } {
+    world.play_damage_animation(target, fx.effect.parameter2.to_u64(), fx.effect.parameter1 == 0)
+    .NotApplied
+}
 
 /// fx_playsound
-fn play_sound(mut world: gemrb.world.World, fx: gemrb.world.LiveEffect, target: Option<gemrb.world.ActorId>) -> Result needs { std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.GuiRules, gemrb.world.Creatures } { .Applied }
+fn play_sound(mut world: gemrb.world.World, fx: gemrb.world.LiveEffect, target: Option<gemrb.world.ActorId>) -> Result {
+    let name = fx.effect.resource
+    if target is .Some(id) {
+        if !has_state(world, id, gemrb.ie.STATE_DEAD) { play_at(mut world, id, name) }
+    } else if !name.is_empty() { world.report(.Sound(gemrb.world.Sound { name, preset: .ScreenAction, channel: "HITS" })) }
+    .NotApplied
+}
 
 /// fx_play_movie
-fn play_movie(mut world: gemrb.world.World, fx: gemrb.world.LiveEffect) -> Result needs { std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.GuiRules, gemrb.world.Creatures } { .Applied }
+fn play_movie(mut world: gemrb.world.World, fx: gemrb.world.LiveEffect) -> Result {
+    world.play_movie(fx.effect.resource)
+    .NotApplied
+}
 
-/// fx_display_string
-fn display_text(mut world: gemrb.world.World, mut fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId) -> Result needs { std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.GuiRules, gemrb.world.Creatures } { .Applied }
+/// fx_display_string: a text of a SRC file over the head, or one of a table or the one of the first parameter in the window.
+// shortcut: no sound of a text from a SRC file, and no line in the window for it with the option "Subtitles", until WS-16 knows the sounds of texts
+fn display_text(mut world: gemrb.world.World, mut fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId) -> Result needs { std.Log, gemrb.res.Resources } {
+    if has_state(world, target, gemrb.ie.STATE_DEAD) { return .NotApplied }
+    let name = fx.effect.resource
+    if !name.is_empty() {
+        let lines = gemrb.formats.read_text_list(name)
+        if !lines.is_empty() {
+            let .Some(line) = world.random_text(lines) else { return .NotApplied }
+            // those with a variable are only a sound
+            if fx.effect.is_variable != 0 { return .NotApplied }
+            fx.effect.parameter1 = line
+            if line != gemrb.world.NO_TEXT {
+                world.report(.Message(gemrb.world.Message { text: .Reference(line), color: BLACK, over_head: .Some(.Actor(target)) }))
+            }
+            let _ = world.modify_actor(target) { mut a => a.motion.hovered_color = fx.effect.parameter2 }
+            return .NotApplied
+        }
+        // GetListFrom2DA
+        if world.tables.load(gemrb.world.name_of(name)) is .Some(table) && table.row_count() > 0 {
+            fx.effect.parameter1 = table.uint(world.rng.between_u64(0, table.row_count() - 1) ?? 0, 0)
+        }
+    }
+    tell_text(mut world, target, fx.effect.parameter1)
+    .NotApplied
+}

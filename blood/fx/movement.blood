@@ -5,17 +5,156 @@
 /// The opcodes that move somebody, and those that open locks and find what is hidden.
 namespace gemrb.fx
 
-/// fx_dimension_door
-fn dimension_door(mut world: gemrb.world.World, fx: gemrb.world.LiveEffect, owner: Option<gemrb.world.ScriptableRef>, target: gemrb.world.ActorId) -> Result needs { std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.GuiRules, gemrb.world.Creatures } { .Applied }
+// kinds of fx_dimension_door
+const TO_PLACE: u32 = 0
+const OWNER_TO_TARGET: u32 = 1
+const TO_SAVED_PLACE: u32 = 2
+const SWAP: u32 = 3
 
-/// fx_teleport_field
-fn teleport_field(mut world: gemrb.world.World, fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId) -> Result needs { std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.GuiRules, gemrb.world.Creatures } { .Applied }
+// kinds of fx_find_traps. All others find each trap and each secret door.
+const TRAPS_BY_SKILL: u32 = 1
+const SECRET_DOORS: u32 = 2
+const SECRET_DOORS_BY_LUCK: u32 = 3
 
-/// fx_move_to_area
-fn move_to_area(mut world: gemrb.world.World, mut fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId) -> Result needs { std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.GuiRules, gemrb.world.Creatures } { .Applied }
+/// The skill that finds everything.
+const SURE: u32 = 256
 
-/// fx_knock
-fn knock(mut world: gemrb.world.World, fx: gemrb.world.LiveEffect, owner: Option<gemrb.world.ScriptableRef>) -> Result needs { std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.GuiRules, gemrb.world.Creatures } { .Applied }
+/// In feet.
+const MOST_ILLUSION_RANGE: u32 = 15
 
-/// fx_find_traps
-fn find_traps(mut world: gemrb.world.World, fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId) -> Result needs { std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.GuiRules, gemrb.world.Creatures } { .Applied }
+/// Locks from this difficulty on stay closed.
+const LOCKED_FOR_GOOD: u32 = 100
+
+/// fx_dimension_door. Nobody moves without an area or an owner who is a person (D1068), nor for another kind (D1069).
+fn dimension_door(mut world: gemrb.world.World, fx: gemrb.world.LiveEffect, owner: Option<gemrb.world.ScriptableRef>, target: gemrb.world.ActorId) -> Result {
+    let .Some(actor) = world.actor(target) else { return .NotApplied }
+    let place = actor.core.position
+    let (who, to) = match fx.effect.parameter2 {
+        TO_PLACE => (target, fx.effect.position)
+        OWNER_TO_TARGET | SWAP => if owner is .Some(.Actor(id)) { (id, place) } else { return .NotApplied }
+        TO_SAVED_PLACE => {
+            let saved = gemrb.geom.Point.new(gemrb.world.signed_of(actor.stat(gemrb.ie.IE_SAVEDXPOS)), gemrb.world.signed_of(actor.stat(gemrb.ie.IE_SAVEDYPOS)))
+            (target, saved)
+        }
+        _ => return .NotApplied
+    }
+    let .Some(mover) = world.actor(who) else { return .NotApplied }
+    let old = mover.core.position
+    if world.area_of(who).is_none() { return .NotApplied }
+    if fx.effect.parameter2 == TO_SAVED_PLACE {
+        world.turn(target, gemrb.geom.Orientation.from_index(gemrb.world.signed_of(number_of(world, target, gemrb.ie.IE_SAVEDFACE, false))))
+    }
+    if fx.effect.parameter2 == SWAP {
+        if world.area_of(target).is_none() { return .NotApplied }
+        world.set_position(target, old)
+    }
+    world.set_position(who, to)
+    .NotApplied
+}
+
+/// fx_teleport_field: to a place around the one of the effect, at most the first parameter away in each direction.
+fn teleport_field(mut world: gemrb.world.World, fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId) -> Result {
+    if world.area_of(target).is_none() { return .NotApplied }
+    // C++ leaves the order open, and rolls for y first
+    let y = offset_within(mut world, fx.effect.parameter1)
+    let x = offset_within(mut world, fx.effect.parameter1)
+    world.set_position(target, fx.effect.position.add(gemrb.geom.Point.new(x, y)))
+    .NotApplied
+}
+
+priv fn offset_within(mut world: gemrb.world.World, distance: u32) -> i32 {
+    world.roll(1, gemrb.world.signed_of(distance.wrapping_mul(2))).wrapping_sub(gemrb.world.signed_of(distance))
+}
+
+/// fx_move_to_area: the target waits outside of all areas until the party is in this one.
+fn move_to_area(mut world: gemrb.world.World, mut fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId) -> Result needs {
+    std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.GuiRules, gemrb.world.Creatures
+} {
+    let name = fx.effect.resource
+    if fx.effect.first_apply != 0 && fx.effect.parameter6 == 0 {
+        // only once, also after loading
+        fx.effect.parameter6 = 1
+        keep(mut world, target, fx)
+        if world.game.current_area != name {
+            let _ = world.add_npc(target)
+            world.move_actor(target, .None) ?? ()
+            let _ = world.modify_actor(target) { mut a => a.motion.area_name = name }
+            return .Applied
+        }
+    }
+    if world.game.current_area != name { return .Applied }
+
+    let to = fx.effect.position
+    if to == NOWHERE || to == gemrb.geom.Point.new(0, 0) { to = fx.effect.source }
+    fx.effect.position = to
+    let face = gemrb.world.signed_of(fx.effect.parameter2)
+    let orientation: Option<gemrb.geom.Orientation> = if face == -1 { .None } else { .Some(gemrb.geom.Orientation.from_index(face)) }
+    // he can be refreshed when he enters the area
+    end_entry(mut world, target, fx)
+    world.move_between_areas(target, name, to, orientation) catch {
+        gemrb.world.AreaError { file } => {
+            gemrb.log.error("Actor", "Cannot move somebody to another area without $file")
+            return .NotApplied
+        }
+    }
+    // after the move, as somebody without an area is lost outside of the store
+    if world.game.npcs.find_index({ npc => npc == target }) is .Some(place) {
+        let _ = world.game.npcs.try_remove(place)
+        let _ = world.modify_actor(target) { mut a => if a.party_slot == 0 { a.leave_game() } }
+    }
+    .NotApplied
+}
+
+/// fx_knock: a door goes before a container.
+fn knock(mut world: gemrb.world.World, fx: gemrb.world.LiveEffect, owner: Option<gemrb.world.ScriptableRef>) -> Result {
+    // nothing opens without an owner (D1068)
+    let .Some(who) = owner else { return .NotApplied }
+    let .Some(core) = world.core(who) else { return .NotApplied }
+    let .Some(area) = core.area else { return .NotApplied }
+    if world.door_opened_from(area, fx.effect.position) is .Some(id) {
+        if world.door(id) is .Some(door) && door.lock_difficulty < LOCKED_FOR_GOOD { world.set_door_locked(id, false, true) }
+        return .NotApplied
+    }
+    if world.container_placed_at(area, fx.effect.position) is .Some(id) {
+        if world.container(id) is .Some(container) && container.lock_difficulty.to_u32() < LOCKED_FOR_GOOD { world.set_container_locked(id, false) }
+    }
+    .NotApplied
+}
+
+/// fx_find_traps: traps and secret doors around the target. Who looks by skill also finds illusions.
+fn find_traps(mut world: gemrb.world.World, fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId) -> Result needs { std.Log, gemrb.res.Resources, gemrb.world.Effects } {
+    // nobody finds anything without an area (D1053)
+    let .Some(area) = world.area_of(target) else { return .NotApplied }
+    let .Some(actor) = world.actor(target) else { return .NotApplied }
+    let place = actor.core.position
+    let range = (world.visual_range(.Actor(target)) / 2).to_i32()
+    let kind = fx.effect.parameter2
+    let (skill, illusions): (u32, Option<u32>) = (SURE, .None)
+    if kind == TRAPS_BY_SKILL {
+        if world.rules.has(gemrb.ie.GFFlags.RULES_3ED) {
+            skill = gemrb.world.to_bits(world.skill_of(actor, gemrb.ie.IE_SEARCH))
+            illusions = .Some(skill.wrapping_mul(7))
+        } else {
+            skill = actor.stat(gemrb.ie.IE_TRAPS)
+            illusions = .Some(actor.stat(gemrb.ie.IE_DETECTILLUSIONS))
+        }
+    } else if kind == SECRET_DOORS_BY_LUCK {
+        let roll = world.lucky_roll(target, 1, 100, 0, 0)
+        skill = gemrb.world.to_bits(roll.wrapping_add(world.stat_bonus(target, world.rules.levels.secret_doors.clone())))
+    }
+    let finds_traps = kind != SECRET_DOORS && kind != SECRET_DOORS_BY_LUCK
+    let used = gemrb.world.signed_of(skill)
+
+    let .Some(map) = world.area(area) else { return .NotApplied }
+    let doors = [gemrb.world.DoorId { area, id: one.core.id } for one in map.doors if gemrb.world.is_within_feet(place, one.core.position, range)]
+    let trapped: Vec<gemrb.world.ScriptableRef> = [.Container(gemrb.world.ContainerId { area, id: one.core.id }) for one in map.containers if gemrb.world.is_within_feet(place, one.core.position, range)]
+    for one in map.regions { if gemrb.world.is_within_feet(place, one.core.position, range) { trapped.push(.Region(gemrb.world.RegionId { area, id: one.core.id })) } }
+
+    for id in doors {
+        world.detect_secret_door(id, used, target)
+        if finds_traps && world.door(id) is .Some(door) && door.is_visible() { world.detect_trap(.Door(id), used, target) }
+    }
+    if illusions is .Some(chance) { world.detect_illusions(target, chance, std.num.min(range.to_u32(), MOST_ILLUSION_RANGE)) }
+    if finds_traps { for who in trapped { world.detect_trap(who, used, target) } }
+    .NotApplied
+}
