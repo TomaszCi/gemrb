@@ -240,6 +240,10 @@ Numbers in brackets are lines of `gemrb/plugins/FXOpcodes/FXOpcodes.cpp`. They w
 | 136 | RemoveEffectsByResource adds its second parameter to a byte (8208, `EffectQueue.cpp:1476`), so 244 to 255 mean a real timing and not one of the three kinds | no file of a game has such a number | keep |
 | 137 | If the spell of a contingency or a fire shield refreshes its caster, all effects behind it in the list work twice in this refresh: in the nested one, and when the loop outside goes on (`EffectQueue.cpp`, ApplyAllEffects). Blood has the same order, and D1093 is only about the entry itself | a bonus counts double until the next refresh. To stop the outer loop would change every nested refresh | keep |
 | 138 | Who looks for tracks once sees the marks until he leaves the area. `SetTracker` (`GameControl.cpp:94`) has one caller, only the drawing takes the tracker back (572), and the end of Reveal:Tracks does not. In Blood `control.tracker` stays too | the effect has a duration | keep |
+| 139 | With two weapons a bonus to critical hits for a kind of weapon (D1180) is that of the hand of the blow before, as the stat comes from the last refresh (`Actor.cpp:7456`, 7558). So a bonus for the left weapon never counts with two attacks a round | D1180 says that the bonus works again with its weapon, which holds from the next refresh on. Nothing but tests calls `perform_attack` before WS-13 | keep, look at it again in WS-13 |
+| 140 | No test has a projectile that is removed by its spell for a hit, or by the spell with its own name (`projectile.blood`, `payload` and `apply_default`) | by reading the code is right | a test, task 2.4.16 |
+| 141 | `update_children` (`explosion.blood`) takes over an end that no child can cause | the call does nothing | the call can go, task 2.4.16 |
+| 142 | CutScene2 sets the cutscene mode also if the game has no action StartCutScene, and then nothing ends it. No such game is known, and `action.ids` of BG1 and BG2 is not in the repository | C++ runs the script without the name | look into the four files when they are there (stage 7), task 2.4.16 |
 
 ## A handler that gives its effect a new timing
 
