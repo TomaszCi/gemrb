@@ -29,6 +29,13 @@ const COLORED_HITS: u32 = 32
 const ON_PERSON: u32 = 1
 const AT_PLACE: u32 = 2
 
+/// The number of AlterAnimation in the Enhanced Editions, where it has a range.
+const EE_ALTER_ANIMATION: u32 = 0x153
+
+/// IWDVisualSpellHit: the projectile of the first hit, and the last number at a place that counts from there.
+const FIRST_HIT: u32 = 0x1001
+const LAST_SHORT_HIT: u32 = 200
+
 /// A picture of a table, without a name for a star. None behind its last row.
 priv fn picture_of(mut world: gemrb.world.World, table: str, row: u32, column: u64) -> Option<gemrb.strings.ResRef> needs { std.Log, gemrb.res.Resources } {
     let .Some(rows) = world.tables.load(table) else { return .None }
@@ -174,9 +181,7 @@ fn display_text(mut world: gemrb.world.World, mut fx: gemrb.world.LiveEffect, ta
             // those with a variable are only a sound
             if fx.effect.is_variable != 0 { return .NotApplied }
             fx.effect.parameter1 = line
-            if line != gemrb.world.NO_TEXT {
-                world.report(.Message(gemrb.world.Message { text: .Reference(line), color: BLACK, over_head: .Some(.Actor(target)) }))
-            }
+            world.show_over_head(target, line)
             let _ = world.modify_actor(target) { mut a => a.motion.hovered_color = fx.effect.parameter2 }
             return .NotApplied
         }
@@ -187,4 +192,53 @@ fn display_text(mut world: gemrb.world.World, mut fx: gemrb.world.LiveEffect, ta
     }
     tell_text(mut world, target, fx.effect.parameter1)
     .NotApplied
+}
+
+/// fx_alter_animation: changes the sequence of the animations of an area whose name begins like the resource.
+fn alter_animations(mut world: gemrb.world.World, fx: gemrb.world.LiveEffect, owner: Option<gemrb.world.ScriptableRef>) -> Result needs { std.Log, gemrb.res.Resources } {
+    // without an owner nothing happens (D1176)
+    let .Some(who) = owner else { return .NotApplied }
+    let .Some(core) = world.core(who) else { return .NotApplied }
+    let .Some(home) = core.area else { return .NotApplied }
+    let .Some(area) = world.area(home) else { return .NotApplied }
+    let start = std.text.ascii_lower_str(gemrb.world.name_of(fx.effect.resource))
+    let range = fx.effect.is_variable.to_u32()
+    let found: Vec<(u64, gemrb.geom.Point)> = []
+    for i in 0..area.animations.len() {
+        let data = area.animations[i].data
+        if !std.text.ascii_lower_str(data.name.to_str() ?? "").starts_with(start) { continue }
+        if fx.effect.opcode == EE_ALTER_ANIMATION && (range == 0 || gemrb.geom.distance(fx.effect.position, data.position) > range) { continue }
+        found.push((i, data.position))
+    }
+    for (i, place) in found {
+        show_projectile(mut world, fx, home, fx.effect.parameter2, place, .Place(place))
+        world.restart_animation(home, i, (fx.effect.parameter1 >> 16).to_u16(), (fx.effect.parameter1 & 0xffff).to_i32())
+    }
+    .NotApplied
+}
+
+/// fx_iwd_visual_spell_hit: a projectile that only shows a hit.
+fn visual_spell_hit(
+    mut world: gemrb.world.World, fx: gemrb.world.LiveEffect, owner: Option<gemrb.world.ScriptableRef>, target: Option<gemrb.world.ActorId>,
+) -> Result needs { std.Log, gemrb.res.Resources } {
+    let .Some(who) = owner else { return .NotApplied }
+    let .Some(core) = world.core(who) else { return .NotApplied }
+    let .Some(area) = core.area else { return .NotApplied }
+    let (kind, at_place) = (fx.effect.parameter2, fx.effect.parameter4 != 0)
+    let number = if at_place && kind > LAST_SHORT_HIT { kind } else { kind.wrapping_add(FIRST_HIT) }
+    if !at_place && target is .Some(id) && world.actor(id) is .Some(actor) {
+        let from = actor.core.position
+        show_projectile(mut world, fx, area, number, from, .Unfollowed(id.id))
+    } else { show_projectile(mut world, fx, area, number, fx.effect.position, .Place(fx.effect.position)) }
+    .NotApplied
+}
+
+/// A projectile without effects, from the caster of the effect.
+priv fn show_projectile(
+    mut world: gemrb.world.World, fx: gemrb.world.LiveEffect, area: gemrb.world.AreaId, number: u32, from: gemrb.geom.Point, to: gemrb.world.Target,
+) needs { std.Log, gemrb.res.Resources } {
+    let pro = world.make_projectile(number)
+    pro.caster = fx.caster
+    pro.level = gemrb.world.signed_of(fx.effect.caster_level)
+    world.launch(move pro, area, from, to)
 }

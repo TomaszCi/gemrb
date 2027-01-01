@@ -44,6 +44,12 @@ const ONLY_DISPELLABLE: u32 = 1
 /// IE_INV_ITEM_NO_DISPEL
 const CANNOT_DISPEL: u32 = 0x1000000
 
+/// How many times less often a slowed poison hurts (D1086).
+const SLOWER: u32 = 8
+
+/// The number of StaticCharge in the enhanced editions, where the charge always casts a spell.
+const EE_STATIC_CHARGE: u32 = 0x14d
+
 /// GetCasterObject: only creatures.
 priv fn caster_of(world: gemrb.world.World, fx: gemrb.world.LiveEffect) -> Option<gemrb.world.ActorId> { existing(world, .Some(gemrb.world.ActorId { id: fx.caster })) }
 
@@ -150,14 +156,14 @@ fn death(mut world: gemrb.world.World, fx: gemrb.world.LiveEffect, target: gemrb
     .NotApplied
 }
 
-/// fx_kill_creature_type: becomes the opcode Death.
-fn kill_kind(mut world: gemrb.world.World, mut fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId) -> Result {
+/// fx_kill_creature_type: becomes the opcode Death with this kind.
+fn kill_kind(mut world: gemrb.world.World, mut fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId, kind: u32 = 4) -> Result {
     if !world.matches_ids(target, fx.effect.parameter2, fx.effect.parameter1) { return .NotApplied }
     let .Some(opcode) = world.rules.opcode("Death") else { return .NotApplied }
     fx.effect.opcode = opcode
     fx.effect.timing = PERMANENT
     fx.effect.parameter1 = 0
-    fx.effect.parameter2 = 4
+    fx.effect.parameter2 = kind
     .Applied
 }
 
@@ -424,4 +430,74 @@ fn turn(mut world: gemrb.world.World, fx: gemrb.world.LiveEffect, owner: Option<
     }
     world.turn_undead(target, cleric, level)
     .Applied
+}
+
+/// fx_slow_poison: poison and wounds hurt less in the same time (D1086).
+fn slow_poison(mut world: gemrb.world.World, fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId) -> Result {
+    let is_wound = fx.effect.parameter2 != 0
+    let .Some(opcode) = world.rules.opcode(if is_wound { "BleedingWounds" } else { "State:Poisoned" }) else { return .NotApplied }
+    let is_ee = world.rules.has(gemrb.ie.GFFlags.HAS_EE_EFFECTS)
+    let _ = world.modify_actor(target) { mut a =>
+        for one in mut a.effects.effects {
+            if one.effect.opcode != opcode { continue }
+            let kind = one.effect.parameter2
+            if is_wound {
+                // one point every n seconds. Wounds do not read the fourth parameter
+                if kind == BY_POINTS { one.effect.parameter1 = one.effect.parameter1.saturating_mul(SLOWER) }
+            } else if kind == BY_ROUNDS {
+                one.effect.parameter2 = BY_TURNS
+                // BY_TURNS reads the amount from the first parameter in all games
+                if is_ee { one.effect.parameter1 = one.effect.parameter3 }
+            } else if kind != SNAKE_BITE && kind != ENVENOMED_BLADE {
+                one.effect.parameter4 = std.num.max(one.effect.parameter4, 1).saturating_mul(SLOWER)
+            }
+        }
+    }
+    .NotApplied
+}
+
+/// fx_static_charge: strikes an enemy whom the target sees, and waits for the next time.
+fn static_charge(mut world: gemrb.world.World, mut fx: gemrb.world.LiveEffect, owner: Option<gemrb.world.ScriptableRef>, target: gemrb.world.ActorId) -> Result needs {
+    std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.GuiRules
+} {
+    if has_state(world, target, gemrb.ie.STATE_DEAD | gemrb.ie.STATE_PETRIFIED | gemrb.ie.STATE_FROZEN) {
+        world.tell_with_name(target, .Constant(gemrb.ie.HCStrings.StaticDissipate))
+        return .NotApplied
+    }
+    let charges = fx.effect.parameter1
+    if charges == 0 { return .NotApplied }
+    let delay = fx.effect.is_variable.wrapping_mul(10).to_u32()
+    if delay == 0 { delay = world.rules.time.rounds_per_turn * world.rules.time.round_size }
+    fx.effect.timing = gemrb.world.AFTER_DELAY
+    fx.effect.duration = world.game.time.saturating_add(delay)
+    fx.effect.parameter1 = charges - 1
+    // the strike can refresh the target, and an effect that waits does not work again (D1175)
+    keep(mut world, target, fx)
+
+    if world.area_of(target).is_none() { return .Applied }
+    let .Some(victim) = world.random_enemy_seen(target) else {
+        world.tell_with_name(target, .Constant(gemrb.ie.HCStrings.StaticDissipate))
+        return .Applied
+    }
+    let _ = world.modify_actor(victim) { mut a => a.modified[gemrb.ie.IE_EXTSTATE_ID.to_u64()] |= gemrb.ie.EXTSTATE_STATIC_CHARGE }
+    let (spell, level) = (fx.effect.resource, fx.effect.power)
+    if fx.effect.opcode == EE_STATIC_CHARGE {
+        level = std.num.max(fx.effect.parameter2, 1)
+        if spell.is_empty() {
+            let name = first_letters(fx.effect.source_name)
+            name.push('B')
+            spell = gemrb.strings.ResRef.from_bytes(name)
+        }
+    }
+    if !spell.is_empty() { gemrb.world.Effects.apply_spell(mut world, spell, victim, owner, gemrb.world.signed_of(level)) } else {
+        let amount = world.roll(gemrb.world.signed_of(fx.effect.dice_thrown), gemrb.world.signed_of(fx.effect.dice_sides))
+        let _ = world.damage(victim, gemrb.world.Blow { amount, kind: gemrb.ie.DAMAGE_ELECTRICITY, hitter: owner, save_flags: fx.effect.save_type })
+    }
+    if charges == 1 { .NotApplied } else { .Applied }
+}
+
+/// Seven letters of a name, which leave room for one more.
+fn first_letters(name: gemrb.strings.ResRef) -> Vec<u8> {
+    let letters = name.to_bytes()
+    letters[..std.num.min(letters.len(), 7)].to_vec()
 }

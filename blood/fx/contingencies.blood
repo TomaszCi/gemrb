@@ -1,0 +1,228 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+/// Casts that wait for a condition, and sequencers.
+namespace gemrb.fx
+
+// whom a cast on a condition is for. All others are the nearest one.
+const AT_SELF: u32 = 0
+const AT_LAST_HITTER: u32 = 1
+const AT_NEAREST_ENEMY: u32 = 2
+
+// COND_*
+const GOT_HIT: u32 = 0
+const ENEMY_NEAR: u32 = 1
+const HALF_HIT_POINTS: u32 = 2
+const QUARTER_HIT_POINTS: u32 = 3
+const LOW_HIT_POINTS: u32 = 4
+const HELPLESS: u32 = 5
+const IS_POISONED: u32 = 6
+const GOT_ATTACKED: u32 = 7
+const WITHIN_4_FEET: u32 = 8
+const WITHIN_10_FEET: u32 = 9
+const EVERY_ROUND: u32 = 10
+const GOT_DAMAGE: u32 = 11
+const HAS_KILLED: u32 = 12
+const TIME_OF_DAY: u32 = 13
+const WITHIN_FEET: u32 = 14
+const HAS_STATE: u32 = 15
+const DIES: u32 = 16
+const SOMEBODY_DIED: u32 = 17
+const GOT_TURNED: u32 = 18
+const HIT_POINTS_BELOW: u32 = 19
+const PERCENT_BELOW: u32 = 20
+const HAS_SPELL_STATE: u32 = 21
+
+/// fx_cast_spell_on_condition. Without an owner it stays and casts nothing (D1176).
+fn cast_on_condition(
+    mut world: gemrb.world.World, mut fx: gemrb.world.LiveEffect, owner: Option<gemrb.world.ScriptableRef>, target: gemrb.world.ActorId,
+) -> Result needs {
+    std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.GuiRules, gemrb.world.Scripts
+} {
+    let is_once = fx.effect.parameter3 != 0
+    use_up_stored(mut world, fx, target)
+    if is_once { show_icon(mut world, target, gemrb.ie.PI.CONTINGENCY) }
+    let .Some(who) = owner else { return .Applied }
+    let .Some(aim) = aim_of(world, fx, who, target) else { return .Applied }
+    let (condition, now) = (fx.effect.parameter2, world.game.time)
+    let holds = is_met(mut world, fx, target, aim)
+    if waits_for_round(condition) {
+        holds = holds && begins_round(world, who)
+        fx.effect.parameter4 = 0
+        fx.effect.parameter5 = 0
+    } else if holds && fx.effect.parameter4 == aim.id && now.wrapping_sub(fx.effect.parameter5) < gemrb.world.TICKS_PER_SECOND / 2 {
+        holds = false
+        // without the marker a death or a turning would cast in every second refresh (D1071)
+        if condition < DIES {
+            fx.effect.parameter4 = 0
+            fx.effect.parameter5 = 0
+        }
+    }
+    if !holds { return .Applied }
+
+    let .Some(core) = world.core(who) else { return .Applied }
+    let before = core.spell.name
+    for name in stored_spells(fx) {
+        if condition == GOT_HIT && !reaches(mut world, name, target, aim) {
+            world.tell_caster(.Actor(target), gemrb.ie.HCStrings.ContingencyFail, "RED")
+            continue
+        }
+        // before the cast, as the spell can refresh the target (D1093)
+        fx.effect.parameter4 = aim.id
+        fx.effect.parameter5 = now
+        if is_once { end_entry(mut world, target, fx) } else { hold_entry(mut world, target, mut fx) }
+        world.cast_directly(who, .Actor(aim), name, gemrb.world.signed_of(fx.effect.power), true, false)
+    }
+    let _ = world.modify_core(who) { mut c => c.spell.name = before }
+    if is_once { .NotApplied } else { .Applied }
+}
+
+priv fn aim_of(world: gemrb.world.World, fx: gemrb.world.LiveEffect, owner: gemrb.world.ScriptableRef, target: gemrb.world.ActorId) -> Option<gemrb.world.ActorId> {
+    let .Some(actor) = world.actor(target) else { return .None }
+    let .Some(area) = actor.core.area else { return .None }
+    match fx.effect.parameter1 {
+        AT_SELF => .Some(target),
+        AT_LAST_HITTER => {
+            let hitter = world.actor_in(area, actor.core.last.hitter)
+            if hitter is .Some(id) && owner == .Actor(id) { .None } else { hitter }
+        }
+        AT_NEAREST_ENEMY => world.nearest_enemy_of(target, false, false),
+        _ => world.nearest_of(target, false),
+    }
+}
+
+/// Conditions about triggers are asked in each refresh, all others only when a round begins.
+priv fn waits_for_round(condition: u32) -> bool {
+    match condition {
+        GOT_HIT | GOT_ATTACKED | GOT_DAMAGE | HAS_KILLED | DIES | SOMEBODY_DIED | GOT_TURNED => false,
+        _ => true,
+    }
+}
+
+priv fn begins_round(world: gemrb.world.World, owner: gemrb.world.ScriptableRef) -> bool {
+    let round = world.rules.time.round_size
+    if owner is .Actor(id) {
+        let .Some(actor) = world.actor(id) else { return false }
+        return actor.core.ticks % std.num.max(world.adjusted_time(actor, round), 1) == 0
+    }
+    if world.core(owner) is .Some(core) { core.adjusted_ticks % std.num.max(round, 1) == 0 } else { false }
+}
+
+/// Whether the condition holds. A trigger that an earlier refresh has seen does not count.
+priv fn is_met(mut world: gemrb.world.World, fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId, aim: gemrb.world.ActorId) -> bool needs { gemrb.world.Scripts } {
+    let .Some(actor) = world.actor(target) else { return false }
+    let extra = fx.effect.is_variable.to_u32()
+    let state = actor.stat(gemrb.ie.IE_STATE_ID)
+    // with a sign (D1174)
+    let points = gemrb.world.signed_of(actor.base[gemrb.ie.IE_HITPOINTS.to_u64()]).to_i64()
+    let most = gemrb.world.signed_of(actor.stat(gemrb.ie.IE_MAXHITPOINTS)).to_i64()
+    match fx.effect.parameter2 {
+        GOT_HIT => is_new(world, target, HIT_BY),
+        ENEMY_NEAR => world.nearest_enemy_of(target, true, false).is_some(),
+        HALF_HIT_POINTS => points < most / 2,
+        QUARTER_HIT_POINTS => points < most / 4,
+        LOW_HIT_POINTS => points < most / 10,
+        HELPLESS => state & gemrb.ie.STATE_CANTMOVE != 0,
+        IS_POISONED => state & gemrb.ie.STATE_POISONED != 0,
+        GOT_ATTACKED => is_new(world, target, gemrb.world.ATTACKED),
+        WITHIN_4_FEET => is_somebody_within(world, target, 4),
+        WITHIN_10_FEET => is_somebody_within(world, target, 10),
+        EVERY_ROUND => true,
+        GOT_DAMAGE => is_new(world, target, gemrb.world.TOOK_DAMAGE),
+        HAS_KILLED => is_new(world, target, gemrb.world.KILLED),
+        TIME_OF_DAY => aim == target && is_time_of_day(extra, gemrb.world.hour_of(world.game.time)),
+        WITHIN_FEET => is_somebody_within(world, target, extra),
+        HAS_STATE => state & extra != 0,
+        DIES => is_new(world, target, gemrb.world.DIES),
+        // Died([ANYONE])
+        SOMEBODY_DIED => gemrb.world.Scripts.check(mut world, .Actor(target), gemrb.world.Trigger { id: gemrb.world.DIED, object: .Some(gemrb.world.ObjectSelector {}) }),
+        GOT_TURNED => is_new(world, target, gemrb.world.TURNED),
+        HIT_POINTS_BELOW => points < extra.to_i64(),
+        PERCENT_BELOW => points < extra.to_i64() * most / 100,
+        HAS_SPELL_STATE => actor.has_spell_state(extra),
+        _ => false,
+    }
+}
+
+priv fn is_new(world: gemrb.world.World, target: gemrb.world.ActorId, trigger: u16) -> bool {
+    world.matching_trigger(.Actor(target), trigger, gemrb.world.PROCESSED_EFFECTS).is_some()
+}
+
+/// The distance of the nearest one whom the target sees (D1072).
+priv fn is_somebody_within(world: gemrb.world.World, target: gemrb.world.ActorId, feet: u32) -> bool {
+    if world.nearest_of(target, true) is .Some(other) { world.is_within_range(target, other, feet) } else { false }
+}
+
+/// TimeOfDay: the day, the dusk, the night and the morning.
+priv fn is_time_of_day(part: u32, hour: u32) -> bool {
+    match part {
+        0 => hour >= 7 && hour < 21,
+        1 => hour == 21,
+        2 => hour >= 22 || hour < 6,
+        3 => hour == 6,
+        _ => false,
+    }
+}
+
+/// Whether an answer to a hit comes as far as the one who gets it, in feet (D1173). A spell with the range 0 never does.
+priv fn reaches(mut world: gemrb.world.World, name: gemrb.strings.ResRef, target: gemrb.world.ActorId, aim: gemrb.world.ActorId) -> bool needs {
+    std.Log, gemrb.res.Resources
+} {
+    let feet = world.casting_distance(name, .Actor(target))
+    feet != 0 && (feet == gemrb.world.NO_DISTANCE || world.is_within_range(target, aim, feet))
+}
+
+/// The spells of a contingency or a sequencer. The fourth one of C++ is never filled (open point 20).
+priv fn stored_spells(fx: gemrb.world.LiveEffect) -> Vec<gemrb.strings.ResRef> {
+    [name for name in [fx.effect.resource, fx.effect.resource2, fx.effect.resource3] if !name.is_empty()]
+}
+
+/// The first application with a third parameter takes the spells out of the book.
+priv fn use_up_stored(mut world: gemrb.world.World, fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId) needs { gemrb.res.Resources } {
+    if fx.effect.first_apply == 0 || fx.effect.parameter3 == 0 { return }
+    for name in stored_spells(fx) {
+        if !gemrb.res.Resources.has(gemrb.world.name_of(name), gemrb.res.ResType.Spl.format(), false) { continue }
+        let _ = world.modify_actor(target) { mut a => { let _ = a.spellbook.cast(name) } }
+    }
+}
+
+/// fx_create_contingency and fx_create_spell_sequencer: a member gets the window to choose the spells.
+fn offer_sequencer(mut world: gemrb.world.World, fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId, is_sequencer: bool) -> Result {
+    if !is_sequencer && world.is_in_cutscene() { return .NotApplied }
+    let .Some(actor) = world.actor(target) else { return .NotApplied }
+    let (source, member) = (fx.effect.source_name, actor.party_slot.to_u32())
+    if world.rules.opcode(if is_sequencer { "Sequencer:Store" } else { "CastSpellOnCondition" }) is .Some(opcode) && actor.effects.find_opcode_from(opcode, source).is_some() {
+        world.tell_caster(.Actor(target), if is_sequencer { gemrb.ie.HCStrings.SequencerDupe } else { gemrb.ie.HCStrings.ContingencyDupe })
+        return .NotApplied
+    }
+    if member == 0 { return .NotApplied }
+    world.report(.Window(.Sequencer(gemrb.world.SequencerWindow { member, level: fx.effect.parameter1, count: fx.effect.parameter2, is_sequencer })))
+    // the window reads which spell it is for, as that one is not cast but applied
+    if !is_sequencer { let _ = world.modify_core(.Actor(target)) { mut c => c.last.spell_on_me = gemrb.world.number_of_spell(source) } }
+    .NotApplied
+}
+
+/// fx_store_spell_sequencer
+fn store_sequencer(mut world: gemrb.world.World, fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId) -> Result needs { gemrb.res.Resources } {
+    show_icon(mut world, target, gemrb.ie.PI.SEQUENCER)
+    use_up_stored(mut world, fx, target)
+    .Applied
+}
+
+/// fx_activate_spell_sequencer: the stored one of the owner ends, and its spells reach the target (D1172).
+fn activate_sequencer(mut world: gemrb.world.World, fx: gemrb.world.LiveEffect, owner: Option<gemrb.world.ScriptableRef>, target: gemrb.world.ActorId) -> Result needs {
+    std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.GuiRules
+} {
+    let .Some(.Actor(id)) = owner else { return .NotApplied }
+    let .Some(actor) = world.actor(id) else { return .NotApplied }
+    let .Some(opcode) = world.rules.opcode("Sequencer:Store") else { return .NotApplied }
+    let .Some(place) = actor.effects.find_opcode(opcode) else { return .NotApplied }
+    let (stored, before) = (actor.effects.effects[place].clone(), actor.core.spell.name)
+    // both before the casts, as a spell can refresh the owner or the target
+    end_entry(mut world, id, stored)
+    end_entry(mut world, target, fx)
+    for name in stored_spells(stored) { world.cast_directly(.Actor(id), .Actor(target), name, gemrb.world.signed_of(fx.effect.caster_level), false, false) }
+    let _ = world.modify_actor(id) { mut a => a.core.spell.name = before }
+    .NotApplied
+}

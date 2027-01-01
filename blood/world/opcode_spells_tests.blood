@@ -14,7 +14,7 @@ priv fn spell_files(game: str, kind: str) -> gemrb.res.Manager needs { std.Log, 
     let state = if game == "bg2ee" { "gemrb/tests/resources/effects/ee" } else { "gemrb/tests/resources/state/orders" }
     let projectiles = "gemrb/tests/resources/projectiles"
     match kind {
-        "casts" => game_files(game, state, "$projectiles/casting", projectiles)?,
+        "casts" | "conditions" | "hours" | "near contingencies" | "low contingencies" | "answers in range" | "sequencers" | "projected images" => game_files(game, state, "$projectiles/casting", projectiles)?,
         "monsters" | "familiars" => game_files(game, state, SPELL_FILES, projectiles)?,
         _ => game_files(game, state, SPELL_FILES, "gemrb/tests/resources/state/learning")?,
     }
@@ -318,6 +318,19 @@ priv fn opcode_spell_lists(game: str) needs {
 
 test "T796 lists of spells, the button to identify and variables" { provide { std.sys.Host, std.Log.Null } { check_opcodes("spell lists", ["bg2"])? } }
 
+/// Creatures that come after a delay: C++ takes the end of their summons for a length (D1010).
+priv fn ends_as_cpp(mut world: World, newcomers: [ActorId]) fails { NotFound } {
+    let (leaves, now) = (world.rules.opcode("UnsummonCreature").get()?, world.game.time)
+    for id in newcomers {
+        let _ = world.modify_actor(id) { mut a => for i in 0..a.effects.effects.len() {
+            if a.effects.effects[i].effect.opcode != leaves { continue }
+            let end = a.effects.effects[i].effect.duration
+            a.effects.effects[i].second_delay = end
+            a.effects.effects[i].effect.duration = end * 15 + now
+        } }
+    }
+}
+
 priv fn opcode_monsters(game: str) needs {
     Notes, Effects, Scripts, GuiRules, Creatures, std.Log, gemrb.res.Resources, std.sys.Fs, std.test.Asserts
 } fails { AreaError, NotFound, std.Malformed, std.sys.IoError } {
@@ -325,7 +338,6 @@ priv fn opcode_monsters(game: str) needs {
     let area = world.game.current.get()?
     let index = world.find_area(area).get()?
     let owners: [Option<ScriptableRef>; 4] = [.Some(.Actor(member)), .Some(.Actor(enemy)), .Some(first_door(world)), .None]
-    let leaves = world.rules.opcode("UnsummonCreature").get()?
     let v = gemrb.testkit.Vectors.new()
     let inputs = gemrb.testkit.Inputs.new(7744)
     for n in 0u64..300 {
@@ -357,16 +369,7 @@ priv fn opcode_monsters(game: str) needs {
             let head = begin_step(mut world, who, result, LATER_TICKS, step)
             if step != 0 {
                 for id in newcomers { world.refresh_effects(id) }
-                // C++ takes the end of a summons with a delay for a length (D1010)
-                for id in world.areas[index].actors[count + newcomers.len()..].to_vec() {
-                    let now = world.game.time
-                    let _ = world.modify_actor(id) { mut a => for i in 0..a.effects.effects.len() {
-                        if a.effects.effects[i].effect.opcode != leaves { continue }
-                        let end = a.effects.effects[i].effect.duration
-                        a.effects.effects[i].second_delay = end
-                        a.effects.effects[i].effect.duration = end * 15 + now
-                    } }
-                }
+                ends_as_cpp(mut world, world.areas[index].actors[count + newcomers.len()..].to_vec())?
             }
             let facts = opcode_facts(mut world, before, mut rng)?
             let triggers = if owner is .Some(one) { triggers_text(world, one) } else { "-" }
@@ -550,6 +553,20 @@ test "T798 a familiar that a member marks is the one of this member (D1067)" {
                 let (world, first, _, _) = later_world()?
                 for caster in [first, member(mut world, at(700, 900))?, member(mut world, at(700, 1000))?] {
                     assert owner_of_marked(mut world, caster, 0)? == world.actor(caster).get()?.party_slot.to_u32() - 1
+                }
+            }
+        }
+    }
+}
+
+test "T804 a familiar that one member marks and another has summoned is the one of the caster (D1067)" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { Without(spell_files("bg2", "familiars")?, "fistweap"), Creatures.Files, Scripts.Off, Noted } {
+            provide { TiedEffects } {
+                let (world, first, _, _) = later_world()?
+                let second = member(mut world, at(700, 900))?
+                for (caster, summoner) in [(first, second), (second, first)] {
+                    assert owner_of_marked(mut world, caster, summoner.id)? == world.actor(caster).get()?.party_slot.to_u32() - 1
                 }
             }
         }

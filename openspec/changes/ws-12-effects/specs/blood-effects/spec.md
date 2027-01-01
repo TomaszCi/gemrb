@@ -543,3 +543,167 @@ An effect SHALL find the world as the effects before it have left it.
 - **GIVEN** a game that makes critical things sellable, and a member who wears one with an effect
 - **WHEN** a Blood test petrifies, imprisons or replaces the member by an effect with a delay, and refreshes them after it
 - **THEN** the effect works once (D1171): one death is told, and one creature comes
+
+### Requirement: R353 What the second review of stage 3 left
+What the second review of stage 3 left without a test SHALL have one.
+
+#### Scenario: T804 Ammunition of before, markers of members, protections at 0 and a move without an area
+- **GIVEN** somebody who puts on arrows and then a dagger, a familiar that one member marks and another has summoned, a bounce and a protection that count a spell down to 0, and somebody without an area
+- **WHEN** a Blood test applies the effect for each of them
+- **THEN** in BG2 the type of the arrows does not count (D1170)
+- **AND** the owner of the familiar is the caster (D1067)
+- **AND** the bounce and the protection end with their sound, and the spell that gives one stops at its own protection
+- **AND** a dimension door leaves the place of somebody without an area as it is (D1068)
+
+### Requirement: R354 Numbers, states and things of the last opcodes
+The opcodes from 0xe7 on SHALL change stats, states and the use of things as in C++, except for the listed differences.
+
+#### Scenario: T805 The last plain numbers
+- **GIVEN** each opcode that changes a stat, sets a stat or names a song or a spell for a backstab, and critical hits for a kind of weapon
+- **WHEN** a Blood test applies them with each kind of change, with and without a delay, and refreshes the target
+- **THEN** the stats, the song, the list and the results are those of C++
+- **AND** a bonus for a kind of weapon stays while another one is in use, adds nothing then, and works again from the next refresh on when its weapon is back (D1180)
+
+#### Scenario: T806 Concealment, a bonus to hit and a dodge
+- **GIVEN** concealments of 0 to 100 percent on both sides of a blow, a bonus to hit that lasts for good, and dodges with their special bits
+- **WHEN** a Blood test applies them, refreshes the actors and lets one attack
+- **THEN** the chance to miss is the percentage itself, at most 100, in the opcode and in the attack (D1077)
+- **AND** the bonus to hit stays in each refresh (D1078)
+- **AND** the special bits of a dodge stay when its number changes (D1079), and go when their effect ends (D1080)
+
+#### Scenario: T807 Skins, states, eyes and stats by their number
+- **GIVEN** the stone skin of a golem, states by their number, the seven eyes, the check of a modal state, and stats from 0 to 401
+- **WHEN** a Blood test applies them to the living and the dead
+- **THEN** stats, states, icons, spells, sounds and the opcode that takes over are those of C++
+
+#### Scenario: T808 Things that only some may use
+- **GIVEN** effects that permit or forbid a thing by allegiance, race, class, name or script name
+- **WHEN** a Blood test applies them, changes the actor and refreshes
+- **THEN** who may use the thing is as in C++
+- **AND** it follows the actor in each refresh (D1082)
+
+### Requirement: R355 Contingencies and sequencers
+Spells that wait for a condition or an order SHALL be cast once for each time that it holds.
+
+#### Scenario: T809 Casts on a condition
+- **GIVEN** an effect with each condition and each aim, hit points, enemies and friends at several distances
+- **WHEN** a Blood test refreshes the target at the beginning of a round and at other ticks
+- **THEN** the casts, icons, used spells and messages are those of C++
+- **AND** the conditions for a death and a turning hold too, with the same limit of half a second (D1071)
+- **AND** the distance of an enemy is that of the nearest one whom the target sees (D1072, D1091)
+- **AND** the range of an answer to a hit is in feet (D1173), and hit points below 0 count as low ones (D1174)
+
+#### Scenario: T810 A cast that refreshes its target
+- **GIVEN** a contingency and a fire shield whose spell refreshes the one who casts it
+- **WHEN** a Blood test lets their condition hold
+- **THEN** each spell of the effect itself is cast once, the contingency ends and the shield stays (D1093)
+
+#### Scenario: T811 Sequencers
+- **GIVEN** a member and a stranger, and a sequencer with one to three spells
+- **WHEN** a Blood test asks for a sequencer, stores it and activates it
+- **THEN** the events, messages, used spells and casts are those of C++
+- **AND** a spell that refreshes its caster does not start the sequencer again (D1172)
+
+#### Scenario: T812 An inner effect that ends the outer one
+- **GIVEN** an ApplyEffect in the list whose file removes all effects of this opcode, and one whose file refreshes the target
+- **WHEN** a Blood test refreshes the target
+- **THEN** the first one has ended, as in C++
+- **AND** the second one works once in each refresh and stays in the list (D1062)
+
+### Requirement: R356 Copies, life, lost things and spells given back
+Images SHALL follow their master, and things, hit points and used spells SHALL change as in C++, except for the listed differences.
+
+#### Scenario: T813 Projected images
+- **GIVEN** a caster with things, a book and effects, and each kind of image
+- **WHEN** a Blood test makes the image
+- **THEN** its stats, things, book, script, spell and end are those of C++
+- **AND** its effects are those of the caster with the same numbers and times, they do not reach the party, and an image with a delay is made once, also if another one waits or if it comes from an inner effect, and a repetition makes one each time (D1094)
+
+#### Scenario: T814 Images and their masters
+- **GIVEN** a master with an image of each kind
+- **WHEN** a Blood test refreshes both, interrupts a cast of the master, or lets one of them die
+- **THEN** the master is invisible or held, and the image vanishes, as in C++
+
+#### Scenario: T815 Things that fall, last for days or lose their charges
+- **GIVEN** worn and carried things, cursed ones, and things with charges
+- **WHEN** a Blood test lets them fall, makes things for some days and drains charges
+- **THEN** what is carried and what lies there is as in C++
+- **AND** an effect with a delay lets one weapon fall (D1175)
+- **AND** a thing for some days breaks at its hour (D1076), and a familiar without a first member gets nothing (D1087)
+
+#### Scenario: T816 Raising all, swapping hit points and disintegrating
+- **GIVEN** a party in two areas with living and dead members, and two actors with other hit points
+- **WHEN** a Blood test raises the party, swaps the hit points and disintegrates who fits and who does not
+- **THEN** places, states, hit points and the death in the next refresh are those of C++
+- **AND** without an owner the members are raised where they are, and nothing ends (D1176)
+
+#### Scenario: T817 Spells used up and given back
+- **GIVEN** books with used spells of several levels
+- **WHEN** a Blood test uses up spells, gives them back by an effect, by a spell trap and by a rest of less than 8 hours
+- **THEN** an effect gives back one spell, of the highest used level up to its own (D1089), of the books that its kind names (D1088, D1090)
+- **AND** a short rest gives back spells of 10 levels for each hour, the lowest level first and wizard before priest
+- **AND** a magical rest gives back all, as in C++
+
+### Requirement: R357 Effects that end, change and cast others
+Effects SHALL find, end and change other effects as in C++, and an effect that applies another one SHALL do so once in each refresh.
+
+#### Scenario: T818 Effects that end others
+- **GIVEN** somebody with effects that share an opcode, a parameter, a resource or a source
+- **WHEN** a Blood test applies each cure and removal
+- **THEN** the effects that end, and the states and icons that go, are those of C++
+
+#### Scenario: T819 Effects that repeat and curse
+- **GIVEN** files with an effect, and each kind of repetition
+- **WHEN** a Blood test refreshes the target for some rounds
+- **THEN** how often the inner effect works is as in C++
+- **AND** an inner effect that refreshes the target is applied once (D1175)
+
+#### Scenario: T820 Slow poison
+- **GIVEN** each kind of poison, and a wound
+- **WHEN** a Blood test slows it and runs its whole time
+- **THEN** each kind that hurts by its frequency does less damage and ends when it would have ended (D1086)
+- **AND** a percentage that is small still comes to its sum, only later, and a snake bite and an envenomed blade stay as they are
+
+#### Scenario: T821 Static charge
+- **GIVEN** a charge with and without a spell, with a neighbour and without
+- **WHEN** a Blood test lets it strike until it is used up
+- **THEN** the times, texts and damage are those of C++
+- **AND** nobody in the area ends nothing (D1084), the flags of its saving throw reach the blow (D1092), and a victim that strikes back does not start the charge again (D1175)
+
+#### Scenario: T822 Spells and creatures from lists
+- **GIVEN** lists of effects, wishes, a protection from a spell with its text, and tables of monsters
+- **WHEN** a Blood test applies them to targets that fit and that do not
+- **THEN** spells, texts, creatures and results are those of C++
+- **AND** a wish is a row that fits the wisdom, or none (D1081), and without the table no monster comes (D1083)
+
+### Requirement: R358 The area and the game
+Effects SHALL change the area, its projectiles and pictures, the map, the weather, the time and the variables as in C++, except for the listed differences.
+
+#### Scenario: T823 Traps, notes, far sight and tracks
+- **GIVEN** a thief with several skills, traps in the area, enemies, notes, and areas that are hard to track in
+- **WHEN** a Blood test sets traps, writes and removes notes, looks far away and looks for tracks
+- **THEN** texts, traps, notes, explored places, events and random draws are those of C++
+- **AND** an enemy counts if each of the two sees the other (D1091), and a trap that waited is set once (D1175)
+- **AND** a trap that comes from a spell of the thief is set where he stands, and the other effects of the spell reach him
+- **AND** in the second edition more skill makes tracking better (D1085)
+
+#### Scenario: T824 Projectiles and animations of an area
+- **GIVEN** several projectiles in the air, and animations of the area
+- **WHEN** a Blood test removes projectiles, shows hits and changes animations
+- **THEN** projectiles, pictures and the list of the target are those of C++
+- **AND** each projectile of the area that fits is removed (D1070), and a missing owner ends nothing (D1176)
+- **AND** a projectile that removes its own number has no effects for its further targets, and is gone or burns down as in C++
+
+#### Scenario: T825 Pushing and jumping
+- **GIVEN** creatures of several sizes, a wind in each direction, and enemies near and far
+- **WHEN** a Blood test refreshes them for some ticks, and lets one jump to an enemy
+- **THEN** places, colors and random draws are those of C++
+- **AND** without a living enemy whom he sees nobody jumps and nothing is drawn (D1179)
+
+#### Scenario: T826 Time, weather, shaking, cutscenes, variables and texts
+- **GIVEN** a game with variables, a party and a list of texts
+- **WHEN** a Blood test stops the time, changes the weather, shakes the screen, begins a cutscene, sets and adds to variables and shows texts over a head
+- **THEN** the state of the game, its events and the action of the cutscene are those of C++
+- **AND** long names of variables are whole, and a part with fewer than 8 letters ends them (D1073, D1074)
+- **AND** a spoken line over the head uses the channel and the place of any other one
+- **AND** a shaking without an end lasts one round (D1075)

@@ -254,6 +254,12 @@ fn mirror_images(mut world: gemrb.world.World, fx: gemrb.world.LiveEffect, targe
     .Applied
 }
 
+/// SetGradient with the color of a stone skin.
+fn color_as_stone(mut world: gemrb.world.World, target: gemrb.world.ActorId) needs { std.Log, gemrb.res.Resources } {
+    let _ = world.modify_actor(target) { mut a => for i in 0u64..7 { a.modified[gemrb.ie.IE_COLORS.to_u64() + i] = SKIN_COLOR * 0x01010101 } }
+    world.color_figure(target, [SKIN_COLOR; 7], true)
+}
+
 /// fx_stoneskin_modifier. The second parameter adds the dice in the enhanced editions, and makes it an iron skin in the other games.
 fn stone_skin(mut world: gemrb.world.World, mut fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId) -> Result needs {
     std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.GuiRules
@@ -270,11 +276,8 @@ fn stone_skin(mut world: gemrb.world.World, mut fx: gemrb.world.LiveEffect, targ
     }
     if has_state(world, target, gemrb.ie.STATE_DEAD) { return .NotApplied }
     let is_iron = kind != 0 && !is_enhanced
-    let _ = world.modify_actor(target) { mut a =>
-        let _ = a.set_spell_state(if is_iron { gemrb.ie.SS_IRONSKIN } else { gemrb.ie.SS_STONESKIN })
-        if !is_iron { for i in 0u64..7 { a.modified[gemrb.ie.IE_COLORS.to_u64() + i] = SKIN_COLOR * 0x01010101 } }
-    }
-    if !is_iron { world.color_figure(target, [SKIN_COLOR; 7], true) }
+    let _ = world.modify_actor(target) { mut a => let _ = a.set_spell_state(if is_iron { gemrb.ie.SS_IRONSKIN } else { gemrb.ie.SS_STONESKIN }) }
+    if !is_iron { color_as_stone(mut world, target) }
     set_to(mut world, target, gemrb.ie.IE_STONESKINS, fx.effect.parameter1, false)
     show_icon(mut world, target, gemrb.ie.PI.STONESKIN)
     .Applied
@@ -292,4 +295,72 @@ fn reveal_area(mut world: gemrb.world.World, fx: gemrb.world.LiveEffect, target:
     let .Some(i) = world.find_area(area) else { return .Applied }
     world.areas[i].fill_explored(fx.effect.parameter2 == 0 || fx.effect.parameter1 != 0)
     .NotApplied
+}
+
+/// fx_protection_from_string: whoever shows a text looks for the effect with the second parameter 0.
+fn no_text(mut fx: gemrb.world.LiveEffect) -> Result {
+    fx.effect.parameter2 = 0
+    .Applied
+}
+
+/// fx_no_backstab_modifier
+fn no_backstab(mut world: gemrb.world.World, fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId) -> Result needs {
+    std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.GuiRules
+} {
+    // each of the games asks for another one of the three
+    let _ = world.modify_actor(target) { mut a =>
+        a.modified[gemrb.ie.IE_EXTSTATE_ID.to_u64()] |= gemrb.ie.EXTSTATE_NO_BACKSTAB
+        let _ = a.set_spell_state(gemrb.ie.SS_NOBACKSTAB)
+    }
+    sets(mut world, fx, target, gemrb.ie.IE_DISABLEBACKSTAB)
+}
+
+// kinds of Usability:ItemUsability beside those of `World.matches_ids`
+const BY_LONG_NAME: u32 = 10
+const BY_SCRIPT_NAME: u32 = 11
+
+/// Whether the long name is this text of the game. Without the texts only its number can tell.
+priv fn has_long_name(world: gemrb.world.World, actor: gemrb.world.Actor, text: u32) -> bool {
+    let .Some(texts) = world.texts else { return actor.long_name.is_empty() && actor.long_name_ref == text }
+    let wanted = texts.get_cloned(text.to_u64()) ?? ""
+    if actor.long_name.is_empty() { (texts.get_cloned(actor.long_name_ref.to_u64()) ?? "") == wanted } else { actor.long_name == wanted }
+}
+
+/// fx_item_usability. The mark is written in each application (D1082).
+fn usability(mut world: gemrb.world.World, mut fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId) -> Result {
+    let .Some(actor) = world.actor(target) else { return .NotApplied }
+    let (value, kind, name) = (fx.effect.parameter1, fx.effect.parameter2, fx.effect.resource)
+    let is_meant = if (kind == BY_LONG_NAME && value == gemrb.world.NO_TEXT) || (kind == BY_SCRIPT_NAME && name.is_empty()) {
+        // whom a player has made
+        actor.stat(gemrb.ie.IE_MC_FLAGS) & gemrb.ie.MC_EXPORTABLE != 0
+    } else if kind == BY_LONG_NAME {
+        has_long_name(world, actor, value)
+    } else if kind == BY_SCRIPT_NAME {
+        gemrb.strings.VarName.from_field(name.to_bytes()) == actor.core.name
+    } else { world.matches_ids(target, kind, value) }
+    // the power 0 is against those who are meant, and 1 against all others
+    let is_forbidden = (is_meant && fx.effect.power == 0) || (!is_meant && fx.effect.power == 1)
+    fx.effect.parameter3 = if is_forbidden { 1 } else { 0 }
+    .Applied
+}
+
+/// fx_resist_spell_and_message: as `protects_from_spell2`, with a text if the spell stops here.
+fn protects_from_spell3(mut world: gemrb.world.World, mut fx: gemrb.world.LiveEffect, owner: Option<gemrb.world.ScriptableRef>, target: gemrb.world.ActorId) -> Result needs {
+    std.Log, gemrb.res.Resources
+} {
+    if !is_targeted(mut world, owner, target, fx.effect.parameter1, fx.effect.parameter2, fx) { return .NotApplied }
+    if world.rules.opcode("Protection:Spell2") is .Some(opcode) { fx.effect.opcode = opcode }
+    let name = fx.effect.resource
+    if name != fx.effect.source_name { return .Applied }
+    let text = gemrb.world.NO_TEXT
+    if world.load_item(name) is .Some(item) { text = item.name } else {
+        // a part of a spell can have one letter more than the spell itself
+        for known in [name, gemrb.strings.ResRef.from_bytes(first_letters(name))] {
+            if !gemrb.res.Resources.has(gemrb.world.name_of(known), gemrb.res.ResType.Spl.format(), false) { continue }
+            if world.spell(known) is .Some(spell) { text = spell.data.name }
+            break
+        }
+    }
+    if text != gemrb.world.NO_TEXT { tell(mut world, target, gemrb.ie.HCStrings.ResResisted, [gemrb.world.Token { name: "RESOURCE", value: "$text" }]) }
+    .Aborted
 }

@@ -46,6 +46,19 @@ const IMMUNE_TO_LEVELS: u32 = 4
 
 const HIGHEST_SPELL_LEVEL: i32 = 9
 
+/// MAX_STATS
+const CHANGED_STATS: u64 = 256
+
+// numbers of Stat:SetStat behind the stats: bonuses to kinds of damage, and what somebody can carry
+const FIRST_DAMAGE_BONUS: u32 = 387
+const WEIGHT_ALLOWANCE: u32 = 400
+
+/// The kinds of DamageBonusModifier2 for the numbers from FIRST_DAMAGE_BONUS on.
+const DAMAGE_BONUSES: [u32; 13] = [4, 2, 9, 3, 1, 8, 6, 5, 10, 7, 11, 12, 13]
+
+/// IE_SPL_SONG: outside of IWD2 no book has this number, so older songs stay in the list.
+const OTHER_SONG_BOOK: u32 = 5
+
 /// BASE_MOD or STAT_MOD. An unknown kind of change is none.
 priv fn change(mut world: gemrb.world.World, target: gemrb.world.ActorId, stat: u32, value: u32, kind: u32, permanent: bool) needs {
     std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.GuiRules
@@ -95,6 +108,12 @@ fn end_entry(mut world: gemrb.world.World, target: gemrb.world.ActorId, fx: gemr
     ended.effect.timing = gemrb.world.JUST_EXPIRED
     ended.is_over = is_over
     keep(mut world, target, ended)
+}
+
+/// Holds the place of an effect that stays in the list, before its handler does what can refresh the target: it works only once, and what ends it meanwhile wins.
+fn hold_entry(mut world: gemrb.world.World, target: gemrb.world.ActorId, mut fx: gemrb.world.LiveEffect) {
+    fx.is_working = true
+    keep(mut world, target, fx)
 }
 
 /// The dice of an effect without an amount, in its first application.
@@ -439,7 +458,7 @@ fn level_immunity(mut world: gemrb.world.World, fx: gemrb.world.LiveEffect, targ
     immunity(mut world, target, IMMUNE_TO_LEVELS)
 }
 
-/// The second parameter is the new value of the stat, in each refresh: fx_dontjump_modifier, fx_auracleansing_modifier, fx_see_invisible_modifier, fx_ignore_dialogpause_modifier
+/// The second parameter is the new value of the stat, in each refresh: fx_dontjump_modifier, fx_auracleansing_modifier, fx_see_invisible_modifier, fx_ignore_dialogpause_modifier and others
 fn sets(mut world: gemrb.world.World, fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId, stat: u32) -> Result needs {
     std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.GuiRules
 } {
@@ -610,5 +629,177 @@ fn level_drain(mut world: gemrb.world.World, mut fx: gemrb.world.LiveEffect, tar
         keep(mut world, target, fx)
         add_to(mut world, target, gemrb.ie.IE_HITPOINTS, less, true)
     }
+    .Applied
+}
+
+/// fx_no_circle_state
+fn no_circle(mut world: gemrb.world.World, target: gemrb.world.ActorId) -> Result needs {
+    std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.GuiRules
+} {
+    set_to(mut world, target, gemrb.ie.IE_NOCIRCLE, 1, false)
+    .Applied
+}
+
+/// fx_title_modifier
+fn title(mut world: gemrb.world.World, fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId) -> Result needs {
+    std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.GuiRules
+} {
+    set_to(mut world, target, if fx.effect.parameter2 != 0 { gemrb.ie.IE_TITLE2 } else { gemrb.ie.IE_TITLE1 }, fx.effect.parameter1, false)
+    .Applied
+}
+
+/// fx_change_backstab
+fn backstab_spell(mut world: gemrb.world.World, fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId) -> Result {
+    let _ = world.modify_actor(target) { mut a => a.backstab_spell = fx.effect.resource }
+    .Applied
+}
+
+/// fx_proficiency: only if the stat is lower.
+fn proficiency(mut world: gemrb.world.World, fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId) -> Result needs {
+    std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.GuiRules
+} {
+    let (value, stat) = (fx.effect.parameter1, fx.effect.parameter2)
+    if stat.to_u64() >= CHANGED_STATS { return .NotApplied }
+    if number_of(world, target, stat, false) < value { set_to(mut world, target, stat, value, false) }
+    .Applied
+}
+
+/// fx_berserkstage2_modifier
+fn berserk_second(mut world: gemrb.world.World, fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId) -> Result needs {
+    std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.GuiRules
+} {
+    set_state(mut world, target, gemrb.ie.STATE_BERSERK)
+    sets(mut world, fx, target, gemrb.ie.IE_BERSERKSTAGE2)
+}
+
+/// fx_change_bardsong: ends the songs with other numbers.
+fn bard_song(mut world: gemrb.world.World, fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId) -> Result needs { std.Log, gemrb.res.Resources } {
+    if world.rules.opcode("ChangeBardSong") is .Some(opcode) {
+        let book = if world.rules.has(gemrb.ie.GFFlags.RULES_3ED) { gemrb.world.SONG_BOOK.to_u32() } else { OTHER_SONG_BOOK }
+        let count = world.spell_list(target, 1u32 << book).len().to_u32()
+        let _ = world.modify_actor(target) { mut a => for i in 0u32..count { if i != fx.effect.parameter2 { a.effects.remove_parameter2(opcode, i) } } }
+    }
+    let _ = world.modify_actor(target) { mut a => a.bard_song = fx.effect.resource }
+    .Applied
+}
+
+/// fx_backstab_modifier
+fn backstab(mut world: gemrb.world.World, mut fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId) -> Result needs {
+    std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.GuiRules
+} {
+    if fx.effect.timing == PERMANENT { fx.effect.timing = gemrb.world.PERMANENT_AFTER_BONUSES }
+    in_list(mut world, fx, target, gemrb.ie.IE_BACKSTABDAMAGEMULTIPLIER)
+}
+
+/// fx_explore_modifier
+fn explore(mut world: gemrb.world.World, fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId) -> Result needs {
+    std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.GuiRules
+} {
+    set_to(mut world, target, gemrb.ie.IE_EXPLORE, if fx.effect.parameter2 != 0 { fx.effect.parameter1 } else { 1 }, false)
+    .Applied
+}
+
+/// fx_summon_disable
+fn disable_summons(mut world: gemrb.world.World, fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId) -> Result needs {
+    std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.GuiRules
+} {
+    set_to(mut world, target, gemrb.ie.IE_SUMMONDISABLE, 1, false)
+    set_to(mut world, target, gemrb.ie.IE_CASTERHOLD, 1, false)
+    if fx.effect.parameter2 == 1 { set_to(mut world, target, gemrb.ie.IE_AVATARREMOVAL, 1, false) }
+    .Applied
+}
+
+/// fx_chaos_shield_modifier
+fn chaos_shield(mut world: gemrb.world.World, fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId) -> Result needs {
+    std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.GuiRules
+} {
+    add_to(mut world, target, gemrb.ie.IE_CHAOSSHIELD, fx.effect.parameter1, false)
+    show_icon(mut world, target, if fx.effect.parameter2 != 0 { gemrb.ie.PI.CSHIELD } else { gemrb.ie.PI.CSHIELD2 })
+    world.set_overlay(target, gemrb.ie.OV_BOUNCE)
+    .Applied
+}
+
+/// fx_force_surge_modifier
+fn force_surge(mut world: gemrb.world.World, fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId) -> Result needs {
+    std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.GuiRules
+} {
+    change(mut world, target, gemrb.ie.IE_FORCESURGE, 1, fx.effect.parameter2, false)
+    .Applied
+}
+
+/// fx_scripting_state
+fn scripting_state(mut world: gemrb.world.World, fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId) -> Result needs {
+    std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.GuiRules
+} {
+    // the number 100 is behind the last stat and changes nothing
+    if fx.effect.parameter2 > 100 { return .NotApplied }
+    set_to(mut world, target, gemrb.ie.IE_SCRIPTINGSTATE1 + fx.effect.parameter2, fx.effect.parameter1, false)
+    .Applied
+}
+
+/// fx_critical_hit_modifier. While the weapon does not fit, or has no file, it stays and adds nothing (D1176, D1180).
+fn critical_bonus(mut world: gemrb.world.World, fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId) -> Result needs {
+    std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.GuiRules
+} {
+    let .Some(actor) = world.actor(target) else { return .NotApplied }
+    let weapon = actor.weapons[if actor.used_left_hand { 1u64 } else { 0 }]
+    if !world.is_about_weapon(target, weapon, fx.effect) { return .Applied }
+    in_list(mut world, fx, target, gemrb.ie.IE_CRITICALHITBONUS)
+}
+
+/// Adds 0 to 100 percent to one half of IE_ETHEREALNESS: the concealment in the low byte, or above it the malus for the own blows. Neither gets more than 100, and the limit of the stat would cut the malus (D1077).
+fn conceal(mut world: gemrb.world.World, target: gemrb.world.ActorId, amount: i32, is_malus: bool) {
+    let percent = std.num.clamp(amount, 0, 100)
+    let _ = world.modify_actor(target) { mut a =>
+        let now = a.modified[gemrb.ie.IE_ETHEREALNESS.to_u64()]
+        let (malus, own) = (now >> 8, now & 0xff)
+        if is_malus { malus = std.num.min(malus + gemrb.world.to_bits(percent), 100) } else { own = std.num.min(own + gemrb.world.to_bits(percent), 100) }
+        a.modified[gemrb.ie.IE_ETHEREALNESS.to_u64()] = malus << 8 | own
+    }
+}
+
+/// fx_set_concealment: 0 to 100 percent, in the low byte for the target and above it against the target (D1077).
+fn concealment(mut world: gemrb.world.World, fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId) -> Result {
+    conceal(mut world, target, gemrb.world.signed_of(fx.effect.parameter1), fx.effect.parameter2 != 0)
+    .Applied
+}
+
+/// fx_uncanny_dodge. The special bits stay when the number changes (D1079), and go when their effect ends (D1080).
+fn uncanny_dodge(mut world: gemrb.world.World, fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId) -> Result needs { std.Log } {
+    let amount = fx.effect.parameter1
+    if gemrb.world.signed_of(amount) < 0 {
+        gemrb.log.error("FXOpcodes", "fx_uncanny_dodge does not support negative modifiers!")
+        return .Applied
+    }
+    // without the limit of the stat, which has no room for the bits
+    let _ = world.modify_actor(target) { mut a =>
+        let now = a.modified[gemrb.ie.IE_UNCANNY_DODGE.to_u64()]
+        a.modified[gemrb.ie.IE_UNCANNY_DODGE.to_u64()] = if amount == 0 { 0 } else if amount <= 0xff { (now & ~0xff) | amount } else { now | amount }
+    }
+    .Applied
+}
+
+/// fx_set_stat: the low word of the second parameter is the stat, the high one the kind of the change.
+fn set_stat(mut world: gemrb.world.World, mut fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId) -> Result needs {
+    std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.GuiRules
+} {
+    let (stat, kind) = (fx.effect.parameter2 & 0xffff, fx.effect.parameter2 >> 16)
+    if stat >= FIRST_DAMAGE_BONUS && stat < WEIGHT_ALLOWANCE {
+        let .Some(opcode) = world.rules.opcode("DamageBonusModifier2") else { return .NotApplied }
+        fx.effect.opcode = opcode
+        fx.effect.parameter2 = DAMAGE_BONUSES[(stat - FIRST_DAMAGE_BONUS).to_u64()]
+        return damage_bonus_by_kind(mut world, fx, target)
+    }
+    if stat == WEIGHT_ALLOWANCE { stat = gemrb.ie.IE_ENCUMBRANCE }
+    if stat.to_u64() >= CHANGED_STATS { return .NotApplied }
+    change(mut world, target, stat, fx.effect.parameter1, kind, false)
+    .Applied
+}
+
+/// fx_save_bonus
+fn save_bonus(mut world: gemrb.world.World, fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId) -> Result needs {
+    std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.GuiRules
+} {
+    for stat in SAVING_THROWS { change(mut world, target, stat, fx.effect.parameter1, fx.effect.parameter2, false) }
     .Applied
 }

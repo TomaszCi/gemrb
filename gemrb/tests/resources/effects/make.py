@@ -8,6 +8,8 @@
 blood/e2e/WorldVectorsEffects.h and blood/world/effect_services_tests.blood use them. Those in bodies are for ApplyEffect, in blood/e2e/WorldVectorsOpcodes.h and blood/world/opcode_bodies_tests.blood.
 Those in places are for the opcodes of movement, pictures and texts, in the same header and blood/world/opcode_places_tests.blood.
 Those in spells are for the opcodes of spells, summoned monsters and familiars, in the same header and blood/world/opcode_spells_tests.blood.
+Those in lists are for static charges, lists, wishes and tables of monsters, in the same header and blood/world/opcode_effects_tests.blood.
+Those in area are for traps, lists of projectiles and texts, in the same header and blood/world/opcode_area_tests.blood.
 """
 
 import struct
@@ -17,7 +19,7 @@ HERE = Path(__file__).parent
 
 CHARISMA, CONSTITUTION, FATIGUE, MARK, DIMENSION_DOOR, SPELL_HIT = 6, 10, 93, 100, 124, 141
 DAMAGE, STRENGTH, CREATE_MAGIC, REVEAL_AREA, CREATE_INVENTORY, AID = 12, 44, 111, 117, 122, 129
-LEARN, ADD_SPELL = 147, 171
+LEARN, ADD_SPELL, SET_TRAP = 147, 171, 252
 # kinds of targets
 SELF, PRESET, PARTY = 1, 2, 3
 # timings
@@ -25,6 +27,8 @@ LIMITED, PERMANENT, WORN, DELAYED = 0, 1, 2, 4
 # kinds of resistance
 RESISTED, ALWAYS = 1, 3
 LEVEL = 3
+# the number of snare.pro in ../projectiles/projectl.ids
+SNARE = 621
 
 
 def effect(opcode, amount, target=PRESET, timing=LIMITED, duration=3, kind=0, chance=(100, 0), resistance=ALWAYS, save=0, levels=(0, 0), power=LEVEL, resource=b""):
@@ -180,6 +184,36 @@ def spells():
         table(f"{name}.2da", ["SPELL"], [(i, [spell]) for i, spell in enumerate(names)], "spells")
 
 
+def lists():
+    """Spells that a mark tells apart, by the level and for the caster, the one of a static charge, tables of wishes and the table of the tables of monsters."""
+    for i in (1, 2, 3):
+        spell(f"lists/emark{i}.spl", [(1, 0, [effect(MARK, i), effect(MARK, 100 + i, SELF)]), (9, 0, [effect(MARK, 10 + i)])])
+    # the enhanced editions put a B behind the first seven letters of the source
+    shock = [(1, 0, [effect(DAMAGE, 1, kind=4 << 16, levels=(4, 1), timing=PERMANENT)]), (5, 0, [effect(DAMAGE, 20, kind=4 << 16, levels=(4, 2), timing=PERMANENT)])]
+    spell("lists/estaticb.spl", shock)
+
+    # the lowest and the highest wisdom. Everybody gets a wish of the first two
+    wishes = [("EMARK1", 3, 8), ("EMARK2", 9, 14), ("EMARK3", 12, 16)]
+    for name, rows in (("ewishall", [(spell_name, 0, 25) for spell_name, _, _ in wishes]), ("ewishany", [("EMARK1", 0, 25)]), ("ewish1", wishes[1:2]), ("ewish3", wishes), ("ewishno", []), ("ewishec", [("ECAST", 0, 25)])):
+        table(f"{name}.2da", ["RESREF", "MIN", "MAX"], list(enumerate(rows)), "lists")
+    table("smtables.2da", ["TABLE"], [(i, [name]) for i, name in enumerate(("ESUMMON", "MONSUM03", "NOFILE", "ANISUM01"))], "lists")
+
+
+def area():
+    """Traps with the projectile that waits (snare.pro), and the spells of their failures, an F behind the first seven letters. Then limits of traps, a list of projectiles and one of texts."""
+    for i, name in enumerate(("etrap", "etraplng", "spcl9trp")):
+        spell(f"area/{name}.spl", [(1, SNARE, [effect(MARK, 20 + i)]), (9, SNARE, [effect(MARK, 30 + i), effect(FATIGUE, 1)])])
+    for i, name in enumerate(("etrapf", "etraplnf", "spcl9trf")):
+        spell(f"area/{name}.spl", [(1, 0, [effect(MARK, 40 + i), effect(MARK, 50 + i, SELF)])])
+    # the spell of a thief that sets one
+    spell("area/ethief.spl", [(1, 0, [effect(SET_TRAP, 0, timing=PERMANENT, resource=b"ETRAP"), effect(MARK, 60, timing=PERMANENT)])])
+
+    # the other kits and classes have the 2 of the second line
+    (HERE / "area" / "traplimt.2da").write_text("2DA V1.0\n2\n LIMIT\nTHIEF 4\nKIT_ONE 6\nKIT_TWO 1\n")
+    table("eclear.2da", ["PROJECTILE"], [("SNARE", [SNARE]), ("KIND2", [602])], "area")
+    table("etexts.2da", ["STRREF"], [(i, [14041 + i]) for i in range(5)], "area")
+
+
 def main():
     # by level: others only, both with a chance and a saving throw, and the party
     spell("emix.spl", [
@@ -240,6 +274,8 @@ def main():
     (HERE / "bodies" / "wbows.itm").write_bytes(bow)
     places()
     spells()
+    lists()
+    area()
 
 
 if __name__ == "__main__":

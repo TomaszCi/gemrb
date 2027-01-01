@@ -69,7 +69,7 @@ grow until WS-11 is merged, and gives each item a requirement or a reason why it
   with their master (`world/stats.blood`), permanent changes of a modal spell (`world/modal.blood`), and the
   effect of the glow of a weapon.
 - Two defects of the opcodes for bonus slots (`fx_bonus_wizard_spells`, `fx_bonus_priest_spells`) and
-  `RestoreSpells` (`FXOpcodes.cpp:7259`, see [WS-11](ws-11-world.md#open-points)) are described in [design.md](../../openspec/changes/archive/2026-12-31-ws-11-world/design.md). They
+  `RestoreSpells` (`FXOpcodes.cpp:7259`, D1088 to D1090) are described in [design.md](../../openspec/changes/archive/2026-12-31-ws-11-world/design.md). They
   are fixed and noted, not copied (see [Known differences](02-test-parity.md#known-differences)).
 - `SrcMgr.*` (lists of strings in `.src` files, 112 lines) had no owner. Its first user is an opcode
   (`FXOpcodes.cpp:4530`), so it is ported here, next to the tables of `gemrb.formats`. WS-13 uses it for two
@@ -201,9 +201,56 @@ From the plan of stage 3, all read and not run. Lines are those of `gemrb/plugin
 | 98 | A casting level below 0 that is multiplied by a percentage becomes very high in C++, as the arithmetic has no sign (5590, 5597) | a penalty should stay one | keep |
 | 99 | An overlay with a picture of its own shows the usual picture if it is set at once, as its effect is not in the list yet (`Actor.cpp:1289` to 1322) | from the next refresh on it would be its own | keep |
 | 100 | `DetectAlignment` reads its color in another order of bytes than the other handlers (3789) | red and blue may be swapped in one of them | keep, compare with the original game |
-| 101 | An `ApplyEffect` whose inner effect ends the outer entry, and then goes on itself, would bring the outer entry back (`basics.blood`, `end_entry(…, true)`) | no opcode up to 0xe6 does this | stages 4 to 6 look at it for their opcodes |
+| 101 | An `ApplyEffect` whose inner effect ends the outer entry, and then goes on itself, would bring the outer entry back (`basics.blood`, `end_entry(…, true)`) | no opcode up to 0xe6 does this | settled: such an entry stays live with a mark, and a nested refresh passes it over, so what ends it wins as in C++ (stage 4, slice 2, T812) |
 | 102 | Three effects of broken files have no end, in both engines: `ApplyEffect` with a file that names itself (5378), a spell that casts itself at once on its caster (4771), and a familiar of Throne of Bhaal with an old marker and a script name that leads to its own file (5786) | the program ends | keep, a limit for the depth would be a difference |
 | 103 | A creature file with a page for innate spells, whose effect teaches one while it is loaded, loses the slot of the taught one (`CREImporter.cpp:754`, which stops a debug build) | the spell is known but not memorized for good | keep |
+
+### Unsure results of the opcodes from 0xe7 on
+
+Numbers in brackets are lines of `gemrb/plugins/FXOpcodes/FXOpcodes.cpp`. They were only read. Blood does what C++ does until the user decides otherwise.
+
+| No. | What C++ and Blood do | Why it is unsure | Recommended |
+|---|---|---|---|
+| 104 | Outside of IWD2 the count of the songs looks for a book that does not exist, so old songs stay in the list (7055) | the comment says that they are removed. The last one wins, so only the list grows | keep |
+| 105 | A repeating effect ends if any other one in the list ends earlier, also one with another file (7426) | the comment says "a similar one". Two different ones cannot run together | keep |
+| 106 | A contingency for a trigger waits half a second between two casts at the same target (6666) | the comment says half a round | keep |
+| 107 | ForceSurge sets the value 1 and takes its second parameter as the kind of the change (7599) | the two look swapped, but the kinds 0 and 1 both give 1 | keep |
+| 108 | The inner effect of a curse gets the roll of the outer one (7644) | the comment says "a new chance to roll percents" | keep |
+| 109 | The weather 3 has the bits of rain and snow, so it snows (8070) | the comment calls it fog | keep |
+| 110 | TeleportToTarget jumps to somebody whose allegiance is exactly that of an enemy (7538) | an enemy with this effect jumps to its own side | keep |
+| 111 | AlterAnimation of the enhanced editions without a range changes nothing (8589) | 0 could mean no limit | keep |
+| 112 | The delay of a static charge is 10 ticks for each unit in `IsVariable`, in 16 bits (8486) | the unit is not explained, and from 6554 on it wraps | keep |
+| 113 | Without a victim a static charge tells that it dissipates, but it stays and loses one charge (8501) | the text says that it is over | keep |
+| 114 | A static charge draws one neighbour and then asks whether it is an enemy, so among friends it mostly strikes nobody (`Map.cpp:3480`) | "random enemy seen" sounds like a draw among enemies | keep |
+| 115 | The bit of an eye goes into the base and stays when the effect ends without being used (8533) | the opcodes of the Icewind Dales do the same (`IWDOpcodes.cpp:1253`) | keep, look at it again in stage 5 |
+| 116 | SlowPoison also changes poison that has ended or still waits (8361) | with D1086 only the frequency changes, so nothing wraps any more | keep |
+| 117 | Sequencer:Activate takes the first stored sequencer, whichever was meant, and in C++ the owner forgets the spell that he was casting (7213 to 7224) | a second sequencer waits for the next time. 6704 and 7122 give the name of the spell back, so Blood does it here too, with D1172 | keep |
+| 118 | MassRaiseDead also moves living members from other areas to its place (7885, 951) | raising could leave the living where they are | keep |
+| 119 | A time stop without an end has a duration below the time of the game, which wraps, so it lasts very long (6451) | no file is known that does it | keep |
+| 120 | A contingency casts with the power of its effect as the level, and a sequencer with the level of the caster (6698, 7220) | the power is the level of the spell, so a fire shield of a high mage casts like a low one. Another call that stands there as a comment does the same | keep, compare with the original game |
+| 121 | FloatText of the kind 2 never speaks alone, as it needs the bit that one of the kind 1 sets (8420) | the kind 2 could be meant to speak by itself | keep |
+| 122 | SlowPoison leaves the kinds 6 (snake bite) and 8 (envenomed blade) as they are (8368). Both do nothing by the frequency: they hold the target or take constitution in each refresh, and do no damage (1994, 2008). A poison of the kind 7 with the time 0 and one of the kind 3 with the amount 0 hurt in each refresh, whatever their frequency is | the decision of the user says "weaker" for all poison | keep |
+| 123 | AlterAnimation always adds a projectile, also for the number 0 (8594) | the comment calls it optional | keep |
+| 124 | State:Set with the number 64 sets the luck of the damage to 255 in all games, also where this number is no state (8347) | the number is that of a state of IWD2 | keep |
+| 125 | Giving back spells for a spell trap gives back one spell, of at most the level that it has taken (7235) | the comment says "recall spells" | keep |
+| 126 | A concealment of n percent misses in n - 1 of 100 blows, and 100 percent still hits with a roll of 100 (`Actor.cpp:7541`) | the roll from 1 to 100 is compared with "less than" | keep, the committed fights have it |
+| 127 | CriticalHitModifier uses its second parameter both for "only with this weapon" and as the kind of the change, so a bonus for one weapon sets the stat and does not add to it (7855, `Actor.cpp:3449`) | the same number has two meanings | keep |
+| 128 | SevenEyes shifts its bit by a number of the file without a limit (8534): from 7 on it is the bit of no eye, and from 32 on the result is not defined. Blood sets nothing from 28 on | no file of a game has such a number | keep |
+| 129 | A name with a space at either end never matches in Usability:ItemUsability, as the name is trimmed and the text is not (8180, `Actor.cpp:325`). Blood trims neither, so it matches | not meant, and nobody can see why a thing is refused | keep as in Blood |
+| 130 | A cast on a trigger that is refused within half a second clears its marker (6662 to 6666), so the next trigger casts again inside the same half second. Only the conditions 16 to 18 keep the marker (D1071) | the comment wants to keep two mages with fire shields from killing each other at once | keep |
+| 131 | A contingency that answers a hit is used up also if all its spells fail for their range (6683 to 6710) | the spells are lost without a cast | keep, compare with the original game |
+| 132 | An image of the kind Mislead whose source has no class script gets the name `Nonem`, as `GetScript` gives "None" for it (6858). No such script exists, so it has none (seen in the vectors) | not meant, but nobody can see it | keep |
+| 133 | The armor class of an image is 0 and its bonuses, as only the importer of creatures sets the natural one (`Actor.cpp:10707`, `CREImporter.cpp:941`; seen in the vectors). So in BG2 an image is hard to hit, and in IWD2 easy | the image should have that of its source. Mirror images and the older copies of Blood have it too | keep |
+| 134 | SlowPoison also slows a wound of IWD2 (8361, `IWDOpcodes.cpp:2383`) | the decision of the user (D1086) spoke of poison, and it is used for wounds in the same sense: one point every n seconds gets 8 times as many seconds, and its end stays. The kinds 0 and 1 stay as in C++ | keep |
+| 135 | StaticCharge uses up a charge also if no enemy is near or there is no area (8489 to 8503). The last one then waits once more with 0 charges and ends without a strike. Its delay is ten times a number in 16 bits, so it wraps from 6554 on (8486) | the text says that the charge dissipates, and no file has such a delay | keep |
+| 136 | RemoveEffectsByResource adds its second parameter to a byte (8208, `EffectQueue.cpp:1476`), so 244 to 255 mean a real timing and not one of the three kinds | no file of a game has such a number | keep |
+| 137 | If the spell of a contingency or a fire shield refreshes its caster, all effects behind it in the list work twice in this refresh: in the nested one, and when the loop outside goes on (`EffectQueue.cpp`, ApplyAllEffects). Blood has the same order, and D1093 is only about the entry itself | a bonus counts double until the next refresh. To stop the outer loop would change every nested refresh | keep |
+| 138 | Who looks for tracks once sees the marks until he leaves the area. `SetTracker` (`GameControl.cpp:94`) has one caller, only the drawing takes the tracker back (572), and the end of Reveal:Tracks does not. In Blood `control.tracker` stays too | the effect has a duration | keep |
+| 139 | With two weapons a bonus to critical hits for a kind of weapon (D1180) is that of the hand of the blow before, as the stat comes from the last refresh (`Actor.cpp:7456`, 7558). So a bonus for the left weapon never counts with two attacks a round | D1180 says that the bonus works again with its weapon, which holds from the next refresh on. Nothing but tests calls `perform_attack` before WS-13 | keep, look at it again in WS-13 |
+| 140 | No test has a projectile that is removed by its spell for a hit, or by the spell with its own name (`projectile.blood`, `payload` and `apply_default`). The wrong versions `k03` and `k04` survived | by reading the code is right | a test, task 2.4.16 |
+| 141 | `update_children` (`explosion.blood`) takes over an end that no child can cause | the call does nothing | the call can go, task 2.4.16 |
+| 142 | CutScene2 sets the cutscene mode also if the game has no action StartCutScene, and then nothing ends it. No such game is known, and `action.ids` of BG1 and BG2 is not in the repository | C++ runs the script without the name | look into the four files when they are there (stage 7), task 2.4.16 |
+| 143 | Two repetitions (`ApplyEffectRepeat`) with ProjectImage inside on the same master: the image gets the one that is not working, and goes on making images itself, so their number grows with time. In C++ already one has no end (D1094) | read, not run. No such file is known | keep |
 
 ## A handler that gives its effect a new timing
 
@@ -248,7 +295,7 @@ All are gaps in tests, and by reading the code is right. Details are in `.e2e-fi
 
 | Finding | What to do | When |
 |---|---|---|
-| 3 (`f13`) | In BG2 somebody puts on arrows and then a dagger: the type of the arrows does not count (D1170). Their mark stays, and only the question for IWD2 keeps them out | stage 4, slice 1 |
-| 4 (`f14`) | FamiliarMarker with a caster in the party and another member as the summoner: the caster is the owner (D1067) | stage 4, slice 1 |
-| 5 (`f15`) | Bounce:SpellDec and Protection:SpellDec that reach 0: their end with the sound, and the spell that gives the protection from itself | stage 4, slice 1 |
-| 6 (`f06`) | A dimension door for somebody without an area does not change their place (D1068) | stage 4, slice 1 |
+| 3 (`f13`) | In BG2 somebody puts on arrows and then a dagger: the type of the arrows does not count (D1170). Their mark stays, and only the question for IWD2 keeps them out | done in stage 4, slice 1 |
+| 4 (`f14`) | FamiliarMarker with a caster in the party and another member as the summoner: the caster is the owner (D1067) | done in stage 4, slice 1 |
+| 5 (`f15`) | Bounce:SpellDec and Protection:SpellDec that reach 0: their end with the sound, and the spell that gives the protection from itself | done in stage 4, slice 1 |
+| 6 (`f06`) | A dimension door for somebody without an area does not change their place (D1068) | done in stage 4, slice 1 |

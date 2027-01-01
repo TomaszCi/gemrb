@@ -1,0 +1,167 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+/// Images of somebody, and what makes, takes and gives back things, charges, spells and lives.
+namespace gemrb.fx
+
+// kinds of an image. All others are plain ones with the spell that the effect names.
+const MISLEAD: u32 = 1
+const PROJECTED: u32 = 2
+const SIMULACRUM: u32 = 3
+
+/// ApplyEffect of an image on itself
+priv fn affect_image(mut world: gemrb.world.World, image: gemrb.world.ActorId, fx: gemrb.world.LiveEffect) needs {
+    std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.Scripts, gemrb.world.GuiRules, gemrb.world.Creatures
+} { let _ = apply_queue(mut world, gemrb.world.EffectList { effects: [fx.clone()] }, image, .Some(.Actor(image)), NOWHERE) }
+
+/// fx_puppet_master: an image of the target, whose marker names the one who causes the effect. The list of the image is that of the target (D1094).
+fn project_image(mut world: gemrb.world.World, fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId) -> Result needs {
+    std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.Scripts, gemrb.world.GuiRules, gemrb.world.Creatures
+} {
+    // it is in the list that the image gets, and would make another one (D1094)
+    end_entry(mut world, target, fx)
+    let kind = fx.effect.parameter2
+    let copy = world.copy_actor(target, kind == MISLEAD, true)
+    if world.rules.unsummon_effect(fx, world.game.time) is .Some(end) { affect_image(mut world, copy, end) }
+    let spell = match kind {
+        MISLEAD => gemrb.strings.ResRef.new("mislead"),
+        PROJECTED => gemrb.strings.ResRef.new("projimg"),
+        SIMULACRUM => gemrb.strings.ResRef.new("simulacr"),
+        _ => fx.effect.resource,
+    }
+    if kind == MISLEAD || kind == PROJECTED { set_to(mut world, copy, gemrb.ie.IE_SEX, gemrb.ie.SEX_ILLUSION, true) }
+    if kind == MISLEAD {
+        set_to(mut world, copy, gemrb.ie.IE_MAXHITPOINTS, number_of(world, copy, gemrb.ie.IE_MAXHITPOINTS, true) / 2, true)
+        if number_of(world, copy, gemrb.ie.IE_EA, true) != gemrb.ie.EA_ALLY && world.actor(target) is .Some(source) {
+            let script = source.core.scripts[gemrb.world.CLASS_SCRIPT]
+            let name = first_letters(if script.is_empty() { gemrb.strings.ResRef.new("None") } else { script })
+            name.push('m')
+            world.set_script(.Actor(copy), gemrb.strings.ResRef.from_bytes(name), gemrb.world.CLASS_SCRIPT.to_u32())
+        }
+    }
+    if kind == SIMULACRUM && world.rules.opcode("LevelDrainModifier") is .Some(opcode) {
+        let levels = if world.actor(copy) is .Some(image) { world.xp_level(image, true) / 2 } else { 0 }
+        affect_image(mut world, copy, gemrb.world.made_effect(opcode, levels, 0, PERMANENT))
+    }
+    if !spell.is_empty() { apply_spell(mut world, spell, copy, .Some(.Actor(copy)), 0) }
+    apply_copy(mut world, fx, "PuppetMarker", .Some(.Actor(copy)), copy, fx.caster, kind)
+    .NotApplied
+}
+
+/// fx_puppet_marker: on an image. It goes when its master is gone or dead.
+fn puppet_marker(mut world: gemrb.world.World, fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId) -> Result needs {
+    std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.GuiRules
+} {
+    let master = gemrb.world.ActorId { id: fx.effect.parameter1 }
+    if world.actor(master).is_none() || has_state(world, master, gemrb.ie.STATE_DEAD) {
+        world.destroy_actor(target)
+        return .NotApplied
+    }
+    set_to(mut world, target, gemrb.ie.IE_PUPPETMASTERTYPE, fx.effect.parameter2, false)
+    set_to(mut world, target, gemrb.ie.IE_PUPPETMASTERID, fx.effect.parameter1, false)
+    // his next refresh reads them (World.check_puppet)
+    set_to(mut world, master, gemrb.ie.IE_PUPPETID, target.id, false)
+    set_to(mut world, master, gemrb.ie.IE_PUPPETTYPE, fx.effect.parameter2, false)
+    .Applied
+}
+
+/// fx_disintegrate: becomes the opcode Death with the kind 0x200.
+fn disintegrate(mut world: gemrb.world.World, mut fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId) -> Result {
+    if number_of(world, target, gemrb.ie.IE_DISABLECHUNKING, false) != 0 { return .NotApplied }
+    kill_kind(mut world, mut fx, target, 0x200)
+}
+
+/// fx_mass_raise_dead. Without an owner each one is raised where he is (D1176).
+fn raise_party(mut world: gemrb.world.World, fx: gemrb.world.LiveEffect, owner: Option<gemrb.world.ScriptableRef>) -> Result needs {
+    std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.GuiRules, gemrb.world.Creatures
+} {
+    let members = world.game.party.clone()
+    members.reverse()
+    for id in members { raise(mut world, owner, id, fx) }
+    .NotApplied
+}
+
+/// fx_swap_hp. The hit points are compared with their sign (D1178).
+fn swap_hit_points(mut world: gemrb.world.World, fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId) -> Result needs {
+    std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.GuiRules
+} {
+    let .Some(caster) = caster_of(world, fx) else { return .NotApplied }
+    let (his, own) = (number_of(world, caster, gemrb.ie.IE_HITPOINTS, false), number_of(world, target, gemrb.ie.IE_HITPOINTS, false))
+    if fx.effect.parameter2 == 0 && gemrb.world.signed_of(his) <= gemrb.world.signed_of(own) { return .NotApplied }
+    set_to(mut world, caster, gemrb.ie.IE_HITPOINTS, own, true)
+    set_to(mut world, target, gemrb.ie.IE_HITPOINTS, his, true)
+    .NotApplied
+}
+
+/// fx_drop_weapon. It works once (D1175).
+fn drop_weapon(mut world: gemrb.world.World, fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId) -> Result needs {
+    std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.GuiRules
+} {
+    // the loss of a worn thing refreshes the target (D1175)
+    end_entry(mut world, target, fx)
+    let .Some(actor) = world.actor(target) else { return .NotApplied }
+    let (at, name, number) = (actor.core.position, fx.effect.resource, fx.effect.parameter1)
+    let is_dropped = if !name.is_empty() { world.drop_items(target, name, 0, at) } else {
+        let slot: Option<u64> = match fx.effect.parameter2 {
+            0 => .None,
+            1 => .Some(world.equipped_place(target)),
+            // -1 is the first thing that can fall
+            _ => if number == std.u32.MAX { .None } else { .Some(number.to_u64()) },
+        }
+        world.drop_slot(target, slot, 0, at)
+    }
+    if is_dropped { world.check_quick_slots(target) }
+    .NotApplied
+}
+
+/// fx_create_item_days: until the hour in which the effect ends (D1076). The first member gets what a familiar makes, and without him nobody does (D1087).
+fn create_for_days(mut world: gemrb.world.World, fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId) -> Result needs {
+    std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.GuiRules
+} {
+    let end = if kind_of(fx.effect.timing) == .Some(.Limited) { fx.effect.duration / world.rules.time.hour_size + gemrb.world.FIRST_HOUR } else { 0 }
+    give(mut world, fx, target, fx.effect.resource, std.num.min(end, std.u16.MAX.to_u32()).to_u16())
+    .NotApplied
+}
+
+/// fx_drain_items: also from weapons if the first parameter is not 0. Nothing in games like Throne of Bhaal.
+fn drain_items(mut world: gemrb.world.World, fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId) -> Result needs { gemrb.res.Resources } {
+    if !world.rules.has(gemrb.ie.GFFlags.FIXED_MORALE_OPCODE) { world.deplete_items(target, fx.effect.parameter1 != 0) }
+    .NotApplied
+}
+
+/// fx_drain_spells: so many of the highest spells of a wizard (kind 0) or of a priest.
+fn drain_spells(mut world: gemrb.world.World, fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId) -> Result {
+    let book: u64 = if fx.effect.parameter2 != 0 { 0 } else { 1 }
+    let left = fx.effect.parameter1
+    let _ = world.modify_actor(target) { mut a => while left > 0 && a.spellbook.use_up_highest(book) { left -= 1 } }
+    .NotApplied
+}
+
+/// fx_restore_spell_level
+fn restore_spells(mut world: gemrb.world.World, fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId) -> Result {
+    let books = world.rules.books()
+    let _ = world.modify_actor(target) { mut a => let _ = a.spellbook.restore(books, fx.effect.parameter1, fx.effect.parameter2) }
+    .NotApplied
+}
+
+/// fx_spelltrap: the third parameter is the level of a spell that it has just taken.
+fn spell_trap(mut world: gemrb.world.World, mut fx: gemrb.world.LiveEffect, target: gemrb.world.ActorId) -> Result needs {
+    std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.GuiRules
+} {
+    let (books, level) = (world.rules.books(), fx.effect.parameter3)
+    fx.effect.parameter3 = 0
+    let _ = world.modify_actor(target) { mut a => let _ = a.spellbook.restore(books, level, 0) }
+    if fx.effect.parameter1 == 0 || has_state(world, target, gemrb.ie.STATE_DEAD) { return .NotApplied }
+    world.set_overlay(target, gemrb.ie.OV_SPELLTRAP)
+    show_icon(mut world, target, gemrb.ie.PI.SPELLTRAP)
+    .Applied
+}
+
+/// fx_magical_rest
+fn magical_rest(mut world: gemrb.world.World, target: gemrb.world.ActorId) -> Result needs { std.Log, gemrb.res.Resources, gemrb.world.Effects, gemrb.world.GuiRules } {
+    world.refresh_actor(target, 8)
+    world.end_effects(target, "FatigueModifier")
+    world.remove_icon(target, gemrb.ie.PI.FATIGUE.to_u32())
+    .NotApplied
+}

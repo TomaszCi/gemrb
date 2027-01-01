@@ -1,6 +1,6 @@
 Each slice has a test coder, then an implementation coder. A stage ends with green Blood tests (`blood check`, `blood lint`, `blood test --guard`) and a commit.
 Before a stage starts, read `migration/blood/stage.md` (how a stage runs) and `.e2e-first/ws-12-effects/next-stage.md` (what this one needs, written by the stage before).
-Stages 1 to 3 are split. The planner of each later stage adds its slices to `design.md`, its requirements to the specs and its tasks here.
+Stages 1 to 4 are split. The planner of each later stage adds its slices to `design.md`, its requirements to the specs and its tasks here.
 
 ## 1. Before the first slice
 
@@ -54,8 +54,23 @@ Stages 1 to 3 are split. The planner of each later stage adds its slices to `des
 - [x] 2.3.13 Stage 3 review, round 2: the corrections of round 1, with at most 15 wrong versions
 - [x] 2.3.14 Stage 3 gate: `vectors_e2e.py`, then `blood/check.sh full`
 - [x] 2.3.15 Stage 3 commit, with `next-stage.md` for stage 4
-- [ ] 2.3.16 The four tests that round 2 left, in slice 1 of stage 4: "Left from the second review of stage 3" in `migration/blood/ws-12-effects.md`
-- [ ] 2.4 Stage 4: opcodes from 0xe7, copies and puppets, giving back spells
+- [x] 2.3.16 The four tests that round 2 left, in slice 1 of stage 4: "Left from the second review of stage 3" in `migration/blood/ws-12-effects.md`
+- [x] 2.4.1 Stage 4, slice 1 numbers, vectors and tests: first T804, the four tests of 2.3.16, then `LastWorld` and T805 to T808 with D1077 to D1080, D1082 and D1176. `stay_in_list` for AvatarRemovalModifier in the old test of the summons
+- [x] 2.4.2 Stage 4, slice 1 numbers, implementation: more of `fx/{stats,states,protections}.blood`, and the concealment in `attack.blood`. At the end `blood check`, then `blood lint`
+- [x] 2.4.3 Stage 4, slice 2 contingencies, vectors and tests: first T812 (open point 101), then T809 to T811 with D1071, D1072, D1091, D1093 and D1172 to D1174
+- [x] 2.4.4 Stage 4, slice 2 contingencies, implementation: `is_working` and `hold_entry`, `fx/contingencies.blood`, who is nearest. At the end `blood check`, then `blood lint`
+- [x] 2.4.5 Stage 4, slice 3 copies, vectors and tests: T813 to T817 with D1076, D1087 to D1090, D1094, D1175 and D1176, and the line of the short rest in `item_spells_tests.blood`
+- [x] 2.4.6 Stage 4, slice 3 copies, implementation: `fx/copies.blood`, `copy_actor` and puppets in `gemrb.world`, spells given back, the short rest. Three `shortcut:` go. At the end `blood check`, then `blood lint`
+- [x] 2.4.7 Stage 4, slice 4 effects, vectors and tests: T818 to T822 with D1081, D1083, D1084, D1086, D1092, D1175 and D1176. `stay_in_list` for ApplyEffectCurse in the old test of things
+- [x] 2.4.8 Stage 4, slice 4 effects, implementation: more of `fx/{basics,cures,harm,protections,spells,summons}.blood`, and a random enemy in sight. At the end `blood check`, then `blood lint`
+- [x] 2.4.9 Stage 4, slice 5 area, vectors and tests: T823 to T826 with D1070, D1073 to D1075, D1085, D1091, D1175, D1176 and D1179
+- [x] 2.4.10 Stage 4, slice 5 area, implementation: `fx/{area,movement,pictures}.blood`, notes and tracks in `gemrb.world`. At the end `blood check`, then `blood lint`
+- [x] 2.4.11 Stage 4 documents: `blood/AGENTS.md`, the results of runs in `proposal.md`, `migration/blood/ws-12-effects.md`, and the short rest out of the open points of `migration/blood/ws-11-world.md`
+- [x] 2.4.12 Stage 4 review, round 1, with wrong versions for each handler with a defect in the table "The handlers that refresh" of `design.md`, "Stage 4"
+- [x] 2.4.13 Stage 4 review, round 2: the corrections of round 1, with at most 15 wrong versions
+- [x] 2.4.14 Stage 4 gate: `vectors_e2e.py`, then `blood/check.sh full`
+- [x] 2.4.15 Stage 4 commit, with `next-stage.md` for stage 5
+- [ ] 2.4.16 Left from the second review of stage 4: the open points 139 to 143 of `migration/blood/ws-12-effects.md`, and the wrong versions of round 2 that survived
 - [ ] 2.5 Stage 5: `IWDOpcodes.cpp`
 - [ ] 2.6 Stage 6: `PSTOpcodes.cpp`. No `shortcut:` for WS-12 is left
 - [ ] 2.7 Stage 7: ticks with effects, a party with magic items, tests with the tag `game`. It needs the files of BG1 and BG2

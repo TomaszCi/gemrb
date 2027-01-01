@@ -1,0 +1,1021 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace gemrb.world
+
+// Traps, notes, far sight and tracks, projectiles and animations of an area, pushes and jumps, and the state of the game, with the inputs and lines of stage 4, slice 5 in blood/e2e/WorldVectorsOpcodes.h.
+// The common line form is in opcode_stats_tests.blood.
+
+const AREA_FILES: str = "gemrb/tests/resources/effects/area"
+
+/// ContingencyWorld with the files of AREA_FILES, which come before the limits of traps of GemRB.
+priv fn area_files(game: str) -> gemrb.res.Manager needs { std.Log, std.sys.Fs } fails { std.sys.IoError } {
+    let casting = "gemrb/tests/resources/projectiles/casting"
+    let (second, last) = if game == "bg2ee" { ("gemrb/tests/resources/effects/ee", casting) } else { (casting, "gemrb/tests/resources/state/orders") }
+    let manager = game_files(game, AREA_FILES, second, "gemrb/tests/resources/projectiles")?
+    for dir in [last, SPELL_FILES] { manager.add(dir, gemrb.res.Source.cached(dir)?) }
+    manager
+}
+
+/// PutInAir
+priv fn put_in_air(mut world: World, number: u32, place: gemrb.geom.Point, state: ProjectileState) needs { std.Log, gemrb.res.Resources } fails { NotFound } {
+    let pro = world.make_projectile(number)
+    pro.effects.add(opcode_effect(world.rules.opcode("Protection:Creature").get()?, 5, 0, 1, 0))
+    let id = world.next_projectile
+    world.launch(move pro, world.game.current.get()?, place, .Place(place))
+    for i in 0..world.areas[0].projectiles.len() { if world.areas[0].projectiles[i].number == id { world.areas[0].projectiles[i].state = state } }
+}
+
+/// AirText
+priv fn air_text(world: World, counts_waiting: bool = false) -> str {
+    let text = ""
+    let waiting: u32 = 0
+    for pro in world.areas[0].projectiles {
+        if counts_waiting && pro.state == .AwaitingTrigger {
+            waiting += 1
+            continue
+        }
+        let shown = pro.clone()
+        // in C++ one that does not follow its target stays at its start (D996)
+        if pro.fake_target != 0 {
+            let offset = if pro.area is .Some(area) && world.actor_in(area, pro.caster) is .Some(id) && world.actor(id) is .Some(caster) { world.start_offset(caster) } else { at(0, 0) }
+            shown.position = pro.origin.add(offset)
+            shown.path = WalkPath {}
+            shown.orientation = .S
+        }
+        text.push("; ${flight_text(shown)} goal ${point_text(pro.destination)} level ${pro.level} by ${number_or_dash(pro.caster)}")
+        for one in pro.effects.effects { text.push(" ${one.effect.opcode}:${signed(one.effect.parameter1)}") }
+    }
+    if counts_waiting { "; $waiting wait$text" } else { text }
+}
+
+// ---- traps ----
+
+priv fn opcode_traps(game: str) needs {
+    Notes, Effects, Scripts, GuiRules, Creatures, std.Log, gemrb.res.Resources, std.sys.Fs, std.test.Asserts
+} fails { AreaError, NotFound, std.Malformed, std.sys.IoError } {
+    let (world, member, enemy, neutral) = contingency_world()?
+    let trap = world.rules.opcode("SetTrap").get()?
+    let v = gemrb.testkit.Vectors.new()
+    let inputs = gemrb.testkit.Inputs.new(7841)
+    for n in 0u64..300 {
+        let by = inputs.pick(0, 3).to_u64()
+        let is_fighter = inputs.pick(0, 1) != 0
+        let kit = [0x4000u32, 0x4000, 0x4000, 1, 0x40, 4][inputs.pick(0, 5).to_u64()]
+        let level = inputs.pick(1, 14).to_u32()
+        let skill = inputs.pick(0, 120).to_u32()
+        let luck = inputs.pick(-2, 2)
+        let name = ["ETRAP", "ETRAPLNG", "SPCL9TRP", "NOFILE"][inputs.pick(0, 3).to_u64()]
+        let traps = inputs.pick(0, 7)
+        let has_other = inputs.pick(0, 1) != 0
+        let foe = inputs.pick(0, 4)
+        let what = inputs.pick(0, 4)
+        let speaks = inputs.pick(0, 1) != 0
+        let x = inputs.pick(500, 900)
+        let y = inputs.pick(700, 1000)
+        let power = inputs.pick(0, 12).to_u32()
+        let his = if inputs.pick(0, 3) != 0 { 30u32 } else { 2 }
+        let (timing, duration) = waiting_time(mut inputs)
+        before_cast(mut world, [member, enemy, neutral], .Actor(member), false)?
+        let side = if foe == 2 { gemrb.ie.EA_NEUTRAL } else { gemrb.ie.EA_ENEMY }
+        put_stats(mut world, enemy, [(gemrb.ie.IE_EA, side), (gemrb.ie.IE_STATE_ID, if foe == 1 { gemrb.ie.STATE_DEAD } else { 0 }), (gemrb.ie.IE_VISUALRANGE, his)])
+        world.set_position(enemy, if foe < 3 { at(740, 900) } else { at(100, 200) }, false)
+        world.set_position(member, at(500, 200), false)
+        let skills = [(gemrb.ie.IE_CLASS, if is_fighter { 2u32 } else { 4 }), (gemrb.ie.IE_KIT, kit), (gemrb.ie.IE_LEVEL, level), (gemrb.ie.IE_SETTRAPS, skill)]
+        put_stats(mut world, member, skills)
+        for i in 0..traps { put_in_air(mut world, 621, at(300 + 20 * i, 300), .AwaitingTrigger)? }
+        if has_other { put_in_air(mut world, 621, at(300, 320), .Travelling)? }
+        let who = new_target(mut world, skills)?
+        put_stats(mut world, who, [
+            (gemrb.ie.IE_EA, if what == 3 { gemrb.ie.EA_ENEMY } else if what == 4 { gemrb.ie.EA_NEUTRAL } else { gemrb.ie.EA_PC }), (gemrb.ie.IE_LUCK, to_bits(luck)),
+            (gemrb.ie.IE_VISUALRANGE, 30), (gemrb.ie.IE_STATE_ID, if what == 2 { gemrb.ie.STATE_SILENCED } else { 0 }),
+        ])
+        if speaks { let _ = world.modify_actor(who) { mut a => a.texts[72] = 7001 } }
+        if what == 1 { world.move_actor(who, .None)? }
+        let owner = [ScriptableRef.Actor(who), .Actor(who), .Actor(member), first_door(world)][by]
+        let _ = world.modify_core(owner) { mut c => c.spell.name = resource("SPWI302") }
+        let _ = fight_events_text(mut world)
+        world.rng = gemrb.rng.Rng.new(7841 + n)
+        let rng = world.rng.clone()
+        let before = saved_person(world, who)?
+        let fx = opcode_effect(trap, 0, 0, timing, duration)
+        fx.effect.resource = resource(name)
+        fx.effect.position = at(x, y)
+        fx.effect.power = power
+        let result = added_from(mut world, .Some(owner), who, fx)
+        for step in 0..LATER_TICKS.len() + 1 {
+            let head = begin_step(mut world, who, result, LATER_TICKS, step)
+            let facts = opcode_facts(mut world, before, mut rng)?
+            let spell = res_text(world.core(owner).get()?.spell.name)
+            v.line("$n $head $facts${air_text(world, true)}; is $spell; ${opcode_effects(world.actor(member).get()?.effects)}")
+        }
+        world.areas[0].projectiles = []
+        gone(mut world, who)
+    }
+    v.assert_equal("world.txt", "opcodes that set traps in $game")?
+}
+
+test "T823 opcodes that set traps" { provide { std.sys.Host, std.Log.Null } { check_opcodes("traps", ["bg2", "bg2ee"])? } }
+
+test "T823 a trap in front of an enemy whom only one of the two sees (D1091)" {
+    provide { std.sys.Host, std.Log.Null } {
+        let lines = known_lines("a trap in front of an enemy (D1091)")?
+        provide { Without(area_files("bg2")?, "fistweap"), Creatures.Files, Scripts.Off, Noted } {
+            provide { TiedEffects } {
+                let (world, member, enemy, _) = contingency_world()?
+                world.set_position(enemy, at(740, 900), false)
+                world.set_position(member, at(500, 200), false)
+                let (got, want): (Vec<str>, Vec<str>) = ([], [])
+                for own in [30u32, 2] {
+                    for his in [30u32, 2] {
+                        put_stats(mut world, enemy, [(gemrb.ie.IE_VISUALRANGE, his)])
+                        let who = new_target(mut world, [(gemrb.ie.IE_EA, gemrb.ie.EA_PC), (gemrb.ie.IE_SETTRAPS, 200), (gemrb.ie.IE_KIT, 0x4000), (gemrb.ie.IE_VISUALRANGE, own)])?
+                        world.rng = gemrb.rng.Rng.new(7841)
+                        let fx = opcode_effect(world.rules.opcode("SetTrap").get()?, 0, 0, 1, 0)
+                        fx.effect.resource = resource("ETRAP")
+                        let _ = added_by(mut world, who, who, fx)
+                        got.push("$own $his =${air_text(world)}${fight_events_text(mut world)}")
+                        world.areas[0].projectiles = []
+                        gone(mut world, who)
+                    }
+                }
+                // C++ asks twice whether the enemy sees the thief, so the third case refuses the trap there
+                want = lines.clone()
+                want[2] = lines[3].replace("2 2 =", "2 30 =").replace("by #18", "by #17")
+                assert compare_known(got, want, lines) == 1
+            }
+        }
+    }
+}
+
+// Read from C++ (FXOpcodes.cpp:7070), not run: the effect has waited, and what its spell does to the thief refreshes him here.
+test "T823 a trap whose spell refreshes the thief is set once (D1175)" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { Without(area_files("bg2")?, "fistweap"), Creatures.Files, Scripts.Off, Noted } {
+            provide { TiedEffects } {
+                let (world, _, enemy, _) = contingency_world()?
+                world.set_position(enemy, at(100, 200), false)
+                let mark = world.rules.opcode("Protection:Creature").get()?
+                // a skill that is always enough, and none, where the spell of the failure comes in some of the cases
+                for (skill, set) in [(200u32, 1u64), (0, 0)] {
+                    let failures: u64 = 0
+                    for seed in 1u64..41 {
+                        let who = new_target(mut world, [(gemrb.ie.IE_EA, gemrb.ie.EA_PC), (gemrb.ie.IE_SETTRAPS, skill), (gemrb.ie.IE_KIT, 0x4000)])?
+                        world.rng = gemrb.rng.Rng.new(seed)
+                        let fx = opcode_effect(world.rules.opcode("SetTrap").get()?, 0, 0, AFTER_DELAY, 1)
+                        fx.effect.resource = resource("ETRAP")
+                        fx.effect.position = at(650, 850)
+                        let _ = added_by(mut world, who, who, fx)
+                        world.control.options.insert(REFRESHES.clone(), 2)
+                        for ticks in [15u32, 16] {
+                            world.game.time = EFFECT_TIME + ticks
+                            world.refresh_effects(who)
+                        }
+                        world.control.options.insert(REFRESHES.clone(), 0)
+                        let marks = [one.id for one in world.actor(who).get()?.effects.effects if matches(one.effect, mark)].len()
+                        let traps = world.areas[0].projectiles.len()
+                        if traps != set || marks > 2 || (skill == 200 && marks != 0) { std.test.fail_msg("skill $skill seed $seed: $traps traps, $marks marks") }
+                        if marks != 0 { failures += 1 }
+                        world.areas[0].projectiles = []
+                        gone(mut world, who)
+                    }
+                    assert (failures > 0) == (skill == 0)
+                }
+            }
+        }
+    }
+}
+
+/// The way of the game: the thief casts a spell on himself, and its projectile brings him the effect together with another one.
+test "T823 a trap that comes from a spell" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { Without(area_files("bg2")?, "fistweap"), Creatures.Files, Scripts.Off, Noted } {
+            provide { TiedEffects } {
+                let (world, _, enemy, _) = contingency_world()?
+                world.set_position(enemy, at(100, 200), false)
+                let area = world.game.current.get()?
+                let mark = world.rules.opcode("Protection:Creature").get()?
+                let who = new_target(mut world, [(gemrb.ie.IE_EA, gemrb.ie.EA_PC), (gemrb.ie.IE_SETTRAPS, 200), (gemrb.ie.IE_KIT, 0x4000), (gemrb.ie.IE_CLASS, 4), (gemrb.ie.IE_LEVEL, 3)])?
+                world.cast_directly(.Actor(who), .Actor(who), resource("ETHIEF"), 1, false, false)
+                assert world.areas[0].projectiles.len() == 1 && world.areas[0].projectiles[0].kind != 621
+                // he goes on with another one, whose name has to stay
+                let _ = world.modify_core(.Actor(who)) { mut c => c.spell.name = resource("SPWI302") }
+                for tick in 1u64..=3 { world.update_projectiles(area, CLOCK_START + tick * FLIGHT_MS) }
+
+                let traps = [(pro.kind, pro.destination, pro.caster, pro.level, [(one.effect.parameter1, one.effect.source_name) for one in pro.effects.effects]) for pro in world.areas[0].projectiles]
+                assert traps.len() == 1
+                let (kind, place, caster, level, inside) = traps[0]
+                if kind != 621 || place != at(700, 900) || caster != who.id || level != 3 || inside != [(20, resource("ETRAP"))] {
+                    std.test.fail_msg("a projectile $kind at ${point_text(place)} by $caster with the level $level and ${inside.len()} effects")
+                }
+                let core = world.actor(who).get()?
+                assert [(one.effect.opcode, one.effect.parameter1, one.effect.source_name) for one in core.effects.effects] == [(mark, 60, resource("ETHIEF"))]
+                assert core.core.spell.name == resource("SPWI302")
+            }
+        }
+    }
+}
+
+// ---- notes, far sight and tracks ----
+
+/// What the texts put for CREATURE, or else `before`.
+priv fn tracked_name(world: World, before: str) -> str {
+    let found = before.clone()
+    for event in world.events {
+        if event is .Message(message) { for token in message.tokens { if token.name == "CREATURE" { found = "$$${token.value}" } } }
+    }
+    found
+}
+
+priv fn tracker_text(world: World) -> str { if world.control.tracker is .Some((id, range)) { "${id_text(id.id)} $range" } else { "- 0" } }
+
+priv fn opcode_map(game: str) needs {
+    Notes, Effects, Scripts, GuiRules, Creatures, std.Log, gemrb.res.Resources, std.sys.Fs, std.test.Asserts
+} fails { AreaError, NotFound, std.Malformed, std.sys.IoError } {
+    let (world, _, enemy, _) = last_world()?
+    let area = world.game.current.get()?
+    let names = ["SetMapNote", "RemoveMapNote", "Farsee", "Reveal:Tracks"]
+    let places = [at(600, 900), at(700, 800)]
+    let v = gemrb.testkit.Vectors.new()
+    let inputs = gemrb.testkit.Inputs.new(7842)
+    for n in 0u64..400 {
+        let drawn = inputs.pick(0, 3).to_u64()
+        let which = if game == "iwd2" { 3u64 } else { drawn }
+        world.areas[0].notes = []
+        for i in 0..inputs.pick(0, 3) {
+            let position = places[inputs.pick(0, 1).to_u64()]
+            let read_only = inputs.pick(0, 1).to_u32()
+            world.areas[0].notes.push(gemrb.formats.AreaNote { position, text: 100 + i.to_u32(), color: i.to_u16(), read_only })
+        }
+        let noted = places[inputs.pick(0, 1).to_u64()]
+        let color = inputs.pick(0, 7).to_u32()
+        let has_target = inputs.pick(0, 3) != 0 || which > 1
+        let is_away = inputs.pick(0, 7) == 0
+        let bits = inputs.pick(0, 15).to_u32()
+        let range = inputs.pick(0, 12).to_u32()
+        let sight = inputs.pick(2, 30).to_u32()
+        let joins = inputs.pick(0, 1) != 0 && !is_away
+        let x = inputs.pick(40, 1200)
+        let y = inputs.pick(40, 900)
+        let explored = inputs.pick(0, 3)
+        let skill = inputs.pick(0, 40).to_u32()
+        let wisdom = inputs.pick(3, 18).to_u32()
+        let level = inputs.pick(1, 14).to_u32()
+        let difficulty = inputs.pick(0, 100)
+        let is_constant = inputs.pick(0, 1) != 0
+        let is_told = inputs.pick(0, 1) != 0 || game != "iwd2"
+        let tracked = inputs.pick(0, 200).to_u32()
+        let (timing, duration) = waiting_time(mut inputs)
+        world.areas[0].fill_explored(explored > 1)
+        // the corner of the tile of the search map
+        if explored == 1 { let _ = world.explore_tile(area, at(x / 16 * 16, y / 12 * 12), true) }
+        world.control.tracker = .None
+        let who = new_target(mut world, [(gemrb.ie.IE_VISUALRANGE, sight), (gemrb.ie.IE_TRACKING, skill), (gemrb.ie.IE_WIS, wisdom), (gemrb.ie.IE_LEVEL, level)], joins)?
+        world.rng = gemrb.rng.Rng.new(7842 + n)
+        let rng = world.rng.clone()
+        world.areas[0].tracking = Tracking { text: 812, enabled: is_constant, difficulty }
+        if is_away { world.move_actor(who, .None)? }
+        let before = saved_person(world, who)?
+        let (first, second) = match which { 0 => (300 + n.to_u32(), color), 2 => (range, bits), _ => (tracked, bit(is_told)) }
+        let fx = opcode_effect(world.rules.opcode(names[which]).get()?, first, second, timing, duration)
+        fx.effect.position = if which < 2 { noted } else { at(x, y) }
+        let result = result_text(gemrb.fx.add_effect(mut world, fx, .Some(.Actor(enemy)), if has_target { .Some(who) } else { .None }, at(700, 900)))
+        let creature = "-"
+        for step in 0..LATER_TICKS.len() + 1 {
+            let head = begin_step(mut world, who, result, LATER_TICKS, step)
+            creature = tracked_name(world, creature)
+            // C++ has one number for all flags
+            let text = "$n $head ${opcode_facts(mut world, before, mut rng)?.replace("flags 2; flags 4", "flags 6")}; notes"
+            for note in world.areas[0].notes { text.push(" ${point_text(note.position)}:${note.text}:${note.color}:${note.read_only}") }
+            v.line("$text; map ${hash_text(world.areas[0].explored)}; tracks ${tracker_text(world)}; $creature")
+        }
+        gone(mut world, who)
+    }
+    v.assert_equal("world.txt", "opcodes of the map in $game")?
+}
+
+test "T823 opcodes of the map" { provide { std.sys.Host, std.Log.Null } { check_opcodes("map", ["bg2", "iwd2"])? } }
+
+test "T823 more skill makes tracking better (D1085)" {
+    provide { std.sys.Host, std.Log.Null } {
+        let lines = known_lines("tracks in the second edition (D1085)")?
+        provide { Without(state_files("bg2")?, "fistweap"), Creatures.Files, Scripts.Off, Noted } {
+            provide { TiedEffects } {
+                let (world, _, enemy, _) = last_world()?
+                let inputs = gemrb.testkit.Inputs.new(7846)
+                let (got, want): (Vec<str>, Vec<str>) = ([], [])
+                for n in 0u64..200 {
+                    let skill = inputs.pick(0, 100)
+                    let difficulty = inputs.pick(0, 100)
+                    let wisdom = inputs.pick(3, 18)
+                    let level = inputs.pick(1, 14)
+                    let is_constant = inputs.pick(0, 1) != 0
+                    let who = new_target(mut world, [(gemrb.ie.IE_TRACKING, skill.to_u32()), (gemrb.ie.IE_WIS, wisdom.to_u32()), (gemrb.ie.IE_LEVEL, level.to_u32())])?
+                    world.rng = gemrb.rng.Rng.new(7846 + n)
+                    let rng = world.rng.clone()
+                    world.areas[0].tracking = Tracking { text: 812, enabled: is_constant, difficulty }
+                    world.control.tracker = .None
+                    let result = added_by(mut world, enemy, who, opcode_effect(world.rules.opcode("Reveal:Tracks").get()?, 50, 0, 0, 5))
+                    let start = "$n $skill $difficulty $wisdom $level ="
+                    got.push("$start $result ${draws(mut rng, world.rng)} ${tracker_text(world)}${fight_events_text(mut world)}")
+                    let dice = gemrb.rng.Rng.new(7846 + n)
+                    let finds = (dice.between(1, 100) ?? 0).to_i32() + difficulty <= skill + level / 3 * 5 + wisdom * 5
+                    let text = if !finds { "$$H66" } else if is_constant { "$$H65" } else { "$$812" }
+                    let said = " | markup [color=5593ACFF]$$1 - [/color][p][color=FF0000FF]$text[/color][/p]"
+                    want.push(if finds { "$start applied 1 ${id_text(who.id)} 50$said" } else { "$start not applied 1 - 0$said" })
+                    gone(mut world, who)
+                }
+                assert compare_known(got, want, lines) > 150
+            }
+        }
+    }
+}
+
+// ---- projectiles and animations of the area ----
+
+priv fn opcode_air(game: str) needs {
+    Notes, Effects, Scripts, GuiRules, Creatures, std.Log, gemrb.res.Resources, std.sys.Fs, std.test.Asserts
+} fails { AreaError, NotFound, std.Malformed, std.sys.IoError } {
+    let (world, member, enemy, _) = contingency_world()?
+    let area = world.game.current.get()?
+    let owners = [ScriptableRef.Actor(enemy), .Actor(member), first_door(world)]
+    let names = ["RemoveProjectile", "IWDVisualSpellHit", "AlterAnimation"]
+    let numbers = [621u32, 602, 94, 186]
+    let v = gemrb.testkit.Vectors.new()
+    let inputs = gemrb.testkit.Inputs.new(7843)
+    for n in 0u64..400 {
+        let which = inputs.pick(0, 2).to_u64()
+        let owner = owners[inputs.pick(0, 2).to_u64()]
+        let has_target = inputs.pick(0, 2) != 0
+        let is_away = inputs.pick(0, 7) == 0
+        let first = numbers[inputs.pick(0, 3).to_u64()]
+        let second = numbers[inputs.pick(0, 3).to_u64()]
+        let in_air = numbers[inputs.pick(0, 3).to_u64()]
+        let state = inputs.pick(0, 7).to_u64()
+        let distance = 60 * inputs.pick(0, 2)
+        let kind = inputs.pick(0, 3).to_u32()
+        let list = ["", "ECLEAR", "NOFILE"][inputs.pick(0, 2).to_u64()]
+        let number = numbers[inputs.pick(0, 3).to_u64()]
+        let hit = inputs.pick(0, 260).to_u32()
+        let fourth = inputs.pick(0, 1).to_u32()
+        let level = inputs.pick(0, 20).to_u32()
+        let name = ["BURNABL", "BURNABL1", "burnabl", "OTHER", ""][inputs.pick(0, 4).to_u64()]
+        let way = inputs.pick(0, 5).to_u32()
+        let bits = inputs.pick(0, 7).to_u32()
+        let picture = [0u32, 12, 94, 621, 0x1001, 0x1010][inputs.pick(0, 5).to_u64()]
+        let range = [0u16, 50, 150, 1000][inputs.pick(0, 3).to_u64()]
+        let has_all = inputs.pick(0, 1) != 0
+        let (timing, duration) = waiting_time(mut inputs)
+        if game == "bg2" { which = 0 }
+        if game == "how" && which == 0 { which = 1 }
+        world.areas[0].animations = []
+        for i in 0u64..4 {
+            let animation = animation_named(["BURNABL1", "BURNABL2", "BURNABLE", "OTHER"][i], "FCYCLE", at(700 + 100 * i.to_i32(), 900), if has_all { 1 | 512 } else { 1 }, i.to_i16() + 1)
+            animation.data.sequence = i.to_u16()
+            animation.data.frame = 2
+            world.add_animation(area, move animation)
+        }
+        let who = new_target(mut world, [])?
+        world.rng = gemrb.rng.Rng.new(7843 + n)
+        let rng = world.rng.clone()
+        for from in [first, second] {
+            let one = opcode_effect(world.rules.opcode("Protection:Creature").get()?, from, 0, PERMANENT_AFTER_BONUSES, 0)
+            one.effect.projectile = from
+            let _ = world.modify_actor(who) { mut a => a.effects.add(one.clone()) }
+        }
+        world.areas[0].projectiles = []
+        if which == 0 { put_in_air(mut world, in_air, at(700 + distance, 900), FLIGHT_STATES[state])? }
+        if is_away { world.move_actor(who, .None)? }
+        let before = saved_person(world, who)?
+        let (parameter1, parameter2) = match which { 0 => (number, kind), 1 => (0u32, hit), _ => (bits << 16 | way, picture) }
+        let fx = opcode_effect(world.rules.opcode(names[which]).get()?, parameter1, parameter2, timing, duration)
+        fx.effect.position = at(700, 900)
+        fx.effect.caster_level = level
+        if which == 0 { fx.effect.resource = resource(list) }
+        if which == 1 { fx.effect.parameter4 = fourth }
+        if which == 2 {
+            fx.effect.resource = resource(name)
+            fx.effect.is_variable = range
+        }
+        let result = result_text(gemrb.fx.add_effect(mut world, fx, .Some(owner), if has_target { .Some(who) } else { .None }, at(700, 900)))
+        for step in 0..LATER_TICKS.len() + 1 {
+            let head = begin_step(mut world, who, result, LATER_TICKS, step)
+            let text = "$n $head ${opcode_facts(mut world, before, mut rng)?}${air_text(world)};"
+            for animation in world.areas[0].animations {
+                text.push(" ${animation.data.sequence}/${animation.data.frame}")
+                for part in animation.parts { text.push("/${part.frame_index()}") }
+            }
+            v.line(text)
+        }
+        world.areas[0].projectiles = []
+        gone(mut world, who)
+    }
+    v.assert_equal("world.txt", "opcodes of the area in $game")?
+}
+
+test "T824 opcodes of the area" { provide { std.sys.Host, std.Log.Null } { check_opcodes("air", ["bg2", "how", "bg2ee"])? } }
+
+test "T824 each projectile that fits is removed (D1070)" {
+    provide { std.sys.Host, std.Log.Null } {
+        let lines = known_lines("two projectiles in the air (D1070)")?
+        provide { Without(area_files("bg2")?, "fistweap"), Creatures.Files, Scripts.Off, Noted } {
+            provide { TiedEffects } {
+                let (world, _, enemy, _) = contingency_world()?
+                let cases: Vec<Vec<(u32, i32)>> = [[(621, 0)], [(621, 0), (621, 0)], [(602, 0), (621, 0)], [(621, 120), (621, 60)], [(602, 0), (621, 0), (621, 60), (621, 120)]]
+                let (got, want): (Vec<str>, Vec<str>) = ([], [])
+                for i in 0..cases.len() {
+                    let all = cases[i].clone()
+                    world.areas[0].projectiles = []
+                    for j in 0..all.len() {
+                        let (number, distance) = all[all.len() - 1 - j]
+                        put_in_air(mut world, number, at(700 + distance, 900), .Exploding)?
+                    }
+                    let who = new_target(mut world, [])?
+                    let fx = opcode_effect(world.rules.opcode("RemoveProjectile").get()?, 621, 2, 1, 0)
+                    fx.effect.position = at(700, 900)
+                    let _ = added_by(mut world, enemy, who, fx)
+                    let (now, all_gone) = ("", "")
+                    for pro in world.areas[0].projectiles {
+                        let state = FLIGHT_STATES.find_index({ one => one == pro.state }) ?? 0
+                        now.push(" ${pro.kind}@${pro.position.x}*$state")
+                        // the radius of its explosion
+                        let reaches = pro.data.area is .Some(shape) && pro.position.x - 700 < shape.explosion_radius.to_i32()
+                        all_gone.push(" ${pro.kind}@${pro.position.x}*${if pro.kind == 621 && reaches { 7u32 } else { 4 }}")
+                    }
+                    got.push("$i =$now${fight_events_text(mut world)}")
+                    want.push("$i =$all_gone")
+                    gone(mut world, who)
+                }
+                assert compare_known(got, want, lines) >= 2
+            }
+        }
+    }
+}
+
+/// A projectile with a mark for its targets in front of RemoveProjectile for its caster, if it has that one. It is at 600,900, where `contingency_world` has its people, and has no caster yet.
+priv fn self_ending(mut world: World, changes: [str], ends: bool) -> u32 needs { std.Log, gemrb.res.Resources } fails { NotFound } {
+    let pro = projectile_for(mut world, .None, 620, changes)
+    pro.effects.add(opcode_effect(world.rules.opcode("Protection:Creature").get()?, 5, 0, 1, 0))
+    if ends {
+        let fx = opcode_effect(world.rules.opcode("RemoveProjectile").get()?, 620, 2, 1, 0)
+        fx.effect.target = EFFECT_SELF
+        pro.effects.add(fx)
+    }
+    if pro.data.area is .Some(shape) { pro.data.area = .Some(gemrb.formats.ProjectileArea { area_sound: resource("EAREA"), ..shape }) }
+    let number = world.next_projectile
+    world.launch(move pro, world.game.current.get()?, at(600, 900), .Place(at(1000, 900)))
+    number
+}
+
+/// Cleanup empties the effects at once (Projectile.cpp:2090). SecondaryTarget has already copied them for the first target then (495 and 1189), so only he gets any.
+/// GetNextExplosionState asks for the state after that (1781), and after the last explosion it still burns down (1802). Read, not run.
+test "T824 a projectile that removes its own number while it explodes" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { Without(area_files("bg2")?, "fistweap"), Creatures.Files, Scripts.Off, Noted } {
+            provide { TiedEffects } {
+                let (ground, _, _, _) = contingency_world()?
+                let area = ground.game.current.get()?
+                let wrong: Vec<str> = []
+                for (ends, explosions, right) in [
+                    (false, 3i32, "ExplodingAgain with 1 effects, marks 1,1,1, sounds -"), (false, 1, "BurningDown with 1 effects, marks 1,1,1, sounds -"),
+                    (true, 3, "gone, marks 1,0,0, sounds EAREA"), (true, 1, "BurningDown with 0 effects, marks 1,0,0, sounds EAREA"),
+                ] {
+                    let world = ground.clone()
+                    let caster = new_target(mut world, [])?
+                    world.set_position(caster, at(200, 300), false)
+                    let first = world.next_projectile
+                    let number = self_ending(mut world, ["area=0/0/160/5/1"], ends)?
+                    for pro in mut world.areas[0].projectiles {
+                        pro.state = .Exploding
+                        pro.caster = caster.id
+                        pro.extension_explosions = explosions
+                        for one in mut pro.effects.effects { one.effect.position = at(600, 900) }
+                    }
+                    let _ = world.take_events()
+                    world.update_projectiles(area, CLOCK_START)
+                    let sounds: Vec<str> = []
+                    for event in world.take_events() { if event is .Sound(sound) { if sound.name == resource("EAREA") { sounds.push("EAREA") } } }
+                    let now = "gone"
+                    let children: Vec<(u32, u64)> = []
+                    for pro in world.areas[0].projectiles {
+                        if pro.number == number { now = "${"${pro.state}".replace("ProjectileState.", "")} with ${pro.effects.effects.len()} effects" } else { children.push((pro.number - first, pro.effects.effects.len())) }
+                    }
+                    children.sort()
+                    let got = "$now, marks ${list_or_dash(["$count" for (_, count) in children], ",")}, sounds ${list_or_dash(sounds, ",")}"
+                    if got != right { wrong.push("$explosions explosions, ends $ends: $got\nand not $right") }
+                }
+                if !wrong.is_empty() { std.test.fail_msg(std.text.join(wrong, "\n")) }
+            }
+        }
+    }
+}
+
+/// LineTarget leaves out everybody as soon as there are no effects, and DoStep gives back the state as it is now (Projectile.cpp:1039 and 792, read).
+test "T824 a projectile that removes its own number while it flies through its targets" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { Without(area_files("bg2")?, "fistweap"), Creatures.Files, Scripts.Off, Noted } {
+            provide { TiedEffects } {
+                let (ground, member, enemy, _) = contingency_world()?
+                let area = ground.game.current.get()?
+                let mark = ground.rules.opcode("Protection:Creature").get()?
+                for ends in [false, true] {
+                    let world = ground.clone()
+                    let caster = new_target(mut world, [])?
+                    world.set_position(caster, at(200, 300), false)
+                    let _ = self_ending(mut world, ["ext=$PEF_CONTINUE", "speed=20"], ends)?
+                    world.areas[0].projectiles[0].data.area = .None
+                    world.update_projectiles(area, CLOCK_START)
+                    assert world.areas[0].projectiles[0].state == .Travelling
+                    // with a caster from the start it would begin beside him
+                    world.areas[0].projectiles[0].caster = caster.id
+                    // while it flies, only its own place counts
+                    let place = world.areas[0].projectiles[0].position
+                    for one in mut world.areas[0].projectiles[0].effects.effects { one.effect.position = place }
+                    // the line finds those who stand over its first node, so both stand there together
+                    for id in [member, enemy] { world.set_position(id, place, false) }
+                    world.update_projectiles(area, CLOCK_START + 1200)
+                    let marks: Vec<u64> = []
+                    for id in [member, enemy] { marks.push([one.id for one in world.actor(id).get()?.effects.effects if matches(one.effect, mark)].len()) }
+                    marks.sort()
+                    let left = world.areas[0].projectiles.len()
+                    if marks != (if ends { [0, 1] } else { [1, 1] }) || left != (if ends { 0 } else { 1 }) { std.test.fail_msg("ends $ends: ${marks[0]} and ${marks[1]} marks, $left projectiles") }
+                }
+            }
+        }
+    }
+}
+
+// Read from C++ (FXOpcodes.cpp:7130, 7141, 7478, 8579), not run: each of them uses a null pointer. The first three need neither an owner nor a target for it.
+test "T824 notes, projectiles and animations without an owner (D1176)" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { Without(area_files("bg2ee")?, "fistweap"), Creatures.Files, Scripts.Off, Noted } {
+            provide { TiedEffects } {
+                let (world, _, enemy, _) = contingency_world()?
+                let area = world.game.current.get()?
+                // the same effects do something with an owner
+                for owner in [Option<ScriptableRef>.Some(.Actor(enemy)), .None] {
+                    let changes: Vec<bool> = []
+                    for name in ["SetMapNote", "RemoveMapNote", "RemoveProjectile", "AlterAnimation"] {
+                        world.areas[0].notes = [gemrb.formats.AreaNote { position: at(700, 900), text: 100 }]
+                        world.areas[0].projectiles = []
+                        put_in_air(mut world, 621, at(700, 900), .Exploding)?
+                        world.areas[0].animations = []
+                        world.add_animation(area, animation_named("BURNABLE", "FCYCLE", at(700, 900), 1))
+                        let is_animation = name == "AlterAnimation"
+                        let fx = opcode_effect(world.rules.opcode(name).get()?, if is_animation { 2 << 16 } else { 621 }, if is_animation { 0 } else { 2 }, 1, 0)
+                        fx.effect.position = at(700, 900)
+                        fx.effect.is_variable = 50
+                        if is_animation { fx.effect.resource = resource("BURNABLE") }
+                        assert result_text(gemrb.fx.add_effect(mut world, fx, owner, .None, at(700, 900))) == "not applied"
+                        let map = world.areas[0]
+                        changes.push(map.notes.len() != 1 || map.notes[0].text != 100 || map.animations[0].data.sequence != 0 || map.projectiles.any { pro => pro.state == .Expired })
+                    }
+                    assert changes == [owner.is_some(), owner.is_some(), owner.is_some(), owner.is_some()].to_vec()
+                }
+            }
+        }
+    }
+}
+
+// ---- pushes and jumps ----
+
+priv fn opcode_pushes(game: str) needs {
+    Notes, Effects, Scripts, GuiRules, Creatures, std.Log, gemrb.res.Resources, std.sys.Fs, std.test.Asserts
+} fails { AreaError, NotFound, std.Malformed, std.sys.IoError } {
+    let (world, _, enemy, _) = last_world()?
+    let figures = [0x6100u32, 0x7900, 0xe230, 0x1200, 0x1100, 0x1300]
+    let spots = [at(705, 905), at(740, 910), at(900, 700), at(300, 850)]
+    let others: Vec<ActorId> = []
+    for _ in 0..3 { others.push(put_creature(mut world, world.game.current.get()?, .Protagon, spots[0])?) }
+    let v = gemrb.testkit.Vectors.new()
+    let inputs = gemrb.testkit.Inputs.new(7844)
+    for n in 0u64..400 {
+        let jumps = inputs.pick(0, 2) == 0
+        let kind = inputs.pick(1, 8).to_u32()
+        let strength = inputs.pick(-10, 30)
+        let fixed = inputs.pick(0, 20).to_u32()
+        let x = inputs.pick(600, 800)
+        let y = inputs.pick(800, 1000)
+        let figure = figures[inputs.pick(0, 5).to_u64()]
+        let face = inputs.pick(0, 15)
+        let is_away = inputs.pick(0, 9) == 0
+        let is_dead = inputs.pick(0, 5) == 0
+        for one in others {
+            let side = inputs.pick(0, 3)
+            put_stats(mut world, one, [(gemrb.ie.IE_EA, if side != 0 { gemrb.ie.EA_ENEMY } else { gemrb.ie.EA_EVILCUTOFF }), (gemrb.ie.IE_STATE_ID, if side == 1 { gemrb.ie.STATE_DEAD } else { 0 })])
+            world.set_position(one, spots[inputs.pick(0, 3).to_u64()], false)
+        }
+        let (timing, duration) = started_once(waiting_time(mut inputs))
+        let who = new_target(mut world, [(gemrb.ie.IE_STATE_ID, if is_dead { gemrb.ie.STATE_DEAD } else { 0 }), (gemrb.ie.IE_ANIMATION_ID, figure)])?
+        world.set_animation(who, figure)
+        let _ = world.modify_actor(who) { mut a =>
+            a.motion.orientation = gemrb.geom.Orientation.from_index(face)
+            a.motion.new_orientation = a.motion.orientation
+        }
+        if is_away { world.move_actor(who, .None)? }
+        let _ = fight_events_text(mut world)
+        world.rng = gemrb.rng.Rng.new(7844 + n)
+        let rng = world.rng.clone()
+        let before = saved_person(world, who)?
+        let fx = opcode_effect(world.rules.opcode(if jumps { "TeleportToTarget" } else { "WingBuffet" }).get()?, if jumps { 0 } else { to_bits(strength) }, if jumps { 0 } else { kind }, timing, duration)
+        fx.effect.parameter3 = if jumps { 0 } else { fixed }
+        fx.effect.source = at(x, y)
+        let result = added_by(mut world, enemy, who, fx)
+        for step in 0..LATER_TICKS.len() + 1 {
+            let head = begin_step(mut world, who, result, LATER_TICKS, step)
+            v.line("$n $head ${opcode_facts(mut world, before, mut rng)?}${more_facts(world, who, "state")?}; ${standing_text(world, who)?}")
+        }
+        gone(mut world, who)
+    }
+    v.assert_equal("world.txt", "opcodes that push and jump in $game")?
+}
+
+test "T825 opcodes that push and jump" { provide { std.sys.Host, std.Log.Null } { check_opcodes("pushes", ["bg2", "bg2ee"])? } }
+
+// Read from C++ (FXOpcodes.cpp:7540), not run: a draw from 1 to 0 stops the program.
+test "T825 nobody jumps without a living enemy (D1179)" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { Without(state_files("bg2")?, "fistweap"), Creatures.Files, Scripts.Off, Noted } {
+            provide { TiedEffects } {
+                let (world, member, enemy, _) = last_world()?
+                world.set_position(enemy, at(300, 850), false)
+                for state in [0u32, gemrb.ie.STATE_DEAD] {
+                    put_stats(mut world, enemy, [(gemrb.ie.IE_EA, gemrb.ie.EA_ENEMY), (gemrb.ie.IE_STATE_ID, state)])
+                    let who = new_target(mut world, [])?
+                    world.rng = gemrb.rng.Rng.new(1)
+                    let rng = world.rng.clone()
+                    assert added_by(mut world, member, who, opcode_effect(world.rules.opcode("TeleportToTarget").get()?, 0, 0, 1, 0)) == "not applied"
+                    assert (world.actor(who).get()?.core.position == at(700, 900)) == (state != 0)
+                    assert (draws(mut rng, world.rng) == 0) == (state != 0)
+                    gone(mut world, who)
+                }
+            }
+        }
+    }
+}
+
+/// DoObjectChecks (Matching.cpp:96 to 143, read): each of these alone hides the only enemy.
+test "T825 nobody jumps to an enemy whom he does not see" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { Without(state_files("bg2")?, "fistweap"), Creatures.Files, Scripts.Off, Noted } {
+            provide { TiedEffects } {
+                let (ground, member, enemy, _) = last_world()?
+                let who = new_target(mut ground, [
+                    (gemrb.ie.IE_EA, gemrb.ie.EA_PC), (gemrb.ie.IE_GENERAL, 1), (gemrb.ie.IE_RACE, 3), (gemrb.ie.IE_SPECIFIC, 5), (gemrb.ie.IE_SEX, 1), (gemrb.ie.IE_ALIGNMENT, 0x11),
+                    (gemrb.ie.IE_VISUALRANGE, 30), (gemrb.ie.IE_SEEINVISIBLE, 0),
+                ])?
+                put_stats(mut ground, enemy, [
+                    (gemrb.ie.IE_EA, gemrb.ie.EA_ENEMY), (gemrb.ie.IE_GENERAL, 2), (gemrb.ie.IE_RACE, 4), (gemrb.ie.IE_CLASS, 4), (gemrb.ie.IE_SPECIFIC, 6), (gemrb.ie.IE_SEX, 2),
+                    (gemrb.ie.IE_ALIGNMENT, 0x33), (gemrb.ie.IE_STATE_ID, 0),
+                ])
+                ground.set_position(enemy, at(500, 900), false)
+                let protection = ground.rules.opcode("Protection:Creature").get()?
+                let own = [gemrb.ie.EA_PC, 1, 3, 2, 5, 1, 0x11]
+                let his = [gemrb.ie.EA_ENEMY, 2, 4, 4, 6, 2, 0x33]
+                // what there is, the kind of a protection, and whether he jumps
+                let cases = [("nothing", 0u64, true), ("invisible", 0, false), ("seen though invisible", 0, true), ("far", 0, false), ("wall", 0, false)].to_vec()
+                for i in 0u64..7 {
+                    for (what, jumps) in [("from him", false), ("from others", true), ("his own", true)] { cases.push((what.clone(), i, jumps)) }
+                }
+                for (what, i, jumps) in cases {
+                    let world = ground.clone()
+                    let (protected, value) = match what { "from him" => (enemy, own[i]), "from others" => (enemy, his[i]), _ => (who, his[i]) }
+                    match what {
+                        "nothing" => {}
+                        "invisible" => put_stats(mut world, enemy, [(gemrb.ie.IE_STATE_ID, gemrb.ie.STATE_INVISIBLE)])
+                        "seen though invisible" => {
+                            put_stats(mut world, enemy, [(gemrb.ie.IE_STATE_ID, gemrb.ie.STATE_INVISIBLE)])
+                            put_stats(mut world, who, [(gemrb.ie.IE_SEEINVISIBLE, 1)])
+                        }
+                        "far" => put_stats(mut world, who, [(gemrb.ie.IE_VISUALRANGE, 8)])
+                        "wall" => for y in 0i32..96 { world.areas[0].terrain.set_flags(gemrb.geom.Tile { x: 37, y }, PathMapFlags.SIDEWALL) }
+                        _ => {
+                            let fx = opcode_effect(protection, value, i.to_u32() + 2, PERMANENT_AFTER_BONUSES, 0)
+                            let _ = world.modify_actor(protected) { mut a => a.effects.add(fx.clone()) }
+                        }
+                    }
+                    assert added_by(mut world, member, who, opcode_effect(world.rules.opcode("TeleportToTarget").get()?, 0, 0, 1, 0)) == "not applied"
+                    let place = world.actor(who).get()?.core.position
+                    // he comes to a free place near the enemy
+                    if (if jumps { gemrb.geom.distance(place, at(500, 900)) > 60 } else { place != at(700, 900) }) { std.test.fail_msg("$what, kind ${i + 2}: he is at ${point_text(place)}") }
+                }
+            }
+        }
+    }
+}
+
+/// EvaluateObject walks the actors of the area from the last one, and the sorting keeps those at the same distance in that order (Matching.cpp:145 to 243 and Targets.cpp:79 to 109, read).
+test "T825 two enemies at the same distance count from the last one of the area" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { Without(state_files("bg2")?, "fistweap"), Creatures.Files, Scripts.Off, Noted } {
+            provide { TiedEffects } {
+                let (ground, member, enemy, _) = last_world()?
+                put_stats(mut ground, enemy, [(gemrb.ie.IE_EA, gemrb.ie.EA_NEUTRAL)])
+                let spots = [at(600, 900), at(800, 900)]
+                for spot in spots {
+                    let id = put_creature(mut ground, ground.game.current.get()?, .Protagon, spot)?
+                    put_stats(mut ground, id, [(gemrb.ie.IE_EA, gemrb.ie.EA_ENEMY)])
+                    ground.set_position(id, spot, false)
+                }
+                let who = new_target(mut ground, [(gemrb.ie.IE_VISUALRANGE, 30)])?
+                ground.set_position(who, at(700, 900), false)
+                let counts = [0u32, 0]
+                for seed in 1u64..11 {
+                    let world = ground.clone()
+                    world.rng = gemrb.rng.Rng.new(seed)
+                    let roll = world.roll(1, 2)
+                    world.rng = gemrb.rng.Rng.new(seed)
+                    let _ = added_by(mut world, member, who, opcode_effect(world.rules.opcode("TeleportToTarget").get()?, 0, 0, 1, 0))
+                    let place = world.actor(who).get()?.core.position
+                    if gemrb.geom.distance(place, spots[(2 - roll).to_u64()]) > 60 { std.test.fail_msg("seed $seed, roll $roll: he is at ${point_text(place)}") }
+                    counts[(roll - 1).to_u64()] += 1
+                }
+                assert counts[0] != 0 && counts[1] != 0
+            }
+        }
+    }
+}
+
+// ---- the game ----
+
+priv fn shake_text(world: World) -> str { "shakes ${point_text(world.game.timer.shake)} ${world.game.timer.shake_counter}" }
+
+priv fn value_text(vars: Map<gemrb.strings.VarName, u32>, name: str) -> str { if vars.get_cloned(variable(name)) is .Some(value) { "$value" } else { "-" } }
+
+priv fn saved_places_text(places: [gemrb.formats.SavedPlace]) -> str { std.text.join([" ${res_text(one.area)}:${point_text(one.position)}" for one in places], "") }
+
+/// Nothing stops the time or shakes, and no places are saved.
+priv fn calm(mut world: World) {
+    world.stop_time(.None, 0)
+    world.game.places = []
+    world.game.plane_places = []
+    world.game.timer.shake_counter = 0
+    world.game.timer.shake = at(0, 0)
+    let _ = world.modify_core(.Game) { mut c => c.actions = [] }
+}
+
+priv fn opcode_game(game: str) needs {
+    Notes, Effects, Scripts, GuiRules, Creatures, std.Log, gemrb.res.Resources, std.sys.Fs, std.test.Asserts
+} fails { AreaError, NotFound, std.Malformed, std.sys.IoError } {
+    let (world, _, enemy, _) = contingency_world()?
+    let names = ["Timestop", "ChangeWeather", "ScreenShake", "CutScene2", "ModifyGlobalVariable", "ModifyLocalVariable", "FloatText"]
+    let strengths = [0i32, 5, -7, 0x30004]
+    let amounts = [0u32, 3, 0xfffffffe]
+    let texts = [14001u32, 14782, NO_TEXT]
+    let scenes: u32 = 0
+    let v = gemrb.testkit.Vectors.new()
+    let inputs = gemrb.testkit.Inputs.new(7845)
+    for n in 0u64..400 {
+        let which = inputs.pick(0, 6).to_u64()
+        let has_target = inputs.pick(0, 3) != 0
+        let joins = inputs.pick(0, 1) != 0
+        let weather = inputs.pick(0, 7).to_u32()
+        let kind = inputs.pick(0, 3).to_u32()
+        let strength = to_bits(strengths[inputs.pick(0, 3).to_u64()])
+        let places = inputs.pick(0, 3).to_u32()
+        let script = inputs.pick(0, 1).to_u32()
+        let runs = inputs.pick(0, 3) == 0
+        let digits = "$n"
+        let name = if inputs.pick(0, 1) != 0 { "EVAR${"0000"[digits.len()..]}$digits" } else { "EV$digits" }
+        let old = inputs.pick(0, 2)
+        let amount = amounts[inputs.pick(0, 2).to_u64()]
+        let adds = inputs.pick(0, 1).to_u32()
+        let shown = inputs.pick(0, 4).to_u32()
+        let list = ["", "ETEXTS", "NOFILE"][inputs.pick(0, 2).to_u64()]
+        let left = inputs.pick(0, 3).to_u32()
+        let text = texts[inputs.pick(0, 2).to_u64()]
+        let line = inputs.pick(0, 3).to_u32()
+        let speaks = inputs.pick(0, 4) == 0
+        let (timing, duration) = waiting_time(mut inputs)
+        let timed = inputs.pick(0, 2)
+        let seconds = inputs.pick(1, 20).to_u32()
+        if world.rules.opcode(names[which]).is_none() { which = 4 }
+        if which == 0 || which == 2 {
+            timing = if timed == 0 { 0 } else if timed == 1 { 3 } else { 7 }
+            duration = if timed == 2 { EFFECT_TIME + seconds } else { seconds }
+        }
+        let who = new_target(mut world, [(gemrb.ie.IE_EXTSTATE_ID, if speaks { gemrb.ie.EXTSTATE_FLOATTEXTS } else { 0 })], joins)?
+        let _ = world.modify_actor(who) { mut a =>
+            a.texts[0] = 7001
+            a.texts[1] = 7002
+            a.texts[2] = NO_TEXT
+        }
+        if old != 0 {
+            let value = if old == 1 { 7u32 } else { 0xffffffff }
+            world.game.core.locals.insert(variable(name), value)
+            let _ = world.modify_core(.Actor(who)) { mut c => c.locals.insert(variable(name), value) }
+        }
+        calm(mut world)
+        world.control.screen_flags = if runs { SCREEN_CUTSCENE } else { 0 }
+        let _ = fight_events_text(mut world)
+        world.rng = gemrb.rng.Rng.new(7845 + n)
+        let rng = world.rng.clone()
+        let before = saved_person(world, who)?
+        let first = match which {
+            0 => 0
+            1 => weather
+            2 => strength
+            3 => places
+            6 => if shown == 0 || shown == 4 { text } else if shown == 3 { line } else { left }
+            _ => amount
+        }
+        let second = match which { 2 => kind, 3 => script, 6 => shown, 4 | 5 => adds, _ => 0 }
+        let fx = opcode_effect(world.rules.opcode(names[which]).get()?, first, second, timing, duration)
+        if which > 2 { fx.effect.resource = resource(match which { 3 => "ECUT", 6 => list, _ => name }) }
+        let is_for_nobody = !has_target && which > 0 && which < 5
+        let result = result_text(gemrb.fx.add_effect(mut world, fx, .Some(.Actor(enemy)), if is_for_nobody { .None } else { .Some(who) }, at(700, 900)))
+        // in C++ the script runs by itself, and the files have none of this name
+        let orders = world.core(.Game).get()?.actions
+        if orders.len() != 0 {
+            assert which == 3 && !runs && orders.len() == 1
+            assert orders[0].id == world.rules.action_names.get_cloned("startcutscene").get()?
+            assert std.text.ascii_lower_str(orders[0].text0) == if script == 1 { "ecut" } else { "cut250a" }
+            scenes += 1
+        } else { if which == 3 && !runs && world.is_in_cutscene() { std.test.fail_msg("$n: no order for the cutscene") } }
+        let over_head = "-"
+        for step in 0..LATER_TICKS.len() + 1 {
+            let head = begin_step(mut world, who, result, LATER_TICKS, step)
+            over_head = head_text(mut world, who, over_head)
+            let facts = opcode_facts(mut world, before, mut rng)?
+            let g = world.game
+            let state = "stop ${number_or_dash(g.time_stopper)} ${g.time_stop_end}; weather ${hex_text(g.weather_bits.to_u32())} ${g.weather.phase} ${g.weather.kind}; ${shake_text(world)}; cutscene ${bit(world.is_in_cutscene())}"
+            let values = "${value_text(g.core.locals, name)} ${value_text(world.core(.Actor(who)).get()?.locals, name)}"
+            v.line("$n $head $facts; $state; places${saved_places_text(g.places)} planes${saved_places_text(g.plane_places)}; variables $values; head $over_head")
+        }
+        world.control.screen_flags = 0
+        gone(mut world, who)
+    }
+    v.assert_equal("world.txt", "opcodes of the game in $game")?
+    assert (scenes > 10) == world.rules.opcode("CutScene2").is_some()
+}
+
+test "T826 opcodes of the game" { provide { std.sys.Host, std.Log.Null } { check_opcodes("game", ["bg2", "how", "bg2ee"])? } }
+
+/// Variables()
+priv fn all_values(vars: Map<gemrb.strings.VarName, u32>) -> str {
+    let parts = ["${var_text(name)}=$value" for (name, value) in vars.entries()]
+    parts.sort()
+    list_or_dash(parts, ",")
+}
+
+test "T826 long names of variables are whole (D1073, D1074)" {
+    provide { std.sys.Host, std.Log.Null } {
+        let lines = known_lines("long names of variables (D1073, D1074)")?
+        provide { Without(state_files("bg2")?, "fistweap"), Creatures.Files, Scripts.Off, Noted } {
+            provide { TiedEffects } {
+                let (world, _, enemy, _) = last_world()?
+                let (got, want): (Vec<str>, Vec<str>) = ([], [])
+                let letters = "ABCDEFGHIJKLMNOPQRSTUVWX"
+                for is_local in [false, true] {
+                    for length in [0u64, 9, 16, 24] {
+                        if is_local && length == 0 { continue }
+                        let who = new_target(mut world, [])?
+                        world.game.core.locals = Map.new()
+                        let name = letters[..length].clone()
+                        for adds in [0u32, 1] {
+                            let fx = opcode_effect(world.rules.opcode(if is_local { "ModifyLocalVariable" } else { "ModifyGlobalVariable" }).get()?, 5, adds, 1, 0)
+                            fx.effect.resource = resource(name[..std.num.min(length, 8)])
+                            if length > 8 { fx.effect.resource2 = resource(name[8..std.num.min(length, 16)]) }
+                            if length > 16 { fx.effect.resource3 = resource(name[16..]) }
+                            let _ = added_by(mut world, enemy, who, fx)
+                        }
+                        let values = if is_local { world.core(.Actor(who)).get()?.locals } else { world.game.core.locals }
+                        let kind = if is_local { "local" } else { "global" }
+                        got.push("$kind $length = ${all_values(values)}${fight_events_text(mut world)}")
+                        want.push("$kind $length = ${if length == 0 { "RETURN_TO_LONELYWOOD" } else { name }}=10")
+                        gone(mut world, who)
+                    }
+                }
+                assert compare_known(got, want, lines) >= 5
+            }
+        }
+    }
+}
+
+/// The parts go to the bytes 0, 8 and 16 of the name (FXOpcodes.cpp:7309 and 7948, read). So a part with fewer than 8 letters ends it, and what stands behind it does not count.
+test "T826 a short part ends the name of a variable (D1073)" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { Without(state_files("bg2")?, "fistweap"), Creatures.Files, Scripts.Off, Noted } {
+            provide { TiedEffects } {
+                let (world, _, enemy, _) = last_world()?
+                let cases = [
+                    ("EVAR", "JUNK", "", "EVAR"), ("EVAR", "JUNKJUNK", "MORE", "EVAR"), ("EVAR", "", "JUNK", "EVAR"), ("ABCDEFGH", "", "JUNK", "ABCDEFGH"), ("ABCDEFGH", "IJK", "JUNK", "ABCDEFGHIJK"),
+                    ("ABCDEFGH", "IJKLMNOP", "QR", "ABCDEFGHIJKLMNOPQR"), ("", "JUNK", "", ""),
+                ]
+                let wrong: Vec<str> = []
+                for (first, second, third, name) in cases {
+                    for is_local in [false, true] {
+                        // one without a name is not for a person
+                        if is_local && name.is_empty() { continue }
+                        let who = new_target(mut world, [])?
+                        world.game.core.locals = Map.new()
+                        let fx = opcode_effect(world.rules.opcode(if is_local { "ModifyLocalVariable" } else { "ModifyGlobalVariable" }).get()?, 5, 0, 1, 0)
+                        fx.effect.resource = resource(first)
+                        fx.effect.resource2 = resource(second)
+                        fx.effect.resource3 = resource(third)
+                        let _ = added_by(mut world, enemy, who, fx)
+                        let now = all_values(if is_local { world.core(.Actor(who)).get()?.locals } else { world.game.core.locals })
+                        if now != "${if name.is_empty() { "RETURN_TO_LONELYWOOD" } else { name }}=5" { wrong.push("'$first', '$second', '$third', local $is_local: $now") }
+                        gone(mut world, who)
+                    }
+                }
+                if !wrong.is_empty() { std.test.fail_msg(std.text.join(wrong, "\n")) }
+            }
+        }
+    }
+}
+
+/// DisplayStringCoreVC and DisplayStringCore (GSUtils.cpp:436 to 540, read). The vectors give him neither sounds nor a sound set.
+test "T826 a spoken line over the head sounds as any other one" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { Without(area_files("how")?, "fistweap"), Creatures.Files, Scripts.Off, Noted } {
+            provide { TiedEffects } {
+                let (world, _, other, _) = last_world()?
+                let says = world.rules.opcode("FloatText").get()?
+                let wrong: Vec<str> = []
+                // somebody without a sound set has a sound from his animation
+                for (joins, side, in_scene, in_dialog) in [
+                    (false, gemrb.ie.EA_ENEMY, false, false), (false, gemrb.ie.EA_EVILCUTOFF, false, false), (false, gemrb.ie.EA_NEUTRAL, false, false), (true, gemrb.ie.EA_PC, false, false),
+                    (true, gemrb.ie.EA_ENEMY, false, false), (false, gemrb.ie.EA_ENEMY, true, false), (false, gemrb.ie.EA_NEUTRAL, false, true),
+                ] {
+                    let who = new_target(mut world, [(gemrb.ie.IE_EA, side)], joins)?
+                    world.set_animation(who, 0x6100)
+                    let .Some(animation) = world.actor(who).get()?.drawing.animation else { fail NotFound {} }
+                    let file = name_of(animation.file_start())
+                    let reader = gemrb.streams.Reader.new(std.bytes.of_str("[$file]\nselected=EVOICE\n"))
+                    world.rules.sound_files = .Some(gemrb.formats.Ini.parse(mut reader, "sounds"))
+                    let _ = world.modify_actor(who) { mut a => a.texts[SELECT_SOUND] = NO_TEXT }
+                    world.control.screen_flags = if in_scene { SCREEN_CUTSCENE } else { 0 }
+                    world.control.dialog_flags = if in_dialog { DF_IN_DIALOG } else { 0 }
+                    let _ = world.take_events()
+                    let _ = added_by(mut world, other, who, opcode_effect(says, SELECT_SOUND.to_u32(), 3, 1, 0))
+                    let sounds: Vec<Sound> = []
+                    for event in world.take_events() { if event is .Sound(sound) { sounds.push(sound.clone()) } }
+                    let slot = world.actor(who).get()?.party_slot
+                    let channel = if slot != 0 { "CHARACT${slot - 1}" } else if side >= gemrb.ie.EA_EVILCUTOFF { "MONSTER" } else { "DIALOG" }
+                    let is_near = !joins && !in_scene && !in_dialog
+                    let right = Sound { name: resource("EVOICE"), channel: channel.clone(), preset: if is_near { .SpatialVoice } else { .EnvVoice }, place: if is_near { .Some(at(700, 900)) } else { .None } }
+                    if sounds != [right] {
+                        let found = ["${res_text(one.name)} ${one.channel}, a place ${one.place.is_some()}" for one in sounds]
+                        wrong.push("member $joins, side $side, cutscene $in_scene, dialog $in_dialog: ${list_or_dash(found, ", ")}, and not $channel, a place $is_near")
+                    }
+                    gone(mut world, who)
+                }
+                world.control.screen_flags = 0
+                world.control.dialog_flags = 0
+
+                // one whom a player has made, with the sound set of BG1, which has no file for the number 5
+                for (number, folder, text, shown) in [(5u32, "", 7001u32, "$$7001"), (5, "", NO_TEXT, "-"), (5, "voices", 7001, "-"), (26, "", 7001, "MAIN17")] {
+                    let who = new_target(mut world, [(gemrb.ie.IE_MC_FLAGS, gemrb.ie.MC_EXPORTABLE)], true)?
+                    let _ = world.modify_actor(who) { mut a =>
+                        a.texts[number.to_u64()] = text
+                        a.modify_personal() { mut p =>
+                            p.sound_set = resource("main")
+                            p.sound_folder = folder.clone()
+                        }
+                    }
+                    let _ = world.take_events()
+                    let _ = added_by(mut world, other, who, opcode_effect(says, number, 3, 1, 0))
+                    let got: Vec<str> = []
+                    for event in world.take_events() {
+                        match event {
+                            .Sound(sound) => got.push(res_text(sound.name).upper())
+                            .Message(message) => got.push("${if message.over_head == .Some(.Actor(who)) { "" } else { "in the window " }}${if message.text is .Reference(number) { "$$$number" } else { "?" }}")
+                            _ => {}
+                        }
+                    }
+                    if list_or_dash(got, ",") != shown { wrong.push("line $number in '$folder' with the text $text: ${list_or_dash(got, ",")} and not $shown") }
+                    gone(mut world, who)
+                }
+                if !wrong.is_empty() { std.test.fail_msg(std.text.join(wrong, "\n")) }
+            }
+        }
+    }
+}
+
+test "T826 a shaking without an end lasts a round (D1075)" {
+    provide { std.sys.Host, std.Log.Null } {
+        let lines = known_lines("a shaking without an end (D1075)")?
+        provide { Without(state_files("bg2")?, "fistweap"), Creatures.Files, Scripts.Off, Noted } {
+            provide { TiedEffects } {
+                let (world, _, enemy, _) = last_world()?
+                let (got, want): (Vec<str>, Vec<str>) = ([], [])
+                let round = world.rules.time.round_size + 1
+                for timing in [1u16, WHILE_EQUIPPED, AFTER_DELAY, PERMANENT_AFTER_BONUSES] {
+                    calm(mut world)
+                    let who = new_target(mut world, [])?
+                    let waits = timing == AFTER_DELAY
+                    let _ = added_by(mut world, enemy, who, opcode_effect(world.rules.opcode("ScreenShake").get()?, 5, 0, timing, if waits { 1 } else { 0 }))
+                    let now = shake_text(world)
+                    world.game.time = EFFECT_TIME + 16
+                    world.refresh_effects(who)
+                    got.push("$timing = $now later ${shake_text(world)}")
+                    want.push("$timing = ${if waits { "shakes 0,0 0" } else { "shakes 5,5 $round" }} later shakes 5,5 $round")
+                    gone(mut world, who)
+                }
+                assert compare_known(got, want, lines) >= 2
+            }
+        }
+    }
+}

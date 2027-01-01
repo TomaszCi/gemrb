@@ -92,15 +92,15 @@ def gift(opcode, target, first=0, second=0, power=0, dice=(0, 0), save=0, durati
     return struct.pack("<HBBIIBBIBB8sIIIII", opcode, target, power, first, second, 0 if duration else 1, 0, duration, 100, 0, b"", *dice, save, 0, 0)
 
 
-def spell(name, text, abilities, kind=1, level=3, flags=0, own=(), target=1, folder="casting"):
-    """An SPL file. text: the number of its name. abilities: (level of the caster, time, projectile, effects). own: the effects of the cast itself."""
+def spell(name, text, abilities, kind=1, level=3, flags=0, own=(), target=1, folder="casting", reach=30):
+    """An SPL file. text: the number of its name. abilities: (level of the caster, time, projectile, effects). own: the effects of the cast itself. reach: its range in feet."""
     head = struct.pack("<8sII8sIHIHBHBIIIIH", b"SPL V1  ", text, text, b"DONE", flags, kind, 0, 5, 0, 0, 0, 0, 0, 0, level, 0)
     head = head.ljust(0x64, b"\0") + struct.pack("<IHIHH", 0x72, len(abilities), 0x72 + 40 * len(abilities), 0, len(own))
     effects = list(own)
     rows = b""
     for needed, time, number, gifts in abilities:
         # the file has one more than projectl.ids
-        rows += struct.pack("<BBBB8sBBHHIHHHHHHHHH", 1, 0, 0, 0, b"", target, 1, 30, needed, time, 0, 0, 0, 0, len(gifts), len(effects), 0, 0, number + 1)
+        rows += struct.pack("<BBBB8sBBHHIHHHHHHHHH", 1, 0, 0, 0, b"", target, 1, reach, needed, time, 0, 0, 0, 0, len(gifts), len(effects), 0, 0, number + 1)
         effects += gifts
     write(f"{folder}/{name}.spl", head + rows + b"".join(effects))
 
@@ -152,6 +152,13 @@ def casting():
         thing = bytearray((HERE.parent / "world" / f"w{name[1:]}.itm").read_bytes())
         struct.pack_into("<H", thing, 0x1C, kind)
         write(f"casting/{name}.itm", bytes(thing))
+    # for the range of an answer to a hit
+    spell("cnear", 9031, [(1, 4, BOLT, help_)], reach=5)
+    spell("ctouch", 9032, [(1, 4, BOLT, help_)], reach=0)
+    # what an image casts on itself: resistances, whose second parameter 1 sets the number, so that it counts once
+    spell("mislead", 9033, [(1, 4, BOLT, [gift(27, 1, 11, 1)])])
+    spell("projimg", 9034, [(1, 4, BOLT, [gift(28, 2, 12, 1, duration=3)])])
+    spell("simulacr", 9035, [(1, 4, BOLT, [gift(27, 2, 13, 1), gift(28, 1, 14, 1)])])
     # for the dead: the projectile does not follow its target
     spell("cdead", 9018, [(1, 4, BOLT, help_)], target=3)
     for i, name in enumerate(["hlight", "hgreat", "hall", "hrest", "hself"]):
