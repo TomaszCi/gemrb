@@ -191,6 +191,7 @@ The user switched to the mode `auto` on 2026-12-31: there is no stop after the p
 - **The owner of a familiar** (D1067) is the caster of its marker if they are in the party, otherwise its summoner. After the upgrade to Throne of Bhaal, which has no summoner, the number of before stays.
 - **Review 1 of stage 3:** the table at the end of `.e2e-first/ws-12-effects/review-stage3-1.md` says what happens with each finding.
 - **The books of IWD2** (T802) are read before the things, as in C++, and those of the other games after them.
+- **The upgrade of Blood to 0.0.30** (`openspec/changes/blood-0-0-30`) comes after WS-12, decided by the user on 2027-01-01. The stages 4 to 7 run with 0.0.23.
 - **Experience of summoned creatures** (open point 68): as in C++, which has a comment that doubts it.
 - **The seven eyes** and the other stand-ins (`AvatarRemovalModifier`, `DeathWard`, `ApplyEffectCurse`, `Icon:Remove`, `Cure:CasterHold`) stay for the stages that port them.
 

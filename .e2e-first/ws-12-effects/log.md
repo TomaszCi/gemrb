@@ -112,3 +112,23 @@ Wrong versions: 40 in 14 min, 6 again in 4 min, 15 in 5 min. The oracle took 10 
 2027-01-01 11:06 UTC stage 3: tests for the corrections of review 1 written in 44 min (most of it waiting for the lock): 1396 of 1400 pass, the 4 failures are the planned ones (T787 twice, T798, T802). T803 catches each of the three lost lines of D1171. The code starts
 2027-01-01 11:24 UTC stage 3: the code of the corrections is written in 17 min, 1400 of 1400 tests of world and fx pass. Compared with C++ by the orchestrator. The bonus slots of IWD2 still count once (D959), which the plan for finding 13 had forgotten and T671 caught. The gate and review round 2 start
 2027-01-01 11:35 UTC stage 3: the six survivors of round 1 are caught (e07 rewritten as e07b, as its line is gone). Review round 2: 0 high, 0 medium, 6 low. Wrong versions: 11 of 15 caught, f06, f13, f14 and f15 survived, all missing tests, task 2.3.16. The first gate stopped after 14 s: blood lint has one warning, a copy in a loop of a test of slice 2. Lint runs only in the gate. Corrected, and the gate runs again
+2027-01-01 12:06 UTC stage 3: the gate passed on ee2364217 in 35 min: blood check, lint, 1882 tests with --guard, 9 slow ones with and without it, the oracle (6 of 6), 8 of 8 C++ tests, host_e2e. The C++ engine is unchanged and no committed vector line changed. The user has asked for the merge of stage 3, which contains stage 2, into blood-migration
+
+## Times of stage 3
+
+From 03:08 to 12:06 UTC, 8 h 58 min. Stage 2 took 6 h 53 min and stage 1 6 h 8 min. In minutes, rounded from the lines above. Some parts ran beside each other, so the parts add up to more.
+
+| Phase | Tests and vectors | Code | Guarded run |
+|---|---|---|---|
+| plan | | 20 | |
+| slice 1 numbers | 62 | 11 | 15 |
+| slice 2 protections | 31 | 19 | 16 |
+| slice 3 bodies | 71 | 19 | 24 |
+| slice 4 places | 64, partly beside the guarded run | 24 | 17 |
+| slice 5 spells | 63, partly beside | 25 | 16 |
+| corrections of round 1 | 44, most of it waiting for the lock | 17 | in the gate |
+| gate | | | 35, and a first one that lint stopped |
+| sum | 335 (stage 2: 278) | 115 (68) | 88 without the gate (73) |
+
+Wrong versions: 40 in round 1, 32 caught at once and 6 more after the corrections. 15 in round 2, 11 caught. The oracle took 10 min alone and 12 in the gate.
+What cost time: `blood lint` runs only in the gate, so a warning of slice 2 was found at the end. It takes seconds, so run it with `blood check` at the end of each slice.

@@ -3,7 +3,9 @@
 How a stage runs is in [migration/blood/stage.md](../../migration/blood/stage.md). Stage 4 is the opcodes from 0xe7 on in `FXOpcodes.cpp`, 6448 to 8686. Its C++ lines, files,
 defects and open points are in `openspec/changes/ws-12-effects/design.md`, "Stage 4", and its slices are not planned yet. The contingencies (0xe8 with 0xea and 0x100 to 0x102) are a slice of their own.
 
-Nothing was merged when stage 3 ended, so stage 4 starts from `origin/TomaszCi/ws-12-stg-3`. If the user has merged stage 3 by then, it starts from `origin/blood-migration`.
+The stages 2 and 3 are merged into `blood-migration`, so stage 4 starts from `origin/blood-migration`.
+
+**The upgrade of Blood to 0.0.30** (`openspec/changes/blood-0-0-30`) comes after WS-12, decided by the user on 2027-01-01. The stages 4 to 7 run with 0.0.23.
 
 Times of the stages 1 to 3: in `log.md`.
 
@@ -48,6 +50,7 @@ All rows with "stage 4" in `design.md`, and these:
 - The reviewer of round 1 read slices 1 to 4 while slice 5 got its tests, and slice 5 in a second part. Each part sent its findings before its wrong versions had run.
 - Several sentences of the plan were wrong, and only a run or an older test showed it. A test coder who finds one reports it, and the orchestrator corrects the documents before the code.
 - Only one run at a time has the lock. A queue of a guarded run, the oracle and wrong versions held the next coder up for 35 min, so the longest run goes last.
+- `blood lint` runs only in the gate, and one warning of slice 2 stopped it. It takes seconds: run it after `blood check` at the end of each slice.
 
 ## For the user
 
