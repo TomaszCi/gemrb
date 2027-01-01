@@ -40,3 +40,17 @@ grow until WS-11 is merged, and gives each item a requirement or a reason why it
   `game`, and the round trip of the demo game is the test that always runs.
 - Saved games must stay equal byte for byte. If fixing a defect of C++ changes what is written, ask the user
   first, as old saved games and the C++ engine have to read it. See [Known differences](02-test-parity.md#known-differences).
+
+## Open points
+
+For the user. In each of these, C++ does something that looks wrong, and a correction would change what is written to a saved game.
+So Blood does the same as C++ in each of them, until the user decides. All were only read, none was run. **Point 8 is the one to decide first**, as it can damage a saved game.
+
+1. **Spawns of BGT.** The difficulty of a spawn with the flag for percent is divided by 100 at each loading, and written divided (`AREImporter.cpp:1016`, 2158). So it becomes smaller with each save, until it is 0.
+2. **Hit points with a malus.** If the hit points of an actor with a player class are exactly as many as his malus by constitution, another number is taken away when he is saved than was added when he was loaded (`Actor.cpp:6194` to 6201, `CREImporter.cpp:2033`). He comes back with other hit points.
+3. **A familiar in an area that goes** gets the place of the protagonist, but keeps the name of its old area (`Game.cpp:792` to 798). So it waits in the old area, at a place that belongs to another one.
+4. **PST.** Both fields for the other area are written with the current one, and the real time is written but passed over when loading, so it begins at 0 after each loading (`GAMImporter.cpp:765` to 855).
+5. **Places in the other games.** The number of the saved places of the pocket plane is written for all versions, but the places only for BG2 and ToB (`GAMImporter.cpp:669`, 834). The number that C++ writes for the others has no places behind it. Blood writes the same number.
+6. **Flags of things.** In BG and PST the flags from "undroppable" on are lost when a creature is saved, except for a creature with the name "Cespenar" (`CREImporter.cpp:1988` to 2007).
+7. **NPCs of IWD2** outside of the party are counted in the file but not written (`GAMImporter.cpp:1054`).
+8. **Variables beside unfinished effects.** If a creature has local variables and also effects that store a variable and have not run yet, C++ counts fewer entries than it writes (`CREImporter.cpp:1919` to 1932, 2560). Everything behind the creature in the file then stands at the wrong place, and no engine can read it. Blood does the same: `Creature.uncounted` says how many entries the numbers leave out, and it goes with this defect. **Recommended:** write the right number. The file then differs from C++ only where nobody can read that of C++.

@@ -1,0 +1,68 @@
+# WS-14 Save and load
+
+## Why
+
+The formats of saved games can be read and written since WS-06, and the world lives since WS-11. Nothing connects the two: no function makes a world out of a saved game, and none collects the world for a file.
+`World.areas` also only grows, as an area can only go after it was saved. WS-15 and WS-16 need a game that starts, is saved and is loaded. The plan of the workstream is `migration/blood/ws-14-savegame.md`.
+
+## What Changes
+
+- `gemrb.world` gets the way back: an actor, an area and the game become the values of `gemrb.formats` that C++ would write.
+- `gemrb.world` gets the way in: a saved game with its world maps, changed files and custom strings replaces the game that runs.
+- Areas that nobody needs are saved and dropped in the tick, as `Game::DelMap` does.
+- The changed areas and stores stay packed in memory (`World.saved_files`) and not in a cache folder. `gemrb.res` reads an archive into such members. `unpack`, which only tests call, goes.
+- Stage 2 fills `gemrb.save`: the list of saves, slots, quick saves and automatic saves, files that survive a full disk, pictures, and what is left of the inherited obligations.
+- Two stages. Stage 1 is planned in slices, and only its requirements are in the specs of this change. Stage 2 adds its own before its tests.
+
+## Known differences from C++
+
+The C++ engine keeps these defects. Blood has the correct result. Each number gets its row in `blood/AGENTS.md` together with its section or test, not before (T625 refuses a row without one).
+None of them changes the bytes that are written for the same state of the game. What would is an open point in `migration/blood/ws-14-savegame.md`.
+**All of them were only read.** No run has shown one yet. "Run" says whether C++ can show its result: the test coder runs it before believing the row.
+
+Stage 1:
+
+| Id | C++ behaviour | Blood behaviour | Run |
+|---|---|---|---|
+| D1190 | the loop over the areas goes on with the next number after an area has gone, so the area behind it is passed over until the next tick (`Game.cpp:1641` to 1645, 820) | each area is looked at once in a tick | yes, needs three areas |
+| D1191 | the spawns for leaving an area run in each tick for an area that stays beside the current one, as they come before the questions whether it goes (`Game.cpp:766`) | they run once, when the area goes | yes |
+| D1192 | a familiar in an area that goes takes the place of the first member, which ends the program without a party (`Game.cpp:796`) | without a party it stays where it is | it ends C++ |
+| D1193 | a saved game that cannot be read ends the program, after parts of the running game have gone (`Interface.cpp:2527` to 2641) | everything is read and checked first. On a failure the running game goes on | it ends C++ |
+| D1194 | a member whose creature cannot be read is a null pointer that joins the party (`GAMImporter.cpp`, GetActor) | he is left out, with a line in the log | it ends C++ |
+| D1195 | the areas that were not visited since loading are read from the folder of the loaded game while it is played. If the player deletes or replaces that game, or a copy fails, they are lost (`SaveGameAREExtractor.cpp`) | the members are in memory from loading on | no, files of a user |
+
+Stage 2, to be confirmed by its planner:
+
+| Id | C++ behaviour | Blood behaviour | Run |
+|---|---|---|---|
+| D1196 | the older save is deleted before the new one is written, and the quick saves are moved on and deleted even before the question whether the game may be saved (`SaveGameIterator.cpp:583` to 609, 648 to 656) | the older save goes last, after the new one is complete on the disk | yes |
+| D1197 | no result of writing is checked, so a full disk gives a damaged save and the message that it was saved (`DoSaveGame` 385 to 453, `Interface.cpp:3752` to 3783, 3808 to 3965) | every write is checked. A failure leaves the older save and tells the player | no |
+| D1198 | the loop that moves quick saves on reads behind the end of its list and never the first entry (`SaveGameIterator.cpp:374` to 382) | each one moves on by one, the oldest first | undefined |
+| D1199 | the path of a quick save has no separator between `SavePath` and its folder, so it only works if `SavePath` ends with one (344) | the path is joined | yes |
+| D1200 | the name of a save goes into the path as it is, so `/` and `..` lead out of the folder (565, 637) | see "Files of the user" in `design.md` | no |
+| D1201 | the picture behind the last one counts as there (`SaveGame::GetPortrait`, 132) | there is none | read |
+| D1202 | the replacement of NPCs by stronger ones divides by the size of an empty party (`CheckForReplacementActor`) | nobody is replaced | it ends C++ |
+
+## Out of scope
+
+- The fields and files of the enhanced editions (`HAS_EE_EFFECTS`): the world map inside of the SAV, `ares.blb`, their replacement by level in `GAM`. Comment `// not ported: EE (<file>:<line>)`, no D number.
+- The windows for saving and loading, and their functions for Python (WS-15). The main loop, the question when to load, and filling `World.texts` and `World.note_labels` from the TLK (WS-16).
+- Saving from other threads. C++ does not either.
+
+## Decisions
+
+Mode auto, so the recommended option was taken each time.
+
+| Question | Options | Taken, and why |
+|---|---|---|
+| How many stages | 2; 3 with the disk and the slots apart | 2. The writers of the formats exist, so stage 1 is the world both ways (about 4.0k lines of C++ with much that is only layout), and stage 2 the files (about 1.1k) |
+| Order | the list of saves first; the live world first | the live world. WS-13 and WS-16 need dropping areas, loading and `change_map`. Nobody waits for slots |
+| Changed areas and stores | a cache folder as in C++; packed in memory | in memory. No half written cache, no file of a loaded save is needed later (D1195), and `SaveGameAREExtractor` is not needed. All 161 members of the save of BG1 in the fixtures are 482 KB packed |
+| `gemrb.res.unpack` | keep it beside the new function; replace it | replace it. Only tests call it. R32 changes with T102 and T104 |
+| Order of the members in a SAV | the order of the folder; sorted by name | sorted, custom strings last. The order of C++ is that of `readdir` and of a hash table, so nothing can depend on it |
+| Where the collectors live | `gemrb.save`; `gemrb.world` | `gemrb.world`, as they read fields that only this package sees |
+| How the coders of stage 1 compare bytes | hashes; the files | the files that C++ wrote, committed. A failing test can then name the field. They are small, as they come from the demo and the fixtures |
+| D60 to D73 | leave out the fields; give Blood's value the defect before comparing | the second. So all other bytes of the same record are compared |
+| Encoding of names | the world keeps the raw bytes; loading and saving a game need `Iconv` | the second. Neither runs in the tick. An area has no such names except the notes of PST, which keep their raw bytes |
+| Variables beside unprocessed effects, open point 8 | the wrong count of C++; the right count | the count of C++. The prompt of the user says that a correction which changes the written bytes is not made but listed. The same for the number of places in open point 5 |
+| D1190 and D1191 | port as they are, as they change when things happen; correct them | correct them. They change the course of the game, as other corrected defects do, and not how a state is written |

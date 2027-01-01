@@ -1,0 +1,120 @@
+## ADDED Requirements
+
+### Requirement: R360 Saving an actor
+`gemrb.world` SHALL turn an actor into the values of a CRE file or, for a character, of a CHR file, so that the written file equals that of C++ byte for byte, except for the known differences D62 to D73.
+
+#### Scenario: T840 Creatures of all games
+- **GIVEN** the creatures and characters of the fixtures of BG1, BG2, IWD, IWD2 and PST, loaded into a world with the rules of their game
+- **WHEN** a Blood test saves each at once
+- **THEN** the bytes are those of C++ for the same actor
+
+#### Scenario: T841 A creature that has changed
+- **GIVEN** creatures with other stats, hit points, things, spells, effects with each timing, and a local variable
+- **WHEN** a Blood test saves them
+- **THEN** the bytes are those of C++
+- **AND** only the effects that last are saved, with the bits of the saving throw as the file has them
+- **AND** a variable beside an effect that stores another one and has not run yet is counted as C++ counts it (open point 8)
+
+#### Scenario: T842 What the game adds is taken away
+- **GIVEN** members with a bonus to hit points by constitution, two weapons and stars in a style
+- **WHEN** a Blood test saves, loads and saves them again
+- **THEN** the hit points and attacks in the file are those without the bonus, and both files are equal
+
+#### Scenario: T843 Exported characters
+- **GIVEN** the exported characters of the five games, with changed buttons for weapons, things, spells and songs
+- **WHEN** a Blood test saves them
+- **THEN** the bytes are those of `WriteChrHeader` and of the creature
+
+### Requirement: R361 Saving an area
+`gemrb.world` SHALL turn a loaded area into the values of an ARE file, so that the written file equals that of C++ byte for byte, except for the known differences.
+
+#### Scenario: T844 Areas of all games
+- **GIVEN** the areas of the fixtures of BG, IWD, IWD2 and PST, and both areas of the demo
+- **WHEN** a Blood test loads and saves each at once
+- **THEN** the bytes are those of C++
+
+#### Scenario: T845 An area that has changed
+- **GIVEN** `ar0100` with opened, unlocked and damaged doors, disarmed regions, emptied containers, things on the ground, notes, explored cells, spawns that were used and variables
+- **WHEN** a Blood test saves it
+- **THEN** the bytes are those of C++, and empty piles are not in the file
+
+#### Scenario: T846 Traps in a saved area
+- **GIVEN** traps of members and of somebody outside of the party, with effects
+- **WHEN** a Blood test saves the area, drops it and loads it again
+- **THEN** the bytes are those of C++, and the traps lie in their places with their effects and owners
+
+#### Scenario: T847 Actors in a saved area
+- **GIVEN** members, NPCs that the game keeps, summoned creatures, dead ones with and without a body that stays
+- **WHEN** a Blood test saves the area
+- **THEN** only those are in the file whom C++ writes, in its order, with the same flags, schedules and places
+
+### Requirement: R362 Loading a saved game
+`gemrb.world` SHALL replace its game by a saved one, with the party, the others, variables, journal, maps, changed files and custom strings, and SHALL leave the running game as it is if the saved one cannot be read.
+
+#### Scenario: T848 Saved games of all games
+- **GIVEN** the GAM files of the fixtures for the demo, BG1, BG2, ToB, IWD, IWD2 and PST
+- **WHEN** a Blood test loads each
+- **THEN** the game, its members and the others have the values that C++ has after loading
+
+#### Scenario: T849 Entering a loaded game
+- **GIVEN** a saved game of the demo with a party that is not in the first slots
+- **WHEN** a Blood test loads and enters it
+- **THEN** the slots have no holes, the area of the first selected member is the current one, and time passes
+
+#### Scenario: T850 Damaged saved games
+- **GIVEN** a running game, and saved games with a cut GAM, WMP, SAV or TOH file, and one with a member whose creature is damaged
+- **WHEN** a Blood test loads each
+- **THEN** the first four fail and the running game is unchanged, and the last loads without that member (D1193, D1194)
+
+### Requirement: R363 Saving the game
+`gemrb.world` SHALL collect the game, its stores and its world maps into the values of GAM, STO and WMP files that are equal to those of C++ byte for byte, except for the known differences.
+
+#### Scenario: T851 The game and its maps
+- **GIVEN** the saved games of T848, each loaded, and the one of the demo with a changed party, journal, variables and time
+- **WHEN** a Blood test saves them
+- **THEN** the GAM and WMP files have the bytes of C++ for the same clock and the same screen
+
+#### Scenario: T852 Stores and bags
+- **GIVEN** stores of each version in which things were bought, sold and stolen, and a bag
+- **WHEN** a Blood test saves them
+- **THEN** the bytes are those of C++, and loading them again gives the same store
+
+### Requirement: R364 Changed files
+The world SHALL keep its changed areas and stores as members of an archive in memory, and SHALL save and drop an area that nobody needs, as `Game::DelMap` and `Interface::SwapoutArea` do.
+
+#### Scenario: T853 Areas that go and come back
+- **GIVEN** a party that leaves `ar0100`, in which a door is open and things lie on the ground
+- **WHEN** the next ticks run and the party comes back
+- **THEN** only the current area is loaded in between, and the area that comes back has the open door and the things
+- **AND** a file in the saved members is taken before the one of the game
+
+#### Scenario: T854 Areas that stay
+- **GIVEN** areas with a member, with somebody who takes an exit, with an enemy who follows a member, with the actor of a cutscene, and with a creature in limbo
+- **WHEN** the ticks run
+- **THEN** the areas stay as long as in C++
+
+#### Scenario: T855 What happens when an area goes
+- **GIVEN** three areas, a file of spawns for leaving, a familiar beside its master's old place, and selected summoned creatures
+- **WHEN** the party moves on
+- **THEN** each area goes in the first tick that allows it, the spawns for leaving run once, and nobody who has gone is selected (D1190, D1191)
+- **AND** without a party the familiar stays in its place (D1192)
+
+#### Scenario: T856 Areas that are not saved
+- **GIVEN** an area with the flag that it is not saved, which was saved before
+- **WHEN** it goes
+- **THEN** its saved member goes too, and the next visit begins with the file of the game
+
+#### Scenario: T857 The archive of a saved game
+- **GIVEN** a loaded game with areas that were never visited, changed ones and stores
+- **WHEN** a Blood test makes the archive
+- **THEN** the members that were not visited have the packed bytes that were loaded, all members are in the order of their names, and the custom strings are last
+- **AND** unpacked, the changed members have the bytes of C++
+
+### Requirement: R365 Round trip
+The world SHALL give the same saved game after it was saved and loaded.
+
+#### Scenario: T858 Load, save and load the demo game
+- **GIVEN** the demo game with a party, a changed area, an opened store and a custom string
+- **WHEN** a Blood test saves it in memory, loads that, enters it and saves it again without a tick between
+- **THEN** each unpacked file is equal in both saves
+- **AND** the test needs no installed game and is never skipped
