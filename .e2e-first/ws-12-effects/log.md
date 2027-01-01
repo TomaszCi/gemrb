@@ -68,3 +68,23 @@ Wrong versions: 40 in 10 min, 6 again in 2 min, 15 in 5 min.
 2027-01-01 02:04 UTC stage 2: vectors_e2e.py passed (6 tests, 599 s). Wrong versions of round 1: 33 of 40 caught, a07, a12, a15, a24, a26, b09 and b11 survived. The reviewer expected all but b11. The test coder of the corrections gets them
 2027-01-01 02:20 UTC stage 2: the tests for the corrections of round 1 are done in 48 min (most of it waiting for the guarded run and the wrong versions), two compilations: 8 tests fail, each on its finding. C++ shows D1158, D1159 and D1161 in the run, D1160 would end it. a07, a12, a24, a26, b09 and b11 are caught now, a15 changes nothing that anybody sees. The implementation of the corrections starts
 2027-01-01 02:29 UTC stage 2: the corrections of round 1 are implemented in 9 min, 1316 tests of world and fx pass without --guard. The survivors run again, and review round 2 reads beside them. Then the gate
+2027-01-01 02:34 UTC stage 2: review round 2: 5 low findings, no high one, 15 wrong versions written. Two are texts and corrected, three are gaps in tests and go to the open points and task 2.2.14
+2027-01-01 03:02 UTC stage 2: the six survivors of round 1 are caught. The gate passed: C++ build, `blood/check.sh full` (1798 tests with --guard, 9 slow ones, the oracle, 8 of 8 C++ tests, host_e2e). The wrong versions of round 2 run
+2027-01-01 03:08 UTC stage 2: 14 of the 15 wrong versions of round 2 are caught. c08 survived (of two equal poisons or diseases the first one works and not the last, D1025 and D1026): a missing test, added to task 2.2.14. Stage 2 is done. Stage 3 starts right away on TomaszCi/ws-12-stg-3
+
+## Times of stage 2
+
+From 20:15 to 03:08 UTC. In minutes, rounded from the lines above. Some parts ran beside each other, so the parts add up to more.
+
+| Phase | Tests and vectors | Code | Guarded run |
+|---|---|---|---|
+| C++ build, oracle, plan | | 17 | |
+| slice 1, new timing | 25 | 3 | 14 |
+| slice 1 stats | 48, 14 of them beside the guarded run | 12 | 14 |
+| slice 2 states | 32, 14 beside | 11 | 15 |
+| slice 3 harm | 42, 15 beside | 17 | 15 |
+| slice 4 things | 83, 15 beside | 16 | 15 |
+| corrections of round 1 | 48, most of it waiting for the oracle and the wrong versions | 9 | in the gate |
+| gate | | | 28 |
+
+Wrong versions: 40 in 14 min, 6 again in 4 min, 15 in 5 min. The oracle took 10 min.

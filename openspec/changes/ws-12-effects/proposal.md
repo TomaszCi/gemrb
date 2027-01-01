@@ -140,7 +140,7 @@ The user switched to the mode `auto` on 2026-12-31: there is no stop after the p
 - **A percentage without an end** (D1020) has a part of 0 for each second, and not the whole damage at once.
 - **The vectors of the opcodes** have a header of their own, `WorldVectorsOpcodes.h`, and one line form that prints every stat that changed.
 - **A permanent slowness on somebody with haste** (review 1, finding 6) ends the haste and then slows him until it is cured. In C++ it only ends the haste, as it lasts one refresh (D1035), but a slowness for a time does both there too.
-- **Effects that refresh their own target** (D1158, D1160, D1161): the handler ends its entry in the list before it takes or puts a thing, as D1150 does. C++ runs the same entry again, for which no file can have been made.
+- **Effects that refresh their own target** (D1158, D1160, D1161): the handler ends its entry in the list before it takes or puts a thing, as D1150 does. C++ runs the same entry again. With D1160 this has no end, so no file can need it. D1161 happens at the end of each magic weapon for a time, and then takes things that the player wants to keep.
 - **Joining the party during a loop** (finding 1) comes in slice 2, with the cure of a petrified member in IWD2. The place after a teleport (28, `u11`) stays with stage 3.
 
 ## Open points for the user

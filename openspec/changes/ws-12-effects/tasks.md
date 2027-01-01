@@ -33,11 +33,12 @@ Stages 1 and 2 are split. The planner of each later stage adds its slices to `de
 - [x] 2.2.6 Stage 2, slice 3 harm, implementation: `fx/harm.blood` and the cures of poison and disease
 - [x] 2.2.7 Stage 2, slice 4 things, vectors and tests: T766 to T771 with D1030, D1032, D1033, D1041, D1043 and D1044. The layers `Equipping` and `Womanly` go
 - [x] 2.2.8 Stage 2, slice 4 things, implementation: `fx/{looks,things,summons}.blood`, `world/summons.blood`, and the slots of a level counted again in `spellbook.blood`
-- [ ] 2.2.9 Stage 2 documents: `blood/AGENTS.md`, `migration/blood/ws-12-effects.md` with the leftovers of stage 1 that are done
+- [x] 2.2.9 Stage 2 documents: `blood/AGENTS.md`, `migration/blood/ws-12-effects.md` with the leftovers of stage 1 that are done
 - [x] 2.2.10 Stage 2 review, round 1, with wrong versions for each handler that uses its effect after a nested call
-- [ ] 2.2.11 Stage 2 review, round 2: the corrections of round 1, with at most 15 wrong versions
-- [ ] 2.2.12 Stage 2 gate: `vectors_e2e.py`, then `blood/check.sh full`
-- [ ] 2.2.13 Stage 2 commit, with `next-stage.md` for stage 3
+- [x] 2.2.11 Stage 2 review, round 2: the corrections of round 1, with at most 15 wrong versions
+- [x] 2.2.12 Stage 2 gate: `vectors_e2e.py`, then `blood/check.sh full`
+- [x] 2.2.13 Stage 2 commit, with `next-stage.md` for stage 3
+- [ ] 2.2.14 What the second review of stage 2 left: the section "Left from the second review of stage 2" in `migration/blood/ws-12-effects.md`. It goes with slice 1 of stage 3
 - [ ] 2.3 Stage 3: opcodes 0x71 to 0xe6, spells that an effect teaches, tests for D989, D991 and D994, and the last two findings of 2.1.14
 - [ ] 2.4 Stage 4: opcodes from 0xe7, copies and puppets, giving back spells
 - [ ] 2.5 Stage 5: `IWDOpcodes.cpp`

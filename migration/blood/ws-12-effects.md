@@ -165,7 +165,7 @@ From the plan of stage 2, all read and not run. Lines are those of `gemrb/plugin
 
 ## A handler that gives its effect a new timing
 
-The first thing of slice 1 of stage 2, test first (T748, T749).
+Done in stage 2, slice 1 (T748, T749): the queue marks an effect that it ended itself for its time (`is_over`), and only such an effect takes a live timing back. This is how it was:
 
 `apply_effect` (`blood/fx/queue.blood`) writes an effect back to its list before the handler runs, so that a nested refresh does not run an ending effect twice. `EffectList.put_back` keeps an effect ended once it has ended in the list. So an effect whose time is over in this refresh stays ended, also if its handler sets a live timing.
 
@@ -177,7 +177,7 @@ Right: if `apply_effect` itself ended the effect and the handler gave it a live 
 
 ## Left from the second review of stage 1
 
-All are low and show nothing with the three opcodes of stage 1. Details are in `.e2e-first/ws-12-effects/review-stage1-2.md`.
+All but finding 8 and the undo of D1152 (stage 3) were done in stage 2. All are low and show nothing with the three opcodes of stage 1. Details are in `.e2e-first/ws-12-effects/review-stage1-2.md`.
 
 | Finding | What to do | When |
 |---|---|---|
@@ -188,3 +188,14 @@ All are low and show nothing with the three opcodes of stage 1. Details are in `
 | 9 (`u15`) | A test that the old spell states do not count when a thing is put on | stage 2, slice 1 (T773) |
 | `s5` of round 1 | A test that the refresh compares with the stats before the thing | stage 2, slice 1 (T773), with ConstitutionModifier |
 | | The committed `learned spells` hold the result of C++: vectors for Spell:Learn need the undo of D1152 | stage 3 |
+
+## Left from the second review of stage 2
+
+All are gaps in tests, and by reading the code is right. Details are in `.e2e-first/ws-12-effects/review-stage2-2.md`.
+
+| Finding | What to do | When |
+|---|---|---|
+| 1 | A test with two waiting effects that do not stack, whose handler refreshes the target | stage 3, with its first opcode of this kind |
+| 2 | In the test of D1161 the base number of attacks is taken from the old weapon, so a wrong one would not show | stage 3, slice 1 |
+| 3 | A case for a delayed magic weapon for two hands that a shield refuses | stage 3, slice 1 |
+| `c08` of round 2 | A test that of two equal poisons or diseases the last one works and not the first (D1025, D1026). The wrong version survived | stage 3, slice 1 |
