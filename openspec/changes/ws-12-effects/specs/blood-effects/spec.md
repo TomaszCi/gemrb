@@ -343,3 +343,196 @@ Modal states and things that are put on SHALL use the real effects.
 - **WHEN** a Blood test puts it on
 - **THEN** the hit points react to the difference from the stats before the thing
 - **AND** the old spell state does not count
+
+### Requirement: R346 Opcodes from 0x71 on for numbers, holds and icons
+The opcodes 0x71 to 0xe6 for stats, holding, blessings, buttons, icons and level drain SHALL change what C++ changes, without its defects.
+
+#### Scenario: T775 More plain numbers
+- **GIVEN** effects that set or change resistances, the casting level, speeds and the least hit points, of each timing
+- **WHEN** a Blood test applies them and refreshes the actor several times
+- **THEN** the stats, the result and the list are those of C++
+
+#### Scenario: T776 Holding, confusion and their cures
+- **GIVEN** targets that fit and do not fit, with free action, in a cutscene and dead
+- **WHEN** a Blood test holds, confuses, pauses and cures them
+- **THEN** the states, icons and the list are those of C++
+- **AND** a permanent confusion stays until it is cured (D1045)
+
+#### Scenario: T777 Blessings
+- **GIVEN** aid, bless, chants, holy power and luck, up to two of the same kind
+- **WHEN** a Blood test applies them and refreshes the actor several times
+- **THEN** the stats, icons, colors and rolls are those of C++
+- **AND** a permanent aid or bless changes the stats once and not in each refresh (D1055)
+
+#### Scenario: T778 Buttons, icons and speed
+- **GIVEN** effects that turn off buttons, casting and icons, show icons, set a stance or change the speed
+- **WHEN** a Blood test applies them to members and strangers
+- **THEN** the stats, icons and events are those of C++
+- **AND** in IWD2 disabled casting of mages stops mages and that of clerics stops clerics (D1050)
+- **AND** a button from 16 on does nothing (D1163)
+
+#### Scenario: T779 Level drain
+- **GIVEN** targets with few and many hit points and skills, and a drain of several levels
+- **WHEN** a Blood test drains and cures them
+- **THEN** hit points, saving throws and lore are those of C++
+- **AND** hitting becomes harder in all games (D1056)
+- **AND** no skill falls below 0 (D1066), and a permanent drain counts once (D1055)
+
+### Requirement: R347 Opcodes for protections and pictures on a person
+The opcodes 0x71 to 0xe6 for immunities, bounces, overlays, images, skins and the dispelling of schools SHALL protect as in C++, without its defects.
+
+#### Scenario: T780 Bounces, immunities and weapons
+- **GIVEN** each bounce and protection, with and without a counter, and weapons with different flags
+- **WHEN** a Blood test sends spells and weapons at their target
+- **THEN** what gets through, the counters and the sounds are those of C++
+- **AND** several bounces work beside each other (D1049), and a protection that counts sets only its own bit (D1164)
+- **AND** the protections from weapons with and without chosen flags work in each refresh (D1047, D1057)
+
+#### Scenario: T781 Overlays
+- **GIVEN** sanctuary, entanglement, globes, web and grease on targets with and without free action
+- **WHEN** a Blood test applies them, refreshes the actor and cures the sanctuary
+- **THEN** the stats, spell states, colors and pictures are those of C++
+- **AND** a sanctuary and its cure leave the overlays of other effects (D1064)
+
+#### Scenario: T782 Mirror images and stone skins
+- **GIVEN** mages of different levels, a second spell of the same kind, and hits in between
+- **WHEN** a Blood test applies the effects and refreshes the actor several times
+- **THEN** the images, skins, the sound at the end and the list are those of C++
+- **AND** the dice of a stone skin are rolled once (D1048)
+
+#### Scenario: T783 Dispelling by school and revealing
+- **GIVEN** a list with effects of several spells, schools, types and levels, and persons of each alignment
+- **WHEN** a Blood test dispels by school or type, one spell or all, and reveals magic, alignments and the map
+- **THEN** the list, texts, colors and the explored map are those of C++
+- **AND** an unknown kind of detecting an alignment does nothing (D1051)
+
+### Requirement: R348 Opcodes for things and bodies
+The opcodes 0x71 to 0xe6 that make, put on or take a thing, change a shape, remove somebody or apply another effect SHALL act once as C++ does, also if they refresh their own target.
+
+#### Scenario: T784 Things that are put on, made and removed
+- **GIVEN** worn and carried things, full backpacks, familiars, and effects with and without a delay
+- **WHEN** a Blood test applies the effects and lets their time end
+- **THEN** the inventory, the weapon in use, the list and the texts are those of C++
+- **AND** only a name that exists is chosen (D1052)
+- **AND** an effect with a delay puts a thing on once (D1058) and removes things once (D1059)
+- **AND** a familiar without a first member gets nothing, and nothing fails (D1068)
+
+#### Scenario: T785 Polymorph
+- **GIVEN** creatures whose shape a target takes, as a whole or only their look
+- **WHEN** a Blood test applies the effects, one after the other and with a delay
+- **THEN** the stats, buttons and the list are those of C++
+- **AND** a polymorph with a delay stays (D1060)
+- **AND** the look alone works in IWD2 (D1054)
+
+#### Scenario: T786 Power words, stone, prison and maze
+- **GIVEN** targets above and below the limit of each power word, members, strangers and familiars
+- **WHEN** a Blood test applies the effects and refreshes the actor several times
+- **THEN** who dies, sleeps, is stunned or leaves the party, and until when, is as in C++
+- **AND** an imprisonment tells of a death once (D1063)
+- **AND** the stun of a power word keeps its rolled end (D1162), and the maze rolls the dice of its table (D1166)
+
+#### Scenario: T787 Effects that apply a file or a spell
+- **GIVEN** effects whose file has another effect, and effects that wait for a type of thing
+- **WHEN** a Blood test applies them with each timing and refreshes the actor several times
+- **THEN** the list, rolls and stats are those of C++
+- **AND** an inner effect or a spell that refreshes the target works once (D1061, D1062)
+
+#### Scenario: T788 Who is replaced, removed and made visible
+- **GIVEN** creatures of a file that exists and of one that does not, and somebody who is invisible
+- **WHEN** a Blood test replaces, removes and uncovers them
+- **THEN** who is in the area and in the party is as in C++
+
+### Requirement: R349 Opcodes for places, pictures and sounds
+The opcodes 0x71 to 0xe6 that move somebody, open locks, find traps, or show and play something SHALL act as C++ does, without its defects.
+
+#### Scenario: T789 Dimension doors and random teleports
+- **GIVEN** an owner who is a person, a door or the target, and free and blocked places
+- **WHEN** a Blood test moves the target by each kind
+- **THEN** the places, directions and rolls are those of C++
+- **AND** an unknown kind moves nobody (D1069), and without an area nothing happens (D1068)
+
+#### Scenario: T790 Moving to another area
+- **GIVEN** members, strangers and somebody outside of each area
+- **WHEN** a Blood test moves them with each timing and refreshes them
+- **THEN** the area, the place and the list are those of C++
+
+#### Scenario: T791 Locks, traps and illusions
+- **GIVEN** doors, containers and regions with locks and traps, and persons with illusions
+- **WHEN** a Blood test opens and searches them
+- **THEN** what is open and found, the rolls and texts are those of C++
+- **AND** each illusion has one text, and those of the power 9 end too (D1065)
+- **AND** without an area nothing is found (D1053)
+
+#### Scenario: T792 Glows, hits and pictures
+- **GIVEN** glows, spell hits, visual effects and damage pictures that exist and not, with and without an end
+- **WHEN** a Blood test applies them and refreshes the actor several times
+- **THEN** the pictures, their places and times, and the sounds are those of C++
+- **AND** the picture of a hit does not stay for later glows (D1046)
+- **AND** a damage picture that does not exist shows nothing (D1165)
+
+#### Scenario: T793 Sounds, films and texts
+- **GIVEN** sounds, films and texts by number and from lists, with and without a protection
+- **WHEN** a Blood test applies them
+- **THEN** the events and rolls are those of C++
+
+### Requirement: R350 Opcodes that cast, teach and summon
+The opcodes 0x71 to 0xe6 that cast, teach or take a spell, or bring monsters and familiars SHALL act as C++ does, without its defects.
+
+#### Scenario: T794 Spells that an effect casts
+- **GIVEN** living and dead owners, targets, doors and places, and a cast that is running
+- **WHEN** a Blood test casts by each kind
+- **THEN** the actions, projectiles and the running cast are those of C++
+- **AND** an effect with a delay casts once (D1061)
+- **AND** without an owner or a target nothing happens (D1068)
+
+#### Scenario: T795 Spells that are learned and forgotten
+- **GIVEN** books with known and memorized spells
+- **WHEN** a Blood test teaches, adds and removes spells
+- **THEN** the books, texts and the experience are those of C++, except for specialists (D1152)
+
+#### Scenario: T796 Lists of spells, identifying and variables
+- **GIVEN** a list of spells, a member and a stranger, and the name of a variable
+- **WHEN** a Blood test applies the effects
+- **THEN** the offered spells, the events and the variables are those of C++
+
+#### Scenario: T797 Summoned monsters
+- **GIVEN** each kind of monster summoning, and creatures with more and less experience than its level
+- **WHEN** a Blood test summons them
+- **THEN** the creatures, their side, number and end are those of C++
+
+#### Scenario: T798 Familiars
+- **GIVEN** a protagonist of each alignment, both expansions, and a familiar that dies
+- **WHEN** a Blood test finds a familiar, refreshes it, upgrades it and lets it die
+- **THEN** the familiar, its effects and the harm to the first member are those of C++
+- **AND** the game knows whose familiar it is (D1067)
+- **AND** an owner that is no person and a missing area end nothing (D1068)
+
+### Requirement: R351 What earlier stages left to the opcodes from 0x71 on
+What the reviews of earlier stages left without a test SHALL have one.
+
+#### Scenario: T799 What the second review of stage 2 left
+- **GIVEN** two waiting effects that do not stack and refresh their target, a worn thing with a delayed end, a shield beside a delayed weapon for two hands, and two equal poisons and diseases
+- **WHEN** a Blood test refreshes the actor until all have worked
+- **THEN** only one of the two effects works
+- **AND** one thing goes, and the number of attacks is that of the weapon in use (D1161)
+- **AND** the shield refuses the weapon, and nothing is left of the effect
+- **AND** of two equal poisons or diseases the last one works (D1025, D1026)
+
+#### Scenario: T800 Casts of wild mages, overlays and figures of several parts
+- **GIVEN** the cases of D989, D991 and D994 that no test reached
+- **WHEN** a Blood test runs them
+- **THEN** each difference from C++ shows as it is described
+
+### Requirement: R352 Effects that depend on the one before them
+An effect SHALL find the world as the effects before it have left it.
+
+#### Scenario: T801 The place of a target that was moved
+- **GIVEN** a spell that moves its target and then shows a picture at its place
+- **WHEN** a Blood test applies it in each of the three ways that effects are applied
+- **THEN** the picture is at the new place, as in C++
+- **AND** an effect with a place of its own keeps it
+
+#### Scenario: T802 A creature whose effects teach it a spell
+- **GIVEN** a creature file with an effect that teaches a spell and with a book of its own
+- **WHEN** a Blood test loads it
+- **THEN** the creature knows the spells of its book and the one of the effect, as in C++

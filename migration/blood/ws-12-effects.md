@@ -75,7 +75,7 @@ grow until WS-11 is merged, and gives each item a requirement or a reason why it
 
 ### Unsure results of the queue
 
-Each one looks odd in C++, but it is not certain that it is a defect. Blood does the same as C++ until the user decides, except for number 28 (see [Known differences](02-test-parity.md#known-differences)).
+Each one looks odd in C++, but it is not certain that it is a defect. Blood does the same as C++ until the user decides, except for number 28 until stage 3 is done (see [Known differences](02-test-parity.md#known-differences)).
 All of them come from stage 1 and from reading the code. Nobody has looked at how the original games behave. Lines without a file are those of `gemrb/core/EffectQueue.cpp`.
 A result that turns out to be a defect gets a D number, a run of C++ and a test, and leaves this list. The later stages add their own points here.
 
@@ -106,7 +106,7 @@ A result that turns out to be a defect gets a D number, a run of C++ and a test,
 | 25 | Undoing a spell tells the text of the effect again, as it counts as a first application (`EffectQueue.cpp:1470`; seen in the run, T740). Blood too | the text tells that the effect begins | keep (decided by the user on 2026-12-31) |
 | 26 | A list that is thrown back without a caster works on the target, and the answer is -1 (`Interface.cpp:3718` to `3725`; read) | nobody is there who could get it, so it could as well do nothing. Blood does the same | keep (decided by the user on 2026-12-31) |
 | 27 | The effects of a thing are resisted with the base stats of its wearer, as `Actor::AddEffects` resets them first (`Actor.cpp:2705`; read, not run). Blood too | it matters only for effects of worn things that can be resisted, with a bonus from another effect | keep (decided by the user on 2026-12-31) |
-| 28 | An effect of a block that comes after one that moves the target gets the new place in C++, as it has a reference to the place of the actor (657, 2331; `Scriptable.cpp:1398`). **Blood gives it the old place.** Spells through `ApplySpell` are the same in both, as they take a copy (`Interface.cpp:3714`) | it can be chance in C++. No opcode of stage 1 moves anybody. Seen in a run of stage 2 with raising (`Resurrect`, `FXOpcodes.cpp:942`): C++ gives a second effect of the spell the new area and place in all three ways that were tried | decide in stage 3, with the teleports |
+| 28 | An effect of a block that comes after one that moves the target gets the new place in C++, as it has a reference to the place of the actor (657, 2331; `Scriptable.cpp:1398`). **Blood gives it the old place.** Spells through `ApplySpell` are the same in both, as they take a copy (`Interface.cpp:3714`) | it can be chance in C++. No opcode of stage 1 moves anybody. Seen in a run of stage 2 with raising (`Resurrect`, `FXOpcodes.cpp:942`): C++ gives a second effect of the spell the new area and place in all three ways that were tried | decided in the plan of stage 3: as in C++ (T801). The row goes when it is done |
 | 29 | After a refresh inside of a handler the effects behind it count twice until the next refresh: the inner refresh applies the whole list, and the outer loop then adds the rest again (431, `Actor.cpp:2668`, 2720). Blood too | a bonus is doubled for one refresh, as in 23 | keep |
 
 Decided by the user on 2026-12-31: 8, 17 and the second part of 13 are defects and corrected in Blood, so they left the list. They are D1145 (half damage without a saving throw),
@@ -156,12 +156,43 @@ From the plan of stage 2, all read and not run. Lines are those of `gemrb/plugin
 | 65 | A disease of the kind "seconds" with the amount 0 hurts in each refresh (3172; read) | the amount is the pause, so 0 is no sensible value | keep |
 | 66 | A change of the party's reputation of the kinds 4 and up with a number below 0 gives the highest reputation (3666 to 3672; read) | D1043 corrects only the kind 3 | keep, until a file has such a number |
 | 67 | Gold by a percentage is counted in 32 bits and wraps with much gold (3622; read) | 43 million gold with 100 per cent are needed | keep |
-| 68 | `SummonCreature` takes the experience (`IE_XP`) of a creature from the level and not its value (`Interface.cpp:1836`, with a FIXME there; read) | creatures of a file mostly have no experience, so only one comes | look again in stage 3, whose opcodes give a level |
+| 68 | `SummonCreature` takes the experience (`IE_XP`) of a creature from the level and not its value (`Interface.cpp:1836`, with a FIXME there; read) | creatures of a file mostly have no experience, so only one comes | keep. Monster summoning (4130) gives its first parameter as the level. T797 compares it with C++ |
 | 69 | A magic weapon for two hands beside a shield destroys what was in the magic slot, although the spell fails (3721 to 3729; read) | the spell should change nothing | keep |
 | 70 | In PST a charm or a blur of a spell that has a delay ends the other effects of its own cast when it starts (1269 to 1276, 2816 to 2823; read) | D1034 ends the older ones only when the effect starts, and with a delay those of its own cast are older | keep, until a file has such a spell |
 | 71 | In the refresh in which an older charm ends, it still works beside the newest one (1167; read) | only the newest one should work | keep, it lasts one refresh |
 | 72 | The rolled length of a blindness is only written as its duration, so it does not count with the timings 1, 4 and 9, and with 7 it ends after one refresh (3068 to 3086; read) | `stun` sets the timing too (2389) | keep |
 | 73 | If the refresh of a new magic weapon ends the effect that made it, the effect still becomes an `Item:Remove`, as its entry has ended before (D1160). In C++ it would stay ended (3713 to 3738; read) | otherwise the weapon would stay for good | keep |
+
+### Unsure results of the opcodes 0x71 to 0xe6
+
+From the plan of stage 3, all read and not run. Lines are those of `gemrb/plugins/FXOpcodes/FXOpcodes.cpp`. Blood does the same as C++ until the user decides.
+
+| No. | What C++ and Blood do | Why it is unsure | Recommended |
+|---|---|---|---|
+| 74 | `Item:Equip` takes its second parameter as the number of a slot of the inventory, and hands it on for a weapon as the number of a weapon slot (3763 to 3771) | `SetEquippedSlot` counts from the first weapon slot, and `QuerySlotEffects` from the first slot | keep |
+| 75 | The kinds of the protection from weapons from 14 on leave the mask and the value at 0, which fits every weapon (3922 to 3980) | an unknown kind should rather protect from none | keep |
+| 76 | A thing that is made for a time for a familiar goes to the member 1, but its removal looks at the familiar, so it stays. For others all things of this name go at the end, not only the new one. The removal also reads the number of charges as its flags if the second parameter is not 0 (4002 to 4021) | the end should take what the effect has made | keep |
+| 77 | `Item:CreateInSlot` writes over what is in the slot: effects of an old worn thing stay, and those of the new one do not start (4665) | a worn thing should have its effects | keep |
+| 78 | `FreeAction` ends the effects of the number 0xb0 and not those of 0x7e, although both are a movement modifier (5146) | one of the two could be forgotten | keep |
+| 79 | A pause of a target for good lasts one refresh, as the handler gives `FX_PERMANENT` after it has set only the modified stat (5162) | the same form as the confusion (D1045), but no file is known that pauses for good | keep |
+| 80 | A second mirror image gives only its number of images to the first one. Its time and its kind are lost, except for a permanent one (3903 to 3913) | the longer one of the two could count | keep |
+| 81 | The roll against the detection of illusions is made with the luck of the hidden one, and a good luck lowers it, so that he is found more easily (4903) | luck should help him | keep |
+| 82 | `PowerWordKill` works below its limit, and `PowerWordStun` up to its limit (5991, 6011) | both spells are described in the same way | keep |
+| 83 | The level drain takes points from six skills, but not from opening locks (6232) | the comment says "all" | keep |
+| 84 | `RandomTeleport` does not reach as far to one side as to the other, as the rolls start at 1 (6337) | one cell at most | keep |
+| 85 | The color of `Reveal:Magic` is called blue in a comment, but 0xff00 is another one in the order of these bytes (6378) | the original has not been looked at | keep |
+| 86 | `Protection:SecondaryTypeDec` sets the overlay of a bounce (6399) | the other protections that count have none or their own | keep |
+| 87 | `PlayVisualEffect` starts again in each refresh, so its test for later ones never works, and a picture that is over starts anew (6129 to 6160) | the test looks as if it should end the effect | keep |
+| 88 | `ApplyEffect` draws the chance of its inner effect in each refresh. Outside of the enhanced editions what the inner effect has rolled is also rolled anew (5405, 5414) | a bonus with dice changes in each refresh | keep |
+| 89 | `Spell:Learn` gives no experience without a flag, while its comment says that it does (4793) | the comment or the flag is the wrong way round | keep |
+| 90 | The length of a `CastingGlow` is its duration less the time of the game. With a delay the duration is over by then, and the glow has the length 0 (4589) | a glow with a delay is not seen | keep |
+| 91 | The death of a familiar hurts the member 1 and not its owner (5750) | the protagonist is its owner in most games, so nobody notices it | keep |
+| 92 | `DisplayString` with a list does not ask for the protection from a text, and a protection with the number 0 fits every text (4530, 4554) | as with the protection from a string of stage 1 (D1008) | keep |
+| 93 | `DisableCasting` of everything leaves out the spells of a class: 14 and not 30 (4710) | the comment says "all" | keep |
+| 94 | `Spell:Remove` of a number of spells below 0 takes all, after counting down about 4 billion times in C++ (5281). Blood stops when nothing is left | only the time differs | keep |
+| 95 | The protection from a spell stops the rest of its own spell only if its source is the protected one (5896 to 5959) | the order of the effects in a file then matters | keep |
+| 96 | Which of the two rolls of `RandomTeleport` comes first is open in C++ (6337) | another compiler can swap them. Blood takes the order of the run | keep |
+| 97 | Base morale of the neighbours of somebody who is imprisoned falls or rises as if he had died (6050, `Actor.cpp:5566`) | he is not dead. D1063 only stops the repetition | keep |
 
 ## A handler that gives its effect a new timing
 
@@ -184,10 +215,10 @@ All but finding 8 and the undo of D1152 (stage 3) were done in stage 2. All are 
 | 1 | Somebody who joins the party during a loop over the kinds 5 to 7 is passed over in C++, but not in Blood: `is_here` in `queue.blood` also asks `is_kept`, with a case in T737 | stage 2, slice 2 (T774), as the cure of a petrified one joins the party in IWD2 |
 | 6 | A test with a real refresh inside of the handler of an effect that ends by its time | stage 2, slice 1 (T749) |
 | 7 | `kit != 0 &&` in `learning.blood` is always true there and can go | stage 2, slice 1 |
-| 8 (`u11`) | A test that the place of the target is taken after the effects for the caster | stage 3, with the teleports |
+| 8 (`u11`) | A test that the place of the target is taken after the effects for the caster | stage 3, slice 4 (T801) |
 | 9 (`u15`) | A test that the old spell states do not count when a thing is put on | stage 2, slice 1 (T773) |
 | `s5` of round 1 | A test that the refresh compares with the stats before the thing | stage 2, slice 1 (T773), with ConstitutionModifier |
-| | The committed `learned spells` hold the result of C++: vectors for Spell:Learn need the undo of D1152 | stage 3 |
+| | The committed `learned spells` hold the result of C++: vectors for Spell:Learn need the undo of D1152 | stage 3, slice 5 (T795) |
 
 ## Left from the second review of stage 2
 
@@ -195,7 +226,7 @@ All are gaps in tests, and by reading the code is right. Details are in `.e2e-fi
 
 | Finding | What to do | When |
 |---|---|---|
-| 1 | A test with two waiting effects that do not stack, whose handler refreshes the target | stage 3, with its first opcode of this kind |
-| 2 | In the test of D1161 the base number of attacks is taken from the old weapon, so a wrong one would not show | stage 3, slice 1 |
-| 3 | A case for a delayed magic weapon for two hands that a shield refuses | stage 3, slice 1 |
-| `c08` of round 2 | A test that of two equal poisons or diseases the last one works and not the first (D1025, D1026). The wrong version survived | stage 3, slice 1 |
+| 1 | A test with two waiting effects that do not stack, whose handler refreshes the target | stage 3, slice 1 (T799) |
+| 2 | In the test of D1161 the base number of attacks is taken from the old weapon, so a wrong one would not show | stage 3, slice 1 (T799) |
+| 3 | A case for a delayed magic weapon for two hands that a shield refuses | stage 3, slice 1 (T799) |
+| `c08` of round 2 | A test that of two equal poisons or diseases the last one works and not the first (D1025, D1026). The wrong version survived | stage 3, slice 1 (T799) |

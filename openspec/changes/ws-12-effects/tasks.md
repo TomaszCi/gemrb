@@ -1,6 +1,6 @@
 Each slice has a test coder, then an implementation coder. A stage ends with green Blood tests (`blood check`, `blood lint`, `blood test --guard`) and a commit.
 Before a stage starts, read `migration/blood/stage.md` (how a stage runs) and `.e2e-first/ws-12-effects/next-stage.md` (what this one needs, written by the stage before).
-Stages 1 and 2 are split. The planner of each later stage adds its slices to `design.md`, its requirements to the specs and its tasks here.
+Stages 1 to 3 are split. The planner of each later stage adds its slices to `design.md`, its requirements to the specs and its tasks here.
 
 ## 1. Before the first slice
 
@@ -39,7 +39,21 @@ Stages 1 and 2 are split. The planner of each later stage adds its slices to `de
 - [x] 2.2.12 Stage 2 gate: `vectors_e2e.py`, then `blood/check.sh full`
 - [x] 2.2.13 Stage 2 commit, with `next-stage.md` for stage 3
 - [ ] 2.2.14 What the second review of stage 2 left: the section "Left from the second review of stage 2" in `migration/blood/ws-12-effects.md`. It goes with slice 1 of stage 3
-- [ ] 2.3 Stage 3: opcodes 0x71 to 0xe6, spells that an effect teaches, tests for D989, D991 and D994, and the last two findings of 2.1.14
+- [ ] 2.3.1 Stage 3, slice 1 numbers, vectors and tests: first T799 (task 2.2.14), then `WaitingTime`, `LaterWorld` and `stay_in_list`, and T775 to T779 with D1045, D1050, D1055, D1056, D1066 and D1163. The layer `Casting` and the icons of `Enchanted` go
+- [ ] 2.3.2 Stage 3, slice 1 numbers, implementation: more of `fx/{stats,states,cures}.blood`, and turning off an icon
+- [ ] 2.3.3 Stage 3, slice 2 protections, vectors and tests: T780 to T783 with D1047 to D1049, D1051, D1057, D1064 and D1164
+- [ ] 2.3.4 Stage 3, slice 2 protections, implementation: `fx/protections.blood` and `fx/looks.blood`
+- [ ] 2.3.5 Stage 3, slice 3 bodies, vectors and tests: T784 to T788 with D1052, D1054, D1058 to D1063, D1068, D1162 and D1166. Each handler that refreshes its own target has a case that waits in the list. Also the comment in `WorldVectorsOpcodes.h` on AvatarRemovalModifier
+- [ ] 2.3.6 Stage 3, slice 3 bodies, implementation: `fx/{bodies,things,basics}.blood`, the cache of a polymorph, and the trigger of a death out of `death.blood`
+- [ ] 2.3.7 Stage 3, slice 4 places, vectors and tests: first T801 (finding 8 of 2.1.14), then T789 to T793 with D1046, D1053, D1065, D1068, D1069 and D1165
+- [ ] 2.3.8 Stage 3, slice 4 places, implementation: the place of the target in `queue.blood`, `fx/{movement,pictures}.blood`, lists from 2DA files
+- [ ] 2.3.9 Stage 3, slice 5 spells, vectors and tests: first T800 for D989, D991 and D994, then T794 to T798 and T802 with D1061, D1067 and D1068, and the undo of D1152 (the last finding of 2.1.14)
+- [ ] 2.3.10 Stage 3, slice 5 spells, implementation: `fx/{spells,familiars,summons}.blood`, and the spells that an effect teaches in `actor_loader.blood`
+- [ ] 2.3.11 Stage 3 documents: `blood/AGENTS.md`, `migration/blood/ws-12-effects.md` with what stages 1 and 2 left, and row 28 there
+- [ ] 2.3.12 Stage 3 review, round 1, with wrong versions for each handler in the table "The handlers that refresh" of `design.md`
+- [ ] 2.3.13 Stage 3 review, round 2: the corrections of round 1, with at most 15 wrong versions
+- [ ] 2.3.14 Stage 3 gate: `vectors_e2e.py`, then `blood/check.sh full`
+- [ ] 2.3.15 Stage 3 commit, with `next-stage.md` for stage 4
 - [ ] 2.4 Stage 4: opcodes from 0xe7, copies and puppets, giving back spells
 - [ ] 2.5 Stage 5: `IWDOpcodes.cpp`
 - [ ] 2.6 Stage 6: `PSTOpcodes.cpp`. No `shortcut:` for WS-12 is left

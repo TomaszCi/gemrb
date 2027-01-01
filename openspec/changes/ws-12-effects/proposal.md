@@ -80,6 +80,36 @@ Stage 1, found by reading all of `Effect.*`, `EffectQueue.*`, `EffectMgr.h` and 
 | D1159 | the color of a weapon's glow is packed in another order than the handler reads, so blue is lost and red shows as green (`Item.cpp:238`, 1329) | the color of the palette | yes |
 | D1160 | a delayed Item:CreateMagic of a weapon with equipping effects puts the weapon on again and again, until the stack is full (3713 to 3738, `Inventory.cpp:1360`) | once | read. It ends C++ |
 | D1161 | a delayed Item:Remove of a worn thing with equipping effects or of the weapon in use, which is also the end of each magic weapon for a time, takes further things of the same name (3743, `Inventory.cpp:344` to 352) | one thing | yes |
+| D1045 | a permanent confusion lasts one refresh, as the test asks for a timing that the queue has changed before (4196) | it stays until it is cured, as D1035 | read |
+| D1046 | the glow of a cast writes the picture of the hit into the shared table, so later glows of this number are wrong (4565 to 4568) | only this one effect has the other picture | read |
+| D1047 | the protection from weapons of the kind 13, without the chosen flags, never looks at the flags, as its mask is 0 (3968 to 3974) | the kind 12 protects from weapons with all of these flags, the kind 13 from those with none of them | read |
+| D1048 | a stone skin with dice in the enhanced editions rolls its skins in each refresh from its last result, and the test for 0 comes before the roll (6278 to 6296) | one roll, before the test | read |
+| D1049 | a bit that is set with `STAT_BIT_OR_PCF` starts from the base, so each bounce and the minor globe delete the bits of the ones before (5041, 5809 to 6426, `EffectQueue.h:93`) | the bits add up | read |
+| D1050 | in IWD2 disabled casting of mages stops clerics, and that of clerics stops mages (4710) | as its comment says | read |
+| D1051 | detecting an alignment reads outside of its table from the kind 6 on (3795) | nothing happens | read |
+| D1052 | making one of several things can choose an empty name, if the second one is missing. At the end of the effect everything that the target carries then goes (3996 to 4011, 4021) | one of the names that exist | read |
+| D1053 | finding traps without an area ends the program (4883) | nothing happens | read |
+| D1054 | the polymorph of the look alone takes the number 23 of a table that has 23 rows in IWD2 (4449) | the row of the animation | read |
+| D1055 | permanent aid, bless and level drain change the base again in each refresh (4227 to 4234, 4258, 6222 to 6226) | only the modified stats change, as D1029 | read |
+| D1056 | the change of a level drain to the number to hit is written over before each attack, and in the second edition it would help (6229) | hitting becomes harder in all games | read |
+| D1057 | the protection from weapons starts again in each refresh, and the kinds 12 and 13 then read a parameter that the first one has written over (3922 to 3980) | it is translated once | read |
+| D1058 | an Item:Equip with a delay puts the thing on again and again, as this refreshes the target while the effect is still live (3763 to 3776) | once, as D1160 | read |
+| D1059 | an Item:RemoveInventory that waited runs again inside of the refresh that it causes, and tells of the lost things twice (4015) | once | read |
+| D1060 | a polymorph with a delay ends itself with the other polymorphs, and is gone after one refresh (4412) | it ends only the others | read |
+| D1061 | a spell cast by an effect that waited runs the same effect again if the spell refreshes the target (5478 to 5486, 4771 to 4779, 4816 to 4824) | once, as D1150 | read |
+| D1062 | the same of ApplyEffect, if its inner effect refreshes the target (5378 to 5457) | once | read |
+| D1063 | an imprisonment tells of a death in each refresh, and each time the morale of the neighbours changes (6050) | only when it starts | read |
+| D1064 | a sanctuary writes over the overlays of other effects, as they share the stat, and its cure takes them all away (5008, 5114) | it sets and takes only its own | read |
+| D1065 | whoever finds an illusion asks for the levels 0 to 8 one after the other, so the text of the school comes up to nine times, and effects of the power 9 stay (4910 to 4914, `EffectQueue.cpp:1658`) | one question for all levels | read |
+| D1066 | a level drain lowers skills below 0, where a test without a sign takes them for very high ones, and with no hit points left its limit wraps (6214 to 6217, 6232 to 6236) | a skill falls to 0 at most, as the comment says | read |
+| D1067 | the owner of a familiar is never noted, as its marker is cast by the familiar itself (5795 to 5798) | its summoner | read |
+| D1068 | a missing owner, area, target or first member ends the program (4002 to 4005, 4036, 4047, 4064, 4750, 4773 to 4779, 4807, 5641 to 5650, 6031, 6044) | nothing happens | read |
+| D1069 | an unknown kind of a dimension door moves the target to 0.0 (4031 to 4056) | nobody moves | read |
+| D1162 | a PowerWordStun that looks at the stat 1 or 2 hands this number on as the kind of the stun, which then rolls its own end (6022) | the rolled end counts, as for the sleep | read |
+| D1163 | a button from 16 on turns off all buttons, as the stat is cut to 65535, and from 32 on the shift is undefined (4683, 4685) | such a button does nothing | read |
+| D1164 | the stat of the immunities is cut to 255, so a protection that counts sets all plain bits and loses its own (5853, 5932, 6355, 6398, `Actor.cpp:1504`) | no limit. The protections themselves work in both, as the queue looks for the effects | read |
+| D1165 | a picture of a damage from the number 19 on is read outside of its table (5244, `Actor.cpp:2442` to 2448) | there is no picture | read |
+| D1166 | the maze takes the number of its dice for their sides and the sides for the number (6079, 6080, `Interface.cpp:3989`) | as the header of the table says | read |
 
 Lines without a file are those of `FXOpcodes.cpp`. The test coder writes "yes" when a run has shown them.
 
@@ -90,13 +120,13 @@ Numbers without a description are free.
 |---|---|---|---|
 | 1 | D1004 to D1019 | to D1019 | above |
 | 2 | D1020 to D1044, D1153 to D1161 | all | above |
-| 3 | D1045 to D1069 | to D1056 | `design.md`, "Stage 3" |
+| 3 | D1045 to D1069, D1162 to D1166 | all | above |
 | 4 | D1070 to D1094 | to D1090 | `design.md`, "Stage 4" |
 | 5 | D1095 to D1114 | to D1102 | `design.md`, "Stage 5" |
 | 6 | D1115 to D1134 | to D1123 | `design.md`, "Stage 6" |
 | 7 | D1135 to D1144 | none | |
 | 1, more | D1145 to D1152 | all | above |
-| free for any stage | from D1162 | none | |
+| free for any stage | from D1167 | none | |
 
 ## Out of scope
 
@@ -142,6 +172,20 @@ The user switched to the mode `auto` on 2026-12-31: there is no stop after the p
 - **A permanent slowness on somebody with haste** (review 1, finding 6) ends the haste and then slows him until it is cured. In C++ it only ends the haste, as it lasts one refresh (D1035), but a slowness for a time does both there too.
 - **Effects that refresh their own target** (D1158, D1160, D1161): the handler ends its entry in the list before it takes or puts a thing, as D1150 does. C++ runs the same entry again. With D1160 this has no end, so no file can need it. D1161 happens at the end of each magic weapon for a time, and then takes things that the player wants to keep.
 - **Joining the party during a loop** (finding 1) comes in slice 2, with the cure of a petrified member in IWD2. The place after a teleport (28, `u11`) stays with stage 3.
+- **Numbers of stage 3:** requirements R346 to R352, scenarios T775 to T802, differences D1045 to D1069 and D1162 to D1166, open points 74 to 97, seeds 7701 to 7745. None of D1045 to D1056 was dropped. All were read and not run.
+- **Slices of stage 3:** five, numbers, protections, bodies, places and spells, as slice 4 of stage 2 was too mixed. Each has at most 20 handlers with code of their own.
+- **Stand-ins of stage 2:** the old sections keep their stand-ins for `Icon:Display`, `AnimationStateChange`, `State:HoldNoIcon` and `Cure:Hold`, and the Blood tests get the same through `stay_in_list`. New sections run the real handlers. So no committed line changes.
+- **The place of the target after a move** (open point 28): as in C++, each effect of a block gets the place where the target is then. The queue knows it by comparing the place with that of the target at the start, so the callers do not change. A place that is the same by chance follows the target too.
+- **Protection from weapons** (D1047): the kind 12 is "with the flags" and 13 "without them", as all other pairs of the table are with and without.
+- **A stone skin with dice** (D1048) is rolled before the test for 0, so that dice without a fixed number work too.
+- **Aid, bless, confusion and level drain for good** (D1045, D1055) stay in the list and change the modified stats, as decided for D1029 and D1035. The hit points that aid gives and level drain takes change the base once, as there is only one number for them.
+- **Level drain** (D1056) stays as planned: it harms in all games.
+- **Skills under a level drain** (D1066) fall to 0 at most. One that is below 0 already stays as it is.
+- **Sanctuary** (D1064) shares its stat with other overlays, so it adds and takes only its own bits.
+- **Effects of this stage that refresh their own target** (D1058, D1059, D1061, D1062) end their entry first, as decided for D1158. ApplyEffect gives its timing back after it, as it goes on.
+- **The owner of a familiar** (D1067) is its summoner. After the upgrade to Throne of Bhaal, which has no summoner, the number of before stays.
+- **Experience of summoned creatures** (open point 68): as in C++, which has a comment that doubts it.
+- **The seven eyes** and the other stand-ins (`AvatarRemovalModifier`, `DeathWard`, `ApplyEffectCurse`, `Icon:Remove`, `Cure:CasterHold`) stay for the stages that port them.
 
 ## Open points for the user
 

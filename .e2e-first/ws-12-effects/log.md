@@ -88,3 +88,8 @@ From 20:15 to 03:08 UTC. In minutes, rounded from the lines above. Some parts ra
 | gate | | | 28 |
 
 Wrong versions: 40 in 14 min, 6 again in 4 min, 15 in 5 min. The oracle took 10 min.
+
+## Stage 3
+
+2027-01-01 03:08 UTC stage 3: branch TomaszCi/ws-12-stg-3 from origin/TomaszCi/ws-12-stg-2 (ca61f250c), as nothing is merged yet, mode auto. The C++ build and the oracle are those of the gate of stage 2, which ran on the same code an hour ago, so neither runs again. The planner starts
+2027-01-01 03:29 UTC stage 3: the plan is written in 20 min (5 slices, R346 to R352, T775 to T802, D1045 to D1069 and D1162 to D1166, unsure 74 to 97), checked by the orchestrator against C++ for D1047, D1052, D1057, D1060, D1062, D1064, D1067, approved by mode auto. Vectors and tests of slice 1 start
