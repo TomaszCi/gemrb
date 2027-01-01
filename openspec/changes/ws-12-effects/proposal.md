@@ -92,7 +92,7 @@ Stage 1, found by reading all of `Effect.*`, `EffectQueue.*`, `EffectMgr.h` and 
 | D1054 | the polymorph of the look alone takes the number 23 of a table that has 23 rows in IWD2 (4449) | the row of the animation | read |
 | D1055 | permanent aid, bless and level drain change the base again in each refresh (4227 to 4234, 4258, 6222 to 6226) | only the modified stats change, as D1029 | yes |
 | D1056 | the change of a level drain to the number to hit is written over before each attack, and in the second edition it would help (6229) | hitting becomes harder in all games | yes |
-| D1057 | the protection from weapons starts again in each refresh, and the kinds 12 and 13 then read a parameter that the first one has written over (3922 to 3980) | it is translated once | yes |
+| D1057 | the protection from weapons starts again in each refresh, and the kinds 12 and 13 then read a parameter that the first one has written over (3922 to 3980) | it is translated once. Filled parameters 3 or 4, or the first parameter -1 with the kinds 12 and 13, count as translated | yes |
 | D1058 | an Item:Equip with a delay puts the thing on again and again, as this refreshes the target while the effect is still live (3763 to 3776) | once, as D1160 | read |
 | D1059 | an Item:RemoveInventory that waited runs again inside of the refresh that it causes, and tells of the lost things twice (4015) | once | yes |
 | D1060 | a polymorph with a delay ends itself with the other polymorphs, and is gone after one refresh (4412) | it ends only the others | yes |
@@ -102,7 +102,7 @@ Stage 1, found by reading all of `Effect.*`, `EffectQueue.*`, `EffectMgr.h` and 
 | D1064 | a sanctuary writes over the overlays of other effects, as they share the stat, and its cure takes them all away (5008, 5114) | it sets and takes only its own | yes |
 | D1065 | whoever finds an illusion asks for the levels 0 to 8 one after the other, so the text of the school comes up to nine times, and effects of the power 9 stay (4910 to 4914, `EffectQueue.cpp:1658`) | one question for all levels | yes |
 | D1066 | a level drain lowers skills below 0, where a test without a sign takes them for very high ones, and with no hit points left its limit wraps (6214 to 6217, 6232 to 6235) | a skill falls to 0 at most, as the comment says | yes |
-| D1067 | the owner of a familiar is never noted, as its marker is cast by the familiar itself (5795 to 5798) | its summoner | yes |
+| D1067 | the owner of a familiar is never noted, as its marker is cast by the familiar itself (5795 to 5798) | the caster if they are in the party, otherwise the summoner | yes |
 | D1068 | a missing owner, area, target or first member ends the program (4002 to 4005, 4036, 4047, 4064, 4750, 4773 to 4779, 4807, 5647 to 5649, 6031, 6044) | nothing happens | read |
 | D1069 | an unknown kind of a dimension door moves the target to the free place nearest to the corner of the area (4029 to 4056) | nobody moves | yes |
 | D1162 | a PowerWordStun that looks at the stat 1 or 2 hands this number on as the kind of the stun, which then rolls its own end (6022) | the rolled end counts, as for the sleep | yes |

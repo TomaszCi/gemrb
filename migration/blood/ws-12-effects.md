@@ -235,3 +235,14 @@ All are done in stage 3. They were gaps in tests. Details are in `.e2e-first/ws-
 | 2 | In the test of D1161 the base number of attacks is taken from the old weapon, so a wrong one would not show | stage 3, slice 1 (T799) |
 | 3 | A case for a delayed magic weapon for two hands that a shield refuses | stage 3, slice 1 (T799) |
 | `c08` of round 2 | A test that of two equal poisons or diseases the last one works and not the first (D1025, D1026). The wrong version survived | stage 3, slice 1 (T799) |
+
+## Left from the second review of stage 3
+
+All are gaps in tests, and by reading the code is right. Details are in `.e2e-first/ws-12-effects/review-stage3-2.md`.
+
+| Finding | What to do | When |
+|---|---|---|
+| 3 (`f13`) | In BG2 somebody puts on arrows and then a dagger: the type of the arrows does not count (D1170). Their mark stays, and only the question for IWD2 keeps them out | stage 4, slice 1 |
+| 4 (`f14`) | FamiliarMarker with a caster in the party and another member as the summoner: the caster is the owner (D1067) | stage 4, slice 1 |
+| 5 (`f15`) | Bounce:SpellDec and Protection:SpellDec that reach 0: their end with the sound, and the spell that gives the protection from itself | stage 4, slice 1 |
+| 6 (`f06`) | A dimension door for somebody without an area does not change their place (D1068) | stage 4, slice 1 |

@@ -39,3 +39,17 @@ All rows with "stage 4" in `design.md`, and these:
 | slow poison makes poison weaker | D1086, decided by the user |
 | a short rest gives the lowest level back first, and wizard before priest | `rest.blood:455`, decided by the user |
 | an `ApplyEffect` whose inner effect ends the outer entry and goes on | open point 101 |
+| four missing tests, in slice 1 (task 2.3.16) | "Left from the second review of stage 3" in `migration/blood/ws-12-effects.md` |
+
+## What stage 3 taught
+
+- The test coder of a slice took 31 to 71 min, its code 11 to 25 min, for 20 handlers or fewer with code of their own. The next test coder worked beside each guarded run.
+- The table "The handlers that refresh", made while planning, paid off: review 1 found no handler in it that works twice. `petrified` and `replace_creature` were missing in it, and the coder found them.
+- The reviewer of round 1 read slices 1 to 4 while slice 5 got its tests, and slice 5 in a second part. Each part sent its findings before its wrong versions had run.
+- Several sentences of the plan were wrong, and only a run or an older test showed it. A test coder who finds one reports it, and the orchestrator corrects the documents before the code.
+- Only one run at a time has the lock. A queue of a guarded run, the oracle and wrong versions held the next coder up for 35 min, so the longest run goes last.
+
+## For the user
+
+- Level drain makes hitting harder in all games (D1056). It is built that way. The user can still change this.
+- Stage 7 needs the files of BG1 and BG2 in the folder that the tests with the tag `game` use. It is absent in this container.

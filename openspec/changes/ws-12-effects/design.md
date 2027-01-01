@@ -1013,7 +1013,7 @@ C++ about 510 lines, Blood about 420. First, before any handler casts, the tests
 
 **Defects.** D1061 for the two that cast (see slice 3), D1067 (5795 to 5798), D1068 (4750, 4773, 4779, 4807, and 5647 to 5649, which take a door for a creature). A missing area is no defect here (5623).
 
-- D1067: the marker is applied by the familiar itself, so its caster is the familiar, which is never in the party, and `FamiliarOwner` stays 0 for ever. Blood asks for its summoner (`last.summoner`, which 5619 sets). After the upgrade to Throne of Bhaal there is none, and the number of before stays.
+- D1067: the marker is applied by the familiar itself, so its caster is the familiar, which is never in the party, and `FamiliarOwner` stays 0 for ever. Blood asks for the caster first, and if they are not in the party for its summoner (`last.summoner`, which 5619 sets). After the upgrade to Throne of Bhaal there is none, and the number of before stays.
 
 **Files for the coders.** Test: 4129 to 4183, 4745 to 4836, 5251 to 5289, 5545 to 5552, 5609 to 5804, 6097 to 6123; `Interface.cpp` 4121 to 4160; `Spellbook.cpp` 280 to 300 and 1020 to 1081; `Scriptable.cpp` 1219 to 1259; `CREImporter.cpp` 880 to 930; `learning_tests.blood` and its undo of D1152; `review-stage12-2.md` of WS-11, findings 5 and 6; `overlays_tests.blood`, `compound_animation_tests.blood`, `casting_tests.blood` at D989, D991 and D994.
 Implementation: the same lines of `FXOpcodes.cpp`; `casting.blood` 495 to 550; `learning.blood` 20 to 70; `spellbook.blood` 108 to 130, 255 to 300 and 348 to 420; `modal.blood` 378 to 445; `scripting.blood` 266 to 300; `summons.blood`; `party.blood` 315; `rest.blood` 173 to 185 and 332; `actor_loader.blood` 100 to 145.
