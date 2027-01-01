@@ -12,7 +12,7 @@ const PANIC_SOUND: u64 = 1
 const HIDING_SOUND: u64 = 70
 
 /// trigger_turnedby
-const TURNED: u16 = 0x8
+pub const TURNED: u16 = 0x8
 
 /// VOODOO_EXISTENCE_DELAY_DEFAULT
 const EXISTENCE_DELAY: u32 = 300
@@ -321,30 +321,55 @@ priv fn World.is_watched(world: World, id: ActorId) -> bool {
 
 // turning undead
 
-/// CanSee with the range and GA_NO_DEAD.
-priv fn World.can_see_actor(world: World, viewer: ScriptableRef, id: ActorId) -> bool {
+/// CanSee with the range. `flags` are `GA_*`.
+priv fn World.can_see_actor(world: World, viewer: ScriptableRef, id: ActorId, flags: u32) -> bool {
     let .Some(core) = world.core(viewer) else { return false }
     let .Some(actor) = world.actor(id) else { return false }
     let .Some(home) = actor.core.area else { return false }
     let .Some(area) = world.area(home) else { return false }
     let asking: Option<ActorId> = if viewer is .Actor(who) { .Some(who) } else { .None }
-    if core.area != .Some(home) || !world.is_target(actor, GA_NO_DEAD, asking) { return false }
+    if core.area != .Some(home) || !world.is_target(actor, flags, asking) { return false }
     if !is_within_feet(actor.core.position, core.position, world.visual_range(viewer).to_i32()) { return false }
     // things see through walls, but not in IWD2
     (asking.is_none() && !world.rules.has(gemrb.ie.GFFlags.RULES_3ED)) || area.terrain.can_see(actor.core.position, core.position)
 }
 
 /// GetNearestOf: the nearest actor in the area, whom this one sees if `sees` (D1091). Nobody dead, and nobody who is not there at this hour. Of two at the same distance the last one of the area counts.
-// shortcut: a stub that finds nobody, slice 2 of stage 4 of WS-12 writes it
-pub fn World.nearest_of(_world: World, _id: ActorId, _sees: bool) -> Option<ActorId> { .None }
+pub fn World.nearest_of(world: World, id: ActorId, sees: bool) -> Option<ActorId> { world.nearest_who(id, sees, false) { _ => true } }
 
 /// GetNearestEnemyOf: the same among the enemies. `is_seen`: only those who see this one. Somebody neutral has none.
-// shortcut: a stub that finds nobody, slice 2 of stage 4 of WS-12 writes it
-pub fn World.nearest_enemy_of(_world: World, _id: ActorId, _sees: bool, _is_seen: bool) -> Option<ActorId> { .None }
+pub fn World.nearest_enemy_of(world: World, id: ActorId, sees: bool, is_seen: bool) -> Option<ActorId> {
+    let .Some(actor) = world.actor(id) else { return .None }
+    let side = actor.stat(gemrb.ie.IE_EA)
+    if side <= gemrb.ie.EA_GOODCUTOFF { return world.nearest_who(id, sees, is_seen) { other => other.stat(gemrb.ie.IE_EA) >= gemrb.ie.EA_EVILCUTOFF } }
+    if side >= gemrb.ie.EA_EVILCUTOFF { return world.nearest_who(id, sees, is_seen) { other => other.stat(gemrb.ie.IE_EA) <= gemrb.ie.EA_GOODCUTOFF } }
+    .None
+}
+
+priv fn World.nearest_who(world: World, id: ActorId, sees: bool, is_seen: bool, is_wanted: |Actor| -> bool) -> Option<ActorId> {
+    let .Some(actor) = world.actor(id) else { return .None }
+    let .Some(area) = actor.core.area else { return .None }
+    // C++ has this only from its swapped question (D1091)
+    if sees && actor.is_dead() { return .None }
+    let (place, flags) = (actor.core.position, GA_NO_DEAD | GA_NO_UNSCHEDULED)
+    let nearest: Option<ActorId> = .None
+    let least = std.u32.MAX
+    for other in world.actors_who(area, { one => one.core.id != id.id && world.is_target(one, flags, .None) && is_wanted(one) }) {
+        if sees && !world.can_see_actor(.Actor(id), other, flags) { continue }
+        if is_seen && !world.can_see_actor(.Actor(other), id, flags) { continue }
+        let .Some(found) = world.actor(other) else { continue }
+        let distance = gemrb.geom.distance(found.core.position, place)
+        if distance <= least {
+            nearest = .Some(other)
+            least = distance
+        }
+    }
+    nearest
+}
 
 /// Turn: a cleric or a paladin of this level turns the actor.
 pub fn World.turn_undead(mut world: World, id: ActorId, cleric: ScriptableRef, level: u32) needs { std.Log, gemrb.res.Resources, Effects, GuiRules } {
-    if level == 0 || !world.can_see_actor(cleric, id) { return }
+    if level == 0 || !world.can_see_actor(cleric, id, GA_NO_DEAD) { return }
     let .Some(actor) = world.actor(id) else { return }
     let evil: Option<ActorId> = if cleric is .Actor(who) && world.matches_ids(who, 8, gemrb.ie.AL_EVIL) { .Some(who) } else { .None }
     let (own_level, is_undead, paladin_level) = (world.xp_level(actor, true), actor.stat(gemrb.ie.IE_GENERAL) == gemrb.ie.GEN_UNDEAD, world.class_level(actor, IS_PALADIN))

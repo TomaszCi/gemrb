@@ -58,7 +58,7 @@ Stages 1 to 4 are split. The planner of each later stage adds its slices to `des
 - [x] 2.4.1 Stage 4, slice 1 numbers, vectors and tests: first T804, the four tests of 2.3.16, then `LastWorld` and T805 to T808 with D1077 to D1080, D1082 and D1176. `stay_in_list` for AvatarRemovalModifier in the old test of the summons
 - [x] 2.4.2 Stage 4, slice 1 numbers, implementation: more of `fx/{stats,states,protections}.blood`, and the concealment in `attack.blood`. At the end `blood check`, then `blood lint`
 - [x] 2.4.3 Stage 4, slice 2 contingencies, vectors and tests: first T812 (open point 101), then T809 to T811 with D1071, D1072, D1091, D1093 and D1172 to D1174
-- [ ] 2.4.4 Stage 4, slice 2 contingencies, implementation: `is_working` and `hold_entry`, `fx/contingencies.blood`, who is nearest. At the end `blood check`, then `blood lint`
+- [x] 2.4.4 Stage 4, slice 2 contingencies, implementation: `is_working` and `hold_entry`, `fx/contingencies.blood`, who is nearest. At the end `blood check`, then `blood lint`
 - [ ] 2.4.5 Stage 4, slice 3 copies, vectors and tests: T813 to T817 with D1076, D1087 to D1090, D1094, D1175 and D1176, and the line of the short rest in `item_spells_tests.blood`
 - [ ] 2.4.6 Stage 4, slice 3 copies, implementation: `fx/copies.blood`, `copy_actor` and puppets in `gemrb.world`, spells given back, the short rest. Three `shortcut:` go. At the end `blood check`, then `blood lint`
 - [ ] 2.4.7 Stage 4, slice 4 effects, vectors and tests: T818 to T822 with D1081, D1083, D1084, D1086, D1092, D1175 and D1176. `stay_in_list` for ApplyEffectCurse in the old test of things

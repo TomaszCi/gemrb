@@ -231,6 +231,8 @@ Numbers in brackets are lines of `gemrb/plugins/FXOpcodes/FXOpcodes.cpp`. They w
 | 127 | CriticalHitModifier uses its second parameter both for "only with this weapon" and as the kind of the change, so a bonus for one weapon sets the stat and does not add to it (7855, `Actor.cpp:3449`) | the same number has two meanings | keep |
 | 128 | SevenEyes shifts its bit by a number of the file without a limit (8534): from 7 on it is the bit of no eye, and from 32 on the result is not defined. Blood sets nothing from 28 on | no file of a game has such a number | keep |
 | 129 | A name with a space at either end never matches in Usability:ItemUsability, as the name is trimmed and the text is not (8180, `Actor.cpp:325`). Blood trims neither, so it matches | not meant, and nobody can see why a thing is refused | keep as in Blood |
+| 130 | A cast on a trigger that is refused within half a second clears its marker (6662 to 6666), so the next trigger casts again inside the same half second. Only the conditions 16 to 18 keep the marker (D1071) | the comment wants to keep two mages with fire shields from killing each other at once | keep |
+| 131 | A contingency that answers a hit is used up also if all its spells fail for their range (6683 to 6710) | the spells are lost without a cast | keep, compare with the original game |
 
 ## A handler that gives its effect a new timing
 
