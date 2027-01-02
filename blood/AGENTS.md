@@ -145,7 +145,7 @@ These headers have no counterpart. Use instead:
 | `ResourceManager`, `gamedata->GetResourceStream`, `GetResourceHolder` | the service `gemrb.res.Resources`; `Manager` to set up the search order, and `Manager.find_map` to decode one of several formats |
 | `ResourceSource` and the plugins `KEYImporter`, `DirectoryImporter`, `NullSource` | `gemrb.res.Source`, a value in the search order |
 | `IndexedArchive`, `BIFImporter` | `gemrb.res.open_member` |
-| `ArchiveImporter`, `SAVImporter` | `gemrb.res.unpack` and `SaveArchive` |
+| `ArchiveImporter`, `SAVImporter` | `gemrb.res.read_archive` and `SaveArchive` |
 | `Compressor`, `ZLibManager` | `std.compress.deflate`, and `Reader.inflate` for zlib data with something behind it |
 | `PluginMgr`, `PluginLoader`, `plugindef.h` | packages that are linked in; a service with one layer per driver where there is a choice |
 | `ImporterPlugin.h` | a function from a `Reader` to a value |

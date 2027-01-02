@@ -7,10 +7,6 @@ namespace gemrb.res
 
 const SAVE_SIGNATURE: str = "SAV V1.0"
 
-/// An area in a SAV archive, without extension, and the position of its sizes and compressed bytes.
-@derive(Eq, Show)
-pub struct Area { pub name: str, pub position: u64 }
-
 /// A file of a saved game as it is in the archive.
 pub struct SavedMember {
     pub name: str
@@ -19,31 +15,9 @@ pub struct SavedMember {
     pub packed: Vec<u8>
 }
 
-/// The files of a saved game in the order of the archive, with lower case names, and still packed.
+/// The files of a saved game in the order of the archive, with lower case names and without directories, and still packed.
 pub fn read_archive(mut r: gemrb.streams.Reader) -> Vec<SavedMember> fails { BadArchive } {
-    let _ = r.remaining()
-    if false { fail BadArchive {} }
-    []
-}
-
-/// Packs a file with the level of C++.
-pub fn SavedMember.pack(name: str, bytes: [u8]) -> SavedMember {
-    let _ = bytes
-    SavedMember { name: name.clone(), size: 0, packed: [] }
-}
-
-pub fn SavedMember.bytes(member: SavedMember) -> Vec<u8> fails { BadArchive } {
-    if member.size == std.u64.MAX { fail BadArchive {} }
-    []
-}
-
-/// Decompresses the files of a saved game into the cache directory, and lists the areas, which stay packed.
-/// If a member is damaged, the ones before it stay in the cache.
-pub fn unpack(mut r: gemrb.streams.Reader, cache_dir: str) -> Vec<Area> needs { std.sys.Fs } fails {
-    BadArchive
-    std.sys.IoError
-} {
-    let areas: Vec<Area> = []
+    let members: Vec<SavedMember> = []
     try {
         if r.read(8)? != std.bytes.of_str(SAVE_SIGNATURE) || r.remaining() == 0 { fail BadArchive {} }
         while r.remaining() > 0 {
@@ -51,21 +25,29 @@ pub fn unpack(mut r: gemrb.streams.Reader, cache_dir: str) -> Vec<Area> needs { 
             let path = std.text.ascii_lower_str(std.text.from_utf8_slice(r.read_name(length)?)?)
             let name = gemrb.streams.file_name(path)
             if name.is_empty() || name == "." || name == ".." { fail BadArchive {} }
-            let position = r.position()
-            r.skip(4)?
             let size = r.read_u32()?.to_u64()
-            if path.ends_with(".are") {
-                areas.push(Area { name: path[..path.len() - 4].clone(), position })
-                r.skip(size.to_i64())?
-            } else {
-                gemrb.streams.File.close(gemrb.streams.cache_compressed(mut r, cache_dir, name, size, true)?)
-            }
+            let count = r.read_u32()?.to_u64()
+            members.push(SavedMember { name: name.clone(), size, packed: r.read(count)? })
         }
     } catch {
-        gemrb.streams.OutOfBounds {} | gemrb.streams.CacheError {} | std.Malformed { .. } | BadArchive {} => fail BadArchive {},
-        std.sys.IoError { kind, path } => fail std.sys.io(kind, path),
+        gemrb.streams.OutOfBounds {} | std.Malformed { .. } | BadArchive {} => fail BadArchive {},
     }
-    areas
+    members
+}
+
+/// Packs a file with the level of C++.
+pub fn SavedMember.pack(name: str, bytes: [u8]) -> SavedMember {
+    SavedMember { name: name.clone(), size: bytes.len(), packed: std.compress.deflate.deflate_zlib_level(bytes, 9) }
+}
+
+/// The unpacked file, which has to be as large as the archive says.
+pub fn SavedMember.bytes(member: SavedMember) -> Vec<u8> fails { BadArchive } {
+    let options = std.compress.deflate.Options { max_out: member.size, max_blocks: std.u64.MAX }
+    let content: Vec<u8> = []
+    // as in C++ the zlib data may end before the member does
+    let _ = std.compress.deflate.inflate_zlib_consumed_into(member.packed, options, mut content) catch { _ => fail BadArchive {} }
+    if content.len() != member.size { fail BadArchive {} }
+    content
 }
 
 pub struct SaveArchive { priv out: std.bytes.Bytes }
@@ -77,20 +59,16 @@ pub fn SaveArchive.new() -> SaveArchive {
 }
 
 /// Compresses a file and appends it.
-pub fn SaveArchive.add(mut archive: SaveArchive, name: str, bytes: [u8]) {
-    let packed = std.compress.deflate.deflate_zlib_level(bytes, 9)
-    archive.out.push_u32_le((name.len() + 1).to_u32())
-    archive.out.push_str(name)
-    archive.out.push_byte(0)
-    archive.out.push_u32_le(bytes.len().to_u32())
-    archive.out.push_u32_le(packed.len().to_u32())
-    archive.out.push_bytes(packed)
-}
+pub fn SaveArchive.add(mut archive: SaveArchive, name: str, bytes: [u8]) { archive.add_member(SavedMember.pack(name, bytes)) }
 
 /// Appends a file that is packed already.
 pub fn SaveArchive.add_member(mut archive: SaveArchive, member: SavedMember) {
-    let _ = member
-    archive.out.push_bytes([])
+    archive.out.push_u32_le((member.name.len() + 1).to_u32())
+    archive.out.push_str(member.name)
+    archive.out.push_byte(0)
+    archive.out.push_u32_le(member.size.to_u32())
+    archive.out.push_u32_le(member.packed.len().to_u32())
+    archive.out.push_bytes(member.packed)
 }
 
 pub fn SaveArchive.into_vec(move archive: SaveArchive) -> Vec<u8> { archive.out.into_vec() }

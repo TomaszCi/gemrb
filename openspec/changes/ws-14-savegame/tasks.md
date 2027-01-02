@@ -17,7 +17,7 @@ Stage 1 is split. The planner of stage 2 adds its slices to `design.md`, its req
 - [x] 2.1.5 Stage 1, slice 3 game, vectors and tests: T848, T849, T851 and T852 with D1194
 - [x] 2.1.6 Stage 1, slice 3 game, implementation: `game_loader.blood`, `game_writer.blood`, the encoding, `change_map` as `pub`, the real time of PST (D1212), who left in IWD2 in `area_writer.blood` (D1213), `new_game` of the testkit
 - [x] 2.1.7 Stage 1, slice 4 areas that go, vectors and tests: T102 to T104 as changed, T850 and T853 to T858 with D1190 to D1193 and D1195, and T628 without its own drop. Also what slice 3 left without a test: a game loaded over a running one. Nothing new for PST, which waits for phase 4 (`migration/blood/03-phases.md`)
-- [ ] 2.1.8 Stage 1, slice 4 areas that go, implementation: `read_archive`, `saved_areas.blood`, the loop in `update_game`
+- [x] 2.1.8 Stage 1, slice 4 areas that go, implementation: `read_archive`, `saved_areas.blood`, the loop in `update_game`
 - [ ] 2.1.9 Stage 1 documents: the rows of D1190 to D1195 and D1203 to D1213 in `blood/AGENTS.md` (each at the latest with its test, or T625 fails), the lines 316, 490 and 491 there, and the "Inherited obligations" that are done
 - [ ] 2.1.10 Stage 1 review, the only round (decided by the user on 2027-01-02), over all four slices. Only high findings are corrected, each with a test
 - [ ] 2.1.11 Stage 1, the rest of the review: each other finding and each wrong version that survives is written down as an open point, with one open task for them
