@@ -1,0 +1,185 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+/// Makes the files of saved areas.
+namespace gemrb.world
+
+/// IE_AMBI_NOSAVE
+const NOT_SAVED_AMBIENT: u32 = 0x20
+
+/// The notes have running numbers from here on.
+const FIRST_NOTE: u32 = 11
+
+/// A duration of 1 in the upper half of the ticks of a trap, above the number of its explosions.
+const TRAP_DURATION: u32 = 0x10000
+
+/// SCR_SPECIFICS
+const SPECIFICS_SCRIPT: u64 = 2
+
+const NO_OWNER: u8 = 0xff
+
+/// PutArea after ConsolidateContainers: what is written for an area. None if there is no such area.
+pub fn World.save_area(mut world: World, id: AreaId) -> Option<gemrb.formats.Area> needs { std.Log, gemrb.res.Resources } {
+    let _ = world.clean_piles(id)
+    let sounds = world.door_sounds()
+    let actors: Vec<gemrb.formats.AreaActor> = []
+    for who in world.unkept_actors(id) { if world.file_area_actor(who) is .Some(actor) { actors.push(actor) } }
+    let notes = world.file_notes(id)
+
+    let .Some(area) = world.area(id) else { return .None }
+    let is_magic = world.rules.has(gemrb.ie.GFFlags.MAGICBIT)
+    let has_dialogs = world.rules.has(gemrb.ie.GFFlags.INFOPOINT_DIALOGS)
+    .Some(gemrb.formats.Area {
+        version: area.version, wed: area.wed_name, last_save: world.game.time, flags: area.flags, kind: area.kind, rain: area.rain, snow: area.snow,
+        fog: area.fog, lightning: area.lightning, difficulty: area.original_difficulty, script: area.core.scripts[7], dreams: area.dreams.to_vec(),
+        songs: area.songs.to_vec(), day: area.day_music.clone(), night: area.night_music.clone(), reverb: if area.reverb == 255 { 0 } else { area.reverb },
+        rest: area.rest.clone(), actors, regions: [file_region(entry, has_dialogs) for entry in area.regions],
+        spawns: [spawn.data.clone() for spawn in area.spawns], entrances: area.entrances.clone(),
+        containers: [file_container(container, is_magic) for container in area.containers], doors: [file_door(door, area.version, sounds) for door in area.doors],
+        ambients: [ambient.clone() for ambient in area.ambients if ambient.flags & NOT_SAVED_AMBIENT == 0], variables: file_locals(area.core.locals),
+        animations: [world.file_animation(animation) for animation in area.animations], tiles: area.tiles.clone(), notes, traps: world.file_traps(area),
+        explored: area.explored.clone(),
+    })
+}
+
+priv fn upper_ref(name: gemrb.strings.ResRef) -> gemrb.strings.ResRef {
+    gemrb.strings.ResRef.from_bytes([std.text.ascii_upper(byte) for byte in name.to_bytes()])
+}
+
+/// PutActors: an actor of the area, whose creature has his dialog and, except in IWD2, most of his scripts.
+priv fn World.file_area_actor(mut world: World, id: ActorId) -> Option<gemrb.formats.AreaActor> needs { std.Log, gemrb.res.Resources } {
+    let .Some(creature) = world.save_actor(id) else { return .None }
+    let .Some(actor) = world.actor(id) else { return .None }
+    let none = gemrb.strings.ResRef.new("")
+    let file_name = none
+    if creature.version == .Bg2 {
+        let star = actor.core.name.to_bytes()
+        if star.is_empty() { star.push(0) }
+        star[0] = '*'
+        file_name = upper_ref(gemrb.strings.ResRef.from_bytes(star))
+    }
+    let scripts = [if creature.version == .Iwd2 || place == SPECIFICS_SCRIPT { area_script_of(actor, place) } else { none } for place in SCRIPT_PLACES]
+    .Some(gemrb.formats.AreaActor {
+        name: actor.saved.original_name, position: actor.core.position, destination: actor.motion.home, spawned: if actor.spawned { 1 } else { 0 },
+        letter: actor.saved.letter, difficulty_margin: actor.saved.difficulty_margin, orientation: actor.motion.orientation.index().to_u32(),
+        removal_time: actor.timers.removal, walk_distance: actor.motion.max_walk_distance, schedule: actor.schedule, talk_count: actor.talk_count, scripts,
+        creature_name: file_name, creature: .Some(creature), alternate_name: actor.saved.alternate_name, area_script: area_script_of(actor, AREA_SCRIPT),
+    })
+}
+
+/// "None" stands for no script.
+priv fn area_script_of(actor: Actor, place: u64) -> gemrb.strings.ResRef {
+    let (name, none) = (actor.core.scripts[place], gemrb.strings.ResRef.new("None"))
+    if name == none { gemrb.strings.ResRef.new("") } else { name }
+}
+
+priv fn corners_of(outline: Option<gemrb.geom.Polygon>) -> Vec<gemrb.geom.Point> { if outline is .Some(polygon) { polygon.corners().to_vec() } else { [] } }
+
+/// PutDoors. The sounds of defsound.2da are left out, as the loader sets them again.
+priv fn file_door(door: Door, version: gemrb.formats.AreaVersion, sounds: Vec<gemrb.strings.ResRef>) -> gemrb.formats.AreaDoor {
+    gemrb.formats.AreaDoor {
+        name: door.trap.original_name, id: door.wed_name, flags: if version == .V91 { gemrb.formats.door_flags_to_iwd2(door.flags) } else { door.flags },
+        open_bounds: door.core.box, closed_bounds: door.closed_box, hit_points: door.hit_points, armor_class: door.armor_class,
+        open_sound: own_sound(door.open_sound, sounds, 0), close_sound: own_sound(door.close_sound, sounds, 1), cursor: door.trap.cursor, trap_detection: door.trap.detection,
+        trap_removal: door.trap.removal, trapped: door.trap.trapped, trap_detected: door.trap.detected, launch: door.trap.launch, key: door.trap.key,
+        script: door.core.scripts[0], discovery: door.discovery, lock_difficulty: door.lock_difficulty, open_points: door.open_points.to_vec(),
+        locked_text: door.locked_text, linked: door.linked, name_text: door.name_text, dialog: door.core.dialog, open_outline: corners_of(door.open_outline),
+        closed_outline: corners_of(door.closed_outline), open_cells: door.open_cells.clone(), closed_cells: door.closed_cells.clone(),
+    }
+}
+
+/// Nothing for a default one, which is in the row `first` or, for secret doors, two rows below.
+priv fn own_sound(name: gemrb.strings.ResRef, sounds: Vec<gemrb.strings.ResRef>, first: u64) -> gemrb.strings.ResRef {
+    if sounds.get_cloned(first) == .Some(name) || sounds.get_cloned(first + 2) == .Some(name) { gemrb.strings.ResRef.new("") } else { name }
+}
+
+/// PutRegions
+priv fn file_region(entry: Region, has_dialogs: bool) -> gemrb.formats.AreaRegion {
+    let saved = gemrb.formats.AreaRegion {
+        name: entry.trap.original_name, kind: match entry.kind { .Trap => 0, .Info => 1, .Travel => 2 }, bounds: entry.core.box,
+        trigger_value: entry.trigger_value, cursor: entry.trap.cursor, destination: upper_ref(entry.destination), entrance: entry.entrance, flags: entry.flags,
+        text: entry.text, trap_detection: entry.trap.detection, trap_removal: entry.trap.removal, trapped: entry.trap.trapped,
+        trap_detected: entry.trap.detected, launch: entry.trap.launch, key: entry.trap.key, script: entry.core.scripts[0], use_point: entry.use_point,
+        other_point: entry.other_point, outline: corners_of(entry.trap.outline),
+    }
+    if entry.trap.outline.is_none() { saved.outline = [entry.core.box.origin()] }
+    if has_dialogs {
+        saved.sound = entry.trap.sound
+        saved.talk_position = entry.talk_position
+        saved.dialog_name = entry.core.dialog_name
+        saved.dialog = entry.core.dialog
+    }
+    saved
+}
+
+/// PutContainers and PutItems
+priv fn file_container(container: Container, is_magic: bool) -> gemrb.formats.AreaContainer {
+    let items: Vec<gemrb.formats.CarriedItem> = []
+    for slot in container.inventory.slots {
+        let .Some(entry) = slot else { continue }
+        let item = file_item(entry.item, is_magic, ACQUIRED - 1)
+        item.name = upper_ref(item.name)
+        items.push(item)
+    }
+    gemrb.formats.AreaContainer {
+        name: container.trap.original_name, position: container.core.position, kind: container.kind, lock_difficulty: container.lock_difficulty,
+        flags: container.flags, trap_detection: container.trap.detection, trap_removal: container.trap.removal, trapped: container.trap.trapped,
+        trap_detected: container.trap.detected, launch: container.trap.launch, bounds: container.core.box, script: container.core.scripts[0],
+        key: container.trap.key, open_fail: container.open_fail, outline: corners_of(container.trap.outline), items,
+    }
+}
+
+/// PutVariables
+fn file_locals(locals: Map<gemrb.strings.VarName, u32>) -> Vec<gemrb.formats.SavedVariable> {
+    [gemrb.formats.SavedVariable { name: upper_name(name), value: locals.get_cloned(name) ?? 0 } for name in locals.keys_view()]
+}
+
+/// PutAnimations: with the flags and the height of the file. PST changes only whether it is active.
+priv fn World.file_animation(world: World, animation: LiveAnimation) -> gemrb.formats.AreaAnimation {
+    let data = animation.data.clone()
+    data.start_range = animation.start_range
+    data.unknown = 0
+    if world.rules.has(gemrb.ie.GFFlags.IMPLICIT_AREAANIM_BACKGROUND) {
+        data.height = data.height.wrapping_sub(BACKGROUND_HEIGHT.to_i16())
+        data.flags &= ~ANIMATION_NO_WALL
+    }
+    if world.rules.has(gemrb.ie.GFFlags.AUTOMAP_INI) { data.flags = (animation.original_flags & ~ANIMATION_ACTIVE) | (animation.data.flags & ANIMATION_ACTIVE) }
+    data
+}
+
+/// PutMapnotes. Those of PST have their text, and their place on the small map.
+priv fn World.file_notes(mut world: World, id: AreaId) -> Vec<gemrb.formats.AreaNote> needs { std.Log, gemrb.res.Resources } {
+    let .Some(area) = world.area(id) else { return [] }
+    if !world.rules.has(gemrb.ie.GFFlags.AUTOMAP_INI) {
+        return [gemrb.formats.AreaNote {
+            position: area.notes[i].position, text: area.notes[i].text, location: 1, color: area.notes[i].color, id: FIRST_NOTE + i.to_u32(),
+        } for i in 0..area.notes.len()]
+    }
+    let small = small_map_size(area.wed_name, area.night) ?? area.map_size
+    let notes = area.notes.clone()
+    for note in mut notes {
+        note.position = scaled(note.position, small, area.map_size, 0.5)
+        if note.label.is_empty() { note.label = world.note_labels.get_cloned(note.text) ?? [] }
+    }
+    notes
+}
+
+/// PutTraps: those that wait, and those of a loaded area that are on their way to it. The last one of the list comes first.
+priv fn World.file_traps(world: World, area: Area) -> Vec<gemrb.formats.AreaTrap> {
+    let traps = [gemrb.formats.AreaTrap {
+        projectile: upper_ref(pro.name), kind: pro.kind.wrapping_add(1),
+        ticks: TRAP_DURATION | (if pro.name == gemrb.strings.ResRef.new("TRAPBOOM") { 1 } else { 0 }), position: pro.destination,
+        // only members set traps, so they are for enemies
+        target: (gemrb.ie.EA_EVILCUTOFF & 0xff).to_u8(), owner: world.owner_slot(pro.caster),
+        effects: [file_effect(one, .V2) for one in pro.effects.saved(world.rules, world.game.time)],
+    } for pro in area.projectiles if pro.state == .AwaitingTrigger || (pro.is_loaded_trap && (pro.state == .New || pro.state == .Travelling))]
+    traps.reverse()
+    traps
+}
+
+/// The slot of a member, from 0.
+priv fn World.owner_slot(world: World, id: u32) -> u8 {
+    let .Some(actor) = world.actor(ActorId { id }) else { return NO_OWNER }
+    actor.party_slot.wrapping_sub(1)
+}

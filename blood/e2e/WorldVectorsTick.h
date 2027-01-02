@@ -508,7 +508,6 @@ static void Ticks(Section& s, const std::vector<FightGroup>& groups)
 				const std::string words = InNumbers(one.substr(0, bar));
 				s.Line("> {}", words);
 				InChild([&] {
-					FreeAmbients();
 					TickScene scene;
 					scene.fight.map = map;
 					scene.queued = words.find(":Queued") != std::string::npos;

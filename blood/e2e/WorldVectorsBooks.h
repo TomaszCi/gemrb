@@ -1073,6 +1073,8 @@ static void KnownBooks(VectorFile& file)
 				int known;
 				int level;
 			};
+			// The first one reads the page behind the last one. New memory gets a pattern, or what lies there by chance decides whether that crashes.
+			mallopt(M_PERTURB, 0x5a);
 			// not SPWI105 with 1, 0 and -1: C++ reads outside of its memory there, and crashes in most runs only
 			for (const Case& one : std::vector<Case> { { "SPWI201", 0x21, 0, 0 }, { "SPWI201", 0x21, 1, 1 }, { "SPWI105", 1, -1, -1 } }) {
 				Spellbook book;

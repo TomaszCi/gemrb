@@ -160,6 +160,8 @@ pub struct Creature {
     pub equipped_ability: u16 = 0
     pub items: Vec<CarriedItem> = []
     pub effects: Vec<Effect> = []
+    /// How many of the last effects are local variables. Unlike other effects they have no signature in IWD2. Reading leaves it at 0.
+    pub variables: u32 = 0
     // PST
     pub free_proficiencies: u8 = 0
     pub pst_unknown: Vec<u8> = []
@@ -509,11 +511,13 @@ priv fn creature_parts(mut c: Fields, mut v: Creature, mut t: CreatureSpans) {
     for slot in v.slots {
         if slot != NO_ITEM && slot.to_u64() >= v.items.len() { c.refuse("a slot has an item that is not there") }
     }
-    if v.effect_version == 0 {
-        c.section(mut t.effects, mut v.effects, EFFECT_V1_SIZE, Effect {}, effect_v1_fields)
-    } else {
-        let marked = v.version == .Iwd2
-        c.section(mut t.effects, mut v.effects, EFFECT_V2_SIZE, Effect {}, { c, effect => effect_v2_fields(mut c, mut effect, marked) })
+    // local variables are always long, and never marked
+    let (is_short, marked) = (v.effect_version == 0, v.version == .Iwd2)
+    let left = if c.writing { v.effects.len().saturating_sub(v.variables.to_u64()) } else { std.u64.MAX }
+    c.section(mut t.effects, mut v.effects, if is_short { EFFECT_V1_SIZE } else { EFFECT_V2_SIZE }, Effect {}) { mut c, mut effect =>
+        let is_variable = left == 0
+        if !is_variable { left -= 1 }
+        if is_short && !is_variable { effect_v1_fields(mut c, mut effect) } else { effect_v2_fields(mut c, mut effect, marked && !is_variable) }
     }
 }
 
@@ -635,6 +639,8 @@ pub struct Character {
     pub sound_folder: gemrb.strings.VarName = gemrb.strings.VarName.new("")
     pub sound_set: gemrb.strings.ResRef = gemrb.strings.ResRef.new("")
     pub extra_settings: Vec<u32> = []
+    /// The signature is that of BG1, although long effects make the creature a `.Bg2`.
+    pub is_bg1: bool = false
 }
 
 /// The slots of the games before IWD2, with `items` places for items.
@@ -669,7 +675,7 @@ priv fn character_signature(version: CreatureVersion) -> Vec<u8> {
 
 priv fn character_header(mut c: Fields, mut v: Character, mut inside: Span) {
     let version = v.creature.version
-    let signature = character_signature(version)
+    let signature = character_signature(if v.is_bg1 { .Bg1 } else { version })
     c.bytes(mut signature, 8)
     c.variable(mut v.name)
     span_fields(mut c, mut inside)
@@ -711,6 +717,7 @@ pub fn read_character(reader: gemrb.streams.Reader) -> Character fails { BadForm
     let bytes = c.inside(inside.at, inside.count)
     c.check("CHR")?
     v.creature = read_creature(gemrb.streams.Reader.new(bytes))?
+    v.is_bg1 = layout == .Iwd && v.creature.version != .Iwd
     for version in [CreatureVersion.Pst, CreatureVersion.Iwd2] {
         if (layout == version) != (v.creature.version == version) { c.refuse("the creature is from another game") }
     }

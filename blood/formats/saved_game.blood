@@ -27,6 +27,9 @@ const FAMILIARS: u64 = 9
 /// Zeros behind the familiars.
 const FAMILIARS_GAP: u64 = 324
 
+/// PST crashes without the space in this name, which the names of variables cannot have.
+pub const SPACED_VARIABLE: str = "DICTIONARY_GITHZERAI_ HJACKNIR"
+
 /// A variable of a game or area.
 @derive(Copy)
 pub struct SavedVariable {
@@ -79,6 +82,8 @@ pub struct PartyMember {
     /// The file of the creature if it is not inside of the saved game.
     pub creature_name: gemrb.strings.ResRef = gemrb.strings.ResRef.new("")
     pub creature: Option<Creature> = .None
+    /// Why the creature inside of the saved game cannot be read. Empty if it can, or if there is none.
+    pub creature_problem: str = ""
     pub orientation: u32 = 0
     pub area: gemrb.strings.ResRef = gemrb.strings.ResRef.new("")
     pub position: gemrb.geom.Point = gemrb.geom.Point.new(0, 0)
@@ -173,9 +178,9 @@ priv fn variable_fields(mut c: Fields, mut v: SavedVariable) {
 
 /// Like variable_fields, but the name is written in upper case, as PST needs it.
 priv fn game_variable_fields(mut c: Fields, mut v: SavedVariable) {
-    if c.writing && v.name == gemrb.strings.VarName.new("DICTIONARY_GITHZERAI_HJACKNIR") {
-        // PST crashes without this space, which names cannot have
-        let name = std.bytes.of_str("DICTIONARY_GITHZERAI_ HJACKNIR")
+    // as a name it has no space
+    if c.writing && v.name == gemrb.strings.VarName.new(SPACED_VARIABLE) {
+        let name = std.bytes.of_str(SPACED_VARIABLE)
         c.bytes(mut name, 32)
     } else {
         c.variable_upper(mut v.name)
@@ -302,7 +307,10 @@ priv fn game_header(mut c: Fields, mut v: SavedGame, mut t: GameSpans, features:
         span_fields(mut c, mut t.kill_vars)
         c.u32(mut t.beasts.at)
         c.res_upper(mut v.master_area)
-        c.gap(64)
+        // the real time is read too (D1212), the places are not
+        c.u32(mut v.real_time)
+        span_fields(mut c, mut t.plane)
+        c.gap(52)
         return
     }
     c.u32(mut v.reputation)
@@ -338,14 +346,14 @@ priv fn write_inside(mut c: Fields, creature: Option<Creature>) -> [Span; 4] {
     link
 }
 
-/// The creature inside of a file, or nothing if it has no place.
-priv fn read_inside(mut c: Fields, link: Span) -> Option<Creature> {
+/// The creature inside of a file, or nothing if it has no place. One that is outside refuses the file, and for one that is damaged `problem` says why.
+priv fn read_inside(mut c: Fields, link: Span, mut problem: str) -> Option<Creature> {
     if link.at == 0 { return .None }
     let bytes = c.inside(link.at, link.count)
     if !c.problem.is_empty() { return .None }
     try { .Some(read_creature(gemrb.streams.Reader.new(bytes))?) } catch {
         BadFormat { reason, .. } => {
-            c.refuse("in a creature: $reason")
+            problem = "in a creature: $reason"
             .None
         }
     }
@@ -376,7 +384,11 @@ priv fn member_parts(mut c: Fields, mut table: Span, mut members: Vec<PartyMembe
         c.bytes(mut bytes, bytes.len())
         return
     }
-    for i in 0..members.len() { members[i].creature = read_inside(mut c, links[i][0]) }
+    for i in 0..members.len() {
+        let problem = ""
+        members[i].creature = read_inside(mut c, links[i][0], mut problem)
+        members[i].creature_problem = problem
+    }
 }
 
 /// The parts behind the header, in the order in which they are written.
@@ -389,6 +401,8 @@ priv fn game_parts(mut c: Fields, mut v: SavedGame, mut t: GameSpans, features: 
     c.section(mut t.variables, mut v.variables, VARIABLE_SIZE, SavedVariable {}, game_variable_fields)
     if version == .Pst { c.section(mut t.kill_vars, mut v.kill_vars, VARIABLE_SIZE, SavedVariable {}, game_variable_fields) }
     c.section(mut t.journal, mut v.journal, JOURNAL_SIZE, JournalEntry {}, journal_fields)
+    // C++ writes their number for all games, but without a place if the places are not there
+    if c.writing { t.plane.count = v.plane_locations.len().to_u32() }
     if version == .Pst {
         if features.beasts && (c.writing || t.beasts.at != 0) {
             c.single(mut t.beasts)
@@ -406,9 +420,10 @@ priv fn game_parts(mut c: Fields, mut v: SavedGame, mut t: GameSpans, features: 
         c.gap(FAMILIARS_GAP)
     }
     if version == .Iwd2 && c.writing { c.gap(4) }
-    if has_places { place_part(mut c, mut t.locations, mut v.locations) }
+    // IWD writes them too, but does not read them
+    if has_places || (version == .Iwd && c.writing && !v.locations.is_empty()) { place_part(mut c, mut t.locations, mut v.locations) }
     c.zero_if_empty = true
-    place_part(mut c, mut t.plane, mut v.plane_locations)
+    if has_places || !c.writing { place_part(mut c, mut t.plane, mut v.plane_locations) }
 }
 
 /// As in C++, a table without a place is empty.

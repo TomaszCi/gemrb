@@ -51,17 +51,32 @@ pub fn World.load_shop(mut world: World, name: gemrb.strings.ResRef) -> bool nee
     true
 }
 
-/// GetStore of the importer: the store as it is in its file.
-priv fn World.read_shop(world: World, name: gemrb.strings.ResRef, mut rng: gemrb.rng.Rng) -> Option<Shop> needs { std.Log, gemrb.res.Resources } {
+/// The store as it was changed, or else that of the game.
+priv fn World.read_store_file(world: World, name: gemrb.strings.ResRef) -> Option<gemrb.formats.Store> needs { std.Log, gemrb.res.Resources } {
+    let changed = saved_name(name, "sto")
+    if world.saved_files.get_view(changed) is .Some(member) {
+        return try { .Some(gemrb.formats.read_store(gemrb.streams.Reader.new(member.bytes()?))?) } catch {
+            gemrb.res.BadArchive {} | gemrb.formats.BadFormat { .. } => {
+                // the file of the game would lose the changes without a word (D1195)
+                gemrb.log.error("World", "The changed store $changed cannot be read")
+                .None
+            }
+        }
+    }
     let found = gemrb.res.Resources.find(name_of(name), gemrb.res.ResType.Sto.format(), false)
     let .Some(resource) = move found else { return .None }
     defer gemrb.res.Resource.close(move resource)
-    let store = try { gemrb.formats.read_store(resource.reader())? } catch {
+    try { .Some(gemrb.formats.read_store(resource.reader())?) } catch {
         gemrb.formats.BadFormat { .. } => {
             gemrb.log.warning("STOImporter", "This file is not a valid STO file: ${name_of(name)}")
-            return .None
+            .None
         }
     }
+}
+
+/// GetStore of the importer: the store as it is in its file.
+priv fn World.read_shop(world: World, name: gemrb.strings.ResRef, mut rng: gemrb.rng.Rng) -> Option<Shop> needs { std.Log, gemrb.res.Resources } {
+    let .Some(store) = world.read_store_file(name) else { return .None }
     store.normalize()
     // C++ has a byte and a word for these
     store.kind &= 0xff
@@ -86,6 +101,17 @@ priv fn World.read_shop(world: World, name: gemrb.strings.ResRef, mut rng: gemrb
         shop.push_entry(new, -1, trigger)
     }
     .Some(shop)
+}
+
+/// PutStore: the store as it is in a file. The number of pieces that are left to buy has the place of the end, and the loader does not read it.
+fn Shop.saved(shop: Shop) -> gemrb.formats.Store {
+    let store = shop.store.clone()
+    for i in 0..store.items.len() {
+        store.items[i].item.expired = (shop.purchased[i] & 0xffff).to_u16()
+        // both numbers of PST are the same after loading
+        store.items[i].trigger = store.items[i].supply
+    }
+    store
 }
 
 priv fn Shop.push_entry(mut shop: Shop, entry: gemrb.formats.StoreItem, weight: i32, trigger: Option<Trigger>) {

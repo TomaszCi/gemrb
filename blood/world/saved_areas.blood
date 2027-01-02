@@ -1,0 +1,200 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+/// Areas that go and are kept as changed files, and all files of a saved game at once.
+namespace gemrb.world
+
+/// The action EscapeArea
+const ESCAPES: u16 = 108
+
+/// The files with the texts of the player in a saved game.
+const TOT_FILE: str = "default.tot"
+const TOH_FILE: str = "default.toh"
+
+/// A file of a saved game that is missing something or broken.
+@derive(Show)
+pub struct BadSave { pub file: str }
+
+// areas that go
+
+/// SwapoutArea: packs the area into the changed files, or takes its file away if the area is not saved.
+fn World.keep_area(mut world: World, id: AreaId) needs { std.Log, gemrb.res.Resources } {
+    let .Some(area) = world.area(id) else { return }
+    let file = saved_name(area.name, "are")
+    if area.flags & NO_SAVE != 0 {
+        let _ = world.saved_files.shift_remove(file)
+        return
+    }
+    let .Some(data) = world.save_area(id) else { return }
+    let member = gemrb.res.SavedMember.pack(file, gemrb.formats.write_area(data, world.area_format()))
+    world.saved_files.insert(file, member)
+}
+
+/// CanFree: nobody in the area belongs to the party or has to go on.
+priv fn World.can_drop_area(world: World, id: AreaId) -> bool {
+    world.actors_who(id) { actor =>
+        actor.party_slot != 0 || actor.stat(gemrb.ie.IE_EA) <= gemrb.ie.EA_FAMILIAR || actor.core.flags & IF_USEEXIT != 0 ||
+            actor.core.id == world.control.cutscene_runner || actor.stat(gemrb.ie.IE_MC_FLAGS) & gemrb.ie.MC_LIMBO_CREATURE != 0
+    }.is_empty()
+}
+
+/// DelMap for an area that is not the current one. True if it has gone.
+fn World.drop_area(mut world: World, id: AreaId) -> bool needs { Creatures, GuiRules, Effects, std.Log, gemrb.res.Resources, Scripts } {
+    let .Some(area) = world.area(id) else { return false }
+    let name = area.name
+    if world.game.current == .Some(id) {
+        world.game.other_area = name
+        return false
+    }
+    if world.areas.len() < 2 { return false }
+    // one master area stays for a while
+    if world.game.other_area.is_empty() && world.game.master_areas.contains(name) {
+        world.game.other_area = name
+        return false
+    }
+    if !world.can_drop_area(id) { return false }
+    if !world.has_exit_spawned(id) {
+        // one of them can keep the area, which then goes later without more of them (D1191)
+        world.exit_spawns(id)
+        if !world.can_drop_area(id) { return false }
+    }
+    world.call_familiars()
+    // shortcut: an area of PST does not run its actions once more before it goes (Game.cpp:800 to 807), until phase 4
+    world.purge_area(id)
+    for who in world.game.selected.clone() {
+        let .Some(actor) = world.actor(who) else { continue }
+        if actor.party_slot != 0 || actor.core.area != .Some(id) { continue }
+        world.game.selected.retain { other => other != who }
+        let _ = world.modify_actor(who) { mut a => a.motion.selected = 0 }
+    }
+    world.keep_area(id)
+    world.remove_area(id)
+}
+
+/// All familiars come to the first member, but not those who are leaving. Without a party they stay where they are (D1192).
+priv fn World.call_familiars(mut world: World) {
+    let .Some(first) = world.party_member(0, false) else { return }
+    let .Some(member) = world.actor(first) else { return }
+    let place = member.core.position
+    for id in world.game.npcs.clone() {
+        let .Some(actor) = world.actor(id) else { continue }
+        let escapes = if actor.core.current.action is .Some(action) { action.id == ESCAPES } else { false }
+        if actor.is_free_familiar() && !escapes { world.set_position(id, place) }
+    }
+}
+
+/// PurgeArea: bodies whose time has come go, and those who walk around go home. The things on the ground stay.
+priv fn World.purge_area(mut world: World, id: AreaId) {
+    let now = world.game.time
+    let bodies = world.actors_who(id) { actor =>
+        actor.stat(gemrb.ie.IE_STATE_ID) & gemrb.ie.STATE_NOSAVE != 0 && actor.stat(gemrb.ie.IE_MC_FLAGS) & gemrb.ie.MC_KEEP_CORPSE == 0 &&
+            actor.timers.removal <= now && !actor.is_kept()
+    }
+    for body in bodies { let _ = world.remove_actor(body) }
+
+    let (unset, nowhere) = (gemrb.geom.Point.new(0, 0), gemrb.geom.Point.new(-1, -1))
+    let walkers = world.actors_who(id) { actor =>
+        actor.motion.random_walks != 0 && actor.motion.home != unset && actor.motion.home != nowhere && actor.stat(gemrb.ie.IE_MC_FLAGS) & gemrb.ie.MC_IGNORE_RETURN == 0 &&
+            world.is_target(actor, GA_NO_DEAD | GA_NO_UNSCHEDULED | GA_NO_ALLY | GA_NO_ENEMY, .None)
+    }
+    for walker in walkers { let _ = world.modify_actor(walker) { mut a => a.core.position = a.motion.home } }
+}
+
+/// The loop in Game::UpdateScripts. Each area is looked at once (D1190).
+fn World.drop_areas(mut world: World) needs { Creatures, GuiRules, Effects, std.Log, gemrb.res.Resources, Scripts } {
+    if world.areas.len() < 2 { return }
+    let ids = [AreaId { id: area.core.id } for area in world.areas]
+    for id in ids { let _ = world.drop_area(id) }
+}
+
+// whole saved games
+
+/// What the files of saved games have in this game.
+pub fn Rules.save_features(rules: Rules) -> gemrb.formats.SaveFeatures {
+    gemrb.formats.SaveFeatures {
+        ee: rules.has(gemrb.ie.GFFlags.HAS_EE_EFFECTS), sound_folders: rules.has(gemrb.ie.GFFlags.SOUNDFOLDERS),
+        kill_vars: rules.has(gemrb.ie.GFFlags.HAS_KAPUTZ), beasts: rules.has(gemrb.ie.GFFlags.HAS_BEASTS_INI),
+    }
+}
+
+/// Reads the files of a saved game and checks all of them, before anything of the running game changes (D1193). A new game has no SAV.
+pub fn read_saved_world(rules: Rules, gam: [u8], wmps: [Vec<u8>], sav: Option<Vec<u8>>) -> SavedWorld needs { std.Log } fails { BadSave } {
+    let game = gemrb.formats.read_saved_game(gemrb.streams.Reader.new(gam), rules.save_features()) catch { gemrb.formats.BadFormat { reason, .. } =>
+        fail bad_save("GAM", reason)
+    }
+    if wmps.is_empty() { fail bad_save("WMP", "there is none") }
+    let maps: Vec<gemrb.formats.WorldMap> = []
+    for wmp in wmps {
+        maps.append_move(gemrb.formats.read_world_maps(gemrb.streams.Reader.new(wmp)) catch { gemrb.formats.BadFormat { reason, .. } => fail bad_save("WMP", reason) })
+    }
+    let .Some(archive) = sav else { return SavedWorld { game, maps, files: [], strings: gemrb.formats.CustomStrings.new() } }
+    let (files, strings) = read_members(archive)?
+    // the area that `enter_game` enters, as the running game has gone by then
+    let members = game.party.filter { member => member.creature_problem.is_empty() }
+    members.sort_by_key { member => (member.selected == 0, member.party_order) }
+    if members.get_view(0) is .Some(first) {
+        let entered = saved_name(first.area, "are")
+        for file in files {
+            if file.name != entered { continue }
+            let _ = try { gemrb.formats.read_area(gemrb.streams.Reader.new(file.bytes()?), rules.area_format())? } catch {
+                gemrb.res.BadArchive {} | gemrb.formats.BadFormat { .. } => fail bad_save("SAV", "$entered, where the party is, is damaged")
+            }
+        }
+    }
+    SavedWorld { game, maps, files, strings }
+}
+
+/// The areas and stores of a SAV, and the texts of the player. zlib has a checksum, so this finds each damage. An area that cannot be unpacked is kept as it
+/// is, and its visit is the error. What an area or a store has is only read when it is used, and there one that cannot be read is an error of its own (D1195).
+priv fn read_members(archive: [u8]) -> (Vec<gemrb.res.SavedMember>, gemrb.formats.CustomStrings) needs { std.Log } fails { BadSave } {
+    let files: Vec<gemrb.res.SavedMember> = []
+    let toh: Option<Vec<u8>> = .None
+    let tot: Vec<u8> = []
+    let r = gemrb.streams.Reader.new(archive)
+    let members = gemrb.res.read_archive(mut r) catch { gemrb.res.BadArchive {} => fail bad_save("SAV", "the archive is damaged") }
+    for member in members {
+        let bytes = member.bytes() catch { gemrb.res.BadArchive {} => {
+            if !member.name.ends_with(".are") { fail bad_save("SAV", "${member.name} is damaged") }
+            gemrb.log.error("World", "The area ${member.name} of the saved game is damaged and cannot be visited")
+            []
+        } }
+        if member.name == TOH_FILE { toh = .Some(move bytes) } else if member.name == TOT_FILE { tot = move bytes } else if member.name.ends_with(".are") || member.name.ends_with(".sto") {
+            files.push(member.clone())
+        } else { gemrb.log.warning("World", "The saved game has a file that nobody reads: ${member.name}") }
+    }
+    let .Some(list) = toh else { return (files, gemrb.formats.CustomStrings.new()) }
+    let strings = gemrb.formats.CustomStrings.parse(list, tot) catch { gemrb.formats.BadTlk {} => fail bad_save("SAV", "$TOH_FILE is damaged") }
+    (files, strings)
+}
+
+priv fn bad_save(file: str, reason: str) -> BadSave needs { std.Log } {
+    gemrb.log.error("World", "The $file file of the saved game cannot be read: $reason")
+    BadSave { file: file.clone() }
+}
+
+/// The SAV: the members by name, the custom strings last.
+pub fn SavedWorld.archive(saved: SavedWorld) -> Vec<u8> {
+    let places = [i for i in 0..saved.files.len()]
+    places.sort_by_key { i => saved.files[i].name.clone() }
+    let archive = gemrb.res.SaveArchive.new()
+    for i in places { archive.add_member(saved.files[i]) }
+    archive.add(TOT_FILE, saved.strings.tot())
+    archive.add(TOH_FILE, saved.strings.toh())
+    archive.into_vec()
+}
+
+/// A saved game, all files at once: collected, and nothing written. The areas stay, and the stores are read again when they are used.
+pub fn World.save_all(mut world: World, encoding: str) -> SavedWorld needs { std.Log, gemrb.res.Resources, gemrb.strings.Iconv } {
+    let areas = [AreaId { id: area.core.id } for area in world.areas]
+    areas.reverse()
+    for id in areas { world.keep_area(id) }
+    let shops = std.mem.replace(mut world.shops, Map.new())
+    for (name, shop) in shops.entries() {
+        let file = saved_name(name, "sto")
+        let member = gemrb.res.SavedMember.pack(file, gemrb.formats.write_store(shop.saved()))
+        world.saved_files.insert(file, member)
+    }
+    let game = world.save_game(encoding)
+    SavedWorld { game, maps: world.save_maps(), files: world.saved_files.values(), strings: world.custom_strings.clone() }
+}

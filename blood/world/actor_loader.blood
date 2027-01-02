@@ -18,6 +18,20 @@ const SONG_BOOK: u64 = 9
 const SHAPE_BOOK: u64 = 10
 const IWD2_SPELL_LEVELS: u64 = 9
 
+/// The stats with the levels in a file, in its order.
+const PLAIN_LEVELS: [u32; 3] = [gemrb.ie.IE_LEVELFIGHTER, gemrb.ie.IE_LEVELMAGE, gemrb.ie.IE_LEVELTHIEF]
+const IWD2_LEVELS: [u32; 11] = [
+    gemrb.ie.IE_LEVELBARBARIAN, gemrb.ie.IE_LEVELBARD, gemrb.ie.IE_LEVELCLERIC, gemrb.ie.IE_LEVELDRUID, gemrb.ie.IE_LEVELFIGHTER, gemrb.ie.IE_LEVELMONK,
+    gemrb.ie.IE_LEVELPALADIN, gemrb.ie.IE_LEVELRANGER, gemrb.ie.IE_LEVELTHIEF, gemrb.ie.IE_LEVELSORCERER, gemrb.ie.IE_LEVELMAGE,
+]
+const IWD2_SKILLS: [u32; 16] = [
+    gemrb.ie.IE_ALCHEMY, gemrb.ie.IE_ANIMALS, gemrb.ie.IE_BLUFF, gemrb.ie.IE_CONCENTRATION, gemrb.ie.IE_DIPLOMACY, gemrb.ie.IE_TRAPS,
+    gemrb.ie.IE_HIDEINSHADOWS, gemrb.ie.IE_INTIMIDATE, gemrb.ie.IE_LORE, gemrb.ie.IE_STEALTH, gemrb.ie.IE_LOCKPICKING, gemrb.ie.IE_PICKPOCKET,
+    gemrb.ie.IE_SEARCH, gemrb.ie.IE_SPELLCRAFT, gemrb.ie.IE_MAGICDEVICE, gemrb.ie.IE_TRACKING,
+]
+/// Where an actor has the five scripts of a file.
+const CREATURE_SCRIPTS: [u64; 5] = [0, 4, 5, 6, 7]
+
 /// A page with more memorized spells of a kind comes from a broken file.
 const MOST_MEMORIZED: u32 = 0xFFFF
 
@@ -54,6 +68,11 @@ const NEEDS_TWO_HANDS: u32 = 0x200
 /// The walking rate if nothing tells another one.
 const USUAL_RATE: u32 = 9
 
+fn slot_count(version: gemrb.formats.CreatureVersion) -> u64 { match version { .Pst => PST_SLOTS, .Iwd2 => IWD2_SLOTS, _ => SLOTS } }
+
+/// The table with the spells of a book of IWD2, whose rows are their numbers in files.
+fn spell_list(book: u64) -> str { match book { INNATE_BOOK => "listinnt", SONG_BOOK => "listsong", SHAPE_BOOK => "listshap", _ => "listspll" } }
+
 pub layer Creatures.Files: Creatures needs { std.Log, gemrb.res.Resources, Effects, GuiRules } {
     fn create(mut world: World, name: gemrb.strings.ResRef) -> Option<ActorId> {
         let found = gemrb.res.Resources.find(name_of(name), gemrb.res.ResType.Cre.format(), false)
@@ -70,31 +89,61 @@ pub layer Creatures.Files: Creatures needs { std.Log, gemrb.res.Resources, Effec
     }
 }
 
-pub fn World.load_actor(mut world: World, data: gemrb.formats.Creature) -> ActorId needs { std.Log, gemrb.res.Resources, Effects, GuiRules } {
-    let id = world.begin_actor(data)
+/// `slot`: that of a member of the party, whom the game does not make stronger.
+pub fn World.load_actor(mut world: World, data: gemrb.formats.Creature, slot: u8 = 0) -> ActorId needs { std.Log, gemrb.res.Resources, Effects, GuiRules } {
+    let id = world.begin_actor(data, slot)
     world.start_stats(id)
     id
 }
 
-/// An exported character (ReadChrHeader).
-// shortcut: a name or a folder with letters outside of ASCII is left out if it is not UTF-8, until WS-14 knows the encoding of the game
-pub fn World.load_character(mut world: World, data: gemrb.formats.Character) -> ActorId needs { std.Log, gemrb.res.Resources, Effects, GuiRules } {
-    let id = world.begin_actor(data.creature)
-    let name = gemrb.strings.trim(std.text.from_utf8_slice(data.name.to_bytes()) ?? "")
-    let personal = PersonalStats {
-        sound_set: data.sound_set, sound_folder: std.text.from_utf8_slice(data.sound_folder.to_bytes()) ?? "", quick: data.quick.clone(),
+/// Text of a file in the encoding of the game. What cannot be read is left out, with a line in the log.
+fn decoded_text(bytes: [u8], encoding: str) -> str needs { std.Log, gemrb.strings.Iconv } {
+    if (try gemrb.strings.decode(bytes, encoding)) is .Ok(whole) { return whole }
+    gemrb.log.warning("World", "A name has letters that are not in $encoding")
+    let text = ""
+    let at: u64 = 0
+    while at < bytes.len() {
+        // no letter of an encoding has more than four bytes
+        let size: u64 = 1
+        for count in 1..=std.num.min(4, bytes.len() - at) {
+            if (try gemrb.strings.decode(bytes[at..at + count], encoding)) is .Ok(letter) {
+                text.push(letter)
+                size = count
+                break
+            }
+        }
+        at += size
     }
-    // the buttons show an innate ability or a song in the place of the spell
-    for (kind, names) in [(QUICK_INNATE, data.quick.innates.clone()), (QUICK_SONG, data.quick.songs.clone())] {
+    text
+}
+
+/// An exported character (ReadChrHeader).
+pub fn World.load_character(mut world: World, data: gemrb.formats.Character, encoding: str) -> ActorId needs {
+    std.Log, gemrb.res.Resources, Effects, GuiRules, gemrb.strings.Iconv
+} {
+    world.make_character(data, gemrb.strings.trim(decoded_text(data.name.to_bytes(), encoding)), decoded_text(data.sound_folder.to_bytes(), encoding))
+}
+
+/// The quick slots and settings of a file. The buttons show an innate ability or a song in the place of the spell, and without `replaces` only if it is empty.
+fn PersonalStats.fill_quick(mut personal: PersonalStats, quick: gemrb.formats.QuickSlots, settings: [u32], replaces: bool) {
+    personal.quick = quick.clone()
+    for (kind, names) in [(QUICK_INNATE, quick.innates.clone()), (QUICK_SONG, quick.songs.clone())] {
         for i in 0..std.num.min(names.len(), std.num.min(personal.quick.spells.len(), personal.quick.spell_kinds.len())) {
-            if names[i].is_empty() { continue }
+            if names[i].is_empty() || (!replaces && !personal.quick.spells[i].is_empty()) { continue }
             personal.quick.spells[i] = names[i]
             personal.quick.spell_kinds[i] = kind
         }
     }
-    for i in 0..std.num.min(data.extra_settings.len(), personal.extra_settings.len()) { personal.extra_settings[i] = data.extra_settings[i] }
-    // without the first ones there is no row yet, so the first check of the buttons makes a new one, as in C++
-    for i in 0..std.num.min(data.quick.buttons.len(), personal.buttons.len() - FIXED_BUTTONS) { personal.buttons[i + FIXED_BUTTONS] = (data.quick.buttons[i] & 0xff).to_u8() }
+    for i in 0..std.num.min(settings.len(), personal.extra_settings.len()) { personal.extra_settings[i] = settings[i] }
+    for i in 0..std.num.min(quick.buttons.len(), personal.buttons.len() - FIXED_BUTTONS) { personal.buttons[i + FIXED_BUTTONS] = (quick.buttons[i] & 0xff).to_u8() }
+}
+
+/// The character with its texts, as his file has them in the encoding of the game.
+fn World.make_character(mut world: World, data: gemrb.formats.Character, name: str, sound_folder: str) -> ActorId needs { std.Log, gemrb.res.Resources, Effects, GuiRules } {
+    let id = world.begin_actor(data.creature, 0)
+    let personal = PersonalStats { sound_set: data.sound_set, sound_folder: sound_folder.clone() }
+    // without the first buttons there is no row yet, so the first check of the buttons makes a new one, as in C++
+    personal.fill_quick(data.quick, data.extra_settings, true)
     let own = Option.Some(move personal)
     let _ = world.modify_actor(id) { mut a =>
         if name != "" {
@@ -108,7 +157,7 @@ pub fn World.load_character(mut world: World, data: gemrb.formats.Character) -> 
 }
 
 /// CREImporter::GetActor up to InitStatsOnLoad.
-priv fn World.begin_actor(mut world: World, data: gemrb.formats.Creature) -> ActorId needs { std.Log, gemrb.res.Resources, Effects, GuiRules } {
+priv fn World.begin_actor(mut world: World, data: gemrb.formats.Creature, slot: u8) -> ActorId needs { std.Log, gemrb.res.Resources, Effects, GuiRules } {
     let id = world.add_actor()
     let comment = (100 + world.draw(0, 350)).to_u32()
     // RollSaves
@@ -118,6 +167,7 @@ priv fn World.begin_actor(mut world: World, data: gemrb.formats.Creature) -> Act
     let colors = [world.random_color(color.to_u32()) for color in data.colors]
     let is_ee = world.rules.has(gemrb.ie.GFFlags.HAS_EE_EFFECTS)
     let _ = world.modify_actor(id) { mut a =>
+        a.party_slot = slot
         a.timers.next_comment = comment
         a.saves.rolls = rolls
         // the trigger of the creation wants an update
@@ -237,8 +287,7 @@ priv fn Actor.fill_stats(mut a: Actor, d: gemrb.formats.Creature, colors: Vec<u3
             (gemrb.ie.IE_STEALTH, d.stealth.to_i64()), (gemrb.ie.IE_TRAPS, d.traps.to_i64()), (gemrb.ie.IE_PICKPOCKET, d.pickpocket.to_i64()),
             (gemrb.ie.IE_TRACKING, d.tracking.to_i64()),
         ])
-        let level_stats: [u32; 3] = [gemrb.ie.IE_LEVELFIGHTER, gemrb.ie.IE_LEVELMAGE, gemrb.ie.IE_LEVELTHIEF]
-        for i in 0..std.num.min(d.levels.len(), level_stats.len()) { a.set_base(level_stats[i], d.levels[i].to_i64()) }
+        for i in 0..std.num.min(d.levels.len(), PLAIN_LEVELS.len()) { a.set_base(PLAIN_LEVELS[i], d.levels[i].to_i64()) }
         for i in 0u32..std.num.min(d.proficiencies.len(), 21).to_u32() {
             a.set_base(gemrb.ie.IE_PROFICIENCYBASTARDSWORD + i, d.proficiencies[i.to_u64()].to_i64())
         }
@@ -270,21 +319,12 @@ priv fn Actor.fill_stats(mut a: Actor, d: gemrb.formats.Creature, colors: Vec<u3
 }
 
 priv fn Actor.fill_iwd2_stats(mut a: Actor, d: gemrb.formats.Creature) {
-    let level_stats: [u32; 11] = [
-        gemrb.ie.IE_LEVELBARBARIAN, gemrb.ie.IE_LEVELBARD, gemrb.ie.IE_LEVELCLERIC, gemrb.ie.IE_LEVELDRUID, gemrb.ie.IE_LEVELFIGHTER, gemrb.ie.IE_LEVELMONK,
-        gemrb.ie.IE_LEVELPALADIN, gemrb.ie.IE_LEVELRANGER, gemrb.ie.IE_LEVELTHIEF, gemrb.ie.IE_LEVELSORCERER, gemrb.ie.IE_LEVELMAGE,
-    ]
-    for i in 0..std.num.min(d.levels.len(), level_stats.len()) { a.set_base(level_stats[i], d.levels[i].to_i64()) }
+    for i in 0..std.num.min(d.levels.len(), IWD2_LEVELS.len()) { a.set_base(IWD2_LEVELS[i], d.levels[i].to_i64()) }
     for i in 0u32..std.num.min(d.proficiencies.len(), 26).to_u32() {
         a.set_base(gemrb.ie.IE_PROFICIENCYBASTARDSWORD + i, d.proficiencies[i.to_u64()].to_i64())
     }
     // some of the skills have the place of a proficiency
-    let skill_stats: [u32; 16] = [
-        gemrb.ie.IE_ALCHEMY, gemrb.ie.IE_ANIMALS, gemrb.ie.IE_BLUFF, gemrb.ie.IE_CONCENTRATION, gemrb.ie.IE_DIPLOMACY, gemrb.ie.IE_TRAPS,
-        gemrb.ie.IE_HIDEINSHADOWS, gemrb.ie.IE_INTIMIDATE, gemrb.ie.IE_LORE, gemrb.ie.IE_STEALTH, gemrb.ie.IE_LOCKPICKING, gemrb.ie.IE_PICKPOCKET,
-        gemrb.ie.IE_SEARCH, gemrb.ie.IE_SPELLCRAFT, gemrb.ie.IE_MAGICDEVICE, gemrb.ie.IE_TRACKING,
-    ]
-    for i in 0..std.num.min(d.skills.len(), skill_stats.len()) { a.set_base(skill_stats[i], d.skills[i].to_i64()) }
+    for i in 0..std.num.min(d.skills.len(), IWD2_SKILLS.len()) { a.set_base(IWD2_SKILLS[i], d.skills[i].to_i64()) }
     for i in 0u32..std.num.min(d.feats.len(), 3).to_u32() { a.set_base(gemrb.ie.IE_FEATS1 + i, d.feats[i.to_u64()].to_i64()) }
     a.set_bases([
             (gemrb.ie.IE_MAGICDAMAGERESISTANCE, d.resist_magic_damage.to_i64()), (gemrb.ie.IE_CLASSLEVELSUM, d.total_level.to_i64()),
@@ -305,8 +345,7 @@ priv fn Actor.fill_fields(mut a: Actor, d: gemrb.formats.Creature) {
     a.small_portrait = d.small_portrait
     a.large_portrait = d.large_portrait
     for i in 0..std.num.min(d.texts.len(), a.texts.len()) { a.texts[i] = d.texts[i] }
-    let places: [u64; 5] = [0, 4, 5, 6, 7]
-    for i in 0..std.num.min(d.scripts.len(), places.len()) { a.core.scripts[places[i]] = script_of(d.scripts[i]) }
+    for i in 0..std.num.min(d.scripts.len(), CREATURE_SCRIPTS.len()) { a.core.scripts[CREATURE_SCRIPTS[i]] = script_of(d.scripts[i]) }
     if d.version == .Iwd2 {
         a.core.scripts[2] = script_of(d.specifics_script)
         a.core.scripts[1] = script_of(d.area_script)
@@ -347,7 +386,7 @@ priv fn Actor.fill_saved(mut a: Actor, d: gemrb.formats.Creature) {
 
 /// ReadInventory
 priv fn World.fill_inventory(mut world: World, id: ActorId, data: gemrb.formats.Creature) needs { std.Log, gemrb.res.Resources, Effects, GuiRules } {
-    let count = match data.version { .Pst => PST_SLOTS, .Iwd2 => IWD2_SLOTS, _ => SLOTS }
+    let count = slot_count(data.version)
     let equipped = data.equipped
     // the weapon sets of IWD2 have two slots each
     if data.version == .Iwd2 && equipped > 0 && equipped <= 6 { equipped /= 2 }
@@ -546,7 +585,7 @@ priv fn World.read_iwd2_books(mut world: World, data: gemrb.formats.Creature, mu
         let has_domain = kind == DOMAIN_BOOK && !page.spells.is_empty()
         books[kind][level].page.slots = if has_domain { 1 } else { (page.slots & 0xffff).to_u16() }
         books[kind][level].page.slots_with_bonus = if has_domain { 1 } else { (page.slots_with_bonus & 0xffff).to_u16() }
-        let list = match kind { INNATE_BOOK => "listinnt", SONG_BOOK => "listsong", SHAPE_BOOK => "listshap", _ => "listspll" }
+        let list = spell_list(kind)
         let .Some(table) = world.tables.load(list) else { continue }
         // the names are in the last column
         if table.column_count() == 0 { continue }
@@ -587,10 +626,7 @@ priv fn World.start_stats(mut world: World, id: ActorId) needs { std.Log, gemrb.
     world.create_derived_stats(id)
     let levels: u32 = 0
     if world.actor(id) is .Some(derived) { levels = world.xp_level(derived, false) }
-    // nothing else is among the modified stats yet
-    let constitution = gemrb.ie.IE_CON.to_u64()
-    let _ = world.modify_actor(id) { mut a => a.modified[constitution] = a.base[constitution] }
-    let bonus = world.hit_point_bonus(id, signed_of(levels))
+    let bonus = world.hit_point_bonus(id, signed_of(levels), false)
     let _ = world.modify_actor(id) { mut a => a.base[HIT_POINTS] = a.base[HIT_POINTS].wrapping_add(to_bits(bonus)) }
     world.set_up_fist(id)
     let _ = world.modify_actor(id) { mut a => a.modified = a.base.clone() }

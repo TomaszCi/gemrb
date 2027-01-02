@@ -63,6 +63,17 @@ const SCRIPT_PLACES: [u64; 6] = [0, 6, 4, 5, 7, 2]
 pub fn World.load_area(mut world: World, name: gemrb.strings.ResRef) -> AreaId needs { Creatures, GuiRules, Effects, std.Log, gemrb.res.Resources } fails { AreaError } {
     for area in world.areas { if area.name == name { return AreaId { id: area.core.id } } }
     let data = world.read_file(name)?
+    world.load_area_from(name, move data)?
+}
+
+/// LoadArea from bytes, for a saved member and for tests.
+fn World.load_area_from(mut world: World, name: gemrb.strings.ResRef, move data: gemrb.formats.Area) -> AreaId needs {
+    Creatures
+    GuiRules
+    Effects
+    std.Log
+    gemrb.res.Resources
+} fails { AreaError } {
     let hour = hour_of(world.game.time)
     let id = world.build_area(name, move data, hour >= 6 && hour <= 20)?
     // C++ has the master areas first
@@ -144,7 +155,8 @@ priv fn World.load_area_actor(mut world: World, area: AreaId, data: gemrb.format
             if data.flags & AF_NAME_OVERRIDE != 0 { a.base[gemrb.ie.IE_EA.to_u64()] = gemrb.ie.EA_EVILCUTOFF }
             if too_easy || is_troll { a.core.flags |= IF_CLEANUP }
         }
-        a.saved.difficulty_margin = data.difficulty_margin
+        // who is enabled in spite of it stays, also after the next loading (D1207)
+        a.saved.difficulty_margin = if is_iwd2 && data.flags & AF_NAME_OVERRIDE != 0 { 0 } else { data.difficulty_margin }
         a.saved.alternate_name = data.alternate_name
         a.saved.letter = data.letter
         // what the area does not say stays as in the creature
@@ -171,6 +183,7 @@ priv fn World.load_trap(mut world: World, area: AreaId, entry: gemrb.formats.Are
     }
     // the number in the file is one higher
     let pro = world.make_projectile(if entry.kind == 0 { 0 } else { entry.kind.to_u32() - 1 })
+    pro.is_loaded_trap = true
     pro.effects = EffectList { effects: [LiveEffect { effect: effect.clone() } for effect in entry.effects] }
     if world.member_in_slot(entry.owner.to_i32() + 1) is .Some(id) && world.actor(id) is .Some(owner) {
         // the file has no level, so it is that of now
@@ -188,14 +201,34 @@ priv fn iwd2_flags(flags: u32) -> u32 {
         (if flags & AF_NAME_OVERRIDE != 0 { gemrb.ie.MC_ENABLED } else { 0u32 })
 }
 
-priv fn World.read_file(world: World, name: gemrb.strings.ResRef) -> gemrb.formats.Area needs { gemrb.res.Resources } fails { AreaError } {
+/// The area as it was changed, or else that of the game.
+priv fn World.read_file(world: World, name: gemrb.strings.ResRef) -> gemrb.formats.Area needs { std.Log, gemrb.res.Resources } fails { AreaError } {
     let missing = AreaError { file: "${name_of(name)}.are" }
+    let changed = saved_name(name, "are")
+    if world.saved_files.get_view(changed) is .Some(member) {
+        return try { gemrb.formats.read_area(gemrb.streams.Reader.new(member.bytes()?), world.area_format())? } catch {
+            gemrb.res.BadArchive {} | gemrb.formats.BadFormat { .. } => {
+                // the file of the game would lose the changes without a word (D1195)
+                gemrb.log.error("World", "The changed area $changed cannot be read")
+                fail missing
+            }
+        }
+    }
     let found = gemrb.res.Resources.find(name_of(name), gemrb.res.ResType.Are.format(), false)
     let .Some(file) = move found else { fail missing }
     defer gemrb.res.Resource.close(move file)
-    let game = gemrb.formats.AreaGame { pst: world.rules.has(gemrb.ie.GFFlags.AUTOMAP_INI), iwd: world.rules.has(gemrb.ie.GFFlags.IWD2_SCRIPTNAME) }
-    try { gemrb.formats.read_area(file.reader(), game)? } catch { gemrb.formats.BadFormat { .. } => fail missing }
+    try { gemrb.formats.read_area(file.reader(), world.area_format())? } catch { gemrb.formats.BadFormat { .. } => fail missing }
 }
+
+/// What the files of areas have in this game.
+fn Rules.area_format(rules: Rules) -> gemrb.formats.AreaGame {
+    gemrb.formats.AreaGame { pst: rules.has(gemrb.ie.GFFlags.AUTOMAP_INI), iwd: rules.has(gemrb.ie.GFFlags.IWD2_SCRIPTNAME) }
+}
+
+fn World.area_format(world: World) -> gemrb.formats.AreaGame { world.rules.area_format() }
+
+/// The name in `World.saved_files`.
+fn saved_name(name: gemrb.strings.ResRef, extension: str) -> str { std.text.ascii_lower_str("${name_of(name)}.$extension") }
 
 /// AREImporter::GetMap. `day`: whether it is day, which counts only for areas with a map of the night.
 pub fn World.build_area(mut world: World, name: gemrb.strings.ResRef, move data: gemrb.formats.Area, day: bool) -> AreaId needs {
@@ -245,6 +278,8 @@ pub fn World.build_area(mut world: World, name: gemrb.strings.ResRef, move data:
     for variable in variables { world.areas[index].core.locals.insert(variable.name, variable.value) }
     world.load_notes(index, data, night)
     for entry in data.traps { world.load_trap(id, entry) }
+    // the cells of a tile have no use, and their places would be wrong in a saved area
+    world.areas[index].tiles = [gemrb.formats.AreaTile { name: tile.name, id: tile.id, flags: tile.flags } for tile in data.tiles]
     world.areas[index].wed = move wed
     let reverse = world.rules.has(gemrb.ie.GFFlags.REVERSE_DOOR)
     let doors = [(door.core.id, door.flags & DOOR_OPEN != 0) for door in world.areas[index].doors]
@@ -533,7 +568,7 @@ priv fn World.load_region(mut world: World, id: AreaId, index: u64, data: gemrb.
     world.areas[index].regions.push(Region {
         core, trap, kind: if data.kind == 1 { .Info } else if data.kind == 2 { .Travel } else { .Trap },
         destination: data.destination, entrance: data.entrance, flags: data.flags, text: data.text, talk_position,
-        use_point: data.use_point, other_point: data.other_point,
+        use_point: data.use_point, other_point: data.other_point, trigger_value: data.trigger_value,
     })
 }
 
@@ -547,6 +582,12 @@ priv fn container_of(move core: ScriptCore, data: gemrb.formats.AreaContainer) -
         trapped: data.trapped, detected: data.trap_detected, launch: data.launch, key: data.key, original_name: data.name,
     }
     Container { core, trap, kind: data.kind, flags: data.flags, lock_difficulty: data.lock_difficulty, open_fail: data.open_fail }
+}
+
+/// The rows of defsound.2da for doors: open and close, then those of secret doors. Empty without the table.
+fn World.door_sounds(mut world: World) -> Vec<gemrb.strings.ResRef> needs { std.Log, gemrb.res.Resources } {
+    let .Some(table) = world.tables.load("defsound") else { return [] }
+    [if table.field(row, 0).starts_with("*") { gemrb.strings.ResRef.new("") } else { gemrb.strings.ResRef.new(table.field(row, 0)) } for row in 0u64..4]
 }
 
 /// The walls of the WED file, then the doors, which switch some of them.
@@ -567,13 +608,7 @@ priv fn World.load_doors(mut world: World, id: AreaId, index: u64, data: gemrb.f
     }
     for group in wed.wall_groups { world.areas[index].wall_groups.push(walls_at_places(places, group)) }
 
-    let sounds: Vec<gemrb.strings.ResRef> = []
-    if world.tables.load("defsound") is .Some(table) {
-        for row in 0u64..4 {
-            let field = table.field(row, 0)
-            sounds.push(if field.starts_with("*") { gemrb.strings.ResRef.new("") } else { gemrb.strings.ResRef.new(field) })
-        }
-    }
+    let sounds = world.door_sounds()
     let reverse = world.rules.has(gemrb.ie.GFFlags.REVERSE_DOOR)
     // C++ gives a door that is not in the WED file the walls that it has read last
     let (open_walls, closed_walls): (Vec<u64>, Vec<u64>) = ([], [])
@@ -616,7 +651,7 @@ priv fn walls_at_places(places: Vec<Option<u64>>, numbers: [u16]) -> Vec<u64> {
     walls
 }
 
-/// A door without what the WED file knows. place_door sets the state. `sounds`: rows of defsound.2da.
+/// A door without what the WED file knows. place_door sets the state. `sounds`: those of `door_sounds`.
 priv fn door_of(move core: ScriptCore, data: gemrb.formats.AreaDoor, area: gemrb.formats.Area, sounds: Vec<gemrb.strings.ResRef>) -> Door {
     let flags = if area.version == .V91 { gemrb.formats.door_flags_from_iwd2(data.flags) } else { data.flags }
     // outside, one can look through the fog behind a door
@@ -634,7 +669,6 @@ priv fn door_of(move core: ScriptCore, data: gemrb.formats.AreaDoor, area: gemrb
         trap.detection = 30
         trap.detected = 0
     }
-    // open and close, then those of secret doors
     let first: u64 = if flags & DOOR_SECRET != 0 { 2 } else { 0 }
     let none = gemrb.strings.ResRef.new("")
     let door = Door {
@@ -719,11 +753,11 @@ priv fn World.load_animation(mut world: World, id: AreaId, data: gemrb.formats.A
         if data.flags & 0x100 != 0 { live.flags |= ANIMATION_BLEND_BLACK }
         if data.flags & 8 != 0 { live.flags |= ANIMATION_NO_WALL }
     }
-    world.add_animation(id, LiveAnimation { data: move live, original_flags: data.flags })
+    world.add_animation(id, LiveAnimation { data: move live, original_flags: data.flags, start_range: data.start_range })
 }
 
 /// LoadInitialValues: what var.var of PST has for an owner, in upper case as in its saved games.
-priv fn initial_values(owner: gemrb.strings.ResRef) -> Vec<gemrb.formats.SavedVariable> needs { gemrb.res.Resources } {
+fn initial_values(owner: gemrb.strings.ResRef) -> Vec<gemrb.formats.SavedVariable> needs { gemrb.res.Resources } {
     let found = gemrb.res.Resources.find("var", gemrb.res.ResType.Var.format(), true)
     let .Some(file) = move found else { return [] }
     defer gemrb.res.Resource.close(move file)
@@ -755,7 +789,7 @@ priv fn World.load_notes(mut world: World, index: u64, data: gemrb.formats.Area,
     let small = small_map_size(data.wed, night) ?? size
     for note in data.notes {
         world.areas[index].add_note(gemrb.formats.AreaNote {
-            position: from_small_map(note.position, size, small), text: NO_TEXT, label: note.label.clone(),
+            position: scaled(note.position, size, small), text: NO_TEXT, label: note.label[..std.bytes.find_byte(note.label, 0, note.label.len(), 0)].to_vec(),
             read_only: note.read_only, unknown: note.unknown.clone(), color: if note.read_only != 0 { 0 } else { 1 },
         })
     }
@@ -764,7 +798,7 @@ priv fn World.load_notes(mut world: World, index: u64, data: gemrb.formats.Area,
     let number = ini.int(section, "count", 0)
     while number > 0 {
         let place = gemrb.geom.Point.new(ini.int(section, "xPos$number", 0), ini.int(section, "yPos$number", 0))
-        let position = from_small_map(place, size, small)
+        let position = scaled(place, size, small)
         // the area can have the note already
         if world.areas[index].note_at(position, 1).is_none() {
             let text = to_bits(ini.int(section, "text$number", 0))
@@ -775,7 +809,7 @@ priv fn World.load_notes(mut world: World, index: u64, data: gemrb.formats.Area,
 }
 
 /// The picture that the map window shows, whose pixels are the places of the notes of PST.
-priv fn small_map_size(wed: gemrb.strings.ResRef, night: bool) -> Option<gemrb.geom.Size> needs { std.Log, gemrb.res.Resources } {
+fn small_map_size(wed: gemrb.strings.ResRef, night: bool) -> Option<gemrb.geom.Size> needs { std.Log, gemrb.res.Resources } {
     let names = if night { [night_name(wed), name_of(wed)].to_vec() } else { [name_of(wed)].to_vec() }
     for name in names {
         if gemrb.image.load_image(name, true) is .Some(image) {
@@ -785,8 +819,9 @@ priv fn small_map_size(wed: gemrb.strings.ResRef, night: bool) -> Option<gemrb.g
     .None
 }
 
-priv fn from_small_map(p: gemrb.geom.Point, size: gemrb.geom.Size, small: gemrb.geom.Size) -> gemrb.geom.Point {
-    let x = p.x.to_f64() * size.w.to_f64() / small.w.to_f64()
-    let y = p.y.to_f64() * size.h.to_f64() / small.h.to_f64()
+/// A place on a map of the size `from` on one of the size `to`. `more` rounds.
+fn scaled(p: gemrb.geom.Point, to: gemrb.geom.Size, from: gemrb.geom.Size, more: f64 = 0.0) -> gemrb.geom.Point {
+    let x = p.x.to_f64() * to.w.to_f64() / from.w.to_f64() + more
+    let y = p.y.to_f64() * to.h.to_f64() / from.h.to_f64() + more
     gemrb.geom.Point.new(x.to_i32(), y.to_i32())
 }

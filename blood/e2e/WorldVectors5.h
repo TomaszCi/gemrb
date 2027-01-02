@@ -66,14 +66,18 @@ OPEN(AmbientLock, &AmbientMgr::mutex, std::recursive_mutex AmbientMgr::*);
 OPEN(AmbientListLock, &AmbientMgr::ambientsMutex, std::mutex AmbientMgr::*);
 OPEN(AmbientCall, &AmbientMgr::cond, std::condition_variable_any AmbientMgr::*);
 
-// For a child process. The clock stands still, so the thread of the ambient sounds never sleeps, and mostly holds its lock. The thread is not here, but the locked locks are, and loading or changing an area would wait for them.
-static void FreeAmbients()
+OPEN(MusicLock, &MusicLoop::mutex, std::recursive_mutex MusicLoop::*);
+
+// Runs in each process that fork makes. The threads of the sounds are not there, but the locks that one of them held are, and loading a game or changing an area would wait for them for ever.
+static void FreeSounds()
 {
+	if (!worldClock) return;
 	auto& ambients = core->GetAmbientManager();
 	new (&(ambients.*Get(AmbientLock()))) std::recursive_mutex;
 	new (&(ambients.*Get(AmbientListLock()))) std::mutex;
 	// it has a lock of its own
 	new (&(ambients.*Get(AmbientCall()))) std::condition_variable_any;
+	new (&(core->GetMusicLoop().*Get(MusicLock()))) std::recursive_mutex;
 }
 
 // Runs in a process of its own that writes its lines itself, for what C++ keeps in static variables or cannot take back. A line "FAILED" stands for a crash.
@@ -83,7 +87,6 @@ static void Apart(Section& s, const std::function<void()>& run)
 	const pid_t child = fork();
 	if (child == 0) {
 		alarm(60);
-		FreeAmbients();
 		run();
 		fflush(nullptr);
 		_Exit(0);
@@ -681,8 +684,7 @@ static const char* HowItEnds(const std::function<void()>& run)
 	fflush(nullptr);
 	const pid_t child = fork();
 	if (child == 0) {
-		const rlimit none {};
-		setrlimit(RLIMIT_CORE, &none);
+		prctl(PR_SET_DUMPABLE, 0);
 		alarm(5);
 		run();
 		_exit(0);
