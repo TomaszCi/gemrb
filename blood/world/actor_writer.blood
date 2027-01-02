@@ -14,48 +14,9 @@ const SORCERER_BOOK: u64 = 5
 
 const IWD2_TEXTS: u64 = 64
 
-/// PutActor: what is written for an actor, with the version of the file he came from. None if there is no such actor.
+/// PutActor: what is written for an actor, with the version of the file he came from and values also in fields that it does not write. None if there is
+/// no such actor.
 pub fn World.save_actor(mut world: World, id: ActorId) -> Option<gemrb.formats.Creature> needs { std.Log, gemrb.res.Resources } {
-    let .Some((creature, _)) = world.file_creature(id, false) else { return .None }
-    .Some(creature)
-}
-
-/// WriteChrHeader, and the creature behind it. None without personal stats.
-pub fn World.save_character(mut world: World, id: ActorId, encoding: str) -> Option<gemrb.formats.Character> needs {
-    std.Log, gemrb.res.Resources, gemrb.strings.Iconv
-} fails { gemrb.strings.EncodingError } {
-    let .Some((creature, counts_long_effects)) = world.file_creature(id, true) else { return .None }
-    let .Some(actor) = world.actor(id) else { return .None }
-    let .Some(personal) = actor.personal else { return .None }
-    let name = gemrb.strings.encode(world.shown_name(actor.short_name, actor.short_name_ref), encoding)?
-    let folder = gemrb.strings.encode(personal.sound_folder, encoding)?
-    .Some(gemrb.formats.Character {
-        name: gemrb.strings.VarName.from_field(name), quick: file_quick(personal, actor.version), creature,
-        sound_folder: gemrb.strings.VarName.from_field([std.text.ascii_lower(byte) for byte in folder]), sound_set: personal.sound_set,
-        extra_settings: personal.extra_settings.to_vec(), counts_long_effects,
-    })
-}
-
-/// The name that an actor has of his own, or the text of the game.
-priv fn World.shown_name(world: World, own: str, text: u32) -> str {
-    if !own.is_empty() { return own.clone() }
-    let .Some(texts) = world.texts else { return "" }
-    gemrb.strings.trim(texts.get_cloned(text.to_u64()) ?? "")
-}
-
-priv fn Actor.byte(actor: Actor, stat: u32) -> u8 { (base_of(actor, stat.to_u64()) & 0xff).to_u8() }
-
-priv fn Actor.signed_byte(actor: Actor, stat: u32) -> i8 { actor.byte(stat).to_i8() }
-
-priv fn Actor.word(actor: Actor, stat: u32) -> u16 { low_word(base_of(actor, stat.to_u64())) }
-
-priv fn Actor.signed_word(actor: Actor, stat: u32) -> i16 { actor.word(stat).to_i16() }
-
-priv fn low_word(number: u32) -> u16 { (number & 0xffff).to_u16() }
-
-/// The creature, with values also in fields that its version does not write, and whether its effects are short although they need to be long, as those
-/// of an exported character of BG1 or PST are.
-priv fn World.file_creature(mut world: World, id: ActorId, exported: bool) -> Option<(gemrb.formats.Creature, bool)> needs { std.Log, gemrb.res.Resources } {
     let .Some(first) = world.actor(id) else { return .None }
     let version = first.version
     let levels = signed_of(world.xp_level(first, false))
@@ -69,7 +30,7 @@ priv fn World.file_creature(mut world: World, id: ActorId, exported: bool) -> Op
     let .Some(actor) = world.actor(id) else { return .None }
     let (known_spells, spell_pages) = file_books(actor, bonuses)
     let is_long = !actor.core.locals.is_empty() || actor.effects.effects.any { one => one.effect.opcode == gemrb.formats.VARIABLE_OPCODE }
-    let is_short = (version == .Bg1 || version == .Pst) && (exported || !is_long)
+    let is_short = (version == .Bg1 || version == .Pst) && !is_long
     let effects = [file_effect(one, if is_short { .V1 } else { .V2 }) for one in actor.effects.saved(world.rules, world.game.time)]
     let count = effects.len()
     effects.append_move(file_variables(actor))
@@ -107,7 +68,7 @@ priv fn World.file_creature(mut world: World, id: ActorId, exported: bool) -> Op
         constitution: actor.byte(gemrb.ie.IE_CON), charisma: actor.byte(gemrb.ie.IE_CHR), morale: actor.byte(gemrb.ie.IE_MORALE),
         morale_break: actor.byte(gemrb.ie.IE_MORALEBREAK),
         hated_races: [actor.byte(if i == 0 { gemrb.ie.IE_HATEDRACE } else { gemrb.ie.IE_HATEDRACE2 + i - 1 }) for i in 0u32..8],
-        morale_recovery: actor.byte(gemrb.ie.IE_MORALERECOVERYTIME) / (if version == .Iwd2 { 60 } else { 1 }),
+        morale_recovery: (base_of(actor, gemrb.ie.IE_MORALERECOVERYTIME.to_u64()) / (if version == .Iwd2 { 60 } else { 1 }) & 0xff).to_u8(),
         kit_value: base_of(actor, gemrb.ie.IE_KIT.to_u64()), scripts: [actor.core.scripts[place] for place in CREATURE_SCRIPTS],
         allegiance: actor.byte(gemrb.ie.IE_EA), general: actor.byte(gemrb.ie.IE_GENERAL), race: actor.byte(gemrb.ie.IE_RACE),
         class: actor.byte(gemrb.ie.IE_CLASS), specific: actor.byte(gemrb.ie.IE_SPECIFIC), sex: actor.byte(gemrb.ie.IE_SEX),
@@ -138,8 +99,41 @@ priv fn World.file_creature(mut world: World, id: ActorId, exported: bool) -> Op
     }
     // the halves change places in the same way in both directions
     creature.kit_value = creature.kit()
-    .Some((creature, is_short && is_long))
+    .Some(creature)
 }
+
+/// WriteChrHeader, and the creature behind it. None without personal stats.
+pub fn World.save_character(mut world: World, id: ActorId, encoding: str) -> Option<gemrb.formats.Character> needs {
+    std.Log, gemrb.res.Resources, gemrb.strings.Iconv
+} fails { gemrb.strings.EncodingError } {
+    let .Some(creature) = world.save_actor(id) else { return .None }
+    let .Some(actor) = world.actor(id) else { return .None }
+    let .Some(personal) = actor.personal else { return .None }
+    let name = gemrb.strings.encode(world.shown_name(actor.short_name, actor.short_name_ref), encoding)?
+    let folder = gemrb.strings.encode(personal.sound_folder, encoding)?
+    .Some(gemrb.formats.Character {
+        name: gemrb.strings.VarName.from_field(name), quick: file_quick(personal, actor.version), creature,
+        sound_folder: gemrb.strings.VarName.from_field([std.text.ascii_lower(byte) for byte in folder]), sound_set: personal.sound_set,
+        extra_settings: personal.extra_settings.to_vec(), is_bg1: actor.version == .Bg1,
+    })
+}
+
+/// The name that an actor has of his own, or the text of the game.
+priv fn World.shown_name(world: World, own: str, text: u32) -> str {
+    if !own.is_empty() { return own.clone() }
+    let .Some(texts) = world.texts else { return "" }
+    gemrb.strings.trim(texts.get_cloned(text.to_u64()) ?? "")
+}
+
+priv fn Actor.byte(actor: Actor, stat: u32) -> u8 { (base_of(actor, stat.to_u64()) & 0xff).to_u8() }
+
+priv fn Actor.signed_byte(actor: Actor, stat: u32) -> i8 { actor.byte(stat).to_i8() }
+
+priv fn Actor.word(actor: Actor, stat: u32) -> u16 { low_word(base_of(actor, stat.to_u64())) }
+
+priv fn Actor.signed_word(actor: Actor, stat: u32) -> i16 { actor.word(stat).to_i16() }
+
+priv fn low_word(number: u32) -> u16 { (number & 0xffff).to_u16() }
 
 priv fn script_or_none(name: gemrb.strings.ResRef) -> gemrb.strings.ResRef { if name.is_empty() { gemrb.strings.ResRef.new("None") } else { name } }
 
@@ -179,7 +173,7 @@ fn file_effect(one: LiveEffect, version: gemrb.formats.EffectVersion) -> gemrb.f
     effect
 }
 
-priv fn upper_name(name: gemrb.strings.VarName) -> gemrb.strings.VarName {
+fn upper_name(name: gemrb.strings.VarName) -> gemrb.strings.VarName {
     gemrb.strings.VarName.from_field([std.text.ascii_upper(byte) for byte in name.to_bytes()])
 }
 
@@ -216,13 +210,18 @@ priv fn World.file_items(mut world: World, id: ActorId, count: u64) -> (Vec<gemr
         if row == 0 || row > count { continue }
         let slot = if world.rules.slots.get_view(row) is .Some(rules) { rules.slot } else { 0 }
         let .Some(entry) = world.carried(id, slot.to_u64()) else { continue }
-        let item = entry.item.clone()
-        if is_magic { item.flags = if item.flags & MAGIC_BIT != 0 { item.flags | UNDROPPABLE } else { item.flags & ~UNDROPPABLE } }
-        item.flags &= mask
         slots[row - 1] = items.len().to_u16()
-        items.push(item)
+        items.push(file_item(entry.item, is_magic, mask))
     }
     (items, slots)
+}
+
+/// `is_magic`: the game has a bit for magic things. `mask`: the flags that are saved.
+fn file_item(item: gemrb.formats.CarriedItem, is_magic: bool, mask: u32) -> gemrb.formats.CarriedItem {
+    let saved = item.clone()
+    if is_magic { saved.flags = if saved.flags & MAGIC_BIT != 0 { saved.flags | UNDROPPABLE } else { saved.flags & ~UNDROPPABLE } }
+    saved.flags &= mask
+    saved
 }
 
 /// The weapon sets of IWD2 have two slots each.
