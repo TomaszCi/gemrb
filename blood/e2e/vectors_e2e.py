@@ -5,10 +5,11 @@
 
 """Scenarios T59, T93, T114, T123, T175, T203, T331, T427, T548, T623 and T624 of openspec/specs: the committed vectors come from the C++ code.
 
-    vectors_e2e.py path/to/blood_vectors [--update]
+    vectors_e2e.py path/to/blood_vectors [--update | --once]
 
 --update writes the vectors to gemrb/tests/resources/foundations, and the files that C++ saves
-to gemrb/tests/resources/formats/expected, instead of comparing them.
+to gemrb/tests/resources/formats/expected, instead of comparing them. --once leaves out the second run under load (T624), for the work on a stage:
+the gate runs without it.
 """
 
 import os
@@ -62,6 +63,9 @@ class VectorsTest(unittest.TestCase):
 	@classmethod
 	def setUpClass(cls):
 		cls.fresh, cls.saved = cls.run_program()
+		if "--once" in sys.argv:
+			cls.again, cls.saved_again = cls.fresh, cls.saved
+			return
 		load = [subprocess.Popen([sys.executable, "-c", "while True: pass"]) for _ in range(4)]
 		try:
 			cls.again, cls.saved_again = cls.run_program()
