@@ -385,7 +385,7 @@ Loading (`GAMImporter.cpp:70` to 345, 365 to 560):
 - Order: clear (`areas`, `actors`, `shops`, `paths`, `sounds`, `events`, `next_projectile`, `saved_files`), the fields of the game, members with `load_character`, their places and statistics, the others, variables, `var.var` for GLOBAL (only if the game begins) and KAPUTZ, `CHAPTER` if it is missing, the journal, maps, files, custom strings. Keep the order of the random numbers: look at the trace of the generator.
 - `ResolveItemExpiry` (`Game.cpp:295` to 305) after the members, with the hour of the game.
 - A member who has only the name of a creature file is loaded with `Creatures`. One whose creature cannot be read is left out (D1194).
-- `beasts` is filled up to 260 for games with the bestiary. Real time of PST: open point 4.
+- `beasts` is filled up to 260 for games with the bestiary. The real time is taken for all games, also PST (D1212).
 - The current area comes from `STARTARE`, and then, except in PST, from the member whose slot is the one of `viewed_by` (179). IWD2 takes no others, so those of the file go (`Game.cpp`, AddNPC).
 - All places for the way back are loaded (D1209), and the variable of PST loses the space in its name (D1210).
 - While the members are loaded, `GetGame()` is still the old game: its hour counts for the things, and its mode Heart of Fury. So the new time and `hard_mode` come after the members, or the creatures of a game in this mode are changed again (`Actor.cpp:10641`). `ResolveItemExpiry` comes then.
@@ -397,11 +397,12 @@ Saving (568 to 1261):
 
 - `PartyMember` from the actor: selected, slot minus 1, `SavedFields.creature_name`, orientation, area name in upper case, place, `view_position` (place minus half of `control.viewport`), modal state, happiness, interactions, quick slots by `file_quick`, name, statistics, favourites and sound set in upper case.
 - The own name only if the actor has no number of a text, else zeros. IWD and IWD2 write the text of the number (`World.texts`). Look at 950 to 1000.
-- NPCs of IWD2 are counted and not written: open point 7. `add_npc` refuses them, but `leave_party` puts somebody into the list as C++ does (`Game.cpp:338`), so it is not empty.
+- NPCs of IWD2 (D1213): `save_game` gives no others, so their number is 0 and the places behind the party are right. `add_npc` refuses them, but `leave_party` puts somebody into the list as C++ does (`Game.cpp:338`), so it is not empty.
+- Who left in IWD2 is kept by the game (IF_FROMGAME), so `save_area` leaves him out as C++ does, and he would be in neither file. For RULES_3ED `save_area` therefore takes everybody with `party_slot == 0`, in place of `unkept_actors`, which has other callers and stays. `file_area_actor` writes `core.name` for a kept one: his `original_name` is empty, and IWD2 takes the name of the area when it loads him.
 - IWD2: a quick spell that is an innate ability or a song has an empty name among the spells (908), unlike in an exported character. `file_quick` keeps it there.
 - The mode Heart of Fury is written as 1 (D1208).
 - `plane_locations` only for BG2 and ToB, but their number for all games, also PST, open point 5: as in C++ (669, 834). Their place is 0 then, and no bytes follow. `game_parts` of `formats/saved_game.blood` writes the places of all games now: to correct there. C++ also gives IWD a number of saved places (660): compare what it writes there with `has_places` in `formats/saved_game.blood:385`. The familiars of BG1 have no place.
-- PST: maze, 260 beasts, KAPUTZ. Both fields for the other area are the current one (open point 4). In the header, in `saved_game.blood`: the real time, place and number of the places on the other plane, and `c.gap(52)` in place of `c.gap(64)`. Only when writing: the reader passes over all 64 bytes as C++ does, or T194 and T195 fail. That changes if open point 4 is decided.
+- PST: maze, 260 beasts, KAPUTZ. Both fields for the other area are the current one, as in C++. In the header, in `saved_game.blood`: the real time, place and number of the places on the other plane, and `c.gap(52)` in place of `c.gap(64)`. The reader takes only the real time (D1212) and passes over the 60 bytes behind it as C++ does. So T194 and T195 leave out `real_time` of PST: the list of the fixture does not name this field, and the file that C++ saved has 0 in it.
 
 `Shop.saved`: the items with the condition of an item as its text number, and `purchased` in the place of `expired` (`STOImporter.cpp:321`). The loader does not read it back. The bytes that C++ never sets for a thing of PST are 0 (D1211).
 
@@ -410,7 +411,7 @@ Saving (568 to 1261):
 | Part | The saved file has | Lines |
 |---|---|---|
 | header | the time without its rest below a second of 32 bits times 15, so a large time of a fixture is another one. The two fields of the party inventory are 0. New places for all parts. Names of areas in upper case. 52 bytes behind the places are 0 without EE | 84, 103, 765 to 854 |
-| header of PST | only the first formation, and 10 times 0. Both other areas are the current one, which comes from `STARTARE`. The real time is 0 after loading | 91, 125, 779, 823 to 835 |
+| header of PST | only the first formation, and 10 times 0. Both other areas are the current one, which comes from `STARTARE`. The real time is 0 after loading (D1212) | 91, 125, 779, 823 to 835 |
 | header of IWD2 | 0 for the mode Heart of Fury (D1208), and no others | 656, 816 |
 | member | selected only 0 or 1, the slot minus 1 and 0xffff for the others, a new place and size of the creature, which is always inside. Area, favourites, sound set and folder in upper case. The view is his place minus half of the screen | 858 to 878, 997 to 1014 |
 | name | zeros for everybody whose creature has a number for the name. IWD and IWD2 write the text of that number | 977 to 986 |
@@ -419,7 +420,7 @@ Saving (568 to 1261):
 | order | variables in the order of the file, new ones behind them. Members in the order of the file and not of their slots | 746, 1026 |
 | maze, journal, beasts, familiars, places | as they were | 677 to 725 |
 
-**Defects:** D1194 and D1208 to D1211. Open points 4, 5 and 7.
+**Defects:** D1194 and D1208 to D1213. Open point 5.
 
 **Files for the coders**
 
@@ -434,7 +435,7 @@ Saving (568 to 1261):
 | `saved games of <game>`, `<game>.gam` | 8716 | the same, saved at once, with the size of the screen. `0 - bg1` has no file but a hash for each 4096 bytes | T851 |
 | `saved games that changed in <game>`, `changed_<game>.gam`, for bg1, bg2, iwd, iwd2 and pst | 8718 | other values in each field of the game and of everybody in it | T851 |
 | `a saved game of the demo that changed`, `party.gam`, `demo.wmp`, `two.wmp` | 8719 | members, journal, variables, gold, reputation, time, the maps in one and in two files | T851 |
-| `a saved game that somebody left in <game>`, for bg2, iwd2 and pst | 8717 | the others before and after, those of the file, and whether C++ can load it (open point 7) | T851 |
+| `a saved game that somebody left in <game>`, for bg2, iwd2 and pst | 8717 | the others before and after, those of the file, and whether C++ can load it (D1213 for iwd2) | T851 |
 | `saved stores <version> in <game>`, `<version>.sto`, `used_<version>.sto` | 8719 | each version, before and after buying, selling and stealing | T852 |
 | `a saved bag`, `bag.sto` | 8719 | a bag with two more things and without one | T852 |
 | `a saved game with a member without a creature (D1194)`, and those of D1208 to D1210 | none | how C++ ends, or what it reads and writes | T848, T851 |
@@ -479,8 +480,9 @@ pub fn World.save_all(mut world: World, encoding: str) -> SavedWorld needs { std
 
 - `drop_areas` runs in `update_game` after the banter timer and before `search_paths` (`Game.cpp:1636` to 1649), only with more than one area. It takes the ids first and goes through them in the order of `areas` (D1190).
 - `drop_area` (750 to 829), in this order: the current area sets `other_area` and stays; the master area is kept once while `other_area` is empty; `can_drop`; `exit_spawns` (D1191). Spawns may bring somebody whom the area has to keep, so ask `can_drop` once more behind it, and do not run them twice: `use_spawn_entry` has its interval, and the area goes then in a later tick; the familiar (D1192, without one that runs EscapeArea, action 108); for PST the actions of the area once more; purge (`Map.cpp:2003`: bodies whose time has come, unless MC_KEEP_CORPSE or kept, and no things, as `items` is false); who is selected and not in the party is not selected any more; `keep_area`; the waiting paths of the area; `remove_area`.
-- `can_drop` (2586 to 2618): a member or kept NPC, IF_USEEXIT, an action with AF_CHASE whose target is in the party, the actor of the cutscene, MC_LIMBO_CREATURE.
+- `can_drop` (2586 to 2618): a member or somebody whose IE_EA is at most EA_FAMILIAR (`Actor.cpp:11396`; not each kept NPC: who left the party is neutral, so his area can go), IF_USEEXIT, an action with AF_CHASE whose target is in the party, the actor of the cutscene, MC_LIMBO_CREATURE.
 - A body leaves the area with `remove_actor`. A kept one only loses its area.
+- In IWD2 the file of the area has those who left the party (D1213). So when such an area goes, they go with it by `remove_actor`, also from `game.npcs`, or `place_persistents` brings them back a second time. Slice 3 tests only an area that stays loaded and both files from their bytes. To test here, for IWD2: somebody left, his area goes and comes back, and he is there once. The same after `save_all` and loading the archive, with his area loaded and with his area gone before.
 - `keep_area`: AF_NOSAVE takes the member away. Else `save_area`, `write_area`, `SavedMember.pack`.
 - `save_all`: all loaded areas by `keep_area` from the last one on, which stay loaded, then all stores, maps and the game. C++ throws the stores away when it saves (`GameData.cpp:402`), so the next visit reads them again with its draws of random numbers: do the same.
 - `SavedWorld.archive`: `default.tot` and `default.toh` are written only if there is a custom string (look at `TlkOverride.cpp`, when it makes them).

@@ -17,8 +17,8 @@ The formats of saved games can be read and written since WS-06, and the world li
 ## Known differences from C++
 
 The C++ engine keeps these defects. Blood has the correct result. Each number gets its row in `blood/AGENTS.md` together with its section or test, not before (T625 refuses a row without one).
-Only D1203 to D1208 and D1211 change the bytes that are written for the same state of the game. The user decided D1203 to D1207 himself, and the other two follow his rule: what is lost and has a clear correction is corrected. What else would is an open point in `migration/blood/ws-14-savegame.md`.
-**All but D1194 and D1203 to D1211 were only read.** No run has shown them yet. "Run" says whether C++ can show its result: the test coder runs it before believing the row.
+Only D1203 to D1208, D1211 and D1213 change the bytes that are written for the same state of the game. The user decided D1203 to D1207 and the saved game of D1213 himself. D1208, D1211 and the area of D1213 follow his rule: what is lost and has a clear correction is corrected. What else would is an open point in `migration/blood/ws-14-savegame.md`.
+**All but D1194 and D1203 to D1213 were only read.** No run has shown them yet. "Run" says whether C++ can show its result: the test coder runs it before believing the row.
 
 Stage 1:
 
@@ -39,6 +39,8 @@ Stage 1:
 | D1209 | a saved game with more places for the way back than members plus one ends C++ (`GAMImporter.cpp:292`, 301, `Game.cpp:1142` to 1180) | all places are loaded | yes, seen in slice 3 |
 | D1210 | the variable `DICTIONARY_GITHZERAI_HJACKNIR` of PST has a space in its name after loading, so no script finds it (`GAMImporter.cpp:213` to 219, 751) | the space is taken out again | yes, seen in slice 3 |
 | D1211 | a thing that was sold to a store of PST is saved with 56 random bytes (`Store.h:87`, `STOImporter.cpp:330`) | they are 0 | yes, seen in slice 3 |
+| D1212 | the real time of PST is written but not read, so timers of scripts that use it end much too late, or never (`GAMImporter.cpp:119`, 833, `Triggers.cpp:785` to 805) | it is read back | yes, seen in slice 3 |
+| D1213 | somebody who left the party in IWD2 is counted in the saved game but not written, and C++ ends when it loads it (`GAMImporter.cpp:613` to 618, 1054). His area does not have him either (`Game.cpp:368`, `Map.cpp:178`) | 0 others and the right places, and he is saved with his area | the game yes, seen in slice 3. The area was only read |
 
 Stage 2, to be confirmed by its planner:
 
@@ -75,4 +77,5 @@ Mode auto, so the recommended option was taken each time.
 | Encoding of names | the world keeps the raw bytes; loading and saving a game need `Iconv` | the second. Neither runs in the tick. An area has no such names except the notes of PST, which keep their raw bytes |
 | Variables beside unprocessed effects, open point 8 | the wrong count of C++; the right count | the right count, decided by the user on 2027-01-01 (D1203), as nobody can read what C++ writes. All other open points stayed as in C++ at first: the prompt of the user says that a correction which changes the written bytes is not made but listed. So does the number of places in open point 5 |
 | Open points 9 and 10, and what slice 2 finds | as in C++ until asked; the recommendation | the recommendation, decided by the user on 2027-01-01 without further questions. What C++ loses and what has a clear correction gets a number (D1204 to D1207). What is unsure stays as in C++, as an open point |
+| Open points 4 and 7 | as in C++; the recommended options | the recommended options, chosen by the user on 2027-01-01: the real time of PST is read back (D1212), and a saved game of IWD2 that somebody left has 0 others and the right places (D1213). That he is also saved with his area was added by the test coder, as he would be lost otherwise |
 | D1190 and D1191 | port as they are, as they change when things happen; correct them | correct them. They change the course of the game, as other corrected defects do, and not how a state is written |

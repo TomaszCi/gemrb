@@ -79,7 +79,8 @@
 - **GIVEN** the saved games of T848, each loaded, and the one of the demo with a changed party, journal, variables and time
 - **WHEN** a Blood test saves them
 - **THEN** the GAM and WMP files have the bytes of C++ for the same clock and the same screen
-- **AND** the mode Heart of Fury of IWD2 (D1208) and the variable of PST with a space in its name (D1210) come back after loading
+- **AND** the mode Heart of Fury of IWD2 (D1208), the variable of PST with a space in its name (D1210) and the real time of PST (D1212) come back after loading
+- **AND** a game of IWD2 that somebody left has no others and can be loaded, and he is once in his saved area, with his name, and not in the game (D1213)
 
 #### Scenario: T852 Stores and bags
 - **GIVEN** stores of each version in which things were bought, sold and stolen, and a bag
@@ -94,6 +95,7 @@ The world SHALL keep its changed areas and stores as members of an archive in me
 - **WHEN** the next ticks run and the party comes back
 - **THEN** only the current area is loaded in between, and the area that comes back has the open door and the things
 - **AND** a file in the saved members is taken before the one of the game
+- **AND** in IWD2 somebody who left the party there is in the area that comes back, once (D1213)
 
 #### Scenario: T854 Areas that stay
 - **GIVEN** areas with a member, with somebody who takes an exit, with an enemy who follows a member, with the actor of a cutscene, and with a creature in limbo
