@@ -20,7 +20,9 @@ Add: load → save → load round trip for the demo game, run locally (no instal
 ## Inherited obligations
 
 Earlier workstreams left these to this one. The planner of this workstream reads the sources again, as the lists
-grow until WS-11 is merged, and gives each item a requirement or a reason why it is dropped:
+grow until WS-11 is merged, and gives each item a requirement or a reason why it is dropped.
+
+Stage 1 has done all of them but three, which are for stage 2: `CheckForReplacementActor` with `npclevel.2da` (the two comments `shortcut:` that are left), `Test_SaveGame`, and the last check with `git grep`. The table in [design.md](../../openspec/changes/ws-14-savegame/design.md) has each one.
 
 - `git grep -n 'shortcut:.*WS-14' -- blood` lists the places in the code that wait for this workstream. At the end
   of the workstream it gives nothing.
@@ -64,3 +66,16 @@ So Blood does the same as C++ in each of them that is not settled. Points 2, 4 t
 14. **The two switches of AR6051 in IWD2** lose at each loading that their trap was found (`AREImporter.cpp:912` to 916; read, not run). The party has to find it again. The comment in C++ says that the data have the trap as found from the start, so the file cannot tell both apart. **Recommended:** keep.
 15. **What the file has no place for.** The time of the next spawn (`Map.h:179`) and the level of the owner of a trap (`AREImporter.cpp:2436` to 2476) are not saved (read, not run). After loading, a place for spawns can work again at once, and a trap has the level that its owner has now. **Recommended:** keep, as the format has no field.
 16. **Somebody who chases a member** who has left the area does not keep it, although C++ has a rule for that (`Map.cpp:2600` to 2606; seen in the run, line `chaser` of `areas that go`). The rule looks for the target only among the actors of the same area, where a member keeps it anyway. So the area goes at once, and the enemy is saved with it and does not come after the party. **Recommended:** keep, without the rule. Nothing is lost, and an area without a member does not run its actors, so the enemy would hold it without ever coming.
+
+Found by the review of stage 1 (`.e2e-first/ws-14-savegame/review-stage1-1.md`, with the same numbers in brackets) and not corrected, as the user decided on 2027-01-02 that only high findings are. All by reading, none was seen in a run. Task 2.1.14 has them. Medium:
+
+17. **Things that last some days** (5) take the hour of the old running game while a game is loaded, so they can break at once or much too late. C++ does the same (`Interface.cpp:3249`). **Recommended:** correct, with the hour of the loaded game.
+18. **A kept NPC of IWD2 who is deleted** (6) stays in the list of the NPCs without an area. C++ counts him too. **Recommended:** take him off the list.
+19. **Others of IWD2 and Heart of Fury** (8): members without a creature of their own, and in the other games all others, are made with the mode of the running game and not of the loaded one. C++ has the same order. **Recommended:** keep.
+20. **Spawns for leaving** (19, D1191): if one of them has kept the area, and the party comes back and leaves again, they do not come again. In C++ they do. **Recommended:** correct, by setting `used[1]` back when the area becomes the current one.
+21. **A creature in an area that cannot be read** (21) makes the whole area unreadable, while in a saved game it costs only itself. C++ reads on. **Recommended:** correct, leave out the creature with a line in the log.
+22. **Rules without a test** (7, 9 to 12, 22): others of IWD2 from another program, a missing member in the middle of the party with its slots, selection and viewed one, names from the texts of the game, more than one local variable, a script "None", `familiar.2da`, `startare.2da` with 9 rows, saved games of IWD with places, the magic bit of things in containers, and saving twice without loading. Some of them got a test in slice 4. Also the sounds of an area that goes, a saved game without a WMP, other files in a SAV, a TOT without a TOH, and the order of known spells. **Recommended:** the task checks which are left and adds them.
+
+Low, all to be kept unless somebody sees them in a game:
+
+23. Modal states above 5 become 0, where C++ keeps the number (13). Who left in IWD2 has the home 0,0 (14). A member without a creature of his own is made with the slot 0, where C++ passes his place in the party (15). `consolidate_party` ends early if two members have the same slot (16). The area of an encounter is saved with the map if the game is saved during it, which the rules of stage 2 for saving have to forbid (17). Who left the party in IWD2 and is replaced by somebody of the same name gets the upgrade of Heart of Fury (23).

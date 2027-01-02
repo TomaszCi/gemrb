@@ -490,8 +490,11 @@ pub fn World.save_all(mut world: World, encoding: str) -> SavedWorld needs { std
 - `SavedWorld.archive`: `default.tot` and then `default.toh` are always there, also without a custom string, as C++ makes both when it loads a game (`TlkOverride.cpp:23`, 287 to 330). `read_saved_world` takes them out of the files into `strings`, and both can be missing.
 - `World.load_empty_game` in `game_loader.blood` came with slice 3: `load_game` without the characters and so without Iconv, which the testkit cannot provide for its `new_game`.
 - `load_area` and `load_shop` ask `saved_files` first. A member that cannot be read: an error in the log and `AreaError`, **not** the file of the game, or the player would lose his changes without a word.
+- `read_saved_world`, changed after the review (findings 18 and 20): an area that cannot be unpacked, or has another size than the archive says, goes into `files` as it is, with an error in the log, as C++ unpacks an area only for the visit (`SAVImporter.cpp:46` to 49, `SaveGameAREExtractor.cpp:95` to 130). So the visit is the error of D1195, and `save_all` writes the same bytes again. A store, the custom strings and an archive that is cut still refuse the saved game.
+- The area that `enter_game` will enter has to be unpacked and parsed there, if it is in the SAV, or the saved game is refused (D1193). It is the area of the member with the lowest `party_order` of those with `selected`, or of all if nobody is selected. Members with a `creature_problem` do not count, as `load_game` leaves them out (D1194).
+- Who is not in the party and selected when his area goes loses the flag `motion.selected` too, not only his place on the list (D1214).
 
-**Defects:** D1190 to D1193 and D1195. Open point 3.
+**Defects:** D1190 to D1193, D1195 and D1214. Open point 3.
 
 **Files for the coders**
 
@@ -514,7 +517,7 @@ pub fn World.save_all(mut world: World, encoding: str) -> SavedWorld needs { std
 | `names with a letter that is not in the encoding` | none | name and folder in the GAM of IWD, and the header of the CHR, for a right and a wrong name and folder | T851 |
 | known: `three areas of which two can go (D1190)`, `spawns for leaving in an area that stays (D1191)`, `a familiar without a party when an area goes (D1192)` | 8723 | what C++ does | T855 |
 
-T850 needs no vectors. T857 uses the files of the sections above and the SAV of `0 - bg1`. T858 has no vectors: it compares Blood with itself.
+T850 needs no vectors, and D1214 has none. T857 uses the files of the sections above and the SAV of `0 - bg1`. T858 has no vectors: it compares Blood with itself.
 
 #### What waited
 

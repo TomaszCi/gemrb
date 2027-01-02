@@ -54,7 +54,7 @@
 - **AND** an area with the creature of D1203 can be read back
 
 ### Requirement: R362 Loading a saved game
-`gemrb.world` SHALL replace its game by a saved one, with the party, the others, variables, journal, maps, changed files and custom strings, and SHALL leave the running game as it is if the saved one cannot be read.
+`gemrb.world` SHALL replace its game by a saved one, with the party, the others, variables, journal, maps, changed files and custom strings, and SHALL leave the running game as it is if the saved one cannot be read. An area that cannot be unpacked SHALL only stop loading if it is the one that the game enters.
 
 #### Scenario: T848 Saved games of all games
 - **GIVEN** the GAM files of the fixtures for the demo, BG1, BG2, ToB, IWD, IWD2 and PST
@@ -68,9 +68,11 @@
 - **THEN** the slots have no holes, the area of the first selected member is the current one, and time passes
 
 #### Scenario: T850 Damaged saved games
-- **GIVEN** a running game, and saved games with a cut GAM, WMP, SAV or TOH file, and one with a member whose creature is damaged
+- **GIVEN** a running game, and saved games with a cut GAM, WMP, SAV or TOH file, with a damaged store, with a damaged area in which the first selected member is, with another damaged area, and with a member whose creature is damaged
 - **WHEN** a Blood test loads each
-- **THEN** the first four fail and the running game is unchanged, and the last loads without that member, with a line in the log (D1193, D1194)
+- **THEN** all but the last two fail and the running game is unchanged (D1193)
+- **AND** the one with another damaged area loads with a line in the log if that area cannot be unpacked, the visit of the area is an error after which the party is where it was, and the next saved game has the area with its bytes unchanged (D1195)
+- **AND** the last loads without that member, with a line in the log (D1194)
 
 ### Requirement: R363 Saving the game
 `gemrb.world` SHALL collect the game, its stores and its world maps into the values of GAM, STO and WMP files that are equal to those of C++ byte for byte, except for the known differences.
@@ -107,6 +109,7 @@ The world SHALL keep its changed areas and stores as members of an archive in me
 - **GIVEN** three areas, a file of spawns for leaving, a familiar beside its master's old place, and selected summoned creatures
 - **WHEN** the party moves on
 - **THEN** each area goes in the first tick that allows it, the spawns for leaving run once, and nobody who has gone is selected (D1190, D1191)
+- **AND** a companion who was selected when his area went is saved as not selected, and can be selected when the area is back (D1214)
 - **AND** without a party the familiar stays in its place (D1192)
 
 #### Scenario: T856 Areas that are not saved

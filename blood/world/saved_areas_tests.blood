@@ -316,6 +316,29 @@ test "T855 a familiar without a party when an area goes (D1192)" {
     }
 }
 
+/// `Game.cpp:812` only takes him off the list, and for `SelectActor` he is selected then (606, 612). Read, not run.
+test "T855 a companion who is selected when his area goes (D1214)" {
+    provide { std.sys.Host, std.Log.Null, gemrb.strings.Iconv } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        provide { gemrb.res.Live(equipment_files("bg2", t.path())?), Creatures.Files, Noted, Answers } {
+            let (world, _, other) = two_areas("ar0100", "ar0110", KNOWN_SEED)?
+            let who = put_creature(mut world, other, .Rabbit, at(400, 400))?
+            put_stats(mut world, who, [(gemrb.ie.IE_EA, gemrb.ie.EA_CONTROLLED), (gemrb.ie.IE_MC_FLAGS, 0)])
+            assert world.add_npc(who) == .Some(0)
+            assert world.select_actor(who, true, SELECT_QUIET) && world.game.selected == [who]
+            assert world.save_all(ENCODING).game.others[0].selected == 1
+
+            assert world.drop_area(other)
+            assert world.game.selected.is_empty() && world.game.npcs == [who]
+            assert world.save_all(ENCODING).game.others[0].selected == 0
+            let back = world.load_area(resource("ar0110"))?
+            assert world.actor(who).get()?.core.area == .Some(back)
+            assert world.select_actor(who, true, SELECT_QUIET) && world.game.selected == [who]
+        }
+    }
+}
+
 test "T856 areas that are not saved" {
     provide { std.sys.Host, std.Log.Null } {
         let t = std.r#test.TempDir.with_prefix("gemrb")?
@@ -627,6 +650,125 @@ priv fn archive_with(files: SaveFolder, name: str, change: |mut gemrb.res.SavedM
     SaveFolder { gam: files.gam.clone(), wmps: files.wmps.clone(), sav: .Some(archive.into_vec()) }
 }
 
+/// The first two cannot be unpacked. The third one can, but not be read.
+const DAMAGES: [str; 3] = ["no zlib", "other size", "other content"]
+
+priv fn damage_member(mut member: gemrb.res.SavedMember, damage: str) {
+    match damage {
+        "no zlib" => member.packed = std.bytes.of_str("no zlib"),
+        "other size" => member.size += 1,
+        _ => member = gemrb.res.SavedMember.pack(member.name, b"something else"),
+    }
+}
+
+priv fn is_loaded(mut world: World, files: SaveFolder) -> bool needs { Creatures, GuiRules, Effects, std.Log, gemrb.res.Resources, gemrb.strings.Iconv } {
+    try {
+        load_folder(mut world, files)?
+        true
+    } catch { BadSave { .. } => false }
+}
+
+/// C++ unpacks an area only for the visit (`SAVImporter.cpp:46`), so the player loses that area and not his saved game. Read, not run.
+test "T850 a saved game with an area that cannot be unpacked (D1195)" {
+    provide { std.sys.Host, CountingLog, gemrb.strings.Iconv } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        write_vector_store(t.path(), "v1")?
+        provide { gemrb.res.Live(equipment_files("demo", t.path())?), Creatures.Files, Noted, Answers } {
+            let world = game_to_save()?
+            let whole = folder_of(world, world.save_all(ENCODING))
+            let good = saved_world(KNOWN_SEED + 1)
+            let _ = Written.errors()
+            assert is_loaded(mut good, whole)
+            let usual = Written.errors()
+            for damage in DAMAGES {
+                let files = archive_with(whole, "ar0110.are") { mut member => damage_member(mut member, damage) }?
+                let again = saved_world(KNOWN_SEED + 1)
+                let _ = Written.errors()
+                if !is_loaded(mut again, files) { std.test.fail_msg("$damage: the saved game is refused") }
+                let has_error = Written.errors() > usual
+                assert has_error || damage == "other content"
+                again.enter_game()?
+                let here = again.game.current.get()?
+                assert again.area(here).get()?.name == resource("ar0100") && again.game.party.len() == 2
+
+                // the visit is the error, and the party stays
+                let _ = Written.errors()
+                let has_moved = try {
+                    again.move_party(resource("ar0110"), at(400, 400), .None)?
+                    true
+                } catch { AreaError { .. } => false }
+                assert !has_moved && Written.errors() > 0
+                assert again.areas.len() == 1 && again.game.current == .Some(here)
+                for id in again.game.party { assert again.actor(id).get()?.core.area == .Some(here) }
+
+                // the damaged file is saved again as it is
+                let second = folder_of(again, again.save_all(ENCODING))
+                let (before, after) = (members_of(files)?, members_of(second)?)
+                assert [member.name.clone() for member in after] == [member.name.clone() for member in before]
+                assert after[1].name == "ar0110.are" && after[1].size == before[1].size && after[1].packed == before[1].packed
+                assert is_loaded(mut again, second)
+            }
+        }
+    }
+}
+
+/// The area that `enter_game` enters is the one that has to be good: the saved game is refused if it is damaged, and loaded if the other one is.
+priv fn assert_entered(title: str, whole: SaveFolder, entered: str) needs { Creatures, GuiRules, Effects, std.Log, gemrb.res.Resources, gemrb.strings.Iconv, std.test.Asserts } fails {
+    AreaError, NotFound, gemrb.res.BadArchive
+} {
+    let other = if entered == "ar0100" { "ar0110" } else { "ar0100" }
+    // without a changed file it is the area of the game
+    let without = gemrb.res.SaveArchive.new()
+    for member in members_of(whole)? { if member.name != "$entered.are" { without.add_member(member) } }
+    let good: Vec<(str, SaveFolder)> = [("whole", archive_with(whole, "") { _ => () }?)]
+    good.push(("without $entered", SaveFolder { gam: whole.gam.clone(), wmps: whole.wmps.clone(), sav: .Some(without.into_vec()) }))
+    for damage in DAMAGES {
+        good.push(("$other $damage", archive_with(whole, "$other.are") { mut member => damage_member(mut member, damage) }?))
+        let world = saved_world(KNOWN_SEED + 1)
+        if is_loaded(mut world, archive_with(whole, "$entered.are") { mut member => damage_member(mut member, damage) }?) { std.test.fail_msg("$title, $entered $damage: it is loaded") }
+    }
+    for (damage, files) in good {
+        let world = saved_world(KNOWN_SEED + 1)
+        if !is_loaded(mut world, files) { std.test.fail_msg("$title, $damage: it is refused") }
+        world.enter_game()?
+        assert world.area(world.game.current.get()?).get()?.name == resource(entered)
+    }
+}
+
+test "T850 the area that a saved game enters (D1193)" {
+    provide { std.sys.Host, std.Log.Null, gemrb.strings.Iconv } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        write_vector_store(t.path(), "v1")?
+        provide { gemrb.res.Live(equipment_files("demo", t.path())?), Creatures.Files, Noted, Answers } {
+            let world = game_to_save()?
+            let saved = world.save_all(ENCODING)
+            // for the member in ar0100 and the one in ar0110, who comes second in the file: selected, and the place in the party
+            let layouts: Vec<(str, (u16, u16), (u16, u16), str)> = [
+                ("the second is selected", (0, 0), (1, 1), "ar0110"),
+                ("nobody is selected", (0, 0), (0, 1), "ar0100"),
+                ("both are selected and the second is in front", (1, 1), (1, 0), "ar0110"),
+                ("nobody is selected and the first places are empty", (0, 5), (0, 3), "ar0110"),
+            ]
+            for (title, first, second, entered) in layouts {
+                for (i, area, (selected, order)) in [(0u64, "AR0100", first), (1, "AR0110", second)] {
+                    saved.game.party[i].area = resource(area)
+                    saved.game.party[i].selected = selected
+                    saved.game.party[i].party_order = order
+                }
+                assert_entered(title, folder_of(world, saved), entered)?
+            }
+            // the first one is selected, but left out as his creature is damaged (D1194)
+            saved.game.party[0].selected = 1
+            saved.game.party[0].party_order = 0
+            let files = folder_of(world, saved)
+            put_word(mut files.gam, word_at(files.gam, word_at(files.gam, PARTY_AT).to_u64() + 4).to_u64(), 0x58585858)
+            assert_entered("the selected one is left out", files, "ar0110")?
+        }
+    }
+}
+
 test "T850 damaged saved games (D1193)" {
     provide { std.sys.Host, std.Log.Null, gemrb.strings.Iconv } {
         let t = std.r#test.TempDir.with_prefix("gemrb")?
@@ -651,12 +793,20 @@ test "T850 damaged saved games (D1193)" {
                     cases.push(("$title cut to $keep", files))
                 }
             }
-            // the last member is cut
             let sav = whole.sav.clone().get()?
-            cases.push(("SAV without its end", SaveFolder { gam: whole.gam.clone(), wmps: whole.wmps.clone(), sav: .Some(sav.slice(0, sav.len() - 1)) }))
-            for name in ["ar0110.are", "shop.sto", "default.toh"] {
-                cases.push(("$name no zlib", archive_with(whole, name) { mut member => member.packed = std.bytes.of_str("no zlib") }?))
-                cases.push(("$name other size", archive_with(whole, name) { mut member => member.size += 1 }?))
+            // the last member is cut, and an area that the party is not in
+            let begin = gemrb.res.SaveArchive.new()
+            begin.add_member(members_of(whole)?[0])
+            for (title, end) in [("its end", sav.len() - 1), ("most of ar0110.are", begin.into_vec().len() + 40)] {
+                cases.push(("SAV without $title", SaveFolder { gam: whole.gam.clone(), wmps: whole.wmps.clone(), sav: .Some(sav.slice(0, end)) }))
+            }
+            // the party is in ar0100
+            for name in ["ar0100.are", "shop.sto", "default.toh"] {
+                for damage in DAMAGES {
+                    // what a store has is only read when it is used (D1195)
+                    if name == "shop.sto" && damage == "other content" { continue }
+                    cases.push(("$name $damage", archive_with(whole, name) { mut member => damage_member(mut member, damage) }?))
+                }
             }
             cases.push(("TOH cut", archive_with(whole, "default.toh") { mut member => member = gemrb.res.SavedMember.pack(member.name, b"TLK 123456") }?))
             for (title, files) in cases {
