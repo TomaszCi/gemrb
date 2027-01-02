@@ -684,16 +684,6 @@ static void ModalRounds(Section& s, const std::string& game)
 	add("a%target=t a%attacked=0 t.STATE_ID=0x800", "rounds:a:2");
 	add("a%attacked=35990", "rounds:a:2");
 	std::vector<FightGroup> groups { { game, "-", "a+600,900,p m+700,1000,p t+620,900 a.VISUALRANGE=28 a%selected=0 a%comment=100", cases } };
-	if (game == "bg2") {
-		// only the enhanced editions have the effect
-		const std::string both = "a!ModalStateCheck,0,0,0,0,0,0,-,spwi101 a!State:Slowed,0,0,0,0,0,0,-,spwi101 a!State:Hasted,0,0,0,0,0,0,-,spwi102 ";
-		groups.push_back({ "bg2ee", "-", "a+600,900,p a%comment=100", {
-										      "a%state=3,SNEAK " + both + "| modal:a:3:1 modal:a:4:1 modal:a:0:1",
-										      "a%state=0,- " + both + "| modal:a:0:1",
-										      "a%state=3,SNEAK " + both + "| walks:a:700:1000:20",
-										      "a%state=3,SNEAK | walks:a:700:1000:20",
-									      } });
-	}
 	Fights(s, groups, false, "state");
 }
 
@@ -1095,8 +1085,6 @@ static void HappinessOfMembers(Section& s, const std::string& game)
 	// who goes is no member any more
 	cases.push_back(fmt::format(":Reputation=10 | {0} sets:b:{1}:{2} sets:b:{1}:{3}", leaves, IE_ALIGNMENT, 0x33, 0x11));
 	std::vector<FightGroup> groups { { game, "happy", start, cases } };
-	// only the Enhanced Editions have the effect
-	if (game == "bg2") groups.push_back({ "bg2ee", "happy", start, { ":Reputation=10 | " + leaves, "b!IgnoreReputationBreakingPoint,0,0 :Reputation=10 | " + leaves } });
 	Fights(s, groups, false, "state");
 }
 
@@ -1230,7 +1218,7 @@ static void StateVectors(VectorFile& file)
 		{ "magic devices", { "iwd2" }, MagicDevices },
 		{ "turning undead", { "bg1", "bg2", "iwd2" }, TurningUndead },
 		{ "panics", { "bg2", "how", "iwd2" }, Panics },
-		{ "forced actions", { "bg2", "bg2ee" }, ForcedActions },
+		{ "forced actions", { "bg2" }, ForcedActions },
 		{ "idle actors", { "bg2", "how", "iwd2", "pst" }, IdleActors },
 		{ "learned spells", { "bg2", "how", "iwd2" }, LearnedSpells },
 		{ "class abilities that are told", { "bg2", "iwd2" }, ToldAbilities },

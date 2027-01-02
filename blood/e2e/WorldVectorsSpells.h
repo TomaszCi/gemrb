@@ -605,7 +605,7 @@ static void UnusualFiles(Section& s)
 		bytes.replace(0x72 + 2 * 40 + 36, 4, Number(icons[i].second, 4));
 		files[fmt::format("icon{}.spl", i)] = bytes;
 	}
-	for (const char* game : { "bg1", "bg2", "bg2ee" }) {
+	for (const char* game : { "bg1", "bg2" }) {
 		InGame(game, files, [&](Map*) {
 			for (size_t i = 0; i < icons.size(); ++i) {
 				const Spell spell = SpellOf(fmt::format("ICON{}", i));

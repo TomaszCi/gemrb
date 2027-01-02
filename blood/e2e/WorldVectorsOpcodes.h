@@ -5344,7 +5344,7 @@ static void OpcodeVectors(VectorFile& file)
 		{ "armor", { "bg2", "how", "iwd2", "pst" }, ArmorOpcodes },
 		{ "points", { "bg2", "how", "pst" }, PointOpcodes },
 		{ "listed", { "bg2", "iwd2" }, ListedOpcodes },
-		{ "states", { "bg2", "bg2ee", "how", "iwd2", "pst" }, StateOpcodes },
+		{ "states", { "bg2", "how", "iwd2", "pst" }, StateOpcodes },
 		{ "protections", { "bg2", "how", "iwd2" }, Protections },
 		{ "charms", { "bg2", "iwd2" }, CharmOpcodes },
 		{ "speed", { "bg2", "iwd2" }, SpeedOpcodes },
@@ -5359,20 +5359,20 @@ static void OpcodeVectors(VectorFile& file)
 	run(changing);
 	Guarded(file, "opcodes: petrified in iwd2", [&] { Petrified(file); });
 	run({
-		{ "damage", { "bg2", "bg2ee", "iwd2", "pst" }, DamageOpcodes },
+		{ "damage", { "bg2", "iwd2", "pst" }, DamageOpcodes },
 		{ "death", { "bg2", "iwd2" }, DeathOpcodes },
 		{ "healing", { "bg2", "iwd2" }, HealingOpcodes },
-		{ "poison", { "bg2", "bg2ee", "iwd2" }, PoisonOpcodes },
+		{ "poison", { "bg2", "iwd2" }, PoisonOpcodes },
 		{ "diseases", { "bg2", "how", "iwd2" }, DiseaseOpcodes },
 		{ "regeneration", { "bg2", "iwd2" }, RegenerationOpcodes },
-		{ "dispel", { "bg2", "bg2ee" }, DispelOpcodes },
+		{ "dispel", { "bg2" }, DispelOpcodes },
 		{ "turning", { "bg2", "how" }, TurnOpcodes },
 	});
 	run({
 		{ "colors", { "bg2" }, ColorOpcodes },
 		{ "colors for all", { "pst" }, GlobalColorOpcodes },
 		{ "looks", { "bg2", "pst" }, LookOpcodes },
-		{ "riches", { "bg1", "bg2", "bg2ee" }, RichesOpcodes },
+		{ "riches", { "bg1", "bg2" }, RichesOpcodes },
 		{ "slots", { "bg2", "how", "iwd2" }, SlotOpcodes },
 		{ "things", { "bg2", "how" }, ThingOpcodes },
 		{ "summons", { "bg2", "how" }, SummonOpcodes },
@@ -5380,17 +5380,17 @@ static void OpcodeVectors(VectorFile& file)
 		{ "many summons", { "bg2" }, ManySummons },
 	});
 	run({
-		{ "more numbers", { "bg2", "bg2ee", "iwd2" }, MoreNumberOpcodes },
+		{ "more numbers", { "bg2", "iwd2" }, MoreNumberOpcodes },
 		{ "blessings", { "bg2", "how", "iwd2", "pst" }, BlessingOpcodes },
 		{ "holds", { "bg2", "how", "iwd2" }, HoldOpcodes },
 		{ "buttons", { "bg2", "iwd2" }, ButtonOpcodes },
-		{ "rates", { "bg1", "bg2", "bg2ee", "iwd2" }, RateOpcodes },
+		{ "rates", { "bg1", "bg2", "iwd2" }, RateOpcodes },
 		{ "level drain", { "bg2", "how", "iwd2" }, DrainOpcodes },
 	});
 	run({
 		{ "guards", { "bg2", "iwd2" }, GuardOpcodes },
 		{ "weapons", { "bg2" }, WeaponOpcodes },
-		{ "overlays", { "bg2", "bg2ee", "how", "iwd2" }, OverlayOpcodes },
+		{ "overlays", { "bg2", "how", "iwd2" }, OverlayOpcodes },
 		{ "images", { "bg2", "how", "pst" }, ImageOpcodes },
 		{ "schools", { "bg2", "iwd2" }, SchoolOpcodes },
 		{ "reveals", { "bg2", "pst" }, RevealOpcodes },
@@ -5398,9 +5398,9 @@ static void OpcodeVectors(VectorFile& file)
 	run({
 		{ "carried", { "bg2", "how", "iwd2" }, CarriedOpcodes },
 		{ "polymorphs", { "bg2", "iwd2" }, PolymorphOpcodes },
-		{ "words", { "bg2", "bg2ee", "how", "iwd2" }, WordOpcodes },
+		{ "words", { "bg2", "how", "iwd2" }, WordOpcodes },
 		{ "prisons", { "bg2", "iwd2" }, PrisonOpcodes },
-		{ "applied", { "bg1", "bg2", "bg2ee" }, AppliedOpcodes },
+		{ "applied", { "bg1", "bg2" }, AppliedOpcodes },
 		{ "types in use", { "bg2", "iwd2" }, TypesInUse },
 		{ "replaced", { "bg2", "iwd2" }, ReplaceOpcodes },
 	});
@@ -5413,42 +5413,42 @@ static void OpcodeVectors(VectorFile& file)
 		{ "sounds", { "bg2", "pst" }, SoundOpcodes },
 	});
 	run({
-		{ "casts", { "bg2", "bg2ee", "iwd2" }, CastOpcodes },
+		{ "casts", { "bg2", "iwd2" }, CastOpcodes },
 		{ "known spells", { "bg2", "how", "iwd2" }, KnownSpellOpcodes },
 		{ "taught creatures", { "bg2", "iwd2" }, TaughtCreatures },
 		{ "spell lists", { "bg2" }, SpellListOpcodes },
 		{ "monsters", { "bg2", "how" }, MonsterOpcodes },
-		{ "familiars", { "bg2", "bg2ee" }, FamiliarOpcodes },
+		{ "familiars", { "bg2" }, FamiliarOpcodes },
 	});
 	run({
-		{ "last numbers", { "bg2", "bg2ee", "how", "iwd2" }, LastNumberOpcodes },
-		{ "skins", { "bg2", "bg2ee", "how", "iwd2" }, SkinOpcodes },
-		{ "numbered stats", { "bg2", "bg2ee" }, NumberedStats },
+		{ "last numbers", { "bg2", "how", "iwd2" }, LastNumberOpcodes },
+		{ "skins", { "bg2", "how", "iwd2" }, SkinOpcodes },
+		{ "numbered stats", { "bg2" }, NumberedStats },
 		{ "songs", { "bg2", "iwd2" }, SongOpcodes },
 		{ "critical hits", { "bg2" }, CriticalOpcodes },
-		{ "usability", { "bg2", "bg2ee" }, UsabilityOpcodes },
+		{ "usability", { "bg2" }, UsabilityOpcodes },
 	});
-	run({ { "conditions", { "bg2", "bg2ee", "iwd2" }, ConditionOpcodes } });
+	run({ { "conditions", { "bg2", "iwd2" }, ConditionOpcodes } });
 	Guarded(file, "opcodes: hours of a contingency", [&] { ConditionHours(file); });
-	run({ { "sequencers", { "bg2", "bg2ee" }, SequencerOpcodes } });
+	run({ { "sequencers", { "bg2" }, SequencerOpcodes } });
 	run({
-		{ "projected images", { "bg2", "bg2ee" }, ProjectedImages },
-		{ "lost things", { "bg2", "bg2ee" }, LostThings },
-		{ "raised and swapped", { "bg2", "bg2ee" }, RaisedAndSwapped },
+		{ "projected images", { "bg2" }, ProjectedImages },
+		{ "lost things", { "bg2" }, LostThings },
+		{ "raised and swapped", { "bg2" }, RaisedAndSwapped },
 		{ "spells given back", { "bg2", "how" }, SpellsGivenBack },
 	});
 	run({
-		{ "ending effects", { "bg2", "bg2ee", "how" }, EndingOpcodes },
-		{ "repeats and curses", { "bg2", "bg2ee" }, RepeatingOpcodes },
-		{ "static charges", { "how", "iwd2", "bg2ee" }, StaticCharges },
-		{ "last lists", { "bg2", "bg2ee", "iwd2" }, LastLists },
+		{ "ending effects", { "bg2", "how" }, EndingOpcodes },
+		{ "repeats and curses", { "bg2" }, RepeatingOpcodes },
+		{ "static charges", { "how", "iwd2" }, StaticCharges },
+		{ "last lists", { "bg2", "iwd2" }, LastLists },
 	});
 	run({
-		{ "traps", { "bg2", "bg2ee" }, TrapOpcodes },
+		{ "traps", { "bg2" }, TrapOpcodes },
 		{ "map", { "bg2", "iwd2" }, MapOpcodes },
-		{ "places", { "bg2", "how", "bg2ee" }, PlaceOpcodes },
-		{ "pushes", { "bg2", "bg2ee" }, PushOpcodes },
-		{ "game", { "bg2", "how", "bg2ee" }, GameOpcodes },
+		{ "places", { "bg2", "how" }, PlaceOpcodes },
+		{ "pushes", { "bg2" }, PushOpcodes },
+		{ "game", { "bg2", "how" }, GameOpcodes },
 	});
 }
 
@@ -5581,29 +5581,6 @@ static void KnownOpcodes(VectorFile& file)
 			}
 		}
 	});
-	// Seed 7503. A blindness of 20 seconds whose second parameter is the dice 1..3 and in the high word the sides 2, 4 and 6: "dice sides step length draws number parameter2" when it is added and in three refreshes
-	const std::string blindness = "the length of a blindness in BG2 EE (D1024)";
-	Guarded(file, "opcodes: " + blindness, [&] {
-		const OpcodePeople people = StateWorld("bg2ee");
-		Actor* who = people.who;
-		const SavedPerson start(who);
-		Section s(file, blindness, Section::ALL);
-		Seed(7503);
-		for (int dice = 1; dice < 4; ++dice) {
-			for (const int sides : { 2, 4, 6 }) {
-				start.Restore();
-				for (int step = 0; step < 4; ++step) {
-					if (step) who->RefreshEffects(); else AddedBy(people.other, who, OpcodeEffect(OpcodeNumber("State:Blind"), 0, ieDword(sides << 16 | dice), FX_DURATION_INSTANT_LIMITED, 20));
-					auto iter = who->fxqueue.GetFirstEffect();
-					const Effect* fx = who->fxqueue.GetNextEffect(iter);
-					if (!fx) Fail(__LINE__);
-					const int draws = Draws();
-					s.Line("{} {} {} {} draws {} {}", dice, sides, step, int32_t(fx->Duration - EFFECT_TIME), draws, fx->Parameter2);
-				}
-				Events();
-			}
-		}
-	});
 	// Blur and a mark (Protection:Creature) of SPWI216, a refresh, then blur and a mark of SPWI216 or SPWI998: "second spell step list" after each cast ("cast") and refresh
 	const std::string blur = "a second blur in PST (D1034)";
 	Guarded(file, "opcodes: " + blur, [&] {
@@ -5655,7 +5632,7 @@ static void KnownOpcodes(VectorFile& file)
 	});
 	// Seed 7522. Invisibility with the kinds 0 and 1, blindness, haste and slowness with the timings 9 and 1: "opcode kind timing step result OpcodeFacts" when it is added, in four refreshes, when its cure is added
 	// (Cure:Invisible, Cure:Blind, slowness for haste and haste for slowness, these two with the timing 9), and in the refresh after it
-	for (const char* game : { "bg2", "bg2ee", "iwd2", "pst" }) {
+	for (const char* game : { "bg2", "iwd2", "pst" }) {
 		const std::string lasting = fmt::format("states that last for good in {} (D1029, D1035, D1037, D1038)", game);
 		Guarded(file, "opcodes: " + lasting, [&] {
 			const OpcodePeople people = StateWorld(game);
@@ -6208,56 +6185,6 @@ static void KnownOpcodes(VectorFile& file)
 				refresh(8);
 				Gone(map, who);
 			}
-		}
-	});
-	// Dice 1d4, 1d6, 2d4 and 3d6 with 0 to 3 more skins, each with the seed 7717 + number: "dice sides more step draws number = skins, sound" when it is added and in refreshes after 0, 3, 7 and 60 ticks
-	const std::string skins = "the dice of a stone skin in BG2 EE (D1048)";
-	Guarded(file, "opcodes: " + skins, [&] {
-		const OpcodePeople people = LaterWorld("bg2ee");
-		Actor* who = people.who;
-		const SavedPerson start(who);
-		Section s(file, skins, Section::ALL);
-		int n = 0;
-		for (const auto& dice : std::vector<std::pair<int, int>> { { 1, 4 }, { 1, 6 }, { 2, 4 }, { 3, 6 } }) {
-			for (int more = 0; more < 4; ++more) {
-				start.Restore();
-				Events();
-				Seed(7717 + n++);
-				const auto line = [&](const std::string& step) {
-					const int draws = Draws();
-					s.Line("{} {} {} {} draws {} = {}{}", dice.first, dice.second, more, step, draws, StatOf(who, IE_STONESKINS), Events());
-				};
-				auto fx = OpcodeEffect(OpcodeNumber("StoneSkinModifier"), more, 1, FX_DURATION_INSTANT_PERMANENT_AFTER_BONUSES, 0);
-				fx->DiceThrown = dice.first;
-				fx->DiceSides = dice.second;
-				AddedBy(people.other, who, std::move(fx));
-				line("added");
-				for (const int ticks : { 0, 3, 7, 60 }) {
-					core->GetGame()->GameTime = EFFECT_TIME + ticks;
-					who->RefreshEffects();
-					line(std::to_string(ticks));
-				}
-			}
-		}
-	});
-	// Each overlay with the second parameter 1 and the picture OWNEE, which begins after a second and lasts for one: "name step PicturesMore" in refreshes after 0, 15, 29, 30 and 45 ticks
-	const std::string own = "the picture of an overlay in BG2 EE stays (D1168)";
-	Guarded(file, "opcodes: " + own, [&] {
-		const OpcodePeople people = LaterWorld("bg2ee", true);
-		Map* map = people.who->GetCurrentArea();
-		Section s(file, own, Section::ALL);
-		for (const char* name : { "Overlay:Sanctuary", "Overlay:Entangle", "Overlay:MinorGlobe", "Overlay:ShieldGlobe", "Overlay:Web", "Overlay:Grease" }) {
-			Actor* who = NewTarget(map, 7719, {});
-			who->RefreshEffects();
-			auto fx = OpcodeEffect(OpcodeNumber(name), 0, 1, FX_DURATION_DELAY_LIMITED, 1);
-			fx->Resource = ResRef("OWNEE");
-			AddedBy(people.other, who, std::move(fx));
-			for (const int ticks : { 0, 15, 29, 30, 45 }) {
-				core->GetGame()->GameTime = EFFECT_TIME + ticks;
-				who->RefreshEffects();
-				s.Line("{} {}{}", name, ticks, PicturesMore(who));
-			}
-			Gone(map, who);
 		}
 	});
 	// An Item:CreateInventory with the names WQUEST, none and WDART for a second, 20 times with the seed 7727 + number: "number ticks draws number = things" when it is added and in refreshes after 14, 15 and 16 ticks
@@ -6879,7 +6806,7 @@ static void KnownOpcodes(VectorFile& file)
 	});
 	// A poison of each kind 1 to 5 with the amount 1, 2 and 5 and the frequency 0 and 2 for 120 seconds, slowed 0 to 2 times as soon as it is there. In BG2 EE the amount of the kind 4 is the third parameter, and the first one is 9 there. "kind amount frequency times = parameters 1 to 4, end; damage", which is that of 200 rounds in steps of a second,
 	// where he gets his 500 hit points back after each step. In IWD2 a wound of the kinds 0 to 2 with the amounts 0, 1 and 5, whose handler does not run, so without the damage
-	for (const std::string game : { "how", "bg2ee", "iwd2" }) {
+	for (const std::string game : { "how", "iwd2" }) {
 		const std::string slowed = "slow poison in " + game + " (D1086)";
 		Guarded(file, "opcodes: " + slowed, [&] {
 			const OpcodePeople people = LastWorld(game);

@@ -77,6 +77,13 @@ An opcode that is left out is handled as one that `effects.ids` does not name.
 and no step that undoes it in a trace ([Known differences](02-test-parity.md#known-differences)), since a trace of an
 original game never reaches it.
 
+**The tests of the enhanced editions are gone** (decided by the user on 2027-01-02): the Blood tests, the cases of the
+generator and the vectors for `bgee`, `bg2ee`, `iwdee` and `pstee`, and the saved game `ee.gam`. With them went the
+rows D1024, D1048 and D1168 of `blood/AGENTS.md`, which only these games reach: the Blood code for the three is still
+there, without a test, until the cleanup below. What stays: tests of a rule of the original games that only use the
+files of `bg2ee` as their place (`ZeroStats`, D1043, D1178, and five tests in `opcode_*_tests.blood`), and the switch
+`ee` of `Effect.normalize` with its vectors.
+
 **What is ported already** is removed later, with the other cleanup: a task of
 [WS-17](ws-17-platforms-release.md#removal-of-the-code-of-the-enhanced-editions), with the list. Nobody removes it
 before that. A stage that was planned before this decision (stage 4 of WS-12) may finish as planned.

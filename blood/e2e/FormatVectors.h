@@ -261,8 +261,8 @@ static void Effects(VectorFile& file, bool ee)
 
 static std::vector<std::string> GameDirs()
 {
-	std::vector<std::string> dirs = { "demo/override", "gemrb/override/bg2", "gemrb/override/bg2ee", "gemrb/override/pst" };
-	for (const char* game : { "bg1", "bg2", "bg2ee", "bgee", "how", "iwd", "iwd2", "pst", "shared" }) dirs.push_back(std::string("gemrb/unhardcoded/") + game);
+	std::vector<std::string> dirs = { "demo/override", "gemrb/override/bg2", "gemrb/override/pst" };
+	for (const char* game : { "bg1", "bg2", "how", "iwd", "iwd2", "pst", "shared" }) dirs.push_back(std::string("gemrb/unhardcoded/") + game);
 	return dirs;
 }
 
@@ -688,7 +688,7 @@ static void SavedFiles()
 	for (const std::string name : { "ar0100", "ar0110" }) {
 		Child(fmt::format("child {}", __LINE__), [&] { SaveArea(Expected(name + ".are"), LoadArea(WithoutTiles(ReadAll(RepoPath("demo/override/" + name + ".are"))))); });
 	}
-	for (const std::string game : { "bg1", "bg2", "tob", "iwd", "ee", "iwd2", "pst" }) {
+	for (const std::string game : { "bg1", "bg2", "tob", "iwd", "iwd2", "pst" }) {
 		Child(fmt::format("child {}", __LINE__), [&] {
 			PlayAs(game);
 			LoadGame(ReadAll(RepoPath(formats + "gam/" + game + ".gam")));

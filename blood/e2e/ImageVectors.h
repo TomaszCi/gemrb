@@ -257,7 +257,7 @@ static void Images(VectorFile& file)
 	{
 		Section s(file, "BMP", Section::ALL);
 		const std::set<std::string> known = { "bit4_odd", "bit4_short", "bit8_short", "bit32_plain" };
-		for (const std::string& path : ImageFilesIn({ "demo/override", "demo/override/source", "artwork", "gemrb/unhardcoded/bg1", "gemrb/unhardcoded/bgee",
+		for (const std::string& path : ImageFilesIn({ "demo/override", "demo/override/source", "artwork", "gemrb/unhardcoded/bg1",
 							 "gemrb/unhardcoded/iwd", "gemrb/unhardcoded/pst", "gemrb/tests/resources/saves/0 - bg1", images + "bmp" },
 						       ".bmp")) {
 			const std::string name = path.substr(path.rfind('/') + 1);

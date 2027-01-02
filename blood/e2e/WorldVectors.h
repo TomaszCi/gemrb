@@ -6495,11 +6495,11 @@ static void WorldVectors()
 	World(file, "things books " + books[i], [&] { SpellSteps(file, books[i], i ? 6100 + i : 610); });
 	World(file, "things spells " + books[i], [&] { SpellAnswers(file, books[i], i ? 6110 + i : 611); });
 		}
-		for (const char* game : { "bg1", "bg2", "bg2ee", "bgee", "how", "iwd", "iwd2", "pst" }) World(file, fmt::format("animations avatars {}", game), [&] { Avatars(file, game); });
+		for (const char* game : { "bg1", "bg2", "how", "iwd", "iwd2", "pst" }) World(file, fmt::format("animations avatars {}", game), [&] { Avatars(file, game); });
 		World(file, "animations palettes bg2", [&] { PaletteSteps(file, "bg2", 614); });
 		World(file, "animations palettes pst", [&] { PaletteSteps(file, "pst", 6141); });
 		World(file, "animations cells", [&] { Cells(file); });
-		for (const char* game : { "demo", "bg1", "bg2", "bg2ee", "bgee", "how", "iwd", "iwd2", "pst" }) World(file, fmt::format("projectile numbers {}", game), [&] { ProjectileNumbers(file, game); });
+		for (const char* game : { "demo", "bg1", "bg2", "how", "iwd", "iwd2", "pst" }) World(file, fmt::format("projectile numbers {}", game), [&] { ProjectileNumbers(file, game); });
 		World(file, "projectile travel", [&] { Flights(file); });
 		World(file, "projectile explosions bg2", [&] { Explosions(file, "bg2", 618); });
 		World(file, "projectile explosions iwd2", [&] { Explosions(file, "iwd2", 6181); });

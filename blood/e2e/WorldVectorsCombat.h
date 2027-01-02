@@ -710,52 +710,6 @@ static void AttackBonuses(Section& s, const std::string& game)
 	std::vector<FightGroup> groups;
 	if (game == "bg2") {
 		groups.push_back({ "bg2", "-", twoPeople, Both(Both(all, armor), older) });
-		// the enhanced edition has effects for the enchantment
-		groups.push_back({ "bg2ee", "ee", "a+600,900 t+620,900 a>12 t>4 a@w0:wsword,s0:wdagger/w0 t@w0:wdagger/w0 t!Protection:Weapons,2,0", Each({
-															    "",
-															    "t.RACE=3 a!EnchantmentVsCreatureType,3,4,3,0,4",
-															    "t.RACE=2 a!EnchantmentVsCreatureType,3,4,3,0,4",
-															    "t.RACE=3 a!EnchantmentVsCreatureType,3,4,3,20,4",
-															    "t.RACE=3 a!EnchantmentVsCreatureType,3,4,3,5,4",
-															    "t.RACE=3 a!EnchantmentVsCreatureType,3,4,0,0,4,0,-,wsword",
-															    "t.RACE=3 a!EnchantmentVsCreatureType,3,4,0,0,4,0,-,wdagger",
-															    "t.RACE=3 a!EnchantmentVsCreatureType,3,4,1,0,4",
-															    "t.RACE=3 a!EnchantmentVsCreatureType,3,4,2,0,4",
-															    "t.ALIGNMENT=0x33 a!EnchantmentVsCreatureType,3,8,3,0,4",
-															    "t.EA=255 a!EnchantmentVsCreatureType,255,2,3,0,4",
-															    "t.CLASS=2 a!EnchantmentVsCreatureType,2,5,3,0,4",
-															    "t.GENERAL=1 t.STATE_ID=2048 a!EnchantmentVsCreatureType,3,3,3,0,4",
-															    "a!EnchantmentBonus,3,0,0,0,3",
-															    "a!EnchantmentBonus,2,1,0,0,3",
-															    "a!EnchantmentBonus,2,2,0,0,3",
-															    "a!EnchantmentBonus,2,3,0,0,3",
-															    "a!EnchantmentBonus,2,4,0,0,3",
-															    "a!EnchantmentBonus,2,5,0,0,3",
-															    "a!EnchantmentBonus,2,6,0,0,3",
-															    "a!EnchantmentBonus,2,7,0,0,3",
-															    "a!EnchantmentBonus,2,8,0,0,3",
-															    "a!EnchantmentBonus,2,9,0,0,3",
-															    "a!EnchantmentBonus,2,10,0,0,3",
-															    "a!EnchantmentBonus,2,11,0,0,3",
-															    "a!EnchantmentBonus,2,12,0,0,3",
-															    "a!EnchantmentBonus,3,0,0,20,3",
-															    "a!EnchantmentBonus,3,0,0,16,3",
-															    "a!EnchantmentBonus,3,0,0,0,1",
-															    "a!EnchantmentBonus,3,0,0,0,2",
-															    "a!EnchantmentBonus,3,0,0,0,0,0,-,wsword",
-														    },
-														    "hits:a:t:10:0:0 hits:a:t:10:0:1") });
-		groups.push_back({ "bg2ee", "ee", twoPeople, Each({
-									"t!Protection:Weapons,2,0 a@w0:csilver/w0",
-									"t!Protection:Weapons,2,0 a@w0:wtwohan/w0 a!EnchantmentBonus,3,6,0,0,3",
-									"t!Protection:Weapons,2,0 a@w0:wtwohan/w0 a!EnchantmentBonus,3,8,0,0,3",
-									"t!Protection:Weapons,2,0 a@w0:wcursed/w0 a!EnchantmentBonus,3,8,0,0,3",
-									"t!Protection:Weapons,2,0 a@w0:wcursed/w0 a!EnchantmentBonus,3,9,0,0,3",
-									"t!Protection:Weapons,4,0 a@w0:csilver/w0 a!EnchantmentBonus,2,3,0,0,3",
-									"t!Protection:Weapons,4,0 a@w0:csilver/w0 a!EnchantmentBonus,2,4,0,0,3",
-									"t!Protection:Weapons,4,0 a@w0:csilver/w0 a!EnchantmentBonus,2,1,0,0,3",
-								},
-								"hits:a:t:10:0:0") });
 	} else if (game == "how") {
 		groups.push_back({ "how", "-", twoPeople, Both(Both(all, armor), older) });
 	} else if (game == "pst") {
@@ -920,22 +874,6 @@ static void SpecialAttacks(Section& s, const std::string& game)
 		party.push_back(fumbles + "| attack:a:t*12");
 	}
 	std::vector<FightGroup> groups { { game, "-", twoPeople, all }, { game, "-", partyStart, party }, { game, "-", victimStart, victims } };
-	if (game == "bg2") {
-		const std::string onHit = criticals + "a!CastSpellOnCriticalHit,0,";
-		const std::string onMiss = " a!CriticalMissModifier,30 a!CastSpellOnCriticalMiss,0,";
-		const std::string spell = ",0,spwi101,";
-		std::vector<std::string> ee;
-		for (const std::string& start : { onHit, onMiss }) {
-			for (const char* one : { "0,0,0,0", "1,0,0,0", "0,20,0,0", "0,16,0,0", "0,0,0,1", "0,0,0,2", "0,0,0,3" }) ee.push_back(start + one + spell + "wdagger | attack:a:t");
-			ee.push_back(start + "1,0,0,0" + spell + "wsword | attack:a:t");
-			for (const char* kind : { "1", "2" }) ee.push_back(start + "0,0,0," + kind + spell + "- a@w0:wbow,q0:warrow*20/q0 | attack:a:t");
-		}
-		ee = Both(ee, {
-					" a!CriticalMissModifier,5 | attack:a:t*8",
-					" a!CriticalMissModifier,30,1,0,0,0,0,-,wdagger | attack:a:t*2",
-				});
-		groups.push_back({ "bg2ee", "ee", twoPeople, ee });
-	}
 	Fights(s, groups);
 }
 
@@ -1066,22 +1004,6 @@ static void SavingThrowBonuses(Section& s, const std::string& game)
 					      });
 		}
 		std::vector<FightGroup> groups { { game, "-", "t+620,900" + limits, cases } };
-		if (game == "bg2") {
-			groups.push_back({ "bg2ee", "ee", "t+620,900" + limits, Each({
-											   "t!SaveVsSchoolModifier,2,0,0,0,3 e=1,3",
-											   "t!SaveVsSchoolModifier,-2,0,0,0,3 e=1,3",
-											   "t!SaveVsSchoolModifier,2,0,0,0,3 e=1,4",
-											   "t!SaveVsSchoolModifier,2,0,0,0,3",
-											   "t!SaveVsSchoolModifier,20,1,0,0,3 e=1,3",
-											   "t!SaveVsSchoolModifier,2,1,0,0,3 e=1,3",
-											   "t!SaveVsSchoolModifier,150,2,0,0,3 e=1,3",
-											   "t!SaveVsSchoolModifier,50,2,0,0,3 e=1,3 t.LUCK=1",
-											   "t!SaveVsSchoolModifier,3,3,0,0,3 e=1,3",
-											   "t!SaveVsSchoolModifier,2,0,0,0,3 t!SaveVsSchoolModifier,9,0,0,0,3 e=1,3",
-											   "t!SaveVsSchoolModifier,2,0,0,0,4 t!SaveVsSchoolModifier,9,0,0,0,3 e=1,3",
-										   },
-										   "save:t:0:0 save:t:2:0") });
-		}
 		return Fights(s, groups);
 	}
 	// 2 fortitude, 3 reflex, 4 will; the roll 9 needs 2 more for the DC 12 of level 2
@@ -1409,8 +1331,7 @@ static void PiecesOfBodies(Section& s)
 				      "t%damaged=0x8000 | die:t:m",
 				      "t%damaged=0x8000 :Gore=0 | die:t:m",
 			      });
-	// the levels by class are still empty after a second start of the engine, so nobody of bg2ee has a class of a player
-	Fights(s, { { "bg2", "-", start, cases }, { "bg2ee", "-", start, { "m.CLASS=160 t.CLASS=160 t.MC_FLAGS=2 | damage:t:90:0:a die:t:a", "m.CLASS=160 t.CLASS=160 t.MC_FLAGS=0x200 | damage:t:90:0:a die:t:a" } } });
+	Fights(s, { { "bg2", "-", start, cases } });
 }
 
 // ---- T687 ----
@@ -1653,21 +1574,21 @@ static void CombatVectors(VectorFile& file)
 	const std::vector<Kind> kinds {
 		{ "attack bonuses", { "bg2", "how", "iwd2", "pst" }, AttackBonuses },
 		{ "special attacks", { "bg1", "bg2", "how", "iwd2", "pst" }, SpecialAttacks },
-		{ "sneak attacks", { "bg1", "bg2", "how", "iwd2", "bg2ee" }, SneakAttacks },
+		{ "sneak attacks", { "bg1", "bg2", "how", "iwd2" }, SneakAttacks },
 		{ "saving throws with bonuses", { "bg2", "iwd2", "pst" }, SavingThrowBonuses },
 		{ "protections from damage", { "bg2", "iwd2", "pst" }, Protections },
-		{ "what damage does", { "bg1", "bg2", "bg2ee", "iwd2", "pst" }, DamageResults },
+		{ "what damage does", { "bg1", "bg2", "iwd2", "pst" }, DamageResults },
 		{ "killers", { "bg2", "iwd2", "pst" }, Killers },
 		{ "reactions to a death", { "bg2", "how", "pst" }, DeathReactions },
 		{ "the dead", { "bg2", "iwd2", "pst" }, TheDead },
 		{ "resurrections", { "bg2", "pst" }, Resurrections },
 	};
 	const std::vector<Kind> more {
-		{ "more attack bonuses", { "bg2ee", "iwd2" }, MoreAttackBonuses },
+		{ "more attack bonuses", { "iwd2" }, MoreAttackBonuses },
 		{ "more special attacks", { "bg1", "bg2", "iwd2" }, MoreAttacks },
-		{ "more damage", { "bg2", "bg2ee", "iwd2" }, MoreDamage },
+		{ "more damage", { "bg2", "iwd2" }, MoreDamage },
 		{ "more deaths", { "bg2" }, MoreDeaths },
-		{ "luck in fights", { "bg2", "bg2ee", "iwd2" }, LuckInFights },
+		{ "luck in fights", { "bg2", "iwd2" }, LuckInFights },
 		{ "speakers that die", { "bg2" }, DeadSpeakers },
 	};
 	const auto runAll = [&](const Kind& kind) {
@@ -1743,7 +1664,7 @@ static void KnownCombat(VectorFile& file)
 	known("the state of a shell without its effect (D925)", { { "iwd2", "-", twoPeople, { "t#58 | damage:t:5:16:a", "t#58 t!TortoiseShell,9 | damage:t:5:16:a" } } }, true);
 	known("the death of a stranger without a party (D925)", { { "bg2", "-", "t+620,900 t@w0:wdagger/w0", { ":Protagonist=0 t%flags=2 | check:t", ":Protagonist=1 t%flags=2 | check:t" } } }, true);
 	const std::string sixty = "a+600,900 t+620,900 t.CLASS=2 t.HITPOINTS=30 t.MAXHITPOINTS=60";
-	known("a percentage below 0 (D926)", { { "bg2", "-", sixty, { "| damage:t:-6:16:a", "| damage:t:-10:16:a:2" } }, { "bg2ee", "ee", "t+620,900 t.SAVEVSDEATH=11 t?12 e=1,3", { "| save:t:0:-60", "t!SaveVsSchoolModifier,50,2,0,0,3 | save:t:0:-60" } } });
+	known("a percentage below 0 (D926)", { { "bg2", "-", sixty, { "| damage:t:-6:16:a", "| damage:t:-10:16:a:2" } } });
 	// the spell is there and gives 20 points
 	known("healing under the armor spell (D913)", { { "pst", "-", sixty, { "| damage:t:-5:16:a damage:t:40:16:a:1", "t!ACVsDamageTypeModifier,4,0,20,0,0,0,-,spwi102 | damage:t:-5:16:a", "t!ACVsDamageTypeModifier,4,0,20,0,0,0,-,spwi102 | damage:t:40:16:a:1", "t!ACVsDamageTypeModifier,4,0,20,0,0,0,-,spwi102 | damage:t:20:16:a" } } });
 }

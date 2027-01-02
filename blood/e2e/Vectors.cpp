@@ -1130,7 +1130,7 @@ static void InChild(FN fn)
 	}
 }
 
-static const std::string gameNames[] = { "bg1", "bg2", "bg2ee", "bgee", "how", "iwd", "iwd2", "iwdee", "pst", "pstee", "shared" };
+static const std::string gameNames[] = { "bg1", "bg2", "how", "iwd", "iwd2", "pst", "shared" };
 
 // The files with the extension below a directory, which is relative to the repository.
 static std::vector<std::string> FilesIn(const std::string& dir, const std::string& extension)
@@ -1895,7 +1895,7 @@ static void Tables(VectorFile& file)
 		if (game == "shared") continue;
 		InChild([&] { Rules(file, game); });
 		// the others have no strings.2da
-		if (game != "iwdee" && game != "pstee") InChild([&] { EngineMessages(file, game); });
+		if (true) InChild([&] { EngineMessages(file, game); });
 	}
 	InChild([&] { EngineMessages(file, "pst", "flags"); });
 	InChild([&] {

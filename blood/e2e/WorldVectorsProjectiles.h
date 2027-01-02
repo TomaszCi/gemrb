@@ -1597,7 +1597,7 @@ static void ProjectileVectors(VectorFile& file)
 		{ "sparks in an area", { "bg2" }, SparksInAreas },
 		{ "compound animations", { "bg2" }, CompoundAnimations },
 		{ "portals", { "pst" }, Portals },
-		{ "overlays", { "bg2", "bg2ee", "how", "iwd2" }, OverlaysOf },
+		{ "overlays", { "bg2", "how", "iwd2" }, OverlaysOf },
 		{ "drawn projectiles", { "bg2" }, DrawnProjectiles },
 	};
 	for (const auto& kind : kinds) {

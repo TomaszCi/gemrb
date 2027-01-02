@@ -1235,7 +1235,7 @@ static void KnownOpcodes(VectorFile& file);
 
 static void EffectVectors(VectorFile& file)
 {
-	for (const char* game : { "bg1", "bg2", "bg2ee", "bgee", "how", "iwd", "iwd2", "pst" }) {
+	for (const char* game : { "bg1", "bg2", "how", "iwd", "iwd2", "pst" }) {
 		Guarded(file, fmt::format("effect names in {}", game), [&] { OpcodeNames(file, game); });
 	}
 	Guarded(file, "effect counts", [&] { EffectCounts(file); });

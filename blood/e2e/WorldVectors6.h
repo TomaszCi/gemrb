@@ -1168,7 +1168,6 @@ static void Portraits(Section& s)
 {
 	using Pair = std::pair<std::string, std::string>;
 	const std::vector<std::pair<const char*, std::vector<Pair>>> games {
-		{ "bg2ee", { { "NAMEM", "NAMEL" }, { "ABCDEFGM", "" }, { "M", "M" }, { "", "" }, { "NONE", "NONE" }, { "AB\xc3\xa9", "" }, { "AB\xe9", "" } } },
 		{ "bg2", { { "NAMEM", "NAMEL" }, { "", "NAMEL" }, { "NAMEM", "" } } },
 		{ "iwd2", { { "", "" } } },
 	};
