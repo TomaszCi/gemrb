@@ -89,39 +89,61 @@ pub layer Creatures.Files: Creatures needs { std.Log, gemrb.res.Resources, Effec
     }
 }
 
-pub fn World.load_actor(mut world: World, data: gemrb.formats.Creature) -> ActorId needs { std.Log, gemrb.res.Resources, Effects, GuiRules } {
-    let id = world.begin_actor(data)
+/// `slot`: that of a member of the party, whom the game does not make stronger.
+pub fn World.load_actor(mut world: World, data: gemrb.formats.Creature, slot: u8 = 0) -> ActorId needs { std.Log, gemrb.res.Resources, Effects, GuiRules } {
+    let id = world.begin_actor(data, slot)
     world.start_stats(id)
     id
 }
 
+/// Text of a file in the encoding of the game. What cannot be read is left out, with a line in the log.
+fn decoded_text(bytes: [u8], encoding: str) -> str needs { std.Log, gemrb.strings.Iconv } {
+    if (try gemrb.strings.decode(bytes, encoding)) is .Ok(whole) { return whole }
+    gemrb.log.warning("World", "A name has letters that are not in $encoding")
+    let text = ""
+    let at: u64 = 0
+    while at < bytes.len() {
+        // no letter of an encoding has more than four bytes
+        let size: u64 = 1
+        for count in 1..=std.num.min(4, bytes.len() - at) {
+            if (try gemrb.strings.decode(bytes[at..at + count], encoding)) is .Ok(letter) {
+                text.push(letter)
+                size = count
+                break
+            }
+        }
+        at += size
+    }
+    text
+}
+
 /// An exported character (ReadChrHeader).
-// shortcut: a name or a folder with letters outside of ASCII is left out if it is not UTF-8, until WS-14 knows the encoding of the game
 pub fn World.load_character(mut world: World, data: gemrb.formats.Character, encoding: str) -> ActorId needs {
     std.Log, gemrb.res.Resources, Effects, GuiRules, gemrb.strings.Iconv
 } {
-    let _ = encoding
-    let name = gemrb.strings.trim(std.text.from_utf8_slice(data.name.to_bytes()) ?? "")
-    world.make_character(data, name, std.text.from_utf8_slice(data.sound_folder.to_bytes()) ?? "")
+    world.make_character(data, gemrb.strings.trim(decoded_text(data.name.to_bytes(), encoding)), decoded_text(data.sound_folder.to_bytes(), encoding))
 }
 
-/// The character with its texts, as his file has them in the encoding of the game.
-fn World.make_character(mut world: World, data: gemrb.formats.Character, name: str, sound_folder: str) -> ActorId needs { std.Log, gemrb.res.Resources, Effects, GuiRules } {
-    let id = world.begin_actor(data.creature)
-    let personal = PersonalStats {
-        sound_set: data.sound_set, sound_folder: sound_folder.clone(), quick: data.quick.clone(),
-    }
-    // the buttons show an innate ability or a song in the place of the spell
-    for (kind, names) in [(QUICK_INNATE, data.quick.innates.clone()), (QUICK_SONG, data.quick.songs.clone())] {
+/// The quick slots and settings of a file. The buttons show an innate ability or a song in the place of the spell, and without `replaces` only if it is empty.
+fn PersonalStats.fill_quick(mut personal: PersonalStats, quick: gemrb.formats.QuickSlots, settings: [u32], replaces: bool) {
+    personal.quick = quick.clone()
+    for (kind, names) in [(QUICK_INNATE, quick.innates.clone()), (QUICK_SONG, quick.songs.clone())] {
         for i in 0..std.num.min(names.len(), std.num.min(personal.quick.spells.len(), personal.quick.spell_kinds.len())) {
-            if names[i].is_empty() { continue }
+            if names[i].is_empty() || (!replaces && !personal.quick.spells[i].is_empty()) { continue }
             personal.quick.spells[i] = names[i]
             personal.quick.spell_kinds[i] = kind
         }
     }
-    for i in 0..std.num.min(data.extra_settings.len(), personal.extra_settings.len()) { personal.extra_settings[i] = data.extra_settings[i] }
-    // without the first ones there is no row yet, so the first check of the buttons makes a new one, as in C++
-    for i in 0..std.num.min(data.quick.buttons.len(), personal.buttons.len() - FIXED_BUTTONS) { personal.buttons[i + FIXED_BUTTONS] = (data.quick.buttons[i] & 0xff).to_u8() }
+    for i in 0..std.num.min(settings.len(), personal.extra_settings.len()) { personal.extra_settings[i] = settings[i] }
+    for i in 0..std.num.min(quick.buttons.len(), personal.buttons.len() - FIXED_BUTTONS) { personal.buttons[i + FIXED_BUTTONS] = (quick.buttons[i] & 0xff).to_u8() }
+}
+
+/// The character with its texts, as his file has them in the encoding of the game.
+fn World.make_character(mut world: World, data: gemrb.formats.Character, name: str, sound_folder: str) -> ActorId needs { std.Log, gemrb.res.Resources, Effects, GuiRules } {
+    let id = world.begin_actor(data.creature, 0)
+    let personal = PersonalStats { sound_set: data.sound_set, sound_folder: sound_folder.clone() }
+    // without the first buttons there is no row yet, so the first check of the buttons makes a new one, as in C++
+    personal.fill_quick(data.quick, data.extra_settings, true)
     let own = Option.Some(move personal)
     let _ = world.modify_actor(id) { mut a =>
         if name != "" {
@@ -135,7 +157,7 @@ fn World.make_character(mut world: World, data: gemrb.formats.Character, name: s
 }
 
 /// CREImporter::GetActor up to InitStatsOnLoad.
-priv fn World.begin_actor(mut world: World, data: gemrb.formats.Creature) -> ActorId needs { std.Log, gemrb.res.Resources, Effects, GuiRules } {
+priv fn World.begin_actor(mut world: World, data: gemrb.formats.Creature, slot: u8) -> ActorId needs { std.Log, gemrb.res.Resources, Effects, GuiRules } {
     let id = world.add_actor()
     let comment = (100 + world.draw(0, 350)).to_u32()
     // RollSaves
@@ -145,6 +167,7 @@ priv fn World.begin_actor(mut world: World, data: gemrb.formats.Creature) -> Act
     let colors = [world.random_color(color.to_u32()) for color in data.colors]
     let is_ee = world.rules.has(gemrb.ie.GFFlags.HAS_EE_EFFECTS)
     let _ = world.modify_actor(id) { mut a =>
+        a.party_slot = slot
         a.timers.next_comment = comment
         a.saves.rolls = rolls
         // the trigger of the creation wants an update

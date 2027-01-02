@@ -5,6 +5,11 @@
 /// Makes the game of a saved one.
 namespace gemrb.world
 
+const BEASTS: u64 = 260
+
+/// The rows of startare.2da in a game with an expansion and a tutorial: three for each way to play.
+const START_ROWS: u64 = 9
+
 /// The parsed files of a saved game.
 pub struct SavedWorld {
     pub game: gemrb.formats.SavedGame
@@ -19,10 +24,207 @@ pub struct SavedWorld {
 pub fn World.load_game(mut world: World, move saved: SavedWorld, encoding: str) needs {
     Creatures, GuiRules, Effects, std.Log, gemrb.res.Resources, gemrb.strings.Iconv
 } {
-    let _ = world.next_id
-    let _ = saved.game.time
-    let _ = encoding
+    world.begin_game(saved.game)
+    let data = saved.game
+    for member in data.party {
+        let .Some(id) = world.load_member(member, (member.party_order.wrapping_add(1) & 0xff).to_u8(), encoding) else { continue }
+        let _ = world.join_party(id, if member.selected != 0 { JP_SELECT } else { 0 })
+        let slot = match world.actor(id) { .Some(actor) => actor.party_slot, .None => continue }
+        if data.version != .Pst && slot.to_u16().wrapping_sub(1) == world.game.viewed_npc {
+            world.game.current_area = member.area
+            world.game.other_area = member.area
+        }
+    }
+    for other in data.others {
+        let .Some(id) = world.load_member(other, 0, encoding) else { continue }
+        if world.add_npc(id).is_none() { let _ = world.remove_actor(id) }
+    }
+    world.finish_game(saved)
+}
+
+/// `load_game` without the characters, and so without Iconv, which only a program or a test itself can provide. The testkit starts the demo with it.
+pub fn World.load_empty_game(mut world: World, move saved: SavedWorld) needs { std.Log, gemrb.res.Resources } {
+    world.begin_game(saved.game)
+    world.finish_game(saved)
+}
+
+/// What comes before the members.
+priv fn World.begin_game(mut world: World, data: gemrb.formats.SavedGame) needs { std.Log, gemrb.res.Resources } {
+    // the old game counts while the members are made, and without one the things last from the new time on
+    let is_first = world.game.party.is_empty() && world.areas.is_empty()
+    let time = if is_first { data.time.wrapping_mul(TICKS_PER_SECOND) } else { world.game.time }
+    let hard_mode = world.game.hard_mode
+    world.clear_game()
+    world.game.time = time
+    world.game.hard_mode = hard_mode
+    world.load_game_tables()
+    world.fill_game(data)
+}
+
+/// What comes after the members: the new time, the variables, the maps and the files.
+priv fn World.finish_game(mut world: World, saved: SavedWorld) needs { gemrb.res.Resources } {
+    let data = saved.game
+    world.game.time = data.time.wrapping_mul(TICKS_PER_SECOND)
+    world.game.hard_mode = data.hard_mode == 1
+    let hour = world.game_hour()
+    for members in [world.game.party.clone(), world.game.npcs.clone()] { for id in members { world.resolve_expiry(id, hour) } }
+
+    world.load_variables(data)
+    world.maps = [LiveWorldMap.new(map.clone()) for map in saved.maps]
+    for file in saved.files { world.saved_files.insert(std.text.ascii_lower_str(file.name), file.clone()) }
+    world.custom_strings = saved.strings.clone()
+}
+
+/// A new game without anybody, and what belongs to the old one goes.
+priv fn World.clear_game(mut world: World) {
+    let id = world.take_id()
+    world.game = Game { core: ScriptCore.new(id, gemrb.strings.VarName.new(""), .None) }
+    world.areas.clear()
+    world.actors = Arena.new()
+    world.shops = Map.new()
+    world.paths = Paths { mode: world.paths.mode }
+    world.sounds = PlayingSounds {}
+    world.events.clear()
+    world.next_projectile = 1
+    world.last_picture = 0
+    world.map_in_use = 0
+    world.saved_files = Map.new()
+    // C++ makes a new GameControl
+    world.control.dialog_flags = 0
+    world.control.screen_flags = 0
+    world.control.cutscene_runner = 0
+    world.control.talking.clear()
+    world.control.dialog_target = 0
+    world.control.tracker = .None
+}
+
+/// The header and the lists that need no actors.
+priv fn World.fill_game(mut world: World, data: gemrb.formats.SavedGame) needs { std.Log, gemrb.res.Resources } {
+    let is_pst = data.version == .Pst
+    world.game.version = data.version
+    if is_pst { world.game.formations[0] = data.formation } else {
+        world.game.formation = data.formation
+        for i in 0..std.num.min(data.formations.len(), world.game.formations.len()) { world.game.formations[i] = data.formations[i] }
+    }
+    world.game.gold = data.gold
+    world.game.viewed_npc = data.viewed_by
+    world.game.weather_bits = data.weather
+    world.game.world_map_area = data.world_map_area
+    world.game.current_link = data.current_link
+    world.game.reputation = data.reputation
+    if !is_pst { world.game.last_master_area = data.master_area }
+    world.game.other_area = data.master_area
+    world.game.control_status = data.control_status
+    world.game.expansion = data.expansion
+    world.game.real_time = data.real_time
+    world.game.journal = data.journal.clone()
+    world.game.places = data.locations.clone()
+    world.game.plane_places = data.plane_locations.clone()
+    world.game.maze = data.maze.clone()
+    if world.rules.has(gemrb.ie.GFFlags.HAS_BEASTS_INI) {
+        world.game.beasts = data.beasts.clone()
+        if world.game.beasts.len() < BEASTS { world.game.beasts.resize_u8(BEASTS, 0) }
+    }
+    if !data.familiars.is_empty() {
+        for i in 0..std.num.min(data.familiars.len(), world.game.familiars.len()) { world.game.familiars[i] = data.familiars[i] }
+    } else if !is_pst && world.tables.load("familiar", true) is .Some(table) {
+        for i in 0..world.game.familiars.len() { world.game.familiars[i] = gemrb.strings.ResRef.new(table.field(i, 0)) }
+    }
+    if world.tables.load("startare") is .Some(table) {
+        let mode = if table.row_count() == START_ROWS { std.num.max(world.control.options.get_cloned("PlayMode") ?? 0, 0).to_u64() * 3 } else { 0 }
+        world.game.current_area = gemrb.strings.ResRef.new(table.field(mode, 0))
+    }
+}
+
+/// GetActor: somebody of the party, or with the slot 0 one of the others. None without his creature (D1194).
+priv fn World.load_member(mut world: World, data: gemrb.formats.PartyMember, slot: u8, encoding: str) -> Option<ActorId> needs {
+    Creatures, GuiRules, Effects, std.Log, gemrb.res.Resources, gemrb.strings.Iconv
+} {
+    let made = if data.creature is .Some(own) { Option.Some(world.load_actor(own, slot)) } else { Creatures.create(mut world, data.creature_name) }
+    let .Some(id) = made else {
+        gemrb.log.error("World", "A character of the saved game is left out, as his creature ${name_of(data.creature_name)} is missing")
+        return .None
+    }
+    let personal = PersonalStats {
+        best_killed_name: data.best_killed_name, best_killed_xp: data.best_killed_xp, away_time: data.away_time, join_date: data.join_date,
+        unknown: data.unknown, chapter_kill_xp: data.chapter_kill_xp, chapter_kills: data.chapter_kills, total_kill_xp: data.total_kill_xp,
+        total_kills: data.total_kills, sound_set: data.sound_set, sound_folder: decoded_text(data.sound_folder.to_bytes(), encoding), happiness: data.happiness,
+        favourite_spells: favourites_of(data.favourite_spells, data.favourite_spell_counts),
+        favourite_weapons: favourites_of(data.favourite_weapons, data.favourite_weapon_counts),
+    }
+    for i in 0..std.num.min(data.interactions.len(), personal.interactions.len()) { personal.interactions[i] = data.interactions[i] }
+    personal.fill_quick(data.quick, data.extra_settings, false)
+    check_abilities(personal.quick.weapons, mut personal.quick.weapon_abilities)
+    check_abilities(personal.quick.items, mut personal.quick.item_abilities)
+    if !data.quick.buttons.is_empty() {
+        for i in 0..FIXED_BUTTONS { personal.buttons[i] = [DEFEND_BUTTON, FIRST_WEAPON_BUTTON, FIRST_WEAPON_BUTTON + 1][i] }
+    }
+    let name: Option<str> = .None
+    if data.creature.is_some() && !data.name.is_empty() { name = .Some(gemrb.strings.trim(decoded_text(data.name.to_bytes(), encoding))) }
+    let number = data.modal_state.to_u64()
+    let modal: Modal = if number < MODAL_STATES.len() { MODAL_STATES[number] } else { .None }
+    let own = Option.Some(move personal)
+    let _ = world.modify_actor(id) { mut a =>
+        if name is .Some(text) {
+            a.long_name = text.clone()
+            a.short_name = text.clone()
+        }
+        a.motion.destination = data.position
+        a.core.position = data.position
+        a.motion.area_name = data.area
+        a.talk_count = data.talk_count
+        a.saved.view_position = data.view_position
+        a.saved.creature_name = data.creature_name
+        a.modal.kind = modal
+        std.mem.swap(mut a.personal, mut own)
+    }
+    world.turn(id, gemrb.geom.Orientation.from_index((data.orientation & 0xff).to_i32()))
+    world.set_modal_spell(id, modal, NO_NAME)
+    world.keep_in_game(id, slot)
+    let _ = world.modify_actor(id) { mut a => a.motion.selected = data.selected }
+    .Some(id)
+}
+
+priv fn favourites_of(names: [gemrb.strings.ResRef], counts: [u16]) -> [Favourite; 4] {
+    let favourites: [Favourite; 4] = [Favourite {}; 4]
+    for i in 0..std.num.min(std.num.min(names.len(), counts.len()), favourites.len()) { favourites[i] = Favourite { name: names[i], count: counts[i] } }
+    favourites
+}
+
+/// SanityCheck: only an empty slot has no ability.
+priv fn check_abilities(slots: [u16], mut abilities: Vec<u16>) needs { std.Log } {
+    for i in 0..std.num.min(slots.len(), abilities.len()) {
+        if slots[i] == NO_QUICK_SLOT { abilities[i] = NO_QUICK_SLOT } else if abilities[i] == NO_QUICK_SLOT {
+            gemrb.log.error("World", "A quick slot of the saved game has a thing but no ability")
+            abilities[i] = 0
+        }
+    }
+}
+
+/// The variables of the game and, in PST, those of the killed ones. A game that begins has those of var.var.
+priv fn World.load_variables(mut world: World, data: gemrb.formats.SavedGame) needs { gemrb.res.Resources } {
+    let spaced = gemrb.strings.VarName.from_field(std.bytes.of_str(gemrb.formats.SPACED_VARIABLE))
+    let variables = if data.variables.is_empty() { initial_values(gemrb.strings.ResRef.new("GLOBAL")) } else { data.variables.clone() }
+    for entry in variables {
+        // D1210
+        let name = if entry.name == spaced { gemrb.strings.VarName.from_bytes(entry.name.to_bytes()) } else { entry.name }
+        world.game.core.locals.insert(name, entry.value)
+    }
+    if world.rules.has(gemrb.ie.GFFlags.HAS_KAPUTZ) {
+        let killed = if data.kill_vars.is_empty() { initial_values(gemrb.strings.ResRef.new("KAPUTZ")) } else { data.kill_vars.clone() }
+        for entry in killed { world.game.kill_vars.insert(entry.name, entry.value) }
+    }
+    let chapter = gemrb.strings.VarName.new("CHAPTER")
+    // PST ends with such a variable
+    if !world.rules.has(gemrb.ie.GFFlags.NO_NEW_VARIABLES) && !world.game.core.locals.contains(chapter) { world.game.core.locals.insert(chapter, std.u32.MAX) }
 }
 
 /// What HandleFlags does for a game that starts: slots without holes, then the area of the first selected member.
-pub fn World.enter_game(mut world: World) needs { Creatures, GuiRules, Effects, std.Log, gemrb.res.Resources } fails { AreaError } { let _ = world.next_id }
+pub fn World.enter_game(mut world: World) needs { Creatures, GuiRules, Effects, std.Log, gemrb.res.Resources } fails { AreaError } {
+    world.report(.Refresh(EF_EXPANSION))
+    world.consolidate_party()
+    let .Some(id) = world.first_selected_member() else { return }
+    let name = match world.actor(id) { .Some(actor) => actor.motion.area_name, .None => return }
+    let _ = world.load_area(name)?
+    world.change_map(id, true)
+}

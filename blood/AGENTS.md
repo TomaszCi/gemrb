@@ -488,7 +488,7 @@ What the world asks others for, and who fills it in:
 | service `GuiRules`, now only `GuiRules.Off` | `can_level_up` and `apply_feats`, whose results the world needs at once. `can_level_up` will get `mut World`, as a script needs it (decided on 2026-12-31, not in the code yet) | WS-15 |
 | service `Creatures`, layers `Creatures.Files` and `Creatures.Off` | makes an actor from a CRE file | done |
 | `remove_area`, `exit_spawns` | dropping an area that nobody needs, after it was saved. Until then `World.areas` only grows | WS-14 |
-| `change_map` with `forced` | the first area of a game that starts or is loaded. It is not `pub` yet | WS-14, WS-16 |
+| `change_map` with `forced` | the first area of a game that starts or is loaded, as `enter_game` does it | WS-16 |
 | `World.events` of `WorldEvent` | messages, sounds, songs, windows, pauses, fades, movies | WS-10, WS-15, WS-16 |
 | `World.control`, `World.texts`, `World.tick` and the picture | the main loop, the input, the options and all pixels | WS-16 |
 
