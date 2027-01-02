@@ -147,12 +147,15 @@ if [ -n %q ]; then ssh-keygen -q -R %q >/dev/null 2>&1 || true; rm -f ~/.ssh/kno
   [ -n "$hk" ] || log "WARNING: could not read git server host key; container uses accept-new for $GIT_ALIAS"
 }
 
-# Give git in the container the host's GitHub token. It goes over stdin into RAM (/dev/shm), never to
+# Give git in the container the host's GitHub token: GH_TOKEN_GEM, else the gh login's. It goes over stdin into RAM (/dev/shm), never to
 # disk or `docker inspect`, and is gone when the container stops; resume sends a fresh one.
-# shortcut: gh tokens expire after hours; suspend and resume a long-lived container to refresh.
+# shortcut: gh login tokens expire after hours; suspend and resume a long-lived container to refresh.
 setup_github_access() { # setup_github_access <port>
-  local token; token="$(gh auth token --hostname github.com 2>/dev/null)" || true
-  [ -n "$token" ] || { log "WARNING: no GitHub token on the host (run 'gh auth login'); git push will fail"; return 0; }
+  local token="${GH_TOKEN_GEM:-}"
+  # Orca's own environment lacks GH_TOKEN_GEM: it is a fish universal variable.
+  [ -n "$token" ] || token="$(fish -c 'echo $GH_TOKEN_GEM' 2>/dev/null)" || true
+  [ -n "$token" ] || token="$(gh auth token --hostname github.com 2>/dev/null)" || true
+  [ -n "$token" ] || { log "WARNING: no GitHub token on the host (set GH_TOKEN_GEM or run 'gh auth login'); git push will fail"; return 0; }
   printf '%s\n' "$token" | ssh_run "$1" 'set -e; umask 077; cat > /dev/shm/gh-token
 git config --global credential.https://github.com.helper "!f() { [ \"\$1\" != get ] || { echo username=x-access-token; echo \"password=\$(cat /dev/shm/gh-token)\"; }; }; f"' >&2
 }
