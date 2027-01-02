@@ -19,8 +19,8 @@ Stage 1 is split. The planner of stage 2 adds its slices to `design.md`, its req
 - [ ] 2.1.7 Stage 1, slice 4 areas that go, vectors and tests: T102 to T104 as changed, T850 and T853 to T858 with D1190 to D1193 and D1195, and T628 without its own drop. Also what slice 3 left without a test: a game loaded over a running one. Nothing new for PST, which waits for phase 4 (`migration/blood/03-phases.md`)
 - [ ] 2.1.8 Stage 1, slice 4 areas that go, implementation: `read_archive`, `saved_areas.blood`, the loop in `update_game`
 - [ ] 2.1.9 Stage 1 documents: the rows of D1190 to D1195 and D1203 to D1213 in `blood/AGENTS.md` (each at the latest with its test, or T625 fails), the lines 316, 490 and 491 there, and the "Inherited obligations" that are done
-- [ ] 2.1.10 Stage 1 review, round 1, over all four slices. Each wrong version that survives gets a test or a reason
-- [ ] 2.1.11 Stage 1 review, round 2: the corrections of round 1, with at most 15 wrong versions
+- [ ] 2.1.10 Stage 1 review, the only round (decided by the user on 2027-01-02), over all four slices. Only high findings are corrected, each with a test
+- [ ] 2.1.11 Stage 1, the rest of the review: each other finding and each wrong version that survives is written down as an open point, with one open task for them
 - [ ] 2.1.12 Stage 1 gate: `vectors_e2e.py`, then `blood/check.sh full`
 - [ ] 2.1.13 Stage 1 commit, with `next-stage.md` for stage 2
 - [ ] 2.2 Stage 2: the list of saves, slots, quick and automatic saves, files that survive a full disk, pictures, `can_save`, NPCs by level, characters as files, `Test_SaveGame` with the tag `game`. D1196 to D1202
