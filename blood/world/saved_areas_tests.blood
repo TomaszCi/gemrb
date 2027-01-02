@@ -1,0 +1,980 @@
+// SPDX-FileCopyrightText: 2026 Contributors to the GemRB project <https://gemrb.org>
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+/// Areas that go, and whole saved games. The comments of blood/e2e/WorldVectorsSaves.h tell who is where, and in which order the values are drawn.
+namespace gemrb.world
+
+const GONE_SEED: u64 = 8720
+const LEFT_SEED: u64 = 8721
+const NOT_SAVED_SEED: u64 = 8722
+const KNOWN_SEED: u64 = 8723
+
+const ESCAPE_AREA: u16 = 108
+
+/// TwoAreas: a member at 600,900 in the first area, which is the current one, and the second one
+priv fn two_areas(current: str, other: str, seed: u64, master: bool = false) -> (World, AreaId, AreaId) needs { Creatures, GuiRules, Effects, std.Log, gemrb.res.Resources } fails {
+    AreaError, NotFound
+} {
+    let world = saved_world(seed)
+    world.game.time = 30000
+    if master { world.game.master_areas.push(resource(other)) }
+    let first = demo_area(mut world, current)?
+    world.game.current_area = resource(current)
+    let _ = add_member(mut world, first, at(600, 900))?
+    let second = demo_area(mut world, other)?
+    world.game.current = .Some(first)
+    // the demo game that C++ has loaded before gives it, or a master area stays once
+    world.game.other_area = resource("AR0100")
+    (world, first, second)
+}
+
+priv fn areas_now(world: World) -> str {
+    let names = [res_text(area.name) for area in world.areas]
+    "${std.text.join(names, ",")} other ${res_text(world.game.other_area)}"
+}
+
+priv fn areas_after_tick(mut world: World) -> str needs { std.Log, gemrb.res.Resources, Effects, GuiRules, Creatures, Scripts } {
+    world.update_scripts(CLOCK_START)
+    areas_now(world)
+}
+
+priv fn door_of_area(world: World, area: AreaId) -> DoorId fails { NotFound } { DoorId { area, id: world.area(area).get()?.doors[0].core.id } }
+
+priv fn is_first_door_open(world: World, area: AreaId) -> bool fails { NotFound } { world.area(area).get()?.doors[0].open }
+
+priv fn open_first_door(mut world: World, area: AreaId) fails { NotFound } {
+    let door = door_of_area(world, area)?
+    world.set_door_open(door, true, false, 0, false)
+}
+
+// which areas go
+
+const REASONS: [str; 13] = ["neutral", "enemy", "pc", "familiar", "ally", "looks like a pc", "was a familiar", "member", "kept", "exit", "chaser", "cutscene", "limbo"]
+
+priv fn begin_reason(mut world: World, who: ActorId, title: str) needs { GuiRules, Effects, std.Log, gemrb.res.Resources } {
+    let allegiance = gemrb.ie.IE_EA
+    let member = world.game.party[0].id
+    match title {
+        "enemy" => put_stats(mut world, who, [(allegiance, gemrb.ie.EA_ENEMY)]),
+        "pc" => put_stats(mut world, who, [(allegiance, gemrb.ie.EA_PC)]),
+        "familiar" => put_stats(mut world, who, [(allegiance, gemrb.ie.EA_FAMILIAR)]),
+        "ally" => put_stats(mut world, who, [(allegiance, gemrb.ie.EA_ALLY)]),
+        "looks like a pc" => { let _ = world.modify_actor(who) { mut a => a.modified[allegiance.to_u64()] = gemrb.ie.EA_PC } }
+        "was a familiar" => { let _ = world.modify_actor(who) { mut a => a.base[allegiance.to_u64()] = gemrb.ie.EA_FAMILIAR } }
+        "member" => { let _ = world.join_party(who, JP_JOIN) }
+        "kept" => { let _ = world.add_npc(who) }
+        "exit" => { let _ = world.modify_actor(who) { mut a => a.core.flags |= IF_USEEXIT } }
+        "chaser" => { let _ = world.modify_actor(who) { mut a => a.core.current = CurrentAction { action: .Some(Action { id: 23 }), target: member } } }
+        "cutscene" => world.control.cutscene_runner = who.id,
+        "limbo" => put_stats(mut world, who, [(gemrb.ie.IE_MC_FLAGS, gemrb.ie.MC_LIMBO_CREATURE)]),
+        _ => {}
+    }
+}
+
+priv fn end_reason(mut world: World, who: ActorId, title: str) needs { Creatures, GuiRules, Effects, std.Log, gemrb.res.Resources } fails { AreaError } {
+    match title {
+        "pc" | "familiar" | "looks like a pc" => put_stats(mut world, who, [(gemrb.ie.IE_EA, gemrb.ie.EA_NEUTRAL)]),
+        "member" => world.move_between_areas(who, resource("ar0100"), at(700, 900), .None)?,
+        "exit" => { let _ = world.modify_actor(who) { mut a => a.core.flags &= ~IF_USEEXIT } }
+        "cutscene" => world.control.cutscene_runner = 0,
+        "limbo" => put_stats(mut world, who, [(gemrb.ie.IE_MC_FLAGS, 0)]),
+        _ => {}
+    }
+}
+
+/// An area goes in the first tick in which nobody keeps it. The chaser does not keep his in C++ either (open point 16).
+test "T854 areas that stay and areas that go" {
+    provide { std.sys.Host, std.Log.Null } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        provide { gemrb.res.Live(equipment_files("bg2", t.path())?), Creatures.Files, Noted, Answers } {
+            let lines: Vec<str> = []
+            for title in REASONS {
+                let (world, _, other) = two_areas("ar0100", "ar0110", GONE_SEED)?
+                let who = put_creature(mut world, other, .Protagon, at(400, 400))?
+                put_stats(mut world, who, [(gemrb.ie.IE_EA, gemrb.ie.EA_NEUTRAL), (gemrb.ie.IE_MC_FLAGS, 0)])
+                begin_reason(mut world, who, title)
+                let text = areas_after_tick(mut world)
+                text = "$text | ${areas_after_tick(mut world)}"
+                if world.area(other).is_some() {
+                    end_reason(mut world, who, title)?
+                    text = "$text | over ${areas_after_tick(mut world)}"
+                }
+                lines.push("$title: $text")
+            }
+            {
+                let world = saved_world(GONE_SEED)
+                let only = demo_area(mut world, "ar0110")?
+                let _ = add_member(mut world, only, at(400, 400))?
+                world.game.other_area = resource("")
+                lines.push("alone: ${areas_after_tick(mut world)}")
+            }
+            for before in ["", "AR0500"] {
+                let (world, _, _) = two_areas("ar0100", "ar0110", GONE_SEED, true)?
+                world.game.other_area = resource(before)
+                let text = areas_now(world)
+                for _ in 0..3 { text = "$text | ${areas_after_tick(mut world)}" }
+                // D1190: C++ passes over the current area behind the one that goes, which would be the other area from then on
+                if before == "AR0500" { text = text.replace("| ar0100 other ar0100", "| ar0100 other AR0500") }
+                lines.push("master: $text")
+            }
+            assert_lines(lines, "areas that go", [])?
+        }
+    }
+}
+
+test "T855 three areas of which two can go (D1190)" {
+    provide { std.sys.Host, std.Log.Null } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        std.sys.Fs.write("${t.path()}/ar0120.are", std.sys.Fs.read("demo/override/ar0110.are")?)?
+        provide { gemrb.res.Live(equipment_files("bg2", t.path())?), Creatures.Files, Noted, Answers } {
+            let (world, first, _) = two_areas("ar0100", "ar0110", KNOWN_SEED)?
+            let _ = world.load_area(resource("ar0120"))?
+            let known = known_lines("three areas of which two can go (D1190)")?
+            // C++ passes over the area behind one that goes
+            assert known.len() == 3 && known[0].starts_with("ar0100,ar0120 ") && known[1].starts_with("ar0100 ")
+            assert areas_after_tick(mut world) == known[1]
+            assert world.game.current == .Some(first)
+            for name in ["ar0110.are", "ar0120.are"] { assert world.saved_files.contains_str(name) }
+        }
+    }
+}
+
+// what an area leaves behind
+
+priv fn who_list(world: World, ids: [ActorId]) -> str fails { NotFound } {
+    let text = ""
+    for id in ids { text = "$text ${var_text(world.actor(id).get()?.core.name)}" }
+    text
+}
+
+/// A changed area as C++ has its bytes, out of the changed files
+priv fn member_as_cpp(world: World, name: str) -> Vec<u8> fails { NotFound, gemrb.res.BadArchive, gemrb.formats.BadFormat } {
+    let game = area_game(world)
+    as_cpp(.Area(gemrb.formats.read_area(gemrb.streams.Reader.new(world.saved_files.get(name)?.bytes()?), game)?, game))
+}
+
+test "T853 and T855 what an area leaves behind" {
+    provide { std.sys.Host, std.Log.Null } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        provide { gemrb.res.Live(equipment_files("bg2", t.path())?), Creatures.Files, Noted, Answers } {
+            let (world, current, other) = two_areas("ar0110", "ar0100", LEFT_SEED)?
+            let inputs = gemrb.testkit.Inputs.new(LEFT_SEED)
+            let now = world.game.time
+            // as in world_to_save
+            let place = world.find_area(other).get()?
+            world.areas[place].rest.creatures[2] = resource("")
+            open_first_door(mut world, other)?
+            for _ in 0..2 { world.drop_item(other, at(500, 500), InventoryItem { item: any_item(mut inputs) }) }
+            let kept: Vec<ActorId> = []
+            for n in 0i32..15 {
+                let who = put_creature(mut world, other, .Rabbit, at(200 + 40 * (n % 8), 700 + 40 * (n / 8)))?
+                let allegiance = match n {
+                    6 => gemrb.ie.EA_ENEMY,
+                    7 => gemrb.ie.EA_GOODCUTOFF,
+                    14 => gemrb.ie.EA_CONTROLLED,
+                    _ => gemrb.ie.EA_NEUTRAL,
+                }
+                put_stats(mut world, who, [(gemrb.ie.IE_EA, allegiance), (gemrb.ie.IE_MC_FLAGS, if n == 2 { gemrb.ie.MC_KEEP_CORPSE } else if n == 5 { gemrb.ie.MC_IGNORE_RETURN } else { 0 })])
+                if n < 4 || n == 12 { put_stats(mut world, who, [(gemrb.ie.IE_STATE_ID, gemrb.ie.STATE_DEAD)]) }
+                let _ = world.modify_actor(who) { mut a =>
+                    a.core.name = variable("Who$n")
+                    a.motion.home = if n == 8 { at(0, 0) } else if n == 9 { at(-1, -1) } else { at(1000, 800) }
+                    if n < 4 || n == 12 { a.timers.removal = if n == 0 || n == 12 { now + 1 } else { now } }
+                    if n >= 4 && n < 14 && n != 10 { a.motion.random_walks = 2 }
+                    if n == 11 { a.schedule = 0 }
+                }
+                if n == 3 || n == 13 {
+                    let _ = world.add_npc(who)
+                    kept.push(who)
+                }
+                if n == 14 {
+                    put_stats(mut world, who, [(gemrb.ie.IE_SEX, gemrb.ie.SEX_SUMMON)])
+                    let _ = world.select_actor(who, true, SELECT_QUIET)
+                }
+            }
+            for (name, x) in [("Near", 700i32), ("Leaves", 800), ("Nowhere", 900), ("Here", 300)] {
+                let who = put_creature(mut world, current, .Rabbit, at(x, 600))?
+                let _ = world.modify_actor(who) { mut a => a.core.name = variable(name) }
+                kept.push(who)
+                if name == "Here" {
+                    put_stats(mut world, who, [(gemrb.ie.IE_SEX, gemrb.ie.SEX_SUMMON), (gemrb.ie.IE_EA, gemrb.ie.EA_CONTROLLED)])
+                    let _ = world.select_actor(who, true, SELECT_QUIET)
+                    continue
+                }
+                put_stats(mut world, who, [(gemrb.ie.IE_EA, gemrb.ie.EA_FAMILIAR)])
+                let _ = world.add_npc(who)
+                if name == "Leaves" { let _ = world.modify_actor(who) { mut a => a.core.current = CurrentAction { action: .Some(Action { id: ESCAPE_AREA }) } } }
+                if name == "Nowhere" { world.move_actor(who, .None)? }
+            }
+            let lines: Vec<str> = ["selected${who_list(world, world.game.selected)?}"]
+            world.rng = gemrb.rng.Rng.new(LEFT_SEED)
+            let before = world.rng.clone()
+            let has_gone = world.drop_area(other)
+            lines.push("answer ${bit(has_gone)} draws ${draws(mut before, world.rng)} ${areas_now(world)}")
+            assert has_gone && world.area(other).is_none()
+            check_saved(mut lines, "areas", "left.are", member_as_cpp(world, "ar0100.are")?)?
+            for id in kept {
+                let a = world.actor(id).get()?
+                lines.push("${var_text(a.core.name)} ${point_text(a.core.position)} area ${res_text(a.motion.area_name)} ${if a.core.area.is_some() { "inside" } else { "outside" }} selected ${a.motion.selected}")
+            }
+            lines.push("selected${who_list(world, world.game.selected)?}")
+            lines.push("others${who_list(world, world.game.npcs)?}")
+            let again = world.load_area(resource("ar0100"))?
+            let size = world.area(again).get()?.actors.len()
+            let bytes = saved_area(mut world, again)?
+            lines.push("again $size door ${bit(is_first_door_open(world, again)?)} ${bytes.len()} ${gemrb.testkit.hex64(gemrb.testkit.hash_bytes(bytes))}")
+            assert_lines(lines, "what an area leaves behind", [])?
+        }
+    }
+}
+
+/// The paths that somebody asked for in the area do not wait any more.
+test "T855 the paths of an area that goes" {
+    provide { std.sys.Host, std.Log.Null } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        provide { gemrb.res.Live(equipment_files("bg2", t.path())?), Creatures.Files, Noted, Answers } {
+            let (world, _, other) = two_areas("ar0100", "ar0110", KNOWN_SEED)?
+            world.paths.mode = .Queued
+            let goes = put_creature(mut world, other, .Rabbit, at(400, 400))?
+            let stays = world.game.party[0]
+            world.walk_to(goes, at(500, 500))
+            world.walk_to(stays, at(700, 900))
+            assert [request.actor for request in world.paths.waiting] == [goes, stays]
+            assert world.drop_area(other)
+            assert [request.actor for request in world.paths.waiting] == [stays]
+        }
+    }
+}
+
+/// An area that stays is not entered by those who come when it goes, and they come once.
+test "T855 spawns for leaving in an area that stays (D1191)" {
+    provide { std.sys.Host, std.Log.Null } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        provide { gemrb.res.Live(equipment_files("bg2", t.path())?), Creatures.Files, Noted, Answers } {
+            let known = known_lines("spawns for leaving in an area that stays (D1191)")?
+            let text = std.text.join([line[4..].clone() for line in known if line.starts_with("ini ")], "\n")
+            // C++ brings one more after each 15 ticks of the game
+            assert known.filter({ line => !line.starts_with("ini ") }).len() == 8
+            assert known[known.len() - 1].ends_with(" there 1 rabbits 4")
+            for allegiance in [gemrb.ie.EA_NEUTRAL, gemrb.ie.EA_PC] {
+                let (world, _, other) = two_areas("ar0100", "ar0110", KNOWN_SEED)?
+                let reader = gemrb.streams.Reader.new(std.bytes.of_str(text.replace("%d", "$allegiance")))
+                world.enter_spawns(other, gemrb.formats.SpawnFile.parse(gemrb.formats.Ini.parse(mut reader, "ar0110"), "ar0110", 0))?
+                let limbo: Option<ActorId> = if allegiance == gemrb.ie.EA_NEUTRAL { .Some(put_creature(mut world, other, .Protagon, at(400, 400))?) } else { .None }
+                if limbo is .Some(who) { put_stats(mut world, who, [(gemrb.ie.IE_EA, gemrb.ie.EA_NEUTRAL), (gemrb.ie.IE_MC_FLAGS, gemrb.ie.MC_LIMBO_CREATURE)]) }
+                for tick in 0u64..4 {
+                    if limbo is .Some(who) { if tick == 3 { put_stats(mut world, who, [(gemrb.ie.IE_MC_FLAGS, 0)]) } }
+                    world.game.time += 16
+                    world.update_scripts(CLOCK_START)
+                    if limbo.is_some() && tick == 3 { continue }
+                    assert world.area(other).get()?.actors.len() == 1
+                }
+                if limbo.is_some() {
+                    let format = area_game(world)
+                    assert world.area(other).is_none()
+                    assert gemrb.formats.read_area(gemrb.streams.Reader.new(world.saved_files.get("ar0110.are")?.bytes()?), format)?.actors.len() == 2
+                    continue
+                }
+                // the one who came keeps the area until he does not belong to us any more, and nobody comes after him
+                put_stats(mut world, world.area(other).get()?.actors[0], [(gemrb.ie.IE_EA, gemrb.ie.EA_NEUTRAL)])
+                let format = area_game(world)
+                world.game.time += 16
+                world.update_scripts(CLOCK_START)
+                assert world.area(other).is_none()
+                assert gemrb.formats.read_area(gemrb.streams.Reader.new(world.saved_files.get("ar0110.are")?.bytes()?), format)?.actors.len() == 1
+            }
+        }
+    }
+}
+
+test "T855 a familiar without a party when an area goes (D1192)" {
+    provide { std.sys.Host, std.Log.Null } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        provide { gemrb.res.Live(equipment_files("bg2", t.path())?), Creatures.Files, Noted, Answers } {
+            assert known_lines("a familiar without a party when an area goes (D1192)")? == ["1 member no crash", "0 member crash"]
+            for has_member in [true, false] {
+                let world = saved_world(KNOWN_SEED)
+                let here = demo_area(mut world, "ar0100")?
+                if has_member { let _ = add_member(mut world, here, at(600, 900))? }
+                let familiar = put_creature(mut world, here, .Rabbit, at(700, 600))?
+                put_stats(mut world, familiar, [(gemrb.ie.IE_EA, gemrb.ie.EA_FAMILIAR)])
+                let _ = world.add_npc(familiar)
+                let other = demo_area(mut world, "ar0110")?
+                world.game.current = .Some(here)
+                assert world.drop_area(other)
+                assert world.area(other).is_none()
+                assert (world.actor(familiar).get()?.core.position == at(700, 600)) == !has_member
+            }
+        }
+    }
+}
+
+test "T856 areas that are not saved" {
+    provide { std.sys.Host, std.Log.Null } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        provide { gemrb.res.Live(equipment_files("bg2", t.path())?), Creatures.Files, Noted, Answers } {
+            let (world, _, area) = two_areas("ar0110", "ar0100", NOT_SAVED_SEED)?
+            let lines: Vec<str> = ["first door ${bit(is_first_door_open(world, area)?)}"]
+            open_first_door(mut world, area)?
+            for title in ["second", "third"] {
+                let answer = bit(world.drop_area(area))
+                lines.push("goes $answer file ${bit(world.saved_files.contains_str("ar0100.are"))}")
+                area = world.load_area(resource("ar0100"))?
+                let index = world.find_area(area).get()?
+                lines.push("$title door ${bit(is_first_door_open(world, area)?)} flags ${world.areas[index].flags}")
+                world.areas[index].flags |= NO_SAVE
+            }
+            assert_lines(lines, "areas that are not saved", [])?
+        }
+    }
+}
+
+/// The names of the areas after a passage of the main loop
+priv fn names_after_pass(mut world: World, now: u64) -> Vec<str> needs { std.Log, gemrb.res.Resources, Effects, GuiRules, Creatures, Scripts } {
+    let _ = world.tick(now)
+    [std.text.ascii_lower_str(res_text(area.name)) for area in world.areas]
+}
+
+test "T853 an area that goes and comes back" {
+    provide { std.sys.Host, std.Log.Null } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        provide { gemrb.res.Live(equipment_files("demo", t.path())?), Creatures.Files, Noted, Answers } {
+            let world = vector_world(KNOWN_SEED)?
+            let home = world.game.current.get()?
+            let member = add_member(mut world, home, at(600, 900))?
+            let _ = world.select_actor(member, true, SELECT_QUIET)
+            world.game.current_area = resource("ar0100")
+            world.game.other_area = resource("ar0100")
+            let inputs = gemrb.testkit.Inputs.new(KNOWN_SEED)
+            open_first_door(mut world, home)?
+            for _ in 0..2 { world.drop_item(home, at(500, 500), InventoryItem { item: any_item(mut inputs) }) }
+            let things = [slot.clone().get()?.item.name for slot in world.container(world.pile_at(home, at(500, 500)).get()?).get()?.inventory.slots]
+            assert names_after_pass(mut world, CLOCK_START + 100) == ["ar0100"]
+
+            world.move_party(resource("ar0110"), at(400, 400), .None)?
+            for i in 2u64..6 { assert names_after_pass(mut world, CLOCK_START + i * 100) == ["ar0110"] }
+            assert world.area(home).is_none() && world.saved_files.contains_str("ar0100.are")
+            assert world.actor(member).get()?.core.area == world.game.current
+
+            world.move_party(resource("ar0100"), at(600, 900), .None)?
+            for i in 6u64..10 { assert names_after_pass(mut world, CLOCK_START + i * 100) == ["ar0100"] }
+            let back = world.game.current.get()?
+            assert back != home && is_first_door_open(world, back)?
+            let pile = world.pile_at(back, at(500, 500)).get()?
+            assert things.len() == 2 && [slot.clone().get()?.item.name for slot in world.container(pile).get()?.inventory.slots] == things
+        }
+    }
+}
+
+// changed files
+
+/// What the log got. The errors count.
+service Written { fn errors() -> u64 }
+
+layer CountingLog: std.Log, Written {
+    let count: std.sync.Mutex<u64> = std.sync.Mutex.new(0u64)
+    fn enabled(_level: std.log.Level, _target: str) -> bool { true }
+    fn emit(severity: std.log.Level, _target: str, _ctx: Option<std.log.SpanContext>, _msg: str, _fields: [std.log.Field]) {
+        if severity == .Error { count.with { mut n => n += 1 } }
+    }
+    fn begin_span(_level: std.log.Level, _target: str, _parent: Option<std.log.SpanContext>, _name: str, _fields: [std.log.Field]) -> Option<std.log.SpanOpen> { .None }
+    fn end_span(move open: std.log.SpanOpen, _status: std.log.SpanStatus, _fields: [std.log.Field]) { let _ = std.log.SpanOpen.into_parts(move open) }
+    fn errors() -> u64 { count.with { mut n => std.mem.take(mut n) } }
+}
+
+test "T853 the changed files come before those of the game" {
+    provide { std.sys.Host, std.Log.Null } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        write_vector_store(t.path(), "v1")?
+        provide { gemrb.res.Live(equipment_files("bg2", t.path())?), Creatures.Files, Noted, Answers } {
+            let world = saved_world(KNOWN_SEED)
+            let format = area_game(world)
+            let data = gemrb.formats.read_area(gemrb.streams.Reader.new(std.sys.Fs.read("demo/override/ar0110.are")?), format)?
+            assert data.fog != 77
+            data.fog = 77
+            world.saved_files.insert("ar0110.are", gemrb.res.SavedMember.pack("ar0110.are", gemrb.formats.write_area(data, format)))
+            let store = gemrb.formats.read_store(gemrb.streams.Reader.new(std.sys.Fs.read("${t.path()}/shop.sto")?))?
+            assert store.buy_markup != 177
+            store.buy_markup = 177
+            world.saved_files.insert("shop.sto", gemrb.res.SavedMember.pack("shop.sto", gemrb.formats.write_store(store)))
+            for name in ["ar0110", "AR0110"] {
+                let id = world.load_area(resource(name))?
+                assert world.area(id).get()?.fog == 77
+                assert world.remove_area(id)
+            }
+            assert world.load_shop(resource("SHOP"))
+            assert world.shops.get(resource("SHOP"))?.store.buy_markup == 177
+        }
+    }
+}
+
+test "T853 a changed file that cannot be read (D1195)" {
+    provide { std.sys.Host, CountingLog } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        write_vector_store(t.path(), "v1")?
+        provide { gemrb.res.Live(equipment_files("bg2", t.path())?), Creatures.Files, Noted, Answers } {
+            let garbage = std.bytes.of_str("neither an area nor a store")
+            let broken = gemrb.res.SavedMember.pack("x", garbage)
+            broken.packed = garbage.clone()
+            for member in [gemrb.res.SavedMember.pack("x", garbage), broken] {
+                let world = saved_world(KNOWN_SEED)
+                for name in ["ar0110.are", "shop.sto"] { world.saved_files.insert(name.clone(), gemrb.res.SavedMember { name: name.clone(), size: member.size, packed: member.packed.clone() }) }
+                let _ = Written.errors()
+                let refused = try {
+                    let _ = world.load_area(resource("ar0110"))?
+                    false
+                } catch { AreaError { .. } => true }
+                assert refused && world.areas.is_empty()
+                assert Written.errors() > 0
+                assert !world.load_shop(resource("shop"))
+                assert world.shops.is_empty() && Written.errors() > 0
+                // they are still there
+                assert world.saved_files.len() == 2
+            }
+        }
+    }
+}
+
+// whole saved games
+
+/// The files of a saved game on the disk
+struct SaveFolder { gam: Vec<u8>, wmps: Vec<Vec<u8>>, sav: Option<Vec<u8>> }
+
+fn folder_of(world: World, saved: SavedWorld) -> SaveFolder {
+    SaveFolder { gam: gemrb.formats.write_saved_game(saved.game, features_of(world)), wmps: [gemrb.formats.write_world_maps(saved.maps)], sav: .Some(saved.archive()) }
+}
+
+fn load_folder(mut world: World, files: SaveFolder) needs { Creatures, GuiRules, Effects, std.Log, gemrb.res.Resources, gemrb.strings.Iconv } fails { BadSave } {
+    let saved = read_saved_world(world.rules, files.gam, files.wmps, files.sav)?
+    world.load_game(saved, ENCODING)
+}
+
+priv fn members_of(files: SaveFolder) -> Vec<gemrb.res.SavedMember> fails { NotFound, gemrb.res.BadArchive } {
+    let bytes = files.sav.clone().get()?
+    let r = gemrb.streams.Reader.new(bytes)
+    gemrb.res.read_archive(mut r)?
+}
+
+/// The demo with two members in ar0100, whose first door is open and where things lie, and with ar0110, which the party has left, a store in which something was sold, and a text of the player
+priv fn game_to_save() -> World needs { Creatures, GuiRules, Effects, std.Log, gemrb.res.Resources, Scripts, std.sys.Fs } fails {
+    AreaError, NotFound, std.sys.IoError, gemrb.formats.BadFormat
+} {
+    let (world, here, other) = two_areas("ar0100", "ar0110", KNOWN_SEED)?
+    world.control.viewport = gemrb.geom.Region.new(0, 0, 640, 480)
+    world.game.version = .Tob
+    // as it is when somebody enters ar0100
+    world.game.last_master_area = resource("AR0100")
+    world.maps = maps_of("demo/override/worldmap.wmp")?
+    let second = add_member(mut world, here, at(700, 900))?
+    let _ = world.select_actor(second, true, SELECT_REPLACE)
+    let inputs = gemrb.testkit.Inputs.new(KNOWN_SEED)
+    open_first_door(mut world, here)?
+    for area in [here, other] {
+        for x in [500i32, 700] { world.drop_item(area, at(x, 500), InventoryItem { item: any_item(mut inputs) }) }
+    }
+    let _ = world.drop_area(other)
+    assert world.load_shop(resource("shop"))
+    assert world.add_to_shop(resource("shop"), InventoryItem { item: any_item(mut inputs) })
+    let number = world.custom_strings.next_strref()
+    let _ = world.custom_strings.update(number, b"A note of the player")
+    world
+}
+
+/// The same names and the same unpacked bytes in both saves
+priv fn assert_same_folder(first: SaveFolder, second: SaveFolder) needs { std.test.Asserts } fails { NotFound, gemrb.res.BadArchive } {
+    assert_same_file("game", second.gam, first.gam)
+    assert second.wmps.len() == first.wmps.len()
+    for i in 0..first.wmps.len() { assert_same_file("maps $i", second.wmps[i], first.wmps[i]) }
+    let (before, after) = (members_of(first)?, members_of(second)?)
+    assert [member.name.clone() for member in after] == [member.name.clone() for member in before]
+    for i in 0..before.len() { assert_same_file(before[i].name, after[i].bytes()?, before[i].bytes()?) }
+}
+
+/// This test needs no installed game and always runs.
+test "T858 load, save and load the demo game" {
+    provide { std.sys.Host, std.Log.Null, gemrb.strings.Iconv } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        write_vector_store(t.path(), "v1")?
+        provide { gemrb.res.Live(equipment_files("demo", t.path())?), Creatures.Files, Noted, Answers } {
+            let world = game_to_save()?
+            let first = folder_of(world, world.save_all(ENCODING))
+            assert [member.name.clone() for member in members_of(first)?] == ["ar0100.are", "ar0110.are", "shop.sto", "default.tot", "default.toh"]
+
+            let again = saved_world(KNOWN_SEED + 1)
+            again.control.viewport = world.control.viewport
+            load_folder(mut again, first)?
+            assert again.areas.is_empty() && again.saved_files.len() == 3
+            again.enter_game()?
+            assert again.game.party.len() == 2 && again.game.time == world.game.time
+            assert is_first_door_open(again, again.game.current.get()?)?
+            assert again.custom_strings.toh() == world.custom_strings.toh() && again.custom_strings.tot() == world.custom_strings.tot()
+            assert again.load_shop(resource("shop"))
+            let second = folder_of(again, again.save_all(ENCODING))
+            assert_same_folder(first, second)?
+        }
+    }
+}
+
+/// The areas stay, and the stores are read again by the next visit (`GameData.cpp:402`).
+test "T857 what is saved goes on" {
+    provide { std.sys.Host, std.Log.Null, gemrb.strings.Iconv } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        write_vector_store(t.path(), "v1")?
+        provide { gemrb.res.Live(equipment_files("demo", t.path())?), Creatures.Files, Noted, Answers } {
+            let world = game_to_save()?
+            let here = world.game.current.get()?
+            let store = world.shops.get(resource("shop"))?.saved()
+            let format = area_game(world)
+            let area = gemrb.formats.write_area(world.save_area(here).get()?, format)
+            let (actors, next_id) = (world.area(here).get()?.actors.clone(), world.next_id)
+            let saved = world.save_all(ENCODING)
+            assert world.area(here).get()?.actors == actors && world.next_id == next_id
+            assert world.game.current == .Some(here) && world.game.party.len() == 2
+            assert world.shops.is_empty()
+            assert_same_file("store", world.saved_files.get("shop.sto")?.bytes()?, gemrb.formats.write_store(store))
+            assert_same_file("area", world.saved_files.get("ar0100.are")?.bytes()?, area)
+            assert saved.maps.len() == world.maps.len() && saved.files.len() == 3
+            assert world.load_shop(resource("shop"))
+            assert world.shops.get(resource("shop"))?.store.items.len() == store.items.len()
+        }
+    }
+}
+
+priv fn bg1_folder() -> SaveFolder needs { std.sys.Fs } fails { std.sys.IoError } {
+    let folder = gemrb.testkit.fixture_path("saves/0 - bg1")
+    SaveFolder { gam: std.sys.Fs.read("$folder/baldur.gam")?, wmps: [std.sys.Fs.read("$folder/worldmap.wmp")?], sav: .Some(std.sys.Fs.read("$folder/baldur.sav")?) }
+}
+
+/// C++ makes the files of the custom strings when it loads a game, so they are always there (`TlkOverride.cpp:287`).
+test "T857 the archive of a saved game" {
+    provide { std.sys.Host, std.Log.Null, gemrb.strings.Iconv } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        provide { gemrb.res.Live(equipment_files("bg1", t.path())?), Creatures.Files, Noted, Answers } {
+            let world = saved_world(KNOWN_SEED)
+            let loaded = bg1_folder()?
+            load_folder(mut world, loaded)?
+            assert world.game.party.len() == 6 && world.saved_files.len() == 161
+            let shop = resource("friend")
+            assert world.load_shop(shop)
+            let kinds = world.shops.get(shop)?.store.items.len()
+            assert world.add_to_shop(shop, InventoryItem { item: gemrb.formats.CarriedItem { name: resource("WRING"), usages: [1, 0, 0], flags: IDENTIFIED } })
+            assert world.shops.get(shop)?.store.items.len() == kinds + 1
+            let store = world.shops.get(shop)?.saved()
+
+            let saved = folder_of(world, world.save_all(ENCODING))
+            let before = members_of(loaded)?
+            let after = members_of(saved)?
+            let names = [member.name.clone() for member in before]
+            names.sort()
+            names.append_move(["default.tot", "default.toh"])
+            assert [member.name.clone() for member in after] == names
+            let unchanged: u64 = 0
+            for member in after {
+                let .Some(old) = before.find({ other => other.name == member.name }) else { continue }
+                if member.name == "friend.sto" { assert_same_file("friend.sto", member.bytes()?, gemrb.formats.write_store(store)) } else {
+                    assert member.packed == old.packed && member.size == old.size
+                    unchanged += 1
+                }
+            }
+            assert unchanged == 160
+            let empty = gemrb.formats.CustomStrings.new()
+            assert after[161].bytes()? == empty.tot().to_vec() && after[162].bytes()? == empty.toh().to_vec()
+
+            // and the sold thing is there again
+            load_folder(mut world, saved)?
+            assert world.load_shop(shop)
+            assert world.shops.get(shop)?.store.items.len() == kinds + 1
+        }
+    }
+}
+
+// loading
+
+/// What a player can see of a running game
+priv fn state_of(world: World) -> Vec<str> fails { NotFound } {
+    let lines = game_lines(world, 0)?
+    lines.push(areas_now(world))
+    for area in world.areas { lines.push("${area.core.id} ${[id.id for id in area.actors]}") }
+    for (name, member) in world.saved_files.entries() { lines.push(saved_line(name, member.packed)) }
+    for (name, shop) in world.shops.entries() { lines.push("${res_text(name)} ${shop.store.items.len()}") }
+    lines.push("maps ${world.maps.len()} events ${world.events.len()} actors ${world.actors.ids.len()} next ${world.next_id} flags ${world.control.dialog_flags} ${world.control.screen_flags}")
+    lines.push(saved_line("texts", world.custom_strings.tot()))
+    lines
+}
+
+/// The archive with one member that is changed
+priv fn archive_with(files: SaveFolder, name: str, change: |mut gemrb.res.SavedMember| -> ()) -> SaveFolder fails { NotFound, gemrb.res.BadArchive } {
+    let archive = gemrb.res.SaveArchive.new()
+    for member in members_of(files)? {
+        let own = member.clone()
+        if own.name == name { change(mut own) }
+        archive.add_member(own)
+    }
+    SaveFolder { gam: files.gam.clone(), wmps: files.wmps.clone(), sav: .Some(archive.into_vec()) }
+}
+
+test "T850 damaged saved games (D1193)" {
+    provide { std.sys.Host, std.Log.Null, gemrb.strings.Iconv } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        write_vector_store(t.path(), "v1")?
+        provide { gemrb.res.Live(equipment_files("demo", t.path())?), Creatures.Files, Noted, Answers } {
+            let world = game_to_save()?
+            let whole = folder_of(world, world.save_all(ENCODING))
+            assert members_of(whole)?.len() == 5
+            assert world.load_shop(resource("shop"))
+            world.game.time += 150
+            world.game.gold += 1
+            let before = state_of(world)?
+
+            let cases: Vec<(str, SaveFolder)> = []
+            for (title, cut_gam, cut_wmp, cut_sav) in [("GAM", true, false, false), ("WMP", false, true, false), ("SAV", false, false, true)] {
+                for keep in [0u64, 4, 50] {
+                    let files = SaveFolder { gam: whole.gam.clone(), wmps: whole.wmps.clone(), sav: whole.sav.clone() }
+                    if cut_gam { files.gam = whole.gam.slice(0, keep) }
+                    if cut_wmp { files.wmps[0] = whole.wmps[0].slice(0, keep) }
+                    if cut_sav { files.sav = .Some(whole.sav.clone().get()?.slice(0, keep)) }
+                    cases.push(("$title cut to $keep", files))
+                }
+            }
+            // the last member is cut
+            let sav = whole.sav.clone().get()?
+            cases.push(("SAV without its end", SaveFolder { gam: whole.gam.clone(), wmps: whole.wmps.clone(), sav: .Some(sav.slice(0, sav.len() - 1)) }))
+            for name in ["ar0110.are", "shop.sto", "default.toh"] {
+                cases.push(("$name no zlib", archive_with(whole, name) { mut member => member.packed = std.bytes.of_str("no zlib") }?))
+                cases.push(("$name other size", archive_with(whole, name) { mut member => member.size += 1 }?))
+            }
+            cases.push(("TOH cut", archive_with(whole, "default.toh") { mut member => member = gemrb.res.SavedMember.pack(member.name, b"TLK 123456") }?))
+            for (title, files) in cases {
+                let refused = try {
+                    load_folder(mut world, files)?
+                    false
+                } catch { BadSave { .. } => true }
+                if !refused { std.test.fail_msg("$title: it is loaded") }
+                assert state_of(world)? == before
+            }
+        }
+    }
+}
+
+/// The player keeps his saved game if the creature of one character in it is damaged (D1194): C++ reads on behind a wrong signature (`CREImporter.cpp:813`, `GAMImporter.cpp:459`), so nobody knows what it would make of him.
+test "T850 a saved game with a damaged character (D1194)" {
+    provide { std.sys.Host, CountingLog, gemrb.strings.Iconv } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        provide { gemrb.res.Live(equipment_files("bg2", t.path())?), Creatures.Files, Noted } {
+            let whole = game_file("bg2")?
+            let first = word_at(whole, PARTY_AT).to_u64()
+            // the signature, and the number of things
+            for (place, value) in [(0u64, 0x58585858u32), (0x2c0, 0x7fffffff)] {
+                for slot in 0u64..2 {
+                    let member = first + slot * 0x160
+                    let bytes = whole.clone()
+                    put_word(mut bytes, word_at(bytes, member + 4).to_u64() + place, value)
+                    // a file of this name is no replacement: he would begin again with nothing
+                    let name = b"PROTAGON"
+                    for i in 0..name.len() { bytes[member + 12 + i] = name[i] }
+                    let world = saved_world(KNOWN_SEED)
+                    let _ = Written.errors()
+                    let is_loaded = try {
+                        load_bytes(mut world, bytes)?
+                        true
+                    } catch { gemrb.formats.BadFormat { .. } => false }
+                    assert is_loaded && Written.errors() > 0
+                    assert world.game.party.len() == 1 && world.game.npcs.len() == 1
+                    assert world.actor(world.game.party[0]).get()?.party_slot == (2 - slot).to_u8()
+                }
+            }
+        }
+    }
+}
+
+/// A new game has no archive.
+test "T850 a game without an archive" {
+    provide { std.sys.Host, std.Log.Null, gemrb.strings.Iconv } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        provide { gemrb.res.Live(equipment_files("demo", t.path())?), Creatures.Files, Noted, Answers } {
+            let world = saved_world(KNOWN_SEED)
+            world.game.gold = 1
+            world.saved_files.insert("old.sto", gemrb.res.SavedMember.pack("old.sto", []))
+            load_folder(mut world, SaveFolder { gam: game_file("demo")?, wmps: [std.sys.Fs.read("demo/override/worldmap.wmp")?], sav: .None })?
+            let gold = gemrb.formats.read_saved_game(gemrb.streams.Reader.new(game_file("demo")?), features_of(world))?.gold
+            assert gold != 1 && world.game.gold == gold
+            assert world.maps.len() == 1 && world.saved_files.is_empty()
+            // the maps can be in two files
+            let map = std.sys.Fs.read("demo/override/worldmap.wmp")?
+            load_folder(mut world, SaveFolder { gam: game_file("demo")?, wmps: [map.clone(), map], sav: .None })?
+            assert world.maps.len() == 2
+        }
+    }
+}
+
+/// The time of the game while each creature was made
+service Moments { fn moments() -> Vec<u32> }
+
+layer Timed: Creatures, Moments needs { Creatures } {
+    let seen: std.sync.Mutex<Vec<u32>> = std.sync.Mutex.new([])
+    fn create(mut world: World, name: gemrb.strings.ResRef) -> Option<ActorId> {
+        let moment = world.game.time
+        seen.with { mut s => s.push(moment) }
+        Creatures.create(mut world, name)
+    }
+    fn moments() -> Vec<u32> { seen.with { mut s => std.mem.take(mut s) } }
+}
+
+test "T848 a game that is loaded over a running one" {
+    provide { std.sys.Host, std.Log.Null, gemrb.strings.Iconv } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        write_vector_store(t.path(), "v1")?
+        provide { gemrb.res.Live(equipment_files("bg2", t.path())?), Creatures.Files, Noted, Answers } { provide { Timed } {
+            let bytes = game_file("bg2")?
+            let game = gemrb.formats.read_saved_game(gemrb.streams.Reader.new(bytes.clone()), features_of(saved_world(1)))?
+            // the others come from their files
+            assert !game.others.is_empty() && game.others[0].creature.is_none()
+            let loaded_time = game.time.wrapping_mul(TICKS_PER_SECOND)
+            let fresh = saved_world(KNOWN_SEED)
+            let _ = Moments.moments()
+            load_bytes(mut fresh, bytes)?
+            assert Moments.moments() == [loaded_time]
+
+            let world = game_to_save()?
+            let old = world.game.party.clone()
+            world.game.hard_mode = true
+            world.game.time = 777
+            world.paths.mode = .Queued
+            world.walk_to(old[0], at(650, 950))
+            world.sounds.playing.push(5)
+            world.report(.Refresh(1))
+            world.control.dialog_flags = 5
+            world.control.screen_flags = 5
+            world.control.cutscene_runner = old[0].id
+            world.control.talking = [old[0].id, old[1].id]
+            world.control.dialog_target = old[1].id
+            world.control.tracker = .Some((old[0], 9))
+            world.game.core.locals.insert(variable("OldOne"), 1)
+            assert !world.paths.waiting.is_empty() && !world.saved_files.is_empty() && !world.shops.is_empty()
+            let _ = Moments.moments()
+            load_bytes(mut world, bytes)?
+            // the old time counts as long as the new one is made
+            assert Moments.moments() == [777u32]
+            assert world.game.time == loaded_time && !world.game.hard_mode
+            assert world.areas.is_empty() && world.game.current.is_none()
+            assert old.all { id => world.actor(id).is_none() }
+            assert world.actors.ids.len() == world.game.party.len() + world.game.npcs.len()
+            assert world.shops.is_empty() && world.saved_files.is_empty() && world.maps.is_empty()
+            assert world.paths.waiting.is_empty() && world.paths.found.is_empty() && world.paths.mode == .Queued
+            assert world.sounds.playing.is_empty() && world.events.all { event => event != .Refresh(1) }
+            assert world.custom_strings.tot().is_empty()
+            assert !world.game.core.locals.contains(variable("OldOne"))
+            let control = world.control
+            assert (control.dialog_flags, control.screen_flags, control.cutscene_runner, control.dialog_target) == (0u32, 0u32, 0u32, 0u32)
+            assert control.talking.is_empty() && control.tracker.is_none()
+
+            // and what the loaded game brings is there, in the place of what the running one has
+            world = game_to_save()?
+            let strings = gemrb.formats.CustomStrings.new()
+            let _ = strings.update(strings.next_strref(), b"Another note")
+            let wanted = strings.tot().to_vec()
+            let maps = maps_of("demo/override/worldmap.wmp")?
+            maps.append_move(maps_of("demo/override/worldmap.wmp")?)
+            let saved_maps = [map.data.clone() for map in maps]
+            world.load_game(SavedWorld { game, maps: saved_maps, files: [gemrb.res.SavedMember.pack("New.sto", b"new")], strings }, ENCODING)
+            assert [name.clone() for (name, _) in world.saved_files.entries()] == ["new.sto"] && world.saved_files.get("new.sto")?.bytes()? == b"new".to_vec()
+            assert world.maps.len() == 2 && world.custom_strings.tot() == wanted[..]
+            assert world.areas.is_empty() && world.shops.is_empty()
+        } }
+    }
+}
+
+// somebody who left the party in IWD2
+
+/// iwd2.gam, of whose two members the second one has left and stands at 600,900 in ar0100, which is loaded and the current area
+priv fn somebody_left() -> (World, AreaId, ActorId) needs { Creatures, GuiRules, Effects, std.Log, gemrb.res.Resources, gemrb.strings.Iconv, std.sys.Fs } fails {
+    AreaError, std.sys.IoError, gemrb.formats.BadFormat
+} {
+    let world = saved_world(KNOWN_SEED)
+    load_bytes(mut world, game_file("iwd2")?)?
+    forget_others(mut world)
+    let second = world.game.party[1]
+    for i in 0u64..2 {
+        let _ = world.modify_actor(world.game.party[i]) { mut a =>
+            a.motion.area_name = resource("AR0100")
+            a.core.position = at(400 + 200 * i.to_i32(), 900)
+        }
+    }
+    // a character whom the player has made, with a name of his own and a life behind him
+    let _ = world.modify_actor(second) { mut a =>
+        a.core.name = variable("Leaver")
+        a.saved.original_name = variable("Leaver")
+        a.long_name_ref = NO_TEXT
+        a.short_name_ref = NO_TEXT
+        a.long_name = "Zoë the Fair"
+        a.short_name = "Zoë the Fair"
+        // the drawn flags of his things are not all in a file. 10 is his fist
+        for i in 0..a.inventory.slots.len() {
+            let .Some(own) = a.inventory.slots[i].clone() else { continue }
+            if i != 10 { own.item.flags = IDENTIFIED }
+            a.inventory.slots[i] = .Some(own)
+        }
+        a.modify_personal() { mut p =>
+            p.sound_set = resource("FIGHTER")
+            p.sound_folder = "FEMALE_FIGHTER"
+            p.extra_settings[2] = 3
+            p.best_killed_name = 7
+            p.best_killed_xp = 70
+            p.total_kills = 9
+            p.total_kill_xp = 900
+            p.chapter_kills = 2
+            p.chapter_kill_xp = 20
+            p.join_date = 5
+            p.away_time = 6
+            p.happiness = 40
+            p.favourite_spells[0] = Favourite { name: resource("SPWI101"), count: 4 }
+            p.favourite_weapons[1] = Favourite { name: resource("WSWORD"), count: 8 }
+        }
+    }
+    // some of the drawn flags would keep his area, or keep the mode Heart of Fury from him
+    put_stats(mut world, second, [(gemrb.ie.IE_MC_FLAGS, 0)])
+    let area = world.load_area(resource("AR0100"))?
+    world.game.current = .Some(area)
+    world.game.current_area = resource("AR0100")
+    let _ = world.leave_party(second)
+    (world, area, second)
+}
+
+priv fn leavers(world: World, area: AreaId) -> Vec<ActorId> { world.actors_who(area) { actor => actor.core.name == variable("Leaver") } }
+
+/// The first member goes to ar0110, and ar0100 goes.
+priv fn leave_him_behind(mut world: World, area: AreaId) needs { Creatures, GuiRules, Effects, std.Log, gemrb.res.Resources, Scripts } fails { AreaError } {
+    world.move_party(resource("AR0110"), at(400, 400), .None)?
+    world.change_map(world.game.party[0], true)
+    world.drop_areas()
+    assert world.area(area).is_none() && world.areas.len() == 1
+}
+
+test "T853 who has left in IWD2 comes back with his area (D1213)" {
+    provide { std.sys.Host, std.Log.Null, gemrb.strings.Iconv } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        provide { gemrb.res.Live(equipment_files("iwd2", t.path())?), Creatures.Files, Noted, Answers } {
+            for is_hard in [false, true] {
+                let (world, area, second) = somebody_left()?
+                world.game.hard_mode = is_hard
+                let wanted = leaver_facts(world, second)?
+                let people = world.area(area).get()?.actors.len()
+                assert leavers(world, area) == [second]
+                leave_him_behind(mut world, area)?
+                // the game keeps him as in all other games
+                assert world.game.npcs == [second] && world.actor(second).get()?.core.area.is_none()
+                let back = world.load_area(resource("AR0100"))?
+                assert leavers(world, back) == [second] && world.game.npcs == [second]
+                assert world.area(back).get()?.actors.len() == people - 1
+                assert_same_leaver(world, second, wanted)?
+            }
+        }
+    }
+}
+
+test "T853 who has left in IWD2 comes back with a saved game (D1213)" {
+    provide { std.sys.Host, std.Log.Null, gemrb.strings.Iconv } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        provide { gemrb.res.Live(equipment_files("iwd2", t.path())?), Creatures.Files, Noted, Answers } {
+            for (is_gone, is_hard) in [(false, false), (true, false), (true, true)] {
+                let (world, area, second) = somebody_left()?
+                world.game.hard_mode = is_hard
+                let wanted = leaver_facts(world, second)?
+                world.maps = maps_of("demo/override/worldmap.wmp")?
+                if is_gone { leave_him_behind(mut world, area)? }
+                let files = folder_of(world, world.save_all(ENCODING))
+                // saving changes nothing
+                if !is_gone { assert leavers(world, area) == [second] }
+                let again = saved_world(KNOWN_SEED + 1)
+                load_folder(mut again, files)?
+                assert again.game.party.len() == 1 && again.game.npcs.len() == 1
+                again.enter_game()?
+                let back = again.load_area(resource("AR0100"))?
+                assert leavers(again, back) == again.game.npcs
+                assert_same_leaver(again, again.game.npcs[0], wanted)?
+            }
+        }
+    }
+}
+
+// small rules of the loader
+
+/// C++ takes the number as it is.
+test "T848 a modal state that is none" {
+    provide { std.sys.Host, std.Log.Null, gemrb.strings.Iconv } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        provide { gemrb.res.Live(equipment_files("bg2", t.path())?), Creatures.Files, Noted } {
+            for (number, kind) in [(4u16, Modal.TurnUndead), (5, .ShamanDance), (6, .None), (0xffff, .None)] {
+                let world = saved_world(KNOWN_SEED)
+                let game = gemrb.formats.read_saved_game(gemrb.streams.Reader.new(game_file("bg2")?), features_of(world))?
+                game.party[0].modal_state = number
+                world.load_game(SavedWorld { game, maps: [], files: [], strings: gemrb.formats.CustomStrings.new() }, ENCODING)
+                assert world.actor(world.game.party[0]).get()?.modal.kind == kind
+            }
+        }
+    }
+}
+
+test "T848 familiars and the first area out of tables" {
+    provide { std.sys.Host, std.Log.Null, gemrb.strings.Iconv } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        write_table(t.path(), "familiar", "*\n BASE\n${std.text.join(["F$i FAM$i" for i in 0u64..9], "\n")}\n")?
+        for rows in [9u64, 8] {
+            write_table(t.path(), "startare", "*\n VALUE\n${std.text.join(["R$i AREA$i" for i in 0..rows], "\n")}\n")?
+            provide { gemrb.res.Live(equipment_files("bg2", t.path())?), Creatures.Files, Noted } {
+                for (mode, row) in [(-1i32, 0u64), (0, 0), (1, 3), (2, 6)] {
+                    let world = saved_world(KNOWN_SEED)
+                    world.control.options.insert("PlayMode", mode)
+                    let game = gemrb.formats.read_saved_game(gemrb.streams.Reader.new(game_file("bg2")?), features_of(world))?
+                    game.familiars = []
+                    // or the area of the viewed member counts
+                    game.party = []
+                    world.load_game(SavedWorld { game, maps: [], files: [], strings: gemrb.formats.CustomStrings.new() }, ENCODING)
+                    for i in 0u64..9 { assert world.game.familiars[i] == resource("FAM$i") }
+                    assert world.game.current_area == resource("AREA${if rows == 9 { row } else { 0 }}")
+                }
+            }
+        }
+    }
+}
+
+/// IWD writes the places for the way back but does not read them (`GAMImporter.cpp:289`, `660`).
+test "T851 a game of IWD with places" {
+    provide { std.sys.Host, std.Log.Null, gemrb.strings.Iconv } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        provide { gemrb.res.Live(equipment_files("iwd", t.path())?), Creatures.Files, Noted } {
+            let world = saved_world(KNOWN_SEED)
+            load_bytes(mut world, game_file("iwd")?)?
+            let without = saved_bytes(mut world)
+            world.game.places = [saved_place("Old", 7, 8), saved_place("New", 9, 10)]
+            let bytes = saved_bytes(mut world)
+            assert bytes.len() == without.len() + 2 * 12
+            load_bytes(mut world, bytes)?
+            assert world.game.places.is_empty() && world.game.party.len() == 2
+            assert saved_bytes(mut world).len() == without.len()
+        }
+    }
+}

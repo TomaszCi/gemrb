@@ -106,11 +106,12 @@ OPEN(EventFlags, &Interface::EventFlag, int Interface::*);
 
 static int64_t worldClock = 0;
 static constexpr int FRAME_MS = 33;
+static const pthread_t mainThread = pthread_self();
 
-// Takes the place of the one of libc for the engine too, as steady_clock asks for it by name.
+// Takes the place of the one of libc for the engine too, as steady_clock asks for it by name. The other threads keep the real one: with a clock that stands still, that of the ambient sounds would never sleep, and nearly always hold its lock.
 extern "C" __attribute__((visibility("default"), used)) int clock_gettime(clockid_t id, struct timespec* time) noexcept
 {
-	if (!worldClock) return int(syscall(SYS_clock_gettime, id, time));
+	if (!worldClock || !pthread_equal(pthread_self(), mainThread)) return int(syscall(SYS_clock_gettime, id, time));
 	time->tv_sec = worldClock / 1000;
 	time->tv_nsec = worldClock % 1000 * 1000000;
 	return 0;
@@ -688,8 +689,8 @@ struct WorldRun {
 };
 static std::vector<WorldRun> worldRuns;
 static int worldNumber = 0;
-// with the other part of the program, which runs beside them, four engines
-static constexpr size_t WORLDS_AT_ONCE = 3;
+// with the other part of the program, which runs beside them, six engines
+static constexpr size_t WORLDS_AT_ONCE = 5;
 
 static void WaitForWorld()
 {
@@ -5168,10 +5169,7 @@ OPEN(RequestOf, &Movable::pathRequestId, FindPathRequestId Movable::*);
 // "crash" also for something that does not end within 5 seconds
 static const char* CrashOrEndless(const std::function<void()>& run)
 {
-	return CrashOrNot([&run] {
-		alarm(5);
-		run();
-	});
+	return CrashOrNot(run, true);
 }
 
 // The search map of 40x40 free tiles with an actor in tile 20,20 and one neighbour, both NPCs of size 7. The actor is taken off twice: with the list of actors, as immediate searches do it, and with the snapshot, as queued ones do. Then tiles 8 to 32 of the rows 4 to 32: left after the first, right after the second.
@@ -6400,6 +6398,7 @@ static void KnownStageEleven(VectorFile& file)
 
 static void WorldVectors()
 {
+	if (pthread_atfork(nullptr, nullptr, FreeSounds) != 0) Fail(__LINE__);
 	TempGame game;
 	pictures = game.Dir("pictures");
 	WriteAll(pictures + "/worldmap.mos", ReadAll(RepoPath("demo/override/ar0110.mos")));

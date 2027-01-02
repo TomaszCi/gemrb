@@ -16,9 +16,6 @@ const DEMO_GAME_SEED: u64 = 8719
 const PARTY_AT: u64 = 0x20
 const OTHER_COUNT_AT: u64 = 0x34
 const HARD_MODE_AT: u64 = 0x6c
-const VARIABLES_AT: u64 = 0x38
-const JOURNAL_AT: u64 = 0x50
-const FAMILIARS_AT: u64 = 0x68
 /// Only in PST
 const REAL_TIME_AT: u64 = 0x78
 
@@ -57,13 +54,13 @@ priv fn load_bytes(mut world: World, bytes: [u8]) needs { Creatures, GuiRules, E
     world.load_game(SavedWorld { game, maps: [], files: [], strings: gemrb.formats.CustomStrings.new() }, ENCODING)
 }
 
-priv fn saved_bytes(mut world: World) -> Vec<u8> needs { std.Log, gemrb.res.Resources, gemrb.strings.Iconv } fails { gemrb.strings.EncodingError } {
-    gemrb.formats.write_saved_game(world.save_game(ENCODING)?, features_of(world))
+priv fn saved_bytes(mut world: World) -> Vec<u8> needs { std.Log, gemrb.res.Resources, gemrb.strings.Iconv } {
+    gemrb.formats.write_saved_game(world.save_game(ENCODING), features_of(world))
 }
 
 /// The bytes of C++. Its strings have a text for every number, and those of the world end at 5000.
-priv fn saved_as_cpp(mut world: World) -> Vec<u8> needs { std.Log, gemrb.res.Resources, gemrb.strings.Iconv } fails { gemrb.strings.EncodingError } {
-    let game = world.save_game(ENCODING)?
+priv fn saved_as_cpp(mut world: World) -> Vec<u8> needs { std.Log, gemrb.res.Resources, gemrb.strings.Iconv } {
+    let game = world.save_game(ENCODING)
     if game.version == .Iwd || game.version == .Iwd2 {
         for member in mut game.party { put_text(mut member) }
         for other in mut game.others { put_text(mut other) }
@@ -141,10 +138,16 @@ priv fn member_lines(world: World, mut v: Vec<str>, title: str, id: ActorId, bas
 /// D1212: in C++ the real time of PST begins at 0 after loading.
 priv fn forget_real_time(mut world: World) { if world.game.version == .Pst { world.game.real_time = 0 } }
 
+/// D1213: C++ makes the others of a file of IWD2 and then does not keep them.
+priv fn forget_others(mut world: World) {
+    if !world.rules.has(gemrb.ie.GFFlags.RULES_3ED) { return }
+    for id in world.game.npcs.clone() { let _ = world.remove_actor(id) }
+    world.game.npcs.clear()
+}
+
 /// LoadedGames: both sections of a game
 priv fn check_loaded_game(name: str) needs { std.sys.Fs, std.sys.Env, std.Log, std.test.Asserts, gemrb.strings.Iconv } fails {
-    std.sys.IoError, std.Malformed, NotFound, gemrb.formats.BadFormat, gemrb.strings.EncodingError
-} {
+    std.sys.IoError, std.Malformed, NotFound, gemrb.formats.BadFormat} {
     let t = std.r#test.TempDir.with_prefix("gemrb")?
     defer std.r#test.TempDir.close_quiet(move t)
     provide { gemrb.res.Live(equipment_files(engine_of(name), t.path())?), Creatures.Files, Noted } {
@@ -155,13 +158,14 @@ priv fn check_loaded_game(name: str) needs { std.sys.Fs, std.sys.Env, std.Log, s
         let base = world.next_id
         load_bytes(mut world, game_file(name)?)?
         forget_real_time(mut world)
+        forget_others(mut world)
         let lines: Vec<str> = ["draws ${draws(mut before, world.rng)}"]
         lines.append_move(game_lines(world, base)?)
         assert_lines(lines, "loaded games of $name", [])?
 
         let size = gemrb.testkit.section_lines("world.txt", "saved games of $name")?[0].clone()
         world.control.viewport = screen(name)?
-        let bytes = saved_as_cpp(mut world)?
+        let bytes = saved_as_cpp(mut world)
         let saved: Vec<str> = [size]
         if name != "0 - bg1" { check_saved(mut saved, "games", "$name.gam", bytes)? } else {
             saved.push(saved_line(name, bytes))
@@ -294,8 +298,7 @@ priv fn change_member(mut inputs: gemrb.testkit.Inputs, mut a: Actor, number: u6
 }
 
 priv fn check_changed_game(name: str) needs { std.sys.Fs, std.sys.Env, std.Log, std.test.Asserts, gemrb.strings.Iconv } fails {
-    std.sys.IoError, std.Malformed, NotFound, gemrb.formats.BadFormat, gemrb.strings.EncodingError
-} {
+    std.sys.IoError, std.Malformed, NotFound, gemrb.formats.BadFormat} {
     let t = std.r#test.TempDir.with_prefix("gemrb")?
     defer std.r#test.TempDir.close_quiet(move t)
     provide { gemrb.res.Live(equipment_files(name, t.path())?), Creatures.Files, Noted } {
@@ -303,13 +306,14 @@ priv fn check_changed_game(name: str) needs { std.sys.Fs, std.sys.Env, std.Log, 
         world.texts = .Some(numbered_texts())
         world.control.viewport = screen(name)?
         load_bytes(mut world, game_file(name)?)?
+        forget_others(mut world)
         let inputs = gemrb.testkit.Inputs.new(CHANGED_GAMES_SEED)
         change_game(mut inputs, mut world, name)
         let members = world.game.party.clone()
         members.append_move(world.game.npcs.clone())
         for i in 0..members.len() { let _ = world.modify_actor(members[i]) { mut a => change_member(mut inputs, mut a, i) } }
         let lines: Vec<str> = []
-        check_saved(mut lines, "games", "changed_$name.gam", saved_as_cpp(mut world)?)?
+        check_saved(mut lines, "games", "changed_$name.gam", saved_as_cpp(mut world))?
         assert_lines(lines, "saved games that changed in $name", [])?
     }
 }
@@ -372,7 +376,7 @@ test "T851 a saved game of the demo that changed, and its maps" {
             world.set_modal(party[0], .BattleSong)
             world.game.time = 45000
             let lines: Vec<str> = []
-            check_saved(mut lines, "games", "party.gam", saved_as_cpp(mut world)?)?
+            check_saved(mut lines, "games", "party.gam", saved_as_cpp(mut world))?
 
             world.maps = maps_of("demo/override/worldmap.wmp")?
             change_areas(mut world, 0, false)
@@ -415,7 +419,7 @@ test "T851 a saved game that somebody left" {
                 let second = world.game.party[1]
                 let _ = world.leave_party(second)
                 let after = world.game.npcs.len()
-                let bytes = saved_as_cpp(mut world)?
+                let bytes = saved_as_cpp(mut world)
                 let known = gemrb.testkit.section_lines("world.txt", "a saved game that somebody left in $name")?
                 let again = gemrb.formats.read_saved_game(gemrb.streams.Reader.new(bytes.clone()), features_of(world))?
                 assert again.party.len() == 1 && again.variables.len() == world.game.core.locals.len() && again.journal.len() == world.game.journal.len()
@@ -426,12 +430,11 @@ test "T851 a saved game that somebody left" {
     }
 }
 
-/// The same bytes as C++ has them: it counts the one who left and keeps `size` bytes free for him, but does not write him.
+/// The same bytes as C++ has them: it counts the one who left, and all places behind him are as if he was there, but it does not write his `size` bytes.
 priv fn left_as_cpp(bytes: [u8], size: u32) -> Vec<u8> {
-    let changed = bytes.to_vec()
-    put_word(mut changed, OTHER_COUNT_AT, 1)
-    // the last one is behind the nine familiars and says where their part ends
-    for place in [VARIABLES_AT, JOURNAL_AT, FAMILIARS_AT, word_at(bytes, FAMILIARS_AT).to_u64() + 72] { put_word(mut changed, place, word_at(bytes, place) + size) }
+    let start = word_at(bytes, OTHER_COUNT_AT - 4).to_u64()
+    let changed = bytes[..start].to_vec()
+    changed.append_move(bytes[start + size.to_u64()..].to_vec())
     changed
 }
 
@@ -444,61 +447,94 @@ test "T851 a saved game of IWD2 that somebody left (D1213)" {
             world.texts = .Some(numbered_texts())
             world.control.viewport = screen("iwd2")?
             load_bytes(mut world, game_file("iwd2")?)?
-            assert world.game.party.len() == 2
+            // one that is in the file stays
+            assert world.game.party.len() == 2 && world.game.npcs.len() == 1
+            forget_others(mut world)
             let before = world.game.npcs.len()
             let second = world.game.party[1]
             let _ = world.leave_party(second)
             let after = world.game.npcs.len()
             let size = 0x340 + gemrb.formats.write_creature(world.save_actor(second).get()?).len().to_u32()
-            let of_cpp = left_as_cpp(saved_as_cpp(mut world)?, size)
+            assert word_at(saved_bytes(mut world), OTHER_COUNT_AT) == 1
+            let of_cpp = left_as_cpp(saved_as_cpp(mut world), size)
             assert [left_line(before, after, of_cpp), "loaded again crash"] == gemrb.testkit.section_lines("world.txt", "a saved game that somebody left in iwd2")?
 
-            let saved = saved_bytes(mut world)?
-            assert word_at(saved, OTHER_COUNT_AT) == 0
             let (variables, journal) = (world.game.core.locals.len(), world.game.journal.len())
-            load_bytes(mut world, saved)?
-            assert (world.game.party.len(), world.game.npcs.len()) == (1u64, 0u64)
+            load_bytes(mut world, saved_bytes(mut world))?
+            assert (world.game.party.len(), world.game.npcs.len()) == (1u64, 1u64)
             assert variables > 0 && world.game.core.locals.len() == variables && journal > 0 && world.game.journal.len() == journal
         }
     }
 }
 
-/// C++ writes him neither into the game nor into the area, as LeaveParty keeps him in the game (`Game.cpp:368`, `Map.cpp:178`).
-test "T851 who has left is in the saved area of IWD2 (D1213)" {
+/// What a player would miss of somebody who was in the party
+priv fn leaver_facts(world: World, id: ActorId) -> Vec<str> fails { NotFound } {
+    let a = world.actor(id).get()?
+    let .Some(p) = a.personal else { fail NotFound {} }
+    let stats = [
+        gemrb.ie.IE_HITPOINTS, gemrb.ie.IE_MAXHITPOINTS, gemrb.ie.IE_STR, gemrb.ie.IE_DEX, gemrb.ie.IE_CON, gemrb.ie.IE_INT, gemrb.ie.IE_WIS, gemrb.ie.IE_CHR,
+        gemrb.ie.IE_CR, gemrb.ie.IE_XP, gemrb.ie.IE_GOLD, gemrb.ie.IE_MC_FLAGS, gemrb.ie.IE_SPECFLAGS, gemrb.ie.IE_EA,
+    ]
+    [
+        "names ${var_text(a.core.name)}${a.long_name} ${a.short_name} slot ${a.party_slot} at ${res_text(a.motion.area_name)} ${point_text(a.core.position)}",
+        "sounds ${res_text(p.sound_set)} ${p.sound_folder} settings ${number_list(p.extra_settings, [])}",
+        "killed ${p.best_killed_name} ${p.best_killed_xp} chapter ${p.chapter_kill_xp} ${p.chapter_kills} all ${p.total_kill_xp} ${p.total_kills} joined ${p.join_date} away ${p.away_time} happiness ${p.happiness}",
+        // the names of files are written in capitals
+        std.text.ascii_lower_str("favourites ${favourite_list(p.favourite_spells)} ${favourite_list(p.favourite_weapons)}"),
+        "stats ${number_list([base_of(a, stat.to_u64()) for stat in stats], [])}",
+        "levels ${number_list([base_of(a, slot.to_u64()) for slot in LEVEL_SLOTS], [])}",
+        "things ${inventory_text(a.inventory)}",
+    ]
+}
+
+priv fn assert_same_leaver(world: World, id: ActorId, wanted: [str]) needs { std.test.Asserts } fails { NotFound } {
+    let facts = leaver_facts(world, id)?
+    for i in 0..wanted.len() { if facts[i] != wanted[i] { std.test.fail_msg("got  ${facts[i]}\nhad  ${wanted[i]}") } }
+}
+
+/// The game keeps him as in all other games, so the file of his area does not have him, as in C++.
+test "T851 who has left in IWD2 comes back as he was (D1213)" {
     provide { std.sys.Host, std.Log.Null, gemrb.strings.Iconv } {
         let t = std.r#test.TempDir.with_prefix("gemrb")?
         defer std.r#test.TempDir.close_quiet(move t)
         provide { gemrb.res.Live(equipment_files("iwd2", t.path())?), Creatures.Files, Noted } {
-            let world = saved_world(GAMES_SEED + 1)
-            load_bytes(mut world, game_file("iwd2")?)?
-            assert world.game.party.len() == 2
-            let (here, leaver) = (resource("AR0100"), variable("Leaver"))
-            let second = world.game.party[1]
-            for i in 0u64..2 {
-                let _ = world.modify_actor(world.game.party[i]) { mut a =>
-                    a.motion.area_name = here
-                    a.core.position = at(400 + 200 * i.to_i32(), 900)
+            for is_hard in [false, true] {
+                let (world, area, second) = somebody_left()?
+                world.game.hard_mode = is_hard
+                let wanted = leaver_facts(world, second)?
+                let people = world.area(area).get()?.actors.len()
+                let data = world.save_area(area).get()?
+                assert data.actors.all { actor => actor.name != variable("Leaver") }
+                let game_bytes = saved_bytes(mut world)
+
+                let again = saved_world(GAMES_SEED + 1)
+                // the second time over a game that has the same mode already
+                for _ in 0u64..2 {
+                    load_bytes(mut again, game_bytes)?
+                    assert again.game.hard_mode == is_hard
+                    assert again.game.party.len() == 1 && again.game.npcs.len() == 1
+                    let id = again.load_area_from(resource("AR0100"), data.clone())?
+                    assert leavers(again, id) == again.game.npcs
+                    assert again.area(id).get()?.actors.len() == people
+                    assert_same_leaver(again, again.game.npcs[0], wanted)?
                 }
             }
-            let _ = world.modify_actor(second) { mut a => a.core.name = leaver }
-            let area = world.load_area(here)?
-            let _ = world.leave_party(second)
-            let people = world.area(area).get()?.actors.len()
-            let xp = world.actor(second).get()?.base[gemrb.ie.IE_XP.to_u64()]
-            let format = area_game(world)
-            let area_bytes = gemrb.formats.write_area(world.save_area(area).get()?, format)
-            let game_bytes = saved_bytes(mut world)?
+        }
+    }
+}
 
-            let again = saved_world(GAMES_SEED + 1)
-            load_bytes(mut again, game_bytes)?
-            let id = again.load_area_from(here, gemrb.formats.read_area(gemrb.streams.Reader.new(area_bytes), format)?)?
-            let found = again.actors_who(id) { actor => actor.core.name == leaver }
-            assert found.len() == 1
-            // the member is there too, and nobody twice
-            assert again.area(id).get()?.actors.len() == people && again.game.party.len() == 1 && again.game.npcs.is_empty()
-            let who = again.actor(found[0]).get()?
-            assert who.core.position == at(600, 900) && who.party_slot == 0 && who.schedule != 0
-            assert who.base[gemrb.ie.IE_XP.to_u64()] == xp && who.base[gemrb.ie.IE_EA.to_u64()] == gemrb.ie.EA_NEUTRAL
+test "T847 somebody who left in IWD2 is not in the file of his area" {
+    provide { std.sys.Host, std.Log.Null } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        provide { gemrb.res.Live(equipment_files("iwd2", t.path())?), Creatures.Files, Noted } {
+            let world = world_to_save(GAMES_SEED + 1)?
+            let here = world.game.current.get()?
+            let _ = add_member(mut world, here, at(600, 900))?
+            let _ = world.leave_party(add_member(mut world, here, at(400, 400))?)
+            let count = world.area(here).get()?.actors.len()
+            let bytes = saved_area(mut world, here)?
+            assert_lines([saved_line("actors $count in the file ${word_at(bytes, 0x58) & 0xffff}", bytes)], "the saved area of somebody who left in iwd2", [])?
         }
     }
 }
@@ -517,7 +553,7 @@ test "T848 and T851 the real time of PST (D1212)" {
                 load_bytes(mut world, bytes)?
                 assert world.game.real_time == 4321
                 assert world.game.plane_places.is_empty()
-                bytes = saved_bytes(mut world)?
+                bytes = saved_bytes(mut world)
                 assert word_at(bytes, REAL_TIME_AT) == 4321
             }
             assert gemrb.testkit.section_lines("world.txt", "loaded games of pst")?.any { line => line.ends_with(" real 0") }
@@ -562,9 +598,9 @@ test "T851 the mode Heart of Fury in a saved game (D1208)" {
                 let bytes = game_file("iwd2")?
                 put_word(mut bytes, HARD_MODE_AT, mode)
                 load_bytes(mut world, bytes)?
-                let saved = saved_bytes(mut world)?
+                let saved = saved_bytes(mut world)
                 assert word_at(saved, HARD_MODE_AT) == mode
-                let of_cpp = saved_as_cpp(mut world)?
+                let of_cpp = saved_as_cpp(mut world)
                 lines.push("$mode loaded ${bit(world.game.hard_mode)} saved ${word_at(of_cpp, HARD_MODE_AT)}")
                 load_bytes(mut world, saved)?
                 assert world.game.hard_mode == (mode == 1)
@@ -609,7 +645,7 @@ test "T851 the variable of PST with a space in its name (D1210)" {
             for value in [3u32, 4] {
                 world.game.core.locals.insert(name, value)
                 let count = world.game.core.locals.len()
-                let bytes = saved_bytes(mut world)?
+                let bytes = saved_bytes(mut world)
                 // the space that PST needs is in the file
                 let wanted = b"DICTIONARY_GITHZERAI_ HJACKNIR"
                 assert [start for start in 0..bytes.len() - wanted.len() if bytes[start..start + wanted.len()] == wanted[..]].len() == 1
@@ -665,6 +701,38 @@ test "T848 names with letters outside of ASCII" {
                 let id = world.load_character(sheet, encoding)
                 assert world.actor(id).get()?.short_name == gemrb.strings.trim(name)
             }
+        }
+    }
+}
+
+/// C++ writes an empty text in place of the whole one (`StringConversion.cpp:117`), so the player can still save. The log tells it.
+test "T851 a name with a letter that is not in the encoding" {
+    provide { std.sys.Host, CountingLog, gemrb.strings.Iconv } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        provide { gemrb.res.Live(equipment_files("iwd", t.path())?), Creatures.Files, Noted } {
+            let world = saved_world(GAMES_SEED + 1)
+            world.texts = .Some(numbered_texts())
+            load_bytes(mut world, game_file("iwd")?)?
+            let second = world.game.party[1]
+            let lines: Vec<str> = []
+            for (wrong, name, folder) in [(0u64, "Zoë Luk", "Lady"), (1, "Zoë Łuk", "Lady"), (2, "Zoë Luk", "Łady")] {
+                let _ = world.modify_actor(second) { mut a =>
+                    a.long_name_ref = NO_TEXT
+                    a.long_name = name.clone()
+                    a.short_name = name.clone()
+                    a.modify_personal() { mut p => p.sound_folder = folder.clone() }
+                }
+                let _ = Written.errors()
+                let bytes = saved_as_cpp(mut world)
+                assert (Written.errors() > 0) == (wrong != 0)
+                let member = word_at(bytes, PARTY_AT).to_u64() + 0x180
+                lines.push("$wrong name ${bytes_between(bytes, member + 0xc0, member + 0xe0)} folder ${bytes_between(bytes, member + 0x160, member + 0x180)}")
+                let character = as_cpp(.Character(world.save_character(second, ENCODING).get()?))
+                assert (Written.errors() > 0) == (wrong != 0)
+                lines.push("$wrong character ${bytes_between(character, 0, word_at(character, 0x28).to_u64())}")
+            }
+            assert_lines(lines, "names with a letter that is not in the encoding", [])?
         }
     }
 }

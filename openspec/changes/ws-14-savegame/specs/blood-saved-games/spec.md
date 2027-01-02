@@ -70,7 +70,7 @@
 #### Scenario: T850 Damaged saved games
 - **GIVEN** a running game, and saved games with a cut GAM, WMP, SAV or TOH file, and one with a member whose creature is damaged
 - **WHEN** a Blood test loads each
-- **THEN** the first four fail and the running game is unchanged, and the last loads without that member (D1193, D1194)
+- **THEN** the first four fail and the running game is unchanged, and the last loads without that member, with a line in the log (D1193, D1194)
 
 ### Requirement: R363 Saving the game
 `gemrb.world` SHALL collect the game, its stores and its world maps into the values of GAM, STO and WMP files that are equal to those of C++ byte for byte, except for the known differences.
@@ -80,7 +80,8 @@
 - **WHEN** a Blood test saves them
 - **THEN** the GAM and WMP files have the bytes of C++ for the same clock and the same screen
 - **AND** the mode Heart of Fury of IWD2 (D1208), the variable of PST with a space in its name (D1210) and the real time of PST (D1212) come back after loading
-- **AND** a game of IWD2 that somebody left has no others and can be loaded, and he is once in his saved area, with his name, and not in the game (D1213)
+- **AND** a game of IWD2 that somebody left has him among the others and can be loaded, and he is there once, with his name, his sounds, his statistics, his levels and his hit points, also in the mode Heart of Fury (D1213)
+- **AND** a name or a folder of sounds with a letter that the encoding of the game does not have is saved as an empty text, as in C++, with a line in the log, and saving does not fail
 
 #### Scenario: T852 Stores and bags
 - **GIVEN** stores of each version in which things were bought, sold and stolen, and a bag
@@ -95,7 +96,7 @@ The world SHALL keep its changed areas and stores as members of an archive in me
 - **WHEN** the next ticks run and the party comes back
 - **THEN** only the current area is loaded in between, and the area that comes back has the open door and the things
 - **AND** a file in the saved members is taken before the one of the game
-- **AND** in IWD2 somebody who left the party there is in the area that comes back, once (D1213)
+- **AND** in IWD2 somebody who left the party there is in the area that comes back, once and as he was (D1213)
 
 #### Scenario: T854 Areas that stay
 - **GIVEN** areas with a member, with somebody who takes an exit, with an enemy who follows a member, with the actor of a cutscene, and with a creature in limbo

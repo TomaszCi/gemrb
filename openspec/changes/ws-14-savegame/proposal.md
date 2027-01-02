@@ -17,16 +17,16 @@ The formats of saved games can be read and written since WS-06, and the world li
 ## Known differences from C++
 
 The C++ engine keeps these defects. Blood has the correct result. Each number gets its row in `blood/AGENTS.md` together with its section or test, not before (T625 refuses a row without one).
-Only D1203 to D1208, D1211 and D1213 change the bytes that are written for the same state of the game. The user decided D1203 to D1207 and the saved game of D1213 himself. D1208, D1211 and the area of D1213 follow his rule: what is lost and has a clear correction is corrected. What else would is an open point in `migration/blood/ws-14-savegame.md`.
-**All but D1194 and D1203 to D1213 were only read.** No run has shown them yet. "Run" says whether C++ can show its result: the test coder runs it before believing the row.
+Only D1203 to D1208, D1211 and D1213 change the bytes that are written for the same state of the game. The user decided D1203 to D1207 himself, and that the saved game of D1213 is corrected. D1208, D1211 and the way in which D1213 is corrected follow his rule: what is lost and has a clear correction is corrected. What else would is an open point in `migration/blood/ws-14-savegame.md`.
+**D1193, D1195 and those of stage 2 were only read.** No run has shown them yet. "Run" says whether C++ can show its result: the test coder runs it before believing the row.
 
 Stage 1:
 
 | Id | C++ behaviour | Blood behaviour | Run |
 |---|---|---|---|
-| D1190 | the loop over the areas goes on with the next number after an area has gone, so the area behind it is passed over until the next tick (`Game.cpp:1641` to 1645, 820) | each area is looked at once in a tick | yes, needs three areas |
-| D1191 | the spawns for leaving an area run in each tick for an area that stays beside the current one, as they come before the questions whether it goes (`Game.cpp:766`) | they run once, when the area goes | yes |
-| D1192 | a familiar in an area that goes takes the place of the first member, which ends the program without a party (`Game.cpp:796`) | without a party it stays where it is | it ends C++ |
+| D1190 | the loop over the areas goes on with the next number after an area has gone, so the area behind it is passed over until the next tick (`Game.cpp:1641` to 1645, 820) | each area is looked at once in a tick | yes, seen in slice 4 with three areas |
+| D1191 | the spawns for leaving an area run again after each 15 ticks for an area that stays beside the current one, as they come before the questions whether it goes (`Game.cpp:766`, `IniSpawn.cpp:538`) | they run once, when the area goes | yes, seen in slice 4 |
+| D1192 | a familiar in an area that goes takes the place of the first member, which ends the program without a party (`Game.cpp:796`) | without a party it stays where it is | yes, seen in slice 4: it ends C++ |
 | D1193 | a saved game that cannot be read ends the program, after parts of the running game have gone (`Interface.cpp:2527` to 2641) | everything is read and checked first. On a failure the running game goes on | it ends C++ |
 | D1194 | a member whose creature cannot be read is a null pointer that joins the party (`GAMImporter.cpp:459` to 485, 177, 195) | he is left out, with a line in the log | yes, seen in slice 3: it ends C++ if the creature is missing. One with a wrong signature is loaded |
 | D1195 | the areas that were not visited since loading are read from the folder of the loaded game while it is played. If the player deletes or replaces that game, or a copy fails, they are lost (`SaveGameAREExtractor.cpp`) | the members are in memory from loading on | no, files of a user |
@@ -40,7 +40,7 @@ Stage 1:
 | D1210 | the variable `DICTIONARY_GITHZERAI_HJACKNIR` of PST has a space in its name after loading, so no script finds it (`GAMImporter.cpp:213` to 219, 751) | the space is taken out again | yes, seen in slice 3 |
 | D1211 | a thing that was sold to a store of PST is saved with 56 random bytes (`Store.h:87`, `STOImporter.cpp:330`) | they are 0 | yes, seen in slice 3 |
 | D1212 | the real time of PST is written but not read, so timers of scripts that use it end much too late, or never (`GAMImporter.cpp:119`, 833, `Triggers.cpp:785` to 805) | it is read back | yes, seen in slice 3 |
-| D1213 | somebody who left the party in IWD2 is counted in the saved game but not written, and C++ ends when it loads it (`GAMImporter.cpp:613` to 618, 1054). His area does not have him either (`Game.cpp:368`, `Map.cpp:178`) | 0 others and the right places, and he is saved with his area | the game yes, seen in slice 3. The area was only read |
+| D1213 | somebody who left the party in IWD2 is counted in the saved game but not written, and C++ ends when it loads it (`GAMImporter.cpp:613` to 618, 1054). His area does not have him either (`Game.cpp:368`, `Map.cpp:178`) | he is written among the others as in all other games, and loaded again, without the upgrade of the Heart of Fury mode. The original IWD2 cannot read such a file (the comment at 1056), but the file of C++ is broken in the same case | yes: the game seen in slice 3, the area in slice 4 |
 
 Stage 2, to be confirmed by its planner:
 
@@ -77,5 +77,5 @@ Mode auto, so the recommended option was taken each time.
 | Encoding of names | the world keeps the raw bytes; loading and saving a game need `Iconv` | the second. Neither runs in the tick. An area has no such names except the notes of PST, which keep their raw bytes |
 | Variables beside unprocessed effects, open point 8 | the wrong count of C++; the right count | the right count, decided by the user on 2027-01-01 (D1203), as nobody can read what C++ writes. All other open points stayed as in C++ at first: the prompt of the user says that a correction which changes the written bytes is not made but listed. So does the number of places in open point 5 |
 | Open points 9 and 10, and what slice 2 finds | as in C++ until asked; the recommendation | the recommendation, decided by the user on 2027-01-01 without further questions. What C++ loses and what has a clear correction gets a number (D1204 to D1207). What is unsure stays as in C++, as an open point |
-| Open points 4 and 7 | as in C++; the recommended options | the recommended options, chosen by the user on 2027-01-01: the real time of PST is read back (D1212), and a saved game of IWD2 that somebody left has 0 others and the right places (D1213). That he is also saved with his area was added by the test coder, as he would be lost otherwise |
+| Open points 4 and 7 | as in C++; the recommended options | the recommended options, chosen by the user on 2027-01-01: the real time of PST is read back (D1212), and a saved game of IWD2 that somebody left can be loaded (D1213). At first it had 0 others, and he was saved with his area. The review found that he lost his name, his voice and his statistics there, and got the upgrade of monsters in Heart of Fury. So since 2027-01-02 he is among the others of the game |
 | D1190 and D1191 | port as they are, as they change when things happen; correct them | correct them. They change the course of the game, as other corrected defects do, and not how a state is written |

@@ -18,6 +18,7 @@
 
 #include <functional>
 #include <set>
+#include <sys/prctl.h>
 
 // Animation.cpp once more as TestAnimation, with a clock and a pause that the vectors set
 namespace GemRB {
@@ -457,18 +458,24 @@ static void Areas(VectorFile& file)
 	}
 }
 
-// Runs in a process of its own.
-static const char* CrashOrNot(const std::function<void()>& run)
+// Runs in a process of its own. Something that does not end is a crash if `endless` is set, and else an error of the generator.
+static const char* CrashOrNot(const std::function<void()>& run, bool endless = false)
 {
 	const pid_t child = fork();
 	if (child == 0) {
-		const rlimit none {};
-		setrlimit(RLIMIT_CORE, &none);
+		// the program that collects crashes takes long, and a limit of 0 does not stop it
+		prctl(PR_SET_DUMPABLE, 0);
+		// 60: sooner than the one of World
+		alarm(endless ? 5 : 60);
 		run();
 		_exit(0);
 	}
 	int status = 0;
 	if (child < 0 || waitpid(child, &status, 0) != child) exit(1);
+	if (!endless && WIFSIGNALED(status) && WTERMSIG(status) == SIGALRM) {
+		fprintf(stderr, "CrashOrNot: no end after 60 s\n");
+		_Exit(1);
+	}
 	return WIFSIGNALED(status) ? "crash" : "no crash";
 }
 

@@ -225,7 +225,7 @@ pub fn World.save_actor(mut world: World, id: ActorId) -> Option<gemrb.formats.C
 
 /// WriteChrHeader, and the creature behind it. None without personal stats.
 pub fn World.save_character(mut world: World, id: ActorId, encoding: str) -> Option<gemrb.formats.Character>
-    needs { std.Log, gemrb.res.Resources, gemrb.strings.Iconv } fails { gemrb.strings.EncodingError }
+    needs { std.Log, gemrb.res.Resources, gemrb.strings.Iconv }
 
 /// PutEffects and PutEffectV2: an effect as it is in a file, in the version that all effects of the creature have.
 fn file_effect(one: LiveEffect, version: gemrb.formats.EffectVersion) -> gemrb.formats.Effect
@@ -362,7 +362,7 @@ pub fn World.change_map(mut world: World, id: ActorId, forced: bool) needs { ...
 
 /// PutGame. The world keeps running.
 pub fn World.save_game(mut world: World, encoding: str) -> gemrb.formats.SavedGame
-    needs { std.Log, gemrb.res.Resources, gemrb.strings.Iconv } fails { gemrb.strings.EncodingError }
+    needs { std.Log, gemrb.res.Resources, gemrb.strings.Iconv }
 
 /// PutStore: the store as it is in a file.
 fn Shop.saved(shop: Shop) -> gemrb.formats.Store
@@ -386,7 +386,7 @@ Loading (`GAMImporter.cpp:70` to 345, 365 to 560):
 - `ResolveItemExpiry` (`Game.cpp:295` to 305) after the members, with the hour of the game.
 - A member who has only the name of a creature file is loaded with `Creatures`. One whose creature cannot be read is left out (D1194).
 - `beasts` is filled up to 260 for games with the bestiary. The real time is taken for all games, also PST (D1212).
-- The current area comes from `STARTARE`, and then, except in PST, from the member whose slot is the one of `viewed_by` (179). IWD2 takes no others, so those of the file go (`Game.cpp`, AddNPC).
+- The current area comes from `STARTARE`, and then, except in PST, from the member whose slot is the one of `viewed_by` (179). In IWD2 the others of the file are kept too (D1213).
 - All places for the way back are loaded (D1209), and the variable of PST loses the space in its name (D1210).
 - While the members are loaded, `GetGame()` is still the old game: its hour counts for the things, and its mode Heart of Fury. So the new time and `hard_mode` come after the members, or the creatures of a game in this mode are changed again (`Actor.cpp:10641`). `ResolveItemExpiry` comes then.
 - The reader keeps the space in the name of the variable of PST, so `load_game` takes it out with `VarName.from_bytes`.
@@ -397,8 +397,10 @@ Saving (568 to 1261):
 
 - `PartyMember` from the actor: selected, slot minus 1, `SavedFields.creature_name`, orientation, area name in upper case, place, `view_position` (place minus half of `control.viewport`), modal state, happiness, interactions, quick slots by `file_quick`, name, statistics, favourites and sound set in upper case.
 - The own name only if the actor has no number of a text, else zeros. IWD and IWD2 write the text of the number (`World.texts`). Look at 950 to 1000.
-- NPCs of IWD2 (D1213): `save_game` gives no others, so their number is 0 and the places behind the party are right. `add_npc` refuses them, but `leave_party` puts somebody into the list as C++ does (`Game.cpp:338`), so it is not empty.
-- Who left in IWD2 is kept by the game (IF_FROMGAME), so `save_area` leaves him out as C++ does, and he would be in neither file. For RULES_3ED `save_area` therefore takes everybody with `party_slot == 0`, in place of `unkept_actors`, which has other callers and stays. `file_area_actor` writes `core.name` for a kept one: his `original_name` is empty, and IWD2 takes the name of the area when it loads him.
+- NPCs of IWD2 (D1213, changed after the review): `add_npc` refuses them, but `leave_party` puts somebody into the list as C++ does (`Game.cpp:338`). `save_game` writes them as in all other games, at the place behind the party that C++ counts for them (613 to 618, 1054). So the file is that of C++ with their bytes put in. `load_game` keeps them, without `add_npc`: `load_member` does all but the place in `game.npcs`. They are made without the mode Heart of Fury, also if the running game has it, or `strengthen` (`stats.blood`) changes them like monsters.
+- Who left is kept by the game (IF_FROMGAME), so `save_area` leaves him out in IWD2 too, as C++ does: `unkept_actors` for all games, and `file_area_actor` without `core.name` for a kept one.
+- A name or a folder of sounds with a letter that the encoding does not have is an empty text, with an error in the log, as in C++ (`StringConversion.cpp:117` to 120, `GAMImporter.cpp:977`, 1011). So nothing fails here: `encoded_text` in `game_writer.blood`, also for an exported character.
+- A creature inside of the file that cannot be read costs only its character: he is left out with an error in the log (D1194), and the file of his creature's name is not taken in its place, as C++ does not do that either (`GAMImporter.cpp:459`) and he would begin again. `read_inside` in `formats/saved_game.blood` must tell this apart from a member without a creature inside. C++ reads on behind a wrong signature and gives him what comes, or ends. A creature whose place or size is outside of the file is still a refused file (T198), as then the file was cut.
 - IWD2: a quick spell that is an innate ability or a song has an empty name among the spells (908), unlike in an exported character. `file_quick` keeps it there.
 - The mode Heart of Fury is written as 1 (D1208).
 - `plane_locations` only for BG2 and ToB, but their number for all games, also PST, open point 5: as in C++ (669, 834). Their place is 0 then, and no bytes follow. `game_parts` of `formats/saved_game.blood` writes the places of all games now: to correct there. C++ also gives IWD a number of saved places (660): compare what it writes there with `has_places` in `formats/saved_game.blood:385`. The familiars of BG1 have no place.
@@ -412,7 +414,7 @@ Saving (568 to 1261):
 |---|---|---|
 | header | the time without its rest below a second of 32 bits times 15, so a large time of a fixture is another one. The two fields of the party inventory are 0. New places for all parts. Names of areas in upper case. 52 bytes behind the places are 0 without EE | 84, 103, 765 to 854 |
 | header of PST | only the first formation, and 10 times 0. Both other areas are the current one, which comes from `STARTARE`. The real time is 0 after loading (D1212) | 91, 125, 779, 823 to 835 |
-| header of IWD2 | 0 for the mode Heart of Fury (D1208), and no others | 656, 816 |
+| header of IWD2 | 0 for the mode Heart of Fury (D1208) | 656, 816 |
 | member | selected only 0 or 1, the slot minus 1 and 0xffff for the others, a new place and size of the creature, which is always inside. Area, favourites, sound set and folder in upper case. The view is his place minus half of the screen | 858 to 878, 997 to 1014 |
 | name | zeros for everybody whose creature has a number for the name. IWD and IWD2 write the text of that number | 977 to 986 |
 | end of a member of IWD2 | 130 times 0, and 0 as the kind of a quick spell that is an innate ability or a song | 918, 1021 |
@@ -460,7 +462,7 @@ pub fn SaveArchive.add_member(mut archive: SaveArchive, member: SavedMember)   /
 fn World.keep_area(mut world: World, id: AreaId) needs { std.Log, gemrb.res.Resources }
 
 /// CanFree
-priv fn World.can_drop(mut world: World, id: AreaId) -> bool
+priv fn World.can_drop_area(mut world: World, id: AreaId) -> bool
 
 /// DelMap for an area that is not the current one. True if it has gone.
 fn World.drop_area(mut world: World, id: AreaId) -> bool needs { Creatures, GuiRules, Effects, std.Log, gemrb.res.Resources, Scripts }
@@ -475,17 +477,18 @@ pub fn read_saved_world(rules: Rules, gam: [u8], wmps: [Vec<u8>], sav: Option<Ve
 pub fn SavedWorld.archive(saved: SavedWorld) -> Vec<u8>
 
 /// A saved game, all files at once: collected, and nothing written.
-pub fn World.save_all(mut world: World, encoding: str) -> SavedWorld needs { std.Log, gemrb.res.Resources, gemrb.strings.Iconv } fails { gemrb.strings.EncodingError }
+pub fn World.save_all(mut world: World, encoding: str) -> SavedWorld needs { std.Log, gemrb.res.Resources, gemrb.strings.Iconv }
 ```
 
-- `drop_areas` runs in `update_game` after the banter timer and before `search_paths` (`Game.cpp:1636` to 1649), only with more than one area. It takes the ids first and goes through them in the order of `areas` (D1190).
-- `drop_area` (750 to 829), in this order: the current area sets `other_area` and stays; the master area is kept once while `other_area` is empty; `can_drop`; `exit_spawns` (D1191). Spawns may bring somebody whom the area has to keep, so ask `can_drop` once more behind it, and do not run them twice: `use_spawn_entry` has its interval, and the area goes then in a later tick; the familiar (D1192, without one that runs EscapeArea, action 108); for PST the actions of the area once more; purge (`Map.cpp:2003`: bodies whose time has come, unless MC_KEEP_CORPSE or kept, and no things, as `items` is false); who is selected and not in the party is not selected any more; `keep_area`; the waiting paths of the area; `remove_area`.
-- `can_drop` (2586 to 2618): a member or somebody whose IE_EA is at most EA_FAMILIAR (`Actor.cpp:11396`; not each kept NPC: who left the party is neutral, so his area can go), IF_USEEXIT, an action with AF_CHASE whose target is in the party, the actor of the cutscene, MC_LIMBO_CREATURE.
+- `drop_areas` runs in `update_game` after the banter timer and before `search_paths` (`Game.cpp:1636` to 1649), only with more than one area. It takes the ids first and goes through them in the order of `areas` (D1190). So the current area behind one that goes is not passed over, and sets `other_area` one tick earlier than in C++, or where C++ never does it. The test of `areas that go` takes that out.
+- `drop_area` (750 to 829), in this order: the current area sets `other_area` and stays; the master area is kept once while `other_area` is empty; `can_drop_area`; `exit_spawns` (D1191). Spawns may bring somebody whom the area has to keep, so ask `can_drop_area` once more behind it; the area goes then in a later tick. Do not run them twice: `use_spawn_entry` only stops that for the 15 ticks of their interval, so look whether `LiveSpawnFile.used[1]` is set; the familiars: **all** of `game.npcs` who are in any area, with the **base** IE_EA of EA_FAMILIAR, without one that runs EscapeArea (action 108), jump to the first member (D1192); **deferred: PST**, where the area runs its actions once more (`Game.cpp:800` to 807); purge (`Map.cpp:2003`): bodies whose time has come go, unless MC_KEEP_CORPSE or kept, and no things, as `items` is false. Then those who walk at random (`motion.random_walks` is not 0) go back to `motion.home`, if it is neither 0,0 nor -1,-1, without MC_IGNORE_RETURN, and only those who are valid for GA_NO_DEAD, GA_NO_UNSCHEDULED, GA_NO_ALLY and GA_NO_ENEMY (2049 to 2058); who is selected and not in the party is not selected any more; `keep_area`; the waiting paths of the area; `remove_area`.
+- `can_drop_area` (2586 to 2618): a member or somebody whose modified IE_EA is at most EA_FAMILIAR (`Actor.cpp:11396`; not each kept NPC: who left the party is neutral, so his area can go), IF_USEEXIT, the actor of the cutscene, MC_LIMBO_CREATURE. **Not** an action with AF_CHASE: C++ has that rule (2600 to 2606), but looks for the target only in the same area, where a member keeps it anyway, so the rule never does anything (open point 16).
 - A body leaves the area with `remove_actor`. A kept one only loses its area.
-- In IWD2 the file of the area has those who left the party (D1213). So when such an area goes, they go with it by `remove_actor`, also from `game.npcs`, or `place_persistents` brings them back a second time. Slice 3 tests only an area that stays loaded and both files from their bytes. To test here, for IWD2: somebody left, his area goes and comes back, and he is there once. The same after `save_all` and loading the archive, with his area loaded and with his area gone before.
+- In IWD2 whoever left the party stays in `game.npcs` when his area goes, and `place_persistents` brings him back, as in all other games. There is no rule for IWD2 here (D1213 as changed after the review, see slice 3).
 - `keep_area`: AF_NOSAVE takes the member away. Else `save_area`, `write_area`, `SavedMember.pack`.
 - `save_all`: all loaded areas by `keep_area` from the last one on, which stay loaded, then all stores, maps and the game. C++ throws the stores away when it saves (`GameData.cpp:402`), so the next visit reads them again with its draws of random numbers: do the same.
-- `SavedWorld.archive`: `default.tot` and `default.toh` are written only if there is a custom string (look at `TlkOverride.cpp`, when it makes them).
+- `SavedWorld.archive`: `default.tot` and then `default.toh` are always there, also without a custom string, as C++ makes both when it loads a game (`TlkOverride.cpp:23`, 287 to 330). `read_saved_world` takes them out of the files into `strings`, and both can be missing.
+- `World.load_empty_game` in `game_loader.blood` came with slice 3: `load_game` without the characters and so without Iconv, which the testkit cannot provide for its `new_game`.
 - `load_area` and `load_shop` ask `saved_files` first. A member that cannot be read: an error in the log and `AreaError`, **not** the file of the game, or the player would lose his changes without a word.
 
 **Defects:** D1190 to D1193 and D1195. Open point 3.
@@ -497,19 +500,21 @@ pub fn World.save_all(mut world: World, encoding: str) -> SavedWorld needs { std
 
 **Older tests that change**
 
-- `res/sav_tests.blood` T102 to T104, and the two calls of `unpack` in `formats/area_tests.blood:130` and `formats/store_tests.blood:52`.
-- T628: the lines that drop `ar0110` go (1055 to 1059). Its committed trace must come out without them, and now from the saved copy.
+- `res/sav_tests.blood` T102 to T104, and the calls of `unpack` in `res/vectors_tests.blood` (T115, T116), `formats/area_tests.blood` and `formats/store_tests.blood`. Nobody calls `unpack` and `Area` any more: the implementation takes them out.
+- T628: the lines that drop `ar0110` go (1055 to 1059). Its committed trace must come out without them. Not from the saved copy: each section of the generator writes its changed files to a folder of its own, and one without `StartEngine` does not read them. So the test takes the changed file away.
 - Tests that tick with a second area and nobody in it. Run `world/` after the stub of `drop_areas` has its loop, and look at each that changes. Before changing one, ask what C++ gives: its committed lines do not change.
 - `game_tests.blood:281` to 460 calls `update_game`, which needs no new services.
 
 | Section | Seed | Inputs, and what a line has | Scenario |
 |---|---|---|---|
-| `areas that go` | 8720 | ticks with two areas: a member, a user of an exit, a chaser, the actor of the cutscene, limbo, a master area. Names of the loaded areas after each tick | T853, T854 |
-| `what an area leaves behind` | 8721 | bodies by their time, piles, familiars, selected ones, and the bytes of the area that went | T853, T855 |
+| `areas that go` | 8720 | ticks with two areas: a member, allegiances, a user of an exit, a chaser, the actor of the cutscene, limbo, one area alone, a master area. Names of the loaded areas after each tick | T853, T854 |
+| `what an area leaves behind`, `areas/left.are` | 8721 | bodies by their time, those who walk at random, piles, familiars, selected ones, and the bytes of the area that went | T853, T855 |
 | `areas that are not saved` | 8722 | AF_NOSAVE, before and after | T856 |
-| `known: three areas and spawns for leaving` | 8723 | D1190 and D1191 as C++ has them | T855 |
+| `the saved area of somebody who left in iwd2` | 8717 | how many are in the area and how many in its file | T847 |
+| `names with a letter that is not in the encoding` | none | name and folder in the GAM of IWD, and the header of the CHR, for a right and a wrong name and folder | T851 |
+| known: `three areas of which two can go (D1190)`, `spawns for leaving in an area that stays (D1191)`, `a familiar without a party when an area goes (D1192)` | 8723 | what C++ does | T855 |
 
-T850 needs no vectors. T857 uses the files of the sections above and the SAV of `0 - bg1`. T858 has no vectors: it compares Blood with itself, and the files of its first save with those of slice 2 and 3 where the state is the same.
+T850 needs no vectors. T857 uses the files of the sections above and the SAV of `0 - bg1`. T858 has no vectors: it compares Blood with itself.
 
 #### What waited
 

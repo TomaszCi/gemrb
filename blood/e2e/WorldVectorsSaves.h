@@ -745,23 +745,9 @@ static std::string GameFile(const std::string& name)
 	return bytes;
 }
 
-// Like CrashOrNot, but a child that hangs is made again: the thread of the music can hold its lock while this process is copied, and nobody lets it go in the copy.
 static const char* LoadsOrNot(const std::string& bytes)
 {
-	while (true) {
-		const pid_t child = fork();
-		if (child == 0) {
-			const rlimit none {};
-			setrlimit(RLIMIT_CORE, &none);
-			alarm(20);
-			LoadGame(bytes);
-			_exit(0);
-		}
-		int status = 0;
-		if (child < 0 || waitpid(child, &status, 0) != child) exit(1);
-		if (!WIFSIGNALED(status)) return "no crash";
-		if (WTERMSIG(status) != SIGALRM) return "crash";
-	}
+	return CrashOrNot([&bytes] { LoadGame(bytes); });
 }
 
 static std::string SavedGame()
@@ -1132,6 +1118,41 @@ static void WhoLeft(VectorFile& file, const std::string& name)
 	s.Line("loaded again {}", LoadsOrNot(saved));
 }
 
+// D1213. ar0100 in the world of iwd2 with members at 600,900 and 400,400, of whom the second leaves: how many actors the area has, and how many its saved file, with size and hash.
+static void WhoLeftTheArea(VectorFile& file)
+{
+	Map* map = GameWorld("iwd2", 8717);
+	Section s(file, "the saved area of somebody who left in iwd2", Section::ALL);
+	AddMember(map, Point(600, 900));
+	core->GetGame()->LeaveParty(AddMember(map, Point(400, 400)));
+	const std::string bytes = SavedArea(map);
+	s.Line("actors {} in the file {} {}", map->GetActorCount(true), WordAt(bytes, 0x58), SizeAndHash(bytes));
+}
+
+// formats/gam/iwd.gam, whose second member gets names with a letter that the encoding does not have, in turn: none, the own name, the folder of his sounds. The name and the folder in the saved game, and the header of the exported character.
+static void UnknownLetters(VectorFile& file)
+{
+	GameEngine("iwd", 8717);
+	Section s(file, "names with a letter that is not in the encoding", Section::ALL);
+	LoadGame(GameFile("iwd"));
+	Actor* who = core->GetGame()->GetPC(1, false);
+	who->LongStrRef = ieStrRef::INVALID;
+	const auto hex = [](const std::string& bytes) {
+		std::string text;
+		for (const char byte : bytes) text += fmt::format("{:02x}", uint8_t(byte));
+		return text;
+	};
+	for (const int wrong : { 0, 1, 2 }) {
+		who->SetName(wrong == 1 ? u"Zo\u00eb \u0141uk" : u"Zo\u00eb Luk", 0);
+		who->PCStats->SoundFolder = wrong == 2 ? u"\u0141ady" : u"Lady";
+		const std::string saved = SavedGame();
+		const size_t second = At(saved, 0x20) + 0x180;
+		s.Line("{} name {} folder {}", wrong, hex(saved.substr(second + 0xc0, 32)), hex(saved.substr(second + 0x160, 32)));
+		const std::string character = SavedActor(who, true);
+		s.Line("{} character {}", wrong, hex(character.substr(0, character.find("CRE V"))));
+	}
+}
+
 // D1194. formats/gam/bg2.gam whose second member has no creature inside and a name without a file ("missing"), or a creature with another signature ("damaged"), and the same for the other one, whose file is missing.
 static void KnownMissingMember(VectorFile& file)
 {
@@ -1201,6 +1222,281 @@ static void KnownSpace(VectorFile& file)
 	s.Line("loaded again {}{}", reads(), all());
 }
 
+// ---- areas that go (T853 to T856) ----
+
+OPEN(WalksOf, &Movable::randomWalkCounter, int Movable::*);
+
+// The demo game at the time 30000 with the area `current`, one member at 600,900 in it, and the area `other`, none of them with scripts or as it was saved before. `master`: the other one is a master area, as ar0100 always is, and these come first.
+static Map* TwoAreas(const char* current, const char* other, uint64_t seed, bool master = false)
+{
+	for (const char* name : { current, other }) UnlinkFile(PathJoinExt(core->config.CachePath, ResRef(name), "are"));
+	Game* game = StartWorld(seed);
+	game->GameTime = 30000;
+	if (master) game->SetMasterArea(ResRef(other));
+	AddMember(DemoArea(current), Point(600, 900));
+	Map* second = game->GetMap(ResRef(other), false);
+	if (!second) Fail(__LINE__);
+	Isolate(second);
+	Events();
+	return second;
+}
+
+static std::string AreasNow()
+{
+	const Game* game = core->GetGame();
+	std::string text;
+	for (size_t i = 0; i < game->GetLoadedMapCount(); ++i) text += fmt::format("{}{}", i ? "," : "", Text(game->GetMap(i)->GetScriptRef()));
+	return fmt::format("{} other {}", text, Text(game->AnotherArea));
+}
+
+static std::string AreasAfterTick()
+{
+	worldClock += FRAME_MS;
+	core->GetGame()->UpdateScripts();
+	return AreasNow();
+}
+
+static int DropArea(const char* name)
+{
+	Game* game = core->GetGame();
+	return game->DelMap(game->FindMap(ResRef(name)), false);
+}
+
+static bool InCache(const char* name)
+{
+	return FileExists(PathJoinExt(core->config.CachePath, ResRef(name), "are"));
+}
+
+// Seed 8720, with the engine of bg2. TwoAreas with ar0100 and ar0110, in which one protagon without scripts stands at 400,400, neutral (128) but for what the title says. The line: the loaded areas and AnotherArea after each of two ticks,
+// and if ar0110 is still there, after one more tick in which its reason is over.
+// "looks like a pc" has only the modified IE_EA 2, and "was a familiar" only the base 3. "chaser" runs MoveToPoint (23), which is in an invented chase.ids, at the member of ar0100 (open point 16). The member goes back to ar0100.
+// Then the area alone without AnotherArea; and ar0110 as a second master area, without AnotherArea and with it, three ticks.
+static void AreasThatGo(VectorFile& file)
+{
+	StartEngine("bg2", { { "chase.ids", "23 MoveToPoint(P:Point*)\n" } });
+	Section s(file, "areas that go", Section::ALL);
+	struct Reason {
+		const char* title;
+		std::function<void(Actor*)> begins;
+		std::function<void(Actor*)> ends;
+	};
+	const auto allegiance = [](int ea) { return [ea](Actor* who) { Put(who, { { IE_EA, ea } }); }; };
+	const auto nothing = [](Actor*) {};
+	const std::vector<Reason> reasons {
+		{ "neutral", nothing, nothing },
+		{ "enemy", allegiance(EA_ENEMY), nothing },
+		{ "pc", allegiance(EA_PC), allegiance(EA_NEUTRAL) },
+		{ "familiar", allegiance(EA_FAMILIAR), allegiance(EA_NEUTRAL) },
+		{ "ally", allegiance(EA_ALLY), nothing },
+		{ "looks like a pc", [](Actor* who) { who->Modified[IE_EA] = EA_PC; }, allegiance(EA_NEUTRAL) },
+		{ "was a familiar", [](Actor* who) { who->BaseStats[IE_EA] = EA_FAMILIAR; }, nothing },
+		{ "member", [](Actor* who) { core->GetGame()->JoinParty(who, JP_JOIN); }, [](Actor* who) { MoveBetweenAreasCore(who, ResRef("ar0100"), Point(700, 900), -1, true); } },
+		{ "kept", [](Actor* who) { core->GetGame()->AddNPC(who); }, nothing },
+		{ "exit", [](Actor* who) { who->SetInternalFlag(IF_USEEXIT, BitOp::OR); }, [](Actor* who) { who->SetInternalFlag(IF_USEEXIT, BitOp::NAND); } },
+		{ "chaser", [](Actor* who) {
+			 who->*Get(RunningAction()) = MakeOrder(23, 0, Point(), false);
+			 who->CurrentActionTarget = core->GetGame()->GetPC(0, false)->GetGlobalID();
+		 },
+		  nothing },
+		{ "cutscene", [](Actor* who) { core->SetCutSceneRunner(who); }, [](Actor*) { core->SetCutSceneRunner(nullptr); } },
+		{ "limbo", [](Actor* who) { Put(who, { { IE_MC_FLAGS, MC_LIMBO_CREATURE } }); }, [](Actor* who) { Put(who, { { IE_MC_FLAGS, 0 } }); } },
+	};
+	for (const Reason& reason : reasons) {
+		Actor* who = AddCreature(TwoAreas("ar0100", "ar0110", 8720), "protagon", Point(400, 400));
+		Put(who, { { IE_EA, EA_NEUTRAL }, { IE_MC_FLAGS, 0 } });
+		reason.begins(who);
+		std::string text = AreasAfterTick();
+		text += " | " + AreasAfterTick();
+		if (core->GetGame()->FindMap(ResRef("ar0110")) >= 0) {
+			reason.ends(who);
+			text += " | over " + AreasAfterTick();
+		}
+		s.Line("{}: {}", reason.title, text);
+	}
+	{
+		Game* game = StartWorld(8720);
+		AddMember(DemoArea("ar0110"), Point(400, 400));
+		game->AnotherArea = ResRef();
+		s.Line("alone: {}", AreasAfterTick());
+	}
+	for (const char* before : { "", "AR0500" }) {
+		TwoAreas("ar0100", "ar0110", 8720, true);
+		core->GetGame()->AnotherArea = ResRef(before);
+		std::string text = AreasNow();
+		for (int i = 0; i < 3; ++i) text += " | " + AreasAfterTick();
+		s.Line("master: {}", text);
+	}
+}
+
+// Inputs and seed 8721, with the engine of bg2: TwoAreas with ar0110 and ar0100, which goes. The first door is opened, and two things of AnyItem lie at 500,500. Rabbits Who0 to Who14 in ar0100 at 200 + 40 * (n % 8), 700 + 40 * (n / 8), all with the home 1000,800 and alive and neutral if nothing else is said:
+// 0 to 3 are dead, and their time is one tick from now, now, now with MC_KEEP_CORPSE, and now for one of AddNPC. 4 to 13 walk at random (the counter is 2): 4 as he is, 5 with MC_IGNORE_RETURN, 6 an enemy, 7 with EA_GOODCUTOFF, 8 without a home, 9 with the home -1,-1, 10 does not walk, 11 out of his schedule,
+// 12 dead for one tick more, 13 one of AddNPC. 14 is summoned (EA_CONTROLLED) and selected.
+// In ar0110: Near, a familiar of AddNPC at 700,600; Leaves, the same at 800,600 with the action EscapeArea (108); Nowhere, the same at 900,600 but in no area; Here, summoned and selected at 300,600.
+// Lines: who is selected before; the answer of DelMap, how many numbers it drew, and the areas; areas/left.are; where those are who are still there, with the area by name, whether they are in one, and whether they know that they are selected; who is selected, and the others;
+// then ar0100 again: how many actors are in it, whether its door is open, and the line of the area saved again.
+static void WhatAreasLeave(VectorFile& file)
+{
+	StartEngine("bg2");
+	Map* other = TwoAreas("ar0110", "ar0100", 8721);
+	Game* game = core->GetGame();
+	Map* current = game->GetMap(ResRef("ar0110"), false);
+	Section s(file, "what an area leaves behind", Section::ALL);
+	Inputs in { 8721 };
+	const ieDword now = game->GameTime;
+	other->TMap->GetDoor(size_t(0))->SetDoorOpen(true, 0, 0, false);
+	for (int i = 0; i < 2; ++i) other->AddItemToLocation(Point(500, 500), AnyItem(in));
+	std::vector<Actor*> kept;
+	for (int n = 0; n < 15; ++n) {
+		Actor* who = AddCreature(other, "rabbit", Point(200 + 40 * (n % 8), 700 + 40 * (n / 8)));
+		who->SetScriptName(ieVariable(fmt::format("Who{}", n)));
+		who->HomeLocation = n == 8 ? Point() : n == 9 ? Point(-1, -1) : Point(1000, 800);
+		Put(who, { { IE_EA, n == 6 ? EA_ENEMY : n == 7 ? EA_GOODCUTOFF : n == 14 ? EA_CONTROLLED : EA_NEUTRAL }, { IE_MC_FLAGS, n == 2 ? MC_KEEP_CORPSE : n == 5 ? MC_IGNORE_RETURN : 0 } });
+		if (n < 4 || n == 12) {
+			Put(who, { { IE_STATE_ID, STATE_DEAD } });
+			who->Timers.removalTime = n == 0 || n == 12 ? now + 1 : now;
+		}
+		if (n >= 4 && n < 14 && n != 10) who->*Get(WalksOf()) = 2;
+		if (n == 11) who->appearance = 0;
+		if (n == 3 || n == 13) {
+			game->AddNPC(who);
+			kept.push_back(who);
+		}
+		if (n == 14) {
+			Put(who, { { IE_SEX, SEX_SUMMON } });
+			game->SelectActor(who, true, SELECT_QUIET);
+		}
+	}
+	int x = 700;
+	for (const char* name : { "Near", "Leaves", "Nowhere", "Here" }) {
+		Actor* who = AddCreature(current, "rabbit", Point(name == std::string("Here") ? 300 : x, 600));
+		x += 100;
+		who->SetScriptName(ieVariable(name));
+		kept.push_back(who);
+		if (name == std::string("Here")) {
+			Put(who, { { IE_SEX, SEX_SUMMON }, { IE_EA, EA_CONTROLLED } });
+			game->SelectActor(who, true, SELECT_QUIET);
+			continue;
+		}
+		Put(who, { { IE_EA, EA_FAMILIAR } });
+		game->AddNPC(who);
+		if (name == std::string("Leaves")) who->*Get(RunningAction()) = MakeOrder(108, 0, Point(), false);
+		if (name == std::string("Nowhere")) {
+			current->RemoveActor(who);
+			who->SetMap(nullptr);
+		}
+	}
+	const auto names = [](const auto& actors) {
+		std::string text;
+		for (const Actor* who : actors) text += fmt::format(" {}", Text(who->GetScriptName()));
+		return text;
+	};
+	s.Line("selected{}", names(game->selected));
+	Seed(8721);
+	const int answer = DropArea("ar0100");
+	const int draws = Draws();
+	s.Line("answer {} draws {} {}", answer, draws, AreasNow());
+	Committed(s, "areas", "left.are", ReadAll(PathJoinExt(core->config.CachePath, ResRef("ar0100"), "are")));
+	for (const Actor* who : kept) s.Line("{} {} area {} {} selected {}", Text(who->GetScriptName()), Str(who->Pos), Text(who->AreaName), who->GetCurrentArea() ? "inside" : "outside", int(who->Selected));
+	s.Line("selected{}", names(game->selected));
+	std::vector<Actor*> others;
+	for (int i = 0; i < game->GetNPCCount(); ++i) others.push_back(game->GetNPC(i));
+	s.Line("others{}", names(others));
+	Map* again = game->GetMap(ResRef("ar0100"), false);
+	s.Line("again {} door {} {}", again->GetActorCount(true), int(again->TMap->GetDoor(size_t(0))->IsOpen()), SizeAndHash(SavedArea(again)));
+}
+
+// Seed 8722, with the engine of bg2: TwoAreas with ar0110 and ar0100, whose first door is opened before the area goes. It comes back, gets the flag AF_NOSAVE, and goes again. Then it comes back once more.
+// The lines: whether the door is open, then the answer of DelMap and whether the cache has a file of the area.
+static void AreasNotSaved(VectorFile& file)
+{
+	StartEngine("bg2");
+	Map* area = TwoAreas("ar0110", "ar0100", 8722);
+	Section s(file, "areas that are not saved", Section::ALL);
+	const auto door = [&] { return int(area->TMap->GetDoor(size_t(0))->IsOpen()); };
+	s.Line("first door {}", door());
+	area->TMap->GetDoor(size_t(0))->SetDoorOpen(true, 0, 0, false);
+	for (const char* title : { "second", "third" }) {
+		const int answer = DropArea("ar0100");
+		s.Line("goes {} file {}", answer, int(InCache("ar0100")));
+		area = core->GetGame()->GetMap(ResRef("ar0100"), false);
+		s.Line("{} door {} flags {}", title, door(), int(area->AreaFlags));
+		area->AreaFlags |= AF_NOSAVE;
+	}
+}
+
+// D1190. Seed 8723: TwoAreas of bg2 with ar0100 and ar0110, and ar0120, a copy of ar0110. Nobody is in the last two: the areas after each of three ticks.
+static void KnownThreeAreas(VectorFile& file)
+{
+	StartEngine("bg2", { { "ar0120.are", Patched(ReadAll(RepoPath("demo/override/ar0110.are")), 0x58, 0, 2) } });
+	TwoAreas("ar0100", "ar0110", 8723);
+	Section s(file, "three areas of which two can go (D1190)", Section::ALL);
+	if (!core->GetGame()->GetMap(ResRef("ar0120"), false)) Fail(__LINE__);
+	for (int i = 0; i < 3; ++i) s.Line("{}", AreasAfterTick());
+}
+
+// The file of spawns of ar0110 in D1191, with %d for IE_EA
+static const char* const leavingFile = R"([spawn_main]
+exit=out
+[out]
+critters=left
+[left]
+cre_file=rabbit
+spec_qty=99
+create_qty=1
+spawn_point=[300.300:0]
+ignore_can_see=1
+ai_ea=%d
+)";
+
+// D1191. Seed 8723: TwoAreas of bg2 with ar0100 and ar0110, whose file of spawns brings a rabbit when the party leaves. First a neutral one, while a creature in limbo keeps the area for three ticks. Then one of the party (EA_PC), who keeps the area himself.
+// The time goes on by 16 before each tick, as spawns can come again after 15 (IniSpawn.cpp:538).
+// The lines: the file, and after each tick whether ar0110 is loaded, and how many rabbits it or its saved file has.
+static void KnownLeavingSpawns(VectorFile& file)
+{
+	StartEngine("bg2");
+	Section s(file, "spawns for leaving in an area that stays (D1191)", Section::ALL);
+	std::istringstream lines(leavingFile);
+	for (std::string line; std::getline(lines, line);) s.Line("ini {}", line);
+	const std::string dir = worldDir + "/leaving";
+	if (!MakeDirectories(dir)) Fail(__LINE__);
+	if (!gamedata->AddSource(dir, "leaving", PLUGIN_RESOURCE_DIRECTORY, RM_USE_EMPTY_SOURCE)) Fail(__LINE__);
+	for (const int ea : { EA_NEUTRAL, EA_PC }) {
+		std::string text = leavingFile;
+		WriteAll(dir + "/ar0110.ini", text.replace(text.find("%d"), 2, fmt::format("{}", ea)));
+		Map* other = TwoAreas("ar0100", "ar0110", 8723);
+		delete other->INISpawn;
+		other->INISpawn = new IniSpawn(other, ResRef("ar0110"));
+		Actor* limbo = ea == EA_NEUTRAL ? AddCreature(other, "protagon", Point(400, 400)) : nullptr;
+		if (limbo) Put(limbo, { { IE_EA, EA_NEUTRAL }, { IE_MC_FLAGS, MC_LIMBO_CREATURE } });
+		for (int i = 0; i < 4; ++i) {
+			if (limbo && i == 3) Put(limbo, { { IE_MC_FLAGS, 0 } });
+			core->GetGame()->GameTime += 16;
+			AreasAfterTick();
+			const bool there = core->GetGame()->FindMap(ResRef("ar0110")) >= 0;
+			// the header of an area of BG2 has the number of actors at 0x58
+			const int actors = there ? other->GetActorCount(true) : WordAt(ReadAll(PathJoinExt(core->config.CachePath, ResRef("ar0110"), "are")), 0x58);
+			s.Line("{} there {} rabbits {}", ea, int(there), actors - (limbo ? 1 : 0));
+		}
+	}
+}
+
+// D1192. Seed 8723: the demo with ar0100 and ar0110, which goes, and a familiar of AddNPC in ar0100, with a member and without one.
+static void KnownFamiliar(VectorFile& file)
+{
+	StartEngine("bg2");
+	Section s(file, "a familiar without a party when an area goes (D1192)", Section::ALL);
+	for (const bool member : { true, false }) {
+		Game* game = StartWorld(8723);
+		Map* map = DemoArea();
+		if (member) AddMember(map, Point(600, 900));
+		Actor* familiar = AddCreature(map, "rabbit", Point(700, 600));
+		Put(familiar, { { IE_EA, EA_FAMILIAR } });
+		game->AddNPC(familiar);
+		Isolate(game->GetMap(ResRef("ar0110"), false));
+		s.Line("{} member {}", int(member), CrashOrNot([&] { DropArea("ar0110"); }));
+	}
+}
+
 static void KnownSaves(VectorFile& file)
 {
 	for (const std::string game : { "bg1", "bg2", "iwd", "iwd2", "pst" }) World(file, "saved known creatures " + game, [&] { KnownWaiting(file, game); });
@@ -1213,6 +1509,9 @@ static void KnownSaves(VectorFile& file)
 	World(file, "saved known mode", [&] { KnownHardMode(file); });
 	World(file, "saved known places", [&] { KnownPlaces(file); });
 	World(file, "saved known space", [&] { KnownSpace(file); });
+	World(file, "saved known three areas", [&] { KnownThreeAreas(file); });
+	World(file, "saved known leaving spawns", [&] { KnownLeavingSpawns(file); });
+	World(file, "saved known familiar", [&] { KnownFamiliar(file); });
 }
 
 static void SavedVectors(VectorFile& file)
@@ -1235,6 +1534,11 @@ static void SavedVectors(VectorFile& file)
 	const std::vector<std::pair<std::string, std::string>> stores { { "v0", "bg1" }, { "v1", "bg2" }, { "v9", "iwd2" }, { "v11", "pst" } };
 	for (const auto& store : stores) World(file, "saved stores " + store.first, [&] { SavedStores(file, store.first, store.second); });
 	World(file, "saved bag", [&] { SavedBag(file); });
+	World(file, "saved areas that go", [&] { AreasThatGo(file); });
+	World(file, "saved areas left", [&] { WhatAreasLeave(file); });
+	World(file, "saved areas not saved", [&] { AreasNotSaved(file); });
+	World(file, "saved area left", [&] { WhoLeftTheArea(file); });
+	World(file, "saved unknown letters", [&] { UnknownLetters(file); });
 }
 
 #endif
