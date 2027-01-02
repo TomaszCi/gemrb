@@ -17,8 +17,8 @@ The formats of saved games can be read and written since WS-06, and the world li
 ## Known differences from C++
 
 The C++ engine keeps these defects. Blood has the correct result. Each number gets its row in `blood/AGENTS.md` together with its section or test, not before (T625 refuses a row without one).
-Only D1203 to D1207 change the bytes that are written for the same state of the game, by decisions of the user. What else would is an open point in `migration/blood/ws-14-savegame.md`.
-**All but D1203 to D1207 were only read.** No run has shown them yet. "Run" says whether C++ can show its result: the test coder runs it before believing the row.
+Only D1203 to D1208 and D1211 change the bytes that are written for the same state of the game. The user decided D1203 to D1207 himself, and the other two follow his rule: what is lost and has a clear correction is corrected. What else would is an open point in `migration/blood/ws-14-savegame.md`.
+**All but D1194 and D1203 to D1211 were only read.** No run has shown them yet. "Run" says whether C++ can show its result: the test coder runs it before believing the row.
 
 Stage 1:
 
@@ -28,13 +28,17 @@ Stage 1:
 | D1191 | the spawns for leaving an area run in each tick for an area that stays beside the current one, as they come before the questions whether it goes (`Game.cpp:766`) | they run once, when the area goes | yes |
 | D1192 | a familiar in an area that goes takes the place of the first member, which ends the program without a party (`Game.cpp:796`) | without a party it stays where it is | it ends C++ |
 | D1193 | a saved game that cannot be read ends the program, after parts of the running game have gone (`Interface.cpp:2527` to 2641) | everything is read and checked first. On a failure the running game goes on | it ends C++ |
-| D1194 | a member whose creature cannot be read is a null pointer that joins the party (`GAMImporter.cpp`, GetActor) | he is left out, with a line in the log | it ends C++ |
+| D1194 | a member whose creature cannot be read is a null pointer that joins the party (`GAMImporter.cpp:459` to 485, 177, 195) | he is left out, with a line in the log | yes, seen in slice 3: it ends C++ if the creature is missing. One with a wrong signature is loaded |
 | D1195 | the areas that were not visited since loading are read from the folder of the loaded game while it is played. If the player deletes or replaces that game, or a copy fails, they are lost (`SaveGameAREExtractor.cpp`) | the members are in memory from loading on | no, files of a user |
 | D1203 | a creature with a local variable beside an effect with the opcode 187 that waits and stores another one: fewer effects are counted than written (`CREImporter.cpp:1919` to 1932, 2560, 2722) | the right number | yes, seen in slice 1 |
 | D1204 | an exported character of BG1 or PST with a local variable, or with an effect of the opcode 187, has short effects and a size in its header that counts long ones. The variable is lost (`CREImporter.cpp:508`, 519, 529) | effects of version 2, as the same creature has in a saved game, and the right size | yes, seen in slice 1 |
 | D1205 | in IWD2 the recovery of morale is cut to a byte before it is divided by 60, so 7 is saved as 2 (`CREImporter.cpp:2226`) | it is divided first | yes, seen in slice 1 |
 | D1206 | the traps of a loaded area are only saved after some updates, when they wait again. An area that is saved before, or that is never the current one, loses them (`AREImporter.cpp:2436` to 2476, `Map.cpp:851` to 884) | they are saved | yes, seen in slice 2 |
 | D1207 | somebody whom an area of IWD2 enables in spite of his difficulty is saved with his margin but without the flag, so he goes away when the saved area is loaded (`AREImporter.cpp:1136` to 1146, 2226) | the margin that has no meaning any more is saved as 0, and he stays | yes, seen in slice 2 |
+| D1208 | the mode Heart of Fury of IWD2 is lost by saving (`GAMImporter.cpp:139`, 656, 816) | it is saved | yes, seen in slice 3 |
+| D1209 | a saved game with more places for the way back than members plus one ends C++ (`GAMImporter.cpp:292`, 301, `Game.cpp:1142` to 1180) | all places are loaded | yes, seen in slice 3 |
+| D1210 | the variable `DICTIONARY_GITHZERAI_HJACKNIR` of PST has a space in its name after loading, so no script finds it (`GAMImporter.cpp:213` to 219, 751) | the space is taken out again | yes, seen in slice 3 |
+| D1211 | a thing that was sold to a store of PST is saved with 56 random bytes (`Store.h:87`, `STOImporter.cpp:330`) | they are 0 | yes, seen in slice 3 |
 
 Stage 2, to be confirmed by its planner:
 

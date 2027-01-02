@@ -15,7 +15,13 @@ const STORES_VARIABLE: u32 = 187
 const IWD2_CHARACTER_HEADER: u64 = 0x21c
 
 /// What goes into a file, for `as_cpp`.
-enum SavedFile { Creature(gemrb.formats.Creature), Character(gemrb.formats.Character), Area(gemrb.formats.Area, gemrb.formats.AreaGame) }
+enum SavedFile {
+    Creature(gemrb.formats.Creature)
+    Character(gemrb.formats.Character)
+    Area(gemrb.formats.Area, gemrb.formats.AreaGame)
+    Game(gemrb.formats.SavedGame, gemrb.formats.SaveFeatures)
+    Store(gemrb.formats.Store)
+}
 
 /// The bytes of a file with the known differences of C++ (D62 to D73 in blood/AGENTS.md) put in, and nothing else.
 fn as_cpp(file: SavedFile) -> Vec<u8> {
@@ -50,6 +56,21 @@ fn as_cpp(file: SavedFile) -> Vec<u8> {
             let bytes = gemrb.formats.write_area(changed, game)
             if area.version == .V91 { for i in 0u32..word_at(bytes, 0xb4) { move_door_text(mut bytes, (word_at(bytes, 0xb8) + i * 200).to_u64()) } }
             bytes
+        }
+        .Game(game, features) => {
+            let changed = game.clone()
+            // D1208
+            changed.hard_mode = 0
+            for member in mut changed.party { member.creature = if member.creature is .Some(own) { .Some(creature_as_cpp(own)) } else { .None } }
+            for other in mut changed.others { other.creature = if other.creature is .Some(own) { .Some(creature_as_cpp(own)) } else { .None } }
+            gemrb.formats.write_saved_game(changed, features)
+        }
+        .Store(store) => {
+            let changed = store.clone()
+            // D63: C++ writes the bytes of the end twice. D73: PST gets no capacity
+            changed.unknown2 = [changed.unknown3.get_cloned(i) ?? 0 for i in 0u64..36]
+            if changed.version == .V11 { changed.capacity = 0 }
+            gemrb.formats.write_store(changed)
         }
     }
 }
@@ -107,7 +128,7 @@ priv fn read_back(mut world: World, bytes: [u8]) -> ActorId needs { std.Log, gem
 }
 
 test "T840 creatures of all games, loaded and saved at once" {
-    provide { std.sys.Host, std.Log.Null } {
+    provide { std.sys.Host, std.Log.Null, gemrb.strings.Iconv } {
         let t = std.r#test.TempDir.with_prefix("gemrb")?
         defer std.r#test.TempDir.close_quiet(move t)
         for i in 0..FILE_GAMES.len() {
@@ -117,7 +138,7 @@ test "T840 creatures of all games, loaded and saved at once" {
                 let lines: Vec<str> = []
                 for kind in ["cre", "chr"] {
                     let reader = gemrb.streams.Reader.new(format_file(kind, game)?)
-                    let id = if kind == "cre" { world.load_actor(gemrb.formats.read_creature(reader)?) } else { world.load_character(gemrb.formats.read_character(reader)?) }
+                    let id = if kind == "cre" { world.load_actor(gemrb.formats.read_creature(reader)?) } else { world.load_character(gemrb.formats.read_character(reader)?, "ISO-8859-1") }
                     check_saved(mut lines, "creatures_$game", "$kind.cre", saved_creature(mut world, id)?)?
                 }
                 assert_lines(lines, "saved creatures of $game", [])?
@@ -126,12 +147,12 @@ test "T840 creatures of all games, loaded and saved at once" {
     }
 }
 
-priv fn any_number(mut inputs: gemrb.testkit.Inputs) -> u32 {
+fn any_number(mut inputs: gemrb.testkit.Inputs) -> u32 {
     let high = inputs.pick(0, 0xffff).to_u32()
     high << 16 | inputs.pick(0, 0xffff).to_u32()
 }
 
-priv fn any_word(mut inputs: gemrb.testkit.Inputs) -> u16 { inputs.pick(0, 0xffff).to_u16() }
+fn any_word(mut inputs: gemrb.testkit.Inputs) -> u16 { inputs.pick(0, 0xffff).to_u16() }
 
 priv fn any_item(mut inputs: gemrb.testkit.Inputs) -> gemrb.formats.CarriedItem {
     let name = resource("W${inputs.pick(0, 999)}")
@@ -520,7 +541,7 @@ test "T843 exported characters of all games" {
                 let world = vector_world(8711)?
                 let inputs = gemrb.testkit.Inputs.new(8711)
                 let lines: Vec<str> = ["encoding ISO-8859-1"]
-                let id = world.load_character(gemrb.formats.read_character(gemrb.streams.Reader.new(format_file("chr", game)?))?)
+                let id = world.load_character(gemrb.formats.read_character(gemrb.streams.Reader.new(format_file("chr", game)?))?, "ISO-8859-1")
                 let _ = world.modify_actor(id) { mut a =>
                     a.modify_personal() { mut p =>
                         p.quick.weapons = [any_word(mut inputs) for _ in 0u64..8]
@@ -581,7 +602,7 @@ test "T843 an exported character with a local variable (D1204)" {
             provide { gemrb.res.Live(equipment_files(game, t.path())?), Creatures.Files, Noted } {
                 let world = vector_world(8711)?
                 for kind in ["variable", "effect"] {
-                    let id = world.load_character(gemrb.formats.read_character(gemrb.streams.Reader.new(format_file("chr", game)?))?)
+                    let id = world.load_character(gemrb.formats.read_character(gemrb.streams.Reader.new(format_file("chr", game)?))?, "ISO-8859-1")
                     let _ = world.modify_actor(id) { mut a => if kind == "variable" { a.core.locals.insert(variable("Mine"), 5) } else { a.effects.add(waiting_effect("OTHER", 7, 1)) } }
                     let saved = world.save_character(id, "ISO-8859-1")?.get()?
                     // the creature is the one of a saved game, with long effects
@@ -603,7 +624,7 @@ test "T843 an exported character with a local variable (D1204)" {
                     assert again.creature.effect_version == 1 && again.creature.effects.len() == saved.creature.effects.len()
                     let last = again.creature.effects[again.creature.effects.len() - 1]
                     assert (last.opcode, last.variable, last.parameter1) == if kind == "variable" { (STORES_VARIABLE, variable("MINE"), 5u32) } else { (STORES_VARIABLE, variable("OTHER"), 7) }
-                    let loaded = world.load_character(again)
+                    let loaded = world.load_character(again, "ISO-8859-1")
                     assert has_waiting(world, loaded, last.variable, last.parameter1)
                 }
             }
@@ -683,7 +704,7 @@ priv fn misread_regions(mut area: gemrb.formats.Area) {
 const IWD2_CREATURES: [u64; 2] = [0x5cc, 0x1176]
 const IWD2_CLASS_MASK: u64 = 0x3b6
 
-priv fn put_word(mut bytes: Vec<u8>, place: u64, number: u32) { for i in 0u64..4 { bytes[place + i] = (number >> (8 * i).to_u32() & 0xff).to_u8() } }
+fn put_word(mut bytes: Vec<u8>, place: u64, number: u32) { for i in 0u64..4 { bytes[place + i] = (number >> (8 * i).to_u32() & 0xff).to_u8() } }
 
 /// C++ marks the effects by the game and not by the version of the area, as Blood does. Only the demo has an area of BG2 in IWD2.
 priv fn mark_effects(mut bytes: Vec<u8>) {

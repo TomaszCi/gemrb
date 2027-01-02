@@ -372,42 +372,75 @@ pub fn World.save_maps(world: World) -> Vec<gemrb.formats.WorldMap>
 
 pub fn World.load_character(mut world: World, data: gemrb.formats.Character, encoding: str) -> ActorId
     needs { std.Log, gemrb.res.Resources, Effects, GuiRules, gemrb.strings.Iconv }
+
+/// The same without Iconv, which only a test itself can provide. A helper of the older tests makes characters with it.
+fn World.make_character(mut world: World, data: gemrb.formats.Character, name: str, sound_folder: str) -> ActorId
+    needs { std.Log, gemrb.res.Resources, Effects, GuiRules }
 ```
 
 Loading (`GAMImporter.cpp:70` to 345, 365 to 560):
 
 - `load_game` takes what `read_saved_game` gave. `read_saved_world` of slice 4 parses the GAM, the WMP, the archive and the custom strings before, with its error. That is D1193.
+- **Random numbers:** each member, and then each other one, draws when his creature is made, as `load_actor` does: the next comment (100 plus 0 to 350), the five saving throws, then what his colors and things need. Joining the party draws nothing. So the demo draws nothing, and the line `draws` of each game has the number.
 - Order: clear (`areas`, `actors`, `shops`, `paths`, `sounds`, `events`, `next_projectile`, `saved_files`), the fields of the game, members with `load_character`, their places and statistics, the others, variables, `var.var` for GLOBAL (only if the game begins) and KAPUTZ, `CHAPTER` if it is missing, the journal, maps, files, custom strings. Keep the order of the random numbers: look at the trace of the generator.
 - `ResolveItemExpiry` (`Game.cpp:295` to 305) after the members, with the hour of the game.
 - A member who has only the name of a creature file is loaded with `Creatures`. One whose creature cannot be read is left out (D1194).
 - `beasts` is filled up to 260 for games with the bestiary. Real time of PST: open point 4.
+- The current area comes from `STARTARE`, and then, except in PST, from the member whose slot is the one of `viewed_by` (179). IWD2 takes no others, so those of the file go (`Game.cpp`, AddNPC).
+- All places for the way back are loaded (D1209), and the variable of PST loses the space in its name (D1210).
+- While the members are loaded, `GetGame()` is still the old game: its hour counts for the things, and its mode Heart of Fury. So the new time and `hard_mode` come after the members, or the creatures of a game in this mode are changed again (`Actor.cpp:10641`). `ResolveItemExpiry` comes then.
+- The reader keeps the space in the name of the variable of PST, so `load_game` takes it out with `VarName.from_bytes`.
+- A quick slot without a thing gets the ability 0xffff, and a thing with the ability 0xffff gets 0 (SanityCheck, 309). Innate abilities and songs of IWD2 fill the empty places of the quick spells (388 to 407).
 - A name that is not in the encoding is kept as far as it can be read, with a line in the log. This closes the shortcut at `actor_loader.blood:80`.
 
 Saving (568 to 1261):
 
 - `PartyMember` from the actor: selected, slot minus 1, `SavedFields.creature_name`, orientation, area name in upper case, place, `view_position` (place minus half of `control.viewport`), modal state, happiness, interactions, quick slots by `file_quick`, name, statistics, favourites and sound set in upper case.
 - The own name only if the actor has no number of a text, else zeros. IWD and IWD2 write the text of the number (`World.texts`). Look at 950 to 1000.
-- NPCs of IWD2 are counted and not written: open point 7. The world refuses them already, so the list is empty.
-- `plane_locations` only for BG2 and ToB, but their number for all games, open point 5: as in C++ (669, 834). C++ also gives IWD a number of saved places (660): compare what it writes there with `has_places` in `formats/saved_game.blood:385`. The familiars of BG1 have no place.
-- PST: maze, 260 beasts, KAPUTZ. Both fields for the other area are the current one (open point 4). Real time in the header: in `saved_game.blood` `c.u32(mut v.real_time)` and `c.gap(60)` in place of `c.gap(64)`.
+- NPCs of IWD2 are counted and not written: open point 7. `add_npc` refuses them, but `leave_party` puts somebody into the list as C++ does (`Game.cpp:338`), so it is not empty.
+- IWD2: a quick spell that is an innate ability or a song has an empty name among the spells (908), unlike in an exported character. `file_quick` keeps it there.
+- The mode Heart of Fury is written as 1 (D1208).
+- `plane_locations` only for BG2 and ToB, but their number for all games, also PST, open point 5: as in C++ (669, 834). Their place is 0 then, and no bytes follow. `game_parts` of `formats/saved_game.blood` writes the places of all games now: to correct there. C++ also gives IWD a number of saved places (660): compare what it writes there with `has_places` in `formats/saved_game.blood:385`. The familiars of BG1 have no place.
+- PST: maze, 260 beasts, KAPUTZ. Both fields for the other area are the current one (open point 4). In the header, in `saved_game.blood`: the real time, place and number of the places on the other plane, and `c.gap(52)` in place of `c.gap(64)`. Only when writing: the reader passes over all 64 bytes as C++ does, or T194 and T195 fail. That changes if open point 4 is decided.
 
-`Shop.saved`: the items with the condition of an item as its text number, `purchased` is not written. `STOImporter.cpp:317`.
+`Shop.saved`: the items with the condition of an item as its text number, and `purchased` in the place of `expired` (`STOImporter.cpp:321`). The loader does not read it back. The bytes that C++ never sets for a thing of PST are 0 (D1211).
 
-**Defects:** D1194. Open points 4, 5 and 7.
+**What loading changes and saving writes**, with lines of `GAMImporter.cpp`. The games of all families and `0 - bg1` were loaded and saved by C++ and each byte of the header, the members and the variables was compared. What is not here comes back as it was. For the creatures see slice 1.
+
+| Part | The saved file has | Lines |
+|---|---|---|
+| header | the time without its rest below a second of 32 bits times 15, so a large time of a fixture is another one. The two fields of the party inventory are 0. New places for all parts. Names of areas in upper case. 52 bytes behind the places are 0 without EE | 84, 103, 765 to 854 |
+| header of PST | only the first formation, and 10 times 0. Both other areas are the current one, which comes from `STARTARE`. The real time is 0 after loading | 91, 125, 779, 823 to 835 |
+| header of IWD2 | 0 for the mode Heart of Fury (D1208), and no others | 656, 816 |
+| member | selected only 0 or 1, the slot minus 1 and 0xffff for the others, a new place and size of the creature, which is always inside. Area, favourites, sound set and folder in upper case. The view is his place minus half of the screen | 858 to 878, 997 to 1014 |
+| name | zeros for everybody whose creature has a number for the name. IWD and IWD2 write the text of that number | 977 to 986 |
+| end of a member of IWD2 | 130 times 0, and 0 as the kind of a quick spell that is an innate ability or a song | 918, 1021 |
+| variables | `CHAPTER` with 0xffffffff if it was missing, except in PST. PST has the names in upper case, and 0 in the unused bytes | 239, 728 to 763 |
+| order | variables in the order of the file, new ones behind them. Members in the order of the file and not of their slots | 746, 1026 |
+| maze, journal, beasts, familiars, places | as they were | 677 to 725 |
+
+**Defects:** D1194 and D1208 to D1211. Open points 4, 5 and 7.
 
 **Files for the coders**
 
 - Test: `FormatVectors.h:625` to 660 (`LoadGame`, `SaveGameFile`), the sections `counters of the game` and `store ... in`, `GAMImporter.cpp:568` to 680, `blood/formats/vectors_tests.blood` where it reads `expected/*.gam`.
 - Implementation: the lines above, `blood/formats/saved_game.blood:1` to 420, `blood/world/game_state.blood:30` to 115, `blood/world/party.blood:1` to 105 and 560 to 600, `blood/world/spawns.blood:505` to 555, `blood/world/stores.blood:28` to 90, `blood/world/actor_loader.blood:75` to 115, `blood/testkit-world/demo_game.blood`.
 
-**Older tests that change:** the four calls of `load_character` in `actor_loader_tests`, `fog_tests` and `spellbook_tests` get an encoding and `provide` Iconv. `new_game` of the testkit uses `load_game`, so T621 shows that the demo is the same.
+**Older tests that change:** the calls of `load_character` in `actor_loader_tests`, `saves_tests` and `spellbook_tests` get an encoding and `provide` Iconv, and that in `fog_tests` becomes `make_character`. `new_game` of the testkit uses `load_game`, so T621 shows that the demo is the same.
 
 | Section | Seed | Inputs, and what a line has | Scenario |
 |---|---|---|---|
-| `loaded games of <game>` | 8716 | the GAM of each family, and that of `0 - bg1`: the values of the game, members and others | T848 |
-| `saved games of <game>` | 8717 | the same, saved at once | T851 |
-| `a saved game of the demo that changed` | 8718 | members, journal, variables, gold, reputation, time, the maps | T851 |
-| `saved stores` | 8719 | each version, after buying, selling and stealing, and a bag | T852 |
+| `loaded games of <game>` | 8716 | the GAM of each family, and that of `0 - bg1`: the values of the game, members and others, and how many numbers were drawn | T848 |
+| `saved games of <game>`, `<game>.gam` | 8716 | the same, saved at once, with the size of the screen. `0 - bg1` has no file but a hash for each 4096 bytes | T851 |
+| `saved games that changed in <game>`, `changed_<game>.gam`, for bg1, bg2, iwd, iwd2 and pst | 8718 | other values in each field of the game and of everybody in it | T851 |
+| `a saved game of the demo that changed`, `party.gam`, `demo.wmp`, `two.wmp` | 8719 | members, journal, variables, gold, reputation, time, the maps in one and in two files | T851 |
+| `a saved game that somebody left in <game>`, for bg2, iwd2 and pst | 8717 | the others before and after, those of the file, and whether C++ can load it (open point 7) | T851 |
+| `saved stores <version> in <game>`, `<version>.sto`, `used_<version>.sto` | 8719 | each version, before and after buying, selling and stealing | T852 |
+| `a saved bag`, `bag.sto` | 8719 | a bag with two more things and without one | T852 |
+| `a saved game with a member without a creature (D1194)`, and those of D1208 to D1210 | none | how C++ ends, or what it reads and writes | T848, T851 |
+
+The members of `iwd2.gam` have flags of an old class, which ends C++ in the engine of IWD2 (`Actor.cpp:10843`). The generator and the tests take them out.
+
 
 T849 needs no vectors. T850 comes with slice 4, as it needs the archive. Here only the member without a creature (D1194).
 

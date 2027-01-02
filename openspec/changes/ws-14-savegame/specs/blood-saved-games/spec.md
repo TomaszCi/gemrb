@@ -60,6 +60,7 @@
 - **GIVEN** the GAM files of the fixtures for the demo, BG1, BG2, ToB, IWD, IWD2 and PST
 - **WHEN** a Blood test loads each
 - **THEN** the game, its members and the others have the values that C++ has after loading
+- **AND** a game whose member or other one has no creature is loaded without him (D1194), and one with more saved places than members with all places (D1209)
 
 #### Scenario: T849 Entering a loaded game
 - **GIVEN** a saved game of the demo with a party that is not in the first slots
@@ -78,11 +79,12 @@
 - **GIVEN** the saved games of T848, each loaded, and the one of the demo with a changed party, journal, variables and time
 - **WHEN** a Blood test saves them
 - **THEN** the GAM and WMP files have the bytes of C++ for the same clock and the same screen
+- **AND** the mode Heart of Fury of IWD2 (D1208) and the variable of PST with a space in its name (D1210) come back after loading
 
 #### Scenario: T852 Stores and bags
 - **GIVEN** stores of each version in which things were bought, sold and stolen, and a bag
 - **WHEN** a Blood test saves them
-- **THEN** the bytes are those of C++, and loading them again gives the same store
+- **THEN** the bytes are those of C++ (D1211), and loading them again gives the same store, but at least one piece of each thing and without the number of pieces that somebody wanted
 
 ### Requirement: R364 Changed files
 The world SHALL keep its changed areas and stores as members of an archive in memory, and SHALL save and drop an area that nobody needs, as `Game::DelMap` and `Interface::SwapoutArea` do.

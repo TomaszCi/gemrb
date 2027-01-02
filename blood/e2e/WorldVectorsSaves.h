@@ -726,6 +726,481 @@ static void KnownEnabled(VectorFile& file)
 	}
 }
 
+// ---- games and their maps (T848, T851) ----
+
+// The place of a field in the header of a GAM file that is not one of PST
+static constexpr size_t gamOthersAt = 0x30;
+static constexpr size_t gamLocationsAt = 0x6c;
+
+// The members of iwd2.gam come without the flags of an old class, which no creature of IWD2 has: C++ looks for that class in a list that is empty in IWD2 and ends (Actor.cpp:1978, 10843).
+static std::string GameFile(const std::string& name)
+{
+	if (name == "demo") return ReadAll(RepoPath("demo/override/gem-demo.gam"));
+	if (name == "0 - bg1") return ReadAll(RepoPath(bg1Save + "baldur.gam"));
+	std::string bytes = ReadAll(RepoPath(formats + "gam/" + name + ".gam"));
+	for (uint32_t i = 0; name == "iwd2" && i < At(bytes, 0x24); ++i) {
+		const size_t flags = At(bytes, At(bytes, 0x20) + i * 0x340 + 4) + 0x10;
+		bytes = Patched(bytes, flags, At(bytes, flags) & ~uint32_t(MC_WAS_ANY));
+	}
+	return bytes;
+}
+
+// Like CrashOrNot, but a child that hangs is made again: the thread of the music can hold its lock while this process is copied, and nobody lets it go in the copy.
+static const char* LoadsOrNot(const std::string& bytes)
+{
+	while (true) {
+		const pid_t child = fork();
+		if (child == 0) {
+			const rlimit none {};
+			setrlimit(RLIMIT_CORE, &none);
+			alarm(20);
+			LoadGame(bytes);
+			_exit(0);
+		}
+		int status = 0;
+		if (child < 0 || waitpid(child, &status, 0) != child) exit(1);
+		if (!WIFSIGNALED(status)) return "no crash";
+		if (WTERMSIG(status) != SIGALRM) return "crash";
+	}
+}
+
+static std::string SavedGame()
+{
+	const path_t path = core->config.CachePath + "/saved.gam";
+	SaveGameFile(path);
+	return ReadAll(path);
+}
+
+// The engine for a saved game, with the demo game in it
+static void GameEngine(const std::string& name, uint64_t seed)
+{
+	if (name != "demo") StartEngine(name == "tob" ? "bg2" : name == "0 - bg1" ? "bg1" : name);
+	StartWorld(seed);
+}
+
+// A long text is its size and hash.
+static std::string Short(const std::string& text)
+{
+	return text.size() > 1500 ? SizeAndHash(text) : text.empty() ? "-" : text;
+}
+
+template<typename T>
+static std::string Numbers(const T& values)
+{
+	std::string text;
+	for (const auto& value : values) text += fmt::format("{}{}", text.empty() ? "" : ",", uint32_t(value));
+	return text;
+}
+
+// The variables in the order in which they are written
+static std::string InOrder(const ieVarsMap& vars)
+{
+	std::string text;
+	for (const auto& key : vars.keys()) text += fmt::format("{}{}={}", text.empty() ? "" : ",", Text(key), vars.find(key)->second);
+	return fmt::format("{} {}", vars.size(), Short(text));
+}
+
+// The values of a game and of everybody in it. PST has one formation, and the unused bytes behind it are not shown. Lines of one member: who he is, with the next comment and the saving throws that were drawn for him; his statistics; his buttons; his things.
+static void GameLines(Section& s)
+{
+	Game* game = core->GetGame();
+	s.Line("version {} time {} formation {} {} gold {} viewed {} weather {} reputation {} control {} expansion {} hard {} real {}", int(game->version), game->GameTime.load(), game->WhichFormation, game->version == GAMVersion::PST ? fmt::format("{}", game->Formations[0]) : Numbers(game->Formations),
+	       game->PartyGold, game->NPCAreaViewed, game->WeatherBits, game->Reputation, game->ControlStatus, game->Expansion, int(game->HOFMode), game->RealTime);
+	s.Line("area {} other {} master {} on the map {} link {}", Text(game->CurrentArea), Text(game->AnotherArea), Text(game->LastMasterArea), Text(game->WorldMapArea), game->CurrentLink);
+	s.Line("variables {}", InOrder(game->locals));
+	s.Line("killed {}", InOrder(game->kaputz));
+	std::string text;
+	for (unsigned int i = 0; i < game->GetJournalCount(); ++i) {
+		const GAMJournalEntry* entry = game->GetJournalEntry(i);
+		text += fmt::format("{}{}/{}/{}/{}/{}/{}", i ? "," : "", uint32_t(entry->Text), entry->GameTime, entry->Chapter, entry->unknown09, entry->Section, entry->Group);
+	}
+	s.Line("journal {} {}", game->GetJournalCount(), Short(text));
+	text.clear();
+	for (size_t i = 0; i < 9; ++i) text += fmt::format("{}{}", i ? "," : "", Text(game->GetFamiliar(i)));
+	s.Line("familiars {}", text);
+	text.clear();
+	for (unsigned int i = 0; i < game->GetSavedLocationCount(); ++i) text += fmt::format(" {}@{}", Text(game->GetSavedLocationEntry(i)->AreaResRef), Str(game->GetSavedLocationEntry(i)->Pos));
+	text += " |";
+	for (unsigned int i = 0; i < game->GetPlaneLocationCount(); ++i) text += fmt::format(" {}@{}", Text(game->GetPlaneLocationEntry(i)->AreaResRef), Str(game->GetPlaneLocationEntry(i)->Pos));
+	s.Line("places{}", text);
+	s.Line("beasts {} maze {}", core->GetBeastsINI() ? fmt::format("{:016x}", HashOf(game->beasts)) : "-", game->mazedata ? 1 : 0);
+	s.Line("selected {}", Ids(game->selected));
+	const int party = game->GetPartySize(false);
+	for (int i = 0; i < party + game->GetNPCCount(); ++i) {
+		const Actor* who = i < party ? game->GetPC(i, false) : game->GetNPC(i - party);
+		const PCStatsStruct& stats = *who->PCStats;
+		s.Line("{} {} slot {} selected {} file {} name {} at {} {} facing {} view {} modal {} {} talks {} persistent {} comment {} saves {}", i < party ? "member" : "other", Id(who), int(who->InParty), int(who->Selected),
+		       Text(who->ignoredFields.CREResRef), Shown(who->GetShortName()), Text(who->AreaName), Str(who->Pos), int(who->GetOrientation()), Str(who->ignoredFields.viewPos), int(who->Modal.State), Text(who->Modal.Spell),
+		       who->TalkCount, who->GetInternalFlag() & IF_FROMGAME ? 1 : 0, who->Timers.nextComment, Numbers((who->*Get(SavesOf())).savingThrow));
+		s.Line("happiness {} met {} killed {} {} away {} joined {} {} chapter {} {} all {} {} spells {}/{},{}/{},{}/{},{}/{} weapons {}/{},{}/{},{}/{},{}/{} sound {} {} settings {}", stats.Happiness, Numbers(stats.Interact),
+		       uint32_t(stats.BestKilledName), stats.BestKilledXP, stats.AwayTime, stats.JoinDate, stats.unknown10, stats.KillsChapterXP, stats.KillsChapterCount, stats.KillsTotalXP, stats.KillsTotalCount,
+		       Text(stats.FavouriteSpells[0].first), stats.FavouriteSpells[0].second, Text(stats.FavouriteSpells[1].first), stats.FavouriteSpells[1].second, Text(stats.FavouriteSpells[2].first), stats.FavouriteSpells[2].second,
+		       Text(stats.FavouriteSpells[3].first), stats.FavouriteSpells[3].second, Text(stats.FavouriteWeapons[0].first), stats.FavouriteWeapons[0].second, Text(stats.FavouriteWeapons[1].first), stats.FavouriteWeapons[1].second,
+		       Text(stats.FavouriteWeapons[2].first), stats.FavouriteWeapons[2].second, Text(stats.FavouriteWeapons[3].first), stats.FavouriteWeapons[3].second, Text(stats.SoundSet), stats.SoundFolder.empty() ? "-" : Shown(stats.SoundFolder),
+		       Numbers(stats.ExtraSettings));
+		text.clear();
+		for (const auto& spell : stats.QuickSpells) text += fmt::format("{}{}", text.empty() ? "" : ",", Text(spell));
+		s.Line("quick {} {} spells {} {} things {} {} buttons {}", Numbers(stats.QuickWeaponSlots), Numbers(stats.QuickWeaponHeaders), text, Numbers(stats.QuickSpellBookType), Numbers(stats.QuickItemSlots),
+		       Numbers(stats.QuickItemHeaders), Numbers(stats.QSlots));
+		s.Line("things {}", InventoryLine(who->inventory));
+	}
+}
+
+// Without inputs, seed 8716. formats/gam/<game>.gam, gem-demo.gam, or baldur.gam of "0 - bg1" ("tob" has the engine of bg2, "0 - bg1" that of bg1). "draws": how many random numbers the loading took. Then what the game has (GameLines).
+// The second section has the game saved at once, games/<game>.gam. That of "0 - bg1" is no file, but has a line for every 4096 bytes: number and hash.
+static void LoadedGames(VectorFile& file, const std::string& name)
+{
+	GameEngine(name, 8716);
+	const std::string bytes = GameFile(name);
+	{
+		Section s(file, "loaded games of " + name, Section::ALL);
+		Seed(8716);
+		FirstId();
+		LoadGame(bytes);
+		s.Line("draws {}", Draws());
+		GameLines(s);
+	}
+	Section s(file, "saved games of " + name, Section::ALL);
+	const std::string saved = SavedGame();
+	s.Line("screen {} {}", core->config.Width, core->config.Height);
+	if (name != "0 - bg1") return Committed(s, "games", name + ".gam", saved);
+	s.Line("{} {}", name, SizeAndHash(saved));
+	for (size_t at = 0; at < saved.size(); at += 4096) s.Line("{} {:016x}", at / 4096, Fnv(FNV_START, saved.substr(at, 4096)));
+}
+
+// Inputs and seed 8718. formats/gam/<game>.gam, loaded and then changed. "number" is any number, "word" pick(0,0xffff), and a name the letters and pick(0,999). In this order:
+// the game: time number; formation pick(0,4) and the five formations words, but for PST only the first one of the five; gold number, viewed word, weather word, reputation, control, expansion, link, real time numbers;
+//   on the map "Wm", area "Cur", master area "Mas"; the variable Another = 77; entry of the journal 4, 5, 6, 7, 8, 9 as its text, time and four bytes; the familiar 3 "Fam"
+// IWD2 has no hard mode (D1208). PST: the variable Killed = 3 of those who were killed; the beasts pick(0,1) each; the maze is made, and each word of it is its place * 3 + 1
+// two places for the way back in BG2, "Old" at 7,8 and "New" at 9,10, and one on the other plane in all games, "Pla" at 11,12
+// each member, then each other one: selected pick(0,1), pick(0,15) is where he looks, his place pick(0,3000), pick(0,3000), area "Are", song pick(0,1), talks number, happiness pick(-500,500), met 24 numbers;
+//   8 quick weapons and 8 abilities, words; 9 quick spells "Spwi" with their kinds as in exported characters; 5 quick things and 5 abilities, words; 9 buttons pick(0,255);
+//   killed, away, joined and the others: 9 numbers; four favourite spells "Fas" and words, four weapons "Faw" and words; sound "Snd" in the folder Female_Fighter; 16 settings numbers
+//   The first member has the name "Zoë with ..." and no number of it, the second one the number 42, the third one the name Other and the number 43.
+// It is games/changed_<game>.gam.
+static void ChangedGames(VectorFile& file, const std::string& name)
+{
+	GameEngine(name, 8718);
+	Section s(file, "saved games that changed in " + name, Section::ALL);
+	LoadGame(GameFile(name));
+	Game* game = core->GetGame();
+	Inputs in { 8718 };
+	const auto word = [&in] { return ieWord(in.pick(0, 0xffff)); };
+	const auto res = [&in](const char* start) { return ResRef(fmt::format("{}{}", start, in.pick(0, 999))); };
+	game->GameTime = AnyNumber(in);
+	game->WhichFormation = name == "pst" ? 0 : ieWord(in.pick(0, 4));
+	for (ieWord& formation : game->Formations) {
+		if (name != "pst" || &formation == game->Formations) formation = word();
+	}
+	game->PartyGold = AnyNumber(in);
+	game->NPCAreaViewed = word();
+	game->WeatherBits = word();
+	for (ieDword* field : { &game->Reputation, &game->ControlStatus, &game->Expansion, &game->CurrentLink, &game->RealTime }) *field = AnyNumber(in);
+	game->WorldMapArea = res("Wm");
+	game->CurrentArea = res("Cur");
+	game->LastMasterArea = res("Mas");
+	game->locals["Another"] = 77;
+	auto entry = std::make_unique<GAMJournalEntry>();
+	entry->Text = ieStrRef(4);
+	entry->GameTime = 5;
+	entry->Chapter = 6;
+	entry->unknown09 = 7;
+	entry->Section = 8;
+	entry->Group = 9;
+	game->AddJournalEntry(std::move(entry));
+	game->SetFamiliar(res("Fam"), 3);
+	game->HOFMode = false;
+	if (name == "pst") {
+		game->kaputz["Killed"] = 3;
+		for (auto& beast : game->beasts) beast = ieByte(in.pick(0, 1));
+		game->AllocateMazeData();
+		auto* rooms = reinterpret_cast<maze_entry*>(game->mazedata);
+		ieDword next = 1;
+		for (int i = 0; i < MAZE_ENTRY_COUNT; ++i) {
+			for (ieDword* field : { &rooms[i].me_override, &rooms[i].valid, &rooms[i].accessible, &rooms[i].trapped, &rooms[i].traptype }) *field = (next += 3);
+			rooms[i].walls = ieWord(next += 3);
+			rooms[i].visited = (next += 3);
+		}
+		auto* header = reinterpret_cast<maze_header*>(game->mazedata + MAZE_ENTRY_COUNT * MAZE_ENTRY_SIZE);
+		for (ieDword* field : { &header->maze_sizex, &header->maze_sizey, &header->pos1x, &header->pos1y, &header->pos2x, &header->pos2y, &header->pos3x, &header->pos3y, &header->pos4x, &header->pos4y, &header->trapcount,
+					&header->initialized, &header->unknown2c, &header->unknown30 }) *field = (next += 3);
+	}
+	game->ClearSavedLocations();
+	game->ClearPlaneLocations();
+	const auto place = [](GAMLocationEntry* where, const char* area, int x, int y) {
+		where->AreaResRef = ResRef(area);
+		where->Pos = Point(x, y);
+	};
+	if (name == "bg2") {
+		place(game->GetSavedLocationEntry(0), "Old", 7, 8);
+		place(game->GetSavedLocationEntry(1), "New", 9, 10);
+	}
+	place(game->GetPlaneLocationEntry(0), "Pla", 11, 12);
+	const int party = game->GetPartySize(false);
+	for (int i = 0; i < party + game->GetNPCCount(); ++i) {
+		Actor* who = i < party ? game->GetPC(i, false) : game->GetNPC(i - party);
+		PCStatsStruct& stats = *who->PCStats;
+		who->Selected = in.pick(0, 1);
+		who->SetOrientation(orient_t(in.pick(0, 15)), false);
+		const int x = in.pick(0, 3000);
+		who->SetPos(Point(x, in.pick(0, 3000)));
+		who->AreaName = res("Are");
+		who->Modal.State = in.pick(0, 1) ? Modal::BattleSong : Modal::None;
+		who->TalkCount = AnyNumber(in);
+		stats.Happiness = ieWordSigned(in.pick(-500, 500));
+		for (auto& met : stats.Interact) met = AnyNumber(in);
+		for (auto& slot : stats.QuickWeaponSlots) slot = word();
+		for (auto& header : stats.QuickWeaponHeaders) header = word();
+		for (size_t n = 0; n < stats.QuickSpells.size(); ++n) {
+			stats.QuickSpells[n] = res("Spwi");
+			const int kind = in.pick(0, 2);
+			stats.QuickSpellBookType[n] = ieByte(kind == 0 ? in.pick(0, 10) : kind == 1 ? 0xff : 0xfe);
+		}
+		for (auto& slot : stats.QuickItemSlots) slot = word();
+		for (auto& header : stats.QuickItemHeaders) header = word();
+		for (int n = 3; n < GUIBT_COUNT; ++n) stats.QSlots[n] = ieByte(in.pick(0, 255));
+		stats.BestKilledName = ieStrRef(AnyNumber(in));
+		for (ieDword* field : { &stats.BestKilledXP, &stats.AwayTime, &stats.JoinDate, &stats.unknown10, &stats.KillsChapterXP, &stats.KillsChapterCount, &stats.KillsTotalXP, &stats.KillsTotalCount }) *field = AnyNumber(in);
+		for (auto& favourite : stats.FavouriteSpells) {
+			favourite.first = res("Fas");
+			favourite.second = word();
+		}
+		for (auto& favourite : stats.FavouriteWeapons) {
+			favourite.first = res("Faw");
+			favourite.second = word();
+		}
+		stats.SoundSet = res("Snd");
+		stats.SoundFolder = u"Female_Fighter";
+		for (auto& setting : stats.ExtraSettings) setting = AnyNumber(in);
+		if (i == 0) who->SetName(u"Zo\u00eb with a name that is too long for the file", 0);
+		if (i == 2) who->SetName(u"Other", 0);
+		who->LongStrRef = i == 0 ? ieStrRef::INVALID : ieStrRef(41 + i);
+	}
+	Committed(s, "games", "changed_" + name + ".gam", SavedGame());
+}
+
+static std::string SavedMaps(bool single)
+{
+	const path_t path = core->config.CachePath + "/saved.wmp";
+	const path_t other = core->config.CachePath + "/saved2.wmp";
+	WorldMapArray* maps = (core->*Get(WorldMapOf())).get();
+	maps->SetSingle(single);
+	const auto importer = MakePluginHolder<WorldMapMgr>(IE_WMP_CLASS_ID);
+	Save(other, [&](DataStream* second) {
+		Save(path, [&](DataStream* first) {
+			importer->GetStoredFileSize(maps, 0);
+			if (!single) importer->GetStoredFileSize(maps, 1);
+			if (importer->PutWorldMap(first, second, maps)) Fail(__LINE__);
+		});
+	});
+	return ReadAll(path) + ReadAll(other);
+}
+
+// Seed 8719, ar0100 of the demo with three members at 400, 440 and 480,1000, who join at the time 1500. At 30000 the party gets 250 gold, the reputation becomes 120, the entries 101, 102 and 103 come into the journal (main, group 1; solved, group 0; main, group 0) and 102 goes again,
+// the chapter goes on twice, the formation 2 is taken, and the global variable Opened is 3. The second member leaves, the third one is selected, and the first one sings. At 45000 it is saved: games/party.gam.
+// Then the map of the demo: every area gets the bits 1 << (its place % 5), the encounter area ENCOUNT is added on the first link, and it is measured from the first area to the north. maps/demo.wmp.
+// Last formats/wmp/two.wmp with the bits 8 more for each area of both maps: maps/two.wmp, and a line for it as the two files that C++ makes of it if the game has two (size and hash of both behind each other).
+static void ChangedDemoGame(VectorFile& file)
+{
+	Map* map = GameWorld("demo", 8719);
+	Game* game = core->GetGame();
+	Section s(file, "a saved game of the demo that changed", Section::ALL);
+	game->GameTime = 1500;
+	std::vector<Actor*> party;
+	for (int i = 0; i < 3; ++i) party.push_back(AddMember(map, Point(400 + 40 * i, 1000)));
+	game->GameTime = 30000;
+	game->AddGold(250);
+	game->SetReputation(120, 0);
+	game->AddJournalEntry(ieStrRef(101), JournalSection::Main, 1);
+	game->AddJournalEntry(ieStrRef(102), JournalSection::Solved, 0);
+	game->AddJournalEntry(ieStrRef(103), JournalSection::Main, 0);
+	game->DeleteJournalEntry(ieStrRef(102));
+	game->IncrementChapter();
+	game->IncrementChapter();
+	game->WhichFormation = 2;
+	game->locals["Opened"] = 3;
+	game->LeaveParty(party[1]);
+	game->SelectActor(party[2], true, SELECT_REPLACE);
+	party[0]->SetModal(Modal::BattleSong);
+	game->GameTime = 45000;
+	Committed(s, "games", "party.gam", SavedGame());
+
+	const auto change = [](WorldMap* one, bool all) {
+		for (int i = 0; i < one->GetEntryCount(); ++i) one->SetAreaStatus(one->GetEntry(i)->AreaName, all ? 8 : 1 << (i % 5), BitOp::OR);
+	};
+	WorldMap* world = core->GetWorldMap();
+	change(world, false);
+	world->SetEncounterArea(ResRef("ENCOUNT"), world->GetLink(0));
+	world->CalculateDistances(world->GetEntry(0)->AreaName, WMPDirection::NORTH);
+	Committed(s, "maps", "demo.wmp", SavedMaps(true));
+
+	const auto importer = MakePluginHolder<WorldMapMgr>(IE_WMP_CLASS_ID);
+	if (!importer->Open(OpenRepoFile(formats + "wmp/two.wmp"), nullptr)) Fail(__LINE__);
+	core->*Get(WorldMapOf()) = importer->GetWorldMapArray();
+	for (size_t i = 0; i < 2; ++i) change((core->*Get(WorldMapOf()))->GetWorldMap(i), true);
+	Committed(s, "maps", "two.wmp", SavedMaps(true));
+	s.Line("in two files {}", SizeAndHash(SavedMaps(false)));
+}
+
+// ---- stores (T852) ----
+
+// formats/sto/<name>.sto with WNONAME and WWAND as in StoreSteps, whose first entry is left out, in the engine of a game, loaded and saved at once: stores/<name>.sto. Then it is used by one member, Inputs and seed 8719, and saved again: stores/used_<name>.sto.
+// 60 steps, each draws a way pick(0,5) and a number pick(0,40): 0 and 1 give him an item (DrawItem), 2 and 3 sell the one of his place "number" % 16, 4 buys the entry "number" % size, 1 + "number" / 14 pieces, and 5 steals one piece of it.
+// What he wanted to buy and did not get stays noted at the entry. The line: how many entries the store has, and the sum of those pieces.
+static void SavedStores(VectorFile& file, const std::string& name, const std::string& game)
+{
+	Map* map = GameWorld(game, 8719);
+	Actor* who = AddMember(map, Point(600, 900));
+	core->GetGame()->SelectActor(who, true, SELECT_QUIET);
+	Section s(file, "saved stores " + name + " in " + game, Section::ALL);
+	std::string bytes = ReadAll(RepoPath(formats + "sto/" + name + ".sto"));
+	const size_t items = At(bytes, 0x34);
+	bytes.replace(items, 8, std::string("WNONAME\0", 8));
+	bytes.replace(items + (name == "v11" ? 88 : 28), 8, std::string("WWAND\0\0\0", 8));
+	Seed(8719);
+	const auto store = LoadStore(bytes);
+	const auto saved = [&] {
+		const path_t path = core->config.CachePath + "/saved.sto";
+		SaveStore(path, store.get());
+		return ReadAll(path);
+	};
+	Committed(s, "stores", name + ".sto", saved());
+	Inputs in { 8719 };
+	Inventory& inventory = who->inventory;
+	const int first = Inventory::GetInventorySlot();
+	for (int i = first; i < inventory.GetSlotCount() && inventory.InBackpack(i); ++i) delete inventory.RemoveItem(i);
+	for (int n = 0; n < 60; ++n) {
+		const int way = in.pick(0, 5);
+		const int number = in.pick(0, 40);
+		const int slot = first + number % 16;
+		if (way < 2) {
+			CREItem* given = DrawItem(in);
+			if (inventory.AddSlotItem(given, SLOT_ONLYINVENTORY) != ASI_SUCCESS) delete given;
+		} else if (way < 4) {
+			if (slot >= inventory.GetSlotCount() || !inventory.InBackpack(slot) || !inventory.GetSlotItem(slot)) continue;
+			CREItem* own = inventory.RemoveItem(slot);
+			own->Flags &= ~IE_INV_ITEM_SELECTED;
+			const size_t before = store->items.size();
+			store->AddItem(own);
+			// PST writes these bytes, which C++ never sets (D1211)
+			if (store->items.size() > before) memset(store->items.back()->unknown2, 0, sizeof(store->items.back()->unknown2));
+			delete own;
+		} else if (!store->items.empty()) {
+			STOItem* item = store->items[number % store->items.size()];
+			item->PurchasedAmount = way == 5 ? 1 : ieWord(1 + number / 14);
+			inventory.AddStoreItem(item, way == 5 ? StoreActionType::Steal : StoreActionType::BuySell);
+			if (item->PurchasedAmount || item->AmountInStock) continue;
+			store->RemoveItem(item);
+			delete item;
+		}
+	}
+	int wanted = 0;
+	for (const STOItem* item : store->items) wanted += item->PurchasedAmount;
+	Committed(s, "stores", "used_" + name + ".sto", saved());
+	s.Line("{} wanted {}", store->items.size(), wanted);
+}
+
+// The bag WBAG of BagWith (WSWORD, WRING) in bg2, into which two more things go: 12 arrows, then WRING with all flags. WSWORD is taken out. stores/bag.sto
+static void SavedBag(VectorFile& file)
+{
+	GameWorld("bg2", 8719, { { "wbag.sto", BagWith({ "WSWORD", "WRING" }) } });
+	Section s(file, "a saved bag", Section::ALL);
+	Store* bag = gamedata->GetStore(ResRef("WBAG"));
+	const auto arrows = Piece("WARROW", { 12, 0, 0 }, 20);
+	bag->AddItem(arrows.get());
+	const auto ring = Piece("WRING", { 1, 2, 3 }, 0, 0xffffffff);
+	bag->AddItem(ring.get());
+	STOItem* sword = bag->items[0];
+	bag->RemoveItem(sword);
+	delete sword;
+	const path_t path = core->config.CachePath + "/saved.sto";
+	SaveStore(path, bag);
+	Committed(s, "stores", "bag.sto", ReadAll(path));
+}
+
+// Open point 7. formats/gam/<game>.gam, whose second member leaves. The line: how many others the game has before and after, then those of the saved file, its size and hash, and how C++ ends when it loads that file.
+static void WhoLeft(VectorFile& file, const std::string& name)
+{
+	GameEngine(name, 8717);
+	Section s(file, "a saved game that somebody left in " + name, Section::ALL);
+	LoadGame(GameFile(name));
+	Game* game = core->GetGame();
+	const int before = game->GetNPCCount();
+	game->LeaveParty(game->GetPC(1, false), false);
+	const std::string saved = SavedGame();
+	s.Line("others {} {} in the file {} {}", before, game->GetNPCCount(), At(saved, gamOthersAt + 4), SizeAndHash(saved));
+	s.Line("loaded again {}", LoadsOrNot(saved));
+}
+
+// D1194. formats/gam/bg2.gam whose second member has no creature inside and a name without a file ("missing"), or a creature with another signature ("damaged"), and the same for the other one, whose file is missing.
+static void KnownMissingMember(VectorFile& file)
+{
+	GameEngine("bg2", 8717);
+	Section s(file, "a saved game with a member without a creature (D1194)", Section::ALL);
+	const std::string bytes = GameFile("bg2");
+	const size_t second = At(bytes, 0x20) + 0x160;
+	const auto run = [&](const char* title, const std::string& changed) { s.Line("{} {}", title, LoadsOrNot(changed)); };
+	run("as it is", bytes);
+	std::string missing = Patched(bytes, second + 4, 0);
+	run("missing", missing.replace(second + 12, 8, std::string("NOFILE\0\0", 8)));
+	std::string damaged = bytes;
+	run("damaged", damaged.replace(At(bytes, second + 4), 4, "XXXX"));
+	std::string other = bytes;
+	run("other", other.replace(At(bytes, gamOthersAt) + 12, 8, std::string("NOFILE\0\0", 8)));
+}
+
+// D1208. formats/gam/iwd2.gam with 0 and 1 for the mode Heart of Fury: the mode after loading, and the number in the saved file.
+static void KnownHardMode(VectorFile& file)
+{
+	GameEngine("iwd2", 8717);
+	Section s(file, "the mode Heart of Fury in a saved game (D1208)", Section::ALL);
+	for (const int mode : { 0, 1 }) {
+		LoadGame(Patched(GameFile("iwd2"), gamLocationsAt, mode));
+		s.Line("{} loaded {} saved {}", mode, int(core->GetGame()->HOFMode), At(SavedGame(), gamLocationsAt));
+	}
+}
+
+// D1209. formats/gam/bg2.gam, which has two members, with 1 to 6 places for the way back ("back") or on the other plane ("plane"), which stand behind the rest: how C++ ends when it loads the file.
+static void KnownPlaces(VectorFile& file)
+{
+	GameEngine("bg2", 8717);
+	Section s(file, "more saved places than members (D1209)", Section::ALL);
+	for (const std::string kind : { "back", "plane" }) {
+		for (uint32_t count = 1; count <= 6; ++count) {
+			const std::string bytes = GameFile("bg2");
+			const size_t at = kind == "back" ? gamLocationsAt : 0x78;
+			std::string changed = Patched(Patched(bytes, at, uint32_t(bytes.size())), at + 4, count);
+			for (uint32_t i = 0; i < count; ++i) changed += std::string("AR0100\0\0", 8) + Number(100 * (i + 1));
+			s.Line("{} {} {}", kind, count, LoadsOrNot(changed));
+		}
+	}
+}
+
+// D1210. The variable whose name PST writes with a space is 3. The lines: what a script reads before it is saved and after it was loaded, and all variables of that game with this beginning, before and after a script sets it to 4.
+static void KnownSpace(VectorFile& file)
+{
+	GameEngine("pst", 8717);
+	Section s(file, "the variable of PST with a space in its name (D1210)", Section::ALL);
+	const char* const name = "DICTIONARY_GITHZERAI_HJACKNIR";
+	const auto reads = [&] { return CheckVariable(core->GetGame(), StringParam(name), "GLOBAL"); };
+	const auto all = [&] {
+		std::string text;
+		for (const auto& key : core->GetGame()->locals.keys()) {
+			if (std::string(key.c_str()).size() > 20 && StringView(key.c_str(), 11) == StringView("DICTIONARY_")) text += fmt::format(" {}={}", Text(key), core->GetGame()->locals.find(key)->second);
+		}
+		return text;
+	};
+	// scripts of PST cannot make a new variable
+	core->GetGame()->locals[ieVariable(name)] = 3;
+	s.Line("before {}{}", reads(), all());
+	LoadGame(SavedGame());
+	s.Line("loaded {}{}", reads(), all());
+	SetVariable(core->GetGame(), StringParam(name), 4, "GLOBAL");
+	s.Line("set again {}{}", reads(), all());
+	LoadGame(SavedGame());
+	s.Line("loaded again {}{}", reads(), all());
+}
+
 static void KnownSaves(VectorFile& file)
 {
 	for (const std::string game : { "bg1", "bg2", "iwd", "iwd2", "pst" }) World(file, "saved known creatures " + game, [&] { KnownWaiting(file, game); });
@@ -734,6 +1209,10 @@ static void KnownSaves(VectorFile& file)
 	World(file, "saved known morale", [&] { KnownMorale(file); });
 	World(file, "saved known traps", [&] { KnownLoadedTraps(file); });
 	World(file, "saved known enabled", [&] { KnownEnabled(file); });
+	World(file, "saved known member", [&] { KnownMissingMember(file); });
+	World(file, "saved known mode", [&] { KnownHardMode(file); });
+	World(file, "saved known places", [&] { KnownPlaces(file); });
+	World(file, "saved known space", [&] { KnownSpace(file); });
 }
 
 static void SavedVectors(VectorFile& file)
@@ -749,6 +1228,13 @@ static void SavedVectors(VectorFile& file)
 	for (const std::string game : { "bg2", "iwd2" }) World(file, "saved traps " + game, [&] { AreaTraps(file, game); });
 	for (const std::string game : { "bg2", "iwd2", "pst" }) World(file, "saved people " + game, [&] { PeopleInAreas(file, game); });
 	World(file, "saved tiles", [&] { SavedTiles(file); });
+	for (const std::string game : { "demo", "bg1", "bg2", "tob", "iwd", "iwd2", "pst", "0 - bg1" }) World(file, "saved loaded games " + game, [&] { LoadedGames(file, game); });
+	for (const auto& game : games) World(file, "saved changed games " + game, [&] { ChangedGames(file, game); });
+	World(file, "saved changed demo", [&] { ChangedDemoGame(file); });
+	for (const std::string game : { "bg2", "iwd2", "pst" }) World(file, "saved leaving " + game, [&] { WhoLeft(file, game); });
+	const std::vector<std::pair<std::string, std::string>> stores { { "v0", "bg1" }, { "v1", "bg2" }, { "v9", "iwd2" }, { "v11", "pst" } };
+	for (const auto& store : stores) World(file, "saved stores " + store.first, [&] { SavedStores(file, store.first, store.second); });
+	World(file, "saved bag", [&] { SavedBag(file); });
 }
 
 #endif
