@@ -17,8 +17,8 @@ The formats of saved games can be read and written since WS-06, and the world li
 ## Known differences from C++
 
 The C++ engine keeps these defects. Blood has the correct result. Each number gets its row in `blood/AGENTS.md` together with its section or test, not before (T625 refuses a row without one).
-Only D1203 changes the bytes that are written for the same state of the game, by a decision of the user. What else would is an open point in `migration/blood/ws-14-savegame.md`.
-**All but D1203 were only read.** No run has shown them yet. "Run" says whether C++ can show its result: the test coder runs it before believing the row.
+Only D1203 to D1207 change the bytes that are written for the same state of the game, by decisions of the user. What else would is an open point in `migration/blood/ws-14-savegame.md`.
+**All but D1203 to D1207 were only read.** No run has shown them yet. "Run" says whether C++ can show its result: the test coder runs it before believing the row.
 
 Stage 1:
 
@@ -31,6 +31,10 @@ Stage 1:
 | D1194 | a member whose creature cannot be read is a null pointer that joins the party (`GAMImporter.cpp`, GetActor) | he is left out, with a line in the log | it ends C++ |
 | D1195 | the areas that were not visited since loading are read from the folder of the loaded game while it is played. If the player deletes or replaces that game, or a copy fails, they are lost (`SaveGameAREExtractor.cpp`) | the members are in memory from loading on | no, files of a user |
 | D1203 | a creature with a local variable beside an effect with the opcode 187 that waits and stores another one: fewer effects are counted than written (`CREImporter.cpp:1919` to 1932, 2560, 2722) | the right number | yes, seen in slice 1 |
+| D1204 | an exported character of BG1 or PST with a local variable, or with an effect of the opcode 187, has short effects and a size in its header that counts long ones. The variable is lost (`CREImporter.cpp:508`, 519, 529) | effects of version 2, as the same creature has in a saved game, and the right size | yes, seen in slice 1 |
+| D1205 | in IWD2 the recovery of morale is cut to a byte before it is divided by 60, so 7 is saved as 2 (`CREImporter.cpp:2226`) | it is divided first | yes, seen in slice 1 |
+| D1206 | the traps of a loaded area are only saved after some updates, when they wait again. An area that is saved before, or that is never the current one, loses them (`AREImporter.cpp:2436` to 2476, `Map.cpp:851` to 884) | they are saved | yes, seen in slice 2 |
+| D1207 | somebody whom an area of IWD2 enables in spite of his difficulty is saved with his margin but without the flag, so he goes away when the saved area is loaded (`AREImporter.cpp:1136` to 1146, 2226) | the margin that has no meaning any more is saved as 0, and he stays | yes, seen in slice 2 |
 
 Stage 2, to be confirmed by its planner:
 
@@ -65,5 +69,6 @@ Mode auto, so the recommended option was taken each time.
 | How the coders of stage 1 compare bytes | hashes; the files | the files that C++ wrote, committed. A failing test can then name the field. They are small, as they come from the demo and the fixtures |
 | D60 to D73 | leave out the fields; give Blood's value the defect before comparing | the second. So all other bytes of the same record are compared |
 | Encoding of names | the world keeps the raw bytes; loading and saving a game need `Iconv` | the second. Neither runs in the tick. An area has no such names except the notes of PST, which keep their raw bytes |
-| Variables beside unprocessed effects, open point 8 | the wrong count of C++; the right count | the right count, decided by the user on 2027-01-01 (D1203), as nobody can read what C++ writes. All other open points stay as in C++: the prompt of the user says that a correction which changes the written bytes is not made but listed. So does the number of places in open point 5 |
+| Variables beside unprocessed effects, open point 8 | the wrong count of C++; the right count | the right count, decided by the user on 2027-01-01 (D1203), as nobody can read what C++ writes. All other open points stayed as in C++ at first: the prompt of the user says that a correction which changes the written bytes is not made but listed. So does the number of places in open point 5 |
+| Open points 9 and 10, and what slice 2 finds | as in C++ until asked; the recommendation | the recommendation, decided by the user on 2027-01-01 without further questions. What C++ loses and what has a clear correction gets a number (D1204 to D1207). What is unsure stays as in C++, as an open point |
 | D1190 and D1191 | port as they are, as they change when things happen; correct them | correct them. They change the course of the game, as other corrected defects do, and not how a state is written |

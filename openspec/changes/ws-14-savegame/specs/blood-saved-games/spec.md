@@ -14,6 +14,7 @@
 - **THEN** the bytes are those of C++
 - **AND** only the effects that last are saved, with the bits of the saving throw as the file has them
 - **AND** a variable beside an effect that stores another one and has not run yet is counted, and the creature can be read back with both (D1203)
+- **AND** the recovery of morale of IWD2 comes back as it was (D1205)
 
 #### Scenario: T842 What the game adds is taken away
 - **GIVEN** members with a bonus to hit points by constitution, two weapons and stars in a style
@@ -24,6 +25,7 @@
 - **GIVEN** the exported characters of the five games, with changed buttons for weapons, things, spells and songs
 - **WHEN** a Blood test saves them
 - **THEN** the bytes are those of `WriteChrHeader` and of the creature
+- **AND** a character of BG1 or PST with a local variable has the creature of a saved game, and can be read back with it (D1204)
 
 ### Requirement: R361 Saving an area
 `gemrb.world` SHALL turn a loaded area into the values of an ARE file, so that the written file equals that of C++ byte for byte, except for the known differences.
@@ -42,11 +44,14 @@
 - **GIVEN** traps of members and of somebody outside of the party, with effects
 - **WHEN** a Blood test saves the area, drops it and loads it again
 - **THEN** the bytes are those of C++, and the traps lie in their places with their effects and owners
+- **AND** an area that is saved right after loading still has its traps (D1206)
 
 #### Scenario: T847 Actors in a saved area
 - **GIVEN** members, NPCs that the game keeps, summoned creatures, dead ones with and without a body that stays
 - **WHEN** a Blood test saves the area
 - **THEN** only those are in the file whom C++ writes, in its order, with the same flags, schedules and places
+- **AND** somebody whom an area of IWD2 has enabled is there after loading it again (D1207)
+- **AND** an area with the creature of D1203 can be read back
 
 ### Requirement: R362 Loading a saved game
 `gemrb.world` SHALL replace its game by a saved one, with the party, the others, variables, journal, maps, changed files and custom strings, and SHALL leave the running game as it is if the saved one cannot be read.

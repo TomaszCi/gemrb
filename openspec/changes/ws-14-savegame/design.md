@@ -183,7 +183,6 @@ C++: about 4.0k lines, of which the layout is done since WS-06. Blood: about 175
 - **Slice 2 is the riskiest.** Loading an area changes many values. Each value that is changed and written needs its way back, and only the vectors show them all. The test coder runs the five areas first and lists what differs, before the code.
 - **Dropping areas changes existing tests**, as `update_game` now takes areas away. Any test that ticks with two areas and nobody in the second one changes its result. See "Older tests that change" in slice 4.
 - **A creature of IWD2** has other rules in nearly each part (spells, equipped weapon, scripts, feats).
-- **Open point 9:** the exported characters of BG1 and PST with a local variable are as in C++, and nobody can read them, not even Blood.
 - The bytes of `PST` and `IWD` are compared with what C++ writes, and not with what the original engines write.
 - Blood 0.0.23 refuses a view that is kept over a call of a service. Each collector copies what it needs (`let .Some(actor) = ... ; let base = actor.base.clone()`) and then calls.
 
@@ -264,7 +263,7 @@ What the collector turns back or has to know, each with its line in `CREImporter
 
 Steps: add the collector with the plain header of BG first, then PST, IWD, IWD2. `write_creature` changes only for `variables` and open point 9.
 
-**Defects:** D1203. Open points 2, 6 and 9 to 12 stay as in C++.
+**Defects:** D1203. D1204 and D1205, whose code comes with slice 2. Open points 2, 6, 11 and 12 stay as in C++.
 
 **Files for the coders**
 
@@ -287,34 +286,44 @@ Steps: add the collector with the plain header of BG first, then PST, IWD, IWD2.
 /// PutArea after ConsolidateContainers: what is written for an area.
 pub fn World.save_area(mut world: World, id: AreaId) -> Option<gemrb.formats.Area> needs { std.Log, gemrb.res.Resources }
 
-priv fn World.file_actors(mut world: World, id: AreaId) -> Vec<gemrb.formats.AreaActor> needs { std.Log, gemrb.res.Resources }
-priv fn World.file_traps(world: World, id: AreaId) -> Vec<gemrb.formats.AreaTrap>
-priv fn file_door(door: Door, rules: Rules) -> gemrb.formats.AreaDoor
-priv fn file_container(container: Container) -> gemrb.formats.AreaContainer
-priv fn file_region(region: Region, rules: Rules) -> gemrb.formats.AreaRegion
-priv fn World.file_notes(world: World, id: AreaId) -> Vec<gemrb.formats.AreaNote>
-
 /// LoadArea from bytes, for a saved member and for tests.
 fn World.load_area_from(mut world: World, name: gemrb.strings.ResRef, move data: gemrb.formats.Area) -> AreaId needs { Creatures, GuiRules, Effects, std.Log, gemrb.res.Resources } fails { AreaError }
 ```
 
 `load_area` becomes: the loaded one, or the file, then `load_area_from`. Slice 4 puts the saved member before the file.
 
-Lines of `AREImporter.cpp`:
+The other functions are up to the coder. `World.note_labels` has the texts of the notes of PST by their number, as bytes, and the tests fill it. `Region.trigger_value`, `LiveAnimation.start_range` and `Area.tiles` are there with a default, and nothing fills them yet.
 
-- Before all: empty piles go (`Map::ConsolidateContainers`, here `clean_piles`).
-- Header (1792 to 1875): the time of the last save is the time of the game. Reverb 255 is 0. The script is slot 7 of the area.
-- Actors (2199 to 2272): those that `MustSave` lets through (`Map.cpp:178`). `*` and the script name in upper case for creatures of V1_1, flags 0, home as destination, the scripts of the area only for creatures of IWD2, SPECIFICS for all. The creature is inside of the file, by `save_actor`.
-- Doors (1876 to 1966), vertices (1984 to 2025), regions (2102 to 2157): a region without an outline gives its one corner.
-- Things in containers (2026 to 2051): names in upper case, the bit for magic things as in slice 1.
-- Spawns (2158): open point 1. Ambients (2331): intervals in seconds. Those with IE_AMBI_NOSAVE are left out.
-- Notes (2359 to 2403): PST has 500 bytes of text and the place scaled by the small map plus a half. Others: the number of the text, location 1, a running number from 11. The label of PST is kept raw, and `note_labels` gives the text of a number.
-- Traps (2436 to 2476): in the reverse order of the list, kind plus 1, `TRAPBOOM` has the frequency 1, duration 1, owner is the party slot minus 1 and else 255. Effects through `EffectList.saved` and `file_effect`.
-- Explored cells, tiles, songs and rest: as they are.
+**What loading changes and saving writes**, with lines of `AREImporter.cpp`. The areas of the five games and of the demo were loaded and saved by C++ and each field was compared. A field that is not here comes back as it was.
+
+| Part | The saved file has | Lines |
+|---|---|---|
+| before all | no empty piles (`clean_piles`, `Map::ConsolidateContainers`) | 1677 |
+| header | the time of the game as the time of the last save. The script is slot 7 of the area, and its own name if it was empty in IWD, HoW and IWD2. Reverb 255 is 0. 0xffffffff as the extra word of PST | 1496, 1792 to 1875 |
+| rest | at most 10 creatures as their number | 518 |
+| actors | the order of the area. Their own name, flags 0, home as destination, "spawned" only 0 or 1, no dialog and no scripts (both are in the creature) but SPECIFICS, all six for creatures of IWD2. `*` in place of the first letter of the script name, upper case, only if the effects of a creature of BG are long (V1_1, here `CreatureVersion.Bg2`, also in the world of BG1). Everybody is inside of the file | 2199 to 2272 |
+| who is left out | members and, except in IWD2, those that the game keeps. Who waits for his removal, summoned and dead ones are written | `Map.cpp:178` |
+| doors | DOOR_TRANSPARENT in an area outdoors. IWD2 has its flags turned back. The default sounds are written empty. The text for a locked door is -1 if it was 0 | 991, 1876 to 1966 |
+| regions | the destination in upper case, no sound without its WAV, no fields for talking without INFOPOINT_DIALOGS (BG1). The one corner of a region without an outline. D65 and D72 | 536 to 660, 2102 to 2157 |
+| containers | names of things in upper case, flags below ACQUIRED. A new pile has the place to launch -1,-1, which `pile_at` of Blood leaves at 0,0: to correct there | 2026 to 2100, `Highlightable.h:32` |
+| variables | names in upper case | 2319 to 2330 |
+| animations | the order by height, as in the live area. The flags and the height as before loading. The first frame is the random one. The last unknown number is 0. D68 | 1168 to 1212, 2273 to 2306 |
+| ambients | those with IE_AMBI_NOSAVE are left out | 2331 |
+| notes | BG and IWD: location 1, a running number from 11. PST: 500 bytes of text, the place on the small map plus a half, and also the notes of `autonote.ini` with their text | 2359 to 2403 |
+| traps | the reverse order of the list, kind plus 1, `TRAPBOOM` has the frequency 1, duration 1, target 200, the slot of the owner minus 1 and else 255. Effects through `EffectList.saved` and `file_effect`. D1206 | 2436 to 2476 |
+| tiles | name, WED name and flags, and 0 for the rest. Open point 13 | 2484 to 2500 |
+| spawns | open point 1 | 2158 |
+
+**Corrections in slice 2**
+
+- **D1204:** `file_creature` writes long effects for an exported character as for a saved game, so the parameter `exported` and `counts_long_effects` of `Character` go. The signature stays `CHR V1.0` for BG1, although the creature is then a `.Bg2` for the writer: `write_character` has to know that, or it writes `CHR V2.0`.
+- **D1205:** divide `IE_MORALERECOVERYTIME` by 60 before it is cut to a byte.
+- **D1206:** a trap that came from a file is saved in the states `New` and `Travelling` too. Another projectile that flies is not (T846 has one), so the projectile needs a mark from `load_trap`.
+- **D1207:** `load_area_actor` keeps the margin 0 for somebody of IWD2 with the flag 8. The flag itself must not be written back, as C++ makes its owner hostile at each loading with it (1136).
 
 Collect with `area` copied in parts, never with a view over `save_actor`.
 
-**Defects:** none to fix. Open point 1.
+**Defects:** D1206 and D1207, and from slice 1 D1204 and D1205 (see "Corrections in slice 2"). Open points 1 and 13 to 15.
 
 **Files for the coders**
 
@@ -325,10 +334,19 @@ Collect with `area` copied in parts, never with a view over `save_actor`.
 
 | Section | Seed | Inputs, and what a line has | Scenario |
 |---|---|---|---|
-| `saved areas of <game>` | 8712 | the areas of the fixtures and of the demo, loaded and saved | T844, T847 |
-| `saved areas that changed` | 8713 | `ar0100` with opened, unlocked, bashed and disarmed things, piles, notes, fog, variables, used spawns | T845 |
-| `traps in saved areas` | 8714 | traps of a member, an NPC and nobody, with 0 to 3 effects, two at once | T846 |
-| `who is in a saved area` | 8715 | a member, a kept NPC, a familiar, a summoned one, dead ones with and without MC_KEEP_CORPSE, each in turn | T847 |
+| `saved areas of <game>`, `<game>.are` | 8712 | the areas of the fixtures without tiles, loaded and saved | T844, T847 |
+| `saved areas of demo`, `ar0100.are`, `ar0110.are` | 8712 | the areas of the demo with their scripts | T844, T847 |
+| `saved areas that changed in <game>`, `changed_<game>.are`, for bg2, iwd, iwd2 and pst | 8713 | the area of the game without actors and with other values in each part, piles, notes, fog and a variable | T845 |
+| `traps in saved areas of <game>`, `traps_<game>.are`, for bg2 and iwd2 | 8714 | 7 traps of members, a neutral one and nobody, with 0 to 4 effects, and one that flies. Then loaded, updated 3 times and saved again | T846 |
+| `who is in a saved area of <game>`, `people_<game>.are`, for bg2, iwd2 and pst | 8715 | a member, a kept NPC, a familiar, a summoned one, dead ones, each in turn, then all | T847 |
+| `an exported character with a local variable in <game> (D1204)`, for bg1 and pst, in `known_differences_world.txt` as all with a number | none | the header of C++, and the creature as a saved game has it | T843 |
+| `the recovery of morale in IWD2 (D1205)` | none | numbers before and after saving | T841 |
+| `an actor with a variable beside an effect that stores another one in a saved area (D1203)` | none | C++ ends by its assertion (2211) | T847 |
+| `traps of an area that has just been loaded (D1206)` | none | how many are saved after 0 to 3 updates | T846 |
+| `the tiles of a saved area`, in `world.txt` | none | each tile before and after | T844 |
+| `somebody whom an area of IWD2 has enabled (D1207)` | none | who goes at the first and the second loading | T847 |
+
+The traps of the fixtures are not in the files of C++ (D1206), so T844 takes them out after it has looked at them. The fixture of IWD2 runs with the engine of the demo and the features of IWD2, as C++ divides by 0 with the files of IWD2 while it loads that creature. So its area gets no script of its own, and the creatures have the bits of no class. The tests undo both.
 
 #### Slice 3: game
 

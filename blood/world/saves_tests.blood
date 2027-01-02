@@ -15,7 +15,7 @@ const STORES_VARIABLE: u32 = 187
 const IWD2_CHARACTER_HEADER: u64 = 0x21c
 
 /// What goes into a file, for `as_cpp`.
-enum SavedFile { Creature(gemrb.formats.Creature), Character(gemrb.formats.Character) }
+enum SavedFile { Creature(gemrb.formats.Creature), Character(gemrb.formats.Character), Area(gemrb.formats.Area, gemrb.formats.AreaGame) }
 
 /// The bytes of a file with the known differences of C++ (D62 to D73 in blood/AGENTS.md) put in, and nothing else.
 fn as_cpp(file: SavedFile) -> Vec<u8> {
@@ -40,14 +40,35 @@ fn as_cpp(file: SavedFile) -> Vec<u8> {
                 _ => bytes,
             }
         }
+        .Area(area, game) => {
+            let changed = area.clone()
+            // D65 and D68
+            for r in mut changed.regions { r.trigger_value = 0 }
+            for animation in mut changed.animations { animation.start_range = 0 }
+            for actor in mut changed.actors { actor.creature = if actor.creature is .Some(own) { .Some(creature_as_cpp(own)) } else { .None } }
+            for trap in mut changed.traps { for effect in mut trap.effects { effect_as_cpp(mut effect) } }
+            let bytes = gemrb.formats.write_area(changed, game)
+            if area.version == .V91 { for i in 0u32..word_at(bytes, 0xb4) { move_door_text(mut bytes, (word_at(bytes, 0xb8) + i * 200).to_u64()) } }
+            bytes
+        }
     }
+}
+
+/// D62: in C++ the name and dialog of a door of IWD2 are 8 bytes too late.
+priv fn move_door_text(mut bytes: Vec<u8>, door: u64) {
+    for i in 0u64..12 { bytes[door + 199 - i] = bytes[door + 191 - i] }
+    for i in 180u64..188 { bytes[door + i] = 0 }
 }
 
 fn creature_as_cpp(creature: gemrb.formats.Creature) -> gemrb.formats.Creature {
     let changed = creature.clone()
+    if changed.version == .Iwd2 { changed.morale_recovery = morale_in_cpp(changed.morale_recovery.to_u32()) }
     for effect in mut changed.effects { effect_as_cpp(mut effect) }
     changed
 }
+
+/// D1205: C++ cuts the seconds to a byte before it divides them
+priv fn morale_in_cpp(minutes: u32) -> u8 { ((minutes * 60 & 0xff) / 60).to_u8() }
 
 /// D64: C++ does not write the saving throw for half the damage and the levels, and in the short effects of BG1 and PST not the mark of a variable either.
 fn effect_as_cpp(mut effect: gemrb.formats.Effect) {
@@ -523,18 +544,616 @@ test "T843 exported characters of all games" {
                 }
                 let folder = "characters_$game"
                 check_saved(mut lines, folder, "exported.chr", as_cpp(.Character(world.save_character(id, "ISO-8859-1")?.get()?)))?
-                // open point 9: in BG1 and PST this file cannot be read
                 let _ = world.modify_actor(id) { mut a => a.core.locals.insert(variable("Mine"), 5) }
                 let bytes = as_cpp(.Character(world.save_character(id, "ISO-8859-1")?.get()?))
-                let start: u64 = match game { "iwd2" => IWD2_CHARACTER_HEADER + 8, "pst" => 0x6c, _ => 0x64 }
                 let version = world.actor(id).get()?.version
-                let counted = effects_counted(bytes[start..], version)
-                lines.push(saved_line("with a variable $counted header ${word_at(bytes, 0x28)} ${word_at(bytes, 0x2c)} size", bytes))
+                let start = character_start(version)
+                // D1204: C++ writes the short effects here, and a file that nobody can read. The next test compares what Blood writes
+                if version == .Bg1 || version == .Pst {
+                    assert effects_counted(bytes[start..], version).starts_with("version 1")
+                    lines.push(gemrb.testkit.section_lines("world.txt", "exported characters of $game")?[2].clone())
+                } else {
+                    lines.push(saved_line("with a variable ${effects_counted(bytes[start..], version)} header ${word_at(bytes, 0x28)} ${word_at(bytes, 0x2c)} size", bytes))
+                }
                 assert_lines(lines, "exported characters of $game", [])?
                 // somebody without personal stats is no character
                 let _ = world.modify_actor(id) { mut a => a.personal = .None }
                 assert world.save_character(id, "ISO-8859-1")?.is_none()
             }
+        }
+    }
+}
+
+/// Where the creature is in the file of a character from C++ (D70)
+priv fn character_start(version: gemrb.formats.CreatureVersion) -> u64 { match version { .Iwd2 => IWD2_CHARACTER_HEADER + 8, .Pst => 0x6c, _ => 0x64 } }
+
+/// A variable that was read is an effect until the effects run.
+priv fn has_waiting(world: World, id: ActorId, name: gemrb.strings.VarName, value: u32) -> bool {
+    if world.actor(id) is .Some(a) { a.effects.effects.any { one => one.effect.opcode == STORES_VARIABLE && one.effect.variable == name && one.effect.parameter1 == value } } else { false }
+}
+
+test "T843 an exported character with a local variable (D1204)" {
+    provide { std.sys.Host, std.Log.Null, gemrb.strings.Iconv } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        for game in ["bg1", "pst"] {
+            let known = gemrb.testkit.section_lines("known_differences_world.txt", "an exported character with a local variable in $game (D1204)")?
+            provide { gemrb.res.Live(equipment_files(game, t.path())?), Creatures.Files, Noted } {
+                let world = vector_world(8711)?
+                for kind in ["variable", "effect"] {
+                    let id = world.load_character(gemrb.formats.read_character(gemrb.streams.Reader.new(format_file("chr", game)?))?)
+                    let _ = world.modify_actor(id) { mut a => if kind == "variable" { a.core.locals.insert(variable("Mine"), 5) } else { a.effects.add(waiting_effect("OTHER", 7, 1)) } }
+                    let saved = world.save_character(id, "ISO-8859-1")?.get()?
+                    // the creature is the one of a saved game, with long effects
+                    let creature = std.sys.Fs.read("$SAVED/characters_$game/$kind.cre")?
+                    assert_same_file("characters_$game/$kind.cre", as_cpp(.Creature(saved.creature.clone())), creature)
+
+                    // the header is that of C++ but for the size of the creature
+                    let bytes = gemrb.formats.write_character(saved)
+                    assert word_at(bytes, 0x2c).to_u64() == creature.len()
+                    assert bytes.len() == word_at(bytes, 0x28).to_u64() + creature.len()
+                    let whole = as_cpp(.Character(saved.clone()))
+                    let start = character_start(world.actor(id).get()?.version)
+                    let of_cpp = std.text.from_hex(known[if kind == "variable" { 0u64 } else { if game == "bg1" { 4 } else { 3 } }][kind.len() + 8..])?
+                    for i in 0x2cu64..0x30 { of_cpp[i] = whole[i] }
+                    assert_same_file("$kind header", whole[..start], of_cpp)
+
+                    // everything comes back
+                    let again = gemrb.formats.read_character(gemrb.streams.Reader.new(bytes))?
+                    assert again.creature.effect_version == 1 && again.creature.effects.len() == saved.creature.effects.len()
+                    let last = again.creature.effects[again.creature.effects.len() - 1]
+                    assert (last.opcode, last.variable, last.parameter1) == if kind == "variable" { (STORES_VARIABLE, variable("MINE"), 5u32) } else { (STORES_VARIABLE, variable("OTHER"), 7) }
+                    let loaded = world.load_character(again)
+                    assert has_waiting(world, loaded, last.variable, last.parameter1)
+                }
+            }
+        }
+    }
+}
+
+test "T841 the recovery of morale in IWD2 (D1205)" {
+    provide { std.sys.Host, std.Log.Null } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        provide { gemrb.res.Live(equipment_files("iwd2", t.path())?), Creatures.Files, Noted } {
+            let world = vector_world(8704)?
+            let lines: Vec<str> = []
+            for number in [0u32, 1, 4, 5, 7, 60, 255] {
+                let id = bare_creature(mut world, "iwd2")?
+                let _ = world.modify_actor(id) { mut a => a.base[gemrb.ie.IE_MORALERECOVERYTIME.to_u64()] = number * 60 }
+                let saved = world.save_actor(id).get()?
+                assert saved.morale_recovery.to_u32() == number
+                let again = read_back(mut world, gemrb.formats.write_creature(saved))?
+                assert world.actor(again).get()?.base[gemrb.ie.IE_MORALERECOVERYTIME.to_u64()] == number * 60
+                lines.push("$number ${morale_in_cpp(number)}")
+            }
+            assert lines == gemrb.testkit.section_lines("known_differences_world.txt", "the recovery of morale in IWD2 (D1205)")?
+        }
+    }
+}
+
+// areas
+
+priv fn area_game(world: World) -> gemrb.formats.AreaGame { gemrb.formats.AreaGame { pst: world.rules.has(gemrb.ie.GFFlags.AUTOMAP_INI), iwd: world.rules.has(gemrb.ie.GFFlags.IWD2_SCRIPTNAME) } }
+
+/// The texts of autonote.ini, as the strings of the generator have them
+priv fn give_labels(mut world: World) { for number in [4711u32, 4712] { world.note_labels.insert(number, std.bytes.of_str("$$$number")) } }
+
+priv fn saved_area(mut world: World, id: AreaId) -> Vec<u8> needs { std.Log, gemrb.res.Resources } fails { NotFound } {
+    let game = area_game(world)
+    as_cpp(.Area(world.save_area(id).get()?, game))
+}
+
+/// GameWorld of WorldVectors.h, whose area has the songs of its file
+priv fn world_to_save(seed: u64) -> World needs { Creatures, GuiRules, Effects, std.Log, gemrb.res.Resources } fails { AreaError, NotFound } {
+    let world = vector_world(seed)?
+    world.areas[0].songs = [1, 1, 0, 0, 0, 0, 0, 0, 0, 0]
+    // the area of the demo has no place for its rest, so its header is read, where the generator has no actors
+    world.areas[0].rest.creatures[2] = resource("")
+    world
+}
+
+/// AreaFile, without its tiles
+priv fn area_data(world: World, game: str) -> gemrb.formats.Area needs { std.sys.Fs } fails { std.sys.IoError, gemrb.formats.BadFormat } {
+    let data = gemrb.formats.read_area(gemrb.streams.Reader.new(format_file("are", if game == "bg1" || game == "bg2" { "bg" } else { game })?), area_game(world))?
+    data.tiles = []
+    data
+}
+
+/// D72: C++ reads the last fields of a region of IWD and IWD2 two bytes too early, so a loaded region is saved with others. There is no sound then, as the bytes in front of it are 0.
+priv fn misread_regions(mut area: gemrb.formats.Area) {
+    for r in mut area.regions {
+        let late = r.sound.to_bytes()
+        let bytes: Vec<u8> = [(late.get_cloned(6) ?? 0), (late.get_cloned(7) ?? 0)]
+        for number in [to_bits(r.talk_position.x) & 0xffff, to_bits(r.talk_position.y) & 0xffff, r.dialog_name & 0xffff, r.dialog_name >> 16] {
+            bytes.push((number & 0xff).to_u8())
+            bytes.push((number >> 8).to_u8())
+        }
+        let dialog = r.dialog.to_bytes()
+        for i in 0u64..6 { bytes.push(dialog.get_cloned(i) ?? 0) }
+        let name = gemrb.strings.ResRef.from_bytes(bytes[8..])
+        r.sound = resource("")
+        r.talk_position = at((word_at(bytes, 0) & 0xffff).to_i32(), (word_at(bytes, 0) >> 16).to_i32())
+        r.dialog_name = word_at(bytes, 4)
+        r.dialog = if name.is_ascii() { name } else { resource("") }
+    }
+}
+
+/// Where the creatures are in iwd2.are, and their bits for the class
+const IWD2_CREATURES: [u64; 2] = [0x5cc, 0x1176]
+const IWD2_CLASS_MASK: u64 = 0x3b6
+
+priv fn put_word(mut bytes: Vec<u8>, place: u64, number: u32) { for i in 0u64..4 { bytes[place + i] = (number >> (8 * i).to_u32() & 0xff).to_u8() } }
+
+/// C++ marks the effects by the game and not by the version of the area, as Blood does. Only the demo has an area of BG2 in IWD2.
+priv fn mark_effects(mut bytes: Vec<u8>) {
+    for trap in 0u32..word_at(bytes, 0xd0) {
+        let place = (word_at(bytes, 0xcc) + trap * 28).to_u64()
+        for i in 0u32..(word_at(bytes, place + 12) & 0xffff) / 264 { for n in 0u64..8 { bytes[(word_at(bytes, place + 8) + i * 264).to_u64() + n] = b"EFF V2.0"[n] } }
+    }
+}
+
+priv fn sorted_numbers(move numbers: Vec<u32>) -> Vec<u32> {
+    let sorted = numbers
+    sorted.sort()
+    sorted
+}
+
+test "T844 and T847 areas of all games, loaded and saved at once" {
+    provide { std.sys.Host, std.Log.Null } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        for game in FILE_GAMES {
+            provide { gemrb.res.Live(equipment_files(game, t.path())?), Creatures.Files, Noted } {
+                let world = saved_world(8712)
+                give_labels(mut world)
+                let data = area_data(world, game)?
+                let format = area_game(world)
+                let id = world.build_area(resource("AR0100"), data.clone(), true)?
+                let area = world.save_area(id).get()?
+                // the generator has the engine of the demo for IWD2, which gives no script and knows no classes
+                let has_no_classes = game == "iwd2"
+                if has_no_classes { area.script = resource("") }
+                // what C++ loses (D65, D68)
+                assert [r.trigger_value for r in area.regions] == [r.trigger_value for r in data.regions]
+                assert sorted_numbers([a.start_range.to_u32() for a in area.animations]) == sorted_numbers([a.start_range.to_u32() for a in data.animations])
+                // and the traps of an area that was just loaded (D1206)
+                assert sorted_numbers([trap.kind.to_u32() for trap in area.traps]) == sorted_numbers([trap.kind.to_u32() for trap in data.traps])
+                area.traps = []
+                if format.iwd {
+                    assert [(r.talk_position, r.dialog_name, r.dialog) for r in area.regions] == [(r.talk_position, r.dialog_name, r.dialog) for r in data.regions]
+                    for i in 0..area.regions.len() { area.regions[i].sound = data.regions[i].sound }
+                    misread_regions(mut area)
+                }
+                let lines: Vec<str> = []
+                let bytes = as_cpp(.Area(area, format))
+                if has_no_classes { for place in IWD2_CREATURES { put_word(mut bytes, place + IWD2_CLASS_MASK, 0x80000000) } }
+                check_saved(mut lines, "areas", "$game.are", bytes)?
+                assert_lines(lines, "saved areas of $game", [])?
+            }
+        }
+    }
+}
+
+test "T844 and T847 the areas of the demo, loaded and saved at once" {
+    provide { std.sys.Host, std.Log.Null } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        provide { gemrb.res.Live(equipment_files("demo", t.path())?), Creatures.Files, Noted } {
+            let world = saved_world(8712)
+            let lines: Vec<str> = []
+            for name in ["ar0100", "ar0110"] {
+                let id = world.load_area(resource(name))?
+                check_saved(mut lines, "areas", "$name.are", saved_area(mut world, id)?)?
+            }
+            assert_lines(lines, "saved areas of demo", [])?
+        }
+    }
+}
+
+/// Changed areas of a game, in the order of ChangedAreas
+priv fn check_changed_area(game: str) needs { std.sys.Fs, std.sys.Env, std.Log, std.test.Asserts } fails {
+    std.sys.IoError, std.Malformed, NotFound, AreaError, gemrb.formats.BadFormat
+} {
+    let t = std.r#test.TempDir.with_prefix("gemrb")?
+    defer std.r#test.TempDir.close_quiet(move t)
+    provide { gemrb.res.Live(equipment_files(game, t.path())?), Creatures.Files, Noted } {
+        let world = saved_world(8713)
+        world.game.time = 123456
+        give_labels(mut world)
+        let data = area_data(world, game)?
+        // in C++ they are lost (D1206)
+        data.traps = []
+        let id = world.build_area(resource("AR0100"), data, true)?
+        let inputs = gemrb.testkit.Inputs.new(8713)
+        let index = world.find_area(id).get()?
+        // the generator has the engine of the demo for IWD2, which gives no script
+        if game == "iwd2" { world.areas[index].core.scripts[7] = resource("") }
+        for actor in world.areas[index].actors.clone() { let _ = world.remove_actor(actor) }
+        change_header(mut inputs, mut world.areas[index])
+        change_things(mut inputs, mut world, id, index)?
+        change_rest(mut inputs, mut world, index)
+        if game == "pst" {
+            for (x, label) in [(300i32, b"Caf\xe9".to_vec()), (400, Vec.filled(600, 0x78u8))] {
+                world.areas[index].add_note(gemrb.formats.AreaNote { position: at(x, 300), text: NO_TEXT, label: label.clone(), color: 1, unknown: [1, 2, 3, 4, 5] })
+            }
+        } else {
+            world.areas[index].add_note(gemrb.formats.AreaNote { position: at(300, 300), text: 300, color: 5 })
+        }
+        world.areas[index].core.locals = Map.new()
+        world.areas[index].core.locals.insert(variable("Opened"), 3)
+        world.areas[index].fill_explored(false)
+        let _ = world.explore(id, gemrb.geom.Tile { x: 40, y: 60 }, 10, false)
+        let lines: Vec<str> = []
+        check_saved(mut lines, "areas", "changed_$game.are", saved_area(mut world, id)?)?
+        assert_lines(lines, "saved areas that changed in $game", [])?
+        // the empty pile is gone, as in C++
+        assert [c.core.name for c in world.areas[index].containers if c.inventory.slots.is_empty()].len() == 1
+    }
+}
+
+priv fn change_header(mut inputs: gemrb.testkit.Inputs, mut area: Area) {
+    area.flags = any_number(mut inputs)
+    area.kind = any_word(mut inputs)
+    area.rain = any_word(mut inputs)
+    area.snow = any_word(mut inputs)
+    area.fog = any_word(mut inputs)
+    area.lightning = any_word(mut inputs)
+    area.dreams[0] = resource("Dream")
+    for i in 0u64..10 { area.songs[i] = any_number(mut inputs) }
+    area.rest.enabled = any_word(mut inputs)
+    area.rest.maximum = any_word(mut inputs)
+    area.rest.day_chance = any_word(mut inputs)
+}
+
+/// Doors, containers, piles and regions
+priv fn change_things(mut inputs: gemrb.testkit.Inputs, mut world: World, id: AreaId, index: u64) needs { std.Log, gemrb.res.Resources } fails { NotFound } {
+    // the sound of a secret door that is shut
+    let secret = resource(world.tables.load("defsound").get()?.field(3, 0))
+    for i in 0..world.areas[index].doors.len() {
+        let door = world.areas[index].doors[i].clone()
+        door.flags = any_number(mut inputs)
+        door.discovery = any_number(mut inputs)
+        door.lock_difficulty = any_number(mut inputs)
+        door.locked_text = any_number(mut inputs)
+        door.name_text = any_number(mut inputs)
+        door.trap.cursor = any_number(mut inputs)
+        door.hit_points = any_word(mut inputs)
+        door.armor_class = any_word(mut inputs)
+        change_trap(mut inputs, mut door.trap)
+        door.trap.key = resource("Key${inputs.pick(0, 999)}")
+        door.open_sound = resource(if i == 0 { "" } else { "Creak" })
+        door.close_sound = if i == 0 { secret } else { resource("Bang") }
+        let place = DoorId { area: id, id: door.core.id }
+        world.areas[index].doors[i] = door
+        world.set_door_open(place, inputs.pick(0, 1) == 1, false, 0, false)
+    }
+    for i in 0u64..2 {
+        let box = world.areas[index].containers[i].clone()
+        box.flags = any_number(mut inputs)
+        box.open_fail = any_number(mut inputs)
+        box.lock_difficulty = any_word(mut inputs)
+        change_trap(mut inputs, mut box.trap)
+        box.trap.key = resource("Key${inputs.pick(0, 999)}")
+        box.kind = if i == 0 { 2 } else { IE_CONTAINER_PILE }
+        if i == 0 { box.inventory.slots = [] }
+        world.areas[index].containers[i] = box
+    }
+    for x in [500i32, 500, 700, 900] { world.drop_item(id, at(x, 500), InventoryItem { item: any_item(mut inputs) }) }
+    let _ = world.take_from_container(world.pile_at(id, at(900, 500)).get()?, 0, 0)
+
+    for i in 0..world.areas[index].regions.len() {
+        let r = world.areas[index].regions[i].clone()
+        r.flags = any_number(mut inputs)
+        r.text = any_number(mut inputs)
+        r.core.dialog_name = any_number(mut inputs)
+        r.trap.cursor = any_number(mut inputs)
+        change_trap(mut inputs, mut r.trap)
+        r.destination = resource("ar${inputs.pick(0, 999)}")
+        r.entrance = variable("In${inputs.pick(0, 999)}")
+        r.trap.key = resource("Key${inputs.pick(0, 999)}")
+        r.trap.sound = resource("Snd${inputs.pick(0, 999)}")
+        r.core.dialog = resource("Dlg${inputs.pick(0, 999)}")
+        let (x, y) = (inputs.pick(0, 2000), inputs.pick(0, 2000))
+        r.use_point = at(x, y)
+        let (to_x, to_y) = (inputs.pick(0, 2000), inputs.pick(0, 2000))
+        r.talk_position = at(to_x, to_y)
+        world.areas[index].regions[i] = r
+    }
+}
+
+priv fn change_trap(mut inputs: gemrb.testkit.Inputs, mut trap: Trapped) {
+    trap.detection = any_word(mut inputs)
+    trap.removal = any_word(mut inputs)
+    trap.trapped = any_word(mut inputs)
+    trap.detected = any_word(mut inputs)
+}
+
+/// Spawns, animations and ambients
+priv fn change_rest(mut inputs: gemrb.testkit.Inputs, mut world: World, index: u64) {
+    let later = world.game.time + 4500
+    for spawn in mut world.areas[index].spawns {
+        spawn.next = later
+        spawn.data.duration = any_number(mut inputs)
+        spawn.data.schedule = any_number(mut inputs)
+        spawn.data.difficulty = any_word(mut inputs)
+        spawn.data.frequency = any_word(mut inputs)
+        spawn.data.method = any_word(mut inputs)
+        spawn.data.walk_distance = any_word(mut inputs)
+        spawn.data.follow_distance = any_word(mut inputs)
+        spawn.data.maximum = any_word(mut inputs)
+        spawn.data.enabled = any_word(mut inputs)
+        spawn.data.day_chance = any_word(mut inputs)
+        spawn.data.night_chance = any_word(mut inputs)
+    }
+    for one in mut world.areas[index].animations {
+        one.data.flags = any_number(mut inputs)
+        one.data.schedule = any_number(mut inputs)
+        one.data.sequence = any_word(mut inputs)
+        one.data.frame = any_word(mut inputs)
+        one.data.transparency = any_word(mut inputs)
+        one.data.height = inputs.pick(-500, 500).to_i16()
+    }
+    // IE_AMBI_NOSAVE
+    for one in mut world.areas[index].ambients { one.flags = any_number(mut inputs) & ~32 }
+}
+
+test "T845 an area of BG2 that has changed" { provide { std.sys.Host, std.Log.Null } { check_changed_area("bg2")? } }
+
+test "T845 an area of IWD that has changed" { provide { std.sys.Host, std.Log.Null } { check_changed_area("iwd")? } }
+
+test "T845 an area of IWD2 that has changed" { provide { std.sys.Host, std.Log.Null } { check_changed_area("iwd2")? } }
+
+test "T845 an area of PST that has changed" { provide { std.sys.Host, std.Log.Null } { check_changed_area("pst")? } }
+
+test "T846 traps in a saved area" {
+    provide { std.sys.Host, std.Log.Null } {
+        for game in ["bg2", "iwd2"] {
+            let t = std.r#test.TempDir.with_prefix("gemrb")?
+            defer std.r#test.TempDir.close_quiet(move t)
+            let projectiles = "gemrb/tests/resources/projectiles"
+            std.sys.Fs.write("${t.path()}/trapboom.pro", std.sys.Fs.read("$projectiles/snare.pro")?)?
+            let numbers = std.sys.Fs.read("$projectiles/projectl.ids")?
+            numbers.append_move(std.bytes.of_str("623 TRAPBOOM\n"))
+            std.sys.Fs.write("${t.path()}/projectl.ids", numbers)?
+            provide { gemrb.res.Live(game_files(game, t.path(), "gemrb/tests/resources/effects/spells", projectiles)?), Creatures.Files, Noted } {
+                let world = world_to_save(8714)?
+                let id = world.game.current.get()?
+                let first = add_member(mut world, id, at(300, 200))?
+                let second = add_member(mut world, id, at(400, 200))?
+                let rabbit = put_creature(mut world, id, .Rabbit, at(500, 200))?
+                let inputs = gemrb.testkit.Inputs.new(8714)
+                let owners: Vec<u32> = [first.id, second.id, rabbit.id, 0, 77777, second.id, first.id]
+                for i in 0..owners.len() {
+                    let (x, y) = (inputs.pick(500, 900), inputs.pick(700, 1000))
+                    let pro = world.make_projectile(if i == 1 || i == 6 { 623 } else { 621 })
+                    for n in 0..i % 4 { pro.effects.add(any_effect(mut inputs, [1u16, 9, 0][n])) }
+                    if i == 2 {
+                        let ends = any_effect(mut inputs, 10)
+                        ends.effect.duration = world.game.time
+                        pro.effects.add(ends)
+                    }
+                    put_trap(mut world, id, pro, at(x, y), owners[i], .AwaitingTrigger)?
+                    if i == 2 { put_trap(mut world, id, world.make_projectile(621), at(600, 600), 0, .Travelling)? }
+                }
+                let lines: Vec<str> = []
+                let file = world.save_area(id).get()?
+                let bytes = saved_area(mut world, id)?
+                if game == "iwd2" { mark_effects(mut bytes) }
+                check_saved(mut lines, "areas", "traps_$game.are", bytes)?
+
+                // the saved area in the place of the old one. Members are in no file, and stay
+                assert world.remove_area(id)
+                let again = world.load_area_from(resource("AR0100"), file)?
+                for _ in 0..3 { world.update_projectiles(again, CLOCK_START) }
+                for pro in world.area(again).get()?.projectiles {
+                    let slot = if world.actor(ActorId { id: pro.caster }) is .Some(owner) { owner.party_slot.to_i32() } else { -1 }
+                    let opcodes = std.text.join([" ${one.effect.opcode}" for one in pro.effects.effects], "")
+                    lines.push("trap ${res_text(pro.name)} ${pro.kind} ${point_text(pro.destination)} $slot ${pro.level}$opcodes")
+                }
+                let bytes_again = saved_area(mut world, again)?
+                if game == "iwd2" { mark_effects(mut bytes_again) }
+                lines.push(saved_line("again", bytes_again))
+                assert_lines(lines, "traps in saved areas of $game", [])?
+            }
+        }
+    }
+}
+
+/// A projectile of this number in the area
+priv fn put_trap(mut world: World, area: AreaId, move pro: Projectile, place: gemrb.geom.Point, owner: u32, state: ProjectileState) fails { NotFound } {
+    let number = world.next_projectile
+    world.launch(move pro, area, place, .Place(place))
+    let index = world.find_area(area).get()?
+    for made in mut world.areas[index].projectiles {
+        if made.number != number { continue }
+        made.caster = owner
+        made.level = if owner == 0 { 0 } else { 9 }
+        made.state = state
+    }
+}
+
+/// person in PeopleInAreas
+priv fn put_person(mut world: World, area: AreaId, kind: i32) -> ActorId needs { Creatures, GuiRules, Effects, std.Log, gemrb.res.Resources } fails { NotFound } {
+    let place = at(300 + 40 * kind, 900)
+    let id = if kind == 1 { add_member(mut world, area, place)? } else { put_creature(mut world, area, .Rabbit, place)? }
+    let _ = world.modify_actor(id) { mut a => a.core.name = variable("Who$kind") }
+    match kind {
+        3 => put_stats(mut world, id, [(gemrb.ie.IE_EA, gemrb.ie.EA_FAMILIAR)]),
+        4 => put_stats(mut world, id, [(gemrb.ie.IE_SEX, gemrb.ie.SEX_SUMMON), (gemrb.ie.IE_EA, gemrb.ie.EA_CONTROLLED)]),
+        5 => put_stats(mut world, id, [(gemrb.ie.IE_STATE_ID, gemrb.ie.STATE_DEAD), (gemrb.ie.IE_MC_FLAGS, 0)]),
+        6 => put_stats(mut world, id, [(gemrb.ie.IE_STATE_ID, gemrb.ie.STATE_DEAD), (gemrb.ie.IE_MC_FLAGS, gemrb.ie.MC_KEEP_CORPSE)]),
+        7 => world.destroy_actor(id),
+        8 => put_stats(mut world, id, [(gemrb.ie.IE_STATE_ID, gemrb.ie.STATE_DEAD), (gemrb.ie.IE_MC_FLAGS, gemrb.ie.MC_REMOVE_CORPSE)]),
+        _ => {}
+    }
+    if kind == 2 || kind == 3 { let _ = world.add_npc(id) }
+    let until = world.game.time + 9000
+    if kind == 5 || kind == 6 || kind == 8 { let _ = world.modify_actor(id) { mut a => a.timers.removal = until } }
+    id
+}
+
+/// T847
+priv fn check_saved_people(game: str) needs { std.sys.Fs, std.sys.Env, std.Log, std.test.Asserts } fails {
+    std.sys.IoError, std.Malformed, NotFound, AreaError
+} {
+    let t = std.r#test.TempDir.with_prefix("gemrb")?
+    defer std.r#test.TempDir.close_quiet(move t)
+    provide { gemrb.res.Live(equipment_files(game, t.path())?), Creatures.Files, Noted } {
+        let world = world_to_save(8715)?
+        give_labels(mut world)
+        let id = world.game.current.get()?
+        let lines: Vec<str> = []
+        for kind in 0i32..9 {
+            let who = put_person(mut world, id, kind)?
+            let file = world.save_area(id).get()?
+            let bytes = saved_area(mut world, id)?
+            let again = world.build_area(resource("AR0100"), file.clone(), true)?
+            lines.push("$kind actors ${file.actors.len()} ${bytes.len()} ${gemrb.testkit.hex64(gemrb.testkit.hash_bytes(bytes))} loaded ${world.area(again).get()?.actors.len()}")
+            assert world.remove_area(again)
+            assert world.remove_actor(who)
+        }
+        for kind in 0i32..9 {
+            let who = put_person(mut world, id, kind)?
+            if kind != 0 { continue }
+            let _ = world.modify_actor(who) { mut a =>
+                a.motion.home = at(200, 250)
+                a.motion.max_walk_distance = 77
+                a.spawned = true
+                a.talk_count = 3
+                a.schedule = 0x3ffc0
+                a.motion.orientation = .W
+                a.motion.new_orientation = .W
+                a.saved.original_name = gemrb.strings.VarName.from_field(b"Who zero")
+                a.saved.letter = 0x51
+                a.saved.difficulty_margin = 3
+                a.saved.alternate_name = gemrb.strings.VarName.from_field(b"Other name")
+                for i in 0u64..8 { a.core.scripts[i] = resource("Scr$i") }
+            }
+        }
+        let bytes = saved_area(mut world, id)?
+        lines.push("all actors ${world.save_area(id).get()?.actors.len()}")
+        check_saved(mut lines, "areas", "people_$game.are", bytes)?
+        assert_lines(lines, "who is in a saved area of $game", [])?
+    }
+}
+
+test "T847 who is in a saved area of BG2" { provide { std.sys.Host, std.Log.Null } { check_saved_people("bg2")? } }
+
+test "T847 who is in a saved area of IWD2" { provide { std.sys.Host, std.Log.Null } { check_saved_people("iwd2")? } }
+
+test "T847 who is in a saved area of PST" { provide { std.sys.Host, std.Log.Null } { check_saved_people("pst")? } }
+
+test "T844 the tiles of a saved area (D71)" {
+    provide { std.sys.Host, std.Log.Null } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        provide { gemrb.res.Live(equipment_files("bg2", t.path())?), Creatures.Files, Noted } {
+            let world = saved_world(8712)
+            let format = area_game(world)
+            let data = gemrb.formats.read_area(gemrb.streams.Reader.new(format_file("are", "bg")?), format)?
+            let id = world.build_area(resource("AR0100"), data, true)?
+            let bytes = gemrb.formats.write_area(world.save_area(id).get()?, format)
+            let known = gemrb.testkit.section_lines("world.txt", "the tiles of a saved area")?
+            // the numbers and places of the cells are 0, as in C++ (open point 13). C++ has 4 bytes more behind each tile
+            let lines: Vec<str> = []
+            for i in 0u32..word_at(bytes, 0xb4) {
+                let start = (word_at(bytes, 0xb8) + i * 104).to_u64()
+                lines.push("saved ${std.text.to_hex(bytes[start..start + 104].to_vec())}00000000")
+            }
+            assert lines == [line.clone() for line in known if line.starts_with("saved ")]
+        }
+    }
+}
+
+/// The writer of C++ counts one effect less than it writes, and ends by its own assertion.
+test "T847 an actor with a variable beside an effect that stores another one in a saved area (D1203)" {
+    provide { std.sys.Host, std.Log.Null } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        provide { gemrb.res.Live(equipment_files("bg2", t.path())?), Creatures.Files, Noted } {
+            let world = world_to_save(8715)?
+            let id = world.game.current.get()?
+            for waits in [true, false] {
+                let who = bare_creature(mut world, "bg2")?
+                if waits {
+                    let _ = world.modify_actor(who) { mut a =>
+                        a.core.locals.insert(variable("Mine"), 5)
+                        a.effects.add(waiting_effect("OTHER", 7, 2))
+                    }
+                }
+                world.enter_area(who, id)
+                world.set_position(who, at(600, 900), false)
+            }
+            let bytes = gemrb.formats.write_area(world.save_area(id).get()?, area_game(world))
+            let again = gemrb.formats.read_area(gemrb.streams.Reader.new(bytes), area_game(world))?
+            assert again.actors.len() == 2
+            let (first, second) = (again.actors[0].creature.clone().get()?, again.actors[1].creature.clone().get()?)
+            let stored = [(e.variable, e.parameter1) for e in first.effects]
+            assert stored == [(variable("OTHER"), 7u32), (variable("MINE"), 5)]
+            assert second.effects.is_empty()
+            // and the world has both again
+            let loaded = world.build_area(resource("AR0100"), again, true)?
+            let actors = world.area(loaded).get()?.actors.clone()
+            assert actors.len() == 2 && has_waiting(world, actors[0], variable("OTHER"), 7) && has_waiting(world, actors[0], variable("MINE"), 5)
+            assert ["crash"] == gemrb.testkit.section_lines("known_differences_world.txt", "an actor with a variable beside an effect that stores another one in a saved area (D1203)")?
+        }
+    }
+}
+
+/// In C++ a loaded trap is only saved when it waits again, after some updates. An area that is not the current one has none.
+test "T846 traps of an area that has just been loaded (D1206)" {
+    provide { std.sys.Host, std.Log.Null } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        provide { gemrb.res.Live(game_files("bg2", t.path(), "gemrb/tests/resources/effects/spells", "gemrb/tests/resources/projectiles")?), Creatures.Files, Noted } {
+            let world = world_to_save(8714)?
+            let id = world.game.current.get()?
+            for x in [600i32, 700] { put_trap(mut world, id, world.make_projectile(621), at(x, 900), 0, .AwaitingTrigger)? }
+            let file = world.save_area(id).get()?
+            let known = gemrb.testkit.section_lines("known_differences_world.txt", "traps of an area that has just been loaded (D1206)")?
+            assert known[0] == "saved ${file.traps.len()}" && file.traps.len() == 2
+            assert world.remove_area(id)
+            let again = world.load_area_from(resource("AR0100"), file.clone())?
+            for updates in 0u64..4 {
+                assert [trap.position for trap in world.save_area(again).get()?.traps] == [trap.position for trap in file.traps]
+                if known[updates + 1].ends_with("saved 2") { assert updates > 0 }
+                world.update_projectiles(again, CLOCK_START)
+            }
+        }
+    }
+}
+
+/// C++ saves his margin but not that the area has enabled him, so the next loading takes him away.
+test "T847 somebody whom an area of IWD2 has enabled (D1207)" {
+    provide { std.sys.Host, std.Log.Null } {
+        let t = std.r#test.TempDir.with_prefix("gemrb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        provide { gemrb.res.Live(equipment_files("iwd2", t.path())?), Creatures.Files, Noted } {
+            let world = saved_world(8715)
+            let lines: Vec<str> = []
+            for flags in [0u32, 8] {
+                let data = area_data(world, "iwd2")?
+                data.actors[0].flags = flags
+                data.actors[0].difficulty_margin = 4
+                let before = world.build_area(resource("AR0100"), data, true)?
+                let saved = world.save_area(before).get()?
+                assert saved.actors.len() == 2
+                let after = world.build_area(resource("AR0100"), saved.clone(), true)?
+                let goes: Vec<u32> = []
+                for area in [before, after] {
+                    let first = world.area(area).get()?.actors.get_cloned(0).get()?
+                    goes.push(bit(world.actor(first).get()?.core.flags & IF_CLEANUP != 0))
+                }
+                // he has no margin any more, and stays. C++ keeps it
+                if flags == 8 {
+                    assert saved.actors[0].difficulty_margin == 0 && goes == [0u32, 0]
+                    saved.actors[0].difficulty_margin = 4
+                    goes[1] = 1
+                }
+                lines.push("flags $flags goes ${goes[0]} saved with flags ${saved.actors[0].flags} margin ${saved.actors[0].difficulty_margin} goes ${goes[1]}")
+            }
+            assert lines == gemrb.testkit.section_lines("known_differences_world.txt", "somebody whom an area of IWD2 has enabled (D1207)")?
         }
     }
 }

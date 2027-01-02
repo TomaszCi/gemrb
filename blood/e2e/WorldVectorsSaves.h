@@ -373,9 +373,367 @@ static void KnownWaiting(VectorFile& file, const std::string& game)
 	WaitingLine(s, source, "another value", true, Waiting("MINE", 6, 2));
 }
 
+// ---- areas (T844 to T847) ----
+
+static std::string SavedArea(Map* map)
+{
+	const path_t path = core->config.CachePath + "/saved.are";
+	SaveArea(path, map);
+	return ReadAll(path);
+}
+
+// formats/are has one file for BG1 and BG2
+static std::string AreaFile(const std::string& game)
+{
+	return ReadAll(RepoPath(formats + "are/" + (game == "bg1" || game == "bg2" ? "bg" : game) + ".are"));
+}
+
+// The engine of the game for an area of formats/are. IWD2 has the one of the demo with its features, as in FixtureArea: with its own files C++ divides by 0 while it loads the creature.
+static void AreaWorld(const std::string& game, uint64_t seed)
+{
+	if (game != "iwd2") StartEngine(game);
+	StartWorld(seed);
+	if (game != "iwd2") return;
+	PlayAs(game);
+	const std::string more = RepoPath("gemrb/tests/resources/world");
+	core->config.GamePath = more;
+	if (!gamedata->AddSource(more, "invented tables", PLUGIN_RESOURCE_CACHEDDIRECTORY)) Fail(__LINE__);
+}
+
+// Without inputs, seed 8712. formats/are/<game>.are without its tiles, with the engine of the game, loaded and saved at once.
+static void SavedAreas(VectorFile& file, const std::string& game)
+{
+	AreaWorld(game, 8712);
+	Section s(file, "saved areas of " + game, Section::ALL);
+	Seed(8712);
+	FirstId();
+	Committed(s, "areas", game + ".are", SavedArea(LoadArea(WithoutTiles(AreaFile(game)))));
+}
+
+// Without inputs, seed 8712. ar0100 and ar0110 of the demo as the game loads them, with their actors and scripts.
+static void SavedDemoAreas(VectorFile& file)
+{
+	StartWorld(8712);
+	Section s(file, "saved areas of demo", Section::ALL);
+	for (const std::string name : { "ar0100", "ar0110" }) Committed(s, "areas", name + ".are", SavedArea(DemoArea(name.c_str(), false)));
+}
+
+// Inputs 8713. formats/are/<game>.are without its tiles and actors, with the engine of the game at the game time 123456. "number" is any number, and "word" pick(0,0xffff). In this order:
+// the area: flags number; kind, rain, snow, fog, lightning each a word; the first movie Dream; the songs numbers; the rest enabled, its maximum and chance by day, each a word
+// each door: flags, difficulty to find, to unlock, text if locked, name, cursor each a number; hit points, armor class, detection, removal, trapped, detected each a word; key "Key" and pick(0,999); then it opens or closes pick(0,1).
+//   The first one has no sound to open and the one of secret doors to close, the second one Creak and Bang.
+// each container: flags number, text number; difficulty, detection, removal, trapped, detected each a word; key. The first one is a chest (kind 2) and loses its things, the second one is a pile and keeps them.
+//   Then two things of AnyItem on the ground at 500,500, one at 700,500, and one at 900,500 that is taken away again.
+// each region: flags, text, name for the dialog, cursor each a number; detection, removal, trapped, detected each a word; destination "ar" and pick(0,999), entrance "In" and pick(0,999), key, sound "Snd" and pick(0,999), dialog "Dlg" and pick(0,999), places to use and to talk pick(0,2000) four times
+// each spawn: duration and schedule numbers; difficulty, frequency, method, the two distances, maximum, enabled, chances by day and night each a word; the next one comes in an hour
+// each animation: flags number, schedule number; sequence, frame, transparency each a word; height pick(-500,500)
+// each ambient: flags number without the bit that it is not saved
+// notes: BG has one of the number 300 at 300,300 with the color 5, and PST has "Café" at 300,300 and a text of 600 letters at 400,300, both with the unknown numbers 1 to 5
+// the variable Opened = 3, and no other. Nothing is explored but 10 tiles around the tile 40,60.
+static void ChangedAreas(VectorFile& file, const std::string& game)
+{
+	AreaWorld(game, 8713);
+	core->GetGame()->GameTime = 123456;
+	Seed(8713);
+	Map* map = LoadArea(WithoutTiles(AreaFile(game)));
+	Section s(file, "saved areas that changed in " + game, Section::ALL);
+	Inputs in { 8713 };
+	const auto word = [&in] { return ieWord(in.pick(0, 0xffff)); };
+	const auto name = [&in](const char* start) { return fmt::format("{}{}", start, in.pick(0, 999)); };
+	while (map->GetActorCount(true)) map->RemoveActor(map->GetActor(0, true));
+
+	map->AreaFlags = AnyNumber(in);
+	map->AreaType = MapEnv(word());
+	for (ieWord* field : { &map->Rain, &map->Snow, &map->Fog, &map->Lightning }) *field = word();
+	map->Dream[0] = ResRef("Dream");
+	for (auto& song : map->SongList) song = AnyNumber(in);
+	for (ieWord* field : { &map->RestHeader.Enabled, &map->RestHeader.Maximum, &map->RestHeader.DayChance }) *field = word();
+
+	for (size_t i = 0; i < map->TMap->GetDoorCount(); ++i) {
+		Door* door = map->TMap->GetDoor(i);
+		for (ieDword* field : { &door->Flags, &door->DiscoveryDiff, &door->LockDifficulty }) *field = AnyNumber(in);
+		for (ieStrRef* field : { &door->LockedStrRef, &door->NameStrRef }) *field = ieStrRef(AnyNumber(in));
+		door->Cursor = AnyNumber(in);
+		for (ieWord* field : { &door->hp, &door->ac, &door->TrapDetectionDiff, &door->TrapRemovalDiff, &door->Trapped, &door->TrapDetected }) *field = word();
+		door->KeyResRef = ResRef(name("Key"));
+		door->OpenSound = i ? ResRef("Creak") : ResRef();
+		door->CloseSound = i ? ResRef("Bang") : gamedata->defaultSounds[DEF_HCLOSE];
+		door->SetDoorOpen(in.pick(0, 1), 0, 0, false);
+	}
+
+	for (size_t i = 0; i < 2; ++i) {
+		Container* box = map->TMap->GetContainer(i);
+		box->Flags = AnyNumber(in);
+		box->OpenFail = ieStrRef(AnyNumber(in));
+		for (ieWord* field : { &box->LockDifficulty, &box->TrapDetectionDiff, &box->TrapRemovalDiff, &box->Trapped, &box->TrapDetected }) *field = word();
+		box->KeyResRef = ResRef(name("Key"));
+		box->containerType = i ? IE_CONTAINER_PILE : 2;
+		while (!i && box->inventory.GetSlotCount()) delete box->RemoveItem(0, 0);
+	}
+	for (const int x : { 500, 500, 700, 900 }) map->AddItemToLocation(Point(x, 500), AnyItem(in));
+	delete map->GetPile(Point(900, 500))->RemoveItem(0, 0);
+
+	for (const auto& region : map->TMap->GetInfoPoints()) {
+		region->Flags = AnyNumber(in);
+		for (ieStrRef* field : { &region->StrRef, &region->DialogName }) *field = ieStrRef(AnyNumber(in));
+		region->Cursor = AnyNumber(in);
+		for (ieWord* field : { &region->TrapDetectionDiff, &region->TrapRemovalDiff, &region->Trapped, &region->TrapDetected }) *field = word();
+		region->Destination = ResRef(name("ar"));
+		region->EntranceName = ieVariable(name("In"));
+		region->KeyResRef = ResRef(name("Key"));
+		region->EnterWav = ResRef(name("Snd"));
+		region->SetDialog(ResRef(name("Dlg")));
+		for (int* field : { &region->UsePoint.x, &region->UsePoint.y, &region->TalkPos.x, &region->TalkPos.y }) *field = in.pick(0, 2000);
+	}
+
+	for (unsigned int i = 0; i < map->GetSpawnCount(); ++i) {
+		Spawn* spawn = map->GetSpawn(int(i));
+		for (ieDword* field : { &spawn->sduration, &spawn->appearance }) *field = AnyNumber(in);
+		for (ieWord* field : { &spawn->Difficulty, &spawn->Frequency, &spawn->Method, &spawn->rwdist, &spawn->owdist, &spawn->Maximum, &spawn->Enabled, &spawn->DayChance, &spawn->NightChance }) *field = word();
+		spawn->NextSpawn = core->GetGame()->GameTime + core->Time.hour_size;
+	}
+
+	for (auto iter = map->GetFirstAnimation(); AreaAnimation* one = map->GetNextAnimation(iter);) {
+		one->flags = AreaAnimation::Flags(AnyNumber(in));
+		one->appearance = AnyNumber(in);
+		one->sequence = word();
+		one->frame = word();
+		one->transparency = word();
+		one->height = ieWordSigned(in.pick(-500, 500));
+	}
+	for (Ambient* one : map->GetAmbients()) one->flags = AnyNumber(in) & ~ieDword(IE_AMBI_NOSAVE);
+
+	if (game == "pst") {
+		map->AddMapNote(Point(300, 300), 1, String(u"Caf\u00e9"), false, { 1, 2, 3, 4, 5 });
+		map->AddMapNote(Point(400, 300), 1, String(600, u'x'), false, { 1, 2, 3, 4, 5 });
+	} else {
+		map->AddMapNote(Point(300, 300), 5, ieStrRef(300));
+	}
+	map->locals = ieVarsMap();
+	map->locals["Opened"] = 3;
+	map->FillExplored(false);
+	map->ExploreMapChunk(SearchmapPoint(40, 60), 10, 0, false);
+	Committed(s, "areas", "changed_" + game + ".are", SavedArea(map));
+}
+
+// Inputs 8714, in ar0100 with the files of gemrb/tests/resources/projectiles, two members at 300,200 and 400,200, and a rabbit at 500,200. TRAPBOOM, number 623, is a copy of SNARE.
+// 7 traps: the owner is the first member, the second one, the rabbit, nobody, the number 77777 that nobody has, then again the second and the first member. The number is 621, but 623 for the second and the last. The place is pick(500,900), pick(700,1000).
+// Each has (its place in the list) % 4 effects of AnyEffect with the timings 1, 9, 0 and 10, whose duration ends with this tick for the last one. Behind the third comes another one that flies and is not saved.
+// traps_<game>.are. Then this file is loaded and updated 3 times: each trap as name, number, place, slot of its owner, level and opcodes; and the line of the area saved again.
+static void AreaTraps(VectorFile& file, const std::string& game)
+{
+	Files files = SpellFiles({ "gemrb/tests/resources/projectiles" });
+	files["trapboom.pro"] = files.at("snare.pro");
+	files["projectl.ids"] += "623 TRAPBOOM\n";
+	Map* map = GameWorld(game, 8714, files);
+	const Game* play = core->GetGame();
+	Actor* first = AddMember(map, Point(300, 200));
+	Actor* second = AddMember(map, Point(400, 200));
+	const Actor* rabbit = AddCreature(map, "rabbit", Point(500, 200));
+	const std::vector<ieDword> owners { first->GetGlobalID(), second->GetGlobalID(), rabbit->GetGlobalID(), 0, 77777, second->GetGlobalID(), first->GetGlobalID() };
+	Section s(file, "traps in saved areas of " + game, Section::ALL);
+	Inputs in { 8714 };
+	for (size_t i = 0; i < owners.size(); ++i) {
+		const int x = in.pick(500, 900);
+		const Point place(x, in.pick(700, 1000));
+		Projectile* pro = map->AddProjectile(core->GetProjectileServer()->GetProjectileByIndex(i == 1 || i == 6 ? 623 : 621), place, place);
+		pro->SetCaster(owners[i], 9);
+		for (size_t n = 0; n < i % 4; ++n) {
+			auto fx = AnyEffect(in, ieWord(std::vector<int> { 1, 9, 0 }[n]));
+			pro->GetEffects().AddEffect(std::move(fx));
+		}
+		if (i == 2) {
+			auto fx = AnyEffect(in, 10);
+			fx->Duration = play->GameTime;
+			pro->GetEffects().AddEffect(std::move(fx));
+			PutInAir(map, 621, Point(600, 600), ProjectileState::TRAVELLING);
+		}
+		pro->SetState(ProjectileState::AWAITING_TRIGGER);
+	}
+	const std::string bytes = SavedArea(map);
+	Committed(s, "areas", "traps_" + game + ".are", bytes);
+	Map* again = LoadArea(bytes);
+	for (int i = 0; i < 3; ++i) again->UpdateProjectiles();
+	for (const auto& pro : again->*Get(ProjectilesOf())) {
+		const Actor* owner = play->GetActorByGlobalID(pro->GetCaster());
+		std::string opcodes;
+		auto iter = pro->GetEffects().GetFirstEffect();
+		while (const Effect* fx = pro->GetEffects().GetNextEffect(iter)) opcodes += fmt::format(" {}", fx->Opcode);
+		s.Line("trap {} {} {} {} {}{}", Text(pro->GetName()), pro->GetType(), Str(pro->GetDestination()), owner ? int(owner->InParty) : -1, (*pro).*Get(FlightLevel()), opcodes);
+	}
+	s.Line("again {}", SizeAndHash(SavedArea(again)));
+}
+
+// Seed 8715, in ar0100. Each person is a rabbit at 300 + 40 * kind, 900 with the script name Who<kind>. Kinds: 0 somebody neutral, 1 a member, 2 one of AddNPC, 3 a familiar of AddNPC, 4 somebody who was summoned (SEX_SUMMON and EA_CONTROLLED), 5 somebody dead, 6 somebody dead with MC_KEEP_CORPSE,
+// 7 one of DestroySelf, 8 somebody dead with MC_REMOVE_CORPSE. The dead ones are there until two hours from now.
+// For each alone in the area: how many actors the file has, size and hash, and how many there are when it is loaded. Then people_<game>.are with all of them, where the first one has his home at 200,250, walks 77 far, comes from a spawn, has talked 3 times, is there by day (0x3ffc0), looks to the west, and has the letter Q, the margin 3,
+// the alternate name "Other name" and the scripts Scr0 to Scr7.
+static void PeopleInAreas(VectorFile& file, const std::string& game)
+{
+	Map* map = GameWorld(game, 8715);
+	Game* play = core->GetGame();
+	Section s(file, "who is in a saved area of " + game, Section::ALL);
+	const auto person = [&](int kind) {
+		const Point place(300 + 40 * kind, 900);
+		Actor* who = kind == 1 ? AddMember(map, place) : AddCreature(map, "rabbit", place);
+		who->SetScriptName(ieVariable(fmt::format("Who{}", kind)));
+		if (kind == 2) play->AddNPC(who);
+		if (kind == 3) {
+			Put(who, { { IE_EA, EA_FAMILIAR } });
+			play->AddNPC(who);
+		}
+		if (kind == 4) Put(who, { { IE_SEX, SEX_SUMMON }, { IE_EA, EA_CONTROLLED } });
+		if (kind == 7) who->DestroySelf();
+		if (kind == 5 || kind == 6 || kind == 8) {
+			Put(who, { { IE_STATE_ID, STATE_DEAD }, { IE_MC_FLAGS, kind == 6 ? MC_KEEP_CORPSE : kind == 8 ? MC_REMOVE_CORPSE : 0 } });
+			who->Timers.removalTime = play->GameTime + 2 * core->Time.hour_size;
+		}
+		return who;
+	};
+	// ar0100 is an area of BG2 in each world
+	const size_t countAt = 0x58;
+	for (int kind = 0; kind < 9; ++kind) {
+		Actor* who = person(kind);
+		const std::string bytes = SavedArea(map);
+		s.Line("{} actors {} {} loaded {}", kind, WordAt(bytes, countAt), SizeAndHash(bytes), LoadArea(bytes)->GetActorCount(true));
+		if (who->InParty) play->LeaveParty(who);
+		const int place = play->InStore(who);
+		if (place >= 0) play->DelNPC(place);
+		map->RemoveActor(who);
+	}
+	for (int kind = 0; kind < 9; ++kind) {
+		Actor* who = person(kind);
+		if (kind) continue;
+		who->HomeLocation = Point(200, 250);
+		who->maxWalkDistance = 77;
+		who->Spawned = true;
+		who->TalkCount = 3;
+		who->appearance = 0x3ffc0;
+		who->SetOrientation(W, false);
+		who->ignoredFields.origScriptName = ieVariable("Who zero");
+		who->ignoredFields.maybeStar = 'Q';
+		who->ignoredFields.difficultyMargin = 3;
+		who->ignoredFields.altName = ieVariable("Other name");
+		for (int i = 0; i < 8; ++i) who->SetScript(ResRef(fmt::format("Scr{}", i)), i);
+	}
+	const std::string bytes = SavedArea(map);
+	s.Line("all actors {}", WordAt(bytes, countAt));
+	Committed(s, "areas", "people_" + game + ".are", bytes);
+}
+
+// formats/are/bg.are with its tiles, loaded and saved: each tile of the file, 104 bytes, and of the saved one, 108 bytes (D71).
+static void SavedTiles(VectorFile& file)
+{
+	AreaWorld("bg2", 8712);
+	Section s(file, "the tiles of a saved area", Section::ALL);
+	const std::string source = AreaFile("bg2");
+	const std::string saved = SavedArea(LoadArea(source));
+	for (size_t i = 0; i < At(saved, 0xb4); ++i) {
+		const auto hex = [&](const std::string& bytes, size_t size) {
+			std::string text;
+			for (const char byte : bytes.substr(At(bytes, 0xb8) + i * size, size)) text += fmt::format("{:02x}", uint8_t(byte));
+			return text;
+		};
+		s.Line("file {}", hex(source, 104));
+		s.Line("saved {}", hex(saved, 108));
+	}
+}
+
+// D1203 in an area: the creature of KnownWaiting, and how C++ ends when it saves the area. The writer compares the place of the next part with the one that it has counted (AREImporter.cpp:2211).
+static void KnownWaitingArea(VectorFile& file)
+{
+	Map* map = GameWorld("bg2", 8715);
+	Section s(file, "an actor with a variable beside an effect that stores another one in a saved area (D1203)", Section::ALL);
+	Actor* who = Bare(CreatureFile("bg2", "cre"));
+	who->locals["Mine"] = 5;
+	who->fxqueue.AddEffect(Waiting("OTHER", 7, 2));
+	map->AddActor(who, true);
+	who->SetPosition(Point(600, 900), false);
+	s.Line("{}", CrashOrNot([&] { SavedArea(map); }));
+}
+
+// D1204. formats/chr/<game>.chr with the local variable Mine = 5 ("variable"), and with an effect of the opcode 187 that stores OTHER = 7 and no variable ("effect"). For each
+// the header that is in front of the creature, the version and number of its effects and its real size, then <case>.cre, which is the same one as SavedActor writes him for a saved game,
+// and for BG1 the opcode and variable of each effect that C++ finds when it reads the character again.
+static void KnownCharacters(VectorFile& file, const std::string& game)
+{
+	GameWorld(game, 8711);
+	Section s(file, fmt::format("an exported character with a local variable in {} (D1204)", game), Section::ALL);
+	for (const std::string kind : { "variable", "effect" }) {
+		Actor* who = LoadActor(CreatureFile(game, "chr"));
+		if (kind == "variable") who->locals["Mine"] = 5;
+		else
+			who->fxqueue.AddEffect(Waiting("OTHER", 7, 1));
+		const std::string bytes = SavedActor(who, true);
+		const size_t start = bytes.find("CRE V");
+		std::string header;
+		for (const char byte : bytes.substr(0, start)) header += fmt::format("{:02x}", uint8_t(byte));
+		s.Line("{} header {}", kind, header);
+		s.Line("{} {} real size {}", kind, EffectsCounted(who, bytes.substr(start)), bytes.size() - start);
+		Committed(s, "characters_" + game, kind + ".cre", SavedActor(who));
+		// C++ cannot read its characters of PST at all (D70)
+		if (game == "pst") continue;
+		const Actor* again = LoadActor(bytes);
+		std::string effects;
+		auto iter = again->fxqueue.GetFirstEffect();
+		while (const Effect* fx = again->fxqueue.GetNextEffect(iter)) effects += fmt::format(" {} {}", fx->Opcode, Text(fx->VariableName));
+		s.Line("{} read again:{}", kind, effects);
+	}
+}
+
+// D1205. "minutes saved": a bare creature of IWD2 whose recovery of morale is this number * 60, and the number that it has when it was saved and loaded.
+static void KnownMorale(VectorFile& file)
+{
+	GameWorld("iwd2", 8704);
+	Section s(file, "the recovery of morale in IWD2 (D1205)", Section::ALL);
+	for (const ieDword number : { 0, 1, 4, 5, 7, 60, 255 }) {
+		Actor* who = Bare(CreatureFile("iwd2", "cre"));
+		who->BaseStats[IE_MORALERECOVERYTIME] = number * 60;
+		s.Line("{} {}", number, LoadActor(SavedActor(who))->BaseStats[IE_MORALERECOVERYTIME] / 60);
+	}
+}
+
+// D1206. Two SNARE wait at 600,900 and 700,900 of ar0100, without effects and owner. "saved": the traps in the file. It is loaded, and after 0 to 3 updates saved again: the updates, and the traps in that file. Only the current area is updated.
+static void KnownLoadedTraps(VectorFile& file)
+{
+	Map* map = GameWorld("bg2", 8714, SpellFiles({ "gemrb/tests/resources/projectiles" }));
+	Section s(file, "traps of an area that has just been loaded (D1206)", Section::ALL);
+	for (const int x : { 600, 700 }) map->AddProjectile(core->GetProjectileServer()->GetProjectileByIndex(621), Point(x, 900), Point(x, 900))->SetState(ProjectileState::AWAITING_TRIGGER);
+	const std::string bytes = SavedArea(map);
+	// behind the script: cells seen, doors, animations, tiles, songs, rest and notes
+	const size_t countAt = 0xd0;
+	s.Line("saved {}", At(bytes, countAt));
+	Map* again = LoadArea(bytes);
+	for (int i = 0; i < 4; ++i) {
+		s.Line("updates {} saved {}", i, At(SavedArea(again), countAt));
+		again->UpdateProjectiles();
+	}
+}
+
+// D1207. The first actor of formats/are/iwd2.are with the margin 4, which no area has, and the flags 0 and 8 (AF_ENABLED): the flags, and whether he goes away after loading that area, and after loading the saved one.
+static void KnownEnabled(VectorFile& file)
+{
+	AreaWorld("iwd2", 8715);
+	Section s(file, "somebody whom an area of IWD2 has enabled (D1207)", Section::ALL);
+	const std::string source = WithoutTiles(AreaFile("iwd2"));
+	const size_t actor = At(source, 0x64);
+	const auto goes = [](const Map* area) { return area->GetActor(0, true)->GetInternalFlag() & IF_CLEANUP ? 1 : 0; };
+	for (const int flags : { 0, 8 }) {
+		Map* before = LoadArea(Patched(Patched(source, actor + 0x28, flags), actor + 0x2f, 4, 1));
+		const std::string saved = SavedArea(before);
+		const size_t entry = At(saved, 0x64);
+		s.Line("flags {} goes {} saved with flags {} margin {} goes {}", flags, goes(before), At(saved, entry + 0x28), int(uint8_t(saved[entry + 0x2f])), goes(LoadArea(saved)));
+	}
+}
+
 static void KnownSaves(VectorFile& file)
 {
 	for (const std::string game : { "bg1", "bg2", "iwd", "iwd2", "pst" }) World(file, "saved known creatures " + game, [&] { KnownWaiting(file, game); });
+	World(file, "saved known area", [&] { KnownWaitingArea(file); });
+	for (const std::string game : { "bg1", "pst" }) World(file, "saved known characters " + game, [&] { KnownCharacters(file, game); });
+	World(file, "saved known morale", [&] { KnownMorale(file); });
+	World(file, "saved known traps", [&] { KnownLoadedTraps(file); });
+	World(file, "saved known enabled", [&] { KnownEnabled(file); });
 }
 
 static void SavedVectors(VectorFile& file)
@@ -385,6 +743,12 @@ static void SavedVectors(VectorFile& file)
 	for (size_t i = 0; i < games.size(); ++i) World(file, "saved changed creatures " + games[i], [&] { ChangedCreatures(file, games[i], 8706 + i); });
 	World(file, "saved changed creatures how", [&] { BooksOfHow(file); });
 	for (const auto& game : games) World(file, "saved characters " + game, [&] { ExportedCharacters(file, game); });
+	for (const auto& game : games) World(file, "saved areas " + game, [&] { SavedAreas(file, game); });
+	World(file, "saved areas demo", [&] { SavedDemoAreas(file); });
+	for (const std::string game : { "bg2", "iwd", "iwd2", "pst" }) World(file, "saved changed areas " + game, [&] { ChangedAreas(file, game); });
+	for (const std::string game : { "bg2", "iwd2" }) World(file, "saved traps " + game, [&] { AreaTraps(file, game); });
+	for (const std::string game : { "bg2", "iwd2", "pst" }) World(file, "saved people " + game, [&] { PeopleInAreas(file, game); });
+	World(file, "saved tiles", [&] { SavedTiles(file); });
 }
 
 #endif
