@@ -130,11 +130,23 @@ pub fn read_saved_world(rules: Rules, gam: [u8], wmps: [Vec<u8>], sav: Option<Ve
     }
     let .Some(archive) = sav else { return SavedWorld { game, maps, files: [], strings: gemrb.formats.CustomStrings.new() } }
     let (files, strings) = read_members(archive)?
+    // the area that `enter_game` enters, as the running game has gone by then
+    let members = game.party.filter { member => member.creature_problem.is_empty() }
+    members.sort_by_key { member => (member.selected == 0, member.party_order) }
+    if members.get_view(0) is .Some(first) {
+        let entered = saved_name(first.area, "are")
+        for file in files {
+            if file.name != entered { continue }
+            let _ = try { gemrb.formats.read_area(gemrb.streams.Reader.new(file.bytes()?), rules.area_format())? } catch {
+                gemrb.res.BadArchive {} | gemrb.formats.BadFormat { .. } => fail bad_save("SAV", "$entered, where the party is, is damaged")
+            }
+        }
+    }
     SavedWorld { game, maps, files, strings }
 }
 
-/// The areas and stores of a SAV, which can all be unpacked, and the texts of the player. zlib has a checksum, so this finds each damage. What an area or a
-/// store has is only read when it is used, and there one that cannot be read is an error of its own (D1195).
+/// The areas and stores of a SAV, and the texts of the player. zlib has a checksum, so this finds each damage. An area that cannot be unpacked is kept as it
+/// is, and its visit is the error. What an area or a store has is only read when it is used, and there one that cannot be read is an error of its own (D1195).
 priv fn read_members(archive: [u8]) -> (Vec<gemrb.res.SavedMember>, gemrb.formats.CustomStrings) needs { std.Log } fails { BadSave } {
     let files: Vec<gemrb.res.SavedMember> = []
     let toh: Option<Vec<u8>> = .None
@@ -142,7 +154,11 @@ priv fn read_members(archive: [u8]) -> (Vec<gemrb.res.SavedMember>, gemrb.format
     let r = gemrb.streams.Reader.new(archive)
     let members = gemrb.res.read_archive(mut r) catch { gemrb.res.BadArchive {} => fail bad_save("SAV", "the archive is damaged") }
     for member in members {
-        let bytes = member.bytes() catch { gemrb.res.BadArchive {} => fail bad_save("SAV", "${member.name} is damaged") }
+        let bytes = member.bytes() catch { gemrb.res.BadArchive {} => {
+            if !member.name.ends_with(".are") { fail bad_save("SAV", "${member.name} is damaged") }
+            gemrb.log.error("World", "The area ${member.name} of the saved game is damaged and cannot be visited")
+            []
+        } }
         if member.name == TOH_FILE { toh = .Some(move bytes) } else if member.name == TOT_FILE { tot = move bytes } else if member.name.ends_with(".are") || member.name.ends_with(".sto") {
             files.push(member.clone())
         } else { gemrb.log.warning("World", "The saved game has a file that nobody reads: ${member.name}") }
