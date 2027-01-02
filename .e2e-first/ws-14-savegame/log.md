@@ -27,3 +27,23 @@
 2027-01-02 13:48 UTC stage 1: vectors_e2e.py (6 of 6 in 499 s, no timeout) and the guarded run of slice 4 (f10baea5d) passed in a fresh clone: ok listed=0 picked=2046 executed=2046 passed=2046 failed=0 skipped=0 refused=0. The wrong versions run now
 2027-01-02 14:01 UTC stage 1: review done: all 39 wrong versions caught. Tests for finding 18 with 20, and D1214 (the flag of somebody selected whose area goes), in 32 min: three fail on assertions, D1214 passes at once and fails without its line. The findings that are not corrected are the open points 17 to 23 and task 2.1.14, next-stage.md is written. The code of the correction starts
 2027-01-02 14:11 UTC stage 1: finding 18 is corrected, with 20: a damaged area is kept and logged, and only the area that the party enters has to be readable. 60 of 60 tests of saved games, saved areas and the lists pass. T625 missed D1214 in its list, added by the orchestrator. Compared with C++ by the orchestrator. The gate starts
+2027-01-02 14:41 UTC stage 1: the full gate passed on 90783dcba in 30 min: blood check, lint, 2049 of 2049 tests with --guard, 9 of 9 slow ones with and without it, the vectors (6 of 6), 8 of 8 C++ tests, host_e2e. The C++ engine is unchanged, and no committed vector line changed (797 new ones and 100 new files)
+
+## Times of stage 1
+
+From 2027-01-01 22:12 to 2027-01-02 14:41 UTC, 16 h 29 min. 7 h 3 min of it an agent waited for an approval in the night, so 9 h 26 min of work. Stage 4 of WS-12 took 9 h 27 min. In minutes, rounded from the lines above. Some parts ran beside each other, so the parts add up to more.
+
+| Phase | Tests and vectors | Code | Vectors and guarded run |
+|---|---|---|---|
+| plan, beside the C++ build and the oracle | | 16 | |
+| slice 1 creatures | 60 | 13 | 31 |
+| slice 2 areas | 78, partly beside | 16 | 31 |
+| slice 3 game | 104 without the waiting, partly beside | 16 | 33 |
+| slice 4 areas that go, with the high findings of part A | 151, partly beside | 25 | 27 |
+| the high finding of part B | 32, mostly waiting for the lock | about 10 | in the gate |
+| gate | | | 30 |
+| sum | 425 (stage 4 of WS-12: 412) | 96 (117) | 122 without the gate (98, without the vectors) |
+
+Review: one round, 9 and about 7 min of reading. 5 high, 11 medium, 7 low. 39 wrong versions, all caught.
+What cost time: the waiting in the night, and the timeout of the generator after slice 3, whose cause was a lock that a forked process waited for.
+What saved time: the review read slices 1 to 3 while slice 4 was written, so its high findings went into slice 4, and one gate was enough.

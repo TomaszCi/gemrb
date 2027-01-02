@@ -21,7 +21,7 @@ Stage 1 is split. The planner of stage 2 adds its slices to `design.md`, its req
 - [x] 2.1.9 Stage 1 documents: the rows of D1190 to D1195 and D1203 to D1214 in `blood/AGENTS.md` (each at the latest with its test, or T625 fails), the lines 316, 490 and 491 there, and the "Inherited obligations" that are done
 - [x] 2.1.10 Stage 1 review, the only round (decided by the user on 2027-01-02), over all four slices. Only high findings are corrected, each with a test
 - [x] 2.1.11 Stage 1, the rest of the review: each other finding and each wrong version that survives is written down as an open point, with one open task for them
-- [ ] 2.1.12 Stage 1 gate: `vectors_e2e.py`, then `blood/check.sh full`
-- [ ] 2.1.13 Stage 1 commit, with `next-stage.md` for stage 2
+- [x] 2.1.12 Stage 1 gate: `vectors_e2e.py`, then `blood/check.sh full`
+- [x] 2.1.13 Stage 1 commit, with `next-stage.md` for stage 2
 - [ ] 2.1.14 What the review of stage 1 left: the open points 17 to 23 of `migration/blood/ws-14-savegame.md`. With stage 2, or when the user wants it
 - [ ] 2.2 Stage 2: the list of saves, slots, quick and automatic saves, files that survive a full disk, pictures, `can_save`, NPCs by level, characters as files, `Test_SaveGame` with the tag `game`. D1196 to D1202

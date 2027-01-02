@@ -92,6 +92,11 @@ Then for each slice: test coder, implementation coder, next slice.
 3. Try the tests on a throwaway port in a copy outside the repository, correct helpers and setups. The copy stays in the scratchpad (Safe removal).
    The port is not handed over.
 4. In the repository the new tests fail on an assertion, and the older ones pass.
+5. A new D number without a section in `known_differences_world.txt` needs a line in `BLOOD_ONLY` of `vector_sections_tests.blood`, or T625 fails.
+   Run that file too. If a difference saves something in another place, follow the value until it is loaded again: D1213 of WS-14 first lost a name that way.
+
+A case in which C++ may end or hang runs in a process of its own in the generator (`CrashOrNot`, `LoadsOrNot`). Its clock stands still, so a thread
+of the engine never sleeps and may hold a lock while the process is made: the child then waits for ever. `CrashOrNot` makes the locks new and has a limit of 60 s.
 
 Tries no wrong versions: the reviewer does.
 
