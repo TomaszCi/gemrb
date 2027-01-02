@@ -135,6 +135,11 @@ The machine has 8 threads and 14 GB. One build or test run at a time, never a bu
   - If something has to go (disk space, a file in the repository): `rm` or `rm -r` with the full path written out, one folder, as a
     command of its own. In the repository `git rm` or `git worktree remove`.
   - The same for overwriting: no `>`, `tar -x`, `rsync` or `sed -i` to a path with a variable. Edits with the edit tool, no generated shell scripts.
+  - Change files only with Edit and Write, also in a copy outside the repository. No edit script or other long heredoc inside a Bash command:
+    the check reads its text too. In stage 1 of WS-14 such a script, which removed nothing, waited for 7 hours in the night. A script that
+    is needed is written to the scratchpad with Write, and Bash only starts it by its full path. A Bash command has at most about 10 lines.
+  - The orchestrator puts these rules into the brief of each agent word for word, and keeps to them too.
+  - The orchestrator has a watcher running that reports a call without a result for 12 minutes, and looks at that agent at once.
   - One purpose for each command. If one is stopped or refused, do not bring it past the check in another form: leave the step out and report it.
 - Read `blood/AGENTS.md` up to "Differences from C++", from there on only the rows of your D numbers. Read
   `design.md` by the line ranges of your slice.
