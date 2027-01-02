@@ -42,7 +42,8 @@ Checked against the code on 2027-01-01.
 | `GemRB` functions of the GUI (280) | demo, bg1, bg2 and the shared scripts name 254. Only `pst` names 14 more (maze, bestiary, map), only `iwd2` 9, and `VerbalConstant` only `iwd` and `iwd2` | these 24 move to phases 3 to 5. The others are phase 1 |
 | GUI scripts (42k lines) | shared 20.8k, demo 0.7k, bg1 2.3k, bg2 4.0k; iwd 2.5k, pst 5.5k, iwd2 6.4k | 27.9k in phase 2, the rest with its game |
 | Actions and triggers (WS-13) | 515 actions and 378 triggers in shared files, with the games mixed line by line. Which game uses which is in the `action.ids` and `trigger.ids` of the game archives, not in the repository | all in phase 1. The planner may move functions that no IDS file of demo, BG1 and BG2 names into a last stage for phase 3, if that is a stage or more |
-| WS-10, WS-14, WS-16 | shared code. The parts for one game are single lines behind a feature flag | all in phase 1 |
+| WS-10, WS-14, WS-16 | shared code. The parts for one game are single lines behind a feature flag | all in phase 1, except what only PST has (next row) |
+| features that only PST has, and are not ported yet | decided by the user on 2027-01-02, in stage 1 of WS-14 | phase 4. What exists stays, with its tests. Open from WS-14: the sight range of everybody by the level of the Nameless One, when a game is loaded (`GAMImporter.cpp:186` to 188) and after a level up (`GUIScript.cpp:247`), where Blood has a constant (`World.visual_range`). The actions of an area that run once more when it goes (`Game.cpp:750` to 829). Opcode 187 as `PlayBAM1` (open point 11 of WS-14) |
 | formats, world, rules of the third edition | done in WS-06 and WS-11 for all games | stay done |
 | the enhanced editions | out of scope since 2027-01-01, see below | what only they reach is not ported. Too little to change an estimate |
 
