@@ -81,8 +81,15 @@ RUN printf '%s\n' \
 # GemRB's CMake configure installs admin/pre-commit, which needs `python` and clang-format.
 # `blood test --asan` links Clang's compiler-rt, which Debian only recommends with clang.
 RUN apt-get update \
- && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends clang-format python-is-python3 libclang-rt-dev \
+ && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends clang-format python-is-python3 libclang-rt-dev gh \
  && rm -rf /var/lib/apt/lists/*
+
+# Orca asks `gh` for a fork's parent and refuses the workspace if its answer differs from the desktop's.
+# The wrapper reads the token that lib.sh keeps in RAM, so gh never stores it on disk.
+RUN printf '%s\n' '#!/bin/sh' \
+      '[ -n "$GH_TOKEN" ] || GH_TOKEN="$(cat /dev/shm/gh-token 2>/dev/null)"' \
+      'export GH_TOKEN' 'exec /usr/bin/gh "$@"' > /usr/local/bin/gh \
+ && chmod 755 /usr/local/bin/gh && gh --version
 
 # sshd: key-only, no root. Host keys are generated per container by the entrypoint.
 RUN printf '%s\n' \

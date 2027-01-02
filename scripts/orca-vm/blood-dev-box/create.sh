@@ -63,7 +63,8 @@ if git -C "$repo_dir" rev-parse --git-dir >/dev/null 2>&1 && git -C "$repo_dir" 
   GIT_SSH_COMMAND="ssh $(ssh_opts "$port" | tr '\n' ' ')" \
     git -C "$repo_dir" push -q --force "ssh://$SSH_USER@127.0.0.1:$port$project_root" \
       'refs/heads/*:refs/heads/*' 'refs/tags/*:refs/tags/*' >&2
-  ssh_run "$port" "$(printf 'set -e; cd %q; git checkout -q -f -B %q %q; if [ -n %q ]; then git remote add origin %q 2>/dev/null || git remote set-url origin %q; fi' \
+  # gh-resolved=base makes gh use origin, not a fork's parent, for PRs.
+  ssh_run "$port" "$(printf 'set -e; cd %q; git checkout -q -f -B %q %q; if [ -n %q ]; then git remote add origin %q 2>/dev/null || git remote set-url origin %q; git config remote.origin.gh-resolved base; fi' \
     "$project_root" "$branch" "$head" "$origin" "$origin" "$origin")" >&2
 else
   log "$repo_dir has no commits; creating an empty repo in the container"
@@ -72,7 +73,8 @@ fi
 
 ssh_run "$port" 'blood --version && clang --version | head -1 && curl --version | head -1 && http --version
   claude auth status >/dev/null 2>&1 && echo "claude: logged in" || echo "claude: NOT logged in"
-  codex login status >/dev/null 2>&1 && echo "codex: logged in" || echo "codex: NOT logged in"' >&2
+  codex login status >/dev/null 2>&1 && echo "codex: logged in" || echo "codex: NOT logged in"
+  gh auth status >/dev/null 2>&1 && echo "gh: logged in" || echo "gh: NOT logged in"' >&2
 if [ -n "$GIT_ALIAS" ] && [ -n "${origin:-}" ]; then
   ssh_run "$port" "$(printf 'cd %q && git ls-remote origin HEAD >/dev/null && echo "git origin: reachable" || echo "git origin: NOT reachable"' "$project_root")" >&2
 fi
